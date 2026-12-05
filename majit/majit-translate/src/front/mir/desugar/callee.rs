@@ -7910,6 +7910,10 @@ fn pointer_alias_uses_are_proven(
                 }
             }
             match bb.term_ref(llbc) {
+                // Charon `Return` yields `_0`. Erasing a producer that is
+                // also the return place would return the header;
+                // `rewrite_op_getinteriorfield` has no such producer.
+                Ok(TermKind::Return) if local == 0 => return false,
                 Ok(TermKind::Call { call, .. }) => {
                     for (arg_index, arg) in call.args.iter().enumerate() {
                         if !operand_place(arg)

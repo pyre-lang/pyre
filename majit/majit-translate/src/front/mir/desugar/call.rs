@@ -3535,6 +3535,26 @@ impl<'a> Lowering<'a> {
                         .as_variable()
                         .expect("a materialized typed-items base stays a Variable")
                         .clone();
+                    // `hop.inputargs(r_ptr, lltype.Signed)` (`rptr.py`
+                    // `pairtype(PtrRepr, IntegerRepr).rtype_getitem`;
+                    // `rordereddict.py` `ll_dict_lookup` `indexes[intmask(i)]`).
+                    let mut index = args[1].clone();
+                    if arg_locals
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .and_then(|local| self.body.locals.locals.get(local))
+                        .is_some_and(|loc| {
+                            matches!(self.value_type_of(&loc.ty), ValueType::Unsigned)
+                        })
+                    {
+                        let (kind, signed) = signedness_retype_op(&mut self.graph, index, true);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(signed.clone()),
+                            kind,
+                        });
+                        index = signed;
+                    }
                     let res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -3542,7 +3562,7 @@ impl<'a> Lowering<'a> {
                         result: Some(res.clone()),
                         kind: OpKind::ArrayRead {
                             base: base.clone(),
-                            index: args[1].clone(),
+                            index: index.clone(),
                             item_ty: item_ty.clone(),
                             array_type_id: Some(array_type_id.clone()),
                             array: None,
@@ -3561,7 +3581,7 @@ impl<'a> Lowering<'a> {
                             base_local: arg_locals.first().copied().flatten(),
                             base_var: base,
                             index_local: arg_locals.get(1).copied().flatten(),
-                            index_var: args[1].clone(),
+                            index_var: index,
                             item_ty,
                             array_type_id: Some(array_type_id),
                             rust_vec: None,

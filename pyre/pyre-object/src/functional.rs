@@ -137,6 +137,58 @@ mod enumerate_tests {
             W_ENUMERATE_OBJECT_SIZE
         );
     }
+
+    #[test]
+    fn allocate_instance_user_layout_writes_payload_before_next_safepoint() {
+        let _hook_lock = crate::gc_hook::hook_test_guard();
+        fn leak_alloc(_type_id: u32, payload_size: usize) -> crate::gc_hook::GCREF {
+            let layout = std::alloc::Layout::from_size_align(
+                payload_size.max(1),
+                std::mem::align_of::<usize>(),
+            )
+            .expect("layout");
+            unsafe { std::alloc::alloc_zeroed(layout) as crate::gc_hook::GCREF }
+        }
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                crate::gc_hook::clear_gc_alloc_young_nonmoving_no_collect_hook();
+                crate::gc_hook::clear_gc_alloc_collecting_hook();
+            }
+        }
+        let _clear = ClearHooks;
+        crate::gc_hook::register_gc_alloc_young_nonmoving_no_collect_hook(leak_alloc);
+        crate::gc_hook::register_gc_alloc_collecting_hook(leak_alloc);
+        let payload = crate::w_str_new_managed("nursery-payload");
+        let subtype = crate::typeobject::w_type_alloc_builtin();
+        let obj = W_Enumerate::allocate_instance(
+            W_Enumerate {
+                ob: PyObject {
+                    ob_type: std::ptr::null(),
+                    w_class: std::ptr::null_mut(),
+                },
+                w_iter_or_list: payload,
+                index: 0,
+                w_index: crate::PY_NULL,
+            },
+            subtype,
+        );
+        assert!(!obj.is_null());
+        unsafe {
+            assert!(std::ptr::eq(
+                (*obj).ob_type,
+                &ENUMERATE_USER_TYPE as *const PyType
+            ));
+            let stored = w_enumerate_get_iter_or_list(obj);
+            assert!(crate::is_str(stored));
+            assert_eq!(
+                crate::w_str_get_wtf8(stored).as_str().unwrap(),
+                "nursery-payload"
+            );
+            let user = obj as *const W_EnumerateUser;
+            assert!((*user).storage.is_null());
+        }
+    }
 }
 
 // ── functional.rs ─────────────────────────────────────────────

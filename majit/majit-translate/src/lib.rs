@@ -790,6 +790,83 @@ mod target_fnaddr_manifest_tests {
     }
 
     #[test]
+    fn inherent_method_key_excludes_trait_impl_methods() {
+        let span = serde_json::json!({"data": {
+            "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+        }});
+        let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+        let meta = |name: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "name": name,
+                "span": span.clone(),
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [], "inline": null, "rename": null, "public": true
+                },
+                "is_local": true
+            })
+        };
+        let owner_adt = serde_json::json!({
+            "Adt": {"id": 0, "builtin": null, "generics": {"types": [], "const_generics": []}}
+        });
+        let owner_value = serde_json::json!({"Value": [0, owner_adt.clone()]});
+        let inherent_impl = serde_json::json!({"Impl": {"Ty": {
+            "skip_binder": owner_value.clone(),
+            "kind": "InherentImplBlock"
+        }}});
+        let trait_impl = serde_json::json!({"Impl": {
+            "Ty": {"skip_binder": owner_value, "kind": "TraitImpl"},
+            "Trait": 0
+        }});
+        let method = |def_id: u64, impl_seg: serde_json::Value| {
+            serde_json::json!({
+                "def_id": def_id,
+                "item_meta": meta(vec![
+                    ident("example_runtime"),
+                    impl_seg,
+                    ident("foo"),
+                ]),
+                "signature": {"is_unsafe": false, "inputs": [], "output": "I64"},
+                "body": null
+            })
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "charon_version": "test",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "example_runtime",
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("example_runtime"), ident("Owner")]),
+                    "kind": {"Struct": []}
+                }],
+                "fun_decls": [method(0, inherent_impl), method(1, trait_impl)]
+            }
+        }))
+        .unwrap();
+        let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc, &mut rows, false);
+        let rows = unique_symbolic_target_decls(rows);
+        let inherent = rows
+            .iter()
+            .find(|(path, _)| path == "example_runtime::Owner::foo");
+        let trait_row = rows
+            .iter()
+            .find(|(path, _)| path.contains("<Impl>") || path.contains("Trait"));
+        assert!(
+            inherent.is_some(),
+            "inherent Type::method key missing: {rows:?}"
+        );
+        assert!(
+            trait_row.is_some(),
+            "trait-impl name_path missing: {rows:?}"
+        );
+        assert_eq!(rows.len(), 2, "both rows must remain: {rows:?}");
+        assert_ne!(inherent.unwrap().0, trait_row.unwrap().0);
+    }
+
+    #[test]
     #[should_panic(expected = "invalid target function declaration manifest")]
     fn unsupported_manifest_version_is_rejected() {
         let bytes = serde_json::to_vec(&serde_json::json!({
@@ -817,6 +894,11 @@ fn inherent_method_decl_path(
     fd: &majit_charon_reader::FunDecl,
     type_public: &[(String, bool)],
 ) -> Option<String> {
+    // Trait-impl and trait-default methods keep `name_path()` (`<Impl>` /
+    // trait-qualified). `getfunctionptr` binds one graph per callable.
+    if fd.item_meta.trait_impl_id().is_some() || fd.is_trait_default() {
+        return None;
+    }
     let (owner, leaf) = crate::front::mir::impl_method_owner_for_fundecl(llbc, fd)?;
     let root = match fd.item_meta.name.first() {
         Some(majit_charon_reader::ullbc::NameSeg::Ident { ident: (root, _) }) => root.as_str(),

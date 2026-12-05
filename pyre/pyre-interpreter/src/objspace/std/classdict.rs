@@ -176,15 +176,22 @@ impl DictStrategy for ClassDictStrategySlot {
         let _roots = pyre_object::gc_roots::push_roots();
         let base = pyre_object::gc_roots::pin_roots(&raw);
         drop(raw);
-        let mut result = Vec::with_capacity(n);
+        // `classdict.py` `values` is a list of `unwrap_cell`. Leave every
+        // unwrapped word in one shadow-stack run until the last safepoint,
+        // then copy into the host `Vec` with no further alloc in between.
+        let out_base = pyre_object::gc_roots::shadow_stack_len();
         let mut i = 0;
         while i < n {
             let unwrapped = pyre_object::celldict::unwrap_cell(
                 pyre_object::gc_roots::shadow_stack_get(base + i),
             );
-            let unwrapped_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(unwrapped);
-            result.push(pyre_object::gc_roots::shadow_stack_get(unwrapped_slot));
+            i += 1;
+        }
+        let mut result = Vec::with_capacity(n);
+        i = 0;
+        while i < n {
+            result.push(pyre_object::gc_roots::shadow_stack_get(out_base + i));
             i += 1;
         }
         result
@@ -206,17 +213,21 @@ impl DictStrategy for ClassDictStrategySlot {
         }
         drop(raw);
         pyre_object::gc_roots::normalize_roots(base, n.saturating_mul(2));
-        let mut result = Vec::with_capacity(n);
+        let out_base = pyre_object::gc_roots::shadow_stack_len();
         i = 0;
         while i < n {
             let unwrapped = pyre_object::celldict::unwrap_cell(
                 pyre_object::gc_roots::shadow_stack_get(base + 2 * i + 1),
             );
-            let unwrapped_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(unwrapped);
+            i += 1;
+        }
+        let mut result = Vec::with_capacity(n);
+        i = 0;
+        while i < n {
             result.push((
                 pyre_object::gc_roots::shadow_stack_get(base + 2 * i),
-                pyre_object::gc_roots::shadow_stack_get(unwrapped_slot),
+                pyre_object::gc_roots::shadow_stack_get(out_base + i),
             ));
             i += 1;
         }
@@ -695,6 +706,77 @@ mod tests {
                 ),
                 2
             );
+        }
+    }
+
+    #[test]
+    fn class_dict_values_and_items_copy_after_last_unwrap_safepoint() {
+        crate::typedef::init_typeobjects();
+        unsafe {
+            let definition =
+                TypeDef::from_rawdict("CellOwner", vec![], IndexMap::new(), &INSTANCE_TYPE);
+            let w_type = ObjSpace::new().gettypeobject(definition).unwrap();
+            pyre_object::w_type_set_heaptype(w_type, true);
+            let w_dict = class_dict_for_type(w_type);
+            const N: i64 = 32;
+            let mut i = 0;
+            while i < N {
+                let name = format!("a{i}");
+                CLASS_DICT_SLOT.setitem_str(w_dict, sk(&name), pyre_object::w_int_new(0));
+                assert!(crate::call::take_call_error().is_none());
+                CLASS_DICT_SLOT.setitem_str(w_dict, sk(&name), pyre_object::w_int_new(i + 1));
+                assert!(crate::call::take_call_error().is_none());
+                i += 1;
+            }
+            let ns = type_namespace(w_type);
+            let raw = pyre_object::dictmultiobject::w_dict_get_strategy(ns).values(ns);
+            let mut cells = 0;
+            i = 0;
+            while i < raw.len() as i64 {
+                if pyre_object::celldict::is_int_mutable_cell(raw[i as usize]) {
+                    cells += 1;
+                }
+                i += 1;
+            }
+            assert!(cells > 0, "expected IntMutableCell values in the namespace");
+            let values = CLASS_DICT_SLOT.values(w_dict);
+            i = 0;
+            while i < N {
+                let mut found = false;
+                let mut j = 0;
+                while j < values.len() {
+                    if pyre_object::is_int(values[j])
+                        && pyre_object::w_int_get_value(values[j]) == i + 1
+                    {
+                        found = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                assert!(found, "missing unwrapped int {}", i + 1);
+                i += 1;
+            }
+            let items = CLASS_DICT_SLOT.items(w_dict);
+            i = 0;
+            while i < N {
+                let want = format!("a{i}");
+                let mut found = false;
+                let mut j = 0;
+                while j < items.len() {
+                    let (key, value) = items[j];
+                    if pyre_object::is_str(key)
+                        && pyre_object::w_str_get_wtf8(key).as_str().unwrap_or("") == want
+                    {
+                        assert!(pyre_object::is_int(value));
+                        assert_eq!(pyre_object::w_int_get_value(value), i + 1);
+                        found = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                assert!(found, "missing item {want}");
+                i += 1;
+            }
         }
     }
 }

@@ -3045,8 +3045,9 @@ def write_layout_sidecar(source: Path, dest: Path) -> None:
     CallControl.get_jitcode_calldescr). Keep the serialized prelude and type
     declarations, plus SerDedup definitions first emitted in removed bodies.
 
-    Decode the function array one row at a time so peak memory is bounded by
-    the largest function row rather than the complete body table.
+    Peak live decode is one function row; `definitions`/`seen` grow with
+    the distinct `Value` pairs in those rows; the slim sidecar keeps
+    `target_decl_dedup`.
     """
     decoder = json.JSONDecoder()
     keys = {

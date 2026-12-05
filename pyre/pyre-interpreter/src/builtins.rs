@@ -14661,15 +14661,18 @@ fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
 }
 
 /// `rpython.rlib.rstring` failures of `rarithmetic.string_to_int`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StringToIntError {
+/// `Overflow` carries the parser (`ParseStringOverflowError(p)`).
+#[derive(Debug)]
+pub(crate) enum StringToIntError<'a> {
     ParseString,
-    Overflow,
+    Overflow(majit_rlib::rbigint::NumberStringParser<'a>),
     MaxDigits { digits: i64 },
     Memory,
 }
 
-fn string_to_int_parser_error(error: majit_rlib::rbigint::RBigIntError) -> StringToIntError {
+fn string_to_int_parser_error(
+    error: majit_rlib::rbigint::RBigIntError,
+) -> StringToIntError<'static> {
     match error {
         majit_rlib::rbigint::RBigIntError::Memory => StringToIntError::Memory,
         _ => StringToIntError::ParseString,
@@ -14689,7 +14692,7 @@ pub(crate) fn string_to_int(
     s: &str,
     base: u32,
     max_str_digits: i64,
-) -> Result<i64, StringToIntError> {
+) -> Result<i64, StringToIntError<'_>> {
     // `rarithmetic.py` `OVF_DIGITS = len(str(sys.maxint))` on a 64-bit
     // Signed target. Short, plain decimal strings skip the parser.
     const OVF_DIGITS: usize = 19;
@@ -14755,14 +14758,14 @@ pub(crate) fn string_to_int(
             .checked_mul(parsed_base)
             .and_then(|value| value.checked_add(signed_digit))
         else {
-            return Err(StringToIntError::Overflow);
+            return Err(StringToIntError::Overflow(parser));
         };
         machine_value = value;
     }
 }
 
 fn wrap_string_to_int_error(
-    error: StringToIntError,
+    error: StringToIntError<'_>,
     w_source: PyObjectRef,
     base: u32,
     maxdigits: i32,
@@ -14773,28 +14776,21 @@ fn wrap_string_to_int_error(
         StringToIntError::MaxDigits { digits } => crate::PyError::value_error(format!(
             "Exceeds the limit ({maxdigits} digits) for integer string conversion: value has {digits} digits; use sys.set_int_max_str_digits() to increase the limit"
         )),
-        StringToIntError::Overflow => unreachable!("overflow retries through _retry_to_w_long"),
+        StringToIntError::Overflow(_) => unreachable!("overflow retries through _retry_to_w_long"),
     }
 }
 
-/// `intobject.py _retry_to_w_long`. Recreates `NumberStringParser` from
-/// the same inputs (`rewind` of the elidable's parser).
+/// `intobject.py _retry_to_w_long`. `parser.rewind()` then
+/// `rbigint._from_numberstring_parser(parser)`.
 fn _retry_to_w_long(
-    s: &str,
-    base: u32,
+    mut parser: majit_rlib::rbigint::NumberStringParser<'_>,
     w_source: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _source_roots = pyre_object::gc_roots::push_roots();
     let source_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_source);
-    let mut parser =
-        majit_rlib::rbigint::NumberStringParser::new(s, base as i64, true, true, 0, None, 0, true)
-            .map_err(|error| match error {
-                majit_rlib::rbigint::RBigIntError::Memory => crate::PyError::memory_error(""),
-                _ => {
-                    invalid_int_literal(pyre_object::gc_roots::shadow_stack_get(source_slot), base)
-                }
-            })?;
+    let base = parser.original_base as u32;
+    parser.rewind();
     let value = BigInt::_from_numberstring_parser(&mut parser).map_err(|error| match error {
         majit_rlib::rbigint::RBigIntError::Memory => crate::PyError::memory_error(""),
         majit_rlib::rbigint::RBigIntError::MaxStrDigits => unreachable!("limit checked above"),
@@ -14829,7 +14825,7 @@ pub fn parse_int_from_str(
     };
     match string_to_int(s, base, maxdigits as i64) {
         Ok(value) => Ok(w_int_new(value)),
-        Err(StringToIntError::Overflow) => _retry_to_w_long(s, base, w_source()),
+        Err(StringToIntError::Overflow(parser)) => _retry_to_w_long(parser, w_source()),
         Err(error) => Err(wrap_string_to_int_error(error, w_source(), base, maxdigits)),
     }
 }
@@ -30352,6 +30348,19 @@ crate::builtin_wrapper_descriptor!(
 mod tests {
     use super::*;
 
+    impl PartialEq for StringToIntError<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Self::ParseString, Self::ParseString) | (Self::Memory, Self::Memory) => true,
+                (Self::MaxDigits { digits: a }, Self::MaxDigits { digits: b }) => a == b,
+                (Self::Overflow(_), Self::Overflow(_)) => true,
+                _ => false,
+            }
+        }
+    }
+
+    impl Eq for StringToIntError<'_> {}
+
     /// The identity helpers must match the function objects installed in the
     /// builtins namespace. A helper that names an inner body instead of the
     /// registered entry answers false for the real builtin and the walker
@@ -31232,14 +31241,18 @@ mod tests {
         assert_eq!(string_to_int("0o5_7_7", 0, 0), Ok(0o577));
         assert_eq!(string_to_int(&i64::MAX.to_string(), 10, 0), Ok(i64::MAX));
         assert_eq!(string_to_int(&i64::MIN.to_string(), 10, 0), Ok(i64::MIN));
-        assert_eq!(
-            string_to_int("9223372036854775808", 10, 0),
-            Err(StringToIntError::Overflow)
-        );
-        assert_eq!(
-            string_to_int("-9223372036854775809", 10, 0),
-            Err(StringToIntError::Overflow)
-        );
+        match string_to_int("9223372036854775808", 10, 0) {
+            Err(StringToIntError::Overflow(parser)) => {
+                assert_ne!(parser.i, parser.start);
+            }
+            other => panic!("expected Overflow, got {other:?}"),
+        }
+        match string_to_int("-9223372036854775809", 10, 0) {
+            Err(StringToIntError::Overflow(parser)) => {
+                assert_ne!(parser.i, parser.start);
+            }
+            other => panic!("expected Overflow, got {other:?}"),
+        }
         let over_limit = "7".repeat(crate::module::sys::state::DEFAULT_MAX_STR_DIGITS as usize + 1);
         assert_eq!(
             string_to_int(
@@ -31353,6 +31366,39 @@ mod tests {
         for text in ["012", "0x__1", "1__0", "1_"] {
             let error = parse_int_from_str(w_str_new(text), text, 0).unwrap_err();
             assert_eq!(error.kind, crate::PyErrorKind::ValueError);
+        }
+    }
+
+    #[test]
+    fn overflow_parser_rewinds_in_retry_to_w_long() {
+        crate::typedef::init_typeobjects();
+        for (text, base) in [
+            ("9223372036854775808", 10u32),
+            ("0x_8000_0000_0000_0000", 0),
+            ("0x8000000000000000", 16),
+        ] {
+            match string_to_int(text, base, 0) {
+                Err(StringToIntError::Overflow(parser)) => {
+                    assert_ne!(parser.i, parser.start, "{text}");
+                    let source = w_str_new(text);
+                    let retried = _retry_to_w_long(parser, source).unwrap();
+                    let mut fresh = majit_rlib::rbigint::NumberStringParser::new(
+                        text,
+                        base as i64,
+                        true,
+                        true,
+                        0,
+                        None,
+                        0,
+                        true,
+                    )
+                    .unwrap();
+                    let expected = BigInt::_from_numberstring_parser(&mut fresh).unwrap();
+                    assert!(unsafe { is_long(retried) }, "{text}");
+                    assert!(unsafe { w_long_get_value(retried).eq(&expected) }, "{text}");
+                }
+                other => panic!("{text}: expected Overflow, got {other:?}"),
+            }
         }
     }
 

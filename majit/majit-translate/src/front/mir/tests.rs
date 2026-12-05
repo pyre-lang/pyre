@@ -12608,6 +12608,892 @@ fn number_string_parser_str_formal_owns_strlen_directly() {
     );
 }
 
+/// Five-crate two-phase annotate of `NumberStringParser::new`: a Wtf8
+/// view of the `s: &str` formal must not wall as
+/// `wtf8-strlen-unknown-receiver`. `__strlen` of that word is `len`
+/// (`rstr.py` `LLHelpers.ll_strlen`).
+#[test]
+#[ignore]
+fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
+    use crate::model::OpKind;
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rbigint"],
+        &["new"],
+    )
+    .expect("build five-crate rbigint new graphs");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            function
+                .self_ty_root
+                .as_deref()
+                .is_some_and(|root| root.contains("NumberStringParser"))
+                && calls_leaf(function.graph(), "__strlen")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "NumberStringParser::new graph with __strlen; candidates={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|function| (
+                        &function.module_path,
+                        &function.name,
+                        &function.self_ty_root
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let graph = function.graph();
+    let wtf8_casts: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| {
+            (crate::model::cast_instance_root(&op.kind) == Some("Wtf8")).then(|| {
+                let args = match &op.kind {
+                    OpKind::Call { args, .. } => args.clone(),
+                    _ => vec![],
+                };
+                let producer = args
+                    .first()
+                    .and_then(|arg| arg.as_variable())
+                    .and_then(|arg| {
+                        graph
+                            .blocks
+                            .iter()
+                            .flat_map(|block| &block.operations)
+                            .find(|candidate| candidate.result.as_ref() == Some(arg))
+                            .map(|candidate| format!("{:?}", candidate.kind))
+                    });
+                (op.result.clone(), producer, format!("{:?}", op.kind))
+            })
+        })
+        .collect();
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let registry = CallRegistry::new(bk);
+    if let Err(err) = function_graph_to_flowspace(graph, &registry) {
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("wtf8-strlen-unknown-receiver"),
+            "NumberStringParser::new two-phase annotate: {msg}; wtf8_casts={wtf8_casts:#?}"
+        );
+    }
+}
+
+/// Five-crate `parse_digit_string`: Relaxed loads of
+/// `HOLDER.MINSIZE_STR2INT` / `HOLDER.STR2INT_LIMIT` are Signed
+/// getfield of the static (`rbigint.py` `LimitHolder` /
+/// `HOLDER = LimitHolder()`; `rclass.py` `InstanceRepr.getfield`).
+/// `holder_limit` has no upstream counterpart.
+#[test]
+#[ignore]
+fn parse_digit_string_five_crate_holder_fields_are_getfield() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    // Production `jit_static_ref_addrs` `rbigint::HOLDER` (`bookkeeper.py`
+    // `immutablevalue`). Without the row the Global is a nullary Call.
+    let refs = [("rbigint::HOLDER", 0x1234_5678_i64)];
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs {
+            refs: &refs,
+            ..Default::default()
+        },
+        &["rbigint"],
+        &["parse_digit_string", "_from_numberstring_parser"],
+    )
+    .expect("build five-crate parse_digit_string graphs");
+
+    fn named<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+        leaf: &str,
+    ) -> &'a crate::front::semantic::SemanticFunction {
+        program
+            .functions
+            .iter()
+            .find(|function| {
+                function.name == leaf
+                    || function.call_segments.last().map(String::as_str) == Some(leaf)
+                    || function.harvest_segments.last().map(String::as_str) == Some(leaf)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{leaf} in five-crate program; candidates={:?}",
+                    program
+                        .functions
+                        .iter()
+                        .map(|function| (
+                            &function.module_path,
+                            &function.name,
+                            &function.call_segments
+                        ))
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn residual_holder_or_atomic_load(segments: &[String]) -> bool {
+        segments.iter().any(|segment| segment == "holder_limit")
+            || (segments.last().map(String::as_str) == Some("load")
+                && segments.iter().any(|segment| segment.contains("AtomicI64")))
+    }
+
+    let parse = named(&program, "parse_digit_string");
+    let graph = parse.graph();
+    let mut minsize = false;
+    let mut str2int = false;
+    let mut residual = Vec::new();
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        match &op.kind {
+            OpKind::FieldRead { field, ty, .. } => {
+                if field.name == "MINSIZE_STR2INT" {
+                    assert_eq!(
+                        *ty,
+                        ValueType::Int,
+                        "MINSIZE_STR2INT is Signed; graph={}",
+                        graph.dump()
+                    );
+                    minsize = true;
+                }
+                if field.name == "STR2INT_LIMIT" {
+                    assert_eq!(
+                        *ty,
+                        ValueType::Int,
+                        "STR2INT_LIMIT is Signed; graph={}",
+                        graph.dump()
+                    );
+                    str2int = true;
+                }
+            }
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if residual_holder_or_atomic_load(segments) => {
+                residual.push(segments.clone());
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        minsize && str2int && residual.is_empty(),
+        "parse_digit_string getfield MINSIZE_STR2INT/STR2INT_LIMIT, no holder_limit/AtomicI64::load; minsize={minsize} str2int={str2int} residual={residual:?} graph={}",
+        graph.dump()
+    );
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let registry = CallRegistry::new(bk);
+    let from_parser = named(&program, "_from_numberstring_parser");
+    for (label, function) in [
+        ("parse_digit_string", parse),
+        ("_from_numberstring_parser", from_parser),
+    ] {
+        if let Err(err) = function_graph_to_flowspace(function.graph(), &registry) {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("holder_limit") && !msg.contains("AtomicI64"),
+                "{label} two-phase annotate: {msg}; graph={}",
+                function.graph().dump()
+            );
+        }
+    }
+}
+
+/// `rbigint.py parse_string_from_binary_base` spells the bit-count as two
+/// `ovfcheck`s under `except OverflowError: raise ParseStringError`.  The
+/// port matches each `checked_mul` / `checked_add` on the spot, so both
+/// must lift to `*_ovf` with an OverflowError edge and leave no residual
+/// `checked_add` / `checked_mul`.  Loads the real five-crate LLBC, so
+/// ignored by default.
+#[test]
+#[ignore]
+fn parse_string_from_binary_base_checked_arith_is_ovf_op() {
+    use crate::model::{CallTarget, ExitSwitch, OpKind};
+    use crate::runtime_names::artifacts;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rbigint"],
+        &["parse_string_from_binary_base"],
+    )
+    .expect("build five-crate parse_string_from_binary_base graph");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            function.name == "parse_string_from_binary_base"
+                || function.call_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+                || function.harvest_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "parse_string_from_binary_base in five-crate program; candidates={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|function| (
+                        &function.module_path,
+                        &function.name,
+                        &function.call_segments
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let graph = function.graph();
+    let residual_checked = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if matches!(
+                        segments.last().map(String::as_str),
+                        Some("checked_add" | "checked_mul")
+                    )
+            )
+        })
+        .count();
+    assert_eq!(residual_checked, 0, "graph: {graph:#?}");
+    let mul_ovf_blocks = graph
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.exitswitch, Some(ExitSwitch::LastException)))
+        .filter(|b| {
+            matches!(
+                b.operations.last().map(|op| &op.kind),
+                Some(OpKind::BinOp { op, .. }) if op == "mul_ovf"
+            )
+        })
+        .count();
+    assert!(mul_ovf_blocks >= 1, "graph: {graph:#?}");
+    let add_ovf_blocks = graph
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.exitswitch, Some(ExitSwitch::LastException)))
+        .filter(|b| {
+            matches!(
+                b.operations.last().map(|op| &op.kind),
+                Some(OpKind::BinOp { op, .. }) if op == "add_ovf"
+            )
+        })
+        .count();
+    assert!(add_ovf_blocks >= 1, "graph: {graph:#?}");
+}
+
+/// Fieldless `RBigIntError` is a discriminant integer with no ClassDef.
+/// `parse_string_from_binary_base` must not recast the Err payload onto
+/// `rbigint::RBigIntError` via `__cast_instance_intrinsic`.  Loads the
+/// real five-crate LLBC, so ignored by default.
+#[test]
+#[ignore]
+fn parse_string_from_binary_base_fieldless_err_payload_is_not_recast() {
+    use crate::runtime_names::artifacts;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rbigint"],
+        &["parse_string_from_binary_base"],
+    )
+    .expect("build five-crate parse_string_from_binary_base graph");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            function.name == "parse_string_from_binary_base"
+                || function.call_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+                || function.harvest_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "parse_string_from_binary_base in five-crate program; candidates={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|function| (
+                        &function.module_path,
+                        &function.name,
+                        &function.call_segments
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let graph = function.graph();
+    let recast = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter(|op| crate::model::cast_instance_root(&op.kind) == Some("rbigint::RBigIntError"))
+        .count();
+    assert_eq!(recast, 0, "graph: {graph:#?}");
+}
+
+#[test]
+fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
+    use crate::front::semantic::StructFieldRegistry;
+
+    let mut dst = StructFieldRegistry::default();
+    dst.fields.insert(
+        "rlist::TypedItemsBlock".to_string(),
+        Vec::<(String, String)>::new(),
+    );
+    dst.fields.insert(
+        "Other".to_string(),
+        vec![("a".to_string(), "i64".to_string())],
+    );
+
+    let mut src = StructFieldRegistry::default();
+    src.fields.insert(
+        "rlist::TypedItemsBlock".to_string(),
+        vec![
+            ("capacity".to_string(), "usize".to_string()),
+            ("items".to_string(), "[u64; 0]".to_string()),
+        ],
+    );
+    src.fields.insert(
+        "Other".to_string(),
+        vec![("b".to_string(), "i64".to_string())],
+    );
+
+    super::absorb_struct_field_registry(&mut dst, &src);
+
+    let typed = dst
+        .fields
+        .get("rlist::TypedItemsBlock")
+        .expect("TypedItemsBlock rows");
+    assert_eq!(typed.len(), 2);
+    assert_eq!(typed[0].name, "capacity");
+    assert_eq!(typed[1].name, "items");
+    let other = dst.fields.get("Other").expect("Other rows");
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].name, "a");
+}
+
+/// Five-crate `RDict::index_at`: `typed_items_block_items_base` is
+/// `ll_fixed_items` of the `GcArray(Signed)` behind `*mut TypedItemsBlock`,
+/// and `indexes[intmask(i)]` is one Signed `getarrayitem`
+/// (`rordereddict.py` `ll_dict_lookup`; `rptr.py`
+/// `pairtype(PtrRepr, IntegerRepr).rtype_getitem`).
+#[test]
+#[ignore]
+fn rdict_get_value_with_hash_five_crate_index_at_is_getarrayitem() {
+    use crate::model::{OpKind, ValueType};
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rordereddict", "dictmultiobject"],
+        &[
+            "get_value_with_hash",
+            "get_value",
+            "index_at",
+            "lookup",
+            "ll_dict_lookup",
+            "ll_dict_lookup_orig",
+            "ll_dict_lookup_trampoline",
+            "dict_entries_probe_str",
+            "dict_entries_probe_object",
+            "dict_entries_probe_hashed",
+            "_orig_dict_entries_probe_str",
+            "_orig_dict_entries_probe_object",
+            "_orig_dict_entries_probe_hashed",
+            "dict_entries_probe_str_trampoline",
+            "dict_entries_probe_object_trampoline",
+            "dict_entries_probe_hashed_trampoline",
+            "w_module_dict_lookup_object_entries",
+            "_orig_w_module_dict_lookup_object_entries",
+            "equivalent",
+        ],
+    )
+    .expect("build five-crate rordereddict index_at graphs");
+
+    fn candidates<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+    ) -> Vec<(&'a str, &'a str, Option<&'a str>, &'a [String])> {
+        program
+            .functions
+            .iter()
+            .map(|function| {
+                (
+                    function.module_path.as_str(),
+                    function.name.as_str(),
+                    function.self_ty_root.as_deref(),
+                    function.harvest_segments.as_slice(),
+                )
+            })
+            .collect()
+    }
+
+    fn leaf_named<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+        leaf: &str,
+    ) -> Vec<&'a crate::front::semantic::SemanticFunction> {
+        let spec = format!("{leaf}__spec_");
+        program
+            .functions
+            .iter()
+            .filter(|function| {
+                function.name == leaf
+                    || function.name.contains(&spec)
+                    || function.call_segments.last().map(String::as_str) == Some(leaf)
+                    || function.harvest_segments.last().map(String::as_str) == Some(leaf)
+            })
+            .collect()
+    }
+
+    fn has_key(function: &crate::front::semantic::SemanticFunction, key: &str) -> bool {
+        function.name.contains(key)
+            || function
+                .harvest_segments
+                .iter()
+                .any(|segment| segment.contains(key))
+            || function
+                .call_segments
+                .iter()
+                .any(|segment| segment.contains(key))
+    }
+
+    fn is_rdict(function: &crate::front::semantic::SemanticFunction) -> bool {
+        function
+            .self_ty_root
+            .as_deref()
+            .is_some_and(|root| root.contains("RDict"))
+            || function.module_path.contains("rordereddict")
+    }
+
+    fn assert_index_at_is_signed_getarrayitem(graph: &crate::model::FunctionGraph, label: &str) {
+        let ops = graph_ops(graph);
+        assert!(
+            typed_items_base_call(&ops).is_none(),
+            "{label} must drop typed_items_block_items_base; graph={}",
+            graph.dump()
+        );
+        let signed_reads: Vec<_> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::ArrayRead {
+                        item_ty: ValueType::Int,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            signed_reads.len(),
+            1,
+            "{label} must have one Signed getarrayitem; ops={ops:?} graph={}",
+            graph.dump()
+        );
+    }
+
+    let gets = leaf_named(&program, "get_value_with_hash");
+    let object_key_gets: Vec<_> = gets
+        .iter()
+        .copied()
+        .filter(|function| is_rdict(function) && has_key(function, "ObjectKey"))
+        .collect();
+    let str_gets: Vec<_> = gets
+        .iter()
+        .copied()
+        .filter(|function| is_rdict(function) && has_key(function, "StrLookupKey"))
+        .collect();
+    assert!(
+        !object_key_gets.is_empty(),
+        "get_value_with_hash ObjectKey spec; gets={:?} orig={:?} candidates={:?}",
+        gets.iter()
+            .map(|function| (
+                function.module_path.as_str(),
+                function.name.as_str(),
+                function.self_ty_root.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        program
+            .functions
+            .iter()
+            .filter(
+                |function| function.name.contains("_orig_dict_entries_probe")
+                    || function.name.contains("dict_entries_probe")
+            )
+            .map(|function| (function.name.as_str(), function.module_path.as_str()))
+            .collect::<Vec<_>>(),
+        candidates(&program)
+    );
+    assert!(
+        !str_gets.is_empty(),
+        "get_value_with_hash StrLookupKey spec; gets={:?} candidates={:?}",
+        gets.iter()
+            .map(|function| (
+                function.module_path.as_str(),
+                function.name.as_str(),
+                function.self_ty_root.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        candidates(&program)
+    );
+
+    let index_ats = leaf_named(&program, "index_at");
+    let index_ats: Vec<_> = index_ats
+        .into_iter()
+        .filter(|function| is_rdict(function))
+        .collect();
+    assert!(
+        !index_ats.is_empty(),
+        "index_at graphs; candidates={:?}",
+        candidates(&program)
+    );
+    let keyed_index_ats: Vec<_> = index_ats
+        .iter()
+        .copied()
+        .filter(|function| has_key(function, "ObjectKey") || has_key(function, "StrLookupKey"))
+        .collect();
+    let index_ats_to_check = if keyed_index_ats.is_empty() {
+        index_ats
+    } else {
+        keyed_index_ats
+    };
+    for function in &index_ats_to_check {
+        assert_index_at_is_signed_getarrayitem(
+            function.graph(),
+            &format!("{}::{}", function.module_path, function.name),
+        );
+    }
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let registry = CallRegistry::new(bk);
+    for function in object_key_gets
+        .iter()
+        .copied()
+        .chain(str_gets.iter().copied())
+        .chain(index_ats_to_check.iter().copied())
+    {
+        if let Err(err) = function_graph_to_flowspace(function.graph(), &registry) {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("typed_items_block_items_base"),
+                "{}::{} two-phase annotate: {msg}; graph={}",
+                function.module_path,
+                function.name,
+                function.graph().dump()
+            );
+        }
+    }
+}
+
+/// Five-crate two-phase of `ll_dyn_meta_slot_store`: `i64 as usize` is
+/// `cast_int_to_uint` of arg 1 before `raw_write_ptr`
+/// (`rint.py` `IntegerRepr.convert_from_to`). `ll_slice_len_slot_store`
+/// has no signedness cast.
+#[test]
+#[ignore]
+fn ll_dyn_meta_slot_store_five_crate_cast_int_to_uint_before_raw_write() {
+    use std::collections::HashSet;
+    use std::rc::Rc;
+
+    use crate::model::{CallTarget, OpKind};
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::cutover::{
+        DualGateOutcome, dual_gate_outcome_from_cache, populate_call_registry_from_call_graphs,
+        run_two_phase_prepass,
+    };
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &[],
+        &[
+            "ll_dyn_meta_slot_store",
+            "ll_slice_len_slot_store",
+            "raw_write_ptr",
+        ],
+    )
+    .expect("build five-crate slot-store graphs");
+
+    fn named<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+        leaf: &str,
+    ) -> &'a crate::front::semantic::SemanticFunction {
+        program
+            .functions
+            .iter()
+            .find(|function| {
+                function.name == leaf
+                    || function.call_segments.last().map(String::as_str) == Some(leaf)
+                    || function.harvest_segments.last().map(String::as_str) == Some(leaf)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{leaf} in five-crate program; candidates={:?}",
+                    program
+                        .functions
+                        .iter()
+                        .map(|function| (
+                            &function.module_path,
+                            &function.name,
+                            &function.call_segments
+                        ))
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn input_named(
+        graph: &crate::model::FunctionGraph,
+        name: &str,
+    ) -> crate::flowspace::model::Variable {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Input { name: n, .. } if n == name => op.result.clone(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Input {name}; graph={}", graph.dump()))
+    }
+
+    fn path_of(function: &crate::front::semantic::SemanticFunction) -> crate::parse::CallPath {
+        let segments = if !function.call_segments.is_empty() {
+            function.call_segments.clone()
+        } else if !function.harvest_segments.is_empty() {
+            function.harvest_segments.clone()
+        } else if function.module_path.is_empty() {
+            vec![function.name.clone()]
+        } else {
+            function
+                .module_path
+                .split("::")
+                .map(str::to_string)
+                .chain(std::iter::once(function.name.clone()))
+                .collect()
+        };
+        crate::parse::CallPath::from_segments(segments)
+    }
+
+    let dyn_store = named(&program, "ll_dyn_meta_slot_store");
+    let slice_store = named(&program, "ll_slice_len_slot_store");
+    let dyn_graph = dyn_store.graph();
+    let slice_graph = slice_store.graph();
+    let meta = input_named(dyn_graph, "meta");
+    let mut saw_cast_of_meta = false;
+    let mut raw_write_uses_cast = false;
+    for op in graph_ops(dyn_graph) {
+        match &op.kind {
+            OpKind::UnaryOp {
+                op: name,
+                operand,
+                result_ty,
+            } if name == "cast_int_to_uint" && operand == &meta => {
+                assert_eq!(
+                    *result_ty,
+                    crate::model::ValueType::Unsigned,
+                    "cast_int_to_uint of meta is Unsigned; graph={}",
+                    dyn_graph.dump()
+                );
+                saw_cast_of_meta = true;
+                if let Some(result) = op.result.as_ref() {
+                    raw_write_uses_cast =
+                        graph_ops(dyn_graph).iter().any(|call| match &call.kind {
+                            OpKind::Call {
+                                target: CallTarget::FunctionPath { segments, .. },
+                                args,
+                                ..
+                            } if segments.last().map(String::as_str) == Some("raw_write_ptr") => {
+                                args.get(1).and_then(|arg| arg.as_variable()) == Some(result)
+                            }
+                            _ => false,
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_cast_of_meta,
+        "ll_dyn_meta_slot_store must cast_int_to_uint arg 1; graph={}",
+        dyn_graph.dump()
+    );
+    assert!(
+        raw_write_uses_cast,
+        "cast_int_to_uint of meta must feed raw_write_ptr; graph={}",
+        dyn_graph.dump()
+    );
+    assert!(
+        !graph_has_unary_op(slice_graph, "cast_int_to_uint")
+            && !graph_has_unary_op(slice_graph, "cast_uint_to_int"),
+        "ll_slice_len_slot_store has no signedness cast; graph={}",
+        slice_graph.dump()
+    );
+
+    let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+    ann.bookkeeper
+        .set_struct_fields(Rc::new(program.struct_fields.clone()));
+    let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+    let mut graphs = crate::codewriter::call::GraphStore::default();
+    let mut subjects = HashSet::new();
+    for function in [dyn_store, slice_store] {
+        let path = path_of(function);
+        graphs.insert(path.clone(), function.graph().clone());
+        if !function.harvest_segments.is_empty() {
+            let harvest = crate::parse::CallPath::from_segments(function.harvest_segments.clone());
+            if harvest != path {
+                graphs.insert(harvest, function.graph().clone());
+            }
+        }
+        subjects.insert(path);
+    }
+    if let Some(raw_write) = program.functions.iter().find(|function| {
+        function.name == "raw_write_ptr"
+            || function.call_segments.last().map(String::as_str) == Some("raw_write_ptr")
+    }) {
+        graphs.insert(path_of(raw_write), raw_write.graph().clone());
+    }
+    populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+        .expect("populate slot-store graphs");
+    run_two_phase_prepass(&registry, &subjects, &graphs, &[]);
+    let dyn_path = path_of(dyn_store);
+    let outcome = dual_gate_outcome_from_cache(dyn_graph, &registry, &graphs, &dyn_path)
+        .expect("publish reads the cache");
+    assert!(
+        matches!(outcome, DualGateOutcome::Match { .. }),
+        "ll_dyn_meta_slot_store two-phase must Match, got {outcome:?}"
+    );
+    let slice_path = path_of(slice_store);
+    let slice_outcome = dual_gate_outcome_from_cache(slice_graph, &registry, &graphs, &slice_path)
+        .expect("publish reads the cache");
+    assert!(
+        matches!(slice_outcome, DualGateOutcome::Match { .. }),
+        "ll_slice_len_slot_store two-phase must Match, got {slice_outcome:?}"
+    );
+}
+
 /// A genuine `&str` formal is already rstr `STR` (`ValueType::Str`, no
 /// class_root). Dest-Str restore is `Ref → Str` only; casting that
 /// formal onto an rstr layout (`*const Utf8Str`) aliases the existing
@@ -16464,11 +17350,12 @@ fn ptr_add_of_i64_scales_count_then_direct_ptradd() {
     );
 }
 
-/// Generic `repr(C)` `Entry` whose TypeDecl layout is OffsetOf, plus a
-/// concrete 8-byte pointer-shaped `ObjectKey` (`json_ty_byte_size` /
-/// `instantiated_field_size_align`).
+/// Generic `repr(C)` `Entry` whose TypeDecl layout is OffsetOf and whose
+/// `key` field is `TypeVar Bound[0,0]`, plus a concrete 8-byte
+/// pointer-shaped `ObjectKey` and a 16-byte `WideKey`
+/// (`json_ty_byte_size` / `instantiated_field_size_align`).
 fn generic_repr_c_entry_type_decls() -> Vec<serde_json::Value> {
-    let key_ty = interior_adt(1);
+    let key_ty = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let thin_ptr = serde_json::json!({"RawPtr": [{"Tuple": []}, "Mut"]});
     let hash_ty = scalar_ty("U64");
@@ -16501,7 +17388,15 @@ fn generic_repr_c_entry_type_decls() -> Vec<serde_json::Value> {
         &[0],
         false,
     );
-    vec![entry, key]
+    let wide_key = interior_c_struct(
+        2,
+        &["fixture", "WideKey"],
+        &[("lo", scalar_ty("U64")), ("hi", scalar_ty("U64"))],
+        16,
+        &[0, 8],
+        false,
+    );
+    vec![entry, key, wide_key]
 }
 
 fn generic_repr_c_entry_adt_node() -> serde_json::Value {
@@ -16510,11 +17405,26 @@ fn generic_repr_c_entry_adt_node() -> serde_json::Value {
     })
 }
 
+fn generic_repr_c_entry_wide_adt_node() -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {"id": 0, "generics": {"types": [{"Adt": {"id": 2}}]}}
+    })
+}
+
 #[test]
 fn json_ty_byte_size_generic_repr_c_entry_after_subst() {
     let llbc = llbc_with_types("fixture", generic_repr_c_entry_type_decls(), vec![]);
     let node = generic_repr_c_entry_adt_node();
     assert_eq!(super::json_ty_byte_size(&node, &llbc), Some(32));
+    let wide_node = generic_repr_c_entry_wide_adt_node();
+    let wide_layout = super::instantiated_field_size_align(&llbc, &wide_node, &[], &[], 0);
+    assert_eq!(
+        super::json_ty_byte_size(&wide_node, &llbc),
+        wide_layout.map(|(size, _)| size as i64)
+    );
+    if crate::layout::target_word_size() == 8 {
+        assert_eq!(wide_layout.map(|(size, _)| size), Some(40));
+    }
 }
 
 #[test]
@@ -23474,6 +24384,7 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
         None,
         None,
         crate::codewriter::call::StructLayoutTable::default(),
+        &[],
     );
     state.note_loaded_crate_bodies(llbc);
     let span = serde_json::json!({"data": {
@@ -23932,6 +24843,7 @@ fn harvested_entry_objectptr_integer_const_field_write_is_unsupported() {
         None,
         None,
         crate::codewriter::call::StructLayoutTable::default(),
+        &[],
     );
     state.note_loaded_crate_bodies(&llbc);
     let functions =
@@ -24326,6 +25238,14 @@ pub(in crate::front::mir) fn i8_ty() -> serde_json::Value {
 
 pub(in crate::front::mir) fn u32_ty() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}})
+}
+
+pub(in crate::front::mir) fn u64_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}})
+}
+
+pub(in crate::front::mir) fn i32_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I32"}}})
 }
 
 pub(in crate::front::mir) fn usize_ty() -> serde_json::Value {
@@ -25460,6 +26380,144 @@ pub(in crate::front::mir) fn as_usize_cast_fixture(
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
+}
+
+fn scalar_int_cast_fixture(
+    name: &str,
+    src_ty: serde_json::Value,
+    dest_ty: serde_json::Value,
+) -> Llbc {
+    let span = span_json();
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", name], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [src_ty.clone()],
+            "output": dest_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": dest_ty.clone()},
+                {"index": 1, "name": "value", "span": span, "ty": src_ty.clone()}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(0, &dest_ty),
+                        {"UnaryOp": [
+                            {"Cast": dest_ty.clone()},
+                            {"Read": place(1, &src_ty)}
+                        ]}
+                    ]}
+                }],
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [caller],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("scalar-int-cast fixture Llbc parses")
+}
+
+fn graph_has_unary_op(graph: &crate::model::FunctionGraph, name: &str) -> bool {
+    use crate::model::OpKind;
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == name))
+}
+
+/// `i64 as usize` is `rint.py` `IntegerRepr.convert_from_to`
+/// `cast_int_to_uint`. `usize as i64` is `cast_uint_to_int`.
+/// `u32 as u64` / `i32 as i64` keep the widening alias.
+#[test]
+fn scalar_same_width_signedness_cast_emits_convert_from_to_ops() {
+    use crate::model::{CallTarget, OpKind};
+
+    let has_rarithmetic = |graph: &crate::model::FunctionGraph, leaf: &str| {
+        graph_ops(graph).iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some(leaf)
+            )
+        })
+    };
+
+    if crate::layout::target_word_size() == 8 {
+        let i64_as_usize = crate::test_support::lower_function(
+            &scalar_int_cast_fixture("i64_as_usize", i64_ty(), usize_ty()),
+            "i64_as_usize",
+        )
+        .expect("lower i64 as usize");
+        assert!(
+            graph_has_unary_op(&i64_as_usize, "cast_int_to_uint"),
+            "i64 as usize must emit cast_int_to_uint; graph={}",
+            i64_as_usize.dump()
+        );
+        assert!(
+            !has_rarithmetic(&i64_as_usize, "r_uint"),
+            "i64 as usize must not residualize r_uint; graph={}",
+            i64_as_usize.dump()
+        );
+
+        let usize_as_i64 = crate::test_support::lower_function(
+            &scalar_int_cast_fixture("usize_as_i64", usize_ty(), i64_ty()),
+            "usize_as_i64",
+        )
+        .expect("lower usize as i64");
+        assert!(
+            graph_has_unary_op(&usize_as_i64, "cast_uint_to_int"),
+            "usize as i64 must emit cast_uint_to_int; graph={}",
+            usize_as_i64.dump()
+        );
+        assert!(
+            !has_rarithmetic(&usize_as_i64, "intmask"),
+            "usize as i64 must not residualize intmask; graph={}",
+            usize_as_i64.dump()
+        );
+    }
+
+    let u32_as_u64 = crate::test_support::lower_function(
+        &scalar_int_cast_fixture("u32_as_u64", u32_ty(), u64_ty()),
+        "u32_as_u64",
+    )
+    .expect("lower u32 as u64");
+    assert!(
+        !graph_has_unary_op(&u32_as_u64, "cast_int_to_uint")
+            && !graph_has_unary_op(&u32_as_u64, "cast_uint_to_int"),
+        "u32 as u64 keeps the widening alias; graph={}",
+        u32_as_u64.dump()
+    );
+
+    let i32_as_i64 = crate::test_support::lower_function(
+        &scalar_int_cast_fixture("i32_as_i64", i32_ty(), i64_ty()),
+        "i32_as_i64",
+    )
+    .expect("lower i32 as i64");
+    assert!(
+        !graph_has_unary_op(&i32_as_i64, "cast_int_to_uint")
+            && !graph_has_unary_op(&i32_as_i64, "cast_uint_to_int"),
+        "i32 as i64 keeps the widening alias; graph={}",
+        i32_as_i64.dump()
+    );
 }
 
 fn path_call_leaves(
@@ -48658,6 +49716,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         None,
         Some(&function_filter),
         crate::codewriter::call::StructLayoutTable::default(),
+        &[],
     );
     let jitdriver_receiver_roots =
         crate::codewriter::jtransform::default_jitdriver_receiver_roots();
@@ -65071,6 +66130,180 @@ fn interior_field_entries_item_ptr_reuses_header_arg() {
     );
 }
 
+/// Returning `_0` from `entries_item_ptr` is a use of the item pointer.
+/// The producer stays; erasing it would return the header.
+#[test]
+fn interior_field_entries_item_ptr_kept_when_return_place_is_producer() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let entry = interior_adt(0);
+    let entry_ptr_ty = interior_raw_mut(entry.clone());
+    let header_ty =
+        interior_raw_mut(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}}));
+    let entry_decl = interior_struct(
+        0,
+        &["fixture", "Entry"],
+        &[("pad", i64_ty.clone()), ("value", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "return_entries_item",
+        2,
+        vec![header_ty.clone(), usize_ty.clone()],
+        entry_ptr_ty.clone(),
+        vec![
+            interior_local(0, None, &entry_ptr_ty),
+            interior_local(1, Some("header"), &header_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &entry_ptr_ty),
+            interior_local(4, Some("value"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &header_ty))],
+                    interior_place(0, &entry_ptr_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(0, &entry_ptr_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &entry_ptr_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &i64_ty),
+                    interior_use(interior_field(3, &entry_ptr_ty, &entry, &i64_ty, 1)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let items = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict_entries", "entries_item_ptr"],
+        vec![header_ty.clone()],
+        entry_ptr_ty.clone(),
+    );
+    let add = interior_opaque(
+        2,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr_ty.clone(), usize_ty],
+        entry_ptr_ty,
+    );
+    let llbc = llbc_with_types("fixture", vec![entry_decl], vec![caller, items, add]);
+    let graph = lower_interior(&llbc, "return_entries_item");
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "entries_item_ptr"),
+        "returning _0 must keep entries_item_ptr; ops={ops:?}"
+    );
+}
+
+/// Dest is `_4`, used only by `add` and `(*q).field`. The producer is
+/// still erased (`rewrite_op_getinteriorfield`).
+#[test]
+fn interior_field_entries_item_ptr_erased_when_producer_is_not_return_place() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let entry = interior_adt(0);
+    let entry_ptr_ty = interior_raw_mut(entry.clone());
+    let header_ty =
+        interior_raw_mut(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}}));
+    let entry_decl = interior_struct(
+        0,
+        &["fixture", "Entry"],
+        &[("pad", i64_ty.clone()), ("value", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "read_entries_item_dest4",
+        2,
+        vec![header_ty.clone(), usize_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("header"), &header_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &entry_ptr_ty),
+            interior_local(4, Some("item"), &entry_ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &header_ty))],
+                    interior_place(4, &entry_ptr_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(4, &entry_ptr_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &entry_ptr_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_field(3, &entry_ptr_ty, &entry, &i64_ty, 1)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let items = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict_entries", "entries_item_ptr"],
+        vec![header_ty.clone()],
+        entry_ptr_ty.clone(),
+    );
+    let add = interior_opaque(
+        2,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr_ty.clone(), usize_ty],
+        entry_ptr_ty,
+    );
+    let llbc = llbc_with_types("fixture", vec![entry_decl], vec![caller, items, add]);
+    let graph = lower_interior(&llbc, "read_entries_item_dest4");
+    let ops = graph_ops(&graph);
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "entries_item_ptr"),
+        "address-only entries_item_ptr must disappear; ops={ops:?}"
+    );
+}
+
 /// `e = &*entries_item_ptr(h).add(i); e.f_valid; &e.key` is
 /// `getinteriorfield` of the array (`rordereddict.py` `LiveIter` /
 /// `rptr.py` `InteriorPtrRepr.rtype_getattr`). The whole-entry reborrow
@@ -65983,6 +67216,7 @@ fn deref_of_a_struct_item_ptradd_is_getitem_zero() {
         None,
         None,
         layouts.clone(),
+        &[],
     );
     register_gcarray_item_entry_layouts(&layouts, state.struct_fields(), 32);
     match crate::front::mir::ptradd_item_lltype(
@@ -70799,6 +72033,7 @@ fn rordereddict_entry_at_real_rdict_i64_is_ptr_struct() {
             module_filter.as_ref(),
             Some(&function_filter),
             layouts.clone(),
+            &[],
         );
         register_gcarray_item_entry_layouts(&layouts, state.struct_fields(), 32);
         let jitdriver_receiver_roots =
@@ -71386,6 +72621,198 @@ fn typed_items_block_items_base_on_a_gcarray_is_the_operand() {
     assert!(
         link_carries(&graph, input),
         "the GcArray operand itself must flow onward; graph={}",
+        graph.dump()
+    );
+}
+
+/// `*(typed_items_block_items_base(block) as *const i64).add(i) as u32`
+/// is `getarrayitem_gc` of `GcArray(Signed)` with `intmask(i)`
+/// (`rordereddict.py` `ll_dict_lookup` `indexes[intmask(i)]`;
+/// `rptr.py` `pairtype(PtrRepr, IntegerRepr).rtype_getitem`).
+#[test]
+fn typed_items_block_ptr_add_load_is_getarrayitem() {
+    use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
+
+    let usize_ty = interior_usize();
+    let i64_ty = interior_i64();
+    let u32_ty = interior_u32();
+    let u8_ptr = interior_raw_mut(interior_u8());
+    let i64_ptr = interior_raw_const(interior_i64());
+    let items = interior_array_zero(interior_u64());
+    let block = interior_struct(
+        0,
+        &["lltypesystem", "rlist", "TypedItemsBlock"],
+        &[("capacity", usize_ty.clone()), ("items", items)],
+        8,
+        &[0, 8],
+        false,
+    );
+    let block_ptr = interior_raw_mut(interior_adt(0));
+    let caller = interior_caller(
+        "index_at",
+        2,
+        vec![block_ptr.clone(), usize_ty.clone()],
+        u32_ty.clone(),
+        vec![
+            interior_local(0, None, &u32_ty),
+            interior_local(1, Some("block"), &block_ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("tmp"), &u8_ptr),
+            interior_local(4, Some("p"), &i64_ptr),
+            interior_local(5, Some("q"), &i64_ptr),
+            interior_local(6, Some("loaded"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &block_ptr))],
+                    interior_place(3, &u8_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &i64_ptr),
+                    serde_json::json!({
+                        "Cast": [
+                            "RawPtr",
+                            interior_copy(interior_place(3, &u8_ptr)),
+                            i64_ptr.clone()
+                        ]
+                    }),
+                )],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(4, &i64_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(5, &i64_ptr),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(6, &i64_ty),
+                        interior_use(interior_deref(5, &i64_ptr, &i64_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &u32_ty),
+                        serde_json::json!({
+                            "UnaryOp": [
+                                {"Cast": u32_ty.clone()},
+                                interior_copy(interior_place(6, &i64_ty))
+                            ]
+                        }),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let accessor = interior_opaque(
+        1,
+        &[
+            "majit_rlib",
+            "lltypesystem",
+            "rlist",
+            "typed_items_block_items_base",
+        ],
+        vec![block_ptr],
+        u8_ptr,
+    );
+    let add = interior_opaque(
+        2,
+        &["core", "ptr", "const_ptr", "<Impl>", "add"],
+        vec![i64_ptr.clone(), usize_ty],
+        i64_ptr,
+    );
+    let llbc = llbc_with_declared_gc("fixture", vec![block], vec![caller, accessor, add], &[0]);
+    let graph = lower_interior(&llbc, "index_at");
+    let ops = graph_ops(&graph);
+    assert!(
+        typed_items_base_call(&ops).is_none(),
+        "typed_items_block_items_base must be dropped; ops={ops:?} graph={}",
+        graph.dump()
+    );
+    let signed_reads: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::ArrayRead {
+                item_ty: ValueType::Int,
+                index,
+                ..
+            } => Some((op.result.as_ref(), index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        signed_reads.len(),
+        1,
+        "one Signed getarrayitem; ops={ops:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        graph_has_intmask(&graph),
+        "usize index is intmask before getarrayitem; graph={}",
+        graph.dump()
+    );
+    let intmask_result = ops.iter().find_map(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.as_slice() == ["rpython", "rlib", "rarithmetic", "intmask"] => {
+            op.result.clone()
+        }
+        _ => None,
+    });
+    assert_eq!(
+        signed_reads[0].1,
+        intmask_result.as_ref().expect("intmask result"),
+        "ArrayRead index is the intmask result; ops={ops:?}"
+    );
+    let loaded = signed_reads[0].0.expect("ArrayRead result");
+    let has_r_uint = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.as_slice() == ["rpython", "rlib", "rarithmetic", "r_uint"]
+        )
+    });
+    let has_u32_mask = ops.iter().any(|op| {
+        matches!(&op.kind, OpKind::ConstUInt(0xffff_ffff))
+            || matches!(&op.kind, OpKind::BinOp { op, .. } if op == "and")
+    });
+    assert!(
+        has_r_uint && has_u32_mask,
+        "as u32 after getarrayitem stays r_uint then a u32 mask; ops={ops:?} graph={}",
+        graph.dump()
+    );
+    let ret = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .exits
+                .iter()
+                .find(|link| link.target == graph.returnblock)
+                .and_then(|link| link.args.first())
+                .and_then(LinkArg::as_variable)
+        })
+        .expect("index_at returns the narrowed word");
+    assert_ne!(
+        ret,
+        loaded,
+        "return is the u32 narrowing, not the Signed load; graph={}",
         graph.dump()
     );
 }

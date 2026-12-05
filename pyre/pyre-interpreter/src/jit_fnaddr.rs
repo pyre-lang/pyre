@@ -857,7 +857,13 @@ pub mod word_publish {
     pub trait WordAbi {
         type Reg: Copy;
         const IS_WORD: bool;
-        fn from_reg(reg: Self::Reg) -> Self;
+        /// Rebuild `Self` from a residual register.
+        ///
+        /// # Safety
+        /// `reg` must be a valid residual value of `Self`. For `&T` / `&mut T`,
+        /// `reg` must be a valid, aligned pointer to `T` for `'a`; `&mut`
+        /// additionally requires exclusive access.
+        unsafe fn from_reg(reg: Self::Reg) -> Self;
         fn into_reg(self) -> Self::Reg;
     }
 
@@ -866,7 +872,9 @@ pub mod word_publish {
             impl WordAbi for $t {
                 type Reg = i64;
                 const IS_WORD: bool = false;
-                fn from_reg(reg: i64) -> Self { reg as $t }
+                /// # Safety
+                /// Any `i64` bit pattern truncates to this integer type.
+                unsafe fn from_reg(reg: i64) -> Self { reg as $t }
                 fn into_reg(self) -> i64 { self as i64 }
             }
         )*};
@@ -876,7 +884,9 @@ pub mod word_publish {
     impl WordAbi for i64 {
         type Reg = i64;
         const IS_WORD: bool = true;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             reg
         }
         fn into_reg(self) -> i64 {
@@ -886,7 +896,9 @@ pub mod word_publish {
     impl WordAbi for u64 {
         type Reg = i64;
         const IS_WORD: bool = true;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             reg as u64
         }
         fn into_reg(self) -> i64 {
@@ -896,7 +908,9 @@ pub mod word_publish {
     impl WordAbi for bool {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             reg != 0
         }
         fn into_reg(self) -> i64 {
@@ -906,7 +920,9 @@ pub mod word_publish {
     impl WordAbi for char {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             // A residual `char` word that is not a Unicode scalar can only
             // come from a miscompiled call: `lltype.cast_primitive` uses
             // `unichr` (`_to_primitive[UniChar]`) and `rint.rtype_unichr`
@@ -923,7 +939,9 @@ pub mod word_publish {
     impl WordAbi for f64 {
         type Reg = f64;
         const IS_WORD: bool = true;
-        fn from_reg(reg: f64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: f64) -> Self {
             reg
         }
         fn into_reg(self) -> f64 {
@@ -933,7 +951,9 @@ pub mod word_publish {
     impl WordAbi for f32 {
         type Reg = f32;
         const IS_WORD: bool = true;
-        fn from_reg(reg: f32) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: f32) -> Self {
             reg
         }
         fn into_reg(self) -> f32 {
@@ -943,13 +963,17 @@ pub mod word_publish {
     impl WordAbi for () {
         type Reg = ();
         const IS_WORD: bool = true;
-        fn from_reg(_: ()) {}
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(_: ()) {}
         fn into_reg(self) {}
     }
     impl<T> WordAbi for *const T {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             reg as usize as *const T
         }
         fn into_reg(self) -> i64 {
@@ -959,7 +983,9 @@ pub mod word_publish {
     impl<T> WordAbi for *mut T {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             reg as usize as *mut T
         }
         fn into_reg(self) -> i64 {
@@ -969,7 +995,9 @@ pub mod word_publish {
     impl<'a, T> WordAbi for &'a T {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// `reg` must be a valid, aligned pointer to `T` for `'a`.
+        unsafe fn from_reg(reg: i64) -> Self {
             unsafe { &*(reg as usize as *const T) }
         }
         fn into_reg(self) -> i64 {
@@ -979,7 +1007,10 @@ pub mod word_publish {
     impl<'a, T> WordAbi for &'a mut T {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// `reg` must be a valid, aligned pointer to `T` for `'a`, and the
+        /// caller must hold exclusive access for `'a`.
+        unsafe fn from_reg(reg: i64) -> Self {
             unsafe { &mut *(reg as usize as *mut T) }
         }
         fn into_reg(self) -> i64 {
@@ -989,7 +1020,9 @@ pub mod word_publish {
     impl WordAbi for rustpython_compiler_core::bytecode::OpArg {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             crate::pyopcode::oparg_from_u32(reg as u32)
         }
         fn into_reg(self) -> i64 {
@@ -1001,7 +1034,9 @@ pub mod word_publish {
     {
         type Reg = ();
         const IS_WORD: bool = true;
-        fn from_reg(_: ()) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(_: ()) -> Self {
             unsafe { zeroed() }
         }
         fn into_reg(self) {}
@@ -1009,7 +1044,9 @@ pub mod word_publish {
     impl WordAbi for crate::objspace::descroperation::BinopDunder {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             super::binop_dunder_arg(reg)
         }
         fn into_reg(self) -> i64 {
@@ -1019,7 +1056,9 @@ pub mod word_publish {
     impl WordAbi for crate::objspace::descroperation::UnaryDunder {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             super::unary_dunder_arg(reg)
         }
         fn into_reg(self) -> i64 {
@@ -1029,7 +1068,9 @@ pub mod word_publish {
     impl WordAbi for crate::objspace::descroperation::SeqBase {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             super::seq_base_arg(reg)
         }
         fn into_reg(self) -> i64 {
@@ -1039,7 +1080,9 @@ pub mod word_publish {
     impl WordAbi for crate::objspace::descroperation::RepeatDunder {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             super::repeat_dunder_arg(reg)
         }
         fn into_reg(self) -> i64 {
@@ -1049,7 +1092,9 @@ pub mod word_publish {
     impl WordAbi for pyre_object::identitydict::IdentityKey {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             Self(reg as usize as pyre_object::PyObjectRef)
         }
         fn into_reg(self) -> i64 {
@@ -1059,7 +1104,9 @@ pub mod word_publish {
     impl WordAbi for pyre_object::dictmultiobject::BytesKey {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             Self(reg as usize as *mut pyre_object::bytesobject::BytesBlock)
         }
         fn into_reg(self) -> i64 {
@@ -1069,7 +1116,9 @@ pub mod word_publish {
     impl WordAbi for pyre_object::celldict::StrKey {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             Self(reg as usize as *mut pyre_object::unicodeobject::Utf8Str)
         }
         fn into_reg(self) -> i64 {
@@ -1079,7 +1128,9 @@ pub mod word_publish {
     impl WordAbi for crate::PyError {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             crate::PyError::from_raw(reg as usize as pyre_object::PyObjectRef)
         }
         fn into_reg(self) -> i64 {
@@ -1092,7 +1143,9 @@ pub mod word_publish {
     impl WordAbi for pyre_object::gc_roots::RootScope {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
             unsafe { std::mem::transmute::<usize, Self>(reg as usize) }
         }
         fn into_reg(self) -> i64 {
@@ -1112,7 +1165,7 @@ pub mod word_publish {
             {
                 debug_assert_eq!(size_of::<F>(), 0);
                 let f: F = unsafe { zeroed() };
-                R::into_reg(f($($A::from_reg($a)),*))
+                R::into_reg(f($(unsafe { $A::from_reg($a) }),*))
             }
 
             pub fn $rust<F, $($A,)* R>(item: F, proof: fn($($A),*) -> R) -> *const ()

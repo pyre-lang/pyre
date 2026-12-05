@@ -85,6 +85,17 @@ fn concrete_store_value_operand<Sym: WalkSym>(
         })
 }
 
+/// `setinteriorfield`'s type code: 0 = ref, 1 = int, 2 = float.
+#[derive(Clone, Copy)]
+struct InteriorFieldAccess {
+    items_base: usize,
+    field_offset: usize,
+    field_size: usize,
+    item_size: usize,
+    field_type: u8,
+    signed: bool,
+}
+
 /// The word a walked store fills, as the executor names it.
 #[derive(Clone, Copy)]
 enum WalkedGcStore<'a> {
@@ -92,14 +103,18 @@ enum WalkedGcStore<'a> {
     Field(&'a DescrRef),
     /// `do_setarrayitem_gc(cpu, _, arraybox, indexbox, itembox, arraydescr)`.
     ArrayItem(&'a DescrRef, i64),
+    /// `bh_setinteriorfield_gc_*` (`llmodel.py`) / `setinteriorfield`.
+    InteriorField(&'a InteriorFieldAccess, i64),
 }
 
 /// The executing half of `execute_and_record` (`pyjitpl.py`) for a
-/// `SETFIELD_GC` / `SETARRAYITEM_GC` into an object this walk did not
-/// allocate: `executor.execute` -> `cpu.bh_setfield_gc_*` /
-/// `bh_setarrayitem_gc_*` performs the store while the op is recorded, so
-/// the heap the rest of the walk executes against — the residual calls it
-/// runs, the fields it reads back — is the one the trace describes.
+/// `SETFIELD_GC` / `SETARRAYITEM_GC` / `SETINTERIORFIELD_GC` into an
+/// object this walk did not allocate: `executor.execute` ->
+/// `cpu.bh_setfield_gc_*` / `bh_setarrayitem_gc_*` /
+/// `bh_setinteriorfield_gc_*` performs the store while the op is
+/// recorded, so the heap the rest of the walk executes against — the
+/// residual calls it runs, the fields it reads back — is the one the
+/// trace describes.
 ///
 /// `obj_ptr + offset` is the `size`-byte word, `before` what
 /// it holds.  The displaced word is journaled ([`fbw_gc_store_journal_push`])
@@ -110,8 +125,8 @@ enum WalkedGcStore<'a> {
 /// [`fbw_mark_unjournaled_effect`] records.
 ///
 /// `store` names the word for `executor.py` `do_setfield_gc` /
-/// `do_setarrayitem_gc`; `offset` / `size` name the same word for the undo
-/// entry.
+/// `do_setarrayitem_gc` and `pyjitpl.py` `execute_setinteriorfield_gc`;
+/// `offset` / `size` name the same word for the undo entry.
 #[allow(clippy::too_many_arguments)]
 fn walker_execute_gc_store<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -157,6 +172,9 @@ fn walker_execute_gc_store<Sym: WalkSym>(
         WalkedGcStore::ArrayItem(descr, index) => {
             ctx.trace_ctx.array_store(obj_ptr, index, descr, value)
         }
+        WalkedGcStore::InteriorField(access, index) => {
+            execute_interior_store(obj_ptr, index, access, value)
+        }
     };
     if stored {
         ctx.trace_ctx.set_cut_observer(fbw_gc_store_journal_cut);
@@ -182,6 +200,44 @@ fn walker_execute_gc_store<Sym: WalkSym>(
         }
         walker_gc_store_not_executed(ctx, pc)
     }
+}
+
+/// `llmodel.py bh_setinteriorfield_gc_{i,r,f}`: write barrier then
+/// `setinteriorfield`. `false` when the slot is out of range or the
+/// value's bank cannot fill `field_size`.
+fn execute_interior_store(
+    array_ptr: i64,
+    index: i64,
+    access: &InteriorFieldAccess,
+    value: majit_ir::Value,
+) -> bool {
+    let bits = match value {
+        majit_ir::Value::Int(n) => n,
+        majit_ir::Value::Ref(r) => r.as_usize() as i64,
+        majit_ir::Value::Float(f) => f.to_bits() as i64,
+        majit_ir::Value::Void => return false,
+    };
+    if interior_field_addr(array_ptr, index, access).is_none() {
+        return false;
+    }
+    let array_raw = array_ptr as usize as *mut u8;
+    if access.field_type == 0 {
+        majit_gc::gc_write_barrier(majit_ir::GcRef(array_ptr as usize));
+    }
+    pyre_object::setinteriorfield(
+        array_raw.cast::<pyre_object::GcTypedArray>(),
+        access.items_base,
+        index as usize,
+        access.field_offset,
+        access.field_size,
+        access.item_size,
+        access.field_type,
+        bits,
+    );
+    if access.field_type == 0 {
+        pyre_object::gc_hook::try_gc_write_barrier(array_raw as pyre_object::gc_hook::GCREF);
+    }
+    true
 }
 
 /// Whether a store into `obj` is visible to the residual a declined subwalk
@@ -872,16 +928,6 @@ pub(crate) fn materialize_cleared_struct_gcarray(
     Some(bytes)
 }
 
-/// `setinteriorfield`'s type code: 0 = ref, 1 = int, 2 = float.
-struct InteriorFieldAccess {
-    items_base: usize,
-    field_offset: usize,
-    field_size: usize,
-    item_size: usize,
-    field_type: u8,
-    signed: bool,
-}
-
 fn interior_field_access(descr: &majit_ir::DescrRef) -> Option<InteriorFieldAccess> {
     let ifd = descr.as_interior_field_descr()?;
     let field = ifd.field_descr();
@@ -1094,26 +1140,12 @@ fn replay_setinteriorfield<Sym: WalkSym>(
     let Some(bits) = concrete_interior_store_bits(code, op, value, value_bank, ctx) else {
         return;
     };
-    if interior_field_addr(array_ptr, index, &access).is_none() {
-        return;
-    }
-    let array_raw = array_ptr as usize as *mut u8;
-    if access.field_type == 0 {
-        majit_gc::gc_write_barrier(majit_ir::GcRef(array_ptr as usize));
-    }
-    pyre_object::setinteriorfield(
-        array_raw.cast::<pyre_object::GcTypedArray>(),
-        access.items_base,
-        index as usize,
-        access.field_offset,
-        access.field_size,
-        access.item_size,
-        access.field_type,
-        bits,
-    );
-    if access.field_type == 0 {
-        pyre_object::gc_hook::try_gc_write_barrier(array_raw as pyre_object::gc_hook::GCREF);
-    }
+    let value = match access.field_type {
+        0 => majit_ir::Value::Ref(majit_ir::GcRef(bits as usize)),
+        2 => majit_ir::Value::Float(f64::from_bits(bits as u64)),
+        _ => majit_ir::Value::Int(bits),
+    };
+    let _ = execute_interior_store(array_ptr, index, &access, value);
 }
 
 /// `getinteriorfield_gc_<i|r|f>/rid>X`.
@@ -1236,6 +1268,13 @@ pub(crate) fn getinteriorfield_gc_via_heapcache<Sym: WalkSym>(
 /// `pyjitpl.py execute_setinteriorfield_gc`: record `SETINTERIORFIELD_GC`
 /// and `heapcache.setarrayitem` keyed by the interior descr. The concrete
 /// store is `setinteriorfield`, not a whole-element array fill.
+///
+/// A store into an array this walk did not allocate journals the
+/// displaced field word (`walker_execute_gc_store` /
+/// `fbw_gc_store_journal_push`) so a declined walk's residual replay
+/// starts from the pre-walk heap. A this-walk allocation uses the same
+/// `fresh` / `saw_allocation` / `store_into_pre_floor_allocation` rule
+/// as [`setarrayitem_gc_via_heapcache`].
 pub(crate) fn setinteriorfield_gc_via_heapcache<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
@@ -1254,6 +1293,42 @@ pub(crate) fn setinteriorfield_gc_via_heapcache<Sym: WalkSym>(
     let descr_index = descr.index();
     let array_ptr = concrete_ref_operand_ptr(code, op, 0, array, ctx);
     let array_pin = array_ptr.and_then(|p| residual_call::owner_root_if_gc(p as usize));
+    let live_array_ptr = array_ptr.map(|p| array_pin.as_ref().map_or(p, |pin| pin.get().0 as i64));
+    // A block the walk allocated is held by nothing outside it, so its
+    // stores need no undo entry.  An allocation made before the enclosing
+    // subwalk's rewind point is visible to the residual call a declined
+    // subwalk hands its region to, so its stores are journaled like a
+    // pre-existing object's.
+    let fresh = (ctx.trace_ctx.heap_cache().saw_allocation(array)
+        || matches!(
+            ctx.trace_ctx.opcode_of(array),
+            Some(OpCode::NewArray | OpCode::NewArrayClear)
+        ))
+        && !store_into_pre_floor_allocation(ctx, array);
+    if fresh {
+        replay_setinteriorfield(
+            code,
+            op,
+            ctx,
+            array,
+            index,
+            value,
+            &descr,
+            value_bank,
+            live_array_ptr,
+        );
+    } else {
+        walker_execute_setinteriorfield_gc(
+            code,
+            op,
+            ctx,
+            value_bank,
+            index,
+            value,
+            &descr,
+            live_array_ptr,
+        )?;
+    }
     ctx.trace_ctx
         .profiler()
         .count_ops(OpCode::SetinteriorfieldGc, majit_metainterp::counters::OPS);
@@ -1266,21 +1341,51 @@ pub(crate) fn setinteriorfield_gc_via_heapcache<Sym: WalkSym>(
         &[array, index, value],
         descr.clone(),
     );
-    let live_array_ptr = array_ptr.map(|p| array_pin.as_ref().map_or(p, |pin| pin.get().0 as i64));
-    replay_setinteriorfield(
-        code,
-        op,
-        ctx,
-        array,
-        index,
-        value,
-        &descr,
-        value_bank,
-        live_array_ptr,
-    );
     ctx.trace_ctx
         .heapcache_setarrayitem(array, index, descr_index, value);
     Ok((DispatchOutcome::Continue, op.next_pc))
+}
+
+/// `execute_setinteriorfield_gc`'s store (`pyjitpl.py`) into an array this
+/// walk did not allocate; [`replay_setinteriorfield`] is the same store
+/// for one it did.
+#[allow(clippy::too_many_arguments)]
+fn walker_execute_setinteriorfield_gc<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    value_bank: char,
+    index: OpRef,
+    value: OpRef,
+    descr: &DescrRef,
+    array_ptr: Option<i64>,
+) -> Result<(), DispatchError> {
+    let Some(access) = interior_field_access(descr) else {
+        return Ok(());
+    };
+    let index_value = known_int_operand(code, op, 1, index, ctx, true);
+    let before = array_ptr
+        .zip(index_value)
+        .and_then(|(ptr, i)| load_interior_value(ptr, i, &access));
+    let offset = match index_value {
+        Some(i) if i >= 0 => (i as usize)
+            .checked_mul(access.item_size)
+            .and_then(|scaled| access.items_base.checked_add(scaled))
+            .and_then(|base| base.checked_add(access.field_offset))
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let value = concrete_store_value_operand(code, op, 2, value_bank, value, ctx);
+    walker_execute_gc_store(
+        ctx,
+        array_ptr,
+        WalkedGcStore::InteriorField(&access, index_value.unwrap_or(0)),
+        offset,
+        access.field_size,
+        before,
+        value,
+        op.pc,
+    )
 }
 
 /// `setfield_gc_<i|r>/<rid|rrd>` handler: read box (r-reg), valuebox

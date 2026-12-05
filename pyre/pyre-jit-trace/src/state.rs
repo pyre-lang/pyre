@@ -4920,7 +4920,10 @@ fn publish_caller_pc_past_inlined_call(
 /// `setup_call` runs before any abort can observe the framestack
 /// (`perform_call`: `newframe` then `setup_call`, nothing in between).
 ///
-/// Returns the owning driver when this is a recursive portal activation.
+/// Returns the owning driver for any portal jitcode: `newframe` pushes the
+/// frame and bumps `portal_call_depth` for every `jitdriver_sd`;
+/// `is_main_jitcode` only gates the `portal_trace_positions` row inside
+/// `newframe`.
 /// A normal exit pairs with [`note_inline_subwalk_end`]. `TraceTooLong` does
 /// not: `popframe` would record `LEAVE_PORTAL_FRAME` after
 /// `SwitchToBlackhole`, and the next trace's `initialize_state_from_start`
@@ -4941,9 +4944,6 @@ pub(crate) fn note_inline_subwalk_start(
     };
     let canonical = crate::jitcode_runtime::get_jitcode_by_index(index)?;
     let meta = driver.meta_interp_mut();
-    if !meta.is_main_jitcode(&canonical) {
-        return None;
-    }
     let jd_no = canonical.jitdriver_sd()?;
     let jitcode = crate::jitcode_runtime::get_runtime_jitcode_by_index(index)?;
     // pyjitpl.py `_opimpl_recursive_call`: `frame.pc = code_cursor` after

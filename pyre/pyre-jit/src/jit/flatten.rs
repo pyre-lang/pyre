@@ -15059,6 +15059,17 @@ mod tests {
                 result,
             } => {
                 assert_eq!(opname, "inline_call_r_v");
+                assert!(
+                    matches!(
+                        &args[0],
+                        Operand::Descr(descr)
+                            if matches!(&**descr, DescrOperand::JitCode(jc)
+                                if jc.name() == inline_call_targets::SET_ADD
+                                    || jc.name().ends_with("set_add_value"))
+                    ),
+                    "set_add inline target, got {:?}",
+                    args[0]
+                );
                 match &args[1] {
                     Operand::ListOfKind(list) => {
                         assert_eq!(list.kind, Kind::Ref);
@@ -15094,7 +15105,13 @@ mod tests {
             } => {
                 assert_eq!(opname, "inline_call_r_v");
                 assert!(
-                    matches!(args[0], Operand::Descr(ref descr) if matches!(&**descr, DescrOperand::JitCode(_))),
+                    matches!(
+                        &args[0],
+                        Operand::Descr(descr)
+                            if matches!(&**descr, DescrOperand::JitCode(jc)
+                                if jc.name() == inline_call_targets::MAP_ADD
+                                    || jc.name().ends_with("map_add_value"))
+                    ),
                     "map_add inline target, got {:?}",
                     args[0]
                 );

@@ -5963,39 +5963,12 @@ fn spelling_is_concrete_instantiation(name: &str) -> bool {
     majit_ir::descr::generic_args_span(name).is_some_and(|s| !s.contains("??"))
 }
 
-/// ARRAY identity hashed into `get_array_descr`. Interned OF is that
-/// identity only when it is a concrete instantiation; otherwise the dump
-/// peel, then `owner_root`, then the interned STRUCT ARRAY (never a
-/// pointer-item interned ARRAY).
-fn interiorfield_array_identity(
-    interned_of_struct: bool,
-    interned_is_inst: bool,
-    interned_atid: Option<String>,
-    dump: &str,
-    dump_is_inst: bool,
-    owner_root: Option<&str>,
-    elem_name: &str,
-) -> String {
-    if interned_is_inst {
-        return interned_atid.unwrap_or_else(|| dump.to_string());
-    }
-    if dump_is_inst {
-        return dump.to_string();
-    }
-    if let Some(root) = owner_root {
-        let compact = root.replace(", ", ",");
-        if spelling_is_concrete_instantiation(&compact) {
-            return format!("GcArray<{compact}>");
-        }
-    }
-    if spelling_is_concrete_instantiation(elem_name) {
-        return format!("GcArray<{}>", elem_name.replace(", ", ","));
-    }
-    if interned_of_struct {
-        interned_atid.unwrap_or_else(|| dump.to_string())
-    } else {
-        dump.to_string()
-    }
+fn compact_type_spelling(s: &str) -> String {
+    s.replace(", ", ",")
+}
+
+fn gcarray_of_elem(elem: &str) -> String {
+    format!("GcArray<{}>", compact_type_spelling(elem))
 }
 
 /// Pointee spelling of an `AtomicPtr<T>`.
@@ -7263,6 +7236,130 @@ impl CallControl {
         Some(self.array_of_field_owner(&raw).unwrap_or(raw))
     }
 
+    /// TypeDecl template: the name is not a concrete inst, and a registered
+    /// name is a `Name<…>` instantiation of it (`get_ll_dict` DICTENTRY vs
+    /// the unspecialized STRUCT).
+    fn is_generic_type_decl_template(&self, name: &str) -> bool {
+        if spelling_is_concrete_instantiation(name) {
+            return false;
+        }
+        let compact = compact_type_spelling(name);
+        let matches_inst = |n: &str| {
+            let n = compact_type_spelling(n);
+            if !spelling_is_concrete_instantiation(&n) {
+                return false;
+            }
+            let inst_template = majit_ir::descr::strip_generic_args(&n);
+            inst_template.as_ref() == compact.as_str()
+                || inst_template.rsplit("::").next() == Some(compact.as_str())
+                || n.starts_with(&format!("{compact}<"))
+        };
+        self.known_struct_names.iter().any(|n| matches_inst(n))
+            || self.struct_fields.fields.keys().any(|n| matches_inst(n))
+    }
+
+    /// Registered spelling of `sid` (`REALARRAY.OF` in
+    /// `get_interiorfield_descr`). Iterates the existing name tables; dual
+    /// published names pick the shorter, then lex-smaller, compact form.
+    fn spelling_for_struct_id(&self, sid: majit_ir::descr::StructId) -> Option<String> {
+        let mut best: Option<String> = None;
+        let consider = |name: &str, best: &mut Option<String>| {
+            if majit_ir::descr::struct_id_for_name(name) != Some(sid) {
+                return;
+            }
+            let compact = compact_type_spelling(name);
+            match best {
+                None => *best = Some(compact),
+                Some(cur)
+                    if compact.len() < cur.len()
+                        || (compact.len() == cur.len() && compact.as_str() < cur.as_str()) =>
+                {
+                    *best = Some(compact);
+                }
+                _ => {}
+            }
+        };
+        for name in self.struct_fields.fields.keys() {
+            consider(name, &mut best);
+        }
+        for name in &self.known_struct_names {
+            consider(name, &mut best);
+        }
+        best
+    }
+
+    /// One ARRAY identity for `get_array_descr` / `get_interiorfield_descr`.
+    /// Interned OF if it is a concrete `get_ll_dict` instantiation; else
+    /// `owner_id` as `REALARRAY.OF` when that instantiation has a layout;
+    /// else compact dump; else `owner_root`; else a non-template interned
+    /// OF. Template-stride identities remain only for unspecialized
+    /// generic `RDict` graphs that have no concrete ARRAY.
+    fn interiorfield_canonical_array_identity(
+        &self,
+        interned_of_struct: Option<&str>,
+        interned_atid: Option<&str>,
+        dump: Option<&str>,
+        owner_id: Option<majit_ir::descr::StructId>,
+        owner_root: Option<&str>,
+    ) -> Option<String> {
+        if interned_of_struct.is_some_and(spelling_is_concrete_instantiation) {
+            return Some(match interned_atid {
+                Some(atid) => compact_type_spelling(atid),
+                None => gcarray_of_elem(interned_of_struct.unwrap()),
+            });
+        }
+        if let Some(sid) = owner_id
+            && self.struct_layout_for_id(sid).is_some()
+            && let Some(spelling) = self.spelling_for_struct_id(sid)
+            && spelling_is_concrete_instantiation(&spelling)
+        {
+            return Some(gcarray_of_elem(&spelling));
+        }
+        if let Some(dump) = dump {
+            let dump_elem = self.dump_array_elem_name(dump);
+            if spelling_is_concrete_instantiation(&dump_elem) {
+                return Some(gcarray_of_elem(&dump_elem));
+            }
+        }
+        if let Some(root) = owner_root {
+            let compact = compact_type_spelling(root);
+            if spelling_is_concrete_instantiation(&compact) {
+                return Some(gcarray_of_elem(&compact));
+            }
+        }
+        if let Some(of) = interned_of_struct
+            && !self.is_generic_type_decl_template(of)
+        {
+            return Some(match interned_atid {
+                Some(atid) => compact_type_spelling(atid),
+                None => gcarray_of_elem(of),
+            });
+        }
+        if let Some(dump) = dump {
+            let dump_elem = self.dump_array_elem_name(dump);
+            if !self.is_generic_type_decl_template(&dump_elem) && self.is_known_struct(&dump_elem) {
+                return Some(gcarray_of_elem(&dump_elem));
+            }
+        }
+        // Unspecialized generic `RDict` graphs (`entry_valid`) have no
+        // concrete ARRAY. Per-(K, V) specialization of those graphs
+        // (`rordereddict.py` `get_ll_dict`) interns one `GcArray(DICTENTRY)`
+        // per pair; these template-stride fallbacks then do not run.
+        if let Some(of) = interned_of_struct {
+            return Some(match interned_atid {
+                Some(atid) => compact_type_spelling(atid),
+                None => gcarray_of_elem(of),
+            });
+        }
+        if let Some(dump) = dump {
+            let dump_elem = self.dump_array_elem_name(dump);
+            if self.is_known_struct(&dump_elem) {
+                return Some(gcarray_of_elem(&dump_elem));
+            }
+        }
+        None
+    }
+
     /// RPython: register actual struct layout from `symbolic.get_field_token()`.
     /// The runtime calls this with layouts from `std::mem::offset_of!()` etc.
     pub fn set_struct_layout(
@@ -7749,8 +7846,9 @@ impl CallControl {
     /// instantiated element when that struct is registered, else the
     /// template (`strip_generic_args`).
     fn dump_array_elem_name(&self, array_str: &str) -> String {
-        let peeled =
-            extract_element_type_from_str(array_str).unwrap_or_else(|| array_str.to_string());
+        let peeled = extract_element_type_from_str(array_str)
+            .unwrap_or_else(|| array_str.to_string())
+            .replace(", ", ",");
         if self.is_known_struct(&peeled) {
             peeled
         } else {
@@ -7831,7 +7929,10 @@ impl CallControl {
             let item_ty = offset_array_item_value_type(&arr.OF);
             let interned_atid = array_type_id_of_lltype(arr);
             let atid = if skip_interned_array_cache {
-                dump_array_type_id.clone().unwrap_or(interned_atid)
+                dump_array_type_id
+                    .as_deref()
+                    .map(compact_type_spelling)
+                    .unwrap_or(interned_atid)
             } else {
                 interned_atid
             };
@@ -8949,9 +9050,6 @@ impl CallControl {
                     }
                     _ => None,
                 });
-        let interned_is_inst = interned_of_struct
-            .as_deref()
-            .is_some_and(spelling_is_concrete_instantiation);
         let array_str = match (array_type_id.as_deref(), array.as_ref()) {
             (Some(s), _) => s,
             (None, Some(arr)) => {
@@ -8968,16 +9066,23 @@ impl CallControl {
             }
             (None, None) => return None,
         };
-        let dump_elem = self.dump_array_elem_name(array_str);
-        let dump_is_inst = spelling_is_concrete_instantiation(&dump_elem.replace(", ", ","));
-        // ARRAY.OF.fieldname — interned OF is the specialized DICTENTRY
-        // (`get_ll_dict`) only when it is a concrete instantiation.
-        // Otherwise peel dump, then `owner_root`.
-        let elem_name = self.array_of_elem_spelling(
+        let interned_array_atid =
+            intern_id.map(|id| array_type_id_of_lltype(&self.interned_array(id)));
+        // `get_array_descr` keys `_cache_array[ARRAY]`;
+        // `get_interiorfield_descr` keys `_cache_interiorfield[(ARRAY, name,
+        // arrayfieldname)]`. One ARRAY object, one identity, computed
+        // before the local cache so hit and miss publish the same
+        // `array_id` (`effectinfo_from_writeanalyze`).
+        let identity = self.interiorfield_canonical_array_identity(
             interned_of_struct.as_deref(),
+            interned_array_atid.as_deref(),
             Some(array_str),
+            owner_id,
             owner_root,
         )?;
+        let array_id = majit_ir::descr::array_identity_hash(&identity);
+        let elem_raw = extract_element_type_from_str(&identity).unwrap_or_else(|| identity.clone());
+        let elem_name = self.array_of_field_owner(&elem_raw).unwrap_or(elem_raw);
         if interned_of_struct.is_none() && !self.is_known_struct(&elem_name) {
             return None;
         }
@@ -8989,9 +9094,9 @@ impl CallControl {
             .or_else(|| owner_root.and_then(majit_ir::descr::struct_id_for_name));
         let of_sid = sid.map(|id| id.as_u64()).unwrap_or(0);
         // Interned ARRAY.OF Struct is `cpu.arraydescrof(ARRAY)` identity.
-        // Key by OF StructId so a template intern does not return an
-        // instantiation's descr, or the reverse (`get_ll_dict` one
-        // DICTENTRYARRAY per (DICTKEY, DICTVALUE)).
+        // Key by the canonical OF StructId so a template intern does not
+        // return an instantiation's descr, or the reverse (`get_ll_dict`
+        // one DICTENTRYARRAY per (DICTKEY, DICTVALUE)).
         if interned_of_struct.is_some()
             && let Some(id) = intern_id
             && let Some(cached) = self
@@ -9001,12 +9106,6 @@ impl CallControl {
                 .cloned()
         {
             cached.set_index(idx);
-            let array_id = cached
-                .as_interior_field_descr()
-                .map(|ifd| ifd.array_descr().cache_key())
-                .unwrap_or_else(|| {
-                    majit_ir::descr::path_hash(&array_type_id_of_lltype(&self.interned_array(id)))
-                });
             let member = majit_ir::effectinfo::DescrSetMember::InteriorField {
                 array_id,
                 name: field_name.to_string(),
@@ -9271,18 +9370,6 @@ impl CallControl {
         } else {
             self.array_items_base(self.array_header_size, Some(&elem_name), item_size)
         };
-        let interned_array_atid =
-            intern_id.map(|id| array_type_id_of_lltype(&self.interned_array(id)));
-        let interned_atid = interiorfield_array_identity(
-            interned_of_struct.is_some(),
-            interned_is_inst,
-            interned_array_atid,
-            array_str,
-            dump_is_inst,
-            owner_root,
-            &elem_name,
-        );
-        let array_id = majit_ir::descr::path_hash(&interned_atid);
         let member = majit_ir::effectinfo::DescrSetMember::InteriorField {
             array_id,
             name: field_name.to_string(),
@@ -13107,6 +13194,18 @@ fn declared_int_result_layout(declared: &str) -> Option<(bool, usize)> {
     })
 }
 
+/// `descr.py get_call_descr` reads class and size from one `FUNC.RESULT`.
+/// `declared_result_argclass` uses `return_type` falling back to
+/// `residual_return_type`; integer width/sign uses the same token.
+fn graph_declared_int_result_layout(graph: &FunctionGraph) -> Option<(bool, usize)> {
+    let declared = graph
+        .return_type
+        .as_deref()
+        .or(graph.residual_return_type.as_deref())?;
+    let effective = crate::front::typestr::transparent_result_ok_type(declared).unwrap_or(declared);
+    declared_int_result_layout(effective)
+}
+
 impl CallControl {
     /// Return the completed `all_jitcodes[]` list in append order. Every
     /// entry must have both a body and a dense final `.index`.
@@ -16018,14 +16117,7 @@ impl CallControl {
                             "operation calling {target}: calling a function with signature {expected_result:?}, but the actual return type is {result_type:?}",
                         );
                     }
-                    declared_result_layout = graph
-                        .return_type
-                        .as_deref()
-                        .map(|declared| {
-                            crate::front::typestr::transparent_result_ok_type(declared)
-                                .unwrap_or(declared)
-                        })
-                        .and_then(declared_int_result_layout);
+                    declared_result_layout = graph_declared_int_result_layout(&graph);
                 }
             }
             CallShape::Indirect(graphs) => {
@@ -16063,14 +16155,7 @@ impl CallControl {
                                  is {result_type:?}",
                         );
                     }
-                    declared_result_layout = witness_graph
-                        .return_type
-                        .as_deref()
-                        .map(|declared| {
-                            crate::front::typestr::transparent_result_ok_type(declared)
-                                .unwrap_or(declared)
-                        })
-                        .and_then(declared_int_result_layout);
+                    declared_result_layout = graph_declared_int_result_layout(&witness_graph);
                 }
             }
         }
@@ -17041,7 +17126,7 @@ impl CallControl {
                 self.rw_interiorfield_key(tag, &arr, field_name, consider, field_is_void),
                 RwOperand::InteriorField {
                     array: Some(arr),
-                    array_type_id: None,
+                    array_type_id: array_type_id.clone(),
                     field_name: field_name.to_string(),
                     len_offset,
                     consider,
@@ -17455,8 +17540,16 @@ fn add_array(
         return;
     }
     indices.push(index);
-    if let Some(arr) = array {
-        descrs.push(cc.arraydescrof_keyed(index, arr, *ir_type, *len_offset));
+    if array.is_some() {
+        let (descr, key) = cc.arraydescrof_concrete(
+            index,
+            array_type_id,
+            array.as_ref(),
+            *ir_type,
+            *len_offset,
+            Some(index),
+        );
+        descrs.push((descr as majit_ir::descr::DescrRef, key));
     } else {
         descrs.push(cc.arraydescrof_keyed_dump(index, array_type_id, *ir_type, *len_offset));
     }
@@ -17489,9 +17582,14 @@ fn add_interiorfield(
     }
     indices.push(index);
     if let Some(arr) = array {
-        if let Some((descr, key)) =
-            cc.interiorfielddescrof_keyed(index, &None, &Some(arr.clone()), field_name, None, None)
-        {
+        if let Some((descr, key)) = cc.interiorfielddescrof_keyed(
+            index,
+            array_type_id,
+            &Some(arr.clone()),
+            field_name,
+            None,
+            None,
+        ) {
             descrs.push((descr, Some(key)));
         }
     } else if let Some((descr, key)) =
@@ -17555,15 +17653,52 @@ pub fn effectinfo_from_writeanalyze(
             continue;
         }
         if let Some(arr) = array {
-            let array_id = cc.intern_array(arr);
-            let index = cc.descr_indices.array_index(array_id);
-            let val = RwKey::array(tag, index, array_id);
+            use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+            let interned_of = match array_of_lltype_identity(&arr.OF) {
+                LowLevelType::Struct(s) => Some(s._name),
+                _ => None,
+            };
+            let interned_atid = array_type_id_of_lltype(arr);
+            let identity = cc.interiorfield_canonical_array_identity(
+                interned_of.as_deref(),
+                Some(&interned_atid),
+                array_type_id.as_deref(),
+                None,
+                None,
+            );
+            let dump_id = identity.clone().or_else(|| array_type_id.clone());
+            // `effectinfo_from_writeanalyze` extraef uses the same ARRAY as
+            // `add_interiorfield`. A TypeDecl-template intern with a
+            // concrete identity is not that ARRAY: hash the identity the
+            // mint used. A template identity is the interned ARRAY object
+            // (`entry_valid`); keep `intern_array` so extraef matches
+            // ArrayItemsOffset.
+            let interned_is_template = interned_of
+                .as_deref()
+                .is_some_and(|of| cc.is_generic_type_decl_template(of));
+            let identity_is_inst = identity.as_deref().is_some_and(|id| {
+                extract_element_type_from_str(id)
+                    .as_deref()
+                    .is_some_and(spelling_is_concrete_instantiation)
+            });
+            let val = if interned_is_template && identity_is_inst {
+                let index = cc.descr_indices.array_index_dump(
+                    value_type_discriminant(&crate::model::ValueType::Ref(None)),
+                    &dump_id,
+                    *len_offset,
+                );
+                RwKey::dump_array(tag, index)
+            } else {
+                let array_id = cc.intern_array(arr);
+                let index = cc.descr_indices.array_index(array_id);
+                RwKey::array(tag, index, array_id)
+            };
             if !effects.contains_key(&val) {
                 extraef.push((
                     val,
                     std::sync::Arc::new(RwOperand::Array {
                         array: Some(arr.clone()),
-                        array_type_id: None,
+                        array_type_id: dump_id,
                         ir_type: majit_ir::value::Type::Ref,
                         len_offset: *len_offset,
                         consider: true,
@@ -28398,6 +28533,13 @@ mod tests {
             &HashSet::new(),
             &std::collections::HashMap::new(),
         );
+        let inst_size = inst_layout.size;
+        let inst_valid = inst_layout
+            .fields
+            .iter()
+            .find(|f| f.name == "f_valid")
+            .unwrap()
+            .offset;
         assert_eq!(
             template_layout
                 .fields
@@ -28407,15 +28549,7 @@ mod tests {
                 .offset,
             8
         );
-        assert_eq!(
-            inst_layout
-                .fields
-                .iter()
-                .find(|field| field.name == "f_valid")
-                .expect("instantiation f_valid")
-                .offset,
-            16
-        );
+        assert_eq!(inst_valid, 16);
         let mut cc = CallControl::new();
         cc.set_known_struct_names(names);
         let mut fields = crate::front::StructFieldRegistry::default();
@@ -28445,8 +28579,12 @@ mod tests {
             .interiorfielddescrof_keyed(1, &Some(atid.clone()), &Some(arr), "f_valid", None, None)
             .expect("interior field descr");
         let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
-        assert_eq!(ifd.field_descr().offset(), 16);
-        assert_eq!(ifd.array_descr().item_size(), 40);
+        assert_eq!(ifd.field_descr().offset(), inst_valid);
+        assert_eq!(ifd.array_descr().item_size(), inst_size);
+        if crate::layout::target_word_size() == 8 {
+            assert_eq!(ifd.field_descr().offset(), 16);
+            assert_eq!(ifd.array_descr().item_size(), 40);
+        }
         assert_ne!(ifd.field_descr().offset(), 8);
         assert_eq!(
             ifd.array_descr().cache_key(),
@@ -28456,6 +28594,473 @@ mod tests {
             ifd.array_descr().cache_key(),
             majit_ir::descr::path_hash(&format!("GcArray<{template}>")),
         );
+    }
+
+    /// Spaced dump `GcArray<Entry<K, V>>` compactifies before
+    /// `is_known_struct` and resolves to the registered instantiation.
+    #[test]
+    fn interiorfielddescrof_keyed_spaced_dump_resolves_to_instantiation() {
+        let template = "spaced_dump_ifield::Entry";
+        let key_ty = "WideKey";
+        let elem = format!("{template}<{key_ty},*mut PyObject>");
+        let spaced_atid = format!("GcArray<{template}<{key_ty}, *mut PyObject>>");
+        let compact_atid = format!("GcArray<{elem}>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let elem_sid = template_sid.instantiate(&format!("<{key_ty},*mut PyObject>"));
+        let key_sid = majit_ir::descr::StructId::from_canonical(key_ty);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (elem.clone(), Some(elem_sid)),
+                (key_ty.to_string(), Some(key_sid)),
+            ]));
+        let template_rows = [
+            ("key".into(), "i64".into()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let inst_rows = [
+            ("key".into(), key_ty.to_string()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let names = std::collections::HashSet::from([
+            template.to_string(),
+            elem.clone(),
+            key_ty.to_string(),
+        ]);
+        let template_layout = StructLayout::from_type_strings(
+            &template_rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
+        let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
+        let inst_layout = StructLayout::from_type_strings(
+            &inst_rows,
+            &names,
+            &key_sizes,
+            &key_aligns,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields
+            .fields
+            .insert(template.to_string(), template_rows.to_vec());
+        fields.fields.insert(elem.clone(), inst_rows.to_vec());
+        cc.set_struct_fields(fields);
+        cc.set_struct_layout(template_sid, template_layout);
+        cc.set_struct_layout(elem_sid, inst_layout.clone());
+        let arr = {
+            use crate::translator::rtyper::lltypesystem::lltype::{
+                Array, GCREF, LowLevelType, Struct,
+            };
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                template,
+                vec![
+                    ("key".into(), GCREF.clone()),
+                    ("f_valid".into(), LowLevelType::Bool),
+                    ("value".into(), GCREF.clone()),
+                    ("f_hash".into(), LowLevelType::UnsignedLongLong),
+                ],
+            ))))
+        };
+        assert_eq!(
+            cc.array_of_elem_spelling(Some(template), Some(spaced_atid.as_str()), None)
+                .as_deref(),
+            Some(elem.as_str()),
+        );
+        let (descr, member) = cc
+            .interiorfielddescrof_keyed(1, &Some(spaced_atid), &Some(arr), "f_valid", None, None)
+            .expect("spaced dump interior field descr");
+        let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
+        assert_eq!(ifd.field_descr().offset(), 16);
+        assert_eq!(ifd.array_descr().item_size(), inst_layout.size);
+        let majit_ir::effectinfo::DescrSetMember::InteriorField { array_id, .. } = member else {
+            panic!("interiorfield member");
+        };
+        assert_eq!(
+            array_id,
+            majit_ir::descr::array_identity_hash(&compact_atid)
+        );
+        assert_eq!(ifd.array_descr().cache_key(), array_id);
+    }
+
+    /// Interned ARRAY.OF is the TypeDecl template, dump is the template
+    /// spelling, two `owner_id` instantiations, no `owner_root`.
+    /// `get_interiorfield_descr` keys on ARRAY: each owner is
+    /// `REALARRAY.OF` and mints its own stride.
+    #[test]
+    fn interiorfielddescrof_keyed_template_array_two_owner_ids_mint_distinct_descrs() {
+        let template = "two_owner_ifield::Entry";
+        let narrow_key = "i64";
+        let wide_key = "WideKey";
+        let narrow = format!("{template}<{narrow_key},*mut Inst>");
+        let wide = format!("{template}<{wide_key},*mut Inst>");
+        let dump_atid = format!("GcArray<{template}>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let narrow_sid = template_sid.instantiate(&format!("<{narrow_key},*mut Inst>"));
+        let wide_sid = template_sid.instantiate(&format!("<{wide_key},*mut Inst>"));
+        let wide_key_sid = majit_ir::descr::StructId::from_canonical(wide_key);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (narrow.clone(), Some(narrow_sid)),
+                (wide.clone(), Some(wide_sid)),
+                (wide_key.to_string(), Some(wide_key_sid)),
+            ]));
+        let template_rows = [
+            ("key".into(), "i64".into()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut Inst".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let wide_rows = [
+            ("key".into(), wide_key.to_string()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut Inst".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let names = std::collections::HashSet::from([
+            template.to_string(),
+            narrow.clone(),
+            wide.clone(),
+            wide_key.to_string(),
+        ]);
+        let template_layout = StructLayout::from_type_strings(
+            &template_rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let key_sizes = std::collections::HashMap::from([(wide_key.to_string(), 16usize)]);
+        let key_aligns = std::collections::HashMap::from([(wide_key.to_string(), 8usize)]);
+        let wide_layout = StructLayout::from_type_strings(
+            &wide_rows,
+            &names,
+            &key_sizes,
+            &key_aligns,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields
+            .fields
+            .insert(template.to_string(), template_rows.to_vec());
+        fields.fields.insert(narrow.clone(), template_rows.to_vec());
+        fields.fields.insert(wide.clone(), wide_rows.to_vec());
+        cc.set_struct_fields(fields);
+        cc.set_struct_layout(template_sid, template_layout.clone());
+        cc.set_struct_layout(narrow_sid, template_layout.clone());
+        cc.set_struct_layout(wide_sid, wide_layout.clone());
+        let arr = {
+            use crate::translator::rtyper::lltypesystem::lltype::{
+                Array, GCREF, LowLevelType, Struct,
+            };
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                template,
+                vec![
+                    ("key".into(), LowLevelType::Signed),
+                    ("f_valid".into(), LowLevelType::Bool),
+                    ("value".into(), GCREF.clone()),
+                    ("f_hash".into(), LowLevelType::UnsignedLongLong),
+                ],
+            ))))
+        };
+        let mint = |owner_id: majit_ir::descr::StructId| {
+            cc.interiorfielddescrof_keyed(
+                1,
+                &Some(dump_atid.clone()),
+                &Some(arr.clone()),
+                "f_valid",
+                Some(owner_id),
+                None,
+            )
+            .expect("owner_id interior field descr")
+        };
+        let (narrow_descr, _) = mint(narrow_sid);
+        let (wide_descr, _) = mint(wide_sid);
+        let narrow_ifd = narrow_descr
+            .as_interior_field_descr()
+            .expect("narrow InteriorFieldDescr");
+        let wide_ifd = wide_descr
+            .as_interior_field_descr()
+            .expect("wide InteriorFieldDescr");
+        assert!(!std::sync::Arc::ptr_eq(&narrow_descr, &wide_descr));
+        assert_eq!(narrow_ifd.array_descr().item_size(), template_layout.size);
+        assert_eq!(wide_ifd.array_descr().item_size(), wide_layout.size);
+        assert_ne!(
+            narrow_ifd.array_descr().cache_key(),
+            wide_ifd.array_descr().cache_key()
+        );
+        assert_ne!(
+            narrow_ifd.array_descr().item_size(),
+            wide_ifd.array_descr().item_size()
+        );
+    }
+
+    /// Compact and spaced dumps of one instantiation publish the same
+    /// `array_id` and `item_size` regardless of lookup order.
+    #[test]
+    fn interiorfielddescrof_keyed_dump_spelling_lookup_order_publishes_equal_array_id() {
+        let template = "lookup_order_ifield::Entry";
+        let key_ty = "WideKey";
+        let elem = format!("{template}<{key_ty},*mut PyObject>");
+        let compact_atid = format!("GcArray<{elem}>");
+        let spaced_atid = format!("GcArray<{template}<{key_ty}, *mut PyObject>>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let elem_sid = template_sid.instantiate(&format!("<{key_ty},*mut PyObject>"));
+        let key_sid = majit_ir::descr::StructId::from_canonical(key_ty);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (elem.clone(), Some(elem_sid)),
+                (key_ty.to_string(), Some(key_sid)),
+            ]));
+        let template_rows = [
+            ("key".into(), "i64".into()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let inst_rows = [
+            ("key".into(), key_ty.to_string()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let names = std::collections::HashSet::from([
+            template.to_string(),
+            elem.clone(),
+            key_ty.to_string(),
+        ]);
+        let template_layout = StructLayout::from_type_strings(
+            &template_rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
+        let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
+        let inst_layout = StructLayout::from_type_strings(
+            &inst_rows,
+            &names,
+            &key_sizes,
+            &key_aligns,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let template_arr = {
+            use crate::translator::rtyper::lltypesystem::lltype::{
+                Array, GCREF, LowLevelType, Struct,
+            };
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                template,
+                vec![
+                    ("key".into(), GCREF.clone()),
+                    ("f_valid".into(), LowLevelType::Bool),
+                    ("value".into(), GCREF.clone()),
+                    ("f_hash".into(), LowLevelType::UnsignedLongLong),
+                ],
+            ))))
+        };
+        let setup = || {
+            let mut cc = CallControl::new();
+            cc.set_known_struct_names(names.clone());
+            let mut fields = crate::front::StructFieldRegistry::default();
+            fields
+                .fields
+                .insert(template.to_string(), template_rows.to_vec());
+            fields.fields.insert(elem.clone(), inst_rows.to_vec());
+            cc.set_struct_fields(fields);
+            cc.set_struct_layout(template_sid, template_layout.clone());
+            cc.set_struct_layout(elem_sid, inst_layout.clone());
+            cc
+        };
+        let mint = |cc: &CallControl, dump: &str| {
+            let (descr, member) = cc
+                .interiorfielddescrof_keyed(
+                    1,
+                    &Some(dump.to_string()),
+                    &Some(template_arr.clone()),
+                    "f_valid",
+                    None,
+                    None,
+                )
+                .expect("dump interior field descr");
+            let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
+            let majit_ir::effectinfo::DescrSetMember::InteriorField { array_id, .. } = member
+            else {
+                panic!("interiorfield member");
+            };
+            (array_id, ifd.array_descr().item_size())
+        };
+        let cc_ab = setup();
+        let a_then_b_a = mint(&cc_ab, &compact_atid);
+        let a_then_b_b = mint(&cc_ab, &spaced_atid);
+        let cc_ba = setup();
+        let b_then_a_b = mint(&cc_ba, &spaced_atid);
+        let b_then_a_a = mint(&cc_ba, &compact_atid);
+        assert_eq!(a_then_b_a, a_then_b_b);
+        assert_eq!(b_then_a_a, b_then_a_b);
+        assert_eq!(a_then_b_a, b_then_a_a);
+        assert_eq!(a_then_b_a.1, inst_layout.size);
+        assert_eq!(
+            a_then_b_a.0,
+            majit_ir::descr::array_identity_hash(&compact_atid)
+        );
+    }
+
+    /// Writeanalyze keeps the dump on `InteriorField`; extraef hashes the
+    /// same canonical ARRAY identity the assembler mint uses.
+    #[test]
+    fn interiorfielddescrof_keyed_writeanalyze_member_matches_assembler() {
+        let template = "writeanalyze_ifield::Entry";
+        let key_ty = "WideKey";
+        let elem = format!("{template}<{key_ty},*mut PyObject>");
+        let atid = format!("GcArray<{elem}>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let elem_sid = template_sid.instantiate(&format!("<{key_ty},*mut PyObject>"));
+        let key_sid = majit_ir::descr::StructId::from_canonical(key_ty);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (elem.clone(), Some(elem_sid)),
+                (key_ty.to_string(), Some(key_sid)),
+            ]));
+        let template_rows = [
+            ("key".into(), "i64".into()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let inst_rows = [
+            ("key".into(), key_ty.to_string()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let names = std::collections::HashSet::from([
+            template.to_string(),
+            elem.clone(),
+            key_ty.to_string(),
+        ]);
+        let template_layout = StructLayout::from_type_strings(
+            &template_rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
+        let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
+        let inst_layout = StructLayout::from_type_strings(
+            &inst_rows,
+            &names,
+            &key_sizes,
+            &key_aligns,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields
+            .fields
+            .insert(template.to_string(), template_rows.to_vec());
+        fields.fields.insert(elem.clone(), inst_rows.to_vec());
+        cc.set_struct_fields(fields);
+        cc.set_struct_layout(template_sid, template_layout);
+        cc.set_struct_layout(elem_sid, inst_layout);
+        let arr = {
+            use crate::translator::rtyper::lltypesystem::lltype::{
+                Array, GCREF, LowLevelType, Struct,
+            };
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                template,
+                vec![
+                    ("key".into(), GCREF.clone()),
+                    ("f_valid".into(), LowLevelType::Bool),
+                    ("value".into(), GCREF.clone()),
+                    ("f_hash".into(), LowLevelType::UnsignedLongLong),
+                ],
+            ))))
+        };
+        let intern_id = cc.intern_array(&arr);
+        let index = cc.descr_indices.interiorfield_index(intern_id, "f_valid");
+        let mut effects = ReadWriteEffects::Set(Default::default());
+        effects.insert(
+            RwKey::array(RwTag::InteriorField, index, intern_id),
+            RwOperand::InteriorField {
+                array: Some(arr.clone()),
+                array_type_id: Some(atid.clone()),
+                field_name: "f_valid".to_string(),
+                len_offset: Some(0),
+                consider: true,
+                field_is_void: false,
+            },
+        );
+        let ei = effectinfo_from_writeanalyze(
+            &effects,
+            ExtraEffect::CanRaise,
+            OopSpecIndex::None,
+            false,
+            true,
+            None,
+            "writeanalyze_ifield",
+            &cc,
+            EffectInfo::_NO_CALL_RELEASE_GIL_TARGET,
+        );
+        let keys = ei.descr_set_keys.as_ref().expect("descr_set_keys");
+        assert_eq!(keys.write_interiorfields.len(), 1);
+        assert_eq!(keys.write_arrays.len(), 1);
+        let expected = majit_ir::descr::array_identity_hash(&atid);
+        match &keys.write_interiorfields[0] {
+            majit_ir::effectinfo::DescrSetMember::InteriorField { array_id, name } => {
+                assert_eq!(*array_id, expected);
+                assert_eq!(name, "f_valid");
+            }
+            other => panic!("interior write member {other:?}"),
+        }
+        match &keys.write_arrays[0] {
+            majit_ir::effectinfo::DescrSetMember::Array { array_id } => {
+                assert_eq!(*array_id, expected);
+            }
+            other => panic!("extraef array member {other:?}"),
+        }
+        let (_, assembler_member) = cc
+            .interiorfielddescrof_keyed(1, &Some(atid.clone()), &Some(arr), "f_valid", None, None)
+            .expect("assembler mint");
+        match assembler_member {
+            majit_ir::effectinfo::DescrSetMember::InteriorField { array_id, .. } => {
+                assert_eq!(array_id, expected);
+            }
+            other => panic!("assembler member {other:?}"),
+        }
+        assert_eq!(expected, majit_ir::descr::path_hash(&atid));
     }
 
     /// Twin of the interned-template test: dump ARRAY identity is the
@@ -28514,6 +29119,13 @@ mod tests {
             &HashSet::new(),
             &std::collections::HashMap::new(),
         );
+        let inst_size = inst_layout.size;
+        let inst_valid = inst_layout
+            .fields
+            .iter()
+            .find(|f| f.name == "f_valid")
+            .unwrap()
+            .offset;
         assert_eq!(
             template_layout
                 .fields
@@ -28523,15 +29135,7 @@ mod tests {
                 .offset,
             8
         );
-        assert_eq!(
-            inst_layout
-                .fields
-                .iter()
-                .find(|field| field.name == "f_valid")
-                .expect("instantiation f_valid")
-                .offset,
-            16
-        );
+        assert_eq!(inst_valid, 16);
         let mut cc = CallControl::new();
         cc.set_known_struct_names(names);
         let mut fields = crate::front::StructFieldRegistry::default();
@@ -28568,8 +29172,12 @@ mod tests {
             )
             .expect("interior field descr");
         let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
-        assert_eq!(ifd.field_descr().offset(), 16);
-        assert_eq!(ifd.array_descr().item_size(), 40);
+        assert_eq!(ifd.field_descr().offset(), inst_valid);
+        assert_eq!(ifd.array_descr().item_size(), inst_size);
+        if crate::layout::target_word_size() == 8 {
+            assert_eq!(ifd.field_descr().offset(), 16);
+            assert_eq!(ifd.array_descr().item_size(), 40);
+        }
         assert_ne!(ifd.field_descr().offset(), 8);
         assert_eq!(
             ifd.array_descr().cache_key(),
@@ -35634,6 +36242,62 @@ mod tests {
         let i64_descr = descr("ccall_i64", "i64");
         assert_eq!(i64_descr.result_size(), 8);
         assert!(i64_descr.is_result_signed());
+    }
+
+    /// `descr.py get_call_descr` derives class and size from one
+    /// `FUNC.RESULT`. Residual-only integer stamps use the same token
+    /// `declared_result_argclass` reads.
+    #[test]
+    fn getcalldescr_uses_residual_func_result_int_layout_when_return_type_unstamped() {
+        use majit_ir::value::Type;
+        let descr_of =
+            |leaf: &str, return_type: Option<&str>, residual: Option<&str>, indirect: bool| {
+                let mut cc = CallControl::new();
+                let path = CallPath::from_segments(["posix", leaf]);
+                let mut graph = simple_graph(leaf);
+                if let Some(rt) = return_type {
+                    graph.return_type = Some(rt.into());
+                }
+                if let Some(rt) = residual {
+                    graph.residual_return_type = Some(rt.into());
+                }
+                cc.register_function_graph(path.clone(), graph);
+                cc.find_all_graphs_for_tests();
+                if return_type.is_none() && (residual == Some("i32") || residual == Some("u8")) {
+                    assert_eq!(cc.declared_result_argclass(&path), Some('i'));
+                }
+                let call = if indirect {
+                    indirect_call_op(Some(vec![path]))
+                } else {
+                    direct_call_op(CallTarget::function_path(["posix", leaf]))
+                };
+                let mut cache = AnalysisCache::default();
+                cc.getcalldescr(
+                    &call,
+                    Vec::new(),
+                    Type::Int,
+                    OopSpecIndex::None,
+                    None,
+                    &mut cache,
+                    None,
+                )
+            };
+
+        let i32_descr = descr_of("ccall_residual_i32", None, Some("i32"), false);
+        assert_eq!(i32_descr.result_size(), 4);
+        assert!(i32_descr.is_result_signed());
+
+        let u8_descr = descr_of("ccall_residual_u8", None, Some("u8"), false);
+        assert_eq!(u8_descr.result_size(), 1);
+        assert!(!u8_descr.is_result_signed());
+
+        let indirect_i32 = descr_of("ccall_residual_i32_indirect", None, Some("i32"), true);
+        assert_eq!(indirect_i32.result_size(), 4);
+        assert!(indirect_i32.is_result_signed());
+
+        let stamped = descr_of("ccall_stamped_i64", Some("i64"), Some("i32"), false);
+        assert_eq!(stamped.result_size(), 8);
+        assert!(stamped.is_result_signed());
     }
 
     /// `call.py` `getcalldescr` indirect_call: a family member with

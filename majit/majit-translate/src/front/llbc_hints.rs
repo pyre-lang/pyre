@@ -2879,6 +2879,7 @@ mod tests {
             None,
             None,
             Default::default(),
+            &[],
         );
         let program = state.finish(Vec::new());
         assert_eq!(program.exception_class_hints.len(), 1);

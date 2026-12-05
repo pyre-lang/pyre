@@ -10,7 +10,13 @@ use core::ptr::NonNull;
 
 pub trait JitWordArg: Sized {
     type Reg: Copy;
-    fn from_reg(reg: Self::Reg) -> Self;
+    /// Rebuild `Self` from a residual register word.
+    ///
+    /// # Safety
+    /// `reg` must be a valid residual value of `Self`. For `&T` / `&mut T`,
+    /// `reg` must be a valid, aligned pointer to `T` for `'a`; `&mut`
+    /// additionally requires exclusive access.
+    unsafe fn from_reg(reg: Self::Reg) -> Self;
 }
 
 pub trait JitWordRet {
@@ -23,7 +29,9 @@ macro_rules! word_int {
         $(
             impl JitWordArg for $t {
                 type Reg = i64;
-                fn from_reg(reg: Self::Reg) -> Self {
+                /// # Safety
+                /// Any `i64` bit pattern truncates to this integer type.
+                unsafe fn from_reg(reg: Self::Reg) -> Self {
                     reg as $t
                 }
             }
@@ -41,7 +49,9 @@ word_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
 impl JitWordArg for bool {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// A zero register is `false`; any other bit pattern is `true`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         reg != 0
     }
 }
@@ -55,7 +65,9 @@ impl JitWordRet for bool {
 
 impl JitWordArg for char {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// A non-scalar `u32` truncates to `NUL`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         char::from_u32(reg as u32).unwrap_or('\0')
     }
 }
@@ -69,7 +81,9 @@ impl JitWordRet for char {
 
 impl<T> JitWordArg for *const T {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// The register is reinterpreted as an address; it need not be valid.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         reg as usize as *const T
     }
 }
@@ -83,7 +97,9 @@ impl<T> JitWordRet for *const T {
 
 impl<T> JitWordArg for *mut T {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// The register is reinterpreted as an address; it need not be valid.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         reg as usize as *mut T
     }
 }
@@ -97,7 +113,9 @@ impl<T> JitWordRet for *mut T {
 
 impl<T> JitWordArg for NonNull<T> {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// `reg` must be a non-null address; a zero register panics.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         NonNull::new(reg as usize as *mut T).expect("null NonNull residual argument")
     }
 }
@@ -111,7 +129,9 @@ impl<T> JitWordRet for NonNull<T> {
 
 impl<T> JitWordArg for Option<NonNull<T>> {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// A zero register is `None`; any other bit pattern is `Some`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         NonNull::new(reg as usize as *mut T)
     }
 }
@@ -124,21 +144,22 @@ impl<T> JitWordRet for Option<NonNull<T>> {
 }
 
 /// Rebuild a shared reference from a residual register.
-///
-/// The caller owns `reg`'s lifetime: the pointer must stay valid for `'a`.
 impl<'a, T: Sized> JitWordArg for &'a T {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// `reg` must be a valid, aligned pointer to `T` for `'a`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         unsafe { &*(reg as usize as *const T) }
     }
 }
 
 /// Rebuild a unique reference from a residual register.
-///
-/// The caller owns `reg`'s lifetime: the pointer must stay valid for `'a`.
 impl<'a, T: Sized> JitWordArg for &'a mut T {
     type Reg = i64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// `reg` must be a valid, aligned pointer to `T` for `'a`, and the
+    /// caller must hold exclusive access for `'a`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         unsafe { &mut *(reg as usize as *mut T) }
     }
 }
@@ -159,7 +180,9 @@ impl<'a, T: Sized> JitWordRet for &'a mut T {
 
 impl JitWordArg for f64 {
     type Reg = f64;
-    fn from_reg(reg: Self::Reg) -> Self {
+    /// # Safety
+    /// Every `f64` register is a valid `f64`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         reg
     }
 }
@@ -193,7 +216,7 @@ impl JitWordRet for crate::PyError {
 impl JitWordArg for crate::PyError {
     type Reg = i64;
 
-    fn from_reg(reg: Self::Reg) -> Self {
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
         crate::PyError(unsafe {
             ::core::ptr::NonNull::new_unchecked(reg as usize as *mut pyre_object::PyObject)
         })
@@ -227,14 +250,14 @@ mod tests {
 
     #[test]
     fn i64_round_trip() {
-        assert_eq!(i64::from_reg(42), 42);
+        assert_eq!(unsafe { i64::from_reg(42) }, 42);
         assert_eq!(42i64.into_reg(), 42);
     }
 
     #[test]
     fn bool_round_trip() {
-        assert!(bool::from_reg(1));
-        assert!(!bool::from_reg(0));
+        assert!(unsafe { bool::from_reg(1) });
+        assert!(!unsafe { bool::from_reg(0) });
         assert_eq!(true.into_reg(), 1);
         assert_eq!(false.into_reg(), 0);
     }
@@ -243,12 +266,22 @@ mod tests {
     fn option_nonnull_some_and_none() {
         let ptr = NonNull::<u8>::new(0x1000 as *mut u8).expect("nonzero");
         assert_eq!(
-            Option::<NonNull<u8>>::from_reg(ptr.as_ptr() as usize as i64),
+            unsafe { Option::<NonNull<u8>>::from_reg(ptr.as_ptr() as usize as i64) },
             Some(ptr)
         );
         assert_eq!(Some(ptr).into_reg(), ptr.as_ptr() as usize as i64);
-        assert_eq!(Option::<NonNull<u8>>::from_reg(0), None);
+        assert_eq!(unsafe { Option::<NonNull<u8>>::from_reg(0) }, None);
         assert_eq!((None::<NonNull<u8>>).into_reg(), 0);
+    }
+
+    /// Reconstructing `&u8` requires `unsafe`; `reg` must be a valid
+    /// aligned pointer. This does not reconstruct a null register.
+    #[test]
+    fn shared_ref_from_reg_requires_unsafe() {
+        let value = 7u8;
+        let got: &u8 =
+            unsafe { <&u8 as JitWordArg>::from_reg(&value as *const u8 as usize as i64) };
+        assert_eq!(*got, 7);
     }
 
     #[test]
@@ -264,6 +297,7 @@ mod tests {
         fn object_of(e: &mut crate::PyError) -> i64 {
             e.0.as_ptr() as usize as i64
         }
-        assert_eq!(object_of(&mut JitWordArg::from_reg(word)), word);
+        // `err` keeps the non-null PyError object alive while its handle is rebuilt.
+        assert_eq!(object_of(&mut unsafe { JitWordArg::from_reg(word) }), word);
     }
 }

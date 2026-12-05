@@ -4128,6 +4128,16 @@ pub(in crate::front::mir) fn mem_size_align(
         return Some((size, align));
     }
     if body.get("Ref").is_some() || body.get("RawPtr").is_some() {
+        // `llmemory.sizeof` reads a recorded layout. A `Ref` / `RawPtr`
+        // whose pointee is unsized (`Slice`, builtin `Str`, `Dyn` /
+        // trait object) is two words; guessing one word is worse than
+        // leaving `size_of` residual. Thin pointees stay one target word.
+        if let Some(pointee) = ref_or_rawptr_pointee(body) {
+            let pointee = subst_type_args(llbc, pointee, subst);
+            if json_ty_pointee_is_unsized(llbc, &pointee) {
+                return None;
+            }
+        }
         let word = crate::layout::target_word_size() as u64;
         return Some((word, word));
     }
@@ -4186,6 +4196,62 @@ pub(in crate::front::mir) fn mem_size_align(
         max_align = max_align.max(fa);
     }
     Some((align_up_bytes(offset, max_align)?, max_align))
+}
+
+/// Pointee of a `Ref` (`[region, ty, mut]`) or `RawPtr` (`[ty, mut]`) node.
+fn ref_or_rawptr_pointee(body: &serde_json::Value) -> Option<&serde_json::Value> {
+    body.get("Ref")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|a| a.get(1))
+        .or_else(|| {
+            body.get("RawPtr")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|a| a.first())
+        })
+}
+
+/// True when `ty` is an unsized pointee: `[T]` (`Slice`), builtin `str`,
+/// or a `dyn` / trait object. A guessed fat-pointer size is worse than
+/// a residual (`llmemory.sizeof` reads a recorded layout).
+fn json_ty_pointee_is_unsized(llbc: &Llbc, ty: &serde_json::Value) -> bool {
+    let Some(body) = tyexpr_body(llbc, ty) else {
+        return false;
+    };
+    if body.get("Slice").is_some()
+        || body.get("Dyn").is_some()
+        || body.get("DynTrait").is_some()
+        || body.get("TraitObject").is_some()
+    {
+        return true;
+    }
+    let Some(adt) = body.get("Adt") else {
+        return false;
+    };
+    adt.get("builtin")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|builtin| builtin == "Str" || builtin == "Slice")
+}
+
+/// `Align(n)` from the recorded `repr`, if any. `Pack` is not an Align.
+fn decl_repr_align_bytes(decl: &TypeDecl, target: &str) -> Option<u64> {
+    let raw = decl.layout.as_ref()?;
+    let entries: Vec<serde_json::Value> = serde_json::from_str(raw.get()).ok()?;
+    let entry = if let Some(found) = entries
+        .iter()
+        .find(|entry| entry.get("key").and_then(serde_json::Value::as_str) == Some(target))
+    {
+        found
+    } else if entries.len() == 1 {
+        &entries[0]
+    } else {
+        return None;
+    };
+    entry
+        .get("value")?
+        .get("repr")?
+        .get("align_modif")?
+        .get("Align")?
+        .as_u64()
 }
 
 pub(in crate::front::mir) fn subst_type_args(
@@ -4367,6 +4433,12 @@ pub(in crate::front::mir) fn instantiated_field_size_align(
         offset = align_up_bytes(offset, fa)?;
         offset = offset.checked_add(fs)?;
         max_align = max_align.max(fa);
+    }
+    // `ReprOptions` `Align(n)` does not change field offsets
+    // (`decl_repr_c_field_offsets` accepts it) but the C size / stride
+    // rounds up to at least n (`llmemory.sizeof` of a padded STRUCT).
+    if let Some(n) = decl_repr_align_bytes(decl, &target) {
+        max_align = max_align.max(n);
     }
     Some((align_up_bytes(offset, max_align)?, max_align))
 }

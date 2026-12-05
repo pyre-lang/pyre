@@ -5011,7 +5011,9 @@ impl<'a> Lowering<'a> {
             // snake_case label so the assembler reaches the wired
             // `int_neg` / `int_invert` handlers instead of inventing a
             // synthetic `int_unary.*` opname.  `Cast(...)` is handled
-            // separately below: same-bank casts alias the operand, and a
+            // separately below: same-bank casts alias the operand, a
+            // same-width Scalar signedness flip is
+            // `cast_int_to_uint` / `cast_uint_to_int`, and a
             // bank-crossing cast lowers to a `simple_call` against the
             // matching host cast callable (see the in-arm comment).
             Rvalue::UnaryOp(op_json, operand) => {
@@ -5020,7 +5022,13 @@ impl<'a> Lowering<'a> {
                 // int→int of any width, float→float, `Unsize`, `FnPtr` —
                 // every cast that keeps the i64/f64 carrier in place) the
                 // JIT models it as `same_as`, so alias the operand without
-                // emitting an op.  A bank-CHANGING cast (`int↔ptr`,
+                // emitting an op.  A same-width Scalar Signed↔Unsigned
+                // flip still needs the rtyper convert
+                // (`rint.py` `IntegerRepr.convert_from_to`):
+                // `cast_int_to_uint` / `cast_uint_to_int`. `jtransform.py`
+                // `Transformer.rewrite_op_cast_int_to_uint` /
+                // `rewrite_op_cast_uint_to_int` (`pass`) drop them.
+                // A bank-CHANGING cast (`int↔ptr`,
                 // `int↔float`) must move the value into the destination
                 // bank.  The rtyper retired every typed cast opname from
                 // the unary-op path (`normalize_unary_op_name` accepts only
@@ -5029,7 +5037,10 @@ impl<'a> Lowering<'a> {
                 // `lltype.cast_int_to_ptr` / `lltype.cast_ptr_to_int` for
                 // `int↔ptr`, the bare `float` / `int` builtins for
                 // `int↔float` — whose rtyper hooks emit the low-level
-                // `cast_*` op.  Pure-aliasing those would leave e.g. an
+                // `cast_*` op.  The adapter maps the signedness UnaryOps
+                // onto `simple_call(rarithmetic.r_uint)` /
+                // `simple_call(intmask)` (`rtype_r_uint` /
+                // `rtype_intmask`).  Pure-aliasing those would leave e.g. an
                 // `as_usize() as *mut T` value in the Int bank where a
                 // later GcRef merge expects a Ref, tripping the assembler's
                 // per-bank cross-check.  The bank decision reads the
@@ -5257,6 +5268,53 @@ impl<'a> Lowering<'a> {
                         }
                         Operand::Const(_) => None,
                     };
+                    // Dest-only `CastKind::Scalar` has no source type, so
+                    // `cast_label_from_payload` returns `same_as` for a
+                    // non-float dest. A same-width Signed↔Unsigned flip
+                    // whose `int_cast_action` is the word retype
+                    // (`RUint` / `IntMask`) is
+                    // `IntegerRepr.convert_from_to` (`rint.py`):
+                    // `cast_int_to_uint` / `cast_uint_to_int`. A narrower
+                    // same-width flip keeps `_int_to_int_cast`
+                    // (`And` / `SignExt`).
+                    if cast_kind_is_scalar(&op_json) {
+                        let payload = op_json
+                            .as_object()
+                            .and_then(|o| o.get("Cast"))
+                            .unwrap_or(&op_json);
+                        let default_label = cast_label_from_payload(payload);
+                        let dst_width = self.literal_int_width(dest_ty);
+                        let label = if let (Some((src_bits, src_u)), Some((dst_bits, dst_u))) =
+                            (src_width, dst_width)
+                            && src_bits == dst_bits
+                            && let Some(name) = same_width_signedness_cast_label(src_u, dst_u)
+                            && matches!(
+                                int_cast_action(src_bits, src_u, dst_bits, dst_u),
+                                Some(IntCastAction::RUint | IntCastAction::IntMask)
+                            ) {
+                            name.to_string()
+                        } else {
+                            default_label
+                        };
+                        if matches!(label.as_str(), "cast_int_to_uint" | "cast_uint_to_int") {
+                            let result_ty = if label == "cast_int_to_uint" {
+                                ValueType::Unsigned
+                            } else {
+                                ValueType::Int
+                            };
+                            let res = self
+                                .graph
+                                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                            return Ok((
+                                Some(OpKind::UnaryOp {
+                                    op: label,
+                                    operand: arg,
+                                    result_ty,
+                                }),
+                                res,
+                            ));
+                        }
+                    }
                     if let (Some(src_w), Some(dst_w)) = (src_width, self.literal_int_width(dest_ty))
                         && let Some(lowered) =
                             self.materialize_int_cast(mir_bb, src_w, dst_w, arg.clone())
@@ -15345,35 +15403,49 @@ impl<'a> Lowering<'a> {
 
     /// ITEM of a declared two-field `{integer, scalar [T; 0]}` wrapper
     /// (`TypedItemsBlock`). The translated value is the GcArray itself
-    /// (`ll_fixed_items`). Requires a declared `GcType`; the two-field
-    /// shape is not enough. ITEM follows
+    /// (`rlist.py` `ll_fixed_items`). Requires a declared `GcType`; the
+    /// two-field shape is not enough. ITEM follows
     /// [`crate::annotator::bookkeeper::flexible_gcarray_primitive_item`].
+    ///
+    /// A foreign-crate Opaque TypeDecl has no fields in this artefact; the
+    /// defining crate's rows reach `struct_fields` through
+    /// `absorb_struct_field_registry`.
     pub(in crate::front::mir) fn tyref_scalar_flexible_gcarray_item(
         &self,
         ty: &TyRef,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-        let adt = self.flexible_gcarray_field_base_adt(ty)?;
-        let type_id = type_decl_ref_adt_id(adt)?;
-        let td = self.llbc.type_by_id(type_id)?;
-        if !self.type_decl_is_declared_gc(td) {
-            return None;
-        }
-        let fields = type_decl_struct_fields(td, self.llbc)?;
-        if fields.len() != 2 {
-            return None;
-        }
-        if !tyref_is_integer_scalar(&fields[0].ty, self.llbc) {
-            return None;
-        }
-        let last = fields.last()?;
-        let last_spelling = tyref_to_field_layout_string(
-            &last.ty,
-            self.llbc,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
-        crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&last_spelling)
+        let from_type_decl = (|| {
+            let adt = self.flexible_gcarray_field_base_adt(ty)?;
+            let type_id = type_decl_ref_adt_id(adt)?;
+            let td = self.llbc.type_by_id(type_id)?;
+            if !self.type_decl_is_declared_gc(td) {
+                return None;
+            }
+            let fields = type_decl_struct_fields(td, self.llbc)?;
+            if fields.len() != 2 {
+                return None;
+            }
+            if !tyref_is_integer_scalar(&fields[0].ty, self.llbc) {
+                return None;
+            }
+            let last = fields.last()?;
+            let last_spelling = tyref_to_field_layout_string(
+                &last.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            );
+            crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&last_spelling)
+        })();
+        from_type_decl.or_else(|| {
+            let root = tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves)?;
+            let (_, items_ty) = crate::annotator::bookkeeper::gcarray_wrapper_items_field(
+                &root,
+                self.struct_fields,
+            )?;
+            crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&items_ty)
+        })
     }
 
     /// Two-field `{integer, scalar [T; 0]}` wrapper (`TypedItemsBlock`).
@@ -16448,24 +16520,26 @@ pub(in crate::front::mir) fn binop_label(v: &serde_json::Value) -> Result<String
     )))
 }
 
-/// Charon's `UnaryOp` tag → canonical RPython unary opname.  Plain
-/// atoms (`"Neg"`, `"Not"`) share `binop_label`'s mapping; tagged
-/// `{"Cast": {...}}` payloads encode the dest-only CastKind and
-/// project onto `cast_int_to_float` / `cast_float_to_int` /
-/// `cast_int_to_ptr` / `cast_ptr_to_int` per `blackhole.py bhimpl_cast_ptr_to_int`.
-/// Cast shapes the JIT models as identity (RawPtr→RawPtr,
-/// Scalar Int↔UInt of the same width, Unsize) collapse to `same_as`
-/// so the assembler emits the per-kind copy op instead of an unwired
-/// `int_unary.*` shape.
 /// `true` when a `Rvalue::UnaryOp` op payload is a `Cast` (the JSON
-/// object `{"Cast": ..}`) rather than `Neg` / `Not`. Casts alias the
-/// operand instead of emitting an `OpKind::UnaryOp`.
+/// object `{"Cast": ..}`) rather than `Neg` / `Not`. Same-bank casts
+/// alias the operand; a same-width signedness flip emits
+/// `OpKind::UnaryOp` `cast_int_to_uint` / `cast_uint_to_int`.
 pub(in crate::front::mir) fn unary_op_is_cast(v: &serde_json::Value) -> bool {
     v.as_object()
         .and_then(|o| o.keys().next())
         .is_some_and(|k| k == "Cast")
 }
 
+/// Charon's `UnaryOp` tag → canonical RPython unary opname.  Plain
+/// atoms (`"Neg"`, `"Not"`) share `binop_label`'s mapping; tagged
+/// `{"Cast": {...}}` payloads encode the dest-only CastKind and
+/// project onto `cast_int_to_float` / `cast_float_to_int` /
+/// `cast_int_to_ptr` / `cast_ptr_to_int` per `blackhole.py bhimpl_cast_ptr_to_int`.
+/// Cast shapes the JIT models as identity (RawPtr→RawPtr, Unsize)
+/// collapse to `same_as` so the assembler emits the per-kind copy op
+/// instead of an unwired `int_unary.*` shape. Same-width Scalar
+/// Int↔UInt is `cast_int_to_uint` / `cast_uint_to_int` in the UnaryOp
+/// Cast arm (`rint.py` `IntegerRepr.convert_from_to`).
 pub(in crate::front::mir) fn unary_op_label(v: &serde_json::Value) -> Result<String, LowerError> {
     if let Some(s) = v.as_str() {
         return Ok(canonical_binop_label(s, None));
@@ -16558,10 +16632,15 @@ pub(in crate::front::mir) fn int_cast_action(
 /// the float-to-int reverse is recovered from the assign destination in
 /// the UnaryOp Cast arm.  Ptr casts go through
 /// `bhimpl_cast_{int_to_ptr,ptr_to_int}`.  Same-repr casts (RawPtr→RawPtr,
-/// same-width Int↔UInt, Unsize) are JIT-no-ops → `same_as` (the
-/// assembler's per-kind copy fallback).  Variants the JIT does not model
-/// remain identifiable in the unwired diagnostic via the lower-cased
-/// default.
+/// Unsize) are JIT-no-ops → `same_as` (the assembler's per-kind copy
+/// fallback). Dest-only Scalar integer stays `same_as` here because the
+/// payload has no source type; the UnaryOp Cast arm rewrites a
+/// same-width signedness flip to `cast_int_to_uint` /
+/// `cast_uint_to_int` (`rint.py` `IntegerRepr.convert_from_to`).
+/// `jtransform.py` `Transformer.rewrite_op_cast_int_to_uint` /
+/// `rewrite_op_cast_uint_to_int` (`pass`) drop those ops.  Variants the
+/// JIT does not model remain identifiable in the unwired diagnostic via
+/// the lower-cased default.
 pub(in crate::front::mir) fn cast_label_from_payload(payload: &serde_json::Value) -> String {
     let Some(obj) = payload.as_object() else {
         return "same_as".into();
@@ -16571,8 +16650,10 @@ pub(in crate::front::mir) fn cast_label_from_payload(payload: &serde_json::Value
     };
     match kind.as_str() {
         // Dest-only `CastKind::Scalar(ScalarTy)` — int↔float crossings
-        // surface as the canonical RPython cast opnames; int↔uint of
-        // any width is a JIT-no-op (`same_as` copies the i64 carrier).
+        // surface as the canonical RPython cast opnames. A non-float dest
+        // is `same_as` here (no source type). Same-width Signed↔Unsigned
+        // is `cast_int_to_uint` / `cast_uint_to_int` in the UnaryOp Cast
+        // arm (`IntegerRepr.convert_from_to`).
         "Scalar" => {
             // Dest-only `CastKind::Scalar(ScalarTy)`. Int↔float uses the
             // destination: a float dest is `cast_int_to_float`; a float
@@ -16601,6 +16682,29 @@ pub(in crate::front::mir) fn cast_label_from_payload(payload: &serde_json::Value
 /// `expr as *const T` / `as *mut T`.
 pub(in crate::front::mir) fn cast_kind_is_raw_ptr(kind: &serde_json::Value) -> bool {
     kind.as_str() == Some("RawPtr") || kind.as_object().is_some_and(|o| o.contains_key("RawPtr"))
+}
+
+/// `true` for Charon `CastKind::Scalar` — dest-only
+/// `{"Cast": {"Scalar": …}}` or a bare `{"Scalar": …}` payload.
+pub(in crate::front::mir) fn cast_kind_is_scalar(op: &serde_json::Value) -> bool {
+    op.get("Cast").and_then(|cast| cast.get("Scalar")).is_some() || op.get("Scalar").is_some()
+}
+
+/// Word-sized Signed ↔ Unsigned retype (`rint.py`
+/// `IntegerRepr.convert_from_to`). `jtransform.py`
+/// `Transformer.rewrite_op_cast_int_to_uint` /
+/// `rewrite_op_cast_uint_to_int` (`pass`) drop the op.
+pub(in crate::front::mir) fn same_width_signedness_cast_label(
+    src_unsigned: bool,
+    dst_unsigned: bool,
+) -> Option<&'static str> {
+    if src_unsigned == dst_unsigned {
+        None
+    } else if dst_unsigned {
+        Some("cast_int_to_uint")
+    } else {
+        Some("cast_uint_to_int")
+    }
 }
 
 pub(in crate::front::mir) fn scalar_is_float(v: &serde_json::Value) -> bool {

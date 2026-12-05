@@ -2444,12 +2444,15 @@ fn expand_pyre_class(
                         ::pyre_object::lltype::TypeIdCell::UNASSIGNED => 0,
                         id => id,
                     };
-                    let raw = ::pyre_object::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
-                        type_id,
-                        ::std::mem::size_of::<#user_struct_name>(),
-                    );
-                    #(#payload_restores)*
-                    #(#instance_int_array_payload_reloads)*
+                    // `gct_fv_gc_malloc` / `ShadowStackFrameworkGCTransformer.push_roots`:
+                    // every live GCREF is on the root stack before malloc, then
+                    // the block is a live local. `instantiate_user_layout` does
+                    // not allocate; map / header_class join that run here.
+                    // `try_gc_alloc_young_nonmoving_no_collect_raw` never collects
+                    // and `gc_alloc_failed_pending` does not allocate, so the
+                    // reloads after `normalize_roots` stay valid through both
+                    // arms. Build `user` once and `ptr::write` it immediately
+                    // when `raw` is live.
                     let w_subtype = ::pyre_object::gc_roots::shadow_stack_get(__base);
                     let (map, header_class) = unsafe {
                         ::pyre_object::objectobject::instantiate_user_layout(
@@ -2458,15 +2461,20 @@ fn expand_pyre_class(
                         )
                     };
                     let map_slot = ::pyre_object::gc_roots::shadow_stack_len();
-                    let _ = ::pyre_object::gc_roots::pin_root(
+                    let _ = ::pyre_object::gc_roots::publish_roots(&[
                         map as ::pyre_object::PyObjectRef,
+                        header_class,
+                    ]);
+                    ::pyre_object::gc_roots::normalize_roots(
+                        __base,
+                        map_slot + 2 - __base,
                     );
-                    let header_slot = ::pyre_object::gc_roots::shadow_stack_len();
-                    let _ = ::pyre_object::gc_roots::pin_root(header_class);
+                    #(#payload_restores)*
+                    #(#instance_int_array_payload_reloads)*
                     let map = ::pyre_object::gc_roots::shadow_stack_get(map_slot)
                         as ::pyre_object::mapdict::MapRef;
                     let header_class =
-                        ::pyre_object::gc_roots::shadow_stack_get(header_slot);
+                        ::pyre_object::gc_roots::shadow_stack_get(map_slot + 1);
                     let user = #user_struct_name {
                         base: Self {
                             ob: ::pyre_object::PyObject {
@@ -2478,6 +2486,10 @@ fn expand_pyre_class(
                         map,
                         storage: ::std::ptr::null_mut(),
                     };
+                    let raw = ::pyre_object::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
+                        type_id,
+                        ::std::mem::size_of::<#user_struct_name>(),
+                    );
                     let obj = if raw.is_null() {
                         if ::pyre_object::gc_hook::gc_alloc_failed_pending() {
                             return ::pyre_object::PY_NULL;

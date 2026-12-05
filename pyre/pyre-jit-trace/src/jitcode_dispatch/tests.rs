@@ -33780,6 +33780,104 @@ fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
     drop(storage);
 }
 
+/// `setinteriorfield_gc` into a pre-existing entries array journals the
+/// displaced `f_valid` byte (`walker_execute_gc_store`). A non-commit
+/// abort rolls it back; residual replay then applies the store once.
+#[test]
+fn setinteriorfield_gc_via_heapcache_fbw_journal_rollback_restores_f_valid() {
+    super::fbw_store_journal_reset();
+    let byte = *insns_opname_to_byte()
+        .get("setinteriorfield_gc_i/riid")
+        .expect("`setinteriorfield_gc_i/riid` must be in insns table");
+    // Operand layout `riid`: r-reg(2) + i-reg(3) index + i-reg(4) value +
+    // 2B descr(LE 1).
+    let code = [byte, 0x02, 0x03, 0x04, 0x01, 0x00];
+    let cpu = PureArrayTestCpu;
+    let items_base = 8usize;
+    let field_offset = 8usize;
+    let item_size = 32usize;
+    let field_size = 1usize;
+    let valid_at = items_base + field_offset;
+    let mut storage = vec![0u8; items_base + item_size];
+    storage[..std::mem::size_of::<usize>()].copy_from_slice(&1usize.to_ne_bytes());
+    storage[valid_at] = 0x01;
+    let ptr = storage.as_ptr() as i64;
+    let descr = crate::descr::make_interior_field_descr(
+        1,
+        items_base,
+        item_size,
+        field_offset,
+        field_size,
+        1,
+        2,
+    );
+    let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr];
+
+    let mut tc = fresh_trace_ctx();
+    tc.set_cpu(Some(&cpu));
+    let mut regs_r = distinct_const_refs(&mut tc, 8);
+    let mut regs_i = distinct_const_ints(&mut tc, 8);
+    regs_r[2] = tc.const_ref(ptr);
+    regs_i[3] = tc.const_int(0);
+    regs_i[4] = tc.const_int(0);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    step(&code, 0, &mut wc).expect("setinteriorfield_gc into a pre-existing array");
+    drop(wc);
+    assert_eq!(
+        storage[valid_at], 0x00,
+        "the walk must store the new f_valid byte"
+    );
+
+    super::fbw_store_journal_rollback();
+    assert_eq!(
+        storage[valid_at], 0x01,
+        "a non-commit abort must restore the pre-walk f_valid byte"
+    );
+
+    pyre_object::setinteriorfield(
+        storage.as_mut_ptr().cast::<pyre_object::GcTypedArray>(),
+        items_base,
+        0,
+        field_offset,
+        field_size,
+        item_size,
+        1,
+        0,
+    );
+    assert_eq!(
+        storage[valid_at], 0x00,
+        "residual replay of the region must apply the store once"
+    );
+    drop(storage);
+}
+
 #[test]
 fn getarrayitem_gc_r_cache_hit_returns_cached_box() {
     // Pre-cache (array, index, descr) →
@@ -35806,44 +35904,36 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
     }
 }
 
-/// `generator.py generatorentry_driver` declares one Ref green (`pycode`)
-/// and two Ref reds (`gen`, `w_arg`). The dispatcher must select that schema
-/// by jdindex instead of requiring pypyjit's two Int greens.
-#[test]
-fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
+fn install_generatorentry_driver_descriptor() {
     crate::state::ensure_trace_test_driver();
-    {
-        let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp_mut();
-        let _ = meta.warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
-        let slot_ok = meta
-            .staticdata
-            .jitdrivers_sd
-            .get(crate::genentry_state::GENERATORENTRY_JD_INDEX)
-            .is_some_and(|jd| {
-                jd.green_kind_counts() == (0, 1, 0) && jd.red_kind_counts() == (0, 2, 0)
-            });
-        if !slot_ok {
-            let mut descriptor = crate::state::PyreJitState::generatorentry_driver_descriptor();
-            descriptor.index = Some(crate::genentry_state::GENERATORENTRY_JD_INDEX);
-            if let Some(slot) =
-                meta.jitdriver_sd_mut(crate::genentry_state::GENERATORENTRY_JD_INDEX)
-            {
-                descriptor.warmstate = slot.warmstate.clone();
-                *slot = descriptor;
-            }
-            meta.finish_setup_descrs_for_jitdrivers();
+    let (driver, _) = crate::driver::driver_pair();
+    let meta = driver.meta_interp_mut();
+    let _ = meta.warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
+    let slot_ok = meta
+        .staticdata
+        .jitdrivers_sd
+        .get(crate::genentry_state::GENERATORENTRY_JD_INDEX)
+        .is_some_and(|jd| jd.green_kind_counts() == (0, 1, 0) && jd.red_kind_counts() == (0, 2, 0));
+    if !slot_ok {
+        let mut descriptor = crate::state::PyreJitState::generatorentry_driver_descriptor();
+        descriptor.index = Some(crate::genentry_state::GENERATORENTRY_JD_INDEX);
+        if let Some(slot) = meta.jitdriver_sd_mut(crate::genentry_state::GENERATORENTRY_JD_INDEX) {
+            descriptor.warmstate = slot.warmstate.clone();
+            *slot = descriptor;
         }
-        let descriptor =
-            &meta.staticdata.jitdrivers_sd[crate::genentry_state::GENERATORENTRY_JD_INDEX];
-        assert_eq!(descriptor.green_kind_counts(), (0, 1, 0));
-        assert_eq!(descriptor.red_kind_counts(), (0, 2, 0));
+        meta.finish_setup_descrs_for_jitdrivers();
     }
+    let descriptor = &meta.staticdata.jitdrivers_sd[crate::genentry_state::GENERATORENTRY_JD_INDEX];
+    assert_eq!(descriptor.green_kind_counts(), (0, 1, 0));
+    assert_eq!(descriptor.red_kind_counts(), (0, 2, 0));
+    assert!(descriptor.no_loop_header);
+}
 
+fn generatorentry_merge_point_bytes() -> [u8; 11] {
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
-    let code = [
+    [
         jmp_byte,
         crate::genentry_state::GENERATORENTRY_JD_INDEX as u8,
         0x00, // green Ints
@@ -35855,7 +35945,17 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
         0x01,
         0x02, // red Refs: gen=r1, w_arg=r2
         0x00, // red Floats
-    ];
+    ]
+}
+
+/// `generator.py generatorentry_driver` declares one Ref green (`pycode`)
+/// and two Ref reds (`gen`, `w_arg`). The dispatcher must select that schema
+/// by jdindex instead of requiring pypyjit's two Int greens.
+/// Empty history (`if not any_operation: return`) stays `Continue`.
+#[test]
+fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
+    install_generatorentry_driver_descriptor();
+    let code = generatorentry_merge_point_bytes();
     let mut tc = fresh_trace_ctx();
     let pycode = tc.const_ref(test_pycode_ptr() as i64);
     let generator = tc.const_ref(0x2_0000);
@@ -35894,6 +35994,241 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
         .expect("generatorentry merge point must not require portal Int greens");
     assert_eq!(outcome, DispatchOutcome::Continue);
     assert_eq!(next_pc, code.len());
+}
+
+/// Empty history at a generatorentry merge stays inert
+/// (`pyjitpl.py` `if not any_operation: return`), including a top-level walk.
+#[test]
+fn jit_merge_point_generatorentry_empty_history_continues() {
+    install_generatorentry_driver_descriptor();
+    let code = generatorentry_merge_point_bytes();
+    let mut tc = fresh_trace_ctx();
+    assert_eq!(tc.num_ops(), 0);
+    let pycode = tc.const_ref(test_pycode_ptr() as i64);
+    let generator = tc.const_ref(0x2_0000);
+    let w_arg = tc.const_ref(0x3_0000);
+    let regs_r = RegisterBank::new([pycode, generator, w_arg]);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("empty generatorentry merge");
+    assert_eq!(outcome, DispatchOutcome::Continue);
+    assert_eq!(next_pc, code.len());
+    assert_eq!(
+        wc.trace_ctx.seen_loop_header_for_jdindex, -1,
+        "empty history must not auto-stamp"
+    );
+}
+
+/// `no_loop_header` + `any_operation` + top-level is `reached_loop_header`
+/// with greens `[pycode]` and reds `[gen, w_arg]`, not `Continue`.
+#[test]
+fn jit_merge_point_generatorentry_top_level_with_ops_closes_loop() {
+    install_generatorentry_driver_descriptor();
+    let code = generatorentry_merge_point_bytes();
+    let pycode_ptr = test_pycode_ptr();
+    let green_key_typed =
+        crate::genentry_state::genentry_green_key(pycode_ptr as pyre_object::PyObjectRef);
+    let green_key = green_key_typed.get_uhash();
+    let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
+    tc.set_green_key_values(green_key_typed.clone());
+    tc.seed_compile_and_run_once_merge_point();
+    assert!(
+        tc.has_merge_point_with_shape_assert(&green_key_typed, 2),
+        "seed must match header live-arg length so the first visit closes"
+    );
+    let _ = dummy_int_add_box(&mut tc);
+    assert!(tc.num_ops() > 0);
+    let pycode = tc.const_ref(pycode_ptr as i64);
+    let generator = tc.const_ref(0x2_0000);
+    let w_arg = tc.const_ref(0x3_0000);
+    let regs_r = RegisterBank::new([pycode, generator, w_arg]);
+    done_descr_ref_for_tests();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("generatorentry top-level merge");
+    assert_eq!(next_pc, code.len());
+    assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
+    match outcome {
+        DispatchOutcome::CloseLoop { jump_args, .. } => {
+            assert_eq!(jump_args.len(), 2);
+        }
+        other => panic!("expected reached_loop_header CloseLoop, got {other:?}"),
+    }
+}
+
+/// Nested generatorentry with ops takes `do_recursive_call(assembler_call=True)`
+/// (`SubLoopCalleeCallAssembler`), or one `should_unroll_one_iteration`
+/// Continue then assembler — not unconditional Continue.
+#[test]
+fn jit_merge_point_generatorentry_nested_with_ops_call_assembler() {
+    install_generatorentry_driver_descriptor();
+    let code = generatorentry_merge_point_bytes();
+    let mut tc = fresh_trace_ctx();
+    let _ = dummy_int_add_box(&mut tc);
+    assert!(tc.num_ops() > 0);
+    let pycode = tc.const_ref(test_pycode_ptr() as i64);
+    let generator = tc.const_ref(0x2_0000);
+    let w_arg = tc.const_ref(0x3_0000);
+    let regs_r = RegisterBank::new([pycode, generator, w_arg]);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: false,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("nested generatorentry merge");
+    assert_eq!(next_pc, code.len());
+    match outcome {
+        DispatchOutcome::SubLoopCalleeCallAssembler { .. } => {}
+        DispatchOutcome::Continue => {
+            let (second, second_next) =
+                step(&code, 0, &mut wc).expect("second nested generatorentry merge");
+            assert_eq!(second_next, code.len());
+            match second {
+                DispatchOutcome::SubLoopCalleeCallAssembler { .. } => {}
+                other => panic!("after one unroll expected CALL_ASSEMBLER, got {other:?}"),
+            }
+        }
+        other => panic!("expected CALL_ASSEMBLER or one unroll Continue, got {other:?}"),
+    }
+}
+
+/// `debug_merge_point` segmented-trace check runs for generatorentry
+/// (`force_finish_trace` and length > 0.8 * trace_limit) before the old
+/// generatorentry `Continue` return.
+#[test]
+fn jit_merge_point_generatorentry_force_finish_segments_long_trace() {
+    install_generatorentry_driver_descriptor();
+    let code = generatorentry_merge_point_bytes();
+    let pycode_ptr = test_pycode_ptr();
+    let green_key_typed =
+        crate::genentry_state::genentry_green_key(pycode_ptr as pyre_object::PyObjectRef);
+    let green_key = green_key_typed.get_uhash();
+    let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
+    tc.set_green_key_values(green_key_typed.clone());
+    tc.seed_compile_and_run_once_merge_point();
+    tc.set_trace_limit(1);
+    tc.set_force_finish(true);
+    let _ = dummy_int_add_box(&mut tc);
+    assert!(tc.num_ops() > tc.trace_limit() * 4 / 5);
+    let pycode = tc.const_ref(pycode_ptr as i64);
+    let generator = tc.const_ref(0x2_0000);
+    let w_arg = tc.const_ref(0x3_0000);
+    let regs_r = RegisterBank::new([pycode, generator, w_arg]);
+    done_descr_ref_for_tests();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("generatorentry force_finish merge");
+    assert_eq!(next_pc, code.len());
+    match outcome {
+        DispatchOutcome::SegmentTrace { .. } => {}
+        DispatchOutcome::CloseLoop { .. } => {
+            // Skeleton WalkContext refuses the blackhole latch, so the
+            // cut returns None and `reached_loop_header` still runs.
+            // The old generatorentry arm returned Continue here.
+        }
+        other => panic!("expected segmented cut or reached_loop_header close, got {other:?}"),
+    }
 }
 
 /// A green list with no concrete leading element cannot form the

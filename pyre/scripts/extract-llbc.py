@@ -494,7 +494,7 @@ LAYOUT_TARGET_RUSTFLAGS = '--cfg getrandom_backend="custom"'
 # The explicit ABI keeps comments, diagnostics, tests, the forwarding shim and
 # the Charon installer from invalidating every multi-minute artefact.
 # Layout sidecars retain SerDedup definitions from the serialized prelude.
-EXTRACTION_ABI = "2"
+EXTRACTION_ABI = "3"
 
 # Workspace resolution is a compiler input. Extraction-tool implementation
 # files are deliberately absent; FINGERPRINT_SCHEMA and EXTRACTION_ABI carry

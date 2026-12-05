@@ -518,7 +518,7 @@ pub(crate) fn absorb_semantic_program(
                 }
             }
             for (key, fields) in prog.struct_fields.fields {
-                acc.struct_fields.fields.entry(key).or_insert(fields);
+                absorb_struct_field_rows(&mut acc.struct_fields.fields, key, fields);
             }
             acc.struct_fields
                 .raw_word_owners
@@ -776,16 +776,28 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
     // per-artefact state is rebuilt each time, so note every artefact's
     // local bodies into it before that artefact lowers.
     for llbc in llbcs {
-        let prog = build_semantic_program_from_llbc_with_static_addrs_filtered(
-            llbc,
-            llbcs,
-            static_addrs,
-            jitdriver_receiver_roots,
-            module_filter,
-            function_filter,
-            &paint_tombstones,
-            struct_layouts.clone(),
-        )?;
+        // Earlier crates' intern rows (`graph_body.rs`
+        // `lower_prelinked_crate` `CrateLoweringState::new`): a
+        // later crate's Opaque `TypedItemsBlock` identity is empty,
+        // and `ll_fixed_items` reads the defining crate's
+        // `{integer, [T; 0]}` layout (`rlist.py`).
+        let prog = {
+            let prior: Vec<&crate::front::semantic::StructFieldRegistry> = merged
+                .as_ref()
+                .map(|program| vec![&program.struct_fields])
+                .unwrap_or_default();
+            build_semantic_program_from_llbc_with_static_addrs_filtered(
+                llbc,
+                llbcs,
+                static_addrs,
+                jitdriver_receiver_roots,
+                module_filter,
+                function_filter,
+                &paint_tombstones,
+                struct_layouts.clone(),
+                &prior,
+            )?
+        };
         absorb_semantic_program(
             &mut merged,
             prog,
@@ -3531,6 +3543,7 @@ pub fn build_semantic_program_from_llbc_with_static_addrs(
         None,
         no_tombstoned_leaves(),
         crate::codewriter::call::StructLayoutTable::default(),
+        &[],
     )
 }
 
@@ -3785,6 +3798,28 @@ pub(crate) struct CrateLowering<'l> {
     root_stack: RootStackAnalyzer<'l>,
 }
 
+/// One lltype `Struct` per type (`lltype.py` `Struct`): a foreign
+/// Opaque/Union identity row list
+/// ([`register_ambiguous_opaque_or_union_identity`]) carries no
+/// `_flds`, so the defining TypeDecl's rows replace it.
+fn absorb_struct_field_rows(
+    dst: &mut crate::front::semantic::FieldRows,
+    key: String,
+    rows: Vec<crate::front::semantic::FieldRow>,
+) {
+    use std::ops::Deref;
+    match dst.deref().get(&key) {
+        None => {
+            dst.entry(key).or_insert(rows);
+        }
+        Some(existing) => {
+            if existing.is_empty() && !rows.is_empty() {
+                dst.insert(key, rows);
+            }
+        }
+    }
+}
+
 /// Union harvested intern rows from an earlier crate. `or_insert` keeps
 /// the first row (`absorb_struct_fields`).
 fn absorb_struct_field_registry(
@@ -3792,9 +3827,7 @@ fn absorb_struct_field_registry(
     other: &crate::front::semantic::StructFieldRegistry,
 ) {
     for (key, fields) in other.fields.iter() {
-        dst.fields
-            .entry(key.clone())
-            .or_insert_with(|| fields.clone());
+        absorb_struct_field_rows(&mut dst.fields, key.clone(), fields.clone());
     }
     for root in &other.foreign_body_roots {
         dst.note_foreign_body_crate_root(root);
@@ -3807,35 +3840,10 @@ fn absorb_struct_field_registry(
 }
 
 impl CrateLoweringState {
-    pub(crate) fn new(
-        llbc: &Llbc,
-        cross_tombstoned_leaves: &std::collections::HashSet<String>,
-        func_hints: std::collections::HashMap<String, Vec<String>>,
-        skipped: LoweringSkips,
-        gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
-        program_raw_alloc_flavor_structs: &std::collections::HashSet<String>,
-        module_filter: Option<&std::collections::HashSet<String>>,
-        function_filter: Option<&std::collections::HashSet<String>>,
-        struct_layouts: crate::codewriter::call::StructLayoutTable,
-    ) -> Self {
-        Self::new_with_prior_struct_fields(
-            llbc,
-            cross_tombstoned_leaves,
-            func_hints,
-            skipped,
-            gc_struct_ids,
-            program_raw_alloc_flavor_structs,
-            module_filter,
-            function_filter,
-            struct_layouts,
-            &[],
-        )
-    }
-
-    /// `new` after previous crates' intern rows are in this registry.
+    /// Previous crates' intern rows (`prior_struct_fields`) are read into this registry first.
     /// Instantiation keys (`register_std_cell_instantiation_rows`) read
     /// those rows (`bookkeeper.py` `Bookkeeper.getuniqueclassdef`).
-    pub(crate) fn new_with_prior_struct_fields(
+    pub(crate) fn new(
         llbc: &Llbc,
         cross_tombstoned_leaves: &std::collections::HashSet<String>,
         func_hints: std::collections::HashMap<String, Vec<String>>,
@@ -5114,6 +5122,7 @@ fn build_semantic_program_from_llbc_with_static_addrs_filtered(
     function_filter: Option<&std::collections::HashSet<String>>,
     cross_tombstoned_leaves: &std::collections::HashSet<String>,
     struct_layouts: crate::codewriter::call::StructLayoutTable,
+    prior_struct_fields: &[&crate::front::semantic::StructFieldRegistry],
 ) -> Result<crate::front::semantic::SemanticProgram, LowerError> {
     let skips = LoweringSkips::default();
     let gc_struct_ids = harvest_declared_gc_facts(llbc).gc_struct_ids();
@@ -5127,6 +5136,7 @@ fn build_semantic_program_from_llbc_with_static_addrs_filtered(
         module_filter,
         function_filter,
         struct_layouts,
+        prior_struct_fields,
     );
     for loaded in loaded_llbcs {
         state.note_loaded_crate_bodies(loaded);

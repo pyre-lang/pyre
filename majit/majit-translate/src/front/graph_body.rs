@@ -219,7 +219,7 @@ impl GraphBodyProvider {
         let module_filter = mir::normalize_module_filter(module_paths);
         let paint_tombstones =
             mir::prelink_crate(&llbc, cross_tombstoned_leaves, raw_alloc_flavor_structs);
-        let mut state = CrateLoweringState::new_with_prior_struct_fields(
+        let mut state = CrateLoweringState::new(
             &llbc,
             &paint_tombstones,
             self.tables.func_hints.clone(),
@@ -240,7 +240,7 @@ impl GraphBodyProvider {
         }
         // Stub FUNC.RESULT tokens read the harvested intern rows ordinary
         // lowering uses (`std_cell_layout_present`). Collect after
-        // `CrateLoweringState::new_with_prior_struct_fields` so the
+        // `CrateLoweringState::new` so the
         // classifier sees one registry, including instantiation keys
         // published from earlier crates' layout rows.
         let (stubs, foreign) = self.collect_residual_stubs(
@@ -279,7 +279,7 @@ impl GraphBodyProvider {
             .collect();
         let paint_tombstones = mir::prelink_crate(&llbc, &HashSet::new(), &HashSet::new());
         let gc_struct_ids = mir::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-        let mut state = CrateLoweringState::new_with_prior_struct_fields(
+        let mut state = CrateLoweringState::new(
             &llbc,
             &paint_tombstones,
             self.tables.func_hints.clone(),

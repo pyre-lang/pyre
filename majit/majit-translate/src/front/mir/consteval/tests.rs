@@ -10,9 +10,10 @@ use crate::model::{CallTarget, OpKind};
 use majit_charon_reader::{Llbc, ullbc::NameSeg};
 
 use crate::front::mir::tests::{
-    const_artifact, empty_generics, empty_llbc, fixture_llbc, init_fun, item_meta_json,
-    llbc_with_types, llbc_with_types_funs_globals, named_const_global, nullary_calls_ending,
-    option_enum, reader_fun, scalar_ty, span_json, u32_ty, unit_fn_ptr, usize_ty,
+    const_artifact, empty_generics, empty_llbc, fixture_llbc, init_fun, interior_adt,
+    interior_meta, item_meta_json, llbc_with_types, llbc_with_types_funs_globals,
+    named_const_global, nullary_calls_ending, option_enum, reader_fun, scalar_ty, span_json,
+    u32_ty, unit_fn_ptr, usize_ty,
 };
 
 /// `Isize`/`Usize` truncate to the target word (`lltype.py` `cast_primitive`).
@@ -4947,4 +4948,133 @@ fn decode_const_lit_str() {
         super::decode_const_lit(&llbc, &str_expr),
         Some(ConstLit::Str(s)) if s == "utf-8"
     ));
+}
+
+fn unresolved_repr_c_layout(align_modif: serde_json::Value) -> serde_json::Value {
+    serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "repr": {
+                "repr_algo": "C",
+                "align_modif": align_modif,
+                "transparent": false
+            },
+            "variant_layouts": []
+        }
+    }])
+}
+
+fn generic_repr_c_adt_node(id: u64, type_args: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": id,
+            "generics": {
+                "regions": [],
+                "types": type_args,
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+/// Unresolved `repr(C)` `{ tag: u8, ptr: *const [T] }` with sized `T`.
+/// A one-word RawPtr would size as (16, 8) on lp64; the fat pointee
+/// must decline (`llmemory.sizeof`) or report the two-word C size.
+#[test]
+fn generic_repr_c_unsized_pointer_field_is_not_thin() {
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let u8_ty = scalar_ty("U8");
+    let slice_ptr = serde_json::json!({
+        "RawPtr": [{"Slice": [typevar, null]}, "Const"]
+    });
+    let decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "FatPair"], true),
+        "kind": {"Struct": [
+            {"name": "tag", "ty": u8_ty.clone(), "attr_info": null},
+            {"name": "ptr", "ty": slice_ptr, "attr_info": null}
+        ]},
+        "layout": unresolved_repr_c_layout(serde_json::Value::Null)
+    });
+    let llbc = llbc_with_types("fixture", vec![decl], vec![]);
+    let node = generic_repr_c_adt_node(0, vec![u8_ty]);
+    let sized = super::instantiated_field_size_align(&llbc, &node, &[], &[], 0);
+    assert_ne!(
+        sized,
+        Some((16, 8)),
+        "a *const [T] field must not size as a thin pointer: {sized:?}"
+    );
+    if crate::layout::target_word_size() == 8 {
+        assert!(
+            sized.is_none() || sized == Some((24, 8)),
+            "lp64 fat-pointer field is residual or (24, 8), got {sized:?}"
+        );
+    }
+}
+
+/// Unresolved `repr(C, align(64))` `{ value: T }` with `T = u8`.
+/// Field offsets ignore Align; the C size / stride is 64.
+#[test]
+fn generic_repr_c_align_64_u8_is_64() {
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let u8_ty = scalar_ty("U8");
+    let decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "Aligned"], true),
+        "kind": {"Struct": [
+            {"name": "value", "ty": typevar, "attr_info": null}
+        ]},
+        "layout": unresolved_repr_c_layout(serde_json::json!({"Align": 64}))
+    });
+    let llbc = llbc_with_types("fixture", vec![decl], vec![]);
+    let node = generic_repr_c_adt_node(0, vec![u8_ty]);
+    assert_eq!(
+        super::instantiated_field_size_align(&llbc, &node, &[], &[], 0),
+        Some((64, 64))
+    );
+}
+
+/// Generic `{u64, u64, T}` `repr(C)` whose layout offsets are unresolved.
+/// `Align` does not change field offsets (`llmemory.offsetof`).
+#[test]
+fn generic_repr_c_index_pair_field_offset() {
+    let u64_ty = scalar_ty("U64");
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let inner = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["alloc", "sync", "Inner"], true),
+        "kind": {"Struct": [
+            {"name": "a", "ty": u64_ty.clone(), "attr_info": null},
+            {"name": "b", "ty": u64_ty.clone(), "attr_info": null},
+            {"name": "payload", "ty": typevar, "attr_info": null}
+        ]},
+        "layout": unresolved_repr_c_layout(serde_json::json!({"Align": 2}))
+    });
+    let wide = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["fixture", "Wide"], true),
+        "kind": {"Struct": [
+            {"name": "pad", "ty": u64_ty.clone(), "attr_info": null}
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 32,
+                "align": 32,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"repr_algo": "C", "align_modif": null, "transparent": false}
+            }
+        }]
+    });
+    let llbc = llbc_with_types("fixture", vec![inner, wide], vec![]);
+    let decl = llbc.type_by_id(0).expect("Inner decl");
+    assert_eq!(
+        super::repr_c_struct_field_offset(&llbc, decl, &[u64_ty], 2),
+        Some(16)
+    );
+    assert_eq!(
+        super::repr_c_struct_field_offset(&llbc, decl, &[interior_adt(1)], 2),
+        Some(32)
+    );
 }

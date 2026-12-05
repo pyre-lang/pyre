@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::super::flowspace::model::{
     Block, BlockKey, BlockRef, GraphKey, GraphRef, Hlvalue, LinkKey, LinkRef, Variable, checkgraph,
 };
-use super::bookkeeper::{Bookkeeper, PositionKey};
+use super::bookkeeper::{Bookkeeper, ImmutableCacheKey, PositionKey};
 use super::classdesc::{ClassAttrJournal, ClassDef};
 use super::listdef::{ItemOwner, ListItem, ListItemJournal};
 use super::model::{SomeValue, TLS, UnionError, unionof};
@@ -452,6 +452,7 @@ pub(crate) struct AddedBlocksGuard<'a> {
     saved_annotation_snapshots: Option<Option<IndexMap<BlockKey, BlockAnnotationSnapshot>>>,
     saved_listitem_journal: Option<Option<ListItemJournal>>,
     saved_class_attr_journal: Option<Option<ClassAttrJournal>>,
+    saved_immutable_cache_journal: Option<Option<Vec<ImmutableCacheKey>>>,
     annotated_at_entry: std::collections::HashSet<BlockKey>,
     /// `links_followed` at scope entry. `flowin` records a link only
     /// after the block's ops bind (`annrpython.py` `flowin`: a
@@ -512,6 +513,17 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                 && let Some(journal) = journal.as_mut()
             {
                 journal.rollback();
+            }
+            // `immutablevalue` cached prebuilt lists this scope populated; the
+            // rollback above emptied their items. Drop the entries so the next
+            // lookup rebuilds them (`bookkeeper.py` `immutable_cache`).
+            if let Ok(mut journal) = self.ann.bookkeeper.immutable_cache_journal.try_borrow_mut()
+                && let Some(keys) = journal.as_mut()
+                && let Ok(mut cache) = self.ann.bookkeeper.immutable_cache.try_borrow_mut()
+            {
+                for key in keys.drain(..) {
+                    cache.remove(&key);
+                }
             }
             // `flowin` does not follow a link out of a `simple_call` that
             // raised `BlockedInference`. A reflow inside this scope may
@@ -626,6 +638,11 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
         }
         if let Some(saved) = self.saved_class_attr_journal.take()
             && let Ok(mut journal) = self.ann.class_attr_journal.try_borrow_mut()
+        {
+            *journal = saved;
+        }
+        if let Some(saved) = self.saved_immutable_cache_journal.take()
+            && let Ok(mut journal) = self.ann.bookkeeper.immutable_cache_journal.try_borrow_mut()
         {
             *journal = saved;
         }
@@ -1211,6 +1228,11 @@ impl RPythonAnnotator {
             .class_attr_journal
             .borrow_mut()
             .replace(ClassAttrJournal::new());
+        let saved_immutable_cache_journal = self
+            .bookkeeper
+            .immutable_cache_journal
+            .borrow_mut()
+            .replace(Vec::new());
         // `complete_helpers` is the RPython helper-graph drive: its
         // `finally` only restores `added_blocks` (annrpython.py),
         // never evicting blocks.  Pre-commit so the guard's
@@ -1222,6 +1244,7 @@ impl RPythonAnnotator {
             saved_annotation_snapshots: Some(saved_annotation_snapshots),
             saved_listitem_journal: Some(saved_listitem_journal),
             saved_class_attr_journal: Some(saved_class_attr_journal),
+            saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
             annotated_at_entry: std::collections::HashSet::new(),
             links_followed_at_entry: self.links_followed.borrow().clone(),
             committed: std::cell::Cell::new(true),
@@ -1831,6 +1854,11 @@ impl RPythonAnnotator {
             .class_attr_journal
             .borrow_mut()
             .replace(ClassAttrJournal::new());
+        let saved_immutable_cache_journal = self
+            .bookkeeper
+            .immutable_cache_journal
+            .borrow_mut()
+            .replace(Vec::new());
         let annotated_at_entry: std::collections::HashSet<BlockKey> =
             self.annotated.borrow().keys().cloned().collect();
         let links_followed_at_entry = self.links_followed.borrow().clone();
@@ -1840,6 +1868,7 @@ impl RPythonAnnotator {
             saved_annotation_snapshots: Some(saved_annotation_snapshots),
             saved_listitem_journal: Some(saved_listitem_journal),
             saved_class_attr_journal: Some(saved_class_attr_journal),
+            saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
             annotated_at_entry,
             links_followed_at_entry,
             committed: std::cell::Cell::new(false),
@@ -3570,12 +3599,13 @@ fn ann_malloc_from_type_arg(ann: &RPythonAnnotator, type_arg: &Hlvalue) -> SomeV
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::flowspace::model::{Block, FunctionGraph};
+    use super::super::super::flowspace::model::{Block, ConstValue, FunctionGraph};
     use super::super::model::SomeInteger;
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     #[test]
     fn failed_subject_restores_a_shared_listitem_merge() {
@@ -4970,6 +5000,54 @@ mod tests {
         assert!(
             !nonneg,
             "outer rollback must not undo a committed inner widen"
+        );
+    }
+
+    #[test]
+    fn failed_subject_does_not_poison_prebuilt_string_list_cache() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let list = ConstValue::List(Arc::new(vec![
+            ConstValue::byte_str("hello"),
+            ConstValue::byte_str("world"),
+        ]));
+        let scope = ann.enter_added_blocks_scope();
+        let first = ann.bookkeeper.immutablevalue(&list).unwrap();
+        let SomeValue::List(first_list) = &first else {
+            panic!("expected SomeList");
+        };
+        assert!(matches!(
+            first_list.listdef.read_item(None),
+            SomeValue::String(_)
+        ));
+        drop(scope);
+        let second = ann.bookkeeper.immutablevalue(&list).unwrap();
+        let SomeValue::List(second_list) = &second else {
+            panic!("expected SomeList");
+        };
+        assert!(matches!(
+            second_list.listdef.read_item(None),
+            SomeValue::String(_)
+        ));
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let list = ConstValue::List(Arc::new(vec![
+            ConstValue::byte_str("hello"),
+            ConstValue::byte_str("world"),
+        ]));
+        let scope = ann.enter_added_blocks_scope();
+        let first = ann.bookkeeper.immutablevalue(&list).unwrap();
+        let SomeValue::List(first_list) = first else {
+            panic!("expected SomeList");
+        };
+        scope.commit();
+        drop(scope);
+        let second = ann.bookkeeper.immutablevalue(&list).unwrap();
+        let SomeValue::List(second_list) = second else {
+            panic!("expected SomeList");
+        };
+        assert!(
+            first_list.listdef.same_as(&second_list.listdef),
+            "committed entries stay cached"
         );
     }
 

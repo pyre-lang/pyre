@@ -337,8 +337,8 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
                 Some(&Some(false)) => out.push_str("            &"),
                 _ => out.push_str("            "),
             }
-            out.push_str("::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a");
-            let _ = write!(out, "{i}),\n");
+            out.push_str("unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a");
+            let _ = write!(out, "{i}) }},\n");
         }
         out.push_str("        )");
     }

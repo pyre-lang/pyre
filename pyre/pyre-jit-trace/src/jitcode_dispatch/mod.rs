@@ -3287,6 +3287,29 @@ fn create_segmented_trace<Sym: WalkSym>(
     }))
 }
 
+/// `MIFrame.debug_merge_point` segmented-trace check (`pyjitpl.py`):
+/// `force_finish_trace` and `history.length() > trace_limit * 0.8`.
+///
+/// Driver-generic: does not require pypyjit greens
+/// `(next_instr, is_being_profiled)`. Callers that must skip a green with
+/// compiled targets (`reached_loop_header` still JUMPs) gate this
+/// themselves. Top-level only: a sub-walk's outcome is consumed by
+/// `try_walker_inline_user_call`, which has no route to the compile half.
+fn maybe_segment_at_debug_merge_point<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    mp_opcode_pc: usize,
+    mp_green_pc: usize,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if ctx.is_top_level
+        && ctx.trace_ctx.force_finish_trace()
+        && ctx.trace_ctx.num_ops() > ctx.trace_ctx.trace_limit() * 4 / 5
+    {
+        create_segmented_trace(ctx, mp_opcode_pc, mp_green_pc, false)
+    } else {
+        Ok(None)
+    }
+}
+
 impl PartialEq for DispatchOutcome {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -3492,18 +3515,21 @@ fn current_walk_frame_pycode<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> Op
 
 /// Shared inlined-frame loop-cut: `opimpl_jit_merge_point` depth>0
 /// ladder — auto-stamp when `no_loop_header` and seen < 0, assert
-/// `seen == jdindex`, consume, `should_unroll_one_iteration`, then
-/// `get_or_make_portal_assembler_token_arc`.
-fn try_surface_inline_subloop_for_pycode<Sym: WalkSym>(
+/// `seen == jdindex`, consume, `should_unroll_one_iteration(greenboxes)`,
+/// then `do_recursive_call(..., assembler_call=True)`.
+///
+/// `greenboxes` is the driver's own green list: pypyjit
+/// `[next_instr, is_being_profiled, pycode]`, generatorentry `[pycode]`.
+fn try_surface_inline_subloop_for_greenboxes<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    callee_code: usize,
-    next_instr: usize,
-    is_being_profiled: bool,
+    jdindex: usize,
+    greens: &[i64],
+    target_pc: usize,
     carrier_resume: bool,
     op_pc: usize,
     op_next_pc: usize,
     no_loop_header: bool,
-    jdindex: usize,
+    make_token: impl FnOnce() -> Option<std::sync::Arc<majit_backend::JitCellToken>>,
 ) -> Option<(DispatchOutcome, usize)> {
     // `opimpl_jit_merge_point`: `if seen < 0` and `no_loop_header`,
     // stamp this merge's jdindex before the mix-up assert.
@@ -3518,28 +3544,56 @@ fn try_surface_inline_subloop_for_pycode<Sym: WalkSym>(
              the following jit_merge_point's"
         );
     }
-    let greens = [
-        next_instr as i64,
-        is_being_profiled as i64,
-        callee_code as i64,
-    ];
     let should_unroll = ctx
         .trace_ctx
         .metainterp_sd()
         .jitdrivers_sd
         .get(jdindex)
         .and_then(|jd| jd.warmstate.as_ref())
-        .map(|ws| ws.borrow().should_unroll_one_iteration(&greens))
+        .map(|ws| ws.borrow().should_unroll_one_iteration(greens))
         .unwrap_or(false);
     surface_inline_subloop_after_back_edge(
         ctx.trace_ctx,
         &ctx.frame_state,
-        next_instr,
+        target_pc,
         carrier_resume,
         op_pc,
         op_next_pc,
         no_loop_header,
         should_unroll,
+        make_token,
+    )
+}
+
+/// Shared inlined-frame loop-cut: `opimpl_jit_merge_point` depth>0
+/// ladder — auto-stamp when `no_loop_header` and seen < 0, assert
+/// `seen == jdindex`, consume, `should_unroll_one_iteration`, then
+/// `get_or_make_portal_assembler_token_arc`.
+fn try_surface_inline_subloop_for_pycode<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    callee_code: usize,
+    next_instr: usize,
+    is_being_profiled: bool,
+    carrier_resume: bool,
+    op_pc: usize,
+    op_next_pc: usize,
+    no_loop_header: bool,
+    jdindex: usize,
+) -> Option<(DispatchOutcome, usize)> {
+    let greens = [
+        next_instr as i64,
+        is_being_profiled as i64,
+        callee_code as i64,
+    ];
+    try_surface_inline_subloop_for_greenboxes(
+        ctx,
+        jdindex,
+        &greens,
+        next_instr,
+        carrier_resume,
+        op_pc,
+        op_next_pc,
+        no_loop_header,
         || {
             let pin = majit_metainterp::GreenRefPin::pin_one(callee_code);
             let w_code = pin.get() as *const ();
@@ -14958,6 +15012,9 @@ struct ReachedLoopHeader {
     code_ptr: *const (),
     next_instr: usize,
     is_being_profiled: bool,
+    /// `generatorentry_driver` greens are `[pycode]`; pypyjit is
+    /// `(next_instr, is_being_profiled, pycode)`.
+    generatorentry_green: bool,
     reds: Vec<OpRef>,
     /// Register indices of the int/ref/float red lists, in that order.
     red_i_regs: Vec<usize>,
@@ -14985,6 +15042,7 @@ fn reached_loop_header<Sym: WalkSym>(
         code_ptr,
         next_instr,
         is_being_profiled,
+        generatorentry_green,
         reds,
         red_i_regs,
         red_r_regs,
@@ -15116,11 +15174,17 @@ fn reached_loop_header<Sym: WalkSym>(
         0,
         "missing virtual_ref_finish()? reached_loop_header with open virtualrefs"
     );
-    let key = crate::driver::make_green_key(
-        pyre_object::gc_roots::shadow_stack_get(header_code_slot) as *const (),
-        next_instr,
-        is_being_profiled,
-    );
+    let pinned_code = pyre_object::gc_roots::shadow_stack_get(header_code_slot) as *const ();
+    let (key, live_typed) = if generatorentry_green {
+        let typed =
+            crate::genentry_state::genentry_green_key(pinned_code as pyre_object::PyObjectRef);
+        (typed.get_uhash(), typed)
+    } else {
+        (
+            crate::driver::make_green_key(pinned_code, next_instr, is_being_profiled),
+            crate::driver::make_green_key_typed(pinned_code, next_instr, is_being_profiled),
+        )
+    };
     if ctx.is_top_level && ctx.is_authoritative_executor {
         let (driver, _) = crate::driver::driver_pair();
         let has_partial = driver.meta_interp().partial_trace().is_some();
@@ -15171,11 +15235,6 @@ fn reached_loop_header<Sym: WalkSym>(
             majit_metainterp::mc_diag_bump(27);
         }
     }
-    let live_typed = crate::driver::make_green_key_typed(
-        pyre_object::gc_roots::shadow_stack_get(header_code_slot) as *const (),
-        next_instr,
-        is_being_profiled,
-    );
     // `has_merge_point_same_greenkey` asserts every registered merge point
     // shares this length (`assert len(original_boxes) == len(live_arg_boxes)`).
     if ctx
@@ -15229,6 +15288,31 @@ pub(crate) fn portal_assembler_token(
     ];
     let red_types = [Type::Ref, Type::Ref];
     driver.get_or_make_portal_assembler_token_arc(&pin, &mut live, &greenboxes, &red_types)
+}
+
+/// `warmstate.py get_assembler_token` for `generatorentry_driver` greens
+/// `[pycode]`. `None` is the no-driver or missing-slot case; the caller
+/// still records the recursive portal call.
+fn generatorentry_assembler_token(
+    pycode: usize,
+) -> Option<std::sync::Arc<majit_backend::JitCellToken>> {
+    let pin = majit_metainterp::GreenRefPin::pin_one(pycode);
+    let mut live = pin.live_clone(&crate::genentry_state::genentry_green_key(
+        pin.get() as pyre_object::PyObjectRef
+    ));
+    let (driver, _) = crate::driver::try_driver_pair()?;
+    let greenboxes = [Value::Ref(majit_ir::GcRef(pin.get()))];
+    let red_types = [Type::Ref, Type::Ref];
+    let hash = live.get_uhash();
+    driver
+        .meta_interp_mut()
+        .get_or_make_jitdriver_assembler_token_arc(
+            crate::genentry_state::GENERATORENTRY_JD_INDEX,
+            hash,
+            Some((&pin, &mut live)),
+            &greenboxes,
+            &red_types,
+        )
 }
 
 /// Portal driver index from the Python portal jitcode's stamped owner.
@@ -18540,28 +18624,103 @@ fn handle<Sym: WalkSym>(
                 .record_op(OpCode::DebugMergePoint, &debug_args);
 
             // `generator.py generatorentry_driver` has only the `pycode`
-            // green. This dispatcher is walking it as a nested driver body;
-            // its `gen` and `w_arg` reds remain in the decoded red registers.
-            // Apply `MIFrame.opimpl_jit_merge_point`'s per-driver
-            // `no_loop_header` bookkeeping without interpreting the payload
-            // as pypyjit's `(next_instr, is_being_profiled, pycode)` tuple.
+            // green. Decode that schema, then run the same
+            // `MIFrame.opimpl_jit_merge_point` protocol pypyjit uses:
+            // `debug_merge_point`'s segmented-trace check, the
+            // `no_loop_header` auto-stamp, then
+            // `reached_loop_header` / nested `do_recursive_call`.
+            // Pypyjit-only work (`note_debug_merge_point_py_pc`,
+            // `green_has_compiled_targets(next_instr, ..)`, bytecode
+            // loop-header `carrier_resume_at`) stays in the arm below.
             if generatorentry {
                 debug_assert_eq!(green_spec.as_slice(), &[majit_ir::GreenType::Ref]);
                 debug_assert_eq!(red_types.as_slice(), &[Type::Ref, Type::Ref]);
                 debug_assert_eq!(green_values.len(), 1);
                 debug_assert_eq!(red_ops.len(), 2);
-                if ctx.trace_ctx.seen_loop_header_for_jdindex < 0 && any_operation && no_loop_header
-                {
-                    ctx.trace_ctx.seen_loop_header_for_jdindex = jdindex as i32;
+                if let Some(outcome) = maybe_segment_at_debug_merge_point(ctx, op.pc, 0)? {
+                    return Ok((outcome, op.next_pc));
                 }
-                if ctx.trace_ctx.seen_loop_header_for_jdindex >= 0 {
-                    debug_assert_eq!(ctx.trace_ctx.seen_loop_header_for_jdindex as usize, jdindex,);
-                    ctx.trace_ctx.seen_loop_header_for_jdindex = -1;
+                if ctx.trace_ctx.seen_loop_header_for_jdindex < 0 {
+                    // pyjitpl.py `if not any_operation: return`.
+                    if !any_operation {
+                        return Ok((DispatchOutcome::Continue, op.next_pc));
+                    }
+                    if no_loop_header {
+                        ctx.trace_ctx.seen_loop_header_for_jdindex = jdindex as i32;
+                        ctx.trace_ctx.seen_loop_header_jit_pc = None;
+                    } else {
+                        return Ok((DispatchOutcome::Continue, op.next_pc));
+                    }
+                }
+                assert!(
+                    ctx.trace_ctx.seen_loop_header_for_jdindex == jdindex as i32,
+                    "found a loop_header for a JitDriver that does not match \
+                     the following jit_merge_point's"
+                );
+                ctx.trace_ctx.seen_loop_header_for_jdindex = -1;
+                let pycode_ptr = match ctx.trace_ctx.concrete_of_opref(green_ops[0]) {
+                    Some(Value::Ref(gcref)) if gcref.0 != 0 => gcref.0 as *const (),
+                    _ => {
+                        return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
+                    }
+                };
+                if ctx.is_top_level {
+                    let _merge_code_roots = pyre_object::gc_roots::push_roots();
+                    let merge_code_slot =
+                        _merge_code_roots.pin_roots(&[pycode_ptr as pyre_object::PyObjectRef]);
+                    let code_ptr =
+                        pyre_object::gc_roots::shadow_stack_get(merge_code_slot) as *const ();
+                    match reached_loop_header(
+                        ctx,
+                        ReachedLoopHeader {
+                            code_ptr,
+                            next_instr: 0,
+                            is_being_profiled: false,
+                            generatorentry_green: true,
+                            reds: red_ops,
+                            red_i_regs,
+                            red_r_regs: red_r_regs.clone(),
+                            red_f_regs,
+                            sym_reds: SymRedWriteback::default(),
+                            snapshot_jit_pc: op.pc,
+                            markers: LoopHeaderMarkers {
+                                loop_header_marker_jit_pc: None,
+                                back_edge_pc: None,
+                                back_edge_marker_jit_pc: None,
+                                merge_point_registers_r: ctx.registers_r.to_vec(),
+                            },
+                        },
+                    )? {
+                        Some(outcome) => return Ok((outcome, op.next_pc)),
+                        None => {
+                            put_back_virtualizable_mapped_colors(
+                                ctx,
+                                op.pc,
+                                op.next_pc,
+                                &red_r_regs,
+                            );
+                            return Ok((DispatchOutcome::Continue, op.next_pc));
+                        }
+                    }
+                }
+                let greens = [green_values[0]];
+                if let Some(outcome) = try_surface_inline_subloop_for_greenboxes(
+                    ctx,
+                    jdindex,
+                    &greens,
+                    0,
+                    false,
+                    op.pc,
+                    op.next_pc,
+                    no_loop_header,
+                    || generatorentry_assembler_token(pycode_ptr as usize),
+                ) {
+                    return Ok(outcome);
                 }
                 return Ok((DispatchOutcome::Continue, op.next_pc));
             }
 
-            let (pc_green, code_green, next_instr, is_being_profiled) =
+            let (_pc_green, code_green, next_instr, is_being_profiled) =
                 portal_greens.expect("pypyjit merge point has portal greens");
             note_debug_merge_point_py_pc(&mut ctx.session.borrow_mut(), next_instr as u32);
 
@@ -18595,12 +18754,9 @@ fn handle<Sym: WalkSym>(
             // `try_walker_inline_user_call`, which has no route to the driver
             // arm that owns the compile half — surfacing it from there would
             // abort the enclosing trace instead of segmenting it.
-            if ctx.is_top_level
-                && ctx.trace_ctx.force_finish_trace()
-                && ctx.trace_ctx.num_ops() > ctx.trace_ctx.trace_limit() * 4 / 5
-                && !green_has_compiled_targets(ctx, code_green, next_instr, is_being_profiled)
-            {
-                if let Some(outcome) = create_segmented_trace(ctx, op.pc, next_instr, false)? {
+            // A green with compiled targets still JUMPs (`reached_loop_header`).
+            if !green_has_compiled_targets(ctx, code_green, next_instr, is_being_profiled) {
+                if let Some(outcome) = maybe_segment_at_debug_merge_point(ctx, op.pc, next_instr)? {
                     return Ok((outcome, op.next_pc));
                 }
             }
@@ -18997,6 +19153,7 @@ fn handle<Sym: WalkSym>(
                     code_ptr: pyre_object::gc_roots::shadow_stack_get(merge_code_slot) as *const (),
                     next_instr,
                     is_being_profiled,
+                    generatorentry_green: false,
                     reds,
                     red_i_regs,
                     red_r_regs: red_r_regs.clone(),

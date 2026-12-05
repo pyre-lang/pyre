@@ -41412,6 +41412,63 @@ mod tests {
         );
     }
 
+    /// `jtransform.py` `Transformer.rewrite_op_cast_int_to_uint` /
+    /// `rewrite_op_cast_uint_to_int` (`pass`): Identity, no jitcode op.
+    #[test]
+    fn cast_int_to_uint_and_cast_uint_to_int_emit_no_jitcode_op() {
+        for (name, src_ty, result_ty) in [
+            ("cast_int_to_uint", ValueType::Int, ValueType::Unsigned),
+            ("cast_uint_to_int", ValueType::Unsigned, ValueType::Int),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config);
+            let mut graph = FunctionGraph::new(name);
+            let entry = graph.startblock;
+            let operand = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: "v".into(),
+                        ty: src_ty,
+                        class_root: None,
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            let cast = graph
+                .push_op_var(
+                    entry,
+                    OpKind::UnaryOp {
+                        op: name.to_string(),
+                        operand: operand.clone(),
+                        result_ty,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(cast));
+            let result = transformer.transform(&graph);
+            let leftover: Vec<_> = result
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::UnaryOp { op, .. } if op == name
+                    )
+                })
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "{name} must emit no jitcode op; leftover={leftover:?} graph={}",
+                result.graph.dump()
+            );
+        }
+    }
+
     /// A canraise last op folded to a constant drops its exception exits.
     /// The materialized Const* does not count as the surviving last op.
     #[test]

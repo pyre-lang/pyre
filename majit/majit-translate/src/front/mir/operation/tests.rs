@@ -1,6 +1,6 @@
 use super::{
-    cast_call_segments, cast_kind_is_raw_ptr, instance_roots_match, int_binop_needs_ptr_to_int,
-    item_lltype_for_size,
+    cast_call_segments, cast_kind_is_raw_ptr, cast_kind_is_scalar, instance_roots_match,
+    int_binop_needs_ptr_to_int, item_lltype_for_size, same_width_signedness_cast_label,
 };
 
 use crate::model::{CallTarget, FunctionGraph, OpKind, ValueType};
@@ -154,6 +154,42 @@ fn cast_kind_raw_ptr_recognizes_atom_and_object_forms() {
     ));
     assert!(!cast_kind_is_raw_ptr(&serde_json::json!("Unsize")));
     assert!(!cast_kind_is_raw_ptr(&serde_json::json!({"Scalar": []})));
+}
+
+#[test]
+fn cast_kind_scalar_recognizes_dest_only_and_payload_forms() {
+    assert!(cast_kind_is_scalar(&serde_json::json!({
+        "Cast": {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    })));
+    assert!(cast_kind_is_scalar(&serde_json::json!({
+        "Cast": {"Scalar": [
+            {"Scalar": {"Integer": {"Signed": "I64"}}},
+            {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+        ]}
+    })));
+    assert!(cast_kind_is_scalar(
+        &serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+    ));
+    assert!(!cast_kind_is_scalar(
+        &serde_json::json!({"Cast": {"Unsize": null}})
+    ));
+    assert!(!cast_kind_is_scalar(
+        &serde_json::json!({"Cast": {"RawPtr": []}})
+    ));
+}
+
+#[test]
+fn same_width_signedness_cast_label_picks_convert_from_to_ops() {
+    assert_eq!(
+        same_width_signedness_cast_label(false, true),
+        Some("cast_int_to_uint")
+    );
+    assert_eq!(
+        same_width_signedness_cast_label(true, false),
+        Some("cast_uint_to_int")
+    );
+    assert_eq!(same_width_signedness_cast_label(false, false), None);
+    assert_eq!(same_width_signedness_cast_label(true, true), None);
 }
 
 #[test]

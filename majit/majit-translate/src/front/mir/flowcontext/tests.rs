@@ -16007,6 +16007,7 @@ fn concrete_i64_entry_rows_publish_one_qualified_spelling() {
         None,
         None,
         Default::default(),
+        &[],
     );
     let program = state.finish(Vec::new());
     let qualified = "pyre_object::rordereddict_entries::Entry<i64,*mut PyObject>";
@@ -16144,6 +16145,7 @@ fn concrete_object_key_entry_rows_from_storage_alias() {
         None,
         None,
         Default::default(),
+        &[],
     );
     let program = state.finish(Vec::new());
     let mut published: Vec<_> = program

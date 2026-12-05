@@ -18488,6 +18488,13 @@ pub(in crate::front::mir) fn enum_payload_instance_class_root(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
+    // A fieldless enum (and a borrow of one) is its discriminant integer
+    // by value, with no ClassDef: a scalar payload carries no class root.
+    if tyref_is_fieldless_enum_free(payload, llbc)
+        || tyref_is_borrowed_fieldless_enum_free(payload, llbc)
+    {
+        return None;
+    }
     let payload = strip_ty_indirections(tyref_node(payload, llbc)?, llbc)?;
     if let Some(root) = raw_ptr_pointee_class_root_with(payload, llbc, tombstoned) {
         return Some(root);

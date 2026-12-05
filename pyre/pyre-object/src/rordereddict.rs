@@ -1326,13 +1326,10 @@ pub fn ll_dictnext_trampoline<K, V, S>(d: &RDict<K, V, S>, from: usize) -> isize
 }
 
 /// `_ll_dictnext_reversed` (`rordereddict.py`). Last live slot strictly
-/// below `before`, or `-1`. look_inside_iff(isvirtual(d)).
+/// below `before`, or `-1`. No `look_inside_iff` / `unroll_safe`:
+/// `JitPolicy.look_inside_graph` residualizes the loop.
 pub fn ll_dictprev<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
-    if !majit_rlib::jit::we_are_jitted() || rdict_isvirtual(d) {
-        ll_dictprev_orig(d, before)
-    } else {
-        ll_dictprev_trampoline(d, before)
-    }
+    ll_dictprev_orig(d, before)
 }
 
 /// [3.15-spec] A cursor above `num_ever_used_items` is clamped and the walk
@@ -1344,7 +1341,6 @@ pub fn ll_dictprev<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
 /// (`test_dict.test_reversed_dict_keys_changed_during_iteration`), which
 /// the clamp reproduces through the `startlen` check in
 /// `dict_iter_descr_next`; stopping would end the iteration silently.
-#[majit_macros::unroll_safe]
 fn ll_dictprev_orig<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
     let mut i = before.min(d.num_ever_used_items);
     while i > 0 {
@@ -1354,12 +1350,6 @@ fn ll_dictprev_orig<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
         }
     }
     -1
-}
-
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn ll_dictprev_trampoline<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
-    ll_dictprev_orig(d, before)
 }
 
 /// `ll_dict_contains`. look_inside_iff(isvirtual(d)).
@@ -3275,6 +3265,23 @@ mod tests {
         expect.reverse();
         assert_eq!(rev, expect);
         assert_eq!(fwd.len(), d.len());
+    }
+
+    #[test]
+    fn ll_dictprev_clamps_cursor_above_num_ever_used_items() {
+        let mut d: RDict<u64, u64> = RDict::new();
+        for i in 0..5 {
+            d.insert(i, i);
+        }
+        let n = d.entry_slots();
+        assert_eq!(ll_dictprev(&d, n), ll_dictprev(&d, n + 10));
+        assert_eq!(ll_dictprev(&d, usize::MAX), ll_dictprev(&d, n));
+        assert_eq!(ll_dictprev(&d, n), 4);
+        d.clear();
+        d.insert(10, 10);
+        d.insert(20, 20);
+        assert_eq!(ll_dictprev(&d, usize::MAX), 1);
+        assert_eq!(ll_dictprev(&d, d.entry_slots() + 100), 1);
     }
 
     #[test]
