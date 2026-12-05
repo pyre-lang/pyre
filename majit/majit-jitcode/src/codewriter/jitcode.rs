@@ -1826,41 +1826,7 @@ impl std::fmt::Display for SwitchDictDescr {
 /// `JitCode(AbstractDescr)`, `SwitchDictDescr`). pyre uses an enum to
 /// represent the same heterogeneous list, shared between the codewriter
 /// assembler and the metainterp blackhole.
-/// RPython `descr.py` `RESULT_ERASED` component of the call-descr cache
-/// key. The Rust port still collapses most low-level pointer shapes to
-/// `Type::Ref`, but the field is kept explicit so the descriptor table has the
-/// same structural slot as upstream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CallResultErasedKey {
-    Void,
-    Signed,
-    Unsigned,
-    SingleFloat,
-    Float,
-    SignedLongLong,
-    GcRef,
-    Address,
-}
-
-impl CallResultErasedKey {
-    pub fn from_ir_type(result_type: majit_ir::value::Type) -> Self {
-        Self::from_ir_layout(result_type, result_type == majit_ir::value::Type::Int, 8)
-    }
-
-    pub fn from_ir_layout(
-        result_type: majit_ir::value::Type,
-        result_signed: bool,
-        _result_size: usize,
-    ) -> Self {
-        match result_type {
-            majit_ir::value::Type::Void => Self::Void,
-            majit_ir::value::Type::Int if result_signed => Self::Signed,
-            majit_ir::value::Type::Int => Self::Unsigned,
-            majit_ir::value::Type::Ref => Self::GcRef,
-            majit_ir::value::Type::Float => Self::Float,
-        }
-    }
-}
+pub use majit_ir::descr::CallResultErasedKey;
 
 /// `descr.py CallDescr.create_call_stub` product: one monomorphic
 /// residual-call stub plus the bank mapping that places `args_i` /
@@ -2206,8 +2172,9 @@ impl BhCallDescr {
         // coarser IR type, so derive the backend layout from
         // `result_class()` first; SimpleCallDescr preserves specialised
         // 'L'/'S' classes there even though their IR type is Float/Int.
+        // `RESULT_ERASED` is stored on the interned descr
+        // (`CallDescr::result_erased`); do not re-derive it from the IR type.
         let result_class = cd.result_class();
-        let (_, _, result_erased) = result_type_char_layout_key(result_class);
         let result_signed = cd.is_result_signed();
         let result_size = cd.result_size();
         let arg_classes = cd.arg_classes();
@@ -2217,15 +2184,7 @@ impl BhCallDescr {
             result_type: result_class,
             result_signed,
             result_size,
-            result_erased: if result_class == 'i' || result_class == 'r' || result_class == 'f' {
-                CallResultErasedKey::from_ir_layout(cd.result_type(), result_signed, result_size)
-            } else {
-                // Preserve RPython's RESULT_ERASED key for 'S'/'L'/'v'.
-                // Keep `result_signed`/`result_size` from the concrete
-                // CallDescr above; the layout tuple only supplies the
-                // char-specific erased key.
-                result_erased
-            },
+            result_erased: cd.result_erased(),
             void_word_abi: result_class == 'v' && result_size == 8,
             extra_info: cd.get_extra_info().clone(),
             translated_effect_info_id: None,

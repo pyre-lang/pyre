@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use majit_backend::JitCellToken;
+use majit_ir::descr::CallResultErasedKey;
 use majit_ir::effectinfo::EffectInfoCell;
 use majit_ir::{
     CallDescr, DescrRef, EffectInfo, ExtraEffect, OopSpecIndex, RuntimeHelperKind, Type,
@@ -38,6 +39,9 @@ struct MetaCallDescr {
     result_class: char,
     result_signed: bool,
     result_size: usize,
+    /// `descr.py get_call_descr` `RESULT_ERASED` — the intern-key value
+    /// this descr was minted under.
+    result_erased: CallResultErasedKey,
     effect_info: Arc<EffectInfoCell>,
 }
 
@@ -112,6 +116,9 @@ impl CallDescr for MetaCallDescr {
     }
     fn result_size(&self) -> usize {
         self.result_size
+    }
+    fn result_erased(&self) -> CallResultErasedKey {
+        self.result_erased
     }
     /// `descr.py is_result_signed()` — `result_flag == FLAG_SIGNED`.
     ///
@@ -739,6 +746,7 @@ pub fn make_call_descr_with_effect(
         majit_ir::descr::result_class_of(result_type),
         result_signed,
         result_size,
+        CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
         effect_info,
     )
 }
@@ -761,6 +769,7 @@ pub fn make_call_descr_void_word_abi(arg_types: &[Type], effect_info: EffectInfo
         'v',
         false,
         8,
+        CallResultErasedKey::from_ir_layout(Type::Void, false, 8),
         effect_info,
     )
 }
@@ -782,6 +791,7 @@ pub fn make_call_descr_sized_with_effect(
         majit_ir::descr::result_class_of(result_type),
         result_signed,
         result_size,
+        CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
         effect_info,
     )
 }
@@ -796,6 +806,7 @@ pub fn make_call_descr_sized_with_translated_effect(
     result_class: char,
     result_signed: bool,
     result_size: usize,
+    result_erased: CallResultErasedKey,
     translated_effect_info_id: u32,
 ) -> DescrRef {
     let effect_info = majit_ir::effectinfo::translated_effect_info(translated_effect_info_id)
@@ -811,6 +822,7 @@ pub fn make_call_descr_sized_with_translated_effect(
         result_class,
         result_signed,
         result_size,
+        result_erased,
         effect_info,
     )
 }
@@ -822,6 +834,7 @@ fn make_call_descr_sized(
     result_class: char,
     result_signed: bool,
     result_size: usize,
+    result_erased: CallResultErasedKey,
     effect_info: EffectInfo,
 ) -> DescrRef {
     // `effectinfo.py` invariant: no new `EffectInfo` may be
@@ -859,6 +872,7 @@ fn make_call_descr_sized(
         result_class,
         result_signed,
         result_size,
+        result_erased,
         effect_info,
     )
 }
@@ -886,6 +900,7 @@ pub(crate) fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> De
             bh.result_type,
             bh.result_signed,
             result_size,
+            bh.result_erased,
             id,
         )
     } else {
@@ -896,6 +911,7 @@ pub(crate) fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> De
             bh.result_type,
             bh.result_signed,
             result_size,
+            bh.result_erased,
             bh.extra_info.clone(),
         )
     }
@@ -908,6 +924,7 @@ fn make_call_descr_sized_with_cell(
     result_class: char,
     result_signed: bool,
     result_size: usize,
+    result_erased: CallResultErasedKey,
     effect_info: Arc<majit_ir::effectinfo::EffectInfoCell>,
 ) -> DescrRef {
     let key = majit_ir::descr::LLType::func_key(
@@ -916,6 +933,7 @@ fn make_call_descr_sized_with_cell(
         result_class,
         result_signed,
         result_size,
+        result_erased,
         &effect_info,
     );
     let mut gc = majit_ir::descr::gc_cache().lock();
@@ -928,6 +946,7 @@ fn make_call_descr_sized_with_cell(
             result_class,
             result_signed,
             result_size,
+            result_erased,
             effect_info,
         });
         descr
@@ -1400,6 +1419,7 @@ mod translated_result_class_tests {
             'S',
             false,
             4,
+            CallResultErasedKey::SingleFloat,
             cell_id,
         );
         assert_eq!(singlefloat.as_call_descr().unwrap().result_class(), 'S');
@@ -1420,6 +1440,7 @@ mod translated_result_class_tests {
             'i',
             false,
             4,
+            CallResultErasedKey::Unsigned,
             cell_id,
         );
         assert_eq!(plain_int.as_call_descr().unwrap().result_class(), 'i');
@@ -1433,6 +1454,7 @@ mod translated_result_class_tests {
             'S',
             false,
             4,
+            CallResultErasedKey::SingleFloat,
             cell_id,
         );
         assert_eq!(singlefloat.as_call_descr().unwrap().arg_classes(), "i");
@@ -1443,10 +1465,74 @@ mod translated_result_class_tests {
             'i',
             false,
             4,
+            CallResultErasedKey::Unsigned,
             cell_id,
         );
         assert_eq!(single_arg.as_call_descr().unwrap().arg_classes(), "S");
         assert!(!std::sync::Arc::ptr_eq(&plain_int, &single_arg));
         assert!(std::sync::Arc::ptr_eq(&singlefloat, &again));
+    }
+}
+
+#[cfg(test)]
+mod result_erased_intern_tests {
+    use super::*;
+    use majit_ir::descr::CallResultErasedKey;
+    use majit_ir::{EffectInfo, ExtraEffect, OopSpecIndex, Type};
+    use majit_jitcode::jitcode::BhCallDescr;
+
+    fn address_bh() -> BhCallDescr {
+        BhCallDescr {
+            arg_classes: "i".to_string(),
+            result_type: 'i',
+            result_signed: false,
+            result_size: std::mem::size_of::<usize>(),
+            result_erased: CallResultErasedKey::Address,
+            void_word_abi: false,
+            extra_info: EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None),
+            translated_effect_info_id: None,
+            call_stub: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// `descr.py get_call_descr` keeps `RESULT_ERASED` on the CallDescr.
+    /// Serializing through `BhCallDescr::from_call_descr` and re-interning
+    /// must land on the same `_cache_call` object.
+    #[test]
+    fn an_address_keyed_descr_round_trips_through_from_call_descr() {
+        let interned = call_descr_from_bh(&address_bh());
+        assert_eq!(
+            interned.as_call_descr().unwrap().result_erased(),
+            CallResultErasedKey::Address
+        );
+        let again_bh = BhCallDescr::from_call_descr(interned.as_call_descr().unwrap());
+        assert_eq!(again_bh.result_erased, CallResultErasedKey::Address);
+        let re = call_descr_from_bh(&again_bh);
+        assert!(
+            std::sync::Arc::ptr_eq(&interned, &re),
+            "from_call_descr must keep RESULT_ERASED so re-intern hits the same Arc"
+        );
+    }
+
+    /// The metainterp intern (`call_descr_from_bh`) and the codewriter intern
+    /// (`CallDescriptor::to_descr_ref`) share `_cache_call` for one Address
+    /// RESULT.
+    #[test]
+    fn metainterp_and_codewriter_share_an_address_result_descr() {
+        let extra = EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None);
+        let mut descriptor =
+            majit_translate::CallDescriptor::from_signature(&[Type::Int], Type::Int, extra);
+        descriptor.result_signed = false;
+        descriptor.result_erased = CallResultErasedKey::Address;
+        let from_codewriter = descriptor.to_descr_ref();
+        let from_metainterp = call_descr_from_bh(&descriptor.to_bh_calldescr());
+        assert_eq!(
+            from_codewriter.as_call_descr().unwrap().result_erased(),
+            CallResultErasedKey::Address
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&from_codewriter, &from_metainterp),
+            "one RESULT_ERASED Address signature is one CallDescr"
+        );
     }
 }

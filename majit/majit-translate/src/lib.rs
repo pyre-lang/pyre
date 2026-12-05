@@ -5211,25 +5211,8 @@ fn callinfo_descr_index(
     let Some(cd) = calldescr.as_call_descr() else {
         panic!("callinfocollection row {oopspec:?} is not a calldescr");
     };
-    let result_type = cd.result_type();
-    let result_signed = cd.is_result_signed();
-    let result_size = cd.result_size();
     assembler.emit_ready_descr(jitcode::BhDescr::Call {
-        calldescr: jitcode::BhCallDescr {
-            arg_classes: cd.arg_classes(),
-            result_type: cd.result_class(),
-            result_signed,
-            result_size,
-            result_erased: jitcode::CallResultErasedKey::from_ir_layout(
-                result_type,
-                result_signed,
-                result_size,
-            ),
-            void_word_abi: cd.result_class() == 'v' && result_size == 8,
-            extra_info: cd.get_extra_info().clone(),
-            translated_effect_info_id: None,
-            call_stub: std::sync::OnceLock::new(),
-        },
+        calldescr: jitcode::BhCallDescr::from_call_descr(cd),
     })
 }
 

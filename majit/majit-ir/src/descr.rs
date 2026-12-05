@@ -345,6 +345,9 @@ pub enum LLType {
         result_signed: bool,
         /// descr.py:662: result_size = symbolic.get_size(RESULT_ERASED, tsc)
         result_size: usize,
+        /// `descr.py get_call_descr` `RESULT_ERASED`. Address and Unsigned share an
+        /// IR `Type::Int` unsigned word and stay distinct here.
+        result_erased: CallResultErasedKey,
         /// `descr.py:665` stores the canonical `EffectInfo` object in the key.
         /// `effectinfo.py` interns ordinary EIs process-globally, so
         /// object identity carries all six raw sets without copying them into
@@ -352,6 +355,40 @@ pub enum LLType {
         /// cell and therefore a fresh identity as well.
         effect_info_identity: usize,
     },
+}
+
+/// `descr.py` `RESULT_ERASED` component of the call-descr cache key.
+///
+/// `get_call_descr` derives this from the IR result layout
+/// (`from_ir_layout`). Callers that already hold the codewriter spelling
+/// (`CallDescriptor::result_erased`, `BhCallDescr::result_erased`) pass
+/// it through so Address and Unsigned do not share a descr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CallResultErasedKey {
+    Void,
+    Signed,
+    Unsigned,
+    SingleFloat,
+    Float,
+    SignedLongLong,
+    GcRef,
+    Address,
+}
+
+impl CallResultErasedKey {
+    pub fn from_ir_type(result_type: Type) -> Self {
+        Self::from_ir_layout(result_type, result_type == Type::Int, 8)
+    }
+
+    pub fn from_ir_layout(result_type: Type, result_signed: bool, _result_size: usize) -> Self {
+        match result_type {
+            Type::Void => Self::Void,
+            Type::Int if result_signed => Self::Signed,
+            Type::Int => Self::Unsigned,
+            Type::Ref => Self::GcRef,
+            Type::Float => Self::Float,
+        }
+    }
 }
 
 impl LLType {
@@ -395,17 +432,18 @@ pub fn path_hash(s: &str) -> u64 {
 
 /// ARRAY `_cache_array` identity (`descr.py get_array_descr`).
 ///
-/// Packed `BhDescr::Array.type_id` if non-zero, else `path_hash` of the
-/// codewriter `array_type_id`, else the gc `type_id` widened to u64, else
-/// 0 (no identity carrier). Shared by the runtime mint
-/// (`get_or_create_array_descr_with_full_id`) and the dispatch
-/// reconstruction (`dispatch_array_descr_ref`) so both land on the same
-/// `LLType::Array` slot.
+/// Packed `BhDescr::Array.type_id` if non-zero, else
+/// [`array_identity_hash`] of the codewriter `array_type_id`, else the gc
+/// `type_id` widened to u64, else 0 (no identity carrier). Shared by the
+/// runtime mint (`get_or_create_array_descr_with_full_id`) and the
+/// dispatch reconstruction (`dispatch_array_descr_ref`) so both land on
+/// the same `LLType::Array` slot. `array_identity_hash` maps a 0
+/// `path_hash` to 1, so an `array_type_id` producer is never key 0.
 pub fn array_cache_key(packed_cache_key: u64, array_type_id: Option<&str>, type_id: u32) -> u64 {
     if packed_cache_key != 0 {
         packed_cache_key
     } else if let Some(atid) = array_type_id {
-        path_hash(atid)
+        array_identity_hash(atid)
     } else if type_id != 0 {
         type_id as u64
     } else {
@@ -1418,6 +1456,7 @@ impl LLType {
         result_class: char,
         result_signed: bool,
         result_size: usize,
+        result_erased: CallResultErasedKey,
         effect: &Arc<crate::effectinfo::EffectInfoCell>,
     ) -> Self {
         LLType::Func {
@@ -1426,6 +1465,7 @@ impl LLType {
             result_class,
             result_signed,
             result_size,
+            result_erased,
             effect_info_identity: Arc::as_ptr(effect) as usize,
         }
     }
@@ -3882,12 +3922,15 @@ impl GcCache {
     ) -> DescrRef {
         let effect = crate::effectinfo::intern_effect_info(effect);
         let arg_classes = arg_classes_of(&arg_types);
+        let result_erased =
+            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size);
         let key = LLType::func_key(
             &arg_classes,
             result_type,
             result_class_of(result_type),
             result_signed,
             result_size,
+            result_erased,
             &effect,
         );
         // descr.py:667-668: cache hit
@@ -3902,6 +3945,7 @@ impl GcCache {
             result_type,
             result_signed,
             result_size,
+            result_erased,
             effect,
         ));
         self._cache_call.insert(key, descr.clone());
@@ -6911,6 +6955,18 @@ pub trait CallDescr: Descr {
         }
     }
 
+    /// `descr.py get_call_descr` `RESULT_ERASED`. The interned CallDescr
+    /// keeps the key it was minted under (`CallDescr.result_type` /
+    /// `result_flag` / stub). A site with no RESULT lltype falls back
+    /// to `from_ir_layout`.
+    fn result_erased(&self) -> CallResultErasedKey {
+        CallResultErasedKey::from_ir_layout(
+            self.result_type(),
+            self.is_result_signed(),
+            self.result_size(),
+        )
+    }
+
     /// Number of arguments.
     fn num_args(&self) -> usize {
         self.arg_types().len()
@@ -9439,6 +9495,9 @@ pub struct SimpleCallDescr {
     /// descr.py: CallDescr.result_flag — computed from result_type +
     /// result_signed in __init__ (descr.py).
     result_flag: ArrayFlag,
+    /// `descr.py get_call_descr` `RESULT_ERASED` — the intern-key value
+    /// this descr was minted under.
+    result_erased: CallResultErasedKey,
     effect: Arc<crate::effectinfo::EffectInfoCell>,
 }
 
@@ -9453,6 +9512,7 @@ impl Clone for SimpleCallDescr {
             result_class: self.result_class,
             result_size: self.result_size,
             result_flag: self.result_flag,
+            result_erased: self.result_erased,
             effect: self.effect.clone(),
         }
     }
@@ -9499,6 +9559,7 @@ impl SimpleCallDescr {
             result_class,
             result_signed,
             result_size,
+            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
             crate::effectinfo::intern_effect_info(effect),
         )
     }
@@ -9521,6 +9582,7 @@ impl SimpleCallDescr {
             result_class,
             result_signed,
             result_size,
+            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
             crate::effectinfo::intern_effect_info(effect),
         )
     }
@@ -9531,6 +9593,7 @@ impl SimpleCallDescr {
         result_type: Type,
         result_signed: bool,
         result_size: usize,
+        result_erased: CallResultErasedKey,
         effect: Arc<crate::effectinfo::EffectInfoCell>,
     ) -> Self {
         let arg_classes = arg_classes_of(&arg_types);
@@ -9542,6 +9605,7 @@ impl SimpleCallDescr {
             result_class_of(result_type),
             result_signed,
             result_size,
+            result_erased,
             effect,
         )
     }
@@ -9554,6 +9618,7 @@ impl SimpleCallDescr {
         result_class: char,
         result_signed: bool,
         result_size: usize,
+        result_erased: CallResultErasedKey,
         effect: Arc<crate::effectinfo::EffectInfoCell>,
     ) -> Self {
         let result_flag = match result_type {
@@ -9577,6 +9642,7 @@ impl SimpleCallDescr {
             result_class,
             result_size,
             result_flag,
+            result_erased,
             effect,
         }
     }
@@ -9652,6 +9718,9 @@ impl CallDescr for SimpleCallDescr {
     }
     fn result_size(&self) -> usize {
         self.result_size
+    }
+    fn result_erased(&self) -> CallResultErasedKey {
+        self.result_erased
     }
     fn get_extra_info(&self) -> &EffectInfo {
         self.effect.get()
@@ -9797,8 +9866,8 @@ pub fn vtable_field_descr(cache: &mut GcCache) -> DescrRef {
 pub fn tid_field_descr(cache: &mut GcCache) -> DescrRef {
     let key = incminimark_hdr_struct_key();
     let word = std::mem::size_of::<usize>();
-    cache.get_size_descr(key.clone(), word, 0, false);
-    cache.get_field_descr(
+    let parent = cache.get_size_descr(key.clone(), word, 0, false);
+    let tid = cache.get_field_descr(
         key,
         "tid",
         Some("header.tid"),
@@ -9813,7 +9882,17 @@ pub fn tid_field_descr(cache: &mut GcCache) -> DescrRef {
         Some(0),
         false,
         false,
-    ) as DescrRef
+    );
+    // `descr.py get_size_descr` fills `all_fielddescrs` via
+    // `heaptracker.all_fielddescrs`; `tid` is included. It is a Signed
+    // word, so it is not in `gc_fielddescrs`.
+    if let Some(sd) = parent
+        .as_any()
+        .and_then(|any| any.downcast_ref::<SimpleSizeDescr>())
+    {
+        sd.assign_all_fielddescrs(vec![tid.clone()]);
+    }
+    tid as DescrRef
 }
 
 /// gc.py `GcLLDescription.__init__` `self.memcpy_descr`.
@@ -13685,6 +13764,29 @@ mod tests {
         assert!(snap.iter().any(|d| Arc::ptr_eq(d, &a)));
         let sizes = cache.snapshot_sizes();
         assert!(sizes.iter().any(|d| Arc::ptr_eq(d, &parent)));
+        let tid_fd = a.as_field_descr().expect("FieldDescr");
+        let listed = parent.as_size_descr().expect("SizeDescr").all_fielddescrs();
+        let idx = tid_fd.index_in_parent();
+        let listed_tid = listed[idx]
+            .as_any()
+            .and_then(|any| any.downcast_ref::<SimpleFieldDescr>())
+            .expect("listed tid");
+        let minted_tid = a
+            .as_any()
+            .and_then(|any| any.downcast_ref::<SimpleFieldDescr>())
+            .expect("tid SimpleFieldDescr");
+        assert!(
+            std::ptr::eq(listed_tid, minted_tid),
+            "all_fielddescrs()[index_in_parent] is the tid descr"
+        );
+        assert!(
+            parent
+                .as_size_descr()
+                .expect("SizeDescr")
+                .gc_fielddescrs()
+                .is_empty(),
+            "HDR.tid is a Signed word, not a GC pointer"
+        );
     }
 }
 
@@ -13973,6 +14075,13 @@ pub fn make_array_descr_from_lltype_shape(
         SimpleArrayDescr::with_flag(u32::MAX, base_size, item_size, type_id, item_type, flag);
     descr.lendescr = lendescr;
     descr.is_pure = is_pure;
+    // `descr.py get_array_descr` `concrete_type`: `'f'` for Float /
+    // SingleFloat items.
+    descr.concrete_type = if item_type == Type::Float {
+        'f'
+    } else {
+        '\x00'
+    };
     descr.set_is_gc_managed(is_gc_managed);
     let arc = Arc::new(descr);
     if ei_index != u32::MAX {
@@ -14078,6 +14187,7 @@ pub fn make_call_descr_full_with_classes(
         result_class,
         result_signed,
         result_size,
+        CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
         crate::effectinfo::intern_effect_info(effect),
     )
 }
@@ -14094,6 +14204,7 @@ pub fn make_call_descr_full_with_classes_and_cell(
     result_class: char,
     result_signed: bool,
     result_size: usize,
+    result_erased: CallResultErasedKey,
     effect: Arc<crate::effectinfo::EffectInfoCell>,
 ) -> DescrRef {
     std::sync::Arc::new(SimpleCallDescr::new_with_effect_cell_and_result_class(
@@ -14104,6 +14215,7 @@ pub fn make_call_descr_full_with_classes_and_cell(
         result_class,
         result_signed,
         result_size,
+        result_erased,
         effect,
     ))
 }

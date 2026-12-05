@@ -832,6 +832,27 @@ jobs:
           --lib -- --ignored --test-threads=1 \
           compiler::tests::test_host_loop_external_jump_to
 
+    - name: Print macOS crash reports (cargo test)
+      # A test that re-execs itself (`gc_stress` isolation children) and dies
+      # on a signal leaves only its exit status in the log. ReportCrash writes
+      # the faulting thread's frames and registers to DiagnosticReports; the
+      # runner image is fresh, so every report there came from this job.
+      if: ${{ failure() && runner.os == 'macOS' }}
+      shell: bash
+      run: |
+        shopt -s nullglob
+        reports=(~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips)
+        if [ ${#reports[@]} -eq 0 ]; then
+          echo "no crash reports"
+          exit 0
+        fi
+        for report in "${reports[@]}"; do
+          echo "::group::$report"
+          cat "$report"
+          echo
+          echo "::endgroup::"
+        done
+
     - name: Cancel the run (cargo test failed)
       # A red `cargo test` ends the whole run: the tree does not pass its unit
       # tests, so the hours the other jobs would still spend measure a tree

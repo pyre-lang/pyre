@@ -23,12 +23,15 @@ fn vable_ir_type(field_type: &syn::Ident) -> TokenStream {
 /// `cpu.arraydescrof` on `getattr(VTYPE, name).TO`). Same hash as
 /// `virt_array.rs intern_virt_array_descr` (`array_identity_hash(type_name::<B>())`).
 /// A site with no owner struct (standalone `virtualizable!` offset-only
-/// arrays) has no backing type to name and keeps a layout spelling.
+/// arrays) has no backing type to name and keeps a layout spelling that
+/// includes the length offset (`get_field_arraylen_descr` keys on the
+/// enclosing ARRAY).
 /// Assumes `__gc: &mut GcCache` is in scope.
 pub(crate) fn vable_interned_array_descr_tokens(
     owner: Option<&syn::Path>,
     field: &syn::Ident,
     items_offset: &TokenStream,
+    length_offset: &TokenStream,
     item_size: &TokenStream,
     tp: &TokenStream,
     item_type: &syn::Ident,
@@ -46,23 +49,38 @@ pub(crate) fn vable_interned_array_descr_tokens(
         quote! {
             majit_ir::descr::array_identity_hash(
                 &::std::format!(
-                    concat!("vable::GcArray<", #item_tag, ">@{}"),
+                    concat!("vable::GcArray<", #item_tag, ">@{},len@{}"),
                     #items_offset,
+                    #length_offset,
                 ),
             )
         }
+    };
+    // `descr.py get_type_flag(ARRAY.OF)`: `VirtArray<i64>` is Signed,
+    // float items set `concrete_type = 'f'`. A GcArray is not `nolength`.
+    let flag = if item_type == "int" {
+        quote! { majit_ir::descr::ArrayFlag::Signed }
+    } else if item_type == "float" {
+        quote! { majit_ir::descr::ArrayFlag::Float }
+    } else {
+        quote! { majit_ir::descr::ArrayFlag::Pointer }
+    };
+    let concrete_type = if item_type == "float" {
+        quote! { 'f' }
+    } else {
+        quote! { '\x00' }
     };
     quote! {
         __gc.get_array_descr(
             majit_ir::descr::LLType::Array(#array_key),
             #items_offset,
             #item_size,
-            majit_ir::descr::ArrayFlag::from_item_type(#tp, false),
+            #flag,
             #tp,
-            true,
-            0usize,
             false,
-            '\x00',
+            #length_offset,
+            false,
+            #concrete_type,
         )
     }
 }
@@ -104,10 +122,12 @@ pub(crate) fn vable_array_add_tokens(
                 .clone()
                 .unwrap_or_else(|| syn::parse_quote!(0usize));
             let items_offset_ts = quote! { #items_offset };
+            let length_offset_ts = quote! { #length_offset };
             let array_descr = vable_interned_array_descr_tokens(
                 owner,
                 &array.name,
                 &items_offset_ts,
+                &length_offset_ts,
                 &item_size,
                 &tp,
                 &array.item_type,
@@ -130,10 +150,12 @@ pub(crate) fn vable_array_add_tokens(
             items_offset,
         } => {
             let items_offset_ts = quote! { #items_offset };
+            let length_offset_ts = quote! { #length_offset };
             let array_descr = vable_interned_array_descr_tokens(
                 owner,
                 &array.name,
                 &items_offset_ts,
+                &length_offset_ts,
                 &item_size,
                 &tp,
                 &array.item_type,
