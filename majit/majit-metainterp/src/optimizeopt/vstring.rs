@@ -57,7 +57,7 @@ pub(crate) fn _int_add_with(
             .resolve_operand_operand_opt(box2)
             .and_then(|cb| cb.const_int())
         {
-            return Operand::const_(Const::Int(v1 + v2));
+            return Operand::const_in(Const::Int(v1 + v2), &ctx.arena);
         }
     } else if ctx
         .resolve_operand_operand_opt(box2)
@@ -137,7 +137,7 @@ pub(crate) fn copy_str_content_with(
             // emitting STRGETITEM.
             let mut src_offset = srcoffsetbox.clone();
             let mut dst_offset = offsetbox.clone();
-            let one = Operand::const_(Const::Int(1));
+            let one = Operand::const_in(Const::Int(1), &ctx.arena);
             for _i in 0..length {
                 // vstring.py: charbox = optstring.strgetitem(None,
                 // srcbox, srcoffsetbox, mode). OptString is a ZST, so a local
@@ -202,7 +202,7 @@ fn vstring_plain_initialize_forced_string(
     ctx: &mut OptContext,
 ) -> Operand {
     let mut offset = offsetbox.clone();
-    let one = Operand::const_(Const::Int(1));
+    let one = Operand::const_in(Const::Int(1), &ctx.arena);
     let set_opcode = if mode != 0 {
         OpCode::Unicodesetitem
     } else {
@@ -303,7 +303,7 @@ pub(crate) fn string_copy_parts_with(
             // srcbox = self.force_box(op, optstring)
             let lengthbox = ctx.getstrlen_with(opt, opref, mode);
             let srcbox = force_child_for_string_with(opt, opref, ctx);
-            let zero = Operand::const_(Const::Int(0));
+            let zero = Operand::const_in(Const::Int(0), &ctx.arena);
             copy_str_content_with(
                 opt, ctx, &srcbox, targetbox, &zero, offsetbox, &lengthbox, mode, true,
             )
@@ -523,7 +523,7 @@ impl OptString {
                 info.get_known_str_length(ctx, mode)
             });
         if let Some(len) = known_len {
-            let len_box = Operand::const_(Const::Int(len));
+            let len_box = Operand::const_in(Const::Int(len), &ctx.arena);
             // Cache in lgtop for identity reuse. `resolved_box` is Some here
             // (known_len required its ptr_info), so reuse it instead of
             // re-resolving (vstring.py:117/174/293).
@@ -578,7 +578,7 @@ impl OptString {
                     .as_deref()
                     .and_then(|resolver| resolver(r, mode))
                     .and_then(|chars| chars.get(index as usize).copied())?;
-                Some(Operand::const_(Const::Int(ch_val)))
+                Some(Operand::const_in(Const::Int(ch_val), &ctx.arena))
             }
             _ => None,
         }
@@ -605,7 +605,7 @@ impl OptString {
         // index becomes a box: a non-constant INT_ADD when the slice start is
         // not constant, and `start + 0` collapses back to `start`.
         let resolved_s = ctx.resolve_operand_operand(s);
-        let index_const_box = Operand::const_(Const::Int(index));
+        let index_const_box = Operand::const_in(Const::Int(index), &ctx.arena);
         // vstring.py: `isinstance(sinfo, VStringSliceInfo) and sinfo.is_virtual()`
         let (strbox, index_box) = if let Some(slice) = self.get_virtual_slice_info(&resolved_s, ctx)
         {
@@ -916,7 +916,7 @@ impl OptString {
                 } else {
                     (concat.vright.clone(), idx - len1)
                 };
-                let child_idx_box = Operand::const_(Const::Int(child_idx));
+                let child_idx_box = Operand::const_in(Const::Int(child_idx), &ctx.arena);
                 let child_resolved = ctx.resolve_operand_operand(&child);
                 return Some(
                     self.strgetitem_rebase_residual(
@@ -1033,7 +1033,8 @@ impl OptString {
                     // mode.STRSETITEM, [op, ConstInt(index + dst_start),
                     // vresult])` then `string_optimizer.emit_extra(new_op)`.
                     let pass_idx = ctx.current_pass_idx;
-                    let arg_dst_index = Operand::const_(Const::Int(dst_start + index));
+                    let arg_dst_index =
+                        Operand::const_in(Const::Int(dst_start + index), &ctx.arena);
                     let setitem = OpRc::new_in(
                         &ctx.arena,
                         Op::new(setitem_opcode, &[dst_ref.clone(), arg_dst_index, char_box]),
@@ -1111,7 +1112,7 @@ impl OptString {
                 .resolve_operand_operand_opt(a)
                 .and_then(|cb| cb.const_int())
             {
-                return Operand::const_(Const::Int(va - vb));
+                return Operand::const_in(Const::Int(va - vb), &ctx.arena);
             }
         }
         let arg_a = ctx.resolve_operand_operand(a);
@@ -1424,7 +1425,7 @@ impl OptString {
                     ctx.make_nonnull_str(arg1, mode);
                     // vstring.py: lengthbox = i1.getstrlen(arg1, self, mode)
                     let arg_len = ctx.getstrlen_with(opt, arg1, mode);
-                    let arg_zero = Operand::const_(Const::Int(0));
+                    let arg_zero = Operand::const_in(Const::Int(0), &ctx.arena);
                     let eq_op = Op::new(OpCode::IntEq, &[arg_len.clone(), arg_zero.clone()]);
                     eq_op.pos().set(op.pos().get());
                     // vstring.py OptString.handle_str_equal_level1: replace_op_with(INT_EQ, [len, 0]) then
@@ -1485,7 +1486,7 @@ impl OptString {
                 return Some(OptimizationResult::Remove);
             }
             // vstring.py:784: PTR_EQ against CONST_NULL (ref-null, not int-zero)
-            let arg_null = Operand::const_(Const::from_gcref(majit_ir::GcRef::NULL));
+            let arg_null = Operand::const_in(Const::from_gcref(majit_ir::GcRef::NULL), &ctx.arena);
             let eq_op = Op::new(OpCode::PtrEq, &[arg1.clone(), arg_null]);
             eq_op.pos().set(op.pos().get());
             // vstring.py:785-786: replace_op_with(PTR_EQ, ...) then self.emit(op)
@@ -1611,7 +1612,8 @@ impl OptString {
         let (calldescr, func_addr) = cic.callinfo_for_oopspec(oopspec);
         // `generate_modified_call`: `[ConstInt(func)] + args`
         let mut call_args_operand: Vec<Operand> = Vec::with_capacity(args.len() + 1);
-        call_args_operand.push(Operand::const_(Const::Int(func_addr as i64)));
+        let func_box = Operand::const_in(Const::Int(func_addr as i64), &ctx.arena);
+        call_args_operand.push(func_box);
         call_args_operand.extend(args.iter().cloned());
         // vstring.py:854: replace_op_with(result, rop.CALL_I, [...], descr=calldescr)
         let call_op = match calldescr {
@@ -1868,6 +1870,7 @@ mod tests {
     };
     use crate::optimizeopt::optimizer::Optimizer;
     use majit_ir::{OpRef, Type};
+    use std::rc::Rc;
 
     /// Bound drop-in for `from_opref(OpRef::int_op(n))` at an op-argument site:
     /// a rooted synthetic Int ResOp producer (sheds to `Operand::Op`, not the
@@ -1908,7 +1911,7 @@ mod tests {
                     .iter()
                     .find_map(|&(idx, val)| (r == OpRef::int_op(idx)).then_some(val))
                 {
-                    op.setarg(i, Operand::const_from_value(Value::Int(val)));
+                    op.setarg(i, Operand::const_from_value_in(Value::Int(val), &opt.arena));
                 }
             }
         }
@@ -1954,6 +1957,7 @@ mod tests {
         let start_next_pos = (max_pos + 1).max(wrapped.len() as u32);
         let mut ctx =
             OptContext::with_num_inputs_and_start_pos(wrapped.len(), 0, 0, start_next_pos);
+        ctx.arena = Rc::clone(&opt.arena);
 
         let pass = OptString::new();
         pass.setup();
@@ -2834,9 +2838,12 @@ mod tests {
         let left = OpRef::ref_op(100);
 
         // Simulate: NEWSTR(2) for left
-        let left_op = Op::new(OpCode::Newstr, &[Operand::const_from_value(Value::Int(2))]);
-        left_op.pos().set(left);
         let mut ctx = OptContext::new(10);
+        let left_op = Op::new(
+            OpCode::Newstr,
+            &[Operand::const_from_value_in(Value::Int(2), &ctx.arena)],
+        );
+        left_op.pos().set(left);
 
         // Process NEWSTR → creates virtual Plain
         let left_op_rc = OpRc::new(left_op.clone());
@@ -2988,7 +2995,7 @@ mod tests {
         });
 
         // offsetbox and srcoffsetbox: constant 0
-        let off_op = Operand::const_from_value(Value::Int(0));
+        let off_op = Operand::const_from_value_in(Value::Int(0), &ctx.arena);
 
         // Call copy_str_content. With intbound-constant length = 2 <= M=2,
         // it should inline to STRGETITEM+STRSETITEM instead of COPYSTRCONTENT.

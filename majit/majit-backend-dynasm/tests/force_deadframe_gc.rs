@@ -52,10 +52,10 @@ use std::sync::Arc;
 
 use majit_backend::{Backend, DeadFrame, JitCellToken};
 use majit_backend_dynasm::runner::DynasmBackend;
-use majit_ir::forwarding::bound_operand_from_opref as rb;
+use majit_ir::forwarding::bound_operand_from_opref;
 use majit_ir::{
-    CallDescr, DescrRef, EffectInfo, ExtraEffect, GcRef, InputArg, OopSpecIndex, Op, OpCode, OpRc,
-    OpRef, Type, Value,
+    CallDescr, CompileArena, DescrRef, EffectInfo, ExtraEffect, GcRef, InputArg, OopSpecIndex, Op,
+    OpCode, OpRc, OpRef, Type, Value,
 };
 
 /// The word-stack slots and the published nursery state are shared beyond one
@@ -280,10 +280,13 @@ impl CallDescr for MayForceCallDescr {
 struct Fixture {
     backend: DynasmBackend,
     token: JitCellToken,
+    _arena: std::rc::Rc<CompileArena>,
 }
 
 impl Fixture {
     fn build(helper: extern "C" fn(i64), token_number: u64) -> Fixture {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = majit_gc::collector::MiniMarkGC::new();
         let probe_tid = gc.register_type(majit_gc::TypeInfo::simple(PROBE_SIZE));
         // jitframe.py — the frame is a nursery object traced through
@@ -360,7 +363,11 @@ impl Fixture {
             .compile_loop(&inputargs, &ops, &token)
             .expect("compile_loop");
 
-        Fixture { backend, token }
+        Fixture {
+            backend,
+            token,
+            _arena: arena,
+        }
     }
 
     /// Enter the trace and return the guard exit's deadframe plus what the
@@ -585,6 +592,8 @@ impl Drop for CollectorBackend {
 #[test]
 fn raw_done_success_leaves_root_counts_unchanged() {
     let _serial = SERIAL.lock();
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut cpu = CollectorBackend::new();
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::const_int(42))]);
     finish.pos().set(OpRef::void_op(0));
@@ -619,6 +628,8 @@ fn raw_done_success_leaves_root_counts_unchanged() {
 #[test]
 fn raw_guard_exit_word_slot_root() {
     let _serial = SERIAL.lock();
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut cpu = CollectorBackend::new();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = Op::new(OpCode::GuardTrue, &[rb(OpRef::input_arg_int(0))]);

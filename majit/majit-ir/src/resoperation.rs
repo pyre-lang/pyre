@@ -5,7 +5,11 @@
 ///
 /// Naming convention: CamelCase variant name, with type suffix I/R/F/N where applicable.
 use smallvec::SmallVec;
+use std::cell::Cell;
+use std::mem::ManuallyDrop;
 
+use crate::compile_arena::CompileArena;
+use crate::const_cell::ConstRc;
 use crate::descr::DescrRef;
 use crate::operand::Operand;
 use crate::value::{GcRef, Type, Value};
@@ -2214,32 +2218,125 @@ fn overflow_fail_arg_types(idx: u32) -> &'static [Type] {
     slab[idx as usize]
 }
 
-const STAMP_UNSET: u32 = 0;
-const STAMP_VOID: u32 = 1;
-const STAMP_INT: u32 = 2;
-const STAMP_WIDE: u32 = 3;
+const STAMP_UNSET: u64 = 0;
+const STAMP_VOID: u64 = 1;
+const STAMP_INT: u64 = 2;
+const STAMP_CONST: u64 = 3;
+const STAMP_TAG: u64 = 3;
 
-fn pack_stamp(v: crate::value::Value) -> u32 {
-    match v {
-        crate::value::Value::Void => STAMP_VOID,
-        crate::value::Value::Int(i) if (-(1 << 29)..(1 << 29)).contains(&i) => {
-            STAMP_INT | ((i as u32) << 2)
+/// Owning `_res*` word (`resoperation.py` `IntOp._resint` / `FloatOp._resfloat`
+/// / `RefOp._resref`). Not `Copy`: a `STAMP_CONST` payload is one
+/// [`ConstRc`] handle.
+struct Stamp(u64);
+
+impl Stamp {
+    fn unset() -> Self {
+        Stamp(STAMP_UNSET)
+    }
+
+    fn from_value_in(v: Value, arena: &CompileArena) -> Self {
+        match v {
+            Value::Void => Stamp(STAMP_VOID),
+            Value::Int(i) if (-(1 << 29)..(1 << 29)).contains(&i) => {
+                // 30-bit signed payload in bits [2, 31] so stamp-only
+                // packing (`SLOT_STAMP_INLINE_TAG | stamp_raw` with
+                // `stamp_raw & !THIN_DESCR_PTR_MASK == 0`) stays
+                // branch-only (`IntOp._resint`). Decode sign-extends
+                // that 32-bit word, which is `(raw as i64) >> 2` on the
+                // reconstructed value.
+                Stamp(STAMP_INT | (((i as u32) << 2) as u64))
+            }
+            other => {
+                let rc = ConstRc::new_in(arena, crate::const_cell::store_wide(other));
+                let p = ConstRc::into_raw(rc) as u64;
+                debug_assert_eq!(p & STAMP_TAG, 0, "ConstRc::as_ptr is 8-aligned");
+                debug_assert_eq!(p & !THIN_DESCR_PTR_MASK, 0);
+                Stamp(p | STAMP_CONST)
+            }
         }
-        other => {
-            let id = crate::operand::fresh_wide(other);
-            debug_assert!(id < (1 << 30), "FrontendOp stamp slab id exceeds 30 bits");
-            STAMP_WIDE | ((id as u32) << 2)
+    }
+
+    fn value(&self) -> Option<Value> {
+        match self.0 {
+            STAMP_UNSET => None,
+            STAMP_VOID => Some(Value::Void),
+            s if s & STAMP_TAG == STAMP_INT => Some(Value::Int(((s as i32) >> 2) as i64)),
+            s if s & STAMP_TAG == STAMP_CONST => {
+                let p = (s & !STAMP_TAG) as *const Cell<crate::const_cell::WideStored>;
+                // SAFETY: `STAMP_CONST` payload is `ConstRc::into_raw` of a
+                // live cell this `Stamp` owns. `ManuallyDrop` keeps the
+                // borrowed view from releasing it.
+                let view = ManuallyDrop::new(unsafe { ConstRc::from_raw(p) });
+                Some(view.value())
+            }
+            other => panic!("corrupt Op.stamp {other}"),
+        }
+    }
+
+    fn ref_index(&self) -> Option<u32> {
+        if self.0 & STAMP_TAG != STAMP_CONST {
+            return None;
+        }
+        let p = (self.0 & !STAMP_TAG) as *const Cell<crate::const_cell::WideStored>;
+        // SAFETY: same borrowed `ConstRc` view as [`Self::value`].
+        let view = ManuallyDrop::new(unsafe { ConstRc::from_raw(p) });
+        view.ref_index()
+    }
+
+    fn into_raw(self) -> u64 {
+        let raw = self.raw();
+        std::mem::forget(self);
+        raw
+    }
+
+    /// Rebuild an owning stamp from a transferred raw word.
+    ///
+    /// # Safety
+    /// `raw` is `Stamp::into_raw` of a live stamp, or `STAMP_UNSET`.
+    unsafe fn from_raw_owned(raw: u64) -> Self {
+        Stamp(raw)
+    }
+
+    fn raw(&self) -> u64 {
+        self.0
+    }
+
+    #[cfg(test)]
+    fn const_strong_count(&self) -> Option<usize> {
+        if self.0 & STAMP_TAG != STAMP_CONST {
+            return None;
+        }
+        let p = (self.0 & !STAMP_TAG) as *const Cell<crate::const_cell::WideStored>;
+        // SAFETY: same borrowed `ConstRc` view as [`Self::value`].
+        let view = ManuallyDrop::new(unsafe { ConstRc::from_raw(p) });
+        Some(ConstRc::strong_count(&view))
+    }
+}
+
+impl Clone for Stamp {
+    fn clone(&self) -> Self {
+        if self.0 & STAMP_TAG == STAMP_CONST {
+            let p = (self.0 & !STAMP_TAG) as *const Cell<crate::const_cell::WideStored>;
+            // SAFETY: this stamp owns the cell; `ManuallyDrop` keeps the
+            // view from releasing it while `clone` takes another handle.
+            let view = ManuallyDrop::new(unsafe { ConstRc::from_raw(p) });
+            let cloned = ConstRc::clone(&view);
+            Stamp(ConstRc::into_raw(cloned) as u64 | STAMP_CONST)
+        } else {
+            Stamp(self.raw())
         }
     }
 }
 
-fn unpack_stamp(stamp: u32) -> Option<crate::value::Value> {
-    match stamp {
-        STAMP_UNSET => None,
-        STAMP_VOID => Some(crate::value::Value::Void),
-        s if s & 3 == STAMP_INT => Some(crate::value::Value::Int(((s as i32) >> 2) as i64)),
-        s if s & 3 == STAMP_WIDE => Some(crate::operand::wide_value((s >> 2) as u64)),
-        other => panic!("corrupt Op.stamp {other}"),
+impl Drop for Stamp {
+    fn drop(&mut self) {
+        if self.0 & STAMP_TAG == STAMP_CONST {
+            let p = (self.0 & !STAMP_TAG) as *const Cell<crate::const_cell::WideStored>;
+            self.0 = STAMP_UNSET;
+            // SAFETY: this stamp owned the cell; transferring the handle
+            // to `ConstRc` drops it once.
+            drop(unsafe { ConstRc::from_raw(p) });
+        }
     }
 }
 
@@ -2535,14 +2632,14 @@ struct BothPayload {
 struct DescrWords {
     lo: usize,
     hi: usize,
-    stamp: u32,
+    stamp: u64,
 }
 
 /// Stamp plus the previous slot word (empty / thin descr / extra /
-/// both). 16 B so `set_stamp_word` leaves the 24-byte `DescrWords` class.
+/// both). 16 B so `replace_stamp` leaves the 24-byte `DescrWords` class.
 struct ThinStamp {
     inner: u64,
-    stamp: u32,
+    stamp: u64,
 }
 
 /// 16 B ThinStamp slots come from reserved chunks so compile
@@ -2587,7 +2684,7 @@ fn free_slot16(p: *mut u8) {
     SLOT16_HEAP.lock().free.push(p);
 }
 
-fn alloc_thin_stamp(inner: u64, stamp: u32) -> *mut ThinStamp {
+fn alloc_thin_stamp(inner: u64, stamp: u64) -> *mut ThinStamp {
     let p = alloc_slot16() as *mut ThinStamp;
     unsafe {
         p.write(ThinStamp { inner, stamp });
@@ -2613,7 +2710,7 @@ const SLOT_BOTH_BIT: u64 = 1u64 << 59;
 /// Boxed [`ThinStamp`]. Aligned heap pointer plus bit 58; `pack_forwarded`
 /// SmallConst has low 3 bits = 3, so it cannot collide.
 const SLOT_STAMP_BOX_BIT: u64 = 1u64 << 58;
-/// Stamp-only in the slot word: bits 48-62 = 0x7FFE, stamp in 0-31.
+/// Stamp-only in the slot word: bits 48-62 = 0x7FFE, stamp in bits 0-47.
 /// Heap pointers leave bits 48-63 clear. SmallConst would need id
 /// `0x7FFE << 13` (256M) to collide.
 const SLOT_STAMP_INLINE_TAG: u64 = 0x7FFE << 48;
@@ -2624,7 +2721,7 @@ const THIN_DESCR_ID_SHIFT: u32 = 48;
 const THIN_DESCR_PTR_MASK: u64 = (1u64 << 48) - 1;
 /// Small `_resint` stamps ride in bits 56-61 of a thin descr word so
 /// `marked`/`empty` GETFIELD (0/1) does not mint a 16 B `ThinStamp`.
-/// `pack_stamp(Int(i))` for `i` in `0..=15` fits.
+/// `Stamp::from_value_in(Int(i))` for `i` in `0..=15` fits.
 const THIN_STAMP_SHIFT: u32 = 56;
 const THIN_STAMP_MASK: u64 = 0x3f;
 /// Wider stamps intern `(vtable_id, stamp)` and set bit 61 plus a 13-bit
@@ -2767,7 +2864,11 @@ fn thin_stamped_payload_word(payload: u64, id: u64) -> Option<u64> {
     if is_stamp_inline(w) { None } else { Some(w) }
 }
 
-fn thin_with_stamp(thin: u64, stamp: u32) -> Option<u64> {
+fn thin_with_stamp(thin: u64, stamp: u64) -> Option<u64> {
+    if stamp & STAMP_TAG == STAMP_CONST || stamp > u64::from(u32::MAX) {
+        return None;
+    }
+    let stamp = stamp as u32;
     let data = thin & THIN_DESCR_PTR_MASK;
     let vtable_id = thin_vtable_id(thin);
     if stamp == 0 {
@@ -2831,7 +2932,7 @@ fn intern_thin_stamped(vtable: u8, stamp: u32) -> Option<u64> {
 }
 
 /// Stamp did not fit in the thin word. Box it, keeping `w`'s descr.
-fn box_thin_stamp_word(slot: &DescrSlot, w: u64, stamp: u32) {
+fn box_thin_stamp_word(slot: &DescrSlot, w: u64, stamp: u64) {
     unsafe {
         *slot.word.get() = 0;
     }
@@ -2848,11 +2949,15 @@ fn is_stamp_inline(w: u64) -> bool {
     // wide-stamp id 0x1FFE sets the same bits, and on wasm32 bits 32-47 are
     // zero (pointers are 32-bit), so the tag match alone would treat that
     // GETFIELD as stamp-only and `getdescr()` would return None.
-    // Stamp-only words store `pack_stamp` in bits 0-31; every packed stamp
-    // has low 3 bits nonzero (`STAMP_VOID`/`STAMP_INT`/`STAMP_WIDE`). Thin
-    // descr payloads are 8-aligned Arc data pointers, so `w as u32 & 7`
+    // Stamp-only words store the stamp in bits 0-47; every packed stamp
+    // has low 3 bits nonzero (`STAMP_VOID`/`STAMP_INT`/`STAMP_CONST`). Thin
+    // descr payloads are 8-aligned Arc data pointers, so `w & 7`
     // splits the two.
-    (w & !0xFFFF_FFFF) == SLOT_STAMP_INLINE_TAG && (w as u32) & 7 != 0
+    (w & !THIN_DESCR_PTR_MASK) == SLOT_STAMP_INLINE_TAG && (w & 7) != 0
+}
+
+fn stamp_fits_inline_slot(raw: u64) -> bool {
+    raw != STAMP_UNSET && raw & !THIN_DESCR_PTR_MASK == 0 && (raw & 7) != 0
 }
 
 fn tagged_ptr(w: u64) -> usize {
@@ -2863,11 +2968,11 @@ fn box_payload(w: u64) -> usize {
     (w & !SLOT_BOX_BIT) as usize
 }
 
-fn take_word(w: u64) -> (Option<DescrRef>, Option<OpKindExtra>, u32) {
+fn take_word(w: u64) -> (Option<DescrRef>, Option<OpKindExtra>, u64) {
     if w == 0 {
         (None, None, 0)
     } else if is_stamp_inline(w) {
-        (None, None, w as u32)
+        (None, None, w & THIN_DESCR_PTR_MASK)
     } else if is_stamp_box(w) {
         let p = free_thin_stamp(tagged_ptr(w) as *mut ThinStamp);
         let (d, e, _) = take_word(p.inner);
@@ -2888,7 +2993,11 @@ fn take_word(w: u64) -> (Option<DescrRef>, Option<OpKindExtra>, u32) {
         (d, e, p.stamp)
     } else if is_thin_descr(w) {
         let (lo, hi) = thin_to_lo_hi(w);
-        (Some(descr_arc_from_bits(lo, hi)), None, thin_stamp(w))
+        (
+            Some(descr_arc_from_bits(lo, hi)),
+            None,
+            u64::from(thin_stamp(w)),
+        )
     } else {
         (None, None, 0)
     }
@@ -2897,12 +3006,22 @@ fn take_word(w: u64) -> (Option<DescrRef>, Option<OpKindExtra>, u32) {
 /// Drop a packed slot without splitting `BothPayload` into a fresh
 /// `Box<OpKindExtra>`. `take_word` must split for live extract; using
 /// it from `Drop` minted a 32 B extra per descr+guard op at compile recycle.
+fn drop_stamp_raw(raw: u64) {
+    // SAFETY: `raw` is the owning stamp word of a packed slot being dropped.
+    drop(unsafe { Stamp::from_raw_owned(raw) });
+}
+
 fn drop_packed_word(w: u64) {
-    if w == 0 || is_stamp_inline(w) {
+    if w == 0 {
+        return;
+    }
+    if is_stamp_inline(w) {
+        drop_stamp_raw(w & THIN_DESCR_PTR_MASK);
         return;
     }
     if is_stamp_box(w) {
         let p = free_thin_stamp(tagged_ptr(w) as *mut ThinStamp);
+        drop_stamp_raw(p.stamp);
         drop_packed_word(p.inner);
         return;
     }
@@ -2916,13 +3035,15 @@ fn drop_packed_word(w: u64) {
     }
     if w & SLOT_BOX_BIT != 0 {
         let p = unsafe { Box::from_raw(box_payload(w) as *mut DescrWords) };
+        drop_stamp_raw(p.stamp);
         unsafe { drop_descr_extra(p.lo, p.hi) };
         return;
     }
     if is_thin_descr(w) {
-        let (d, e, _) = take_word(w);
+        let (d, e, stamp) = take_word(w);
         drop(d);
         drop(e);
+        drop_stamp_raw(stamp);
     }
 }
 
@@ -3032,10 +3153,10 @@ impl DescrSlot {
         slot_bits(self.word())
     }
 
-    fn stamp_word(&self) -> u32 {
+    fn raw_stamp_word(&self) -> u64 {
         let w = self.word();
         if is_stamp_inline(w) {
-            w as u32
+            w & THIN_DESCR_PTR_MASK
         } else if is_stamp_box(w) {
             let p = tagged_ptr(w) as *const ThinStamp;
             unsafe { (*p).stamp }
@@ -3043,70 +3164,121 @@ impl DescrSlot {
             let p = box_payload(w) as *const DescrWords;
             unsafe { (*p).stamp }
         } else if is_thin_descr(w) {
-            thin_stamp(w)
+            u64::from(thin_stamp(w))
         } else {
-            0
+            STAMP_UNSET
         }
     }
 
-    fn set_stamp_word(&self, stamp: u32) {
+    fn clone_stamp(&self) -> Stamp {
+        // SAFETY: `raw_stamp_word` copies the slot's stamp without taking
+        // ownership; `ManuallyDrop` keeps the view from dropping it.
+        let view = ManuallyDrop::new(unsafe { Stamp::from_raw_owned(self.raw_stamp_word()) });
+        (*view).clone()
+    }
+
+    fn with_stamp<R>(&self, f: impl FnOnce(&Stamp) -> R) -> R {
+        // SAFETY: borrowed view of the slot's stamp; `ManuallyDrop` keeps
+        // the view from dropping the live word.
+        let view = ManuallyDrop::new(unsafe { Stamp::from_raw_owned(self.raw_stamp_word()) });
+        f(&view)
+    }
+
+    fn replace_stamp(&self, stamp: Stamp) {
+        let new_raw = stamp.into_raw();
+        self.set_stamp_raw(new_raw);
+    }
+
+    fn clear_stamp(&self) {
+        self.replace_stamp(Stamp::unset());
+    }
+
+    fn set_stamp_raw(&self, new_raw: u64) {
         let w = self.word();
         if is_stamp_box(w) {
             let p = tagged_ptr(w) as *mut ThinStamp;
-            if stamp == 0 {
-                let inner = free_thin_stamp(p).inner;
+            if new_raw == STAMP_UNSET {
+                let inner = free_thin_stamp(p);
+                drop_stamp_raw(inner.stamp);
                 unsafe {
-                    *self.word.get() = inner;
+                    *self.word.get() = inner.inner;
                 }
             } else {
+                let old = unsafe { (*p).stamp };
                 unsafe {
-                    (*p).stamp = stamp;
+                    (*p).stamp = new_raw;
                 }
+                drop_stamp_raw(old);
             }
             return;
         }
         if w & SLOT_BOX_BIT != 0 {
             let p = box_payload(w) as *mut DescrWords;
+            let old = unsafe { (*p).stamp };
             unsafe {
-                (*p).stamp = stamp;
+                (*p).stamp = new_raw;
             }
+            drop_stamp_raw(old);
             return;
         }
-        if stamp == 0 {
+        if new_raw == STAMP_UNSET {
             if is_stamp_inline(w) {
+                drop_stamp_raw(w & THIN_DESCR_PTR_MASK);
                 unsafe {
                     *self.word.get() = 0;
                 }
+            } else if is_thin_descr(w) {
+                let old = u64::from(thin_stamp(w));
+                if let Some(thin) = thin_with_stamp(w, STAMP_UNSET) {
+                    unsafe {
+                        *self.word.get() = thin;
+                    }
+                }
+                drop_stamp_raw(old);
             }
             return;
         }
         if w == 0 || is_stamp_inline(w) {
-            unsafe {
-                *self.word.get() = SLOT_STAMP_INLINE_TAG | u64::from(stamp);
+            if is_stamp_inline(w) {
+                drop_stamp_raw(w & THIN_DESCR_PTR_MASK);
+            }
+            if stamp_fits_inline_slot(new_raw) {
+                unsafe {
+                    *self.word.get() = SLOT_STAMP_INLINE_TAG | new_raw;
+                }
+            } else {
+                unsafe {
+                    *self.word.get() = 0;
+                }
+                box_thin_stamp_word(self, 0, new_raw);
             }
             return;
         }
-        if is_thin_descr(w)
-            && let Some(thin) = thin_with_stamp(w, stamp)
-        {
-            unsafe {
-                *self.word.get() = thin;
+        if is_thin_descr(w) {
+            let old = u64::from(thin_stamp(w));
+            if let Some(thin) = thin_with_stamp(w, new_raw) {
+                unsafe {
+                    *self.word.get() = thin;
+                }
+                drop_stamp_raw(old);
+                return;
             }
+            drop_stamp_raw(old);
+            box_thin_stamp_word(self, w, new_raw);
             return;
         }
-        // Thin descr / extra / both: 16 B ThinStamp, not a 24 B DescrWords.
-        box_thin_stamp_word(self, w, stamp);
+        box_thin_stamp_word(self, w, new_raw);
     }
 
     fn set_bits(&self, lo: usize, hi: usize) {
-        self.set_bits_with_stamp(lo, hi, 0);
+        self.set_bits_with_stamp(lo, hi, STAMP_UNSET);
     }
 
-    fn set_bits_with_stamp(&self, lo: usize, hi: usize, stamp: u32) {
+    fn set_bits_with_stamp(&self, lo: usize, hi: usize, stamp: u64) {
         // Callers write onto an empty slot (`take_parts` / `new`).
         // Overwriting a live box here would leak descr/extra.
         debug_assert_eq!(self.word(), 0);
-        if lo == 0 && hi == 0 && stamp == 0 {
+        if lo == 0 && hi == 0 && stamp == STAMP_UNSET {
             return;
         }
         let boxed = Box::into_raw(Box::new(DescrWords { lo, hi, stamp }));
@@ -3152,12 +3324,14 @@ impl DescrSlot {
         }
     }
 
-    fn take_parts_full(&self) -> (Option<DescrRef>, Option<OpKindExtra>, u32) {
+    fn take_parts_full(&self) -> (Option<DescrRef>, Option<OpKindExtra>, Stamp) {
         let w = self.word();
         unsafe {
             *self.word.get() = 0;
         }
-        take_word(w)
+        let (d, e, raw) = take_word(w);
+        // SAFETY: `take_word` transferred the stamp out of the packed word.
+        (d, e, unsafe { Stamp::from_raw_owned(raw) })
     }
 
     /// Reconstructs a view of the stored descr without incrementing the
@@ -3183,9 +3357,7 @@ impl DescrSlot {
     pub fn set_descr(&self, v: Option<DescrRef>) {
         let (_, extra, stamp) = self.take_parts_full();
         self.write_parts(v, extra);
-        if stamp != 0 {
-            self.set_stamp_word(stamp);
-        }
+        self.replace_stamp(stamp);
     }
 
     pub(crate) fn extra_ref(&self) -> Option<&OpKindExtra> {
@@ -3202,9 +3374,7 @@ impl DescrSlot {
         let (descr, old, stamp) = self.take_parts_full();
         drop(old);
         self.write_parts(descr, extra);
-        if stamp != 0 {
-            self.set_stamp_word(stamp);
-        }
+        self.replace_stamp(stamp);
     }
 
     pub(crate) fn extra_clone_box(&self) -> Option<OpKindExtra> {
@@ -3285,7 +3455,9 @@ unsafe fn peek_extra_mut<'a>(lo: usize, hi: usize) -> Option<&'a mut OpKindExtra
 impl Clone for DescrSlot {
     fn clone(&self) -> Self {
         let (d, e) = (self.borrow(), self.extra_clone_box());
-        Self::from_parts(d, e)
+        let slot = Self::from_parts(d, e);
+        slot.replace_stamp(self.clone_stamp());
+        slot
     }
 }
 
@@ -3483,11 +3655,7 @@ impl Clone for Op {
     /// (`resoperation.py __init__`). Preserve identity-shared
     /// forwarding via `Rc::clone` on `OpRc` instead.
     fn clone(&self) -> Self {
-        let stamp = self.descr.stamp_word();
-        let descr = DescrSlot::from_parts(self.descr.borrow(), self.descr.extra_clone_box());
-        if stamp != 0 {
-            descr.set_stamp_word(stamp);
-        }
+        let descr = self.descr.clone();
         let (args, arg_len) = ArgSlot::new(self.args.clone_vec(self.arg_len_value()));
         let op = Op {
             opcode: self.opcode,
@@ -3650,6 +3818,10 @@ impl Op {
                 }
             }
         }
+        if let Some(index) = self.descr.with_stamp(|s| s.ref_index()) {
+            crate::const_ptr_table::trace_index(index, visitor);
+        }
+        self.forwarded.borrow().walk_const_ptr_refs(visitor);
     }
 
     pub fn new(opcode: OpCode, args: &[Operand]) -> Self {
@@ -3738,19 +3910,30 @@ impl Op {
     /// (`history.py *FrontendOp.getint()` for the `_resint`/
     /// `_resfloat`/`_resref` slot). `None` until a writer stamps it.
     pub fn get_value(&self) -> Option<crate::value::Value> {
-        unpack_stamp(self.descr.stamp_word())
+        self.descr.with_stamp(|s| s.value())
     }
 
     /// Stamp the concrete runtime value on this op identity
-    /// (`history.py *FrontendOp(pos, value)`).
-    pub fn set_value(&self, v: crate::value::Value) {
-        self.descr.set_stamp_word(pack_stamp(v));
+    /// (`history.py *FrontendOp(pos, value)`). The arena owns the wide
+    /// cell when `v` does not fit inline.
+    pub fn set_value(&self, v: crate::value::Value, arena: &CompileArena) {
+        self.descr.replace_stamp(Stamp::from_value_in(v, arena));
     }
 
-    /// Drop the stamped `_res*` (`history.py` `RefFrontendOp._resref = None`
+    /// Drop the stamped `_res*` (`history.py` `RefOp.forget_value`
     /// when the referent died).
     pub fn clear_value(&self) {
-        self.descr.set_stamp_word(STAMP_UNSET);
+        self.descr.clear_stamp();
+    }
+
+    /// Rewrite a `WideStored::Ref` stamp in place (`const_ptr_table::set_slot`).
+    /// A dead referent uses [`Self::clear_value`] instead.
+    pub fn refresh_value_ref(&self, updated: crate::value::GcRef) {
+        let index = self
+            .descr
+            .with_stamp(|s| s.ref_index())
+            .expect("refresh_value_ref: stamp is not a Ref cell");
+        crate::const_ptr_table::set_slot(index, updated);
     }
 
     /// `AbstractResOpOrInputArg._forwarded`.
@@ -3811,11 +3994,9 @@ impl Op {
             Some(d) => d,
             None => self.descr.borrow(),
         };
-        let stamp = self.descr.stamp_word();
+        let stamp = self.descr.clone_stamp();
         let descr = DescrSlot::from_parts(new_descr, self.descr.extra_clone_box());
-        if stamp != 0 {
-            descr.set_stamp_word(stamp);
-        }
+        descr.replace_stamp(stamp);
         let (args, new_len) = ArgSlot::new(new_args);
         let newop = Op {
             opcode,
@@ -6036,6 +6217,7 @@ static OPNAME: [&str; OPCODE_COUNT] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_arena::CompileArena;
     use crate::forwarding::ForwardingHost;
 
     #[test]
@@ -6088,7 +6270,7 @@ mod tests {
             );
             assert!(
                 std::mem::size_of::<ThinStamp>() <= 16,
-                "ThinStamp grew to {} B; set_stamp_word must stay out of the 24-byte class",
+                "ThinStamp grew to {} B; replace_stamp must stay out of the 24-byte class",
                 std::mem::size_of::<ThinStamp>()
             );
         }
@@ -6101,20 +6283,28 @@ mod tests {
         // setfailargs / clone / copy_failargs_shared for the regex
         // and/or lengths (4, 8, 9, 16) and an empty list distinct from
         // unset.
-        fn boxes(n: usize) -> OpArgVec {
+        let arena = CompileArena::new();
+        let boxes = |n: usize| -> OpArgVec {
             (0..n)
-                .map(|i| crate::forwarding::test_support::bound_resop_operand(Type::Int, i as u32))
+                .map(|i| {
+                    crate::forwarding::test_support::bound_resop_operand(
+                        Type::Int,
+                        i as u32,
+                        &arena,
+                    )
+                })
                 .collect()
-        }
-        fn guard() -> Op {
+        };
+        let guard = || {
             Op::new(
                 OpCode::GuardTrue,
                 &[crate::forwarding::test_support::bound_resop_operand(
                     Type::Int,
                     0,
+                    &arena,
                 )],
             )
-        }
+        };
         for n in [0usize, 4, 8, 9, 16, 20] {
             let op = guard();
             op.setfailargs(boxes(n));
@@ -6140,7 +6330,8 @@ mod tests {
         // wasm32 Extra/Both slots were 4-aligned, so `is_extra_inline`
         // (`w & 7 == 0`) missed the word `extra_replace` just stored
         // and `ensure_guard_extra` panicked in ByteTraceIter.
-        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
+        let arena = CompileArena::new();
+        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena);
         let op = Op::new(OpCode::GuardTrue, &[arg.clone()]);
         op.set_rd_resume_position(42);
         assert_eq!(op.rd_resume_position(), 42);
@@ -6159,8 +6350,9 @@ mod tests {
         // to truncate at the pos-tag nibble on `arg_len`, so `num_args`
         // became `n & 15` and the heap `ArgHeap.cap` was read as arg1.
         let n = 130usize;
+        let arena = crate::compile_arena::CompileArena::new();
         let args: Vec<crate::operand::Operand> = (0..n)
-            .map(|i| crate::operand::Operand::from_opref(OpRef::const_int(i as i64)))
+            .map(|i| crate::operand::Operand::from_opref_in(OpRef::const_int(i as i64), &arena))
             .collect();
         let op = Op::new(OpCode::Jump, &args);
         op.pos().set(OpRef::VoidOp(143));
@@ -6181,8 +6373,9 @@ mod tests {
         // still has to round-trip as JUMP reds so numbering can
         // TagOverflow / giveup instead of panicking at construction.
         let n = 300usize;
+        let arena = crate::compile_arena::CompileArena::new();
         let args: Vec<crate::operand::Operand> = (0..n)
-            .map(|i| crate::operand::Operand::from_opref(OpRef::const_int(i as i64)))
+            .map(|i| crate::operand::Operand::from_opref_in(OpRef::const_int(i as i64), &arena))
             .collect();
         let op = Op::new(OpCode::Jump, &args);
         assert_eq!(op.num_args(), n);
@@ -6211,8 +6404,9 @@ mod tests {
 
     #[test]
     fn forwarded_smallconst_negative_int_survives_the_descr_slot() {
+        let arena = crate::compile_arena::CompileArena::new();
         let op = Op::new(OpCode::SameAsI, &[]);
-        op.set_forwarded_const(crate::Const::from_value(Value::Int(-1)));
+        op.set_forwarded_const(crate::Const::from_value(Value::Int(-1)), &arena);
         assert!(
             matches!(
                 op.forwarded.borrow(),
@@ -6225,12 +6419,14 @@ mod tests {
 
     #[test]
     fn descr_plus_forwarded_roundtrips_without_dropping_descr() {
+        let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(1, false);
         let op = Op::with_descr(OpCode::Label, &[], descr.clone());
         assert!(op.has_descr());
         op.forwarded
-            .set(crate::forwarding::Forwarded::from_const_value(
+            .set(crate::forwarding::Forwarded::from_const_value_in(
                 crate::value::Value::Int(7),
+                &arena,
             ));
         assert!(op.has_descr());
         assert_eq!(
@@ -6244,31 +6440,34 @@ mod tests {
 
     #[test]
     fn descr_forwarded_and_stamp_roundtrip_together() {
+        let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(2, false);
         let op = Op::with_descr(OpCode::Label, &[], descr);
         op.forwarded
-            .set(crate::forwarding::Forwarded::from_const_value(
+            .set(crate::forwarding::Forwarded::from_const_value_in(
                 crate::value::Value::Int(3),
+                &arena,
             ));
-        op.set_value(crate::value::Value::Int(9));
+        op.set_value(crate::value::Value::Int(9), &arena);
         assert!(op.has_descr());
         assert_eq!(
             op.forwarded.borrow().const_value(),
             Some(crate::value::Value::Int(3))
         );
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(9)));
-        op.set_value(crate::value::Value::Int(11));
+        op.set_value(crate::value::Value::Int(11), &arena);
         assert!(op.has_descr());
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(11)));
     }
 
     #[test]
     fn stamp_roundtrips_on_an_ordinary_op() {
+        let arena = crate::compile_arena::CompileArena::new();
         let op = Op::new(OpCode::IntAdd, &[]);
         assert!(op.get_value().is_none());
-        op.set_value(crate::value::Value::Int(42));
+        op.set_value(crate::value::Value::Int(42), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(42)));
-        op.set_value(crate::value::Value::Int(-7));
+        op.set_value(crate::value::Value::Int(-7), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(-7)));
     }
 
@@ -6295,15 +6494,16 @@ mod tests {
         let op = Op::with_descr(OpCode::Label, &[], descr.clone());
         check(&op, &descr);
 
-        // (b) small stamp via set_value → set_stamp_word
+        // (b) small stamp via set_value → replace_stamp
+        let arena = crate::compile_arena::CompileArena::new();
         let descr_b = crate::make_loop_target_descr(2, false);
         let stamped = Op::with_descr(OpCode::GetfieldGcI, &[], descr_b.clone());
-        stamped.set_value(crate::value::Value::Int(1));
+        stamped.set_value(crate::value::Value::Int(1), &arena);
         check(&stamped, &descr_b);
 
         // (c) both-payload: descr + OpKindExtra
         let descr_c = crate::make_loop_target_descr(3, false);
-        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
+        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena);
         let both = Op::with_descr(OpCode::GuardTrue, &[arg], descr_c.clone());
         both.set_rd_resume_position(7);
         check(&both, &descr_c);
@@ -6329,9 +6529,10 @@ mod tests {
 
     #[test]
     fn descr_and_stamp_coexist_in_either_order() {
+        let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(11, false);
         let stamped_after = Op::with_descr(OpCode::GetfieldGcI, &[], descr.clone());
-        stamped_after.set_value(crate::value::Value::Int(0x123456));
+        stamped_after.set_value(crate::value::Value::Int(0x123456), &arena);
         assert!(std::sync::Arc::ptr_eq(
             &stamped_after
                 .descr
@@ -6345,7 +6546,7 @@ mod tests {
         );
 
         let descr_after = Op::new(OpCode::GetfieldGcR, &[]);
-        descr_after.set_value(crate::value::Value::Int(-42));
+        descr_after.set_value(crate::value::Value::Int(-42), &arena);
         descr_after.setdescr(descr.clone());
         assert!(std::sync::Arc::ptr_eq(
             &descr_after
@@ -6374,15 +6575,10 @@ mod tests {
         assert!(!super::is_stamp_inline(readable));
         assert_eq!(readable & super::THIN_DESCR_PTR_MASK, payload);
 
-        // `pack_stamp` of an out-of-range int is `STAMP_WIDE | (id << 2)`.
-        // The first ids fit the 6-bit thin field and never consult the
-        // intern table. Advance until the stamp must intern.
-        let mut probe = i64::MAX;
-        let mut stamp = super::pack_stamp(crate::value::Value::Int(probe));
-        while stamp < 64 && stamp & (1 << 5) == 0 {
-            probe -= 1;
-            stamp = super::pack_stamp(crate::value::Value::Int(probe));
-        }
+        // A 30-bit `STAMP_INT` encoding that does not fit the 6-bit thin
+        // field must intern. `STAMP_CONST` never interned (`thin_with_stamp`).
+        let intern_stamp: u32 = super::STAMP_INT as u32 | (16u32 << 2);
+        assert!(intern_stamp >= 64 || intern_stamp & (1 << 5) != 0);
 
         // Refusal is decided against a local table at the production
         // limit. The process-global `THIN_STAMPED` stays untouched, so a
@@ -6396,16 +6592,19 @@ mod tests {
             &mut local,
             super::THIN_STAMPED_ID_LIMIT as usize,
             1,
-            stamp,
+            intern_stamp,
             |_, _| installed = true,
         )
         .is_none();
         assert!(!installed);
         assert_eq!(local.len, super::THIN_STAMPED_ID_LIMIT as usize);
+        let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(12, false);
         let op = Op::with_descr(OpCode::GetfieldGcI, &[], descr.clone());
         let word = op.descr.word();
-        super::box_thin_stamp_word(&op.descr, word, stamp);
+        let probe = i64::MAX;
+        let stamp = super::Stamp::from_value_in(crate::value::Value::Int(probe), &arena);
+        super::box_thin_stamp_word(&op.descr, word, stamp.into_raw());
         let promoted_descr = op.descr.borrow();
         let promoted_value = op.get_value();
         assert!(refused);
@@ -6418,8 +6617,9 @@ mod tests {
 
     #[test]
     fn small_stamp_on_intbound_forwarded_stays_in_the_word() {
+        let arena = crate::compile_arena::CompileArena::new();
         let op = Op::new(OpCode::IntAdd, &[]);
-        op.set_value(crate::value::Value::Int(1));
+        op.set_value(crate::value::Value::Int(1), &arena);
         op.forwarded.set(crate::forwarding::Forwarded::Info(
             crate::op_info::OpInfo::int_bound(crate::intbound::IntBound::from_constant(7)),
         ));
@@ -6428,7 +6628,7 @@ mod tests {
             op.forwarded.borrow(),
             crate::forwarding::Forwarded::Info(crate::op_info::OpInfo::IntBound(_))
         ));
-        op.set_value(crate::value::Value::Int(0));
+        op.set_value(crate::value::Value::Int(0), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(0)));
         assert!(matches!(
             op.forwarded.borrow(),
@@ -6451,9 +6651,10 @@ mod tests {
 
     #[test]
     fn descr_intbound_and_stamp_share_the_thin_word() {
+        let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(4, false);
         let op = Op::with_descr(OpCode::GetfieldGcI, &[], descr);
-        op.set_value(crate::value::Value::Int(1));
+        op.set_value(crate::value::Value::Int(1), &arena);
         op.forwarded.set(crate::forwarding::Forwarded::Info(
             crate::op_info::OpInfo::int_bound(crate::intbound::IntBound::from_constant(7)),
         ));
@@ -6463,7 +6664,7 @@ mod tests {
             op.forwarded.borrow(),
             crate::forwarding::Forwarded::Info(crate::op_info::OpInfo::IntBound(_))
         ));
-        op.set_value(crate::value::Value::Int(0));
+        op.set_value(crate::value::Value::Int(0), &arena);
         assert!(op.has_descr());
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(0)));
         assert!(matches!(
@@ -6474,18 +6675,20 @@ mod tests {
 
     #[test]
     fn small_stamp_then_smallconst_forwarded_stays_in_the_word() {
+        let arena = crate::compile_arena::CompileArena::new();
         let op = Op::new(OpCode::IntAdd, &[]);
-        op.set_value(crate::value::Value::Int(1));
+        op.set_value(crate::value::Value::Int(1), &arena);
         op.forwarded
-            .set(crate::forwarding::Forwarded::from_const_value(
+            .set(crate::forwarding::Forwarded::from_const_value_in(
                 crate::value::Value::Int(9),
+                &arena,
             ));
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(1)));
         assert_eq!(
             op.forwarded.borrow().const_value(),
             Some(crate::value::Value::Int(9))
         );
-        op.set_value(crate::value::Value::Int(0));
+        op.set_value(crate::value::Value::Int(0), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(0)));
         assert_eq!(
             op.forwarded.borrow().const_value(),
@@ -6495,20 +6698,177 @@ mod tests {
 
     #[test]
     fn small_stamp_on_a_descr_op_stays_in_the_thin_word() {
+        let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(3, false);
         let op = Op::with_descr(OpCode::GetfieldGcI, &[], descr);
-        op.set_value(crate::value::Value::Int(0));
+        op.set_value(crate::value::Value::Int(0), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(0)));
         assert!(op.has_descr());
-        op.set_value(crate::value::Value::Int(1));
+        op.set_value(crate::value::Value::Int(1), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(1)));
         assert!(op.has_descr());
-        op.set_value(crate::value::Value::Int(15));
+        op.set_value(crate::value::Value::Int(15), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(15)));
         assert!(op.has_descr());
-        op.set_value(crate::value::Value::Int(16));
+        op.set_value(crate::value::Value::Int(16), &arena);
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(16)));
         assert!(op.has_descr());
+    }
+
+    #[test]
+    fn small_int_stamp_stays_inline_and_op_size_stays_40() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<Op>(), 40);
+            assert_eq!(std::mem::size_of::<DescrSlot>(), 8);
+            assert_eq!(std::mem::size_of::<ThinStamp>(), 16);
+            assert_eq!(std::mem::size_of::<DescrWords>(), 24);
+            assert_eq!(std::mem::size_of::<ForwardedSlot>(), 8);
+        }
+        let arena = crate::compile_arena::CompileArena::new();
+        let chunks = arena.const_cursor().chunks_allocated();
+        let lo = -(1i64 << 29);
+        let hi = (1i64 << 29) - 1;
+        for i in (0i64..=15).chain([lo, hi]) {
+            let op = Op::new(OpCode::IntAdd, &[]);
+            op.set_value(crate::value::Value::Int(i), &arena);
+            assert_eq!(op.get_value(), Some(crate::value::Value::Int(i)));
+            let w = op.descr.word();
+            assert!(
+                super::is_stamp_inline(w),
+                "stamp {i} must stay in the stamp-only slot, word={w:#x}"
+            );
+            assert!(
+                !super::is_stamp_box(w),
+                "stamp {i} must not allocate ThinStamp, word={w:#x}"
+            );
+        }
+        assert_eq!(
+            arena.const_cursor().chunks_allocated(),
+            chunks,
+            "signed 30-bit stamps must not mint a ConstRc cell"
+        );
+    }
+
+    #[test]
+    fn wide_stamp_clone_and_descr_rewrite_balance_const_handle() {
+        fn stamp_strong(op: &Op) -> usize {
+            op.descr
+                .with_stamp(|s| s.const_strong_count())
+                .expect("wide stamp owns a ConstRc")
+        }
+
+        let arena = crate::compile_arena::CompileArena::new();
+        let cases = [
+            crate::value::Value::Float(1.25),
+            crate::value::Value::Int(i64::MAX),
+            crate::value::Value::Ref(crate::value::GcRef(0x5000)),
+        ];
+        for v in cases {
+            let op = Op::new(OpCode::SameAsI, &[]);
+            op.set_value(v, &arena);
+            assert_eq!(stamp_strong(&op), 1);
+            assert_eq!(op.get_value(), Some(v));
+
+            let cloned = op.clone();
+            assert_eq!(stamp_strong(&op), 2);
+            assert_eq!(stamp_strong(&cloned), 2);
+            assert_eq!(cloned.get_value(), Some(v));
+            drop(cloned);
+            assert_eq!(stamp_strong(&op), 1);
+
+            let changed = op.copy_and_change(OpCode::SameAsI, None, None);
+            assert_eq!(stamp_strong(&op), 2);
+            assert_eq!(stamp_strong(&changed), 2);
+            assert_eq!(changed.get_value(), Some(v));
+            drop(changed);
+            assert_eq!(stamp_strong(&op), 1);
+
+            let descr = crate::make_loop_target_descr(1, false);
+            op.setdescr(descr.clone());
+            assert_eq!(stamp_strong(&op), 1);
+            assert_eq!(op.get_value(), Some(v));
+            assert!(op.has_descr());
+
+            op.cleardescr();
+            assert_eq!(stamp_strong(&op), 1);
+            assert_eq!(op.get_value(), Some(v));
+            assert!(!op.has_descr());
+
+            op.setdescr(descr);
+            assert_eq!(stamp_strong(&op), 1);
+
+            let replacement = match v {
+                crate::value::Value::Float(_) => crate::value::Value::Float(-0.0),
+                crate::value::Value::Int(_) => crate::value::Value::Int(i64::MIN),
+                crate::value::Value::Ref(_) => {
+                    crate::value::Value::Ref(crate::value::GcRef(0x6000))
+                }
+                crate::value::Value::Void => crate::value::Value::Void,
+            };
+            op.set_value(replacement, &arena);
+            assert_eq!(stamp_strong(&op), 1);
+            assert_eq!(op.get_value(), Some(replacement));
+            drop(op);
+        }
+    }
+
+    #[test]
+    fn forwarded_small_int_remains_inline() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<ForwardedSlot>(), 8);
+        let arena = crate::compile_arena::CompileArena::new();
+        let chunks = arena.const_cursor().chunks_allocated();
+        let op = Op::new(OpCode::IntAdd, &[]);
+        op.set_forwarded_const(crate::Const::Int(7), &arena);
+        assert!(
+            matches!(
+                op.forwarded.borrow(),
+                crate::forwarding::Forwarded::SmallConst(_)
+            ),
+            "i32 ConstInt must pack as SmallConst"
+        );
+        assert_eq!(op.forwarded.borrow().const_value(), Some(Value::Int(7)));
+        assert!(op.forwarded.borrow().const_strong_count().is_none());
+        assert_eq!(
+            arena.const_cursor().chunks_allocated(),
+            chunks,
+            "i32 forwarded constants must not mint a ConstRc cell"
+        );
+    }
+
+    #[test]
+    fn forwarded_const_owns_cell_after_allocating_arena_drop() {
+        let cases = [
+            crate::value::Value::Float(1.25),
+            crate::value::Value::Int(i64::MAX),
+            crate::value::Value::Ref(crate::value::GcRef(0x5000)),
+        ];
+        for v in cases {
+            let op = Op::new(OpCode::SameAsI, &[]);
+            {
+                let arena = crate::compile_arena::CompileArena::new();
+                op.set_forwarded_const(crate::Const::from_value(v), &arena);
+                // Slot handle + `CompileArena::consts` adopt + `borrow` clone.
+                assert_eq!(op.forwarded.borrow().const_strong_count(), Some(3));
+                assert!(
+                    arena.const_cursor().chunks_allocated() >= 1,
+                    "wide forwarded const must mint a ConstRc cell"
+                );
+            }
+            assert_eq!(op.forwarded.borrow().const_value(), Some(v));
+            let held = op.forwarded.borrow();
+            assert_eq!(held.const_value(), Some(v));
+            assert_eq!(held.const_strong_count(), Some(2));
+            op.clear_forwarded();
+            assert_eq!(held.const_strong_count(), Some(1));
+            assert_eq!(held.const_value(), Some(v));
+            drop(held);
+            assert!(matches!(
+                op.forwarded.borrow(),
+                crate::forwarding::Forwarded::None
+            ));
+        }
     }
 
     #[test]
@@ -7350,8 +7710,9 @@ mod tests {
         // `opclasses[INT_ADD].arity` = 2). The operands bind to synthetic
         // producers (kept alive by `_lp`/`_rp`) so `Op::new` carries
         // `Operand::Op`, not an unbound position-only box.
-        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
-        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 1);
+        let arena = CompileArena::new();
+        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena);
+        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena);
         let lhs = lhs_op.to_opref();
         let rhs = rhs_op.to_opref();
         let op = Op::new(OpCode::IntAdd, &[lhs_op.clone(), rhs_op.clone()]);
@@ -7367,8 +7728,9 @@ mod tests {
 
     #[test]
     fn test_op_getarg() {
-        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 10);
-        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 20);
+        let arena = CompileArena::new();
+        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 10, &arena);
+        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 20, &arena);
         let lhs = lhs_op.to_opref();
         let rhs = rhs_op.to_opref();
         let op = Op::new(OpCode::IntAdd, &[lhs_op.clone(), rhs_op.clone()]);
@@ -7571,22 +7933,23 @@ mod tests {
 
     #[test]
     fn test_format_trace_readable_output() {
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(3)),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(4)),
             },
             op! {
                 opcode: OpCode::Jump,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -7601,9 +7964,10 @@ mod tests {
 
     #[test]
     fn test_op_display_int_result() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::IntAdd,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::int_op(6)),
         };
@@ -7613,9 +7977,10 @@ mod tests {
 
     #[test]
     fn test_op_display_void() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::SetfieldGc,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::NONE),
         };
@@ -7625,17 +7990,18 @@ mod tests {
 
     #[test]
     fn test_op_display_guard_with_fail_args() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::GuardTrue,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::NONE),
             // FAIL_ARGS applied below
         };
         op.setfailargs(
             vec![
-                crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
+                crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
             ]
             .into(),
         );
@@ -7645,9 +8011,10 @@ mod tests {
 
     #[test]
     fn test_op_display_guard_without_fail_args() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::GuardTrue,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::NONE),
         };
@@ -7657,9 +8024,10 @@ mod tests {
 
     #[test]
     fn test_format_trace_constants_rendered_with_values() {
+        let arena = CompileArena::new();
         let ops = vec![op! {
             opcode: OpCode::IntAdd,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::int_op(1)),
         }];
@@ -7672,24 +8040,25 @@ mod tests {
 
     #[test]
     fn test_format_trace_guards_show_fail_args() {
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(1)),
             },
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
                     ]
                     .into(),
                 );
@@ -7697,7 +8066,7 @@ mod tests {
             },
             op! {
                 opcode: OpCode::Finish,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -7710,17 +8079,18 @@ mod tests {
 
     #[test]
     fn test_format_trace_constants_in_fail_args() {
+        let arena = CompileArena::new();
         let ops = vec![{
             let op = op! {
                 opcode: OpCode::GuardTrue,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             };
             op.setfailargs(
                 vec![
-                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000),
+                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena),
                 ]
                 .into(),
             );
@@ -7746,28 +8116,29 @@ mod tests {
     fn test_format_trace_full_loop_label_to_jump() {
         // Parity with test_simple: a full loop trace from Label to Jump
         // should format each op on its own line with readable names and args.
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::Label,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(3)),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(4)),
             },
             op! {
                 opcode: OpCode::Jump,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -7792,30 +8163,31 @@ mod tests {
     #[test]
     fn test_format_trace_bridge_guard_to_finish() {
         // Parity with test_guard: a bridge trace starts with ops and ends with Finish.
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::IntSub,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(1)),
             },
             op! {
                 opcode: OpCode::IntGt,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(2)),
             },
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
                     ]
                     .into(),
                 );
@@ -7823,7 +8195,7 @@ mod tests {
             },
             op! {
                 opcode: OpCode::Finish,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -7872,36 +8244,37 @@ mod tests {
     fn test_format_trace_complex_with_guards_and_constants() {
         // Parity with test_guard: complex trace with mixed ops, guards, constants,
         // and fail_args all render correctly and can be round-tripped.
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::Label,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(2)),
             },
             op! {
                 opcode: OpCode::IntLt,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(3)),
             },
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena),
                     ]
                     .into(),
                 );
@@ -7909,13 +8282,13 @@ mod tests {
             },
             op! {
                 opcode: OpCode::IntSub,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(4)),
             },
             op! {
                 opcode: OpCode::Jump,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 4), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 4, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -7940,11 +8313,12 @@ mod tests {
     #[test]
     fn test_format_trace_multiple_guards_with_different_fail_args() {
         // Multiple guards in a single trace, each with distinct fail_args.
+        let arena = CompileArena::new();
         let ops = vec![
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
@@ -7952,6 +8326,7 @@ mod tests {
                     vec![crate::forwarding::test_support::bound_resop_operand(
                         Type::Int,
                         0,
+                        &arena,
                     )]
                     .into(),
                 );
@@ -7960,15 +8335,15 @@ mod tests {
             {
                 let op = op! {
                     opcode: OpCode::GuardFalse,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena),
                     ]
                     .into(),
                 );
@@ -8305,7 +8680,11 @@ mod tests {
             pool: std::sync::Arc::clone(&pool),
             arg_types: Vec::new(),
         });
-        let op = Op::new(OpCode::GuardTrue, &[Operand::const_(Const::Int(1))]);
+        let arena = crate::compile_arena::CompileArena::new();
+        let op = Op::new(
+            OpCode::GuardTrue,
+            &[Operand::const_in(Const::Int(1), &arena)],
+        );
         op.setdescr(descr);
         op.walk_const_ptr_refs_mut(&mut |slot: &mut GcRef| {
             if slot.0 == dead.0 {

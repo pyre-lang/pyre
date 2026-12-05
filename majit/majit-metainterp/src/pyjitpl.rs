@@ -396,6 +396,15 @@ fn forget_optimization_info<T: OptimizationInfoItem>(items: &[T]) {
     }
 }
 
+/// `history.py` `Const` objects in `ResOp.args` stay reachable after
+/// `compile.py` `forget_optimization_info` clears `_forwarded`. `Operand` is
+/// `Copy` and names an `OP_CONST` cell without a count, so the compile
+/// arena must adopt those cells (`CompileArena::adopt_closure`) before
+/// the slot drops.
+fn adopt_ops_constants(arena: &majit_ir::CompileArena, ops: &[OpRc]) {
+    arena.adopt_args_of(ops);
+}
+
 trait OptimizationInfoItem {
     fn clear_optimization_info(&self);
 }
@@ -878,7 +887,7 @@ fn prepare_retrace_snapshot(
         }
         for (src, dst) in trace.ops.iter().zip(ops.iter()) {
             if let Some(value) = src.get_value() {
-                dst.set_value(value);
+                dst.set_value(value, arena);
             }
         }
         for (arg, ia) in trace.inputargs.iter().zip(iter.inputargs.iter()) {
@@ -1951,7 +1960,7 @@ where
         .zip(ops.iter())
     {
         if let Some(value) = src.get_value() {
-            dst.set_value(value);
+            dst.set_value(value, &arena);
         }
     }
     for (arg, ia) in bridge_inputargs.iter().zip(iter.inputargs.iter()) {
@@ -2242,11 +2251,20 @@ pub struct PartialTrace {
 }
 
 impl PartialTrace {
+    /// Fixture constructor: mint an arena and adopt the boxes `ops` name,
+    /// matching `TreeLoop::from_oprc`. Production `retrace_needed` clones
+    /// `ExportedState.arena` (`compile.py` `compile_retrace` keeps
+    /// `partial_trace.operations` reachable as GC objects).
     pub fn new(ops: Vec<majit_ir::OpRc>, inputargs: Vec<InputArgRc>) -> Self {
+        let arena = CompileArena::new();
+        for ia in &inputargs {
+            arena.adopt_inputarg(ia);
+        }
+        arena.adopt_args_of(&ops);
         Self {
             ops,
             inputargs,
-            arena: CompileArena::new(),
+            arena,
         }
     }
 }
@@ -9280,6 +9298,7 @@ impl<M: Clone> MetaInterp<M> {
         inputargs: &mut Vec<InputArgRc>,
         ops: &mut Vec<majit_ir::OpRc>,
         driver_descriptor: Option<&crate::jitdriver::JitDriverStaticData>,
+        arena: &majit_ir::CompileArena,
     ) {
         let Some(vinfo) = self.virtualizable_info() else {
             return;
@@ -9342,6 +9361,7 @@ impl<M: Clone> MetaInterp<M> {
             &array_lengths,
             entry_prefix_len,
             index_of_vable,
+            arena,
         );
         // compile.py `patch_new_loop_to_load_virtualizable_fields`
         // does not change LABEL/JUMP *arity*. `emit_op` still rewrites
@@ -10303,6 +10323,7 @@ impl<M: Clone> MetaInterp<M> {
                         let mut retry_constants = constants_snapshot;
                         let mut simple_opt =
                             Optimizer::build_opt_chain(&enable_opts, vable_config.clone());
+                        simple_opt.arena = Rc::clone(&unroll_opt.compile_arena);
                         self.pin_optimizer_host_state(&mut simple_opt);
                         // Clone rather than move: only the success arm below hands
                         // the list back, so a retry that aborts would otherwise
@@ -10387,6 +10408,7 @@ impl<M: Clone> MetaInterp<M> {
                                 }
                                 retried_without_unroll = true;
                                 constants = retry_constants;
+                                unroll_opt.compile_arena.adopt_all_from(&simple_opt.arena);
                                 let ni = simple_opt.final_num_inputs();
                                 let deps = std::mem::take(&mut simple_opt.quasi_immutable_deps);
                                 // Return descrs to unroll_opt so take_back_all_descrs
@@ -10451,6 +10473,9 @@ impl<M: Clone> MetaInterp<M> {
                 let user_code = !driver_vec && vec_all;
                 // Vectorizer-internal stage still carries `Vec<Op>`;
                 // convert at this (vec_all-gated) boundary.
+                // `Op::clone` resets `_forwarded`; adopt Const cells first
+                // so the copied `OP_CONST` args stay alive (`history.py` Const).
+                adopt_ops_constants(&unroll_opt.compile_arena, &optimized_ops);
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
                 let vec_arena = Rc::clone(&unroll_opt.compile_arena);
                 crate::optimizeopt::vector::apply_loop_vectorization(
@@ -10839,12 +10864,14 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&unroll_opt.compile_arena, &compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
             &mut inputargs,
             &mut compiled_ops,
             driver_descriptor.as_ref(),
+            &trace.arena,
         );
         if crate::majit_log_enabled() {
             eprintln!(
@@ -12303,12 +12330,14 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&unroll_opt.compile_arena, &combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
             &mut inputargs,
             &mut combined_ops,
             driver_descriptor.as_ref(),
+            &trace.arena,
         );
         // resume.py concat_strings parity — VStr/VUni Concat/Slice guard-exit
         // materialization needs the staticdata.callinfocollection to
@@ -12566,6 +12595,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py:589-599 `debug_start("jit-backend") +
         // profiler.start_backend() ... try: do_compile_bridge ... finally:
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
+        adopt_ops_constants(&unroll_opt.compile_arena, &combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
@@ -13177,6 +13207,7 @@ impl<M: Clone> MetaInterp<M> {
         let num_ops_before = trace_ops.len();
         let mut optimizer = Optimizer::build_opt_chain(&enable_opts, vable_config);
         self.pin_optimizer_host_state(&mut optimizer);
+        optimizer.arena = Rc::clone(&trace.arena);
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         optimizer.call_pure_results = simple_data.call_pure_results.clone();
         // history.py:_make_op parity: every InputArg carries its type
@@ -13427,12 +13458,14 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&optimizer.arena, &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
             &mut inputargs,
             &mut optimized_ops,
             driver_descriptor.as_ref(),
+            &trace.arena,
         );
 
         // resume.py concat_strings parity — VStr/VUni Concat/Slice guard-exit
@@ -13668,6 +13701,7 @@ impl<M: Clone> MetaInterp<M> {
         // Simple optimizer — no unrolling (compile.py SimpleCompileData).
         let mut optimizer = Optimizer::build_opt_chain(&enable_opts, vable_config);
         self.pin_optimizer_host_state(&mut optimizer);
+        optimizer.arena = Rc::clone(&trace.arena);
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         optimizer.call_pure_results = simple_data.call_pure_results.clone();
         // history.py/261/307 — `Const.type` / `InputArg.type` are
@@ -13864,12 +13898,14 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&optimizer.arena, &compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
             &mut inputargs,
             &mut compiled_ops,
             driver_descriptor.as_ref(),
+            &trace.arena,
         );
         // resume.py concat_strings parity — VStr/VUni Concat/Slice guard-exit
         // materialization needs the staticdata.callinfocollection to
@@ -16186,6 +16222,7 @@ impl<M: Clone> MetaInterp<M> {
         let bridge_runtime_boxes = prepared.runtime_boxes.as_slice();
 
         let mut optimizer = self.make_optimizer();
+        optimizer.arena = Rc::clone(&prepared.arena);
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         let mut constants = bridge_constants;
         // bridge_inputargs already carry their type via the typed `InputArg`
@@ -16300,12 +16337,14 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&optimizer.arena, &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&entry_inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
             &mut entry_inputargs,
             &mut optimized_ops,
             driver_descriptor.as_deref(),
+            &optimizer.arena,
         );
         let num_optimized_ops = optimized_ops.len();
         let opcodes_after: Vec<OpCode> = optimized_ops.iter().map(|op| op.opcode).collect();
@@ -17053,6 +17092,7 @@ impl<M: Clone> MetaInterp<M> {
             // profiler.start_backend() ... try: do_compile_bridge ...
             // finally: ... profiler.end_backend() +
             // debug_stop("jit-backend")`.
+            adopt_ops_constants(&optimizer.arena, &optimized_ops);
             forget_optimization_info(&optimized_ops);
             forget_optimization_info(bridge_inputargs);
             // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
@@ -17704,9 +17744,16 @@ impl<M: Clone> MetaInterp<M> {
             self.exc_resume = None;
             return;
         }
+        let Some(arena) = self
+            .tracing
+            .as_ref()
+            .map(|ctx| Rc::clone(&ctx.recorder.arena))
+        else {
+            return;
+        };
         let exception = crate::blackhole::GUARD_EXC_VALUE.with(|cell| cell.get());
         let exc_class = if exception != 0 {
-            self.read_typeptr_from_exception(exception)
+            self.read_typeptr_from_exception(exception, &arena)
         } else {
             0
         };
@@ -18756,7 +18803,15 @@ impl<M: Clone> MetaInterp<M> {
     /// matching RPython's `raise jitexc.ExitFrameWithExceptionRef`.
     pub fn handle_possible_exception(&mut self) -> Result<(), FinishframeExceptionSignal> {
         if self.last_exc_value != 0 {
-            let typeptr = self.read_typeptr_from_exception(self.last_exc_value);
+            let typeptr = match self.tracing.as_ref() {
+                Some(ctx) => {
+                    self.read_typeptr_from_exception(self.last_exc_value, &ctx.recorder.arena)
+                }
+                None => {
+                    let arena = majit_ir::CompileArena::new();
+                    self.read_typeptr_from_exception(self.last_exc_value, &arena)
+                }
+            };
             let exception_value = self.last_exc_value;
             let class_is_const = self.class_of_last_exc_is_const;
             // pyjitpl.py `generate_guard(GUARD_EXCEPTION)` records the
@@ -19036,13 +19091,14 @@ impl<M: Clone> MetaInterp<M> {
     /// `self.last_exc_value.typeptr`.  Pyre stores the exception as a
     /// raw pointer in `last_exc_value`; the typeptr lives at the head
     /// of every `OBJECT` instance per the RPython object layout.
-    fn read_typeptr_from_exception(&self, exc_value: i64) -> i64 {
+    fn read_typeptr_from_exception(&self, exc_value: i64, arena: &majit_ir::CompileArena) -> i64 {
         // model.py cpu.cls_of_box(box) — ConstPtr wrap then
         // dispatch to the trait so DefaultCpu walks the GcRef and
         // does the typeptr-at-offset-0 dereference.
-        let const_box = majit_ir::operand::Operand::const_from_value(majit_ir::Value::Ref(
-            majit_ir::GcRef(exc_value as usize),
-        ));
+        let const_box = majit_ir::operand::Operand::const_from_value_in(
+            majit_ir::Value::Ref(majit_ir::GcRef(exc_value as usize)),
+            arena,
+        );
         self.cpu.cls_of_box(&const_box)
     }
 
@@ -31608,19 +31664,23 @@ mod tests {
 
     #[test]
     fn compute_next_global_opref_skips_constant_and_none_args() {
+        let arena = majit_ir::CompileArena::new();
         let producer = OpRc::new(Op::new(OpCode::SameAsI, &[]));
         producer.pos().set(OpRef::op_typed(4, Type::Int));
         let add = OpRc::new(Op::new(
             OpCode::IntAdd,
             &[
                 Operand::from_bound_op(&producer),
-                Operand::const_from_value(Value::Int(1)),
+                Operand::const_from_value_in(Value::Int(1), &arena),
             ],
         ));
         add.pos().set(OpRef::op_typed(7, Type::Int));
         let only_consts = OpRc::new(Op::new(
             OpCode::IntAdd,
-            &[Operand::const_from_value(Value::Int(9)), Operand::none()],
+            &[
+                Operand::const_from_value_in(Value::Int(9), &arena),
+                Operand::none(),
+            ],
         ));
         only_consts.pos().set(OpRef::op_typed(0, Type::Int));
         let hw = compute_next_global_opref::<OpRc, InputArg>(&[], &[add, only_consts.clone()]);
@@ -31668,11 +31728,11 @@ mod tests {
     /// a `Const*` ref to an `Operand::Const`, and `None` to the absent-slot
     /// sentinel. `to_opref()` round-trips to the original `OpRef`, so
     /// position-keyed assertions and backend layout keying are unchanged.
-    fn bound_operand(r: OpRef) -> majit_ir::operand::Operand {
+    fn bound_operand(r: OpRef, arena: &majit_ir::CompileArena) -> majit_ir::operand::Operand {
         use crate::history::test_support::{rooted_inputarg_operand, rooted_resop_operand};
         if r.is_none() || r.is_constant() {
             // None → `Operand::None`; Const → `Operand::Const` (no mint).
-            return majit_ir::operand::Operand::from_opref(r);
+            return majit_ir::operand::Operand::from_opref_in(r, arena);
         }
         let ty = r.ty().unwrap_or(Type::Void);
         let pos = r.raw();
@@ -31684,9 +31744,9 @@ mod tests {
         }
     }
 
-    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32) -> Op {
+    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32, arena: &majit_ir::CompileArena) -> Op {
         let args: Vec<majit_ir::operand::Operand> =
-            args.iter().map(|a| bound_operand(*a)).collect();
+            args.iter().map(|a| bound_operand(*a, arena)).collect();
         let op = Op::new(opcode, &args);
         op.pos().set(if pos == OpRef::NONE.raw() {
             OpRef::NONE
@@ -31696,9 +31756,15 @@ mod tests {
         op
     }
 
-    fn mk_op_with_descr(opcode: OpCode, args: &[OpRef], pos: u32, descr: DescrRef) -> Op {
+    fn mk_op_with_descr(
+        opcode: OpCode,
+        args: &[OpRef],
+        pos: u32,
+        descr: DescrRef,
+        arena: &majit_ir::CompileArena,
+    ) -> Op {
         let args: Vec<majit_ir::operand::Operand> =
-            args.iter().map(|a| bound_operand(*a)).collect();
+            args.iter().map(|a| bound_operand(*a, arena)).collect();
         let op = Op::with_descr(opcode, &args, descr);
         op.pos().set(if pos == OpRef::NONE.raw() {
             OpRef::NONE
@@ -31756,6 +31822,7 @@ mod tests {
         // a failed bridge compile and `compile_retrace` must forward
         // it through the op-graph walker.
         let mut meta = MetaInterp::<()>::new(0);
+        let arena = majit_ir::CompileArena::new();
         let op = mk_op(
             OpCode::PtrEq,
             &[
@@ -31763,6 +31830,7 @@ mod tests {
                 OpRef::const_ptr(GcRef::NULL),
             ],
             10,
+            &arena,
         );
         meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(op)], Vec::new()));
 
@@ -31790,10 +31858,11 @@ mod tests {
         // After the cutover, an inline ConstPtr in fail_args must
         // also forward across minor collection.
         let mut meta = MetaInterp::<()>::new(0);
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::input_arg_int(0)], 11);
+        let arena = majit_ir::CompileArena::new();
+        let guard = mk_op(OpCode::GuardTrue, &[OpRef::input_arg_int(0)], 11, &arena);
         guard.setfailargs(smallvec::smallvec![
-            Operand::from_opref(OpRef::const_ptr(GcRef(0x7000))),
-            Operand::from_opref(OpRef::const_int(123)),
+            Operand::from_opref_in(OpRef::const_ptr(GcRef(0x7000)), &arena),
+            Operand::from_opref_in(OpRef::const_int(123), &arena),
         ]);
         meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(guard)], Vec::new()));
 
@@ -31808,6 +31877,33 @@ mod tests {
         assert_eq!(fail_args[0].to_opref().as_const_ptr(), Some(GcRef(0x8000)));
         // Non-Ref inline-Const slots untouched.
         assert_eq!(fail_args[1].to_opref(), OpRef::const_int(123));
+    }
+
+    /// `compile.py` `compile_retrace` `partial_trace.operations` keeps the
+    /// Const objects in args after the minting optimizer arena drops.
+    #[test]
+    fn partial_trace_new_keeps_const_args_after_source_arena_drop() {
+        let partial = {
+            let source = majit_ir::CompileArena::new();
+            let op = mk_op(
+                OpCode::PtrEq,
+                &[
+                    OpRef::const_ptr(GcRef(0x97_0000_4000)),
+                    OpRef::const_ptr(GcRef::NULL),
+                ],
+                10,
+                &source,
+            );
+            PartialTrace::new(vec![OpRc::new(op)], Vec::new())
+        };
+        assert_eq!(
+            partial.ops[0].arg(0).to_opref().as_const_ptr(),
+            Some(GcRef(0x97_0000_4000))
+        );
+        assert_eq!(
+            partial.ops[0].arg(1).to_opref().as_const_ptr(),
+            Some(GcRef::NULL)
+        );
     }
 
     /// Put the original address back. `intern` finds a slot by the address
@@ -31834,10 +31930,12 @@ mod tests {
         let addr = GcRef(0x92_0000_A000);
         let index = majit_ir::const_ptr_table::intern(addr);
         let _restore = RestoreConstPtr { index, addr };
+        let arena = majit_ir::CompileArena::new();
         trace_ctx.recorder.push_op_for_test(mk_op(
             OpCode::PtrEq,
             &[OpRef::const_ptr(addr), OpRef::input_arg_int(0)],
             5,
+            &arena,
         ));
         meta.tracing = Some(Box::new(trace_ctx));
 
@@ -31924,16 +32022,18 @@ mod tests {
         // reachable from `registers_r` / heapcache.
         let mut meta = MetaInterp::<()>::new(0);
         let mut trace_ctx = crate::trace_ctx::TraceCtx::for_test(1);
+        let arena = majit_ir::CompileArena::new();
         let op = mk_op(
             OpCode::PtrEq,
             &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
             5,
+            &arena,
         );
-        op.set_value(Value::Ref(GcRef(0xA000)));
+        op.set_value(Value::Ref(GcRef(0xA000)), &arena);
         let live = op.pos().get();
         trace_ctx.recorder.push_op_for_test(op);
-        let int_op = mk_op(OpCode::IntAdd, &[OpRef::input_arg_int(0)], 6);
-        int_op.set_value(Value::Int(7));
+        let int_op = mk_op(OpCode::IntAdd, &[OpRef::input_arg_int(0)], 6, &arena);
+        int_op.set_value(Value::Int(7), &arena);
         trace_ctx.recorder.push_op_for_test(int_op);
         meta.tracing = Some(Box::new(trace_ctx));
 
@@ -32382,7 +32482,8 @@ mod tests {
             .getconst_ref(memo_dead.0 as i64)
             .expect("pool the parked memo const");
 
-        let prod_box = majit_ir::operand::Operand::from_opref(prod_const);
+        let arena = majit_ir::CompileArena::new();
+        let prod_box = majit_ir::operand::Operand::from_opref_in(prod_const, &arena);
         let sb = crate::optimizeopt::shortpreamble::ShortPreambleBuilder::new(
             std::slice::from_ref(&prod_box),
             &[],
@@ -32400,7 +32501,7 @@ mod tests {
         let vable_index = 0xC0DE_u32;
         let op = majit_ir::OpRc::new(majit_ir::Op::new(
             majit_ir::OpCode::GuardTrue,
-            &[majit_ir::operand::Operand::from_opref(op_const)],
+            &[majit_ir::operand::Operand::from_opref_in(op_const, &arena)],
         ));
         let ops = vec![op];
 
@@ -32619,10 +32720,11 @@ mod tests {
         // Distinct from `pyjitpl::frame` 0x96E4_A100 intern keys.
         let dead = GcRef(0x96E3_9100);
         let live = GcRef(0x96E3_A100);
+        let arena = majit_ir::CompileArena::new();
         let (const_ref, index, _restore) = intern_const_ptr(dead);
         let op = majit_ir::OpRc::new(majit_ir::Op::new(
             majit_ir::OpCode::GuardTrue,
-            &[majit_ir::operand::Operand::from_opref(const_ref)],
+            &[majit_ir::operand::Operand::from_opref_in(const_ref, &arena)],
         ));
         let ops = vec![op];
         let mut meta = MetaInterp::<()>::new(0);
@@ -32690,11 +32792,13 @@ mod tests {
             std::sync::Arc::new(Handle),
             Some(Value::Ref(dead_field)),
         )) as DescrRef;
+        let arena = majit_ir::CompileArena::new();
         let op = OpRc::new(mk_op_with_descr(
             OpCode::QuasiimmutField,
             &[OpRef::input_arg_ref(0)],
             3,
             descr.clone(),
+            &arena,
         ));
         let ops = vec![op];
         let mut meta = MetaInterp::<()>::new(0);
@@ -33452,6 +33556,7 @@ mod tests {
     /// `GuardResOp` `getdescr`.
     #[test]
     fn compile_snapshot_walk_forwards_guard_descr_rd_consts() {
+        let arena = majit_ir::CompileArena::new();
         let dead = GcRef(0x96E4_B100);
         let live = GcRef(0x96E4_C100);
         let descr = crate::compile::make_resume_guard_descr_typed(vec![]);
@@ -33462,7 +33567,10 @@ mod tests {
         let op = {
             let op = majit_ir::Op::new(
                 majit_ir::OpCode::GuardTrue,
-                &[majit_ir::operand::Operand::const_(majit_ir::Const::Int(1))],
+                &[majit_ir::operand::Operand::const_in(
+                    majit_ir::Const::Int(1),
+                    &arena,
+                )],
             );
             op.setdescr(descr.clone());
             majit_ir::OpRc::new(op)
@@ -33505,11 +33613,13 @@ mod tests {
             InputArg::new_int_rc(1),
             InputArg::new_int_rc(2),
         ];
+        let arena = majit_ir::CompileArena::new();
         let ops = vec![
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::Jump,
@@ -33519,6 +33629,7 @@ mod tests {
                     OpRef::input_arg_int(1),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -33535,10 +33646,12 @@ mod tests {
             InputArg::new_int_rc(1),
             InputArg::new_int_rc(2),
         ];
+        let arena = majit_ir::CompileArena::new();
         let ops = vec![mk_op(
             OpCode::Jump,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         )];
 
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
@@ -33557,15 +33670,17 @@ mod tests {
             OpRef::input_arg_int(596),
             OpRef::input_arg_ref(614),
         ];
+        let arena = majit_ir::CompileArena::new();
         let guard = OpRc::new(mk_op(
             OpCode::GuardClass,
             &[renamed[0], OpRef::const_ptr(majit_ir::GcRef(0x1234))],
             OpRef::NONE.raw(),
+            &arena,
         ));
         guard.setfailargs(
             [renamed[2]]
                 .into_iter()
-                .map(majit_ir::operand::Operand::bound_from_opref)
+                .map(|a| majit_ir::operand::Operand::bound_from_opref_in(a, &arena))
                 .collect(),
         );
         let (inputargs, ops) = densify_root_loop_inputargs(&renamed, &[guard]);
@@ -33591,17 +33706,20 @@ mod tests {
     #[test]
     fn test_prepare_bridge_trace_for_optimizer_freshens_inputargs_and_snapshots() {
         let bridge_inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
+        let arena = majit_ir::CompileArena::new();
         let bridge_ops = vec![
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(1)], 2),
+            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(1)], 2, &arena),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(0)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::Jump,
                 &[OpRef::ref_op(2), OpRef::int_op(3)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let mut snapshot_boxes: SnapshotBoxes = Vec::new();
@@ -33611,12 +33729,15 @@ mod tests {
             vec![
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::input_arg_int(0),
+                    &arena,
                 )),
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::ref_op(2),
+                    &arena,
                 )),
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::int_op(3),
+                    &arena,
                 )),
             ]
             .into(),
@@ -33628,9 +33749,11 @@ mod tests {
             vec![
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::input_arg_ref(1),
+                    &arena,
                 )),
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::ref_op(2),
+                    &arena,
                 )),
             ]
             .into(),
@@ -33850,10 +33973,12 @@ mod tests {
             InputArg::new_ref_rc(2),
             InputArg::new_ref_rc(1),
         ];
+        let arena = majit_ir::CompileArena::new();
         let bridge_ops = vec![mk_op(
             OpCode::Jump,
             &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
             OpRef::NONE.raw(),
+            &arena,
         )];
         let prepared = prepare_bridge_trace_for_optimizer(
             &bridge_ops,
@@ -34019,21 +34144,32 @@ mod tests {
         let green_key = gk(30);
         let inputargs = vec![InputArg::new_int_rc(0)];
         let descr = crate::compile::make_resume_guard_forced_descr_typed(vec![Type::Int], 0);
+        let arena = majit_ir::CompileArena::new();
         let guard = mk_op_with_descr(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
             descr.clone(),
+            &arena,
         );
-        guard.setfailargs(smallvec::smallvec![bound_operand(OpRef::input_arg_int(0))]);
+        guard.setfailargs(smallvec::smallvec![bound_operand(
+            OpRef::input_arg_int(0),
+            &arena
+        )]);
         guard.set_fail_arg_types(vec![Type::Int]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         attach_procedure_to_interp_entry(&mut meta, &green_key, &inputargs, ops);
@@ -34228,21 +34364,32 @@ mod tests {
         let green_key = gk(91);
         let inputargs = vec![InputArg::new_int_rc(0)];
         let descr_arc = crate::compile::make_resume_guard_descr_typed(vec![Type::Int]);
+        let arena = majit_ir::CompileArena::new();
         let guard = mk_op_with_descr(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
             descr_arc.clone(),
+            &arena,
         );
-        guard.setfailargs(smallvec::smallvec![bound_operand(OpRef::input_arg_int(0))]);
+        guard.setfailargs(smallvec::smallvec![bound_operand(
+            OpRef::input_arg_int(0),
+            &arena
+        )]);
         guard.set_fail_arg_types(vec![Type::Int]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         attach_procedure_to_interp_entry(&mut meta, &green_key, &inputargs, ops);
@@ -35924,17 +36071,20 @@ mod tests {
         );
 
         let bridge_inputargs = vec![InputArg::new_int_rc(0)];
+        let arena = majit_ir::CompileArena::new();
         let bridge_ops = vec![
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 jump_descr,
+                &arena,
             ),
         ];
         assert!(meta.compile_entry_bridge(
@@ -37430,28 +37580,41 @@ mod tests {
         let green_key = gk(50);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let const_zero = OpRef::const_int(0);
-        let guard_op = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let arena = majit_ir::CompileArena::new();
+        let guard_op = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard_op.setfailargs(smallvec::smallvec![
-            bound_operand(OpRef::input_arg_int(0)),
-            bound_operand(OpRef::input_arg_int(1)),
+            bound_operand(OpRef::input_arg_int(0), &arena),
+            bound_operand(OpRef::input_arg_int(1), &arena),
         ]);
         let ops = vec![
             mk_op(
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::IntGt, &[OpRef::int_op(2), const_zero], 3),
+            mk_op(OpCode::IntGt, &[OpRef::int_op(2), const_zero], 3, &arena),
             {
-                let g = mk_op(OpCode::GuardTrue, &[OpRef::int_op(3)], OpRef::NONE.raw());
+                let g = mk_op(
+                    OpCode::GuardTrue,
+                    &[OpRef::int_op(3)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                );
                 g.setfailargs(smallvec::smallvec![
-                    bound_operand(OpRef::input_arg_int(0)),
-                    bound_operand(OpRef::input_arg_int(1)),
+                    bound_operand(OpRef::input_arg_int(0), &arena),
+                    bound_operand(OpRef::input_arg_int(1), &arena),
                 ]);
                 g
             },
@@ -37459,6 +37622,7 @@ mod tests {
                 OpCode::Jump,
                 &[OpRef::int_op(2), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         attach_procedure_to_interp_entry(&mut meta, &green_key, &inputargs, ops);
@@ -37593,7 +37757,13 @@ mod tests {
     fn retrace_attach_rebinds_only_label_minted_target_tokens() {
         let label_token = crate::history::TargetToken::new_loop(1);
         let jump_dest = crate::history::TargetToken::new_loop(2);
-        let label = mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw());
+        let arena = majit_ir::CompileArena::new();
+        let label = mk_op(
+            OpCode::Label,
+            &[OpRef::input_arg_int(0)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         label.setdescr(label_token.as_jump_target_descr());
         let ops = vec![OpRc::new(label)];
         let minted = label_minted_target_tokens(&[label_token.clone(), jump_dest.clone()], &ops);
@@ -38310,10 +38480,13 @@ mod loop_side_table_tests {
 mod closing_jump_fixes_label_slots_tests {
     use super::*;
     use majit_ir::operand::Operand;
-    use majit_ir::{Op, OpRef, Type};
+    use majit_ir::{CompileArena, Op, OpRef, Type};
 
-    fn op(opcode: OpCode, args: &[OpRef]) -> majit_ir::OpRc {
-        let args: Vec<Operand> = args.iter().map(|a| Operand::bound_from_opref(*a)).collect();
+    fn op(opcode: OpCode, args: &[OpRef], arena: &CompileArena) -> majit_ir::OpRc {
+        let args: Vec<Operand> = args
+            .iter()
+            .map(|a| Operand::bound_from_opref_in(*a, arena))
+            .collect();
         OpRc::new(Op::new(opcode, &args))
     }
 
@@ -38325,9 +38498,10 @@ mod closing_jump_fixes_label_slots_tests {
 
     #[test]
     fn a_constant_against_a_declared_box_is_the_specializing_shape() {
+        let arena = CompileArena::new();
         let ops = vec![
-            op(OpCode::Label, &[boxed(1), boxed(2)]),
-            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)]),
+            op(OpCode::Label, &[boxed(1), boxed(2)], &arena),
+            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)], &arena),
         ];
         assert!(
             MetaInterp::<()>::closing_jump_fixes_label_slots(&ops),
@@ -38341,9 +38515,10 @@ mod closing_jump_fixes_label_slots_tests {
     /// would cost bridges for nothing.
     #[test]
     fn a_jump_that_returns_every_slot_unchanged_is_a_general_entry() {
+        let arena = CompileArena::new();
         let ops = vec![
-            op(OpCode::Label, &[boxed(1), boxed(2)]),
-            op(OpCode::Jump, &[boxed(1), boxed(2)]),
+            op(OpCode::Label, &[boxed(1), boxed(2)], &arena),
+            op(OpCode::Jump, &[boxed(1), boxed(2)], &arena),
         ];
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&ops));
     }
@@ -38353,9 +38528,10 @@ mod closing_jump_fixes_label_slots_tests {
     /// constant back adds nothing.
     #[test]
     fn a_constant_the_label_itself_declares_is_not_this_defect() {
+        let arena = CompileArena::new();
         let ops = vec![
-            op(OpCode::Label, &[boxed(1), OpRef::ConstInt(605)]),
-            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)]),
+            op(OpCode::Label, &[boxed(1), OpRef::ConstInt(605)], &arena),
+            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)], &arena),
         ];
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&ops));
     }
@@ -38363,10 +38539,12 @@ mod closing_jump_fixes_label_slots_tests {
     /// Without a back edge there is no loop to speak about.
     #[test]
     fn an_op_list_without_a_closing_jump_answers_no() {
+        let arena = CompileArena::new();
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[]));
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
             OpCode::Label,
-            &[boxed(1)]
+            &[boxed(1)],
+            &arena
         )]));
     }
 
@@ -38376,13 +38554,16 @@ mod closing_jump_fixes_label_slots_tests {
     /// JUMP alone is what lets the check sit ahead of the token.
     #[test]
     fn a_jump_with_no_label_yet_answers_from_the_jump_alone() {
+        let arena = CompileArena::new();
         assert!(MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
             OpCode::Jump,
-            &[boxed(1), OpRef::ConstInt(605)]
+            &[boxed(1), OpRef::ConstInt(605)],
+            &arena
         )]));
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
             OpCode::Jump,
-            &[boxed(1), boxed(2)]
+            &[boxed(1), boxed(2)],
+            &arena
         )]));
     }
 }
@@ -38402,11 +38583,12 @@ mod forget_optimization_info_tests {
     /// into the backend.
     #[test]
     fn forget_optimization_info_clears_the_boxes_the_stream_operands_hold() {
+        let arena = majit_ir::CompileArena::new();
         let recorded = OpRc::new(Op::new(
             OpCode::IntAdd,
             &[
-                Operand::const_from_value(Value::Int(1)),
-                Operand::const_from_value(Value::Int(2)),
+                Operand::const_from_value_in(Value::Int(1), &arena),
+                Operand::const_from_value_in(Value::Int(2), &arena),
             ],
         ));
         recorded.pos().set(OpRef::int_op(3));
@@ -38414,11 +38596,11 @@ mod forget_optimization_info_tests {
         let guard = Op::new(OpCode::GuardTrue, &[Operand::from_bound_op(&recorded)]);
         guard.setfailargs(smallvec::smallvec![Operand::from_bound_op(&recorded)]);
         let guard = OpRc::new(guard);
-        recorded.set_forwarded_const(Const::Int(3));
+        recorded.set_forwarded_const(Const::Int(3), &arena);
         assert!(
             matches!(
                 recorded.get_forwarded(),
-                Forwarded::Const(_) | Forwarded::SmallConst(_) | Forwarded::SmallWide(_)
+                Forwarded::Const(_) | Forwarded::SmallConst(_)
             ),
             "i32 ConstInt packs as SmallConst"
         );

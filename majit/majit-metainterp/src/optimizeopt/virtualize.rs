@@ -470,11 +470,16 @@ impl OptVirtualize {
                             .expect("non-struct NEW_ARRAY descr must be an ArrayDescr")
                             .item_type();
                         let default_box = match item_type {
-                            Type::Int | Type::Void => Operand::const_from_value(Value::Int(0)),
-                            Type::Ref => {
-                                Operand::const_(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL))
+                            Type::Int | Type::Void => {
+                                Operand::const_from_value_in(Value::Int(0), &ctx.arena)
                             }
-                            Type::Float => Operand::const_from_value(Value::Float(0.0)),
+                            Type::Ref => Operand::const_in(
+                                majit_ir::Const::from_gcref(majit_ir::GcRef::NULL),
+                                &ctx.arena,
+                            ),
+                            Type::Float => {
+                                Operand::const_from_value_in(Value::Float(0.0), &ctx.arena)
+                            }
                         };
                         vec![default_box; size as usize]
                     } else {
@@ -1644,7 +1649,10 @@ impl OptVirtualize {
             ),
             (
                 VREF_FORCED_FIELD_INDEX,
-                Operand::const_(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL)),
+                Operand::const_in(
+                    majit_ir::Const::from_gcref(majit_ir::GcRef::NULL),
+                    &ctx.arena,
+                ),
             ),
         ]);
         // info.py AbstractStructPtrInfo stores no fielddescr side-list; the SizeDescr
@@ -1742,7 +1750,10 @@ impl OptVirtualize {
         // virtualize.py: set 'virtual_token' to CONST_NULL via
         // `vrefinfo.descr_virtual_token` (`virtualref.py`).
         let arg_vref = vref_box.clone();
-        let arg_null = Operand::const_(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL));
+        let arg_null = Operand::const_in(
+            majit_ir::Const::from_gcref(majit_ir::GcRef::NULL),
+            &ctx.arena,
+        );
         let set_token = Op::new(OpCode::SetfieldGc, &[arg_vref.clone(), arg_null.clone()]);
         set_token.setdescr(descr_virtual_token);
         let set_token = OpRc::new_in(&ctx.arena, set_token);
@@ -2975,6 +2986,7 @@ mod tests {
     use crate::history::test_support::trace_inputargs_from_ops;
     use crate::optimizeopt::info::RawBufferPtrInfo;
     use crate::optimizeopt::optimizer::Optimizer;
+    use majit_ir::CompileArena;
     use majit_ir::OpRef;
     use std::sync::Arc;
 
@@ -4494,18 +4506,17 @@ mod tests {
         // `make_constant_box` would forward a different object than the one
         // the ops carry.
         let mut owned: Vec<Op> = ops.to_vec();
+        // One object per position: a producer's result box is what later
+        // args / fail_args at that position carry (`TraceIterator._cache`).
+        let mut ctx = OptContext::new(owned.len());
         for op in &mut owned {
             for i in 0..op.num_args() {
                 let r = op.arg_ref(i).to_opref();
                 if let Some(&(_, val)) = constants.iter().find(|(pref, _)| *pref == r) {
-                    op.setarg(i, Operand::const_from_value(val));
+                    op.setarg(i, Operand::const_from_value_in(val, &ctx.arena));
                 }
             }
         }
-
-        // One object per position: a producer's result box is what later
-        // args / fail_args at that position carry (`TraceIterator._cache`).
-        let mut ctx = OptContext::new(owned.len());
         let wrapped = Optimizer::rebind_wrapped_trace_ops(&owned, &ctx.arena);
         let snapshots = seed_virtualize_guard_snapshots_rc(&wrapped);
         ctx.snapshot_boxes = snapshots;
@@ -4607,7 +4618,7 @@ mod tests {
         let field_descr = test_vable_field_descr(8, Type::Int, 1);
         let arr_descr = array_descr(20);
         let vable = ctx.inputargs[0].clone();
-        let idx = Operand::const_from_value(Value::Int(0));
+        let idx = Operand::const_from_value_in(Value::Int(0), &ctx.arena);
 
         let get_array_ptr = OpRc::new(Op::with_descr(
             OpCode::GetfieldRawI,
@@ -4863,8 +4874,8 @@ mod tests {
         let field_descr = test_vable_field_descr(8, Type::Int, 1);
         let arr_descr = array_descr(20);
         let vable = ctx.inputargs[0].clone();
-        let idx = Operand::const_from_value(Value::Int(0));
-        let stored = Operand::const_from_value(Value::Int(42));
+        let idx = Operand::const_from_value_in(Value::Int(0), &ctx.arena);
+        let stored = Operand::const_from_value_in(Value::Int(42), &ctx.arena);
 
         let get_array_ptr = OpRc::new(Op::with_descr(OpCode::GetfieldRawI, &[vable], field_descr));
         get_array_ptr.pos().set(OpRef::int_op(0));
@@ -4930,9 +4941,9 @@ mod tests {
         // const index 0 + two stored values; position 60 is a non-constant
         // index for the variable-index write.
         let vable = ctx.inputargs[0].clone();
-        let idx = Operand::const_from_value(Value::Int(0));
-        let stored_const = Operand::const_from_value(Value::Int(42));
-        let stored_var = Operand::const_from_value(Value::Int(99));
+        let idx = Operand::const_from_value_in(Value::Int(0), &ctx.arena);
+        let stored_const = Operand::const_from_value_in(Value::Int(42), &ctx.arena);
+        let stored_var = Operand::const_from_value_in(Value::Int(99), &ctx.arena);
         let idx_var = crate::history::test_support::rooted_resop_operand(Type::Int, 60);
 
         let get_array_ptr = OpRc::new(Op::with_descr(OpCode::GetfieldRawI, &[vable], field_descr));
@@ -5134,13 +5145,17 @@ mod tests {
         assert_eq!(result.last().unwrap().opcode, OpCode::CallN);
     }
 
-    fn new_with_vtable_then_guard_class(vtable: i64, expected: i64) -> Vec<Op> {
+    fn new_with_vtable_then_guard_class(
+        vtable: i64,
+        expected: i64,
+        arena: &CompileArena,
+    ) -> Vec<Op> {
         let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, vtable as usize);
         let guard = Op::new(
             OpCode::GuardClass,
             &[
                 crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                Operand::const_from_value(Value::Int(expected)),
+                Operand::const_from_value_in(Value::Int(expected), arena),
             ],
         );
         guard.setfailargs(
@@ -5159,7 +5174,8 @@ mod tests {
     fn matching_guard_class_on_new_with_vtable_is_removed() {
         // rewrite.py optimize_GUARD_CLASS: known class matches → drop.
         // `new_with_vtable` stamps known_class; the typeptr store is dropped.
-        let ops = new_with_vtable_then_guard_class(0xCAFE, 0xCAFE);
+        let arena = CompileArena::new();
+        let ops = new_with_vtable_then_guard_class(0xCAFE, 0xCAFE, &arena);
         let result = run_default_pipeline(&ops);
         assert!(
             result.is_empty(),
@@ -5177,11 +5193,12 @@ mod tests {
         // vstruct virtual; emitting it `force_box`es a unique nursery
         // object every iteration.
         let sd = size_descr(1);
+        let arena = CompileArena::new();
         let guard = Op::new(
             OpCode::GuardClass,
             &[
                 crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                Operand::const_from_value(Value::Int(0)),
+                Operand::const_from_value_in(Value::Int(0), &arena),
             ],
         );
         guard.setfailargs(
@@ -5206,7 +5223,8 @@ mod tests {
         // `NewWithVtable` vtable 0 is the published-group fill form.
         // `get_known_class` filters 0, so this guard must survive — it
         // is not the plain-`new` tautology above.
-        let ops = new_with_vtable_then_guard_class(0, 0);
+        let arena = CompileArena::new();
+        let ops = new_with_vtable_then_guard_class(0, 0, &arena);
         let result = run_default_pipeline(&ops);
         assert!(
             result.iter().any(|op| op.opcode == OpCode::GuardClass),
@@ -5218,7 +5236,8 @@ mod tests {
     #[test]
     fn mismatch_guard_class_on_new_with_vtable_is_invalid_loop() {
         // rewrite.py optimize_GUARD_CLASS: known class mismatch → InvalidLoop.
-        let ops = new_with_vtable_then_guard_class(0xBEEF, 0xCAFE);
+        let arena = CompileArena::new();
+        let ops = new_with_vtable_then_guard_class(0xBEEF, 0xCAFE, &arena);
         let err =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_default_pipeline(&ops)));
         let payload = match err {
@@ -5247,13 +5266,14 @@ mod tests {
         // A class different from the allocation default forces the virtual and
         // preserves the real header write.
         let (sd, w_class_fd, _) = w_class_layout(0xCAFE);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(OpCode::NewWithVtable, &[], sd),
             Op::with_descr(
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    Operand::const_from_value(Value::Ref(majit_ir::GcRef(0xBEEF))),
+                    Operand::const_from_value_in(Value::Ref(majit_ir::GcRef(0xBEEF)), &arena),
                 ],
                 w_class_fd,
             ),
@@ -5281,13 +5301,14 @@ mod tests {
         // carries, which here names the payload.  Forcing instead costs a
         // guard failure and a bridge per iteration on every layout that raises.
         let (sd, w_class_fd) = w_class_listed_layout(0xCAFE);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(OpCode::NewWithVtable, &[], sd),
             Op::with_descr(
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    Operand::const_from_value(Value::Ref(majit_ir::GcRef(0xBEEF))),
+                    Operand::const_from_value_in(Value::Ref(majit_ir::GcRef(0xBEEF)), &arena),
                 ],
                 w_class_fd,
             ),
@@ -5303,13 +5324,14 @@ mod tests {
     #[test]
     fn test_w_class_header_store_covered_by_allocation_stays_virtual() {
         let (sd, w_class_fd, _) = w_class_layout(0xCAFE);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(OpCode::NewWithVtable, &[], sd),
             Op::with_descr(
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    Operand::const_from_value(Value::Ref(majit_ir::GcRef(0xCAFE))),
+                    Operand::const_from_value_in(Value::Ref(majit_ir::GcRef(0xCAFE)), &arena),
                 ],
                 w_class_fd,
             ),
@@ -5394,6 +5416,7 @@ mod tests {
         // known class to ConstInt cross-types the following PTR_EQ and makes
         // executor.py's ref/ref helper unreachable.
         let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, 0xCAFE);
+        let arena = CompileArena::new();
         let typeptr_descr: DescrRef = Arc::new(majit_ir::SimpleFieldDescr::new_with_name(
             0,
             0,
@@ -5418,7 +5441,7 @@ mod tests {
                 OpCode::PtrEq,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 1),
-                    Operand::const_from_value(Value::Ref(majit_ir::GcRef(0xCAFE))),
+                    Operand::const_from_value_in(Value::Ref(majit_ir::GcRef(0xCAFE)), &arena),
                 ],
             ),
         ];
@@ -5977,6 +6000,7 @@ mod tests {
         let pycode_fd = group.field_descrs[1].clone() as DescrRef;
         let pycode = majit_ir::GcRef(0xCAFE);
         let last_instr = Value::Int(7);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::NewWithVtable,
@@ -5989,7 +6013,7 @@ mod tests {
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    Operand::const_from_value(Value::Ref(pycode)),
+                    Operand::const_from_value_in(Value::Ref(pycode), &arena),
                 ],
                 pycode_fd,
             ),
@@ -5997,7 +6021,7 @@ mod tests {
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    Operand::const_from_value(last_instr),
+                    Operand::const_from_value_in(last_instr, &arena),
                 ],
                 last_instr_fd,
             ),
@@ -6265,18 +6289,22 @@ mod tests {
         //   setinteriorfield_gc(p0, 0, f_imag, descr=compleximagdescr)
         //   call_n(p0)   <- p0 escapes, force it
         let (arr, real, imag) = complex_array_descrs();
+        let arena = CompileArena::new();
 
         let mut ops = vec![
             Op::with_descr(
                 OpCode::NewArrayClear,
-                &[majit_ir::operand::Operand::const_from_value(Value::Int(1))],
+                &[majit_ir::operand::Operand::const_from_value_in(
+                    Value::Int(1),
+                    &arena,
+                )],
                 arr.clone(),
             ),
             Op::with_descr(
                 OpCode::SetinteriorfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    majit_ir::operand::Operand::const_from_value(Value::Int(0)),
+                    majit_ir::operand::Operand::const_from_value_in(Value::Int(0), &arena),
                     crate::history::test_support::rooted_inputarg_operand(Type::Float, 60),
                 ],
                 real.clone(),
@@ -6285,7 +6313,7 @@ mod tests {
                 OpCode::SetinteriorfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    majit_ir::operand::Operand::const_from_value(Value::Int(0)),
+                    majit_ir::operand::Operand::const_from_value_in(Value::Int(0), &arena),
                     crate::history::test_support::rooted_inputarg_operand(Type::Float, 61),
                 ],
                 imag.clone(),
@@ -6391,6 +6419,7 @@ mod tests {
         // OptRewrite sees the guard after OptVirtualize produced the
         // virtual.
         let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, 42);
+        let arena = CompileArena::new();
 
         let mut ops = vec![
             Op::with_descr(OpCode::NewWithVtable, &[], sd.clone()),
@@ -6398,7 +6427,7 @@ mod tests {
                 OpCode::GuardClass,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    majit_ir::operand::Operand::const_from_value(Value::Int(42)),
+                    majit_ir::operand::Operand::const_from_value_in(Value::Int(42), &arena),
                 ],
             ),
         ];
@@ -7033,19 +7062,20 @@ mod tests {
         // `optimize_GUARD_CLASS` (rewrite.py) sees the recorded
         // known class and removes itself. virtualize.py doesn't handle
         // GUARD_CLASS at all; run the full default pipeline.
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::GuardClass,
                 &[
                     crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                    majit_ir::operand::Operand::const_from_value(Value::Int(42)),
+                    majit_ir::operand::Operand::const_from_value_in(Value::Int(42), &arena),
                 ],
             ),
             Op::new(
                 OpCode::GuardClass,
                 &[
                     crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                    majit_ir::operand::Operand::const_from_value(Value::Int(42)),
+                    majit_ir::operand::Operand::const_from_value_in(Value::Int(42), &arena),
                 ],
             ),
         ];
@@ -7385,12 +7415,13 @@ mod tests {
     ) -> Vec<Op> {
         // Constants are Const operands. PtrInfo is seeded on the buffer
         // operand the ops carry, not on a second box materialized by position.
+        let arena = CompileArena::new();
         let mut owned: Vec<Op> = ops.to_vec();
         for op in &mut owned {
             for i in 0..op.num_args() {
                 let r = op.arg_ref(i).to_opref();
                 if let Some(&(_, val)) = constants.iter().find(|(pref, _)| *pref == r) {
-                    op.setarg(i, Operand::const_from_value(val));
+                    op.setarg(i, Operand::const_from_value_in(val, &arena));
                 }
             }
         }
@@ -7666,12 +7697,13 @@ mod tests {
             ),
         );
         let ad = raw_arraydescr();
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::CallI,
                 &[
-                    Operand::const_from_value(Value::Int(0x2000)),
-                    Operand::const_from_value(Value::Int(24)),
+                    Operand::const_from_value_in(Value::Int(0x2000), &arena),
+                    Operand::const_from_value_in(Value::Int(24), &arena),
                 ],
                 malloc_descr,
             ),
@@ -7679,7 +7711,7 @@ mod tests {
                 OpCode::RawLoadI,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Int, 0),
-                    Operand::const_from_value(Value::Int(16)),
+                    Operand::const_from_value_in(Value::Int(16), &arena),
                 ],
                 ad,
             ),
@@ -7726,12 +7758,13 @@ mod tests {
             majit_ir::EffectInfo::new(majit_ir::ExtraEffect::CannotRaise, OopSpecIndex::RawFree),
         );
         let ad = raw_arraydescr();
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::CallI,
                 &[
-                    Operand::const_from_value(Value::Int(0x2000)),
-                    Operand::const_from_value(Value::Int(8)),
+                    Operand::const_from_value_in(Value::Int(0x2000), &arena),
+                    Operand::const_from_value_in(Value::Int(8), &arena),
                 ],
                 malloc_descr,
             ),
@@ -7739,8 +7772,8 @@ mod tests {
                 OpCode::RawStore,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Int, 0),
-                    Operand::const_from_value(Value::Int(0)),
-                    Operand::const_from_value(Value::Int(1)),
+                    Operand::const_from_value_in(Value::Int(0), &arena),
+                    Operand::const_from_value_in(Value::Int(1), &arena),
                 ],
                 ad.clone(),
             ),
@@ -7748,14 +7781,14 @@ mod tests {
                 OpCode::RawLoadI,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Int, 0),
-                    Operand::const_from_value(Value::Int(0)),
+                    Operand::const_from_value_in(Value::Int(0), &arena),
                 ],
                 ad,
             ),
             Op::with_descr(
                 OpCode::CallN,
                 &[
-                    Operand::const_from_value(Value::Int(0x2000)),
+                    Operand::const_from_value_in(Value::Int(0x2000), &arena),
                     crate::history::test_support::rooted_resop_operand(Type::Int, 0),
                 ],
                 free_descr,
@@ -8008,6 +8041,7 @@ mod tests {
         let node_sd = size_descr(1);
         let value_fd = field_descr(10);
         let next_fd = ref_field_descr(11);
+        let arena = CompileArena::new();
 
         let mut ops = vec![
             Op::with_descr(OpCode::New, &[], node_sd.clone()),
@@ -8015,7 +8049,7 @@ mod tests {
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 2),
-                    majit_ir::operand::Operand::const_from_value(Value::Int(7)),
+                    majit_ir::operand::Operand::const_from_value_in(Value::Int(7), &arena),
                 ],
                 value_fd.clone(),
             ),
@@ -8032,7 +8066,7 @@ mod tests {
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 5),
-                    majit_ir::operand::Operand::const_from_value(Value::Int(11)),
+                    majit_ir::operand::Operand::const_from_value_in(Value::Int(11), &arena),
                 ],
                 value_fd.clone(),
             ),

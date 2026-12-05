@@ -2697,7 +2697,7 @@ mod tests {
     /// `assign_positions` / `to_opref`-keyed assertions are unchanged; constants and
     /// `None` shed to `Operand::Const` / none as before. Replaces the position-only
     /// `Operand::from_opref` that minted `Operand::Box` at `Op::new`.
-    fn bx(r: OpRef) -> Operand {
+    fn bx(r: OpRef, arena: &CompileArena) -> Operand {
         use crate::history::test_support::{rooted_inputarg_operand, rooted_resop_operand};
         match r {
             OpRef::InputArgInt(n) => rooted_inputarg_operand(Type::Int, n),
@@ -2708,7 +2708,7 @@ mod tests {
             OpRef::RefOp(n) => rooted_resop_operand(Type::Ref, n),
             OpRef::VoidOp(n) => rooted_resop_operand(Type::Void, n),
             // Const* / None shed to Operand::Const / none — no Operand::Box mint.
-            _ => Operand::from_opref(r),
+            _ => Operand::from_opref_in(r, arena),
         }
     }
 
@@ -2723,12 +2723,16 @@ mod tests {
 
     #[test]
     fn test_vector_loop_new() {
-        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100))]);
+        let arena = CompileArena::new();
+        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100), &arena)]);
         let ops = vec![Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::input_arg_int(100), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         )];
-        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0))]);
+        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0), &arena)]);
         let vloop = VectorLoop::new(label, ops, jump);
         assert_eq!(vloop.body_len(), 1);
         assert_eq!(vloop.inputargs, vec![OpRef::input_arg_int(100)]);
@@ -2739,14 +2743,21 @@ mod tests {
 
     #[test]
     fn test_mark_guard_sets_loop_version_descr_and_label_failargs() {
+        let arena = CompileArena::new();
         let label = Op::new(
             OpCode::Label,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_ref(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_ref(1), &arena),
+            ],
         );
-        let guard = Op::new(OpCode::GuardTrue, &[bx(OpRef::input_arg_int(0))]);
+        let guard = Op::new(OpCode::GuardTrue, &[bx(OpRef::input_arg_int(0), &arena)]);
         let jump = Op::new(
             OpCode::Jump,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_ref(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_ref(1), &arena),
+            ],
         );
         let vloop = VectorLoop::new(label, vec![guard], jump);
         let opt = VectorizingOptimizer::new();
@@ -2769,13 +2780,14 @@ mod tests {
 
     #[test]
     fn test_mark_guard_copies_existing_resume_descr_types() {
-        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0))]);
-        let guard = Op::new(OpCode::GuardFalse, &[bx(OpRef::input_arg_int(0))]);
+        let arena = CompileArena::new();
+        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0), &arena)]);
+        let guard = Op::new(OpCode::GuardFalse, &[bx(OpRef::input_arg_int(0), &arena)]);
         guard.setdescr(crate::compile::make_resume_guard_descr_typed(vec![
             Type::Int,
             Type::Ref,
         ]));
-        let jump = Op::new(OpCode::Jump, &[bx(OpRef::input_arg_int(0))]);
+        let jump = Op::new(OpCode::Jump, &[bx(OpRef::input_arg_int(0), &arena)]);
         let vloop = VectorLoop::new(label, vec![guard], jump);
         let opt = VectorizingOptimizer::new();
 
@@ -2795,12 +2807,16 @@ mod tests {
 
     #[test]
     fn test_vector_loop_finaloplist() {
-        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100))]);
+        let arena = CompileArena::new();
+        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100), &arena)]);
         let ops = vec![Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::input_arg_int(100), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         )];
-        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0))]);
+        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0), &arena)]);
         let vloop = VectorLoop::new(label, ops, jump);
 
         let mut state = VecScheduleState::new(0);
@@ -2820,26 +2836,36 @@ mod tests {
     fn test_post_schedule_routes_invariants_to_prefix() {
         use indexmap::IndexSet;
 
+        let arena = CompileArena::new();
         // loop: label(i0, i1) { i_add } jump(i0, i1)
         let label = Op::new(
             OpCode::Label,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_int(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_int(1), &arena),
+            ],
         );
         let mut body = vec![Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_int(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_int(1), &arena),
+            ],
         )];
         assign_positions(&mut body, 10);
         let jump = Op::new(
             OpCode::Jump,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_int(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_int(1), &arena),
+            ],
         );
         let mut vloop = VectorLoop::new(label, body.clone(), jump);
 
         let mut st = VecScheduleState::new(100);
         // Simulate accumulate_prepare (vector.rs run_optimization / try_vectorize):
         // three invariant ops — zero vector, xor-zero, pack seed into lane 0.
-        let vc = st.create_vec_op(OpCode::VecI, &[], 'i', 8, true, 2, &CompileArena::new());
+        let vc = st.create_vec_op(OpCode::VecI, &[], 'i', 8, true, 2, &arena);
         let vc_ref = vc.pos().get();
         st.invariant_oplist.push(OpRc::new(vc));
         let xor = st.create_vec_op(
@@ -2849,7 +2875,7 @@ mod tests {
             8,
             true,
             2,
-            &CompileArena::new(),
+            &arena,
         );
         st.invariant_oplist.push(OpRc::new(xor));
         let pack = st.create_vec_op(
@@ -2864,7 +2890,7 @@ mod tests {
             8,
             true,
             2,
-            &CompileArena::new(),
+            &arena,
         );
         let seed_vec = pack.pos().get();
         st.invariant_oplist.push(OpRc::new(pack));
@@ -2881,7 +2907,7 @@ mod tests {
             .iter()
             .map(|a| a.to_opref())
             .collect();
-        st.post_schedule(&mut vloop, &mut seen, &CompileArena::new());
+        st.post_schedule(&mut vloop, &mut seen, &arena);
 
         // schedule.py: prefix == the three invariant ops, in insertion order.
         assert_eq!(vloop.prefix.len(), 3);
@@ -2917,17 +2943,27 @@ mod tests {
     fn test_post_schedule_no_invariants_leaves_label_and_jump() {
         use indexmap::IndexSet;
 
+        let arena = CompileArena::new();
         let label = Op::new(
             OpCode::Label,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_int(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_int(1), &arena),
+            ],
         );
         let body = vec![Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_int(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_int(1), &arena),
+            ],
         )];
         let jump = Op::new(
             OpCode::Jump,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_int(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_int(1), &arena),
+            ],
         );
         let mut vloop = VectorLoop::new(label, body.clone(), jump);
 
@@ -2939,7 +2975,7 @@ mod tests {
             .iter()
             .map(|a| a.to_opref())
             .collect();
-        st.post_schedule(&mut vloop, &mut seen, &CompileArena::new());
+        st.post_schedule(&mut vloop, &mut seen, &arena);
 
         assert!(vloop.prefix.is_empty());
         assert!(vloop.prefix_label.is_none());
@@ -2956,12 +2992,16 @@ mod tests {
     /// INT_SIGNEXT.
     #[test]
     fn int_signext_setup_resolves_inline_const_in_standalone_pass() {
-        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0))]);
+        let arena = CompileArena::new();
+        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0), &arena)]);
         let signext = Op::new(
             OpCode::IntSignext,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::const_int(4))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::const_int(4), &arena),
+            ],
         );
-        let jump = Op::new(OpCode::Jump, &[bx(OpRef::input_arg_int(0))]);
+        let jump = Op::new(OpCode::Jump, &[bx(OpRef::input_arg_int(0), &arena)]);
         let mut body = vec![signext];
         assign_positions(&mut body, 10);
         let vloop = VectorLoop::new(label, body, jump);
@@ -2985,28 +3025,44 @@ mod tests {
     fn test_vectorize_pass_four_ops_single_loop() {
         use crate::optimizeopt::optimizer::Optimizer;
 
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::Label,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(104)), bx(OpRef::input_arg_int(105))],
+                &[
+                    bx(OpRef::input_arg_int(104), &arena),
+                    bx(OpRef::input_arg_int(105), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(106)), bx(OpRef::input_arg_int(107))],
+                &[
+                    bx(OpRef::input_arg_int(106), &arena),
+                    bx(OpRef::input_arg_int(107), &arena),
+                ],
             ),
-            Op::new(OpCode::Jump, &[bx(OpRef::input_arg_int(100))]),
+            Op::new(OpCode::Jump, &[bx(OpRef::input_arg_int(100), &arena)]),
         ];
         assign_positions(&mut ops, 0);
 
@@ -3038,6 +3094,7 @@ mod tests {
         use crate::optimizeopt::optimizer::Optimizer;
         use majit_ir::{Type, make_array_descr};
 
+        let arena = CompileArena::new();
         let i = OpRef::input_arg_int(0);
         let src = OpRef::input_arg_int(1);
         let dst0 = OpRef::input_arg_int(2);
@@ -3057,28 +3114,66 @@ mod tests {
         //  6: RawStore [dst1, i, s1]
         //  7: Jump [i, src, dst0, dst1]
         let mut ops = vec![
-            Op::new(OpCode::Label, &[bx(i), bx(src), bx(dst0), bx(dst1)]),
-            Op::with_descr(OpCode::RawLoadF, &[bx(src), bx(i)], descr.clone()),
-            Op::with_descr(OpCode::RawLoadF, &[bx(src), bx(i)], descr.clone()),
             Op::new(
-                OpCode::FloatAdd,
-                &[bx(OpRef::float_op(1)), bx(OpRef::float_op(1))],
+                OpCode::Label,
+                &[
+                    bx(i, &arena),
+                    bx(src, &arena),
+                    bx(dst0, &arena),
+                    bx(dst1, &arena),
+                ],
+            ),
+            Op::with_descr(
+                OpCode::RawLoadF,
+                &[bx(src, &arena), bx(i, &arena)],
+                descr.clone(),
+            ),
+            Op::with_descr(
+                OpCode::RawLoadF,
+                &[bx(src, &arena), bx(i, &arena)],
+                descr.clone(),
             ),
             Op::new(
                 OpCode::FloatAdd,
-                &[bx(OpRef::float_op(2)), bx(OpRef::float_op(2))],
+                &[
+                    bx(OpRef::float_op(1), &arena),
+                    bx(OpRef::float_op(1), &arena),
+                ],
+            ),
+            Op::new(
+                OpCode::FloatAdd,
+                &[
+                    bx(OpRef::float_op(2), &arena),
+                    bx(OpRef::float_op(2), &arena),
+                ],
             ),
             Op::with_descr(
                 OpCode::RawStore,
-                &[bx(dst0), bx(i), bx(OpRef::float_op(3))],
+                &[
+                    bx(dst0, &arena),
+                    bx(i, &arena),
+                    bx(OpRef::float_op(3), &arena),
+                ],
                 descr.clone(),
             ),
             Op::with_descr(
                 OpCode::RawStore,
-                &[bx(dst1), bx(i), bx(OpRef::float_op(4))],
+                &[
+                    bx(dst1, &arena),
+                    bx(i, &arena),
+                    bx(OpRef::float_op(4), &arena),
+                ],
                 descr,
             ),
-            Op::new(OpCode::Jump, &[bx(i), bx(src), bx(dst0), bx(dst1)]),
+            Op::new(
+                OpCode::Jump,
+                &[
+                    bx(i, &arena),
+                    bx(src, &arena),
+                    bx(dst0, &arena),
+                    bx(dst1, &arena),
+                ],
+            ),
         ];
         assign_positions(&mut ops, 0);
 
@@ -3111,23 +3206,16 @@ mod tests {
         use indexmap::IndexSet;
 
         fn run(member_in_seen: bool) -> (OpRef, bool) {
+            let arena = CompileArena::new();
             let member_ref = OpRef::int_op(7); // scalar result folded into a pack
-            let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0))]);
-            let jump = Op::new(OpCode::Jump, &[bx(member_ref)]);
+            let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0), &arena)]);
+            let jump = Op::new(OpCode::Jump, &[bx(member_ref, &arena)]);
             let mut vloop = VectorLoop::new(label, Vec::new(), jump);
 
             let mut st = VecScheduleState::new(100);
             // turn_into_vector emits the vector op into the oplist and maps each
             // packed scalar to a lane via setvector_of_box.
-            let vecop = st.create_vec_op(
-                OpCode::VecIntAdd,
-                &[],
-                'i',
-                8,
-                true,
-                2,
-                &CompileArena::new(),
-            );
+            let vecop = st.create_vec_op(OpCode::VecIntAdd, &[], 'i', 8, true, 2, &arena);
             let vec_ref = vecop.pos().get();
             st.oplist.push(OpRc::new(vecop));
             st.setvector_of_box(member_ref, 0, vec_ref);
@@ -3143,7 +3231,7 @@ mod tests {
             if member_in_seen {
                 seen.insert(member_ref);
             }
-            st.post_schedule(&mut vloop, &mut seen, &CompileArena::new());
+            st.post_schedule(&mut vloop, &mut seen, &arena);
 
             let jump_arg0 = vloop.jump.getarglist_copy()[0].to_opref();
             let has_unpack = vloop
@@ -3189,17 +3277,21 @@ mod tests {
     /// at its pre-vectorize shape.
     #[test]
     fn test_optimize_vector_snapshots_single_version_and_restores_on_bail() {
-        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0))]);
+        let arena = CompileArena::new();
+        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(0), &arena)]);
         let body = vec![Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(0)), bx(OpRef::input_arg_int(1))],
+            &[
+                bx(OpRef::input_arg_int(0), &arena),
+                bx(OpRef::input_arg_int(1), &arena),
+            ],
         )];
-        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0))]);
+        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0), &arena)]);
         let mut vloop = VectorLoop::new(label, body, jump);
         let before_len = vloop.operations.len();
 
         let mut info = crate::optimizeopt::version::LoopVersionInfo::new();
-        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false, &CompileArena::new());
+        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false, &arena);
 
         // A scalar loop has no array access → byte_count == 0 → bail.
         assert!(result.is_err(), "scalar loop must bail (not vectorizeable)");
@@ -3232,6 +3324,7 @@ mod tests {
     fn test_optimize_vector_packs_adjacent_loads_through_gso() {
         use majit_ir::{Type, make_array_descr};
 
+        let arena = CompileArena::new();
         let i = OpRef::input_arg_int(0); // index base
         let base1 = OpRef::input_arg_int(1); // src1 pointer
         let base2 = OpRef::input_arg_int(2); // src2 pointer
@@ -3249,31 +3342,49 @@ mod tests {
         //  7: s1 = IntAdd   [a1, b1]          (pairs with s0 via follow_def_uses)
         //  8: Jump [i, s0, s1]                (carry sums so they live)
         let mut all = vec![
-            Op::new(OpCode::Label, &[bx(i), bx(base1), bx(base2)]),
-            Op::with_descr(OpCode::RawLoadI, &[bx(base1), bx(i)], descr.clone()),
-            Op::new(OpCode::IntAdd, &[bx(i), bx(OpRef::const_int(8))]),
-            Op::with_descr(
-                OpCode::RawLoadI,
-                &[bx(base1), bx(OpRef::int_op(2))],
-                descr.clone(),
+            Op::new(
+                OpCode::Label,
+                &[bx(i, &arena), bx(base1, &arena), bx(base2, &arena)],
             ),
-            Op::with_descr(OpCode::RawLoadI, &[bx(base2), bx(i)], descr.clone()),
             Op::with_descr(
                 OpCode::RawLoadI,
-                &[bx(base2), bx(OpRef::int_op(2))],
+                &[bx(base1, &arena), bx(i, &arena)],
                 descr.clone(),
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(1)), bx(OpRef::int_op(4))],
+                &[bx(i, &arena), bx(OpRef::const_int(8), &arena)],
+            ),
+            Op::with_descr(
+                OpCode::RawLoadI,
+                &[bx(base1, &arena), bx(OpRef::int_op(2), &arena)],
+                descr.clone(),
+            ),
+            Op::with_descr(
+                OpCode::RawLoadI,
+                &[bx(base2, &arena), bx(i, &arena)],
+                descr.clone(),
+            ),
+            Op::with_descr(
+                OpCode::RawLoadI,
+                &[bx(base2, &arena), bx(OpRef::int_op(2), &arena)],
+                descr.clone(),
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(3)), bx(OpRef::int_op(5))],
+                &[bx(OpRef::int_op(1), &arena), bx(OpRef::int_op(4), &arena)],
+            ),
+            Op::new(
+                OpCode::IntAdd,
+                &[bx(OpRef::int_op(3), &arena), bx(OpRef::int_op(5), &arena)],
             ),
             Op::new(
                 OpCode::Jump,
-                &[bx(i), bx(OpRef::int_op(6)), bx(OpRef::int_op(7))],
+                &[
+                    bx(i, &arena),
+                    bx(OpRef::int_op(6), &arena),
+                    bx(OpRef::int_op(7), &arena),
+                ],
             ),
         ];
         assign_positions(&mut all, 0);
@@ -3286,7 +3397,6 @@ mod tests {
         let mut vloop = VectorLoop::new_rc(label, body_rc, jump);
 
         let mut info = crate::optimizeopt::version::LoopVersionInfo::new();
-        let arena = CompileArena::new();
         // vec_size 16 (SSE), cost_threshold 0.
         let result = optimize_vector(&mut vloop, 0, 16, &mut info, false, &arena);
         let _keep_body = keep_body;
@@ -3360,15 +3470,19 @@ mod tests {
     /// the optimizer's assembled trace.
     #[test]
     fn test_apply_loop_vectorization_bails_keeps_scalar_loop() {
+        let arena = CompileArena::new();
         // [start_label, prefix_op, loop_label, body_add, jump].
         let i = OpRef::input_arg_int(0);
         let j = OpRef::input_arg_int(1);
         let mut assembled = vec![
-            Op::new(OpCode::Label, &[bx(i), bx(j)]),
-            Op::new(OpCode::IntAdd, &[bx(i), bx(OpRef::const_int(1))]),
-            Op::new(OpCode::Label, &[bx(i), bx(j)]),
-            Op::new(OpCode::IntAdd, &[bx(i), bx(j)]),
-            Op::new(OpCode::Jump, &[bx(OpRef::int_op(3))]),
+            Op::new(OpCode::Label, &[bx(i, &arena), bx(j, &arena)]),
+            Op::new(
+                OpCode::IntAdd,
+                &[bx(i, &arena), bx(OpRef::const_int(1), &arena)],
+            ),
+            Op::new(OpCode::Label, &[bx(i, &arena), bx(j, &arena)]),
+            Op::new(OpCode::IntAdd, &[bx(i, &arena), bx(j, &arena)]),
+            Op::new(OpCode::Jump, &[bx(OpRef::int_op(3), &arena)]),
         ];
         assign_positions(&mut assembled, 0);
 
@@ -3376,7 +3490,7 @@ mod tests {
             .iter()
             .map(|op| (op.opcode, op.pos().get().raw()))
             .collect();
-        let out = apply_loop_vectorization(assembled, 16, 0, false, &CompileArena::new());
+        let out = apply_loop_vectorization(assembled, 16, 0, false, &arena);
         let after: Vec<(OpCode, u32)> = out
             .iter()
             .map(|op| (op.opcode, op.pos().get().raw()))
@@ -3398,6 +3512,7 @@ mod tests {
     fn test_apply_loop_vectorization_splices_vectorized_loop() {
         use majit_ir::{Type, make_array_descr};
 
+        let arena = CompileArena::new();
         let i = OpRef::input_arg_int(0);
         let base1 = OpRef::input_arg_int(1);
         let base2 = OpRef::input_arg_int(2);
@@ -3415,38 +3530,62 @@ mod tests {
         //  9: s1 = IntAdd   [int_op(5), int_op(7)]
         // 10: jump JUMP [i, int_op(8), int_op(9)]
         let mut assembled = vec![
-            Op::new(OpCode::Label, &[bx(i), bx(base1), bx(base2)]),
-            Op::new(OpCode::IntAdd, &[bx(i), bx(OpRef::const_int(1))]),
-            Op::new(OpCode::Label, &[bx(i), bx(base1), bx(base2)]),
-            Op::with_descr(OpCode::RawLoadI, &[bx(base1), bx(i)], descr.clone()),
-            Op::new(OpCode::IntAdd, &[bx(i), bx(OpRef::const_int(8))]),
-            Op::with_descr(
-                OpCode::RawLoadI,
-                &[bx(base1), bx(OpRef::int_op(4))],
-                descr.clone(),
+            Op::new(
+                OpCode::Label,
+                &[bx(i, &arena), bx(base1, &arena), bx(base2, &arena)],
             ),
-            Op::with_descr(OpCode::RawLoadI, &[bx(base2), bx(i)], descr.clone()),
+            Op::new(
+                OpCode::IntAdd,
+                &[bx(i, &arena), bx(OpRef::const_int(1), &arena)],
+            ),
+            Op::new(
+                OpCode::Label,
+                &[bx(i, &arena), bx(base1, &arena), bx(base2, &arena)],
+            ),
             Op::with_descr(
                 OpCode::RawLoadI,
-                &[bx(base2), bx(OpRef::int_op(4))],
+                &[bx(base1, &arena), bx(i, &arena)],
                 descr.clone(),
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(3)), bx(OpRef::int_op(6))],
+                &[bx(i, &arena), bx(OpRef::const_int(8), &arena)],
+            ),
+            Op::with_descr(
+                OpCode::RawLoadI,
+                &[bx(base1, &arena), bx(OpRef::int_op(4), &arena)],
+                descr.clone(),
+            ),
+            Op::with_descr(
+                OpCode::RawLoadI,
+                &[bx(base2, &arena), bx(i, &arena)],
+                descr.clone(),
+            ),
+            Op::with_descr(
+                OpCode::RawLoadI,
+                &[bx(base2, &arena), bx(OpRef::int_op(4), &arena)],
+                descr.clone(),
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(5)), bx(OpRef::int_op(7))],
+                &[bx(OpRef::int_op(3), &arena), bx(OpRef::int_op(6), &arena)],
+            ),
+            Op::new(
+                OpCode::IntAdd,
+                &[bx(OpRef::int_op(5), &arena), bx(OpRef::int_op(7), &arena)],
             ),
             Op::new(
                 OpCode::Jump,
-                &[bx(i), bx(OpRef::int_op(8)), bx(OpRef::int_op(9))],
+                &[
+                    bx(i, &arena),
+                    bx(OpRef::int_op(8), &arena),
+                    bx(OpRef::int_op(9), &arena),
+                ],
             ),
         ];
         assign_positions(&mut assembled, 0);
 
-        let out = apply_loop_vectorization(assembled, 16, 0, false, &CompileArena::new());
+        let out = apply_loop_vectorization(assembled, 16, 0, false, &arena);
 
         // Prefix is preserved verbatim: start_label then the pos-1 IntAdd.
         assert_eq!(out[0].opcode, OpCode::Label);
@@ -3493,13 +3632,17 @@ mod tests {
     fn test_vectorize_pass_label_finish_preserved() {
         use crate::optimizeopt::optimizer::Optimizer;
 
+        let arena = CompileArena::new();
         let mut ops = vec![
-            Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100))]),
+            Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100), &arena)]),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
-            Op::new(OpCode::Finish, &[bx(OpRef::int_op(1))]),
+            Op::new(OpCode::Finish, &[bx(OpRef::int_op(1), &arena)]),
         ];
         assign_positions(&mut ops, 0);
 
@@ -3524,12 +3667,16 @@ mod tests {
 
     #[test]
     fn test_user_loop_bail_fast_path_no_array() {
-        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100))]);
+        let arena = CompileArena::new();
+        let label = Op::new(OpCode::Label, &[bx(OpRef::input_arg_int(100), &arena)]);
         let ops = vec![Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::input_arg_int(100), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         )];
-        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0))]);
+        let jump = Op::new(OpCode::Jump, &[bx(OpRef::int_op(0), &arena)]);
         let vloop = VectorLoop::new(label, ops, jump);
         // vector.py:183 initializes at_least_one_array_access = True and only
         // re-assigns True, so the "no array access" branch is unreachable.
@@ -3541,18 +3688,28 @@ mod tests {
 
     #[test]
     fn test_dep_graph_basic() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntMul,
-                &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(0), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntSub,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3565,9 +3722,13 @@ mod tests {
 
     #[test]
     fn test_dep_graph_no_self_dep() {
+        let arena = CompileArena::new();
         let mut ops = vec![Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::int_op(0), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         )];
         assign_positions(&mut ops, 0);
 
@@ -3579,14 +3740,21 @@ mod tests {
 
     #[test]
     fn test_find_packable_groups() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3602,14 +3770,21 @@ mod tests {
 
     #[test]
     fn test_dependent_ops_not_packed() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(0), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3621,14 +3796,21 @@ mod tests {
 
     #[test]
     fn test_different_opcodes_not_packed() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntSub,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3642,18 +3824,28 @@ mod tests {
 
     #[test]
     fn test_three_independent_ops() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntMul,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntMul,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntMul,
-                &[bx(OpRef::input_arg_int(104)), bx(OpRef::input_arg_int(105))],
+                &[
+                    bx(OpRef::input_arg_int(104), &arena),
+                    bx(OpRef::input_arg_int(105), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3751,12 +3943,16 @@ mod tests {
     fn test_vectorize_pass_no_loop() {
         use crate::optimizeopt::optimizer::Optimizer;
 
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
-            Op::new(OpCode::Finish, &[bx(OpRef::int_op(0))]),
+            Op::new(OpCode::Finish, &[bx(OpRef::int_op(0), &arena)]),
         ];
         assign_positions(&mut ops, 0);
 
@@ -3771,20 +3967,33 @@ mod tests {
     fn test_vectorize_pass_preserves_structure() {
         use crate::optimizeopt::optimizer::Optimizer;
 
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::Label,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntSub,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
-            Op::new(OpCode::Jump, &[bx(OpRef::int_op(1)), bx(OpRef::int_op(2))]),
+            Op::new(
+                OpCode::Jump,
+                &[bx(OpRef::int_op(1), &arena), bx(OpRef::int_op(2), &arena)],
+            ),
         ];
         assign_positions(&mut ops, 0);
 
@@ -3800,18 +4009,28 @@ mod tests {
 
     #[test]
     fn test_schedule_respects_dependencies() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntMul,
-                &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(0), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntSub,
-                &[bx(OpRef::int_op(1)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(1), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3829,14 +4048,21 @@ mod tests {
 
     #[test]
     fn test_schedule_maximizes_parallelism() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntSub,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3851,22 +4077,35 @@ mod tests {
 
     #[test]
     fn test_schedule_prioritizes_critical_path() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntMul,
-                &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(0), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntSub,
-                &[bx(OpRef::int_op(1)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(1), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3882,22 +4121,32 @@ mod tests {
 
     #[test]
     fn test_schedule_diamond() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntMul,
-                &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(0), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntSub,
-                &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(102))],
+                &[
+                    bx(OpRef::int_op(0), &arena),
+                    bx(OpRef::input_arg_int(102), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(1)), bx(OpRef::int_op(2))],
+                &[bx(OpRef::int_op(1), &arena), bx(OpRef::int_op(2), &arena)],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -3983,42 +4232,63 @@ mod tests {
 
     #[test]
     fn test_isomorphic_same_opcode() {
+        let arena = CompileArena::new();
         let mut state = VecScheduleState::new(0);
         let a = Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::input_arg_int(100), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         );
         let b = Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+            &[
+                bx(OpRef::input_arg_int(102), &arena),
+                bx(OpRef::input_arg_int(103), &arena),
+            ],
         );
         assert!(isomorphic(&mut state, &a, &b));
     }
 
     #[test]
     fn test_isomorphic_different_opcode() {
+        let arena = CompileArena::new();
         let mut state = VecScheduleState::new(0);
         let a = Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::input_arg_int(100), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         );
         let b = Op::new(
             OpCode::IntSub,
-            &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+            &[
+                bx(OpRef::input_arg_int(102), &arena),
+                bx(OpRef::input_arg_int(103), &arena),
+            ],
         );
         assert!(!isomorphic(&mut state, &a, &b));
     }
 
     #[test]
     fn test_can_be_packed_independent_seed() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -4036,14 +4306,21 @@ mod tests {
 
     #[test]
     fn test_can_be_packed_dependent_no_origin() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(0)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::int_op(0), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -4058,22 +4335,32 @@ mod tests {
 
     #[test]
     fn test_can_be_packed_accumulation() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(200)), bx(OpRef::int_op(0))],
+                &[
+                    bx(OpRef::input_arg_int(200), &arena),
+                    bx(OpRef::int_op(0), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::int_op(2)), bx(OpRef::int_op(1))],
+                &[bx(OpRef::int_op(2), &arena), bx(OpRef::int_op(1), &arena)],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -4108,18 +4395,28 @@ mod tests {
 
     #[test]
     fn test_can_be_packed_blocks_already_packed() {
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(102)), bx(OpRef::input_arg_int(103))],
+                &[
+                    bx(OpRef::input_arg_int(102), &arena),
+                    bx(OpRef::input_arg_int(103), &arena),
+                ],
             ),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(104)), bx(OpRef::input_arg_int(105))],
+                &[
+                    bx(OpRef::input_arg_int(104), &arena),
+                    bx(OpRef::input_arg_int(105), &arena),
+                ],
             ),
         ];
         assign_positions(&mut ops, 0);
@@ -4153,13 +4450,17 @@ mod tests {
 
     #[test]
     fn test_guard_analysis_hoistable() {
+        let arena = CompileArena::new();
         let ops = vec![
-            Op::new(OpCode::GuardTrue, &[bx(OpRef::input_arg_int(100))]),
+            Op::new(OpCode::GuardTrue, &[bx(OpRef::input_arg_int(100), &arena)]),
             Op::new(
                 OpCode::IntAdd,
-                &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
             ),
-            Op::new(OpCode::GuardTrue, &[bx(OpRef::int_op(1))]),
+            Op::new(OpCode::GuardTrue, &[bx(OpRef::int_op(1), &arena)]),
         ];
         let mut positioned = ops;
         for (i, op) in positioned.iter_mut().enumerate() {
@@ -4196,26 +4497,36 @@ mod tests {
 
     #[test]
     fn test_unroll_loop_iterations() {
+        let arena = CompileArena::new();
         let label = Op::new(
             OpCode::Label,
-            &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::input_arg_int(100), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         );
         label.pos().set(OpRef::op_typed(0, majit_ir::Type::Void));
         let body_op = Op::new(
             OpCode::IntAdd,
-            &[bx(OpRef::input_arg_int(100)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::input_arg_int(100), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         );
         body_op.pos().set(OpRef::int_op(1));
         let jump = Op::new(
             OpCode::Jump,
-            &[bx(OpRef::int_op(1)), bx(OpRef::input_arg_int(101))],
+            &[
+                bx(OpRef::int_op(1), &arena),
+                bx(OpRef::input_arg_int(101), &arena),
+            ],
         );
         jump.pos().set(OpRef::op_typed(2, majit_ir::Type::Void));
 
         let mut vloop = VectorLoop::new(label, vec![body_op], jump);
         assert_eq!(vloop.body_len(), 1);
 
-        vloop.unroll_loop_iterations(2, false, &CompileArena::new());
+        vloop.unroll_loop_iterations(2, false, &arena);
         // Original 1 + 2 unrolled copies = 3
         assert_eq!(vloop.body_len(), 3);
     }

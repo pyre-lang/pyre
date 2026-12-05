@@ -6,7 +6,7 @@ use majit_ir::operand::Operand;
 /// Propagates integer bounds information through the trace. When a guard tests
 /// a condition that is already known true from integer bounds, the guard can be
 /// removed. It also narrows bounds after guards and arithmetic operations.
-use majit_ir::{Op, OpCode, OpRc, OpRef, Value};
+use majit_ir::{CompileArena, Op, OpCode, OpRc, OpRef, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -160,8 +160,8 @@ impl OptIntBoundsState {
     /// variant `OpRef::ConstInt(value)` per history.py).
     /// Constants minted at this site land in a namespace disjoint from
     /// any op/inputarg Box family, so no aliasing hazard remains.
-    fn get_or_make_const(&self, value: i64) -> Operand {
-        Operand::const_from_value(Value::Int(value))
+    fn get_or_make_const(&self, value: i64, arena: &CompileArena) -> Operand {
+        Operand::const_from_value_in(Value::Int(value), arena)
     }
 
     // ── Comparison optimizations ──
@@ -374,7 +374,7 @@ impl OptIntBoundsState {
         } else {
             return;
         };
-        let neg = self.get_or_make_const(-inv_const);
+        let neg = self.get_or_make_const(-inv_const, &ctx.arena);
         // intbounds.py:143-146:
         //   self.optimizer.pure_from_args2(rop.INT_SUB, arg1, inv_arg0, op)
         //   self.optimizer.pure_from_args2(rop.INT_SUB, arg1, op, inv_arg0)
@@ -402,7 +402,7 @@ impl OptIntBoundsState {
         if let Some(Value::Int(c1)) = arg1.const_value()
             && c1 != i64::MIN
         {
-            let neg = self.get_or_make_const(-c1);
+            let neg = self.get_or_make_const(-c1, &ctx.arena);
             ctx.register_pure_from_args2(OpCode::IntAdd, result, &arg0, &neg);
             ctx.register_pure_from_args2(OpCode::IntAdd, result, &neg, &arg0);
             ctx.register_pure_from_args2(OpCode::IntSub, &arg0, result, &neg);
@@ -2685,8 +2685,9 @@ mod tests {
         // v9 is an unbounded input; the mask and the comparison
         // endpoints are literal Const operands, exactly as in the wasm trace.
         let v9 = rooted_resop_operand(Type::Int, 0);
-        let mask = Operand::const_from_value(Value::Int(MASK));
-        let zero = Operand::const_from_value(Value::Int(0));
+        let arena = CompileArena::new();
+        let mask = Operand::const_from_value_in(Value::Int(MASK), &arena);
+        let zero = Operand::const_from_value_in(Value::Int(0), &arena);
         let initial_bounds = vec![(v9.clone(), IntBound::unbounded())];
         // v74 = IntAnd(v9, 0xFFFFFFFF)
         let and = OpRc::new(make_op(OpCode::IntAnd, &[v9, mask.clone()], 2));
@@ -3217,6 +3218,7 @@ mod tests {
         // does not depend on a position→box registry catch-up.
         let i0 = rooted_inputarg_operand(Type::Int, 0);
         let i1 = rooted_inputarg_operand(Type::Int, 1);
+        let mut opt = Optimizer::default_pipeline();
         let int_lt = OpRc::new(Op::new(OpCode::IntLt, &[i0.clone(), i1]));
         int_lt.pos().set(OpRef::op_typed(2, int_lt.result_type()));
         let guard_true = OpRc::new(Op::new(
@@ -3228,7 +3230,10 @@ mod tests {
             .set(OpRef::op_typed(3, guard_true.result_type()));
         let add_ovf = OpRc::new(Op::new(
             OpCode::IntAddOvf,
-            &[i0, Operand::const_from_value(majit_ir::Value::Int(1))],
+            &[
+                i0,
+                Operand::const_from_value_in(majit_ir::Value::Int(1), &opt.arena),
+            ],
         ));
         add_ovf.pos().set(OpRef::op_typed(4, add_ovf.result_type()));
         let guard_no_ovf = OpRc::new(Op::new(OpCode::GuardNoOverflow, &[]));
@@ -3239,7 +3244,6 @@ mod tests {
         jump.pos().set(OpRef::op_typed(6, jump.result_type()));
 
         let ops: Vec<OpRc> = vec![int_lt, guard_true, add_ovf, guard_no_ovf, jump];
-        let mut opt = Optimizer::default_pipeline();
         // Reuse the i0/i1 already on the ops. Snapshot seed copies
         // rd_resume_position onto the live Rcs.
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &[Type::Int, Type::Int]);

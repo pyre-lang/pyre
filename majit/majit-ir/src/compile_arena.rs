@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::const_cell::{ConstChunkCursor, ConstRc, store_wide};
 use crate::forwarding::Forwarded;
 #[cfg(debug_assertions)]
 use crate::forwarding::ForwardingHost;
@@ -11,7 +12,7 @@ use crate::resoperation::Op;
 use crate::resoperation::OpRc;
 #[cfg(debug_assertions)]
 use crate::value::InputArg;
-use crate::value::InputArgRc;
+use crate::value::{GcRef, InputArgRc, Value};
 
 /// Per-compile keepalive for iterator-minted `Op` / `InputArg` payloads.
 ///
@@ -27,7 +28,9 @@ use crate::value::InputArgRc;
 pub struct CompileArena {
     ops: RefCell<Vec<OpRc>>,
     inputargs: RefCell<Vec<InputArgRc>>,
+    consts: RefCell<Vec<ConstRc>>,
     op_cursor: crate::resoperation::OpChunkCursor,
+    const_cursor: ConstChunkCursor,
 }
 
 impl CompileArena {
@@ -35,12 +38,18 @@ impl CompileArena {
         Rc::new(Self {
             ops: RefCell::new(Vec::new()),
             inputargs: RefCell::new(Vec::new()),
+            consts: RefCell::new(Vec::new()),
             op_cursor: crate::resoperation::OpChunkCursor::new(),
+            const_cursor: ConstChunkCursor::new(),
         })
     }
 
     pub(crate) fn op_cursor(&self) -> &crate::resoperation::OpChunkCursor {
         &self.op_cursor
+    }
+
+    pub(crate) fn const_cursor(&self) -> &ConstChunkCursor {
+        &self.const_cursor
     }
 
     pub fn adopt_op(&self, op: &OpRc) {
@@ -51,10 +60,41 @@ impl CompileArena {
         self.inputargs.borrow_mut().push(InputArgRc::clone(ia));
     }
 
-    /// Adopt the producer `operand` names (op or inputarg); constants and
-    /// `None` name none.
+    pub(crate) fn adopt_const(&self, c: &ConstRc) {
+        self.consts.borrow_mut().push(ConstRc::clone(c));
+    }
+
+    /// Mint a constant operand into this arena (`history.py` `ConstInt` /
+    /// `ConstFloat` / `ConstPtr` construction). Null refs and i32 ints stay
+    /// inline; every other value is a chunk cell this arena holds.
+    pub fn mint_const(&self, value: Value) -> Operand {
+        if value == Value::Ref(GcRef::NULL) {
+            return Operand::NullRef;
+        }
+        if let Value::Int(v) = value
+            && let Some(encoded) = crate::operand::fresh_small_int(v)
+        {
+            return Operand::SmallInt(encoded);
+        }
+        let c = ConstRc::new_in(self, store_wide(value));
+        let operand = Operand::from_bound_const(&c);
+        self.consts.borrow_mut().push(c);
+        operand
+    }
+
+    #[doc(hidden)]
+    pub fn const_count(&self) -> usize {
+        self.consts.borrow().len()
+    }
+
+    /// Adopt the producer `operand` names (op, inputarg, or arena const).
+    /// Inline `None` / small-int / null-ref name none.
     pub fn adopt_operand(&self, operand: &Operand) {
-        if operand.is_constant() || operand.is_none() {
+        if operand.is_none() || operand.is_small_int() || operand.is_null_ref() {
+            return;
+        }
+        if let Some(cell) = operand.const_handle() {
+            self.adopt_const(&cell);
             return;
         }
         if let Some(op) = operand.bound_op() {
@@ -80,16 +120,33 @@ impl CompileArena {
         let mut held: Vec<usize> = {
             let ops = self.ops.borrow();
             let inputargs = self.inputargs.borrow();
+            let consts = self.consts.borrow();
             ops.iter()
                 .map(|rc| OpRc::as_ptr(rc) as usize)
                 .chain(inputargs.iter().map(|ia| InputArgRc::as_ptr(ia) as usize))
+                .chain(consts.iter().map(|c| ConstRc::as_ptr(c) as usize))
                 .collect()
         };
         held.sort_unstable();
         let mut stack: Vec<Operand> = roots.into_iter().cloned().collect();
         let mut seen: Vec<usize> = Vec::new();
         while let Some(operand) = stack.pop() {
-            if operand.is_constant() || operand.is_none() {
+            if operand.is_none() || operand.is_small_int() || operand.is_null_ref() {
+                continue;
+            }
+            if let Some(cell) = operand.const_handle() {
+                let addr = ConstRc::as_ptr(&cell) as usize;
+                match seen.binary_search(&addr) {
+                    Ok(_) => continue,
+                    Err(i) => seen.insert(i, addr),
+                }
+                if held.binary_search(&addr).is_err() {
+                    self.adopt_const(&cell);
+                    match held.binary_search(&addr) {
+                        Err(i) => held.insert(i, addr),
+                        Ok(_) => {}
+                    }
+                }
                 continue;
             }
             let Some(addr) = producer_addr(&operand) else {
@@ -115,15 +172,30 @@ impl CompileArena {
         }
     }
 
-    /// Adopt every op and inputarg `other` holds.
+    /// Adopt everything reachable from the args and fail args of `ops`, in one
+    /// `adopt_closure` walk.
+    pub fn adopt_args_of(&self, ops: &[OpRc]) {
+        let mut roots: Vec<Operand> = Vec::new();
+        for op in ops {
+            roots.extend(op.args_slice().iter().cloned());
+            if let Some(fail_args) = op.guard_fail_args() {
+                roots.extend(fail_args.iter().cloned());
+            }
+        }
+        self.adopt_closure(&roots);
+    }
+
+    /// Adopt every op, inputarg, and const `other` holds.
     pub fn adopt_all_from(&self, other: &CompileArena) {
         if std::ptr::eq(self, other) {
             return;
         }
         let ops = other.ops.borrow().clone();
         let inputargs = other.inputargs.borrow().clone();
+        let consts = other.consts.borrow().clone();
         self.ops.borrow_mut().extend(ops);
         self.inputargs.borrow_mut().extend(inputargs);
+        self.consts.borrow_mut().extend(consts);
     }
 
     pub fn op_count(&self) -> usize {
@@ -323,14 +395,15 @@ mod tests {
     #[test]
     fn adopt_ptr_info_owns_nested_and_cyclic_boxes() {
         let arena = CompileArena::new();
+        let source = CompileArena::new();
         let descr = make_size_descr(16);
 
-        let inner = Operand::bound_from_opref(OpRef::int_op(1));
+        let inner = Operand::bound_from_opref_in(OpRef::int_op(1), &source);
         let inner_rc = inner.bound_op().expect("bound op");
         let mut inner_info = PtrInfo::virtual_obj(descr.clone(), None);
         inner_info.setfield(0, inner);
 
-        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(2), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_info(OpInfo::ptr(inner_info));
 
@@ -340,7 +413,7 @@ mod tests {
         assert!(arena.holds_op(&mid_rc));
         assert!(arena.holds_op(&inner_rc));
 
-        let owner = Operand::bound_from_opref(OpRef::int_op(3));
+        let owner = Operand::bound_from_opref_in(OpRef::int_op(3), &source);
         let owner_rc = owner.bound_op().expect("bound op");
         let mut cyclic = PtrInfo::virtual_obj(descr, None);
         cyclic.setfield(0, owner.clone());
@@ -352,11 +425,12 @@ mod tests {
     #[test]
     fn adopt_closure_owns_arg_forwarded_and_self_cycle() {
         let arena = CompileArena::new();
+        let source = CompileArena::new();
 
-        let third = Operand::bound_from_opref(OpRef::int_op(3));
+        let third = Operand::bound_from_opref_in(OpRef::int_op(3), &source);
         let third_rc = third.bound_op().expect("bound op");
 
-        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(2), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_op(&third_rc);
 
@@ -377,11 +451,12 @@ mod tests {
     #[test]
     fn adopt_closure_does_not_duplicate_held_producers() {
         let arena = CompileArena::new();
+        let source = CompileArena::new();
 
-        let third = Operand::bound_from_opref(OpRef::int_op(3));
+        let third = Operand::bound_from_opref_in(OpRef::int_op(3), &source);
         let third_rc = third.bound_op().expect("bound op");
 
-        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(2), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_op(&third_rc);
 
@@ -393,5 +468,88 @@ mod tests {
         assert!(arena.holds_op(&outer));
         assert!(arena.holds_op(&mid_rc));
         assert!(arena.holds_op(&third_rc));
+    }
+
+    #[test]
+    fn adopted_wide_const_survives_source_arena_drop() {
+        let dest = CompileArena::new();
+        let operand = {
+            let source = CompileArena::new();
+            let operand = source.mint_const(crate::value::Value::Float(1.25));
+            dest.adopt_operand(&operand);
+            operand
+        };
+        assert_eq!(
+            operand.const_value(),
+            Some(crate::value::Value::Float(1.25))
+        );
+        let handle = operand.const_handle().expect("arena const");
+        let handle2 = operand.const_handle().expect("arena const");
+        assert!(crate::const_cell::ConstRc::ptr_eq(&handle, &handle2));
+        assert_eq!(crate::const_cell::ConstRc::strong_count(&handle), 3);
+        drop(handle2);
+        drop(dest);
+        assert_eq!(crate::const_cell::ConstRc::strong_count(&handle), 1);
+        assert_eq!(
+            operand.const_value(),
+            Some(crate::value::Value::Float(1.25))
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn adopt_all_from_and_adopt_closure_keep_wide_cells() {
+        let source = CompileArena::new();
+        let int = source.mint_const(crate::value::Value::Int(i64::MAX));
+        let float = source.mint_const(crate::value::Value::Float(-0.0));
+        let pref = source.mint_const(crate::value::Value::Ref(crate::value::GcRef(0x5000)));
+        let void = source.mint_const(crate::value::Value::Void);
+        let dest = CompileArena::new();
+        dest.adopt_all_from(&source);
+        drop(source);
+        assert_eq!(int.const_value(), Some(crate::value::Value::Int(i64::MAX)));
+        assert_eq!(float.const_value(), Some(crate::value::Value::Float(-0.0)));
+        assert_eq!(
+            pref.const_value(),
+            Some(crate::value::Value::Ref(crate::value::GcRef(0x5000)))
+        );
+        assert_eq!(void.const_value(), Some(crate::value::Value::Void));
+
+        let producer_source = CompileArena::new();
+        let inner = producer_source.mint_const(crate::value::Value::Float(2.5));
+        let op = OpRc::new(Op::new(OpCode::SameAsF, std::slice::from_ref(&inner)));
+        let dest2 = CompileArena::new();
+        dest2.adopt_closure(std::iter::once(&Operand::from_bound_op(&op)));
+        drop(producer_source);
+        drop(op);
+        assert_eq!(inner.const_value(), Some(crate::value::Value::Float(2.5)));
+    }
+
+    #[test]
+    fn repeated_arena_drop_releases_const_chunks() {
+        let n = crate::const_cell::const_chunk_capacity() * 3 + 11;
+        let first = {
+            let arena = CompileArena::new();
+            for i in 0..n {
+                let _ = arena.mint_const(crate::value::Value::Float(i as f64 + 0.5));
+            }
+            let chunks = arena.const_cursor().chunks_allocated();
+            assert!(
+                chunks >= 3,
+                "expected several chunks, got {chunks} for {n} constants"
+            );
+            assert_eq!(arena.const_count(), n);
+            chunks
+        };
+        let second = {
+            let arena = CompileArena::new();
+            for i in 0..n {
+                let _ = arena.mint_const(crate::value::Value::Float(i as f64 + 0.25));
+            }
+            let chunks = arena.const_cursor().chunks_allocated();
+            assert_eq!(arena.const_count(), n);
+            chunks
+        };
+        assert_eq!(first, second);
     }
 }

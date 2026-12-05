@@ -7,7 +7,7 @@ use majit_backend::eager::{ArgumentError, CompiledIr};
 use majit_backend::{Backend, BackendError, JitCellToken};
 use majit_ir::descr::make_finish_descr;
 use majit_ir::operand::Operand;
-use majit_ir::{InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
 
 fn token() -> Arc<JitCellToken> {
     static NEXT: AtomicU64 = AtomicU64::new(1_000_000);
@@ -112,11 +112,15 @@ fn compiles_before_first_execution_and_reuses_code_for_new_inputs() {
 fn guard_failure_is_returned_without_fallback_or_recompilation() {
     let mut backend = backend();
     let tracker = Arc::clone(backend.cpu_tracker());
+    let arena = CompileArena::new();
     let x = InputArg::from_type_rc(Type::Int, 0);
     let arg = Operand::from_bound_inputarg(&x);
     let compare = op(
         OpCode::IntGt,
-        &[arg.clone(), Operand::from_opref(OpRef::const_int(0))],
+        &[
+            arg.clone(),
+            Operand::from_opref_in(OpRef::const_int(0), &arena),
+        ],
         1,
     );
     // Native guard assembly writes AbstractFailDescr.rd_locs. Use the real
@@ -219,6 +223,7 @@ fn host_function_runs_only_on_explicit_execution() {
     }
 
     let mut backend = backend();
+    let arena = CompileArena::new();
     let x = InputArg::new_int_rc(0);
     let descr = majit_ir::make_call_descr(
         vec![Type::Int],
@@ -231,7 +236,7 @@ fn host_function_runs_only_on_explicit_execution() {
     let call = OpRc::new(Op::with_descr(
         OpCode::CallI,
         &[
-            Operand::from_opref(OpRef::const_int(twice as *const () as usize as i64)),
+            Operand::from_opref_in(OpRef::const_int(twice as *const () as usize as i64), &arena),
             Operand::from_bound_inputarg(&x),
         ],
         descr,

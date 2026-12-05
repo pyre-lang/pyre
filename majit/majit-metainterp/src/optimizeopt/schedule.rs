@@ -20,7 +20,7 @@ fn bound_boxref_in(
     arena: &CompileArena,
 ) -> Operand {
     if r.is_constant() || r.is_none() {
-        return Operand::from_opref(r);
+        return Operand::from_opref_in(r, arena);
     }
     if let Some(rc) = buffers
         .iter()
@@ -460,7 +460,7 @@ impl VecScheduleState {
     /// (`Renamer::bound_box`), so no position-only `Operand::Box` is minted.
     pub fn bound_arg_boxref(&mut self, r: OpRef, arena: &CompileArena) -> Operand {
         if r.is_constant() || r.is_none() {
-            return Operand::from_opref(r);
+            return Operand::from_opref_in(r, arena);
         }
         if let Some(rc) = self
             .oplist

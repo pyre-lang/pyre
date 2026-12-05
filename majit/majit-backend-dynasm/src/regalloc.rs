@@ -2023,9 +2023,9 @@ mod tests {
     use super::*;
 
     use majit_ir::operand::Operand;
-    use majit_ir::{InputArg, Op, OpCode, OpRc, OpRef, Type};
+    use majit_ir::{CompileArena, InputArg, Op, OpCode, OpRc, OpRef, Type};
 
-    use majit_ir::forwarding::bound_operand_from_opref as rb;
+    use majit_ir::forwarding::bound_operand_from_opref;
 
     fn ia_pair(tp: Type, index: u32) -> (InputArgRc, Operand) {
         let ia = InputArg::from_type_rc(tp, index);
@@ -2039,16 +2039,30 @@ mod tests {
         ops
     }
 
-    fn make_op(opcode: OpCode, pos: u32, args: &[OpRef]) -> Op {
-        let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
+    fn make_op(opcode: OpCode, pos: u32, args: &[OpRef], arena: &CompileArena) -> Op {
+        let bx: Vec<Operand> = args
+            .iter()
+            .map(|a| bound_operand_from_opref(*a, arena))
+            .collect();
         let op = Op::new(opcode, &bx);
         op.pos().set(OpRef::int_op(pos));
         op
     }
 
-    fn make_guard(opcode: OpCode, pos: u32, args: &[OpRef], fail_args: &[OpRef]) -> Op {
-        let op = make_op(opcode, pos, args);
-        op.setfailargs(fail_args.iter().map(|a| rb(*a)).collect());
+    fn make_guard(
+        opcode: OpCode,
+        pos: u32,
+        args: &[OpRef],
+        fail_args: &[OpRef],
+        arena: &CompileArena,
+    ) -> Op {
+        let op = make_op(opcode, pos, args, arena);
+        op.setfailargs(
+            fail_args
+                .iter()
+                .map(|a| bound_operand_from_opref(*a, arena))
+                .collect(),
+        );
         op
     }
 
@@ -2289,6 +2303,8 @@ mod tests {
         // the collecting slow path saves and restores it through the
         // jitframe.  SAVE_ALL_REGS at this call site used to turn every such
         // binding into an eager spill in the allocation fast path.
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let live_ref = OpRef::input_arg_ref(0);
         let malloc_result = OpRef::ref_op(0);
         let size = OpRef::const_int(16);
@@ -2349,6 +2365,8 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_zero_array_lea_precedes_length_load() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let base = OpRef::input_arg_ref(0);
         let start = OpRef::input_arg_int(1);
         let length = OpRef::input_arg_int(2);
@@ -2432,6 +2450,8 @@ mod tests {
     #[test]
     fn test_perform_two_locs() {
         // x86/regalloc.py perform(op, [loc, argloc], res) — a 2-element list.
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
         let i2 = OpRef::int_op(2);
@@ -2461,6 +2481,8 @@ mod tests {
 
     #[test]
     fn test_j2_deopt_only_failarg_kept_in_register_at_guard() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // A deopt-only fail arg (dead on the fast path after the guard) is
         // captured from its register at the guard, not eagerly spilled to a
         // frame slot: the failure path saves every register before rebuilding
@@ -2509,6 +2531,8 @@ mod tests {
     /// Finish(i2)]` and walk it. The `Finish` use keeps the OVF result live so
     /// the dead-op skip does not swallow the OVF op before the adjacency check.
     fn walk_ovf_trace(interpose_comparison: bool) {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
         let i2 = OpRef::int_op(2);
@@ -2572,6 +2596,8 @@ mod tests {
     /// `gen_initialize_len` store that follows stamps the real length into it.
     #[test]
     fn call_malloc_nursery_varsize_hands_over_a_frame_resident_length() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let (ia, length) = ia_pair(Type::Int, 0);
         let inputargs = vec![ia];
 
@@ -2613,6 +2639,7 @@ mod tests {
     /// argument's, and the argument's register is picked first afterwards.
     #[test]
     fn guard_frees_failargs_before_args() {
+        let arena = CompileArena::new();
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
         let i2 = OpRef::int_op(0);
@@ -2623,9 +2650,9 @@ mod tests {
         let ops = rcs(
             &inputargs,
             vec![
-                make_op(OpCode::IntAdd, 0, &[i0, OpRef::const_int(1)]),
-                make_op(OpCode::IntAdd, 1, &[i1, OpRef::const_int(1)]),
-                make_guard(OpCode::GuardTrue, 2, &[i2], &[i3]),
+                make_op(OpCode::IntAdd, 0, &[i0, OpRef::const_int(1)], &arena),
+                make_op(OpCode::IntAdd, 1, &[i1, OpRef::const_int(1)], &arena),
+                make_guard(OpCode::GuardTrue, 2, &[i2], &[i3], &arena),
                 finish,
             ],
         );
@@ -2659,6 +2686,8 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn label_moves_ebp_argument_to_its_frame_slot() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::int_op(1);
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -2668,8 +2697,8 @@ mod tests {
             &inputargs,
             vec![
                 label,
-                make_op(OpCode::IntAdd, 1, &[i0, OpRef::const_int(1)]),
-                make_op(OpCode::Finish, 2, &[i1]),
+                make_op(OpCode::IntAdd, 1, &[i0, OpRef::const_int(1)], &arena),
+                make_op(OpCode::Finish, 2, &[i1], &arena),
             ],
         );
         let mut ra = RegAlloc::new(&inputargs, &ops);
@@ -2706,6 +2735,8 @@ mod tests {
     /// even while it is still in a register.
     #[test]
     fn call_assembler_vable_loc_is_its_frame_slot() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let p0 = OpRef::input_arg_ref(0);
         let p1 = OpRef::input_arg_ref(1);
         let p2 = OpRef::ref_op(0);
@@ -2731,6 +2762,8 @@ mod tests {
     /// `x` in a register.
     #[test]
     fn check_memory_error_is_a_discard() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let p0 = OpRef::input_arg_ref(0);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let check = Op::new(OpCode::CheckMemoryError, &[rb(p0)]);
@@ -2827,7 +2860,9 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn xmm_convert_to_imm_address_and_malloc_failure() {
-        fn float_add_trace() -> (Vec<majit_ir::InputArgRc>, Vec<OpRc>) {
+        let arena = CompileArena::new();
+        fn float_add_trace(arena: &CompileArena) -> (Vec<majit_ir::InputArgRc>, Vec<OpRc>) {
+            let rb = |r| bound_operand_from_opref(r, arena);
             let inputargs = vec![InputArg::new_float_rc(0)];
             let add = Op::new(
                 OpCode::FloatAdd,
@@ -2842,7 +2877,8 @@ mod tests {
             (inputargs, ops)
         }
 
-        fn same_as_float_trace() -> (Vec<majit_ir::InputArgRc>, Vec<OpRc>) {
+        fn same_as_float_trace(arena: &CompileArena) -> (Vec<majit_ir::InputArgRc>, Vec<OpRc>) {
+            let rb = |r| bound_operand_from_opref(r, arena);
             let same = Op::new(OpCode::SameAsF, &[rb(OpRef::const_float(1.5))]);
             same.pos().set(OpRef::float_op(1));
             let finish = Op::new(OpCode::Finish, &[rb(OpRef::float_op(1))]);
@@ -2888,7 +2924,7 @@ mod tests {
         }
 
         let bits = 1.5f64.to_bits();
-        let (inputargs, ops) = float_add_trace();
+        let (inputargs, ops) = float_add_trace(&arena);
         let stats = std::sync::Arc::new(majit_backend::AsmMemoryManagerStats::default());
         let manager = majit_backend::AsmMemoryManager::new_isolated(std::sync::Arc::clone(&stats));
         let mut wrapper = majit_backend::MachineDataBlockWrapper::new(manager);
@@ -2917,7 +2953,7 @@ mod tests {
         // `_consider_same_as` of a float constant is `self.loc` →
         // `X86XMMRegisterManager.convert_to_imm`, so the assembler mov
         // source is `ConstFloatLoc` rather than `ImmedFloat`.
-        let (inputargs, ops) = same_as_float_trace();
+        let (inputargs, ops) = same_as_float_trace(&arena);
         let mut ra = RegAlloc::new(&inputargs, &ops);
         ra.prepare_loop();
         let mut asm = MockAsm::default();
@@ -2946,7 +2982,7 @@ mod tests {
         drop(wrapper);
         drop(stats);
 
-        let (inputargs, ops) = float_add_trace();
+        let (inputargs, ops) = float_add_trace(&arena);
         let stats = std::sync::Arc::new(majit_backend::AsmMemoryManagerStats::default());
         let manager = majit_backend::AsmMemoryManager::new_isolated(stats);
         let mut wrapper = majit_backend::MachineDataBlockWrapper::new(manager);

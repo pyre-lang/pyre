@@ -6317,10 +6317,12 @@ mod tests {
             ResumeDataLoopMemo, SimpleBoxEnv, Snapshot, SnapshotBox, TAGBOX, untag,
         };
 
-        let env = SimpleBoxEnv::new();
-        let caught = crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(27));
+        let arena = CompileArena::new();
+        let env = SimpleBoxEnv::new(std::rc::Rc::clone(&arena));
+        let caught =
+            crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(27), &arena);
         let null_result =
-            crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(26));
+            crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(26), &arena);
         assert!(
             !caught.same_box(&null_result),
             "the two refs must be distinct boxes"
@@ -6486,11 +6488,12 @@ mod tests {
 
     #[test]
     fn test_exported_state_high_water_covers_retrace_namespace() {
+        let arena = CompileArena::new();
         let exported = ExportedState::new(
             vec![rooted_resop_operand(Type::Int, 52)],
             vec![
                 rooted_resop_operand(Type::Int, 109),
-                Operand::from_opref(OpRef::const_int(3)),
+                Operand::from_opref_in(OpRef::const_int(3), &arena),
             ],
             crate::optimizeopt::virtualstate::VirtualState::new(Vec::new()),
             indexmap::IndexMap::new(),
@@ -6504,6 +6507,7 @@ mod tests {
         );
 
         assert_eq!(exported.opref_high_water(), 110);
+        let _keep = arena;
     }
 
     fn run_unroll_pass(ops: &[Op]) -> (Vec<OpRc>, Optimizer) {
@@ -6715,38 +6719,42 @@ mod tests {
         let old_ref = OpRef::const_ptr(old);
         let field_old = GcRef(0x3333_0000);
         let field_new = GcRef(0x4444_0000);
-        let virtual_field = Operand::const_from_value(Value::Ref(field_old));
+        let arena = CompileArena::new();
+        let virtual_field = Operand::const_from_value_in(Value::Ref(field_old), &arena);
         let mut virtual_info = PtrInfo::virtual_obj(majit_ir::descr::make_size_descr(16), None);
         virtual_info.setfield(0, virtual_field.clone());
         let mut exported_infos = indexmap::IndexMap::new();
         exported_infos.insert(
-            Operand::from_opref(old_ref),
+            Operand::from_opref_in(old_ref, &arena),
             OpInfo::ptr(PtrInfo::Constant(old)),
         );
         exported_infos.insert(
-            Operand::const_from_value(Value::Ref(GcRef(0x5555_0000))),
+            Operand::const_from_value_in(Value::Ref(GcRef(0x5555_0000)), &arena),
             OpInfo::ptr(virtual_info),
         );
         let mut constants = majit_ir::ConstMap::default();
         constants.insert(0, majit_ir::Const::from_gcref(old));
 
-        let end_arg = Operand::from_opref(old_ref);
-        let renamed_box = Operand::const_from_value(Value::Ref(old));
-        let short_box = Operand::const_from_value(Value::Ref(old));
-        let short_key = Operand::const_from_value(Value::Ref(old));
+        let end_arg = Operand::from_opref_in(old_ref, &arena);
+        let renamed_box = Operand::const_from_value_in(Value::Ref(old), &arena);
+        let short_box = Operand::const_from_value_in(Value::Ref(old), &arena);
+        let short_key = Operand::const_from_value_in(Value::Ref(old), &arena);
         let mut state = ExportedState::new(
             vec![end_arg.clone()],
-            vec![Operand::from_opref(old_ref)],
+            vec![Operand::from_opref_in(old_ref, &arena)],
             VirtualState::new(vec![VirtualStateInfo::Constant(Value::Ref(old))]),
             exported_infos,
             vec![PreambleOp {
-                op: OpRc::new(Op::new(OpCode::SameAsR, &[Operand::from_opref(old_ref)])),
+                op: OpRc::new(Op::new(
+                    OpCode::SameAsR,
+                    &[Operand::from_opref_in(old_ref, &arena)],
+                )),
                 source_op: None,
-                res: Operand::bound_from_opref(old_ref),
+                res: Operand::bound_from_opref_in(old_ref, &arena),
                 kind: PreambleOpKind::Pure,
                 label_arg_idx: None,
                 invented_name: false,
-                same_as_source: Some(Operand::from_opref(old_ref)),
+                same_as_source: Some(Operand::from_opref_in(old_ref, &arena)),
             }],
             // The const-result heap entries ride their own channel, and the
             // walk reaches them by chaining that channel onto
@@ -6755,11 +6763,11 @@ mod tests {
             vec![PreambleOp {
                 op: OpRc::new(Op::with_descr(
                     OpCode::GetfieldGcI,
-                    &[Operand::from_opref(old_ref)],
+                    &[Operand::from_opref_in(old_ref, &arena)],
                     majit_ir::descr::make_field_descr_full(0, 0, 8, Type::Int, true),
                 )),
                 source_op: None,
-                res: Operand::from_opref(OpRef::const_int(7)),
+                res: Operand::from_opref_in(OpRef::const_int(7), &arena),
                 kind: PreambleOpKind::Heap,
                 label_arg_idx: None,
                 invented_name: false,
@@ -6777,21 +6785,27 @@ mod tests {
                 short_key.clone(),
                 ProducedShortOp {
                     kind: PreambleOpKind::Pure,
-                    res: Operand::from_opref(old_ref),
+                    res: Operand::from_opref_in(old_ref, &arena),
                     preamble_op: OpRc::new(Op::new(
                         OpCode::SameAsR,
-                        &[Operand::from_opref(old_ref)],
+                        &[Operand::from_opref_in(old_ref, &arena)],
                     )),
-                    source_op: OpRc::new(Op::new(OpCode::SameAsR, &[Operand::from_opref(old_ref)])),
+                    source_op: OpRc::new(Op::new(
+                        OpCode::SameAsR,
+                        &[Operand::from_opref_in(old_ref, &arena)],
+                    )),
                     invented_name: false,
-                    same_as_source: Some(Operand::from_opref(old_ref)),
+                    same_as_source: Some(Operand::from_opref_in(old_ref, &arena)),
                     label_arg_idx: None,
                 },
             ),
         );
         state.short_preamble = Some(ShortPreamble {
             ops: vec![ShortPreambleOp {
-                op: Op::new(OpCode::GuardNonnull, &[Operand::from_opref(old_ref)]),
+                op: Op::new(
+                    OpCode::GuardNonnull,
+                    &[Operand::from_opref_in(old_ref, &arena)],
+                ),
                 arg_mapping: Vec::new(),
                 fail_arg_mapping: Vec::new(),
             }],
@@ -6805,12 +6819,16 @@ mod tests {
             inputarg_infos: vec![Some(PtrInfo::Constant(old))],
             arena: CompileArena::new(),
         });
-        let runtime_box = Operand::const_from_value(Value::Ref(old));
+        let runtime_box = Operand::const_from_value_in(Value::Ref(old), &arena);
         state.runtime_boxes.push(runtime_box.clone());
         state.patchguardop = Some(Op::new(
             OpCode::GuardNonnull,
-            &[Operand::from_opref(old_ref)],
+            &[Operand::from_opref_in(old_ref, &arena)],
         ));
+        state.adopt_exported_graph();
+        if let Some(sp) = state.short_preamble.as_mut() {
+            sp.adopt_reachable();
+        }
 
         state.walk_const_ptr_refs_mut(&mut |slot| {
             if *slot == old {
@@ -6890,6 +6908,7 @@ mod tests {
         assert!(walked_fields[0].same_box(&virtual_field));
         assert_eq!(virtual_field.const_value(), Some(Value::Ref(field_new)));
         assert_eq!(walked_fields[0].const_value(), Some(Value::Ref(field_new)));
+        let _keep = arena;
     }
 
     #[test]
@@ -7542,6 +7561,48 @@ mod tests {
     }
 
     #[test]
+    fn finish_trace_keeps_wide_constants_after_optimizer_drop() {
+        let mut unroll = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        unroll.trace_inputargs = vec![i0.clone()];
+        let wide_int = Operand::const_from_value_in(Value::Int(i64::MAX), &unroll.compile_arena);
+        let wide_float = Operand::const_from_value_in(Value::Float(1.25), &unroll.compile_arena);
+        let wide_ref =
+            Operand::const_from_value_in(Value::Ref(GcRef(0x1234_0000)), &unroll.compile_arena);
+        let mut ops = vec![
+            Op::new(OpCode::IntAdd, &[i0.clone(), i0.clone()]),
+            Op::new(OpCode::Finish, &[i0, wide_int, wide_float, wide_ref]),
+        ];
+        assign_positions(&mut ops, 1);
+        let ops: Vec<OpRc> = ops.into_iter().map(OpRc::new).collect();
+        let mut constants = majit_ir::ConstMap::default();
+        let (result, _) = unroll
+            .optimize_trace_with_constants_and_inputs_vable_out(
+                &ops,
+                &mut constants,
+                1,
+                None,
+                None,
+                &[],
+            )
+            .expect("finish trace should optimize");
+        let owner = Rc::clone(&unroll.compile_arena);
+        drop(unroll);
+        let finish = result
+            .iter()
+            .find(|op| op.opcode == OpCode::Finish)
+            .expect("Finish survives optimization");
+        assert_eq!(finish.arg(1).const_value(), Some(Value::Int(i64::MAX)));
+        assert_eq!(finish.arg(2).const_value(), Some(Value::Float(1.25)));
+        assert_eq!(
+            finish.arg(3).const_value(),
+            Some(Value::Ref(GcRef(0x1234_0000)))
+        );
+        drop(result);
+        let _ = owner.op_count();
+    }
+
+    #[test]
     fn short_preamble_arena_is_not_the_compile_arena() {
         // `unroll.py` `finalize_short_preamble` stores only the short
         // preamble's own graph on the token. Cloning the compile arena
@@ -7595,14 +7656,72 @@ mod tests {
     }
 
     #[test]
+    fn short_preamble_keeps_wide_constants_after_optimizer_drop() {
+        let mut unroll_opt = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        let i1 = rooted_inputarg_operand(Type::Int, 1);
+        unroll_opt.trace_inputargs = vec![i0.clone(), i1.clone()];
+        let mut ops = vec![
+            Op::new(OpCode::IntAdd, &[i0.clone(), i1]),
+            Op::new(OpCode::Jump, &[i0]),
+        ];
+        assign_positions(&mut ops, 2);
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let (result, _) =
+            unroll_opt.optimize_trace_with_constants_and_inputs(&ops, &mut constants, 2);
+        assert!(!result.is_empty(), "optimize_trace should produce output");
+        let token = unroll_opt
+            .target_tokens
+            .iter()
+            .rev()
+            .find(|t| t.attrs().short_preamble.is_some())
+            .expect("finalize_short_preamble stores a short preamble on the loop token")
+            .clone();
+        {
+            let mut attrs = token.attrs();
+            let sp = attrs
+                .short_preamble
+                .as_mut()
+                .expect("loop token carries a short preamble");
+            let wide_int = Operand::const_from_value_in(Value::Int(i64::MAX), &sp.arena);
+            let wide_float = Operand::const_from_value_in(Value::Float(1.25), &sp.arena);
+            let wide_ref = Operand::const_from_value_in(Value::Ref(GcRef(0x1234_0000)), &sp.arena);
+            sp.ops
+                .push(crate::optimizeopt::shortpreamble::ShortPreambleOp {
+                    op: Op::new(OpCode::Finish, &[wide_int, wide_float, wide_ref]),
+                    arg_mapping: Vec::new(),
+                    fail_arg_mapping: Vec::new(),
+                });
+        }
+        drop(result);
+        drop(unroll_opt);
+        let attrs = token.attrs();
+        let sp = attrs
+            .short_preamble
+            .as_ref()
+            .expect("short preamble outlives the optimizer");
+        let finish = &sp.ops.last().expect("wide-constant Finish retained").op;
+        assert_eq!(finish.arg(0).const_value(), Some(Value::Int(i64::MAX)));
+        assert_eq!(finish.arg(1).const_value(), Some(Value::Float(1.25)));
+        assert_eq!(
+            finish.arg(2).const_value(),
+            Some(Value::Ref(GcRef(0x1234_0000)))
+        );
+    }
+
+    #[test]
     fn unroll_keeps_retry_source_operations_unchanged() {
         for reject in [false, true] {
+            let mut unroll = UnrollOptimizer::new();
             let input = rooted_inputarg_operand(Type::Int, 0);
             let mut recorded = vec![Op::new(OpCode::IntAdd, &[input.clone(), input.clone()])];
             if reject {
                 recorded.push(Op::new(
                     OpCode::GuardTrue,
-                    &[Operand::const_from_value(Value::Int(0))],
+                    &[Operand::const_from_value_in(
+                        Value::Int(0),
+                        &unroll.compile_arena,
+                    )],
                 ));
             }
             recorded.push(Op::new(OpCode::Jump, &[input.clone()]));
@@ -7610,7 +7729,6 @@ mod tests {
             let canonical: Vec<_> = recorded.into_iter().map(OpRc::new).collect();
             let source: Vec<_> = canonical.iter().map(|op| (**op).clone()).collect();
             let backup = source.clone();
-            let mut unroll = UnrollOptimizer::new();
             unroll.trace_inputargs = vec![input.clone()];
             unroll.phase2_input_ops_seed = Some(canonical.clone());
             let result = unroll.optimize_trace_with_constants_and_inputs_vable_out(
@@ -7687,9 +7805,10 @@ mod tests {
         let mut unroll_opt = UnrollOptimizer::new();
         let i0 = rooted_inputarg_operand(Type::Int, 0);
         unroll_opt.trace_inputargs = vec![i0.clone()];
+        let arena = CompileArena::new();
         let add = Op::new(OpCode::IntAdd, &[i0.clone(), i0]);
         add.pos().set(OpRef::int_op(1));
-        add.set_value(Value::Int(73));
+        add.set_value(Value::Int(73), &arena);
         let add_rc = OpRc::new(add);
         let runtime_boxes = vec![Operand::from_bound_op(&add_rc)];
         let jump = Op::new(OpCode::Jump, std::slice::from_ref(&runtime_boxes[0]));
@@ -8056,7 +8175,7 @@ mod tests {
                 OpCode::IntAnd,
                 &[
                     rooted_inputarg_operand(Type::Int, 8),
-                    Operand::from_opref(OpRef::const_int(MASK)),
+                    Operand::from_opref_in(OpRef::const_int(MASK), &ctx.arena),
                 ],
             );
             op.pos().set(masked);
@@ -8067,7 +8186,7 @@ mod tests {
                 OpCode::IntAdd,
                 &[
                     Operand::from_bound_op(&mask_op),
-                    Operand::from_opref(OpRef::const_int(2160)),
+                    Operand::from_opref_in(OpRef::const_int(2160), &ctx.arena),
                 ],
             );
             op.pos().set(dependent);
@@ -8130,7 +8249,7 @@ mod tests {
             std::slice::from_ref(&mask_box),
             &ctx,
         );
-        let runtime_box = Operand::const_from_value(Value::Int(0));
+        let runtime_box = Operand::const_from_value_in(Value::Int(0), &ctx.arena);
         let guard_reqs = target_vs
             .generate_guards(
                 &incoming_vs,
@@ -8357,7 +8476,7 @@ mod tests {
                     op.pos().set(OpRef::int_op(11));
                     OpRc::new(op)
                 }),
-                res: Operand::from_opref(OpRef::const_int(7)),
+                res: Operand::from_opref_in(OpRef::const_int(7), &ctx.arena),
                 kind: crate::optimizeopt::shortpreamble::PreambleOpKind::Heap,
                 // A Const result occupies no label slot: `lookup_label_arg`
                 // has nothing to report for it.
@@ -8426,7 +8545,7 @@ mod tests {
         // ConstPtr.value inline (history.py): the producer seeds the
         // inline variant that carries the pointer directly; the consumer
         // reads it back without any pool lookup.
-        let ptr_box = Operand::const_from_value(Value::Ref(ptr));
+        let ptr_box = Operand::const_from_value_in(Value::Ref(ptr), &ctx.arena);
         ctx.seed_constant(&ptr_box, Value::Ref(ptr));
         // Two Int label args (`int_op(12)` / `int_op(11)`) and no virtuals, so
         // the preview's `create_short_inputargs` mints two Int renames.
@@ -8434,7 +8553,7 @@ mod tests {
             mint_short_inputargs(&mut ctx, &[Type::Int, Type::Int]);
         // `produce_pure` copies `res.bound_op()` args. That producer is the
         // Phase-1 getfield, whose receiver is the const pointer.
-        let const_arg = Operand::from_opref(OpRef::const_ptr(ptr));
+        let const_arg = Operand::from_opref_in(OpRef::const_ptr(ptr), &ctx.arena);
         let getfield = {
             let op = Op::with_descr(
                 OpCode::GetfieldGcI,
@@ -8554,14 +8673,17 @@ mod tests {
         // reads it back without any pool lookup.
         let func_ptr = 0xCAFE;
         let func = OpRef::const_int(func_ptr);
-        let func_box = Operand::const_from_value(Value::Int(func_ptr));
+        let func_box = Operand::const_from_value_in(Value::Int(func_ptr), &ctx.arena);
         ctx.seed_constant(&func_box, Value::Int(func_ptr));
         // Two Int label args (`int_op(10)` / `int_op(11)`) and no virtuals, so
         // the preview's `create_short_inputargs` mints two Int renames.
         let (short_inputargs, short_inputarg_refs) =
             mint_short_inputargs(&mut ctx, &[Type::Int, Type::Int]);
         let call = {
-            let op = Op::new(OpCode::CallLoopinvariantI, &[Operand::from_opref(func)]);
+            let op = Op::new(
+                OpCode::CallLoopinvariantI,
+                &[Operand::from_opref_in(func, &ctx.arena)],
+            );
             op.pos().set(OpRef::int_op(11));
             // shortpreamble.py LoopInvariantOp.add_op_to_short:
             // `op.copy_and_change(opnum, args=arglist)` keeps getdescr().
@@ -8645,8 +8767,12 @@ mod tests {
         let source = OpRef::int_op(11);
         let source_box = rooted_resop_operand(Type::Int, 11);
         let phase2_result = rooted_resop_operand(Type::Int, 3);
+        let arena = CompileArena::new();
         let call = {
-            let op = Op::new(OpCode::CallLoopinvariantI, &[Operand::from_opref(func)]);
+            let op = Op::new(
+                OpCode::CallLoopinvariantI,
+                &[Operand::from_opref_in(func, &arena)],
+            );
             op.pos().set(source);
             OpRc::new(op)
         };
@@ -8681,7 +8807,7 @@ mod tests {
             8,
             &[Type::Int, Type::Int, Type::Int, Type::Int],
         );
-        let func_box = Operand::const_from_value(Value::Int(func_ptr));
+        let func_box = Operand::const_from_value_in(Value::Int(func_ptr), &ctx.arena);
         ctx.seed_constant(&func_box, Value::Int(func_ptr));
 
         import_short_preamble_state(
@@ -8701,6 +8827,7 @@ mod tests {
         assert_eq!(pop.preamble_op.pos().get(), OpRef::int_op(12));
         assert_eq!(pop.preamble_op.opcode, OpCode::CallLoopinvariantI);
         assert!(!pop.invented_name);
+        let _keep = arena;
     }
 
     /// Invariant: `force_op_from_preamble_op` follows RPython
@@ -9179,7 +9306,7 @@ mod tests {
             .unwrap()
             .produced_short_op(&Operand::from_bound_op(&add20))
             .unwrap();
-        let const_box = Operand::const_from_value(Value::Int(1));
+        let const_box = Operand::const_from_value_in(Value::Int(1), &ctx.arena);
         let pop = crate::optimizeopt::info::PreambleOp {
             op: const_box.clone(),
             invented_name: false,
@@ -9535,6 +9662,7 @@ mod tests {
 
     #[test]
     fn test_assemble_peeled_trace_preserves_visible_label_arg_until_body_redef() {
+        let arena = CompileArena::new();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i1 = rooted_resop_operand(Type::Int, 1);
         let p1_add = {
@@ -9546,7 +9674,10 @@ mod tests {
         let p2_ge = {
             let op = Op::new(
                 OpCode::IntGe,
-                &[label_box.clone(), Operand::from_opref(OpRef::const_int(2))],
+                &[
+                    label_box.clone(),
+                    Operand::from_opref_in(OpRef::const_int(2), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(4));
             OpRc::new(op)
@@ -9554,7 +9685,10 @@ mod tests {
         let p2_add = {
             let op = Op::new(
                 OpCode::IntAdd,
-                &[label_box.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    label_box.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(11));
             OpRc::new(op)
@@ -9591,10 +9725,12 @@ mod tests {
         assert!(!label_box.same_box(&emitted_add));
         assert!(!p2_add_box.same_box(&emitted_add));
         assert_eq!(combined[4].arg(0).to_opref(), combined[3].pos().get());
+        let _keep = arena;
     }
 
     #[test]
     fn test_assemble_peeled_trace_preserves_visible_preamble_box_over_body_collision() {
+        let arena = CompileArena::new();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i3 = rooted_resop_operand(Type::Int, 3);
         let i25 = rooted_resop_operand(Type::Int, 25);
@@ -9625,7 +9761,10 @@ mod tests {
         let p2_add = {
             let op = Op::new(
                 OpCode::IntAdd,
-                &[i0.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    i0.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(19));
             OpRc::new(op)
@@ -9659,6 +9798,7 @@ mod tests {
         assert!(combined[4].arg(0).same_box(&emitted_add));
         assert!(!preamble_box.same_box(&emitted_add));
         assert_eq!(combined[4].arg(0).to_opref(), combined[3].pos().get());
+        let _keep = arena;
     }
 
     #[test]
@@ -9718,6 +9858,7 @@ mod tests {
         // (history.py `ConstInt.value`) untouched as the GuardValue
         // immediate, and the box-namespace entries in the constants
         // snapshot must round-trip unchanged.
+        let arena = CompileArena::new();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i10 = rooted_resop_operand(Type::Int, 10);
         let i22 = rooted_resop_operand(Type::Int, 22);
@@ -9731,7 +9872,7 @@ mod tests {
             OpRc::new(op)
         };
         let v857 = Operand::from_bound_op(&p1_same);
-        let const2 = Operand::from_opref(OpRef::const_int(2));
+        let const2 = Operand::from_opref_in(OpRef::const_int(2), &arena);
         let p2_guard = {
             let op = Op::new(OpCode::GuardValue, &[v857.clone(), const2.clone()]);
             op.setfailargs(vec![v857.clone()].into());
@@ -9779,6 +9920,7 @@ mod tests {
         assert!(combined[3].arg(1).same_box(&i22));
         assert!(combined[3].arg(2).same_box(&v857));
         assert!(combined[3].arg(3).same_box(&i150));
+        let _keep = arena;
     }
 
     #[test]
@@ -9936,6 +10078,7 @@ mod tests {
         // LABEL[i] until the local producer, then JUMP carries the new
         // box. A GuardTrue of the later IntAdd's result box before that
         // def is a splice/forwarding defect, not an assemble rewrite.
+        let arena = CompileArena::new();
         let loop_descr = TargetToken::new_preamble(1).as_jump_target_descr();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let label_box = rooted_resop_operand(Type::Int, 10);
@@ -9947,7 +10090,10 @@ mod tests {
         let p2_add = {
             let op = Op::new(
                 OpCode::IntAdd,
-                &[label_box.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    label_box.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(64));
             OpRc::new(op)
@@ -10020,6 +10166,7 @@ mod tests {
             combined[jump_idx].num_args(),
             combined[label_idx].num_args()
         );
+        let _keep = arena;
     }
 
     #[test]
@@ -10029,13 +10176,17 @@ mod tests {
         // after the loop LABEL. unroll.py finalize_short_preamble puts used_boxes
         // on the LABEL; a preamble-defined box used after the LABEL is a used_box
         // even when the short-preamble builder did not record it.
+        let arena = CompileArena::new();
         let loop_descr = TargetToken::new_preamble(1).as_jump_target_descr();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i10 = rooted_resop_operand(Type::Int, 10);
         let p1_add = {
             let op = Op::new(
                 OpCode::IntAdd,
-                &[i0.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    i0.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(20));
             OpRc::new(op)
@@ -10044,7 +10195,10 @@ mod tests {
         let p2_ge = {
             let op = Op::new(
                 OpCode::IntGe,
-                &[v20.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    v20.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(30));
             OpRc::new(op)
@@ -10095,6 +10249,7 @@ mod tests {
             jump_args.iter().any(|a| a.same_box(&v20)),
             "JUMP must carry the preamble box into the LABEL slot, got {jump_args:?}"
         );
+        let _keep = arena;
     }
 
     #[test]
@@ -10103,6 +10258,7 @@ mod tests {
         // label_args=[i10]. compile.py `compile_loop` emits the
         // invented-name SameAs and puts that box on the LABEL
         // (`finalize_short_preamble` `used_boxes`).
+        let arena = CompileArena::new();
         let loop_descr = TargetToken::new_preamble(1).as_jump_target_descr();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i10 = rooted_resop_operand(Type::Int, 10);
@@ -10111,8 +10267,8 @@ mod tests {
             let op = Op::new(
                 OpCode::IntAdd,
                 &[
-                    Operand::from_opref(OpRef::const_int(0)),
-                    Operand::from_opref(OpRef::const_int(1)),
+                    Operand::from_opref_in(OpRef::const_int(0), &arena),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
                 ],
             );
             op.pos().set(OpRef::int_op(3));
@@ -10122,7 +10278,10 @@ mod tests {
         let p2_add = {
             let op = Op::new(
                 OpCode::IntAdd,
-                &[i50.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    i50.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(4));
             OpRc::new(op)
@@ -10179,6 +10338,7 @@ mod tests {
             jump_args.iter().any(|a| a.same_box(&i50)),
             "JUMP must carry the forwarded alias into the LABEL slot, got {jump_args:?}"
         );
+        let _keep = arena;
     }
 
     #[test]
@@ -10189,6 +10349,7 @@ mod tests {
         // equal JUMP and LABEL arity for a same-label close, redirected or
         // not. A non-redirected JUMP that still targets the local loop
         // LABEL used to keep its Phase-2 args and was one slot short.
+        let arena = CompileArena::new();
         let loop_descr = TargetToken::new_preamble(1).as_jump_target_descr();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i10 = rooted_resop_operand(Type::Int, 10);
@@ -10196,8 +10357,8 @@ mod tests {
             let op = Op::new(
                 OpCode::IntAdd,
                 &[
-                    Operand::from_opref(OpRef::const_int(0)),
-                    Operand::from_opref(OpRef::const_int(1)),
+                    Operand::from_opref_in(OpRef::const_int(0), &arena),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
                 ],
             );
             op.pos().set(OpRef::int_op(20));
@@ -10207,7 +10368,10 @@ mod tests {
         let p2_ge = {
             let op = Op::new(
                 OpCode::IntGe,
-                &[v20.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    v20.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(30));
             OpRc::new(op)
@@ -10269,6 +10433,7 @@ mod tests {
                 .zip(jump_args.iter())
                 .all(|(l, j)| l.same_box(j))
         );
+        let _keep = arena;
     }
 
     #[test]
@@ -10374,6 +10539,7 @@ mod tests {
 
     #[test]
     fn test_assemble_peeled_trace_does_not_extend_body_label_with_preamble_jump_only_args() {
+        let arena = CompileArena::new();
         let start_descr = TargetToken::new_preamble(0).as_jump_target_descr();
         let loop_descr = TargetToken::new_loop(1).as_jump_target_descr();
         let i10 = rooted_resop_operand(Type::Int, 10);
@@ -10385,7 +10551,10 @@ mod tests {
         let p2_add = {
             let op = Op::new(
                 OpCode::IntAdd,
-                &[i10.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    i10.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(20));
             OpRc::new(op)
@@ -10428,6 +10597,7 @@ mod tests {
         assert!(jump.arg(0).same_box(&i10));
         assert!(jump.arg(1).same_box(&i50));
         assert!(jump.arg(2).same_box(&i60));
+        let _keep = arena;
     }
 
     #[test]
@@ -10483,10 +10653,11 @@ mod tests {
         // literal Const entries (their value is emitted inline at use
         // sites). Mirrors `assemble_peeled_trace_with_jump_args`'s
         // `label_arg.is_constant()` predicate.
+        let arena = CompileArena::new();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i8 = rooted_resop_operand(Type::Int, 8);
         let i10 = rooted_resop_operand(Type::Int, 10);
-        let const_extra = Operand::from_opref(OpRef::const_int(606));
+        let const_extra = Operand::from_opref_in(OpRef::const_int(606), &arena);
         let p2_jump = OpRc::new(Op::new(OpCode::Jump, &[i10.clone()]));
         let constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
 
@@ -10508,18 +10679,20 @@ mod tests {
         assert_eq!(combined[0].args_slice().len(), 2);
         assert!(combined[0].arg(0).same_box(&i10));
         assert!(combined[0].arg(1).same_box(&i8));
+        let _keep = arena;
     }
 
     #[test]
     fn loop_label_and_bridge_jump_drop_the_same_constant_extra() {
+        let arena = CompileArena::new();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i8 = rooted_resop_operand(Type::Int, 8);
         let i9 = rooted_resop_operand(Type::Int, 9);
         let i10 = rooted_resop_operand(Type::Int, 10);
         let extras = [
-            Operand::from_opref(OpRef::const_int(16)),
+            Operand::from_opref_in(OpRef::const_int(16), &arena),
             i8.clone(),
-            Operand::from_opref(OpRef::const_int(0)),
+            Operand::from_opref_in(OpRef::const_int(0), &arena),
             i9.clone(),
         ];
         let base = [i10.clone()];
@@ -10558,6 +10731,7 @@ mod tests {
                 .all(|(j, l)| j.same_box(l)),
             "a bridge JUMP and its loop LABEL carry the same boxes"
         );
+        let _keep = arena;
     }
 
     #[test]
@@ -10568,6 +10742,7 @@ mod tests {
         // The assembler is therefore a passthrough for those boxes
         // — no source_slot input_remap needed. This test verifies that
         // pre-resolved body args survive intact.
+        let arena = CompileArena::new();
         let constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
         let loop_descr = TargetToken::new_loop(1).as_jump_target_descr();
         let i0 = rooted_resop_operand(Type::Int, 0);
@@ -10576,7 +10751,10 @@ mod tests {
         let p2_add = {
             let op = Op::new(
                 OpCode::IntAdd,
-                &[i200.clone(), Operand::from_opref(OpRef::const_int(1))],
+                &[
+                    i200.clone(),
+                    Operand::from_opref_in(OpRef::const_int(1), &arena),
+                ],
             );
             op.pos().set(OpRef::int_op(20));
             OpRc::new(op)
@@ -10614,6 +10792,7 @@ mod tests {
         assert_eq!(combined[2].args_slice().len(), 2);
         assert!(combined[2].arg(0).same_box(&i200));
         assert!(combined[2].arg(1).same_box(&i300));
+        let _keep = arena;
     }
 
     #[test]
@@ -10782,10 +10961,11 @@ mod tests {
     fn test_assemble_peeled_trace_keeps_external_target_jump_arity() {
         let loop_descr = TargetToken::new_loop(1).as_jump_target_descr();
         let external_descr = TargetToken::new_loop(2).as_jump_target_descr();
+        let arena = CompileArena::new();
         let i0 = rooted_resop_operand(Type::Int, 0);
         let i200 = rooted_resop_operand(Type::Int, 200);
         let i300 = rooted_resop_operand(Type::Int, 300);
-        let const1 = Operand::from_opref(OpRef::const_int(1));
+        let const1 = Operand::from_opref_in(OpRef::const_int(1), &arena);
         let p2_jump = {
             let jump = Op::new(OpCode::Jump, &[i200.clone(), i300.clone(), const1.clone()]);
             jump.setdescr(external_descr);
@@ -10812,6 +10992,7 @@ mod tests {
         assert!(jump.arg(0).same_box(&i200));
         assert!(jump.arg(1).same_box(&i300));
         assert!(jump.arg(2).same_box(&const1));
+        let _keep = arena;
     }
 
     #[test]
@@ -10949,7 +11130,7 @@ mod tests {
         // INT_GE/INT_LE + GUARD_TRUE pairs (intutils.py make_guards
         // `IntBound.make_guards`) rather than rejecting the target.
         let incoming = VirtualState::new(vec![VirtualStateInfo::Unknown(Type::Int)]);
-        let runtime_box = Operand::const_from_value(Value::Int(5));
+        let runtime_box = Operand::const_from_value_in(Value::Int(5), &ctx.arena);
         let target_tokens = vec![TargetToken::new_loop(1)];
         target_tokens[0].attrs().virtual_state =
             Some(VirtualState::new(vec![VirtualStateInfo::IntBounded(
@@ -11001,7 +11182,7 @@ mod tests {
             )]));
         target_tokens[0].attrs().label_tail_unrebuildable = true;
 
-        let runtime_box = Operand::const_from_value(Value::Int(5));
+        let runtime_box = Operand::const_from_value_in(Value::Int(5), &ctx.arena);
         let vs = OptUnroll::default().jump_to_existing_trace_with_vs(
             std::slice::from_ref(&arg),
             None,
@@ -11031,11 +11212,12 @@ mod tests {
         use majit_ir::descr::{make_call_descr, make_simple_descr_group};
         use majit_ir::{ArrayFlag, EffectInfo, ExtraEffect, OopSpecIndex, Type, Value};
 
+        let mut unroll = UnrollOptimizer::new();
         let passed = rooted_inputarg_operand(Type::Int, 0);
         let idx = rooted_inputarg_operand(Type::Int, 1);
-        let func = Operand::const_from_value(Value::Int(0x1000));
-        let one = Operand::const_from_value(Value::Int(1));
-        let thousand = Operand::const_from_value(Value::Int(1000));
+        let func = Operand::const_from_value_in(Value::Int(0x1000), &unroll.compile_arena);
+        let one = Operand::const_from_value_in(Value::Int(1), &unroll.compile_arena);
+        let thousand = Operand::const_from_value_in(Value::Int(1000), &unroll.compile_arena);
         let call = Op::new(OpCode::CallPureR, &[func, passed.clone(), one]);
         call.setdescr(make_call_descr(
             vec![Type::Int, Type::Int, Type::Int],
@@ -11077,7 +11259,10 @@ mod tests {
         let guard = Op::new(OpCode::GuardNoOverflow, &[]);
         let inc = Op::new(
             OpCode::IntAdd,
-            &[idx, Operand::const_from_value(Value::Int(1))],
+            &[
+                idx,
+                Operand::const_from_value_in(Value::Int(1), &unroll.compile_arena),
+            ],
         );
         let mut ops = vec![call, getfield, ovf, guard, inc];
         assign_positions(&mut ops, 2);
@@ -11085,7 +11270,6 @@ mod tests {
         ops.push(jump);
 
         let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
-        let mut unroll = UnrollOptimizer::new();
         unroll.trace_inputargs = trace_inputargs_from_ops(&ops, &[Type::Int, Type::Int]);
         unroll.snapshot_boxes = snapshots;
         let (result, _) = unroll.optimize_trace_with_constants_and_inputs(
@@ -11124,6 +11308,7 @@ mod tests {
         use majit_ir::descr::{SimpleFieldDescrSpec, make_simple_descr_group};
         use majit_ir::{ArrayFlag, ConstMap, InputArg, Type, Value};
 
+        let mut unroll = UnrollOptimizer::new();
         let obj = InputArg::from_type_rc(Type::Ref, 0);
         let index = InputArg::from_type_rc(Type::Int, 1);
         obj.set_value(Value::Ref(GcRef(0x1000)));
@@ -11164,7 +11349,7 @@ mod tests {
             OpCode::IntAdd,
             &[
                 rooted_resop_operand(Type::Int, 2),
-                Operand::const_from_value(Value::Int(1)),
+                Operand::const_from_value_in(Value::Int(1), &unroll.compile_arena),
             ],
         );
         let setfield = Op::with_descr(
@@ -11176,14 +11361,17 @@ mod tests {
             OpCode::IntLt,
             &[
                 index_arg.clone(),
-                Operand::const_from_value(Value::Int(100)),
+                Operand::const_from_value_in(Value::Int(100), &unroll.compile_arena),
             ],
         );
         let in_range = Op::new(OpCode::GuardTrue, &[rooted_resop_operand(Type::Int, 5)]);
         in_range.set_rd_resume_position(0);
         let next_index = Op::new(
             OpCode::IntAdd,
-            &[index_arg, Operand::const_from_value(Value::Int(1))],
+            &[
+                index_arg,
+                Operand::const_from_value_in(Value::Int(1), &unroll.compile_arena),
+            ],
         );
         let future = Op::new(OpCode::GuardFutureCondition, &[]);
         future.set_rd_resume_position(1);
@@ -11194,7 +11382,6 @@ mod tests {
         assign_positions(&mut ops, 2);
 
         let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
-        let mut unroll = UnrollOptimizer::new();
         unroll.trace_inputargs = vec![
             Operand::from_bound_inputarg(&obj),
             Operand::from_bound_inputarg(&index),
@@ -11475,7 +11662,7 @@ mod tests {
 
         let mut ctx = crate::optimizeopt::OptContext::with_inputarg_types(8, &[Type::Int]);
         let passed = ctx.inputarg_at(0).expect("inputarg 0 must be bound");
-        let func = Operand::const_from_value(Value::Int(0x1000));
+        let func = Operand::const_from_value_in(Value::Int(0x1000), &ctx.arena);
         let call = Op::new(OpCode::CallR, &[func, passed.clone()]);
         call.pos().set(OpRef::ref_op(2));
         call.setdescr(make_call_descr(

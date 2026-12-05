@@ -26,14 +26,16 @@ use majit_backend_dynasm::runner::DynasmBackend;
 use majit_gc::GcFlags;
 use majit_gc::collector::MiniMarkGC;
 use majit_gc::header::{GcHeader, header_of};
-use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref as rb};
+use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref};
 use majit_ir::operand::Operand;
 use majit_ir::{
-    CallDescr, Descr, DescrRef, EffectInfo, ExtraEffect, GcRef, InputArg, InputArgRc,
+    CallDescr, CompileArena, Descr, DescrRef, EffectInfo, ExtraEffect, GcRef, InputArg, InputArgRc,
     LoopTokenDescr, OopSpecIndex, Op, OpCode, OpRc, OpRef, Type, Value, make_loop_target_descr,
 };
 
 fn compile_and_run_int(opcode: OpCode, extra: Option<i64>, input: i64, token_id: u64) -> i64 {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(token_id as i64);
@@ -59,7 +61,12 @@ fn compile_and_run_int(opcode: OpCode, extra: Option<i64>, input: i64, token_id:
     backend.get_int_value(&frame, 0)
 }
 
-fn compile_float(opcode: OpCode, token_id: u64) -> (DynasmBackend, JitCellToken) {
+fn compile_float(
+    opcode: OpCode,
+    token_id: u64,
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(token_id as i64);
@@ -76,7 +83,7 @@ fn compile_float(opcode: OpCode, token_id: u64) -> (DynasmBackend, JitCellToken)
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile {opcode:?}: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 fn float_bits(backend: &mut DynasmBackend, token: &JitCellToken, input: f64) -> u64 {
@@ -178,6 +185,8 @@ fn int_and_low32_mask_zero_extends() {
 /// through `_addr_as_reg_offset` when it does not.
 #[test]
 fn load_effective_address_folds_a_constant_base() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     for (token_id, base) in [(96i64, 0x1000i64), (97, 0x1234_5678_0000)] {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
@@ -225,7 +234,7 @@ fn int_force_ge_zero_clamps_negatives() {
 fn float_neg_and_abs_keep_zero_and_nan_payload() {
     let pos_nan = f64::from_bits(0x7ff8_0000_0000_0001);
     let neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
-    let (mut neg_backend, neg_token) = compile_float(OpCode::FloatNeg, 100);
+    let (mut neg_backend, neg_token, _neg_arena) = compile_float(OpCode::FloatNeg, 100);
     let neg_cases = [
         (0.0, (-0.0f64).to_bits()),
         (-0.0, 0.0f64.to_bits()),
@@ -242,7 +251,7 @@ fn float_neg_and_abs_keep_zero_and_nan_payload() {
         );
     }
 
-    let (mut abs_backend, abs_token) = compile_float(OpCode::FloatAbs, 101);
+    let (mut abs_backend, abs_token, _abs_arena) = compile_float(OpCode::FloatAbs, 101);
     let abs_cases = [
         (0.0, 0.0f64.to_bits()),
         (-0.0, 0.0f64.to_bits()),
@@ -262,6 +271,8 @@ fn float_neg_and_abs_keep_zero_and_nan_payload() {
 
 #[test]
 fn guard_gc_type_matches_header_typeid() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let (mut world, token) = gc_world(110);
     let i0 = OpRef::input_arg_ref(0);
     let expect = OpRef::const_int(world.child_tid);
@@ -291,6 +302,8 @@ fn guard_gc_type_matches_header_typeid() {
 
 #[test]
 fn guard_is_object_tests_infobits_flag() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let (mut world, token) = gc_world(120);
     let i0 = OpRef::input_arg_ref(0);
     let ops = vec![void_guard(OpCode::GuardIsObject, &[rb(i0)], 1), finish(2)];
@@ -312,6 +325,8 @@ fn guard_is_object_tests_infobits_flag() {
 
 #[test]
 fn guard_subclass_typeid_range() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let (mut world, token) = gc_world(130);
     let i0 = OpRef::input_arg_ref(0);
     let classptr = OpRef::const_int(world.root_vtable as i64);
@@ -378,7 +393,9 @@ fn compile_float_binop(
     opcode: OpCode,
     const_on_left: bool,
     konst: f64,
-) -> (DynasmBackend, JitCellToken) {
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
@@ -402,7 +419,7 @@ fn compile_float_binop(
         .unwrap_or_else(|err| {
             panic!("compile {opcode:?} const_on_left={const_on_left} konst={konst}: {err:?}")
         });
-    (backend, token)
+    (backend, token, arena)
 }
 
 fn run_float_binop(backend: &mut DynasmBackend, token: &JitCellToken, input: f64) -> f64 {
@@ -426,7 +443,7 @@ fn float_binop_reads_const_operand_and_nan() {
     ];
     for (opcode, konst, inputs) in finite {
         for const_on_left in [false, true] {
-            let (mut backend, token) = compile_float_binop(opcode, const_on_left, konst);
+            let (mut backend, token, _arena) = compile_float_binop(opcode, const_on_left, konst);
             for input in inputs {
                 let (lhs, rhs) = if const_on_left {
                     (konst, input)
@@ -462,7 +479,8 @@ fn float_binop_reads_const_operand_and_nan() {
         OpCode::FloatTrueDiv,
     ] {
         for const_on_left in [false, true] {
-            let (mut backend, token) = compile_float_binop(opcode, const_on_left, nan_const);
+            let (mut backend, token, _arena) =
+                compile_float_binop(opcode, const_on_left, nan_const);
             let input = 1.5;
             let (lhs, rhs) = if const_on_left {
                 (nan_const, input)
@@ -498,7 +516,9 @@ fn compile_float_cmp(
     opcode: OpCode,
     const_on_left: bool,
     konst: f64,
-) -> (DynasmBackend, JitCellToken) {
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
@@ -522,7 +542,7 @@ fn compile_float_cmp(
         .unwrap_or_else(|err| {
             panic!("compile {opcode:?} const_on_left={const_on_left} konst={konst}: {err:?}")
         });
-    (backend, token)
+    (backend, token, arena)
 }
 
 fn run_float_cmp(backend: &mut DynasmBackend, token: &JitCellToken, input: f64) -> i64 {
@@ -551,7 +571,7 @@ fn float_cmp_reads_const_operand_and_nan() {
     for opcode in opcodes {
         for const_on_left in [false, true] {
             for konst in [1.0, f64::NAN] {
-                let (mut backend, token) = compile_float_cmp(opcode, const_on_left, konst);
+                let (mut backend, token, _arena) = compile_float_cmp(opcode, const_on_left, konst);
                 for input in inputs {
                     let (lhs, rhs) = if const_on_left {
                         (konst, input)
@@ -574,7 +594,7 @@ fn float_cmp_reads_const_operand_and_nan() {
 /// two-byte `JNP rel8` over `CMP_ri(ebp, 0)`, whose immediate is imm8.
 #[test]
 fn float_cmp_parity_jump_is_rel8() {
-    let (_backend, token) = compile_float_cmp(OpCode::FloatEq, false, 1.0);
+    let (_backend, token, _arena) = compile_float_cmp(OpCode::FloatEq, false, 1.0);
     assert_has(
         compiled_bytes(&token),
         &[0x7B, 0x04, 0x48, 0x83, 0xFD, 0x00],
@@ -594,6 +614,8 @@ fn guard_nonnull_class_forward_jump_is_rel8() {
     let class_b = 0x5B5B_0000usize;
     let mut obj_a = Obj { typeptr: class_a };
     let mut obj_b = Obj { typeptr: class_b };
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     backend.set_vtable_offset(Some(0));
     let token = JitCellToken::new(next_token_id());
@@ -699,7 +721,11 @@ impl CallDescr for MayForceCallDescr {
 }
 
 /// `_store_force_index` then `genop_guard_guard_not_forced`.
-fn compile_may_force(helper: extern "C" fn(i64)) -> (DynasmBackend, JitCellToken) {
+fn compile_may_force(
+    helper: extern "C" fn(i64),
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -739,12 +765,12 @@ fn compile_may_force(helper: extern "C" fn(i64)) -> (DynasmBackend, JitCellToken
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile CALL_MAY_FORCE: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 fn run_may_force(helper: extern "C" fn(i64)) -> (bool, i64, Option<i64>) {
     FORCE_SEEN.with(|cell| cell.set(None));
-    let (backend, token) = compile_may_force(helper);
+    let (backend, token, _arena) = compile_may_force(helper);
     FORCE_BACKEND.with(|cell| cell.set(&backend as *const DynasmBackend));
     let _clear = ClearForceBackend;
     let frame = backend.execute_token(&token, &[Value::Int(42)]);
@@ -780,6 +806,8 @@ fn guard_not_forced_2_constant_failarg_is_hole() {
     // None → 0xFFFF, and `get_int_value` of that hole is 0. Failargs must
     // not contain Const (`compute_vars_longevity`). The live fail arg is
     // still the spilled input, readable after `force`.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -852,7 +880,9 @@ extern "C" fn cond_call_quiet() {}
 fn compile_cond_call_no_exception(
     predicate: i64,
     func: extern "C" fn(),
-) -> (DynasmBackend, JitCellToken) {
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
@@ -876,7 +906,7 @@ fn compile_cond_call_no_exception(
     backend
         .compile_loop(&[], &ops, &token)
         .unwrap_or_else(|err| panic!("compile COND_CALL + GUARD_NO_EXCEPTION: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 #[test]
@@ -890,7 +920,7 @@ fn cond_call_guard_no_exception_checks_the_call_path() {
     let _clear = ClearExc;
     majit_backend_dynasm::jit_exc_clear();
 
-    let (backend, token) = compile_cond_call_no_exception(0, cond_call_raise);
+    let (backend, token, _arena) = compile_cond_call_no_exception(0, cond_call_raise);
     majit_backend_dynasm::jit_exc_raise(EXC_OBJ.as_ptr() as i64);
     let frame = backend.execute_token(&token, &[]);
     assert!(
@@ -903,7 +933,7 @@ fn cond_call_guard_no_exception_checks_the_call_path() {
     );
     majit_backend_dynasm::jit_exc_clear();
 
-    let (backend, token) = compile_cond_call_no_exception(1, cond_call_raise);
+    let (backend, token, _arena) = compile_cond_call_no_exception(1, cond_call_raise);
     let frame = backend.execute_token(&token, &[]);
     assert!(
         !backend.get_latest_descr(&frame).is_finish(),
@@ -916,7 +946,7 @@ fn cond_call_guard_no_exception_checks_the_call_path() {
     assert!(!majit_backend_dynasm::jit_exc_is_pending());
     majit_backend_dynasm::jit_exc_clear();
 
-    let (backend, token) = compile_cond_call_no_exception(1, cond_call_quiet);
+    let (backend, token, _arena) = compile_cond_call_no_exception(1, cond_call_quiet);
     let frame = backend.execute_token(&token, &[]);
     assert!(
         backend.get_latest_descr(&frame).is_finish(),
@@ -990,7 +1020,9 @@ extern "C" fn cond_call_value_r_take() -> i64 {
     0x5A5A_5A5A_5A5A_5A5A_u64 as i64
 }
 
-fn compile_fused_cond_call(func: i64) -> (DynasmBackend, JitCellToken) {
+fn compile_fused_cond_call(func: i64) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -1005,20 +1037,22 @@ fn compile_fused_cond_call(func: i64) -> (DynasmBackend, JitCellToken) {
     let ops = vec![
         OpRc::new(cmp),
         OpRc::new(call),
-        OpRc::new(finish_of(i0, Type::Int, 2)),
+        OpRc::new(finish_of(i0, Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile fused COND_CALL: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 fn compile_unfused_cond_call(
     predicate: i64,
     func: i64,
     finish_float: bool,
-) -> (DynasmBackend, JitCellToken) {
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
@@ -1033,19 +1067,25 @@ fn compile_unfused_cond_call(
     );
     call.pos().set(OpRef::void_op(0));
     let finish = if finish_float {
-        finish_of(f0, Type::Float, 2)
+        finish_of(f0, Type::Float, 2, &arena)
     } else {
-        finish_of(i0, Type::Int, 2)
+        finish_of(i0, Type::Int, 2, &arena)
     };
     let ops = vec![OpRc::new(call), OpRc::new(finish)];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile unfused COND_CALL: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
-fn compile_cond_call_value(opcode: OpCode, func: i64, ty: Type) -> (DynasmBackend, JitCellToken) {
+fn compile_cond_call_value(
+    opcode: OpCode,
+    func: i64,
+    ty: Type,
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(ty, 0)];
@@ -1058,12 +1098,12 @@ fn compile_cond_call_value(opcode: OpCode, func: i64, ty: Type) -> (DynasmBacken
     let call = Op::new(opcode, &[rb(input), rb(OpRef::const_int(func))]);
     call.pos().set(result);
     call.setdescr(call_descr(vec![], ty, true, 8));
-    let ops = vec![OpRc::new(call), OpRc::new(finish_of(result, ty, 2))];
+    let ops = vec![OpRc::new(call), OpRc::new(finish_of(result, ty, 2, &arena))];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile {opcode:?}: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 #[test]
@@ -1073,14 +1113,14 @@ fn cond_call_fused_compare_calls_only_when_true() {
     // and the input survives the callee's clobber.
     let func = cond_call_fused_hit as *const () as usize as i64;
     FUSED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_fused_cond_call(func);
+    let (backend, token, _arena) = compile_fused_cond_call(func);
     let frame = backend.execute_token(&token, &[Value::Int(0)]);
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_eq!(backend.get_int_value(&frame, 0), 0);
     assert_eq!(FUSED_HITS.load(Ordering::SeqCst), 0);
 
     FUSED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_fused_cond_call(func);
+    let (backend, token, _arena) = compile_fused_cond_call(func);
     let frame = backend.execute_token(&token, &[Value::Int(1)]);
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_eq!(backend.get_int_value(&frame, 0), 1);
@@ -1097,21 +1137,21 @@ fn cond_call_unfused_preserves_a_live_value() {
     let live_float = -2.5f64;
 
     UNFUSED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_unfused_cond_call(0, func, false);
+    let (backend, token, _arena) = compile_unfused_cond_call(0, func, false);
     let frame = backend.execute_token(&token, &[Value::Int(live_int), Value::Float(live_float)]);
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_eq!(backend.get_int_value(&frame, 0), live_int);
     assert_eq!(UNFUSED_HITS.load(Ordering::SeqCst), 0);
 
     UNFUSED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_unfused_cond_call(1, func, false);
+    let (backend, token, _arena) = compile_unfused_cond_call(1, func, false);
     let frame = backend.execute_token(&token, &[Value::Int(live_int), Value::Float(live_float)]);
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_eq!(backend.get_int_value(&frame, 0), live_int);
     assert_eq!(UNFUSED_HITS.load(Ordering::SeqCst), 1);
 
     UNFUSED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_unfused_cond_call(0, func, true);
+    let (backend, token, _arena) = compile_unfused_cond_call(0, func, true);
     let frame = backend.execute_token(&token, &[Value::Int(live_int), Value::Float(live_float)]);
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_float_bits(
@@ -1122,7 +1162,7 @@ fn cond_call_unfused_preserves_a_live_value() {
     assert_eq!(UNFUSED_HITS.load(Ordering::SeqCst), 0);
 
     UNFUSED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_unfused_cond_call(1, func, true);
+    let (backend, token, _arena) = compile_unfused_cond_call(1, func, true);
     let frame = backend.execute_token(&token, &[Value::Int(live_int), Value::Float(live_float)]);
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_float_bits(
@@ -1138,7 +1178,7 @@ fn cond_call_value_nonzero_skips_the_call() {
     // `cond_call` tests `resloc` and takes the slow path on `CC_E`.
     let live_int = 0x1111_2222_3333_4444i64;
     VALUE_I_SKIP_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_cond_call_value(
+    let (backend, token, _arena) = compile_cond_call_value(
         OpCode::CondCallValueI,
         cond_call_value_i_skip as *const () as usize as i64,
         Type::Int,
@@ -1150,7 +1190,7 @@ fn cond_call_value_nonzero_skips_the_call() {
 
     let live_ref = GcRef(0x1234);
     VALUE_R_SKIP_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_cond_call_value(
+    let (backend, token, _arena) = compile_cond_call_value(
         OpCode::CondCallValueR,
         cond_call_value_r_skip as *const () as usize as i64,
         Type::Ref,
@@ -1165,7 +1205,7 @@ fn cond_call_value_nonzero_skips_the_call() {
 fn cond_call_value_zero_writes_the_helper_result() {
     let helper_bits = 0x5A5A_5A5A_5A5A_5A5A_u64 as i64;
     VALUE_I_TAKE_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_cond_call_value(
+    let (backend, token, _arena) = compile_cond_call_value(
         OpCode::CondCallValueI,
         cond_call_value_i_take as *const () as usize as i64,
         Type::Int,
@@ -1176,7 +1216,7 @@ fn cond_call_value_zero_writes_the_helper_result() {
     assert_eq!(VALUE_I_TAKE_HITS.load(Ordering::SeqCst), 1);
 
     VALUE_R_TAKE_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_cond_call_value(
+    let (backend, token, _arena) = compile_cond_call_value(
         OpCode::CondCallValueR,
         cond_call_value_r_take as *const () as usize as i64,
         Type::Ref,
@@ -1199,7 +1239,16 @@ clobber_hits!(cond_call_callee_saved_hit, CALLEE_SAVED_HITS);
 /// One `INT_ADD` whose result is the only value live across `COND_CALL`.
 /// No float op, so `xrm.reg_bindings` is empty. The result is the first
 /// GPR allocation, which is in `save_around_call_regs`.
-fn compile_caller_saved_cond_call(func: i64) -> (DynasmBackend, JitCellToken, usize) {
+fn compile_caller_saved_cond_call(
+    func: i64,
+) -> (
+    DynasmBackend,
+    JitCellToken,
+    usize,
+    std::rc::Rc<CompileArena>,
+) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -1214,13 +1263,13 @@ fn compile_caller_saved_cond_call(func: i64) -> (DynasmBackend, JitCellToken, us
     let ops = vec![
         OpRc::new(add),
         OpRc::new(call),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     let info = backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile caller-saved COND_CALL: {err:?}"));
-    (backend, token, info.code_size)
+    (backend, token, info.code_size, arena)
 }
 
 #[test]
@@ -1230,7 +1279,7 @@ fn cond_call_only_caller_saved_lives_survive() {
     // `cond_call_slowpath[1]` (`callee_only`, no floats).
     let func = cond_call_caller_saved_hit as *const () as usize as i64;
     CALLER_SAVED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token, code_size) = compile_caller_saved_cond_call(func);
+    let (backend, token, code_size, _arena) = compile_caller_saved_cond_call(func);
     assert_eq!(
         cond_call_slowpath_index(loop_code(&token, code_size), func as u64),
         1
@@ -1241,7 +1290,16 @@ fn cond_call_only_caller_saved_lives_survive() {
     assert_eq!(CALLER_SAVED_HITS.load(Ordering::SeqCst), 1);
 }
 
-fn compile_callee_saved_cond_call(func: i64) -> (DynasmBackend, JitCellToken, usize) {
+fn compile_callee_saved_cond_call(
+    func: i64,
+) -> (
+    DynasmBackend,
+    JitCellToken,
+    usize,
+    std::rc::Rc<CompileArena>,
+) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -1283,7 +1341,7 @@ fn compile_callee_saved_cond_call(func: i64) -> (DynasmBackend, JitCellToken, us
     let info = backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile callee-saved COND_CALL: {err:?}"));
-    (backend, token, info.code_size)
+    (backend, token, info.code_size, arena)
 }
 
 #[test]
@@ -1294,7 +1352,7 @@ fn cond_call_live_callee_saved_survives() {
     // naked callee xors `ebx`/`esi`/`edi`/`r12`/`r14`/`r15`.
     let func = cond_call_callee_saved_hit as *const () as usize as i64;
     CALLEE_SAVED_HITS.store(0, Ordering::SeqCst);
-    let (backend, token, code_size) = compile_callee_saved_cond_call(func);
+    let (backend, token, code_size, _arena) = compile_callee_saved_cond_call(func);
     assert_eq!(
         cond_call_slowpath_index(loop_code(&token, code_size), func as u64),
         0
@@ -1367,7 +1425,8 @@ impl ExtraCells {
     }
 }
 
-fn live_add_ops(base: OpRef) -> (Vec<Op>, Vec<Operand>) {
+fn live_add_ops(base: OpRef, arena: &CompileArena) -> (Vec<Op>, Vec<Operand>) {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let mut ops = Vec::new();
     let mut live = Vec::new();
     for n in 1..=LIVE_ADD_COUNT {
@@ -1382,8 +1441,8 @@ fn live_add_ops(base: OpRef) -> (Vec<Op>, Vec<Operand>) {
     (ops, live)
 }
 
-fn extra_operands() -> [Operand; 3] {
-    EXTRA_ADD_NS.map(|n| rb(OpRef::int_op(n)))
+fn extra_operands(arena: &CompileArena) -> [Operand; 3] {
+    EXTRA_ADD_NS.map(|n| bound_operand_from_opref(OpRef::int_op(n), arena))
 }
 
 fn extra_expected(base: i64) -> [i64; 3] {
@@ -1395,7 +1454,9 @@ fn failing_guard_with_lives(
     types: Vec<Type>,
     pos_eq: u32,
     pos_guard: u32,
+    arena: &CompileArena,
 ) -> [Op; 2] {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let eq = Op::new(
         OpCode::IntEq,
         &[rb(OpRef::int_op(1)), rb(OpRef::const_int(0))],
@@ -1545,13 +1606,18 @@ extern "C" fn cond_call_value_extra_clobber() {
 
 clobber_hits!(cond_call_eax_live_hit, EAX_LIVE_HITS);
 
-fn compile_cond_call_three_extras(predicate: i64, func: i64) -> (DynasmBackend, JitCellToken) {
+fn compile_cond_call_three_extras(
+    predicate: i64,
+    func: i64,
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let base = inputargs[0].opref();
-    let (mut ops, lives) = live_add_ops(base);
-    let [e0, e1, e2] = extra_operands();
+    let (mut ops, lives) = live_add_ops(base, &arena);
+    let [e0, e1, e2] = extra_operands(&arena);
     let call = Op::new(
         OpCode::CondCallN,
         &[
@@ -1570,16 +1636,21 @@ fn compile_cond_call_three_extras(predicate: i64, func: i64) -> (DynasmBackend, 
         types,
         LIVE_ADD_COUNT + 1,
         LIVE_ADD_COUNT + 2,
+        &arena,
     ));
     let ops: Vec<OpRc> = ops.into_iter().map(OpRc::new).collect();
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile COND_CALL extras: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
-fn compile_cond_call_value_three_extras(func: i64) -> (DynasmBackend, JitCellToken) {
+fn compile_cond_call_value_three_extras(
+    func: i64,
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
@@ -1588,8 +1659,8 @@ fn compile_cond_call_value_three_extras(func: i64) -> (DynasmBackend, JitCellTok
     ];
     let value = inputargs[0].opref();
     let base = inputargs[1].opref();
-    let (mut ops, mut lives) = live_add_ops(base);
-    let [e0, e1, e2] = extra_operands();
+    let (mut ops, mut lives) = live_add_ops(base, &arena);
+    let [e0, e1, e2] = extra_operands(&arena);
     let result = OpRef::int_op(LIVE_ADD_COUNT + 1);
     let call = Op::new(
         OpCode::CondCallValueI,
@@ -1611,13 +1682,14 @@ fn compile_cond_call_value_three_extras(func: i64) -> (DynasmBackend, JitCellTok
         types,
         LIVE_ADD_COUNT + 2,
         LIVE_ADD_COUNT + 3,
+        &arena,
     ));
     let ops: Vec<OpRc> = ops.into_iter().map(OpRc::new).collect();
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile COND_CALL_VALUE extras: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 #[test]
@@ -1630,14 +1702,14 @@ fn cond_call_three_extras_remap_on_taken_path() {
     let expected = extra_expected(base);
 
     COND_CALL_EXTRAS.reset();
-    let (backend, token) = compile_cond_call_three_extras(0, func);
+    let (backend, token, _arena) = compile_cond_call_three_extras(0, func);
     let frame = backend.execute_token(&token, &[Value::Int(base)]);
     assert!(!backend.get_latest_descr(&frame).is_finish());
     assert_eq!(COND_CALL_EXTRAS.hits(), 0);
     assert_live_adds(&backend, &frame, base, 0);
 
     COND_CALL_EXTRAS.reset();
-    let (backend, token) = compile_cond_call_three_extras(1, func);
+    let (backend, token, _arena) = compile_cond_call_three_extras(1, func);
     let frame = backend.execute_token(&token, &[Value::Int(base)]);
     assert!(!backend.get_latest_descr(&frame).is_finish());
     assert_eq!(COND_CALL_EXTRAS.hits(), 1);
@@ -1655,7 +1727,7 @@ fn cond_call_value_i_three_extras_taken_and_not_taken() {
     let live_value = 0x1111_2222_3333_4444i64;
 
     COND_CALL_VALUE_EXTRAS.reset();
-    let (backend, token) = compile_cond_call_value_three_extras(func);
+    let (backend, token, _arena) = compile_cond_call_value_three_extras(func);
     let frame = backend.execute_token(&token, &[Value::Int(live_value), Value::Int(base)]);
     assert!(!backend.get_latest_descr(&frame).is_finish());
     assert_eq!(COND_CALL_VALUE_EXTRAS.hits(), 0);
@@ -1663,7 +1735,7 @@ fn cond_call_value_i_three_extras_taken_and_not_taken() {
     assert_live_adds(&backend, &frame, base, 1);
 
     COND_CALL_VALUE_EXTRAS.reset();
-    let (backend, token) = compile_cond_call_value_three_extras(func);
+    let (backend, token, _arena) = compile_cond_call_value_three_extras(func);
     let frame = backend.execute_token(&token, &[Value::Int(0), Value::Int(base)]);
     assert!(!backend.get_latest_descr(&frame).is_finish());
     assert_eq!(COND_CALL_VALUE_EXTRAS.hits(), 1);
@@ -1679,7 +1751,11 @@ extern "C" fn eax_live_return() -> i64 {
     0x1111_2222_3333_4444
 }
 
-fn compile_eax_live_across_cond_call(func: i64) -> (DynasmBackend, JitCellToken) {
+fn compile_eax_live_across_cond_call(
+    func: i64,
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
@@ -1698,13 +1774,13 @@ fn compile_eax_live_across_cond_call(func: i64) -> (DynasmBackend, JitCellToken)
     let ops = vec![
         OpRc::new(call),
         OpRc::new(cond),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&[], &ops);
     backend
         .compile_loop(&[], &ops, &token)
         .unwrap_or_else(|err| panic!("compile eax-live COND_CALL: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 #[test]
@@ -1715,7 +1791,7 @@ fn cond_call_taken_restores_live_eax() {
     // the helper (`restore_eax`).
     let func = cond_call_eax_live_hit as *const () as usize as i64;
     EAX_LIVE_HITS.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_eax_live_across_cond_call(func);
+    let (backend, token, _arena) = compile_eax_live_across_cond_call(func);
     let frame = backend.execute_token(&token, &[]);
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_eq!(EAX_LIVE_HITS.load(Ordering::SeqCst), 1);
@@ -1817,7 +1893,11 @@ fn disp_after_modrm(modrm: u8) -> usize {
 /// `INT_ADD`, `FLOAT_NEG`, and the input int stay live as fail-args.
 /// `exc` is `GUARD_NO_EXCEPTION`; otherwise `INT_EQ` / `GUARD_TRUE` fails.
 /// Failargs are not constants (`compute_vars_longevity`).
-fn compile_guard_fail_with_float(exc: bool) -> (DynasmBackend, JitCellToken) {
+fn compile_guard_fail_with_float(
+    exc: bool,
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
@@ -1857,7 +1937,7 @@ fn compile_guard_fail_with_float(exc: bool) -> (DynasmBackend, JitCellToken) {
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile guard failure exc={exc}: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 fn assert_guard_failargs(backend: &DynasmBackend, frame: &majit_backend::DeadFrame) {
@@ -1879,7 +1959,7 @@ fn failure_recovery_reads_failargs_without_an_exception() {
     let _lock = lock_exception_cells();
     let _clear = ClearExc;
     majit_backend_dynasm::jit_exc_clear();
-    let (backend, token) = compile_guard_fail_with_float(false);
+    let (backend, token, _arena) = compile_guard_fail_with_float(false);
     let frame = backend.execute_token(&token, &[Value::Int(7), Value::Float(-2.5)]);
     assert_guard_failargs(&backend, &frame);
     assert_eq!(backend.grab_exc_value(&frame), GcRef(0));
@@ -1896,7 +1976,7 @@ fn failure_recovery_captures_a_pending_exception() {
     let _clear = ClearExc;
     majit_backend_dynasm::jit_exc_clear();
     majit_backend_dynasm::jit_exc_raise(EXC_OBJ.as_ptr() as i64);
-    let (backend, token) = compile_guard_fail_with_float(true);
+    let (backend, token, _arena) = compile_guard_fail_with_float(true);
     let frame = backend.execute_token(&token, &[Value::Int(7), Value::Float(-2.5)]);
     assert_guard_failargs(&backend, &frame);
     assert_eq!(
@@ -1916,7 +1996,8 @@ fn call_descr(arg_types: Vec<Type>, result: Type, signed: bool, size: usize) -> 
     majit_ir::descr::make_call_descr_full(0, arg_types, result, signed, size, no_collect_effect())
 }
 
-fn finish_of(result: OpRef, ty: Type, pos: u32) -> Op {
+fn finish_of(result: OpRef, ty: Type, pos: u32, arena: &CompileArena) -> Op {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let op = Op::new(OpCode::Finish, &[rb(result)]);
     op.pos().set(OpRef::void_op(pos));
     op.set_fail_arg_types(vec![ty]);
@@ -1933,7 +2014,9 @@ fn compile_call(
     result_type: Type,
     signed: bool,
     size: usize,
-) -> (DynasmBackend, JitCellToken) {
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let mut args = vec![rb(OpRef::const_int(func))];
@@ -1943,13 +2026,13 @@ fn compile_call(
     call.setdescr(call_descr(arg_types, result_type, signed, size));
     let ops = vec![
         OpRc::new(call),
-        OpRc::new(finish_of(result, result_type, 2)),
+        OpRc::new(finish_of(result, result_type, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&[], &ops);
     backend
         .compile_loop(&[], &ops, &token)
         .unwrap_or_else(|err| panic!("compile {opcode:?}: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 extern "C" fn ret_i8() -> i8 {
@@ -1985,7 +2068,7 @@ fn call_narrow_results_are_sign_or_zero_extended() {
         (ret_u32 as *const () as usize as i64, false, 4, 0xFFFF_FFFE),
     ];
     for (func, signed, size, expected) in runs {
-        let (backend, token) = compile_call(
+        let (backend, token, _arena) = compile_call(
             OpCode::CallI,
             func,
             &[],
@@ -2014,7 +2097,7 @@ extern "C" fn ref_static() -> *mut u8 {
 #[test]
 fn call_ref_result_is_the_pointer_word() {
     // A pointer-word ref result stays in eax.
-    let (backend, token) = compile_call(
+    let (backend, token, _arena) = compile_call(
         OpCode::CallR,
         ref_static as *const () as usize as i64,
         &[],
@@ -2039,7 +2122,9 @@ extern "C" fn neg_float(x: f64) -> f64 {
 fn call_float_result_is_read_from_xmm0() {
     // `load_result` does not spill xmm0. FINISH reads the register
     // `after_call` bound.
-    let (backend, token) = compile_call(
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let (backend, token, _call_arena) = compile_call(
         OpCode::CallF,
         neg_float as *const () as usize as i64,
         &[rb(OpRef::const_float(1.5))],
@@ -2060,6 +2145,8 @@ extern "C" fn singlefloat_then_double(a: f32, b: f64) -> f64 {
 
 #[test]
 fn call_singlefloat_movd_does_not_clobber_a_double_source() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     // `CallBuilder64.prepare_arguments` remaps the xmm (double) arguments
     // before the singlefloat MOVD32s. Signature `('S', 'f')`: the double is
     // the previous call's result, so it sits in xmm0 and goes to xmm1,
@@ -2101,7 +2188,7 @@ fn call_singlefloat_movd_does_not_clobber_a_double_source() {
     let ops = vec![
         OpRc::new(neg),
         OpRc::new(call),
-        OpRc::new(finish_of(OpRef::float_op(2), Type::Float, 3)),
+        OpRc::new(finish_of(OpRef::float_op(2), Type::Float, 3, &arena)),
     ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
@@ -2153,6 +2240,8 @@ extern "C" fn mixed_stack_args(
 
 #[test]
 fn call_stack_arguments_from_frame_slots_and_constants() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     // 10 doubles and 8 ints: past the argument registers on both ABIs, so
     // `prepare_arguments` hands out `RawEspLoc`s for frame-slot inputargs,
     // `ConstFloatLoc`s and a 64-bit immediate alike. `jump.py _move` stages
@@ -2202,7 +2291,7 @@ fn call_stack_arguments_from_frame_slots_and_constants() {
     call.setdescr(call_descr(types, Type::Int, true, 8));
     let ops = vec![
         OpRc::new(call),
-        OpRc::new(finish_of(OpRef::int_op(10), Type::Int, 11)),
+        OpRc::new(finish_of(OpRef::int_op(10), Type::Int, 11, &arena)),
     ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
@@ -2227,10 +2316,11 @@ fn call_stack_arguments_from_frame_slots_and_constants() {
 }
 
 fn finish_const_float_bits(value: f64, token_id: i64) -> u64 {
+    let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(token_id);
-    let finish = finish_of(OpRef::const_float(value), Type::Float, 0);
+    let finish = finish_of(OpRef::const_float(value), Type::Float, 0, &arena);
     let ops = vec![OpRc::new(finish)];
     let inputargs: Vec<InputArgRc> = vec![];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
@@ -2267,6 +2357,8 @@ fn compile_threadlocalref_get(
     result: OpRef,
     result_type: Type,
 ) -> majit_backend::DeadFrame {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
         opcode,
@@ -2289,7 +2381,7 @@ fn compile_threadlocalref_get(
     ));
     let ops = vec![
         OpRc::new(call),
-        OpRc::new(finish_of(result, result_type, 2)),
+        OpRc::new(finish_of(result, result_type, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&[], &ops);
     backend
@@ -2344,11 +2436,15 @@ impl LoopTokenDescr for AssemblerLoopDescr {
     }
 }
 
-fn compile_identity_loop(backend: &mut DynasmBackend, ty: Type) -> Arc<JitCellToken> {
+fn compile_identity_loop(
+    backend: &mut DynasmBackend,
+    ty: Type,
+    arena: &CompileArena,
+) -> Arc<JitCellToken> {
     let token = Arc::new(JitCellToken::new(next_token_id()));
     let inputargs = vec![InputArg::from_type_rc(ty, 0)];
     let i0 = inputargs[0].opref();
-    let ops = vec![OpRc::new(finish_of(i0, ty, 1))];
+    let ops = vec![OpRc::new(finish_of(i0, ty, 1, arena))];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -2393,13 +2489,15 @@ fn backend_with_call_assembler_layout() -> DynasmBackend {
 
 #[test]
 fn call_assembler_returns_int_and_float_from_the_dead_frame() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     // `call_assembler` / `_call_assembler_load_result`: the fast path
     // loads value index 0. Same backend so the done-descr compare hits.
     // `handle_call_assembler` turns the value argument into the callee
     // frame; the callee is registered on this thread first.
     let mut backend = backend_with_call_assembler_layout();
-    let int_callee = compile_identity_loop(&mut backend, Type::Int);
-    let float_callee = compile_identity_loop(&mut backend, Type::Float);
+    let int_callee = compile_identity_loop(&mut backend, Type::Int, &arena);
+    let float_callee = compile_identity_loop(&mut backend, Type::Float, &arena);
 
     let int_inputs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = int_inputs[0].opref();
@@ -2411,7 +2509,7 @@ fn call_assembler_returns_int_and_float_from_the_dead_frame() {
     }) as DescrRef);
     let int_ops = vec![
         OpRc::new(int_call),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&int_inputs, &int_ops);
     backend
@@ -2431,7 +2529,7 @@ fn call_assembler_returns_int_and_float_from_the_dead_frame() {
     }) as DescrRef);
     let float_ops = vec![
         OpRc::new(float_call),
-        OpRc::new(finish_of(OpRef::float_op(1), Type::Float, 2)),
+        OpRc::new(finish_of(OpRef::float_op(1), Type::Float, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&float_inputs, &float_ops);
     backend
@@ -2472,7 +2570,9 @@ extern "C" fn force_caller_and_return(force_token: i64) -> i64 {
 fn compile_call_assembler_force_callee(
     backend: &mut DynasmBackend,
     helper: extern "C" fn(i64) -> i64,
+    arena: &CompileArena,
 ) -> Arc<JitCellToken> {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let token = Arc::new(JitCellToken::new(next_token_id()));
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
     let token_arg = inputargs[0].opref();
@@ -2484,7 +2584,7 @@ fn compile_call_assembler_force_callee(
     call.setdescr(call_descr(vec![Type::Ref], Type::Int, true, 8));
     let ops = vec![
         OpRc::new(call),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, arena)),
     ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
@@ -2497,7 +2597,9 @@ fn compile_call_assembler_force_callee(
 fn compile_call_assembler_force_caller(
     backend: &mut DynasmBackend,
     callee: &Arc<JitCellToken>,
+    arena: &CompileArena,
 ) -> JitCellToken {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
     let token = JitCellToken::new(next_token_id());
@@ -2517,7 +2619,7 @@ fn compile_call_assembler_force_caller(
         force_token,
         call,
         guard,
-        finish_of(OpRef::int_op(2), Type::Int, 4),
+        finish_of(OpRef::int_op(2), Type::Int, 4, arena),
     ]
     .into_iter()
     .map(OpRc::new)
@@ -2538,11 +2640,14 @@ fn call_assembler_async_force_reads_spilled_failarg() {
     // callee returns, `_call_assembler_load_result` has the result and
     // `GUARD_NOT_FORCED` fails into the recovery stub, which saves it.
     let _lock = lock_exception_cells();
+    let arena = CompileArena::new();
     let mut backend = backend_with_call_assembler_layout();
-    let quiet = compile_call_assembler_force_callee(&mut backend, call_assembler_return_const);
-    let forcing = compile_call_assembler_force_callee(&mut backend, force_caller_and_return);
-    let quiet_caller = compile_call_assembler_force_caller(&mut backend, &quiet);
-    let forcing_caller = compile_call_assembler_force_caller(&mut backend, &forcing);
+    let quiet =
+        compile_call_assembler_force_callee(&mut backend, call_assembler_return_const, &arena);
+    let forcing =
+        compile_call_assembler_force_callee(&mut backend, force_caller_and_return, &arena);
+    let quiet_caller = compile_call_assembler_force_caller(&mut backend, &quiet, &arena);
+    let forcing_caller = compile_call_assembler_force_caller(&mut backend, &forcing, &arena);
 
     let quiet_frame = backend.execute_token(&quiet_caller, &[Value::Int(42)]);
     assert!(backend.get_latest_descr(&quiet_frame).is_finish());
@@ -2607,7 +2712,7 @@ fn errno_save_flags(base: i64) -> i64 {
 }
 
 fn run_errno_swap(flags: i64, new_value: i64) -> i64 {
-    let (backend, token) = compile_release_gil(flags, new_value);
+    let (backend, token, _arena) = compile_release_gil(flags, new_value);
     let frame = backend.execute_token(&token, &[]);
     assert!(
         backend.get_latest_descr(&frame).is_finish(),
@@ -2616,7 +2721,12 @@ fn run_errno_swap(flags: i64, new_value: i64) -> i64 {
     backend.get_int_value(&frame, 0)
 }
 
-fn compile_release_gil(flags: i64, new_value: i64) -> (DynasmBackend, JitCellToken) {
+fn compile_release_gil(
+    flags: i64,
+    new_value: i64,
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
@@ -2631,13 +2741,13 @@ fn compile_release_gil(flags: i64, new_value: i64) -> (DynasmBackend, JitCellTok
     call.setdescr(call_descr(vec![Type::Int], Type::Int, true, 8));
     let ops = vec![
         OpRc::new(call),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&[], &ops);
     backend
         .compile_loop(&[], &ops, &token)
         .unwrap_or_else(|err| panic!("compile CALL_RELEASE_GIL: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 #[test]
@@ -2671,6 +2781,8 @@ fn call_release_gil_saves_last_error() {
     // `read_real_errno` with `RFFI_SAVE_LASTERROR`: after
     // `restore_stack_pointer`, `GetLastError` runs below a fresh shadow
     // area and rax survives around it.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
@@ -2687,7 +2799,7 @@ fn call_release_gil_saves_last_error() {
     call.setdescr(call_descr(vec![Type::Int], Type::Int, true, 8));
     let ops = vec![
         OpRc::new(call),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&[], &ops);
     backend
@@ -2712,6 +2824,8 @@ fn call_release_gil_saves_last_error_float_result() {
     // `CallBuilder64.save_result_value` for a FLOAT result is one
     // `MOVSD [rsp], xmm0` (and `restore_result_value` the reverse) around
     // `GetLastError`; rax is not saved.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
@@ -2728,7 +2842,7 @@ fn call_release_gil_saves_last_error_float_result() {
     call.setdescr(call_descr(vec![Type::Int], Type::Float, false, 8));
     let ops = vec![
         OpRc::new(call),
-        OpRc::new(finish_of(OpRef::float_op(1), Type::Float, 2)),
+        OpRc::new(finish_of(OpRef::float_op(1), Type::Float, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&[], &ops);
     backend
@@ -2748,8 +2862,12 @@ fn call_release_gil_saves_last_error_float_result() {
     assert_eq!(majit_rlib::rwin32::GetLastError_saved(), 77);
 }
 
-fn op_at(opcode: OpCode, args: &[OpRef], pos: OpRef) -> Op {
-    let operands: Vec<_> = args.iter().copied().map(rb).collect();
+fn op_at(opcode: OpCode, args: &[OpRef], pos: OpRef, arena: &CompileArena) -> Op {
+    let operands: Vec<_> = args
+        .iter()
+        .copied()
+        .map(|r| bound_operand_from_opref(r, arena))
+        .collect();
     let op = Op::new(opcode, &operands);
     op.pos().set(pos);
     op
@@ -2888,6 +3006,7 @@ fn write_barrier_flag_clear_falls_through() {
         hdr.set_flag(GcFlags::GCFLAG_NO_HEAP_PTRS);
     }
     let mut backend = wb_backend(gc);
+    let arena = CompileArena::new();
 
     let base = OpRef::input_arg_ref(0);
     let value = OpRef::input_arg_ref(1);
@@ -2897,14 +3016,16 @@ fn write_barrier_flag_clear_falls_through() {
             OpCode::GcStore,
             &[base, OpRef::const_int(0), value, OpRef::const_int(8)],
             OpRef::void_op(1),
+            &arena,
         ),
-        op_at(OpCode::CondCallGcWb, &[base], OpRef::void_op(2)),
+        op_at(OpCode::CondCallGcWb, &[base], OpRef::void_op(2), &arena),
         op_at(
             OpCode::GcLoadR,
             &[base, OpRef::const_int(0), OpRef::const_int(8)],
             loaded,
+            &arena,
         ),
-        finish_of(loaded, Type::Ref, 4),
+        finish_of(loaded, Type::Ref, 4, &arena),
     ];
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
@@ -2946,6 +3067,7 @@ fn write_barrier_flag_set_calls_helper() {
         hdr.set_flag(GcFlags::GCFLAG_NO_HEAP_PTRS);
     }
     let mut backend = wb_backend(gc);
+    let arena = CompileArena::new();
 
     let base = OpRef::input_arg_ref(0);
     let value = OpRef::input_arg_ref(1);
@@ -2955,14 +3077,16 @@ fn write_barrier_flag_set_calls_helper() {
             OpCode::GcStore,
             &[base, OpRef::const_int(0), value, OpRef::const_int(8)],
             OpRef::void_op(1),
+            &arena,
         ),
-        op_at(OpCode::CondCallGcWb, &[base], OpRef::void_op(2)),
+        op_at(OpCode::CondCallGcWb, &[base], OpRef::void_op(2), &arena),
         op_at(
             OpCode::GcLoadR,
             &[base, OpRef::const_int(0), OpRef::const_int(8)],
             loaded,
+            &arena,
         ),
-        finish_of(loaded, Type::Ref, 4),
+        finish_of(loaded, Type::Ref, 4, &arena),
     ];
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
@@ -3029,6 +3153,7 @@ fn write_barrier_cards_set_marks_one_bit() {
         }
     }
     let mut backend = wb_backend(gc);
+    let arena = CompileArena::new();
 
     let index: i64 = 1152;
     let base = OpRef::input_arg_ref(0);
@@ -3043,18 +3168,21 @@ fn write_barrier_cards_set_marks_one_bit() {
             OpCode::GcStoreIndexed,
             &[base, index_ref, value, scale, item_ofs, size],
             OpRef::void_op(1),
+            &arena,
         ),
         op_at(
             OpCode::CondCallGcWbArray,
             &[base, index_ref],
             OpRef::void_op(2),
+            &arena,
         ),
         op_at(
             OpCode::GcLoadIndexedR,
             &[base, index_ref, scale, item_ofs, size],
             loaded,
+            &arena,
         ),
-        finish_of(loaded, Type::Ref, 5),
+        finish_of(loaded, Type::Ref, 5, &arena),
     ];
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
@@ -3093,14 +3221,19 @@ fn write_barrier_cards_set_marks_one_bit() {
 /// `genop_discard_check_memory_error`: `TEST reg, reg` plus a not-taken
 /// `jz` (`Conditions['Z']`) to the in-buffer trampoline. A null value
 /// reaches `propagate_exception_path`; a non-null value falls through.
-fn compile_check_memory_error() -> (DynasmBackend, JitCellToken) {
+fn compile_check_memory_error() -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
     let check = Op::new(OpCode::CheckMemoryError, &[rb(i0)]);
     check.pos().set(OpRef::void_op(1));
-    let ops = vec![OpRc::new(check), OpRc::new(finish_of(i0, Type::Int, 2))];
+    let ops = vec![
+        OpRc::new(check),
+        OpRc::new(finish_of(i0, Type::Int, 2, &arena)),
+    ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -3112,7 +3245,7 @@ fn compile_check_memory_error() -> (DynasmBackend, JitCellToken) {
         jnz, 0,
         "CHECK_MEMORY_ERROR must not jnz over an inlined body"
     );
-    (backend, token)
+    (backend, token, arena)
 }
 
 fn count_test_rr_jcc(code: &[u8]) -> (usize, usize) {
@@ -3174,7 +3307,7 @@ fn shadow_top() -> usize {
 
 #[test]
 fn check_memory_error_nonzero_falls_through() {
-    let (backend, token) = compile_check_memory_error();
+    let (backend, token, _arena) = compile_check_memory_error();
     let top = shadow_top();
     let frame = backend.execute_token(&token, &[Value::Int(7)]);
     assert!(backend.get_latest_descr(&frame).is_finish());
@@ -3184,7 +3317,7 @@ fn check_memory_error_nonzero_falls_through() {
 
 #[test]
 fn check_memory_error_null_propagates() {
-    let (backend, token) = compile_check_memory_error();
+    let (backend, token, _arena) = compile_check_memory_error();
     // `generate_propagate_error_64` clears the process-wide exception cells.
     let _lock = lock_exception_cells();
     let top = shadow_top();
@@ -3247,7 +3380,8 @@ extern "C" fn snapshot_shadow_frame() -> i64 {
     0
 }
 
-fn live_int_adds(i0: OpRef, count: u32) -> (Vec<Op>, Vec<Operand>) {
+fn live_int_adds(i0: OpRef, count: u32, arena: &CompileArena) -> (Vec<Op>, Vec<Operand>) {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let mut ops = Vec::with_capacity(count as usize);
     let mut finished = vec![rb(i0)];
     for n in 0..count {
@@ -3347,7 +3481,16 @@ fn unique_bytes(code: &[u8], needle: &[u8]) -> usize {
 
 /// Loop finish always lists `i0` first, then `live_across` int adds, so
 /// those adds stay live across the failing guard and widen the loop frame.
-fn compile_guarded_loop(live_across: u32) -> (DynasmBackend, JitCellToken, Vec<InputArgRc>) {
+fn compile_guarded_loop(
+    live_across: u32,
+) -> (
+    DynasmBackend,
+    JitCellToken,
+    Vec<InputArgRc>,
+    std::rc::Rc<CompileArena>,
+) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -3368,7 +3511,7 @@ fn compile_guarded_loop(live_across: u32) -> (DynasmBackend, JitCellToken, Vec<I
     guard.setfailargs(vec![rb(i0)].into());
     let label = Op::new(OpCode::Label, &[rb(i0)]);
     label.pos().set(OpRef::void_op(0));
-    let (adds, finished) = live_int_adds(i0, live_across);
+    let (adds, finished) = live_int_adds(i0, live_across, &arena);
     let mut ops = vec![label, call];
     ops.extend(adds);
     ops.push(eq);
@@ -3379,11 +3522,12 @@ fn compile_guarded_loop(live_across: u32) -> (DynasmBackend, JitCellToken, Vec<I
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile guarded loop: {err:?}"));
-    (backend, token, inputargs)
+    (backend, token, inputargs, arena)
 }
 
-fn bridge_with_live_ints(i0: OpRef, count: u32) -> Vec<Op> {
-    let (adds, finished) = live_int_adds(i0, count);
+fn bridge_with_live_ints(i0: OpRef, count: u32, arena: &CompileArena) -> Vec<Op> {
+    let rb = |r| bound_operand_from_opref(r, arena);
+    let (adds, finished) = live_int_adds(i0, count, arena);
     let label = Op::new(OpCode::Label, &[rb(i0)]);
     label.pos().set(OpRef::void_op(0));
     let mut ops = Vec::with_capacity(adds.len() + 2);
@@ -3549,14 +3693,14 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
 
 #[test]
 fn bridge_frame_depth_reallocates_when_short() {
-    let (mut backend, token, inputargs) = compile_guarded_loop(0);
+    let (mut backend, token, inputargs, arena) = compile_guarded_loop(0);
     let (loop_depth, loop_size) = frame_info_words(&token);
     let i0 = inputargs[0].opref();
     let (code, bridge_frame_depth) = attach_bridge(
         &mut backend,
         &token,
         &inputargs,
-        bridge_with_live_ints(i0, BRIDGE_LIVE_INTS),
+        bridge_with_live_ints(i0, BRIDGE_LIVE_INTS, &arena),
     );
     assert_frame_depth_sites(&code, bridge_frame_depth);
     let (bridge_depth, _) = frame_info_words(&token);
@@ -3577,14 +3721,14 @@ fn bridge_frame_depth_reallocates_when_short() {
 
 #[test]
 fn bridge_frame_depth_skips_when_deep() {
-    let (mut backend, token, inputargs) = compile_guarded_loop(BRIDGE_LIVE_INTS);
+    let (mut backend, token, inputargs, arena) = compile_guarded_loop(BRIDGE_LIVE_INTS);
     let (loop_depth, _) = frame_info_words(&token);
     let i0 = inputargs[0].opref();
     let (code, bridge_frame_depth) = attach_bridge(
         &mut backend,
         &token,
         &inputargs,
-        bridge_with_live_ints(i0, 0),
+        bridge_with_live_ints(i0, 0, &arena),
     );
     assert_frame_depth_sites(&code, bridge_frame_depth);
     assert!(
@@ -3810,17 +3954,18 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
 
 #[test]
 fn finish_loop_preserves_callee_saves() {
+    let arena = CompileArena::new();
     let mut backend = fresh_backend();
-    let token = compile_input_finish(&mut backend);
+    let token = compile_input_finish(&mut backend, &arena);
     let (depth, _) = frame_info_words(&token);
     call_finish_preserves_callee_saves(&token, depth as usize, 41);
 }
 
-fn compile_input_finish(backend: &mut DynasmBackend) -> JitCellToken {
+fn compile_input_finish(backend: &mut DynasmBackend, arena: &CompileArena) -> JitCellToken {
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
-    let ops = vec![OpRc::new(finish_of(i0, Type::Int, 1))];
+    let ops = vec![OpRc::new(finish_of(i0, Type::Int, 1, arena))];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -3833,8 +3978,9 @@ fn compile_input_finish(backend: &mut DynasmBackend) -> JitCellToken {
 /// `SUB_ji8(rst, 16)` or `MOV ebx, rst; SUB [ebx], 16`.
 #[test]
 fn shadowstack_header_and_footer_go_through_ebx() {
+    let arena = CompileArena::new();
     let mut backend = fresh_backend();
-    let token = compile_input_finish(&mut backend);
+    let token = compile_input_finish(&mut backend, &arena);
     let code = compiled_bytes(&token);
     let header = [
         &[0x48, 0xC7, 0x03, 0x01, 0x00, 0x00, 0x00][..],
@@ -3887,9 +4033,10 @@ fn stack_check_slowpath_once_per_process() {
     STACK_END.store(0, Ordering::Release);
     STACK_LENGTH.store(usize::MAX, Ordering::Release);
     let _restore = StackProbeGuard;
+    let arena = CompileArena::new();
     let mut backend = fresh_backend();
     if majit_backend_dynasm::stack_check_addresses().is_none() {
-        let token = compile_input_finish(&mut backend);
+        let token = compile_input_finish(&mut backend, &arena);
         assert_eq!(
             count_bytes(compiled_bytes(&token), &[0x48, 0x29, 0xE0]),
             0,
@@ -3911,7 +4058,7 @@ fn stack_check_slowpath_once_per_process() {
 
     // Same CPU: the first compile left the helper uncached, so this
     // compile must retry `ensure_stack_check_slowpath`.
-    let token = compile_input_finish(&mut backend);
+    let token = compile_input_finish(&mut backend, &arena);
     assert_stack_probe(compiled_bytes(&token));
     // `_call_header_shadowstack` (`mov [rbx+8], rbp`) precedes the probe.
     assert!(
@@ -3974,8 +4121,9 @@ fn nursery_backend(nursery_size: usize, threshold: usize) -> DynasmBackend {
     wb_backend(gc)
 }
 
-fn finish_ref(obj: OpRef, pos: u32) -> Op {
+fn finish_ref(obj: OpRef, pos: u32, arena: &CompileArena) -> Op {
     // `genop_finish` publishes one result at `jf_frame[0]`.
+    let rb = |r| bound_operand_from_opref(r, arena);
     let op = Op::new(OpCode::Finish, &[rb(obj)]);
     op.pos().set(OpRef::void_op(pos));
     op.set_fail_arg_types(vec![Type::Ref]);
@@ -4008,11 +4156,12 @@ fn finished_ref(backend: &DynasmBackend, frame: &majit_backend::DeadFrame) -> ma
     backend.get_ref_value(frame, 0)
 }
 
-fn store_sum(obj: OpRef, sum: OpRef, pos: u32) -> Op {
+fn store_sum(obj: OpRef, sum: OpRef, pos: u32, arena: &CompileArena) -> Op {
     op_at(
         OpCode::GcStore,
         &[obj, OpRef::const_int(0), sum, OpRef::const_int(8)],
         OpRef::void_op(pos),
+        arena,
     )
 }
 
@@ -4020,16 +4169,22 @@ fn store_sum(obj: OpRef, sum: OpRef, pos: u32) -> Op {
 /// after the bump, so it has to survive the allocation.
 #[test]
 fn call_malloc_nursery_fits_and_keeps_live_int() {
+    let arena = CompileArena::new();
     let mut backend = nursery_backend(1 << 20, 1 << 20);
     let a = OpRef::input_arg_int(0);
     let b = OpRef::input_arg_int(1);
     let sum = OpRef::int_op(2);
     let obj = OpRef::ref_op(3);
     let ops = vec![
-        op_at(OpCode::IntAdd, &[a, b], sum),
-        op_at(OpCode::CallMallocNursery, &[OpRef::const_int(64)], obj),
-        store_sum(obj, sum, 4),
-        finish_ref(obj, 5),
+        op_at(OpCode::IntAdd, &[a, b], sum, &arena),
+        op_at(
+            OpCode::CallMallocNursery,
+            &[OpRef::const_int(64)],
+            obj,
+            &arena,
+        ),
+        store_sum(obj, sum, 4, &arena),
+        finish_ref(obj, 5, &arena),
     ];
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -4082,16 +4237,22 @@ fn call_malloc_nursery_fits_and_keeps_live_int() {
 /// `malloc_slowpath_fixed`; the live sum is stored afterwards.
 #[test]
 fn call_malloc_nursery_overflow_keeps_live_int() {
+    let arena = CompileArena::new();
     let mut backend = nursery_backend(4096, 1 << 20);
     let a = OpRef::input_arg_int(0);
     let b = OpRef::input_arg_int(1);
     let sum = OpRef::int_op(2);
     let obj = OpRef::ref_op(3);
     let ops = vec![
-        op_at(OpCode::IntAdd, &[a, b], sum),
-        op_at(OpCode::CallMallocNursery, &[OpRef::const_int(8192)], obj),
-        store_sum(obj, sum, 4),
-        finish_ref(obj, 5),
+        op_at(OpCode::IntAdd, &[a, b], sum, &arena),
+        op_at(
+            OpCode::CallMallocNursery,
+            &[OpRef::const_int(8192)],
+            obj,
+            &arena,
+        ),
+        store_sum(obj, sum, 4, &arena),
+        finish_ref(obj, 5, &arena),
     ];
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -4120,6 +4281,7 @@ fn call_malloc_nursery_varsize_small_and_large() {
     });
     let array_tid = gc.register_type(majit_gc::TypeInfo::varsize(8, 8, 0, false, Vec::new()));
     let mut backend = wb_backend(gc);
+    let arena = CompileArena::new();
     let a = OpRef::input_arg_int(0);
     let b = OpRef::input_arg_int(1);
     let len = OpRef::input_arg_int(2);
@@ -4129,6 +4291,7 @@ fn call_malloc_nursery_varsize_small_and_large() {
         OpCode::CallMallocNurseryVarsize,
         &[OpRef::const_int(0), OpRef::const_int(8), len],
         obj,
+        &arena,
     );
     alloc.setdescr(Arc::new(majit_ir::descr::SimpleArrayDescr::new(
         0,
@@ -4138,19 +4301,21 @@ fn call_malloc_nursery_varsize_small_and_large() {
         Type::Int,
     )));
     let ops = vec![
-        op_at(OpCode::IntAdd, &[a, b], sum),
+        op_at(OpCode::IntAdd, &[a, b], sum, &arena),
         alloc,
         op_at(
             OpCode::GcStore,
             &[obj, OpRef::const_int(0), len, OpRef::const_int(8)],
             OpRef::void_op(5),
+            &arena,
         ),
         op_at(
             OpCode::GcStore,
             &[obj, OpRef::const_int(8), sum, OpRef::const_int(8)],
             OpRef::void_op(6),
+            &arena,
         ),
-        finish_ref(obj, 7),
+        finish_ref(obj, 7, &arena),
     ];
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -4195,6 +4360,7 @@ fn run_varsize_string_kind(kind: i64, base_size: usize, itemsize: usize, length:
         Vec::new(),
     ));
     let mut backend = wb_backend(gc);
+    let arena = CompileArena::new();
     let len = OpRef::input_arg_int(0);
     let obj = OpRef::ref_op(1);
     let alloc = op_at(
@@ -4205,6 +4371,7 @@ fn run_varsize_string_kind(kind: i64, base_size: usize, itemsize: usize, length:
             len,
         ],
         obj,
+        &arena,
     );
     alloc.setdescr(Arc::new(majit_ir::descr::SimpleArrayDescr::new(
         0,
@@ -4213,7 +4380,7 @@ fn run_varsize_string_kind(kind: i64, base_size: usize, itemsize: usize, length:
         tid,
         Type::Int,
     )));
-    let ops = vec![alloc, finish_ref(obj, 2)];
+    let ops = vec![alloc, finish_ref(obj, 2, &arena)];
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let token = compile_ops(&mut backend, &inputargs, ops);
     let frame = backend.execute_token(&token, &[Value::Int(length)]);
@@ -4243,6 +4410,7 @@ fn run_varsize_from_add(length_lives: bool, len_a: i64, len_b: i64) -> (majit_ir
     });
     let array_tid = gc.register_type(majit_gc::TypeInfo::varsize(8, 8, 0, false, Vec::new()));
     let mut backend = wb_backend(gc);
+    let arena = CompileArena::new();
     let a = OpRef::input_arg_int(0);
     let b = OpRef::input_arg_int(1);
     let n = OpRef::input_arg_int(2);
@@ -4254,6 +4422,7 @@ fn run_varsize_from_add(length_lives: bool, len_a: i64, len_b: i64) -> (majit_ir
         OpCode::CallMallocNurseryVarsize,
         &[OpRef::const_int(0), OpRef::const_int(8), len],
         obj,
+        &arena,
     );
     alloc.setdescr(Arc::new(majit_ir::descr::SimpleArrayDescr::new(
         0,
@@ -4263,17 +4432,17 @@ fn run_varsize_from_add(length_lives: bool, len_a: i64, len_b: i64) -> (majit_ir
         Type::Int,
     )));
     let mut ops = vec![
-        op_at(OpCode::IntAdd, &[a, b], sum),
-        op_at(OpCode::IntAdd, &[n, k], len),
+        op_at(OpCode::IntAdd, &[a, b], sum, &arena),
+        op_at(OpCode::IntAdd, &[n, k], len, &arena),
         alloc,
     ];
     let mut pos = 7u32;
     if length_lives {
-        ops.push(gc_store(obj, 0, len, 8, pos));
+        ops.push(gc_store(obj, 0, len, 8, pos, &arena));
         pos += 1;
     }
-    ops.push(gc_store(obj, 8, sum, 8, pos));
-    ops.push(finish_ref(obj, pos + 1));
+    ops.push(gc_store(obj, 8, sum, 8, pos, &arena));
+    ops.push(finish_ref(obj, pos + 1, &arena));
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -4327,6 +4496,7 @@ fn call_malloc_nursery_varsize_length_dies_and_stays() {
 }
 
 fn run_varsize_frame(nursery_size: usize, alloc_size: i64) -> majit_ir::GcRef {
+    let arena = CompileArena::new();
     let mut backend = nursery_backend(nursery_size, 1 << 20);
     let size = OpRef::input_arg_int(0);
     let a = OpRef::input_arg_int(1);
@@ -4334,10 +4504,10 @@ fn run_varsize_frame(nursery_size: usize, alloc_size: i64) -> majit_ir::GcRef {
     let sum = OpRef::int_op(3);
     let obj = OpRef::ref_op(4);
     let ops = vec![
-        op_at(OpCode::IntAdd, &[a, b], sum),
-        op_at(OpCode::CallMallocNurseryVarsizeFrame, &[size], obj),
-        store_sum(obj, sum, 5),
-        finish_ref(obj, 6),
+        op_at(OpCode::IntAdd, &[a, b], sum, &arena),
+        op_at(OpCode::CallMallocNurseryVarsizeFrame, &[size], obj, &arena),
+        store_sum(obj, sum, 5, &arena),
+        finish_ref(obj, 6, &arena),
     ];
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -4366,7 +4536,8 @@ fn call_malloc_nursery_varsize_frame_fit_and_overflow() {
     assert_eq!(unsafe { *(ptr.0 as *const i64) }, 42);
 }
 
-fn finish_int(value: OpRef, pos: u32) -> Op {
+fn finish_int(value: OpRef, pos: u32, arena: &CompileArena) -> Op {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let op = Op::new(OpCode::Finish, &[rb(value)]);
     op.pos().set(OpRef::void_op(pos));
     op.set_fail_arg_types(vec![Type::Int]);
@@ -4390,11 +4561,12 @@ fn nursery_backend_with_simple(
     (wb_backend(gc), tid)
 }
 
-fn gc_store(base: OpRef, ofs: i64, value: OpRef, size: i64, pos: u32) -> Op {
+fn gc_store(base: OpRef, ofs: i64, value: OpRef, size: i64, pos: u32, arena: &CompileArena) -> Op {
     op_at(
         OpCode::GcStore,
         &[base, OpRef::const_int(ofs), value, OpRef::const_int(size)],
         OpRef::void_op(pos),
+        arena,
     )
 }
 
@@ -4403,24 +4575,32 @@ fn gc_store(base: OpRef, ofs: i64, value: OpRef, size: i64, pos: u32) -> Op {
 /// must hold the updated pointer, with the marker still in the first word.
 #[test]
 fn call_malloc_nursery_slowpath_updates_live_ref() {
+    let arena = CompileArena::new();
     let (mut backend, tid) = nursery_backend_with_simple(4096, 1 << 20, 64);
     let young = OpRef::ref_op(1);
     let ops = vec![
-        op_at(OpCode::CallMallocNursery, &[OpRef::const_int(2048)], young),
+        op_at(
+            OpCode::CallMallocNursery,
+            &[OpRef::const_int(2048)],
+            young,
+            &arena,
+        ),
         gc_store(
             young,
             -(GcHeader::SIZE as i64),
             OpRef::const_int(i64::from(tid)),
             8,
             3,
+            &arena,
         ),
-        gc_store(young, 0, OpRef::const_int(0x5A5A), 8, 4),
+        gc_store(young, 0, OpRef::const_int(0x5A5A), 8, 4, &arena),
         op_at(
             OpCode::CallMallocNursery,
             &[OpRef::const_int(3000)],
             OpRef::ref_op(5),
+            &arena,
         ),
-        finish_ref(young, 6),
+        finish_ref(young, 6, &arena),
     ];
     let token = compile_ops(&mut backend, &[], ops);
     let frame = backend.execute_token(&token, &[]);
@@ -4442,27 +4622,40 @@ fn call_malloc_nursery_slowpath_updates_live_ref() {
 /// until `malloc_cond_varsize_frame` clears the word.
 #[test]
 fn call_malloc_nursery_varsize_frame_fast_path_header_word() {
+    let arena = CompileArena::new();
     let (mut backend, tid) = nursery_backend_with_simple(1 << 20, 1 << 20, 64);
     let size = OpRef::input_arg_int(0);
     let pad = OpRef::ref_op(1);
     let young = OpRef::ref_op(2);
     let hdr = OpRef::int_op(3);
     let ops = vec![
-        op_at(OpCode::CallMallocNursery, &[OpRef::const_int(64)], pad),
+        op_at(
+            OpCode::CallMallocNursery,
+            &[OpRef::const_int(64)],
+            pad,
+            &arena,
+        ),
         gc_store(
             pad,
             56,
             OpRef::const_int(majit_gc::header::FORWARDED_MARKER as i64),
             8,
             4,
+            &arena,
         ),
-        op_at(OpCode::CallMallocNurseryVarsizeFrame, &[size], young),
+        op_at(
+            OpCode::CallMallocNurseryVarsizeFrame,
+            &[size],
+            young,
+            &arena,
+        ),
         gc_store(
             young,
             -(GcHeader::SIZE as i64),
             OpRef::const_int(i64::from(tid)),
             (majit_gc::header::TYPE_ID_BITS / 8) as i64,
             5,
+            &arena,
         ),
         op_at(
             OpCode::GcLoadI,
@@ -4472,8 +4665,9 @@ fn call_malloc_nursery_varsize_frame_fast_path_header_word() {
                 OpRef::const_int(8),
             ],
             hdr,
+            &arena,
         ),
-        finish_int(hdr, 6),
+        finish_int(hdr, 6, &arena),
     ];
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let token = compile_ops(&mut backend, &inputargs, ops);
@@ -4495,29 +4689,42 @@ fn call_malloc_nursery_varsize_frame_fast_path_header_word() {
 /// header word lets the collection promote the object and rewrite it.
 #[test]
 fn call_malloc_nursery_varsize_frame_live_ref_across_recycled_header() {
+    let arena = CompileArena::new();
     let (mut backend, tid) = nursery_backend_with_simple(4096, 1 << 20, 64);
     let size = OpRef::input_arg_int(0);
     let pad = OpRef::ref_op(1);
     let young = OpRef::ref_op(2);
     let header_plant = majit_gc::header::FORWARDED_MARKER as i64;
     let ops = vec![
-        op_at(OpCode::CallMallocNursery, &[OpRef::const_int(64)], pad),
-        gc_store(pad, 56, OpRef::const_int(header_plant), 8, 4),
-        op_at(OpCode::CallMallocNurseryVarsizeFrame, &[size], young),
+        op_at(
+            OpCode::CallMallocNursery,
+            &[OpRef::const_int(64)],
+            pad,
+            &arena,
+        ),
+        gc_store(pad, 56, OpRef::const_int(header_plant), 8, 4, &arena),
+        op_at(
+            OpCode::CallMallocNurseryVarsizeFrame,
+            &[size],
+            young,
+            &arena,
+        ),
         gc_store(
             young,
             -(GcHeader::SIZE as i64),
             OpRef::const_int(i64::from(tid)),
             (majit_gc::header::TYPE_ID_BITS / 8) as i64,
             5,
+            &arena,
         ),
-        gc_store(young, 0, OpRef::const_int(0x5A5A), 8, 6),
+        gc_store(young, 0, OpRef::const_int(0x5A5A), 8, 6, &arena),
         op_at(
             OpCode::CallMallocNursery,
             &[OpRef::const_int(4000)],
             OpRef::ref_op(7),
+            &arena,
         ),
-        finish_ref(young, 8),
+        finish_ref(young, 8, &arena),
     ];
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let token = compile_ops(&mut backend, &inputargs, ops);
@@ -4558,6 +4765,8 @@ fn run_zero_array(nbytes: i64, start: i64, start_in_reg: bool) {
 /// base down and an immediate start up by the same amount, so the stores
 /// land on the same bytes through a larger displacement.
 fn run_zero_array_at(nbytes: i64, start: i64, start_in_reg: bool, base_const: bool, bias: i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let prefix = ZERO_ARRAY_BASEOFS + start as usize;
     let total = prefix + nbytes as usize + 8;
     let mut buf = vec![0xAAu8; total];
@@ -4669,6 +4878,8 @@ fn run_zero_array_variable_length(
         Type::Int,
     ));
     let length = if len_itemsize == 1 { items * 8 } else { items };
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
@@ -4704,7 +4915,7 @@ fn run_zero_array_variable_length(
     } else {
         x
     };
-    ops.push(OpRc::new(finish_of(result, Type::Int, 6)));
+    ops.push(OpRc::new(finish_of(result, Type::Int, 6, &arena)));
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -4849,7 +5060,7 @@ extern "C" fn call_align_float_real(a: f64, b: f64) -> i64 {
 
 fn run_aligned_call(func: i64, args: &[Operand], types: Vec<Type>) {
     CALL_ENTRY_RSP.store(0, Ordering::SeqCst);
-    let (backend, token) = compile_call(
+    let (backend, token, _arena) = compile_call(
         OpCode::CallI,
         func,
         args,
@@ -4869,26 +5080,30 @@ fn run_aligned_call(func: i64, args: &[Operand], types: Vec<Type>) {
     assert_call_entry_aligned();
 }
 
-fn int_args(n: i64) -> (Vec<Operand>, Vec<Type>) {
-    let args = (1..=n).map(|i| rb(OpRef::const_int(i))).collect();
+fn int_args(n: i64, arena: &CompileArena) -> (Vec<Operand>, Vec<Type>) {
+    let args = (1..=n)
+        .map(|i| bound_operand_from_opref(OpRef::const_int(i), arena))
+        .collect();
     (args, vec![Type::Int; n as usize])
 }
 
 #[test]
 fn call_subtract_esp_aligned_passes_args() {
-    let (args, types) = int_args(0);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let (args, types) = int_args(0, &arena);
     run_aligned_call(call_align_0 as *const () as usize as i64, &args, types);
-    let (args, types) = int_args(4);
+    let (args, types) = int_args(4, &arena);
     run_aligned_call(call_align_4 as *const () as usize as i64, &args, types);
-    let (args, types) = int_args(6);
+    let (args, types) = int_args(6, &arena);
     run_aligned_call(call_align_6 as *const () as usize as i64, &args, types);
-    let (args, types) = int_args(7);
+    let (args, types) = int_args(7, &arena);
     run_aligned_call(call_align_7 as *const () as usize as i64, &args, types);
-    let (args, types) = int_args(9);
+    let (args, types) = int_args(9, &arena);
     run_aligned_call(call_align_9 as *const () as usize as i64, &args, types);
     // 19 ints: SysV puts 13 words on the stack, Win64's `on_stack` is 19.
     // Both exceed `PASS_ON_MY_FRAME`, so the call subtracts.
-    let (args, types) = int_args(19);
+    let (args, types) = int_args(19, &arena);
     run_aligned_call(call_align_19 as *const () as usize as i64, &args, types);
     run_aligned_call(
         call_align_float as *const () as usize as i64,
@@ -4898,6 +5113,8 @@ fn call_subtract_esp_aligned_passes_args() {
 }
 
 fn compile_add_regs(lhs: i64, rhs: i64) -> i64 {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
@@ -4911,7 +5128,7 @@ fn compile_add_regs(lhs: i64, rhs: i64) -> i64 {
     add.pos().set(OpRef::int_op(1));
     let ops = vec![
         OpRc::new(add),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
@@ -4927,6 +5144,8 @@ fn compile_add_regs(lhs: i64, rhs: i64) -> i64 {
 /// A failing guard publishes both; `genop_finish` only stores its first arg.
 /// Returns `(sum, lhs)`.
 fn compile_add_fresh(imm: i64, input: i64) -> (i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -4945,7 +5164,7 @@ fn compile_add_fresh(imm: i64, input: i64) -> (i64, i64) {
         OpRc::new(add),
         OpRc::new(eq),
         OpRc::new(guard),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 4)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 4, &arena)),
     ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
@@ -5041,12 +5260,14 @@ fn write_barrier_immediate_base_checks_the_flag_byte() {
             }
         }
         let mut backend = wb_backend(gc);
+        let arena = CompileArena::new();
         let addr = old.0 as i64;
         let ops = vec![
             op_at(
                 OpCode::CondCallGcWb,
                 &[OpRef::const_int(addr)],
                 OpRef::void_op(1),
+                &arena,
             ),
             finish(2),
         ];
@@ -5078,13 +5299,19 @@ fn write_barrier_immediate_base_checks_the_flag_byte() {
 /// word still classifies the exit.
 #[test]
 fn finish_returns_ref_and_float() {
+    let arena = CompileArena::new();
     let mut gc = MiniMarkGC::new();
     let tid = gc.register_type(majit_gc::TypeInfo::object(16));
     let obj = gc.alloc_with_type(tid, 16);
     let mut backend = wb_backend(gc);
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
-    let ops = vec![OpRc::new(finish_of(inputargs[0].opref(), Type::Ref, 1))];
+    let ops = vec![OpRc::new(finish_of(
+        inputargs[0].opref(),
+        Type::Ref,
+        1,
+        &arena,
+    ))];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -5096,7 +5323,12 @@ fn finish_returns_ref_and_float() {
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
-    let ops = vec![OpRc::new(finish_of(inputargs[0].opref(), Type::Float, 1))];
+    let ops = vec![OpRc::new(finish_of(
+        inputargs[0].opref(),
+        Type::Float,
+        1,
+        &arena,
+    ))];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -5111,6 +5343,8 @@ fn finish_returns_ref_and_float() {
 /// and `check_unrelocated_jump_target` fails the compile.
 #[test]
 fn jump_to_another_loop_target_token() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let unresolved = make_loop_target_descr(next_token_id() as u64, false);
     let jump = Op::new(OpCode::Jump, &[]);
@@ -5135,7 +5369,10 @@ fn jump_to_another_loop_target_token() {
     let label = Op::new(OpCode::Label, &[rb(i0)]);
     label.pos().set(OpRef::void_op(1));
     label.setdescr(descr.clone());
-    let ops = vec![OpRc::new(label), OpRc::new(finish_of(i0, Type::Int, 2))];
+    let ops = vec![
+        OpRc::new(label),
+        OpRc::new(finish_of(i0, Type::Int, 2, &arena)),
+    ];
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &target)
@@ -5193,6 +5430,7 @@ fn gc_store_indexed_immediate_values_round_trip_memory() {
     let base_ptr = storage.as_mut_ptr();
 
     let mut backend = fresh_backend();
+    let arena = CompileArena::new();
     let base = OpRef::input_arg_ref(0);
     let index = OpRef::input_arg_int(1);
     let mut ops = Vec::new();
@@ -5208,9 +5446,10 @@ fn gc_store_indexed_immediate_values_round_trip_memory() {
                 OpRef::const_int(size),
             ],
             OpRef::void_op(n as u32 + 1),
+            &arena,
         ));
     }
-    ops.push(finish_int(index, slots.len() as u32 + 1));
+    ops.push(finish_int(index, slots.len() as u32 + 1, &arena));
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -5256,6 +5495,7 @@ fn gc_store_indexed_constant_index_stores_registers() {
     let base_ptr = storage.as_mut_ptr();
 
     let mut backend = fresh_backend();
+    let arena = CompileArena::new();
     let base = OpRef::input_arg_ref(0);
     let mut inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
     let mut ops = Vec::new();
@@ -5282,6 +5522,7 @@ fn gc_store_indexed_constant_index_stores_registers() {
                 OpRef::const_int(size),
             ],
             OpRef::void_op(k as u32 + N as u32 + 1),
+            &arena,
         ));
     }
     // Keep every value live across the stores.
@@ -5293,11 +5534,12 @@ fn gc_store_indexed_constant_index_stores_registers() {
             OpCode::IntAdd,
             &[sum, OpRef::input_arg_int(k as u32 + 1)],
             next,
+            &arena,
         ));
         sum = next;
         pos += 1;
     }
-    ops.push(finish_int(sum, pos));
+    ops.push(finish_int(sum, pos, &arena));
     let token = compile_ops(&mut backend, &inputargs, ops);
 
     let values: Vec<i64> = (0..N as i64)
@@ -5360,6 +5602,7 @@ fn gc_load_indexed_constant_index_reads_memory() {
     ];
     for (n, &(index, factor, offset, nsize)) in cases.iter().enumerate() {
         let mut backend = fresh_backend();
+        let arena = CompileArena::new();
         let base = OpRef::input_arg_ref(0);
         let loaded = OpRef::int_op(1);
         let ops = vec![
@@ -5373,8 +5616,9 @@ fn gc_load_indexed_constant_index_reads_memory() {
                     OpRef::const_int(nsize),
                 ],
                 loaded,
+                &arena,
             ),
-            finish_int(loaded, 2),
+            finish_int(loaded, 2, &arena),
         ];
         let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
         let token = compile_ops(&mut backend, &inputargs, ops);
@@ -5409,6 +5653,8 @@ extern "C" fn spilled_guard_nop() {}
 fn spilled_guard_trace(opcode: OpCode, input: i64) -> (bool, i64, Vec<u8>) {
     const LIVE: u32 = 13;
     const GUARDED: u32 = 7;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let base = OpRef::input_arg_int(0);
     let mut ops = Vec::new();
@@ -5418,13 +5664,19 @@ fn spilled_guard_trace(opcode: OpCode, input: i64) -> (bool, i64, Vec<u8>) {
             OpCode::IntAdd,
             &[base, OpRef::const_int(i64::from(n))],
             OpRef::int_op(n),
+            &arena,
         ));
         if n != GUARDED {
             lives.push(rb(OpRef::int_op(n)));
         }
     }
     let func = spilled_guard_nop as *const () as usize as i64;
-    let call = op_at(OpCode::CallN, &[OpRef::const_int(func)], OpRef::void_op(20));
+    let call = op_at(
+        OpCode::CallN,
+        &[OpRef::const_int(func)],
+        OpRef::void_op(20),
+        &arena,
+    );
     call.setdescr(call_descr(vec![], Type::Void, false, 0));
     ops.push(call);
     let guarded = OpRef::int_op(GUARDED);
@@ -5435,7 +5687,7 @@ fn spilled_guard_trace(opcode: OpCode, input: i64) -> (bool, i64, Vec<u8>) {
     guard.set_fail_arg_types(types);
     guard.setfailargs(lives.into());
     ops.push(guard);
-    ops.push(finish_int(guarded, 22));
+    ops.push(finish_int(guarded, 22, &arena));
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let token = compile_ops(&mut backend, &inputargs, ops);
     let code = compiled_bytes(&token).to_vec();
@@ -5489,6 +5741,7 @@ fn gc_load_store_negative_and_large_displacements() {
     let base_ptr = unsafe { storage.as_mut_ptr().add(8) };
 
     let mut backend = fresh_backend();
+    let arena = CompileArena::new();
     let base = OpRef::input_arg_ref(0);
     let mut ops = Vec::new();
     for (n, (&ofs, &value)) in offsets.iter().zip(values.iter()).enumerate() {
@@ -5498,6 +5751,7 @@ fn gc_load_store_negative_and_large_displacements() {
             OpRef::const_int(value),
             8,
             n as u32 + 1,
+            &arena,
         ));
     }
     let loaded = [OpRef::int_op(10), OpRef::int_op(11), OpRef::int_op(12)];
@@ -5506,14 +5760,15 @@ fn gc_load_store_negative_and_large_displacements() {
             OpCode::GcLoadI,
             &[base, OpRef::const_int(ofs), OpRef::const_int(8)],
             dst,
+            &arena,
         ));
         let _ = n;
     }
     let sum = OpRef::int_op(13);
     let total = OpRef::int_op(14);
-    ops.push(op_at(OpCode::IntAdd, &[loaded[0], loaded[1]], sum));
-    ops.push(op_at(OpCode::IntAdd, &[sum, loaded[2]], total));
-    ops.push(finish_int(total, 20));
+    ops.push(op_at(OpCode::IntAdd, &[loaded[0], loaded[1]], sum, &arena));
+    ops.push(op_at(OpCode::IntAdd, &[sum, loaded[2]], total, &arena));
+    ops.push(finish_int(total, 20, &arena));
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
     let token = compile_ops(&mut backend, &inputargs, ops);
     let frame = backend.execute_token(&token, &[Value::Ref(GcRef(base_ptr as usize))]);
@@ -5531,12 +5786,13 @@ fn gc_load_store_negative_and_large_displacements() {
 }
 
 fn singlefloat_bits(input: f64) -> i64 {
+    let arena = CompileArena::new();
     let mut backend = fresh_backend();
     let src = OpRef::input_arg_float(0);
     let bits = OpRef::int_op(1);
     let ops = vec![
-        op_at(OpCode::CastFloatToSinglefloat, &[src], bits),
-        finish_int(bits, 2),
+        op_at(OpCode::CastFloatToSinglefloat, &[src], bits, &arena),
+        finish_int(bits, 2, &arena),
     ];
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
     let token = compile_ops(&mut backend, &inputargs, ops);
@@ -5546,14 +5802,15 @@ fn singlefloat_bits(input: f64) -> i64 {
 }
 
 fn singlefloat_roundtrip(input: f64) -> f64 {
+    let arena = CompileArena::new();
     let mut backend = fresh_backend();
     let src = OpRef::input_arg_float(0);
     let bits = OpRef::int_op(1);
     let back = OpRef::float_op(2);
     let ops = vec![
-        op_at(OpCode::CastFloatToSinglefloat, &[src], bits),
-        op_at(OpCode::CastSinglefloatToFloat, &[bits], back),
-        finish_of(back, Type::Float, 3),
+        op_at(OpCode::CastFloatToSinglefloat, &[src], bits, &arena),
+        op_at(OpCode::CastSinglefloatToFloat, &[bits], back, &arena),
+        finish_of(back, Type::Float, 3, &arena),
     ];
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
     let token = compile_ops(&mut backend, &inputargs, ops);
@@ -5710,8 +5967,10 @@ fn call_assembler_frame_goes_straight_into_arg0() {
     // `handle_call_assembler` leaves the callee frame in ecx. On Win64 that
     // register is `ARGUMENTS_GPR[0]`, so the remap is a self-move and the
     // bytes before the callee call are only the thread-local load.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = backend_with_call_assembler_layout();
-    let int_callee = compile_identity_loop(&mut backend, Type::Int);
+    let int_callee = compile_identity_loop(&mut backend, Type::Int, &arena);
     let int_inputs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = int_inputs[0].opref();
     let int_token = JitCellToken::new(next_token_id());
@@ -5722,7 +5981,7 @@ fn call_assembler_frame_goes_straight_into_arg0() {
     }) as DescrRef);
     let int_ops = vec![
         OpRc::new(int_call),
-        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2)),
+        OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, &arena)),
     ];
     common::rebind_trace_arg_boxes(&int_inputs, &int_ops);
     backend
@@ -5861,7 +6120,9 @@ fn compile_indirect_call(
     release_flags: Option<i64>,
     real_args: &[Operand],
     arg_types: Vec<Type>,
-) -> (DynasmBackend, JitCellToken) {
+) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -5893,12 +6154,12 @@ fn compile_indirect_call(
         ops.push(OpRc::new(add));
     }
     ops.push(OpRc::new(call));
-    ops.push(OpRc::new(finish_of(result, Type::Int, 3)));
+    ops.push(OpRc::new(finish_of(result, Type::Int, 3, &arena)));
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile indirect call: {err:?}"));
-    (backend, token)
+    (backend, token, arena)
 }
 
 #[test]
@@ -5906,7 +6167,9 @@ fn residual_call_register_fnloc_is_call_reg() {
     // No integer arguments: `prepare_arguments` places the fnloc in
     // `ARGUMENTS_GPR[0]` (ecx on Win64). The `IntAdd` result already lives
     // there, so the call is `call rcx` with no `mov rax`.
-    let (backend, token) = compile_indirect_call(true, None, &[], vec![]);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let (backend, token, _call_arena) = compile_indirect_call(true, None, &[], vec![]);
     let frame = backend.execute_token(
         &token,
         &[Value::Int(indirect_const as *const () as usize as i64)],
@@ -5919,7 +6182,7 @@ fn residual_call_register_fnloc_is_call_reg() {
 
     // One integer argument takes `ARGUMENTS_GPR[0]`, so the fnloc moves to
     // `ARGUMENTS_GPR[1]` and the call is that register.
-    let (backend, token) =
+    let (backend, token, _call_arena) =
         compile_indirect_call(true, None, &[rb(OpRef::const_int(42))], vec![Type::Int]);
     let frame = backend.execute_token(
         &token,
@@ -5933,7 +6196,7 @@ fn residual_call_register_fnloc_is_call_reg() {
 
     // Four integer arguments fill the Win64 GPRs, so the fnloc spills to
     // `[rsp+32]`. SysV still has `r8` free (`ARGUMENTS_GPR[4]`).
-    let (backend, token) = compile_indirect_call(
+    let (backend, token, _call_arena) = compile_indirect_call(
         true,
         None,
         &[
@@ -5965,7 +6228,9 @@ fn residual_call_frame_fnloc_moves_into_an_argument_register() {
     // frame slot. `CallBuilderX86.__init__` appends it to the arguments all
     // the same, and `prepare_arguments` moves it into the next free
     // argument register: the call is that register, never `CALL [rbp+ofs]`.
-    let (backend, token) = compile_indirect_call(false, None, &[], vec![]);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let (backend, token, _call_arena) = compile_indirect_call(false, None, &[], vec![]);
     let frame = backend.execute_token(
         &token,
         &[Value::Int(indirect_const as *const () as usize as i64)],
@@ -5982,7 +6247,7 @@ fn residual_call_frame_fnloc_moves_into_an_argument_register() {
         "the frame fnloc must not stay CALL [rbp+ofs]"
     );
 
-    let (backend, token) =
+    let (backend, token, _call_arena) =
         compile_indirect_call(false, None, &[rb(OpRef::const_int(42))], vec![Type::Int]);
     let frame = backend.execute_token(
         &token,
@@ -6000,6 +6265,8 @@ fn residual_call_fnloc_survives_errno_and_lasterror() {
     // `write_real_errno` / `read_real_errno`, including Win64
     // `RFFI_READSAVED_LASTERROR` / `RFFI_SAVE_LASTERROR`. The fnloc is not
     // sitting in rax across that sequence.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let stamp = 100;
     let flags = indirect_errno_flags();
     unsafe {
@@ -6009,7 +6276,7 @@ fn residual_call_fnloc_survives_errno_and_lasterror() {
     #[cfg(target_os = "windows")]
     majit_rlib::rwin32::SetLastError_saved(41);
 
-    let (backend, token) = compile_indirect_call(
+    let (backend, token, _call_arena) = compile_indirect_call(
         true,
         Some(flags),
         &[rb(OpRef::const_int(stamp))],
@@ -6043,7 +6310,7 @@ fn residual_call_fnloc_survives_errno_and_lasterror() {
     majit_rlib::rposix::set_saved_errno(41);
     #[cfg(target_os = "windows")]
     majit_rlib::rwin32::SetLastError_saved(41);
-    let (backend, token) = compile_indirect_call(
+    let (backend, token, _call_arena) = compile_indirect_call(
         false,
         Some(flags),
         &[rb(OpRef::const_int(stamp))],
@@ -6143,7 +6410,7 @@ fn publish_code(page: *mut u8, bytes: &[u8]) {
 }
 
 fn run_immediate_call(func: i64) -> (i64, Vec<u8>) {
-    let (backend, token) = compile_call(
+    let (backend, token, _arena) = compile_call(
         OpCode::CallI,
         func,
         &[],
@@ -6245,6 +6512,8 @@ fn uint_mul_high_with_every_operand_register() {
         .collect();
     for p in 0..N {
         for q in 0..N {
+            let arena = CompileArena::new();
+            let rb = |r| bound_operand_from_opref(r, &arena);
             let mut backend = DynasmBackend::new();
             backend.attach_default_test_descrs();
             let token = JitCellToken::new(next_token_id());
@@ -6316,6 +6585,8 @@ fn uint_mul_high_with_every_operand_register() {
 fn increment_debug_counter_increments_the_word() {
     static COUNTER: AtomicI64 = AtomicI64::new(0);
     let addr = &COUNTER as *const AtomicI64 as i64;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(911);
@@ -6342,6 +6613,8 @@ fn increment_debug_counter_increments_the_word() {
 /// silently dropped.
 #[test]
 fn removed_operation_reaching_the_backend_is_not_implemented() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(912);
@@ -6377,6 +6650,7 @@ fn gc_load_store_take_register_and_wide_offsets() {
     const BIG: i64 = 0x1234_5678_9abc_def0;
     let mut buf = [0i64; 4];
     let base = buf.as_mut_ptr() as usize;
+    let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let inputargs = vec![
@@ -6395,14 +6669,16 @@ fn gc_load_store_take_register_and_wide_offsets() {
             OpCode::GcStore,
             &[obj, ofs, value, OpRef::const_int(8)],
             OpRef::void_op(4),
+            &arena,
         ),
         op_at(
             OpCode::GcLoadI,
             &[shifted, OpRef::const_int(WIDE + 8), OpRef::const_int(8)],
             loaded,
+            &arena,
         ),
-        gc_store(shifted, WIDE + 16, OpRef::const_int(BIG), 8, 6),
-        finish_int(loaded, 7),
+        gc_store(shifted, WIDE + 16, OpRef::const_int(BIG), 8, 6, &arena),
+        finish_int(loaded, 7, &arena),
     ];
     let token = compile_ops(&mut backend, &inputargs, ops);
     let frame = backend.execute_token(

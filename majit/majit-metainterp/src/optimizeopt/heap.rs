@@ -644,7 +644,7 @@ impl ArrayCachedItem {
                 .as_array_descr()
                 .map(|array_descr| OpCode::getarrayitem_for_type(array_descr.item_type()))
                 .unwrap_or(OpCode::GetarrayitemGcI);
-            let idx_b = Operand::const_(majit_ir::Const::Int(self.index));
+            let idx_b = Operand::const_in(majit_ir::Const::Int(self.index), &ctx.arena);
             let op = Op::with_descr(opcode, &[arraybox_box.clone(), idx_b], descr.clone());
             op.pos().set(cached_val);
             sb.add_heap_op(cached_box, op);
@@ -2562,7 +2562,7 @@ impl OptHeapState {
             ctx.emit(op.clone());
             let cmp_pos = ctx.alloc_op_position_typed(OpCode::IntNe.result_type());
             let cmp_arg0 = Operand::from_bound_op(op_rc);
-            let cmp_arg1 = Operand::const_(majit_ir::Const::Int(0));
+            let cmp_arg1 = Operand::const_in(majit_ir::Const::Int(0), &ctx.arena);
             let cmp_op = Op::new(OpCode::IntNe, &[cmp_arg0, cmp_arg1]);
             cmp_op.pos().set(cmp_pos);
             let cmp_rc = OpRc::new_in(&ctx.arena, cmp_op);
@@ -4392,8 +4392,8 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use majit_ir::{
-        CallDescr, Descr, DescrRef, EffectInfo, ExtraEffect, FieldDescr, OopSpecIndex, Op, OpCode,
-        OpRc, OpRef, SizeDescr, Type, bitstring,
+        CallDescr, CompileArena, Descr, DescrRef, EffectInfo, ExtraEffect, FieldDescr,
+        OopSpecIndex, Op, OpCode, OpRc, OpRef, SizeDescr, Type, bitstring,
     };
 
     use crate::optimizeopt::info::PtrInfo;
@@ -4407,10 +4407,10 @@ mod tests {
         rooted_inputarg_operand, rooted_resop_operand, trace_inputargs_from_ops,
     };
 
-    /// oparser-faithful drop-in for `Operand::from_opref(o)` at op-arg /
+    /// oparser-faithful drop-in for a position `OpRef` at op-arg /
     /// fail-arg sites where `o` is a bound-at-runtime `OpRef`. Constants shed
-    /// to `Operand::Const` (no producer), so they keep the bare `from_opref`
-    /// path; `InputArg*` / `{Int,Float,Ref}Op` position-only refs bind to a
+    /// to `Operand::Const` (no producer), so they take `bound_const`;
+    /// `InputArg*` / `{Int,Float,Ref}Op` position-only refs bind to a
     /// rooted synthetic producer (`Operand::InputArg` / `Operand::Op`) so they
     /// never mint the position-only `Operand::Box`. `to_opref()` is identical
     /// to `from_opref(o)` either way, preserving every position-keyed
@@ -4424,10 +4424,12 @@ mod tests {
             OpRef::FloatOp(p) => rooted_resop_operand(Type::Float, p),
             OpRef::RefOp(p) => rooted_resop_operand(Type::Ref, p),
             OpRef::VoidOp(p) => rooted_resop_operand(Type::Void, p),
-            // Const* (shed to Operand::Const), None, TempVar: no producer to
-            // bind — the bare from_opref path does not mint.
-            _ => Operand::from_opref(o),
+            other => panic!("constant OpRef {other:?} needs bound_const(o, arena)"),
         }
+    }
+
+    fn bound_const(o: OpRef, arena: &CompileArena) -> Operand {
+        Operand::from_opref_in(o, arena)
     }
 
     /// Test SizeDescr that pretends to wrap a struct with `is_object()` matching
@@ -5028,8 +5030,8 @@ mod tests {
         let mut ctx = OptContext::new(256);
         let obj = rooted_resop_operand(Type::Ref, 10);
         ctx.set_ptr_info(&obj, PtrInfo::instance(Some(size.clone()), None));
-        let class_a = Operand::from_opref(OpRef::const_ptr(GcRef(0xaaa)));
-        let map_word = Operand::from_opref(OpRef::const_int(0xbbb));
+        let class_a = Operand::from_opref_in(OpRef::const_ptr(GcRef(0xaaa)), &ctx.arena);
+        let map_word = Operand::from_opref_in(OpRef::const_int(0xbbb), &ctx.arena);
         ctx.with_ptr_info_mut(&obj, |info| {
             info.setfield(OptHeap::field_slot_index(&w_class_ref), class_a.clone());
             info.setfield(OptHeap::field_slot_index(&map_ref), map_word.clone());
@@ -5132,17 +5134,11 @@ mod tests {
         let mut ctx = OptContext::new(256);
         let obj = rooted_resop_operand(Type::Ref, 10);
         ctx.set_ptr_info(&obj, PtrInfo::instance(Some(size.clone()), None));
-        let class_b = OpRef::const_ptr(GcRef(0xbbb));
-        let tf = OpRef::const_ptr(GcRef(0xccc));
+        let class_b = Operand::from_opref_in(OpRef::const_ptr(GcRef(0xbbb)), &ctx.arena);
+        let tf = Operand::from_opref_in(OpRef::const_ptr(GcRef(0xccc)), &ctx.arena);
         ctx.with_ptr_info_mut(&obj, |info| {
-            info.setfield(
-                OptHeap::field_slot_index(&w_class_ref),
-                Operand::from_opref(class_b),
-            );
-            info.setfield(
-                OptHeap::field_slot_index(&tracefunc_ref),
-                Operand::from_opref(tf),
-            );
+            info.setfield(OptHeap::field_slot_index(&w_class_ref), class_b.clone());
+            info.setfield(OptHeap::field_slot_index(&tracefunc_ref), tf.clone());
         })
         .unwrap();
         heap.state
@@ -5237,7 +5233,7 @@ mod tests {
         let mut ctx = OptContext::new(256);
         let obj = rooted_resop_operand(Type::Ref, 10);
         ctx.set_ptr_info(&obj, PtrInfo::instance(None, None));
-        let const_code = Operand::from_opref(OpRef::const_ptr(GcRef(0xaaa)));
+        let const_code = Operand::from_opref_in(OpRef::const_ptr(GcRef(0xaaa)), &ctx.arena);
         let replay = Op::with_descr(
             OpCode::GetfieldGcR,
             std::slice::from_ref(&obj),
@@ -5639,7 +5635,7 @@ mod tests {
         let mut ctx = OptContext::with_inputarg_types(4, &[Type::Int]);
         // The receiver is a ConstInt. A SameAs stand-in made constant by
         // position would be a different object from the arg the op carries.
-        let const_base = Operand::const_from_value(majit_ir::Value::Int(1));
+        let const_base = Operand::const_from_value_in(majit_ir::Value::Int(1), &ctx.arena);
 
         let pos1 = ctx.reserve_pos_typed(Type::Int);
         let op = Op::with_descr(OpCode::GetfieldGcI, &[const_base], d);
@@ -5983,7 +5979,8 @@ mod tests {
         let writer = rooted_inputarg_operand(Type::Ref, 200);
         let new_val = rooted_inputarg_operand(Type::Int, 101);
         let cond = rooted_inputarg_operand(Type::Int, 102);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(0));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(0), &arena);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::GetarrayitemGcI,
@@ -6031,12 +6028,13 @@ mod tests {
         // Dropping the p2 store instead loses a write the trace recorded.
         let d_arr = descr(0);
         let d_field = descr(1);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::GetarrayitemGcR,
                 &[
                     rooted_inputarg_operand(Type::Ref, 100),
-                    Operand::const_from_value(majit_ir::Value::Int(7)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(7), &arena),
                 ],
                 d_arr.clone(),
             ),
@@ -6044,7 +6042,7 @@ mod tests {
                 OpCode::GetarrayitemGcR,
                 &[
                     rooted_inputarg_operand(Type::Ref, 100),
-                    Operand::const_from_value(majit_ir::Value::Int(16)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(16), &arena),
                 ],
                 d_arr.clone(),
             ),
@@ -6110,6 +6108,7 @@ mod tests {
     #[test]
     fn test_lazy_set_flushes_before_a_postponed_comparison_not_between_it_and_its_guard() {
         let d = descr(0);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::SetfieldGc,
@@ -6123,7 +6122,7 @@ mod tests {
                 OpCode::IntGt,
                 &[
                     rooted_inputarg_operand(Type::Int, 102),
-                    Operand::const_from_value(majit_ir::Value::Int(10)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(10), &arena),
                 ],
             ),
             Op::new(OpCode::GuardTrue, &[rooted_resop_operand(Type::Int, 1)]),
@@ -6303,6 +6302,7 @@ mod tests {
         let d_value = descr(0);
         let d_head = descr(11);
         let d_size = descr(12);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(OpCode::New, &[], sd.clone()),
             Op::with_descr(
@@ -6330,7 +6330,7 @@ mod tests {
                 OpCode::IntAdd,
                 &[
                     rooted_resop_operand(Type::Int, 3),
-                    Operand::const_from_value(majit_ir::Value::Int(1)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(1), &arena),
                 ],
             ),
             Op::with_descr(
@@ -6376,7 +6376,8 @@ mod tests {
         let d = descr(0);
         let arr = rooted_resop_operand(Type::Int, 100);
         let val = rooted_resop_operand(Type::Int, 101);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(3));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(3), &arena);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::SetarrayitemGc,
@@ -6586,7 +6587,8 @@ mod tests {
         let d = descr(0);
         let arr = rooted_resop_operand(Type::Ref, 100);
         let new_val_box = rooted_resop_operand(Type::Ref, 102);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(3));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(3), &arena);
         let mut ops = vec![
             // r1 = getarrayitem_gc_r(p0, i_idx)
             Op::with_descr(
@@ -6782,7 +6784,8 @@ mod tests {
         let d = descr(0);
         let arr = rooted_resop_operand(Type::Int, 100);
         let rhs = rooted_resop_operand(Type::Int, 101);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(3));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(3), &arena);
         let op = Op::with_descr(
             OpCode::SetarrayitemGc,
             &[arr.clone(), idx, rhs.clone()],
@@ -7118,7 +7121,8 @@ mod tests {
         let arr = rooted_resop_operand(Type::Int, 100);
         let val1 = rooted_resop_operand(Type::Int, 101);
         let val2 = rooted_resop_operand(Type::Int, 102);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(5));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(5), &arena);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::SetarrayitemGc,
@@ -7812,7 +7816,8 @@ mod tests {
         let len = rooted_resop_operand(Type::Int, 5);
         let val = rooted_resop_operand(Type::Int, 10);
         let func = rooted_resop_operand(Type::Int, 200);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(3));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(3), &arena);
         let new_array = OpRc::new(Op::new(OpCode::NewArray, &[len.clone()]));
         new_array.pos().set(OpRef::ref_op(0));
         let arr = Operand::from_bound_op(&new_array);
@@ -8405,6 +8410,7 @@ mod tests {
         let field = descr(0);
         let array = descr(1);
         let call_d = call_descr(80, crate::call_descr::default_effect_info());
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::GetfieldGcI,
@@ -8423,7 +8429,7 @@ mod tests {
                 OpCode::SetarrayitemGc,
                 &[
                     rooted_inputarg_operand(Type::Ref, 110),
-                    Operand::const_from_value(majit_ir::Value::Int(0)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
                     rooted_inputarg_operand(Type::Int, 111),
                 ],
                 array,
@@ -8486,12 +8492,13 @@ mod tests {
         let mut ei = crate::call_descr::can_raise_effect_info();
         ei.runtime_helper = majit_ir::RuntimeHelperKind::BuildStringFromArray;
         let call_d = call_descr(82, ei);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::SetarrayitemGc,
                 &[
                     rooted_inputarg_operand(Type::Ref, 110),
-                    Operand::const_from_value(majit_ir::Value::Int(0)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
                     rooted_inputarg_operand(Type::Int, 111),
                 ],
                 array,
@@ -8526,12 +8533,13 @@ mod tests {
         // the JUMP flush.
         let array = byte_array_descr(61);
         let call_d = call_descr(84, crate::call_descr::can_raise_effect_info());
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(
                 OpCode::SetarrayitemGc,
                 &[
                     rooted_inputarg_operand(Type::Ref, 110),
-                    Operand::const_from_value(majit_ir::Value::Int(0)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
                     rooted_inputarg_operand(Type::Int, 111),
                 ],
                 array,
@@ -8585,7 +8593,8 @@ mod tests {
         );
         let dest = rooted_inputarg_operand(Type::Int, 100);
         let src = rooted_inputarg_operand(Type::Int, 101);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(0));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(0), &arena);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::GetarrayitemRawI,
@@ -8598,9 +8607,9 @@ mod tests {
                     rooted_inputarg_operand(Type::Ref, 200),
                     src,
                     dest.clone(),
-                    Operand::const_from_value(majit_ir::Value::Int(0)),
-                    Operand::const_from_value(majit_ir::Value::Int(0)),
-                    Operand::const_from_value(majit_ir::Value::Int(8)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
+                    Operand::const_from_value_in(majit_ir::Value::Int(8), &arena),
                 ],
                 call_d,
             ),
@@ -9177,7 +9186,8 @@ mod tests {
         let d = byte_array_descr(50);
         let arr = rooted_resop_operand(Type::Int, 100);
         let val = rooted_resop_operand(Type::Int, 101);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(5));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(5), &arena);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::SetarrayitemGc,
@@ -9241,8 +9251,9 @@ mod tests {
         let d = byte_array_descr(50);
         let arr = rooted_resop_operand(Type::Int, 100);
         let val = rooted_resop_operand(Type::Int, 101);
-        let idx5 = Operand::const_from_value(majit_ir::Value::Int(5));
-        let idx6 = Operand::const_from_value(majit_ir::Value::Int(6));
+        let arena = CompileArena::new();
+        let idx5 = Operand::const_from_value_in(majit_ir::Value::Int(5), &arena);
+        let idx6 = Operand::const_from_value_in(majit_ir::Value::Int(6), &arena);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::SetarrayitemGc,
@@ -9416,8 +9427,11 @@ mod tests {
     #[test]
     fn test_getfield_two_constptr_bases_force_lazy_set() {
         let d = descr(0);
-        let cell_i = Operand::const_from_value(majit_ir::Value::Ref(majit_ir::GcRef(0x1000)));
-        let cell_acc = Operand::const_from_value(majit_ir::Value::Ref(majit_ir::GcRef(0x2000)));
+        let arena = CompileArena::new();
+        let cell_i =
+            Operand::const_from_value_in(majit_ir::Value::Ref(majit_ir::GcRef(0x1000)), &arena);
+        let cell_acc =
+            Operand::const_from_value_in(majit_ir::Value::Ref(majit_ir::GcRef(0x2000)), &arena);
         let mut ops = vec![
             Op::with_descr(OpCode::GetfieldGcI, &[cell_i.clone()], d.clone()),
             Op::with_descr(OpCode::GetfieldGcI, &[cell_acc.clone()], d.clone()),
@@ -9479,14 +9493,17 @@ mod tests {
 
         let op1_box = ctx.inputargs[0].clone();
         let op2_box = ctx.inputargs[1].clone();
+        let item_10 = bound_const(const_10, &ctx.arena);
+        let item_20 = bound_const(const_20, &ctx.arena);
+        let item_30 = bound_const(const_30, &ctx.arena);
         ctx.set_ptr_info(
             &op1_box,
             PtrInfo::Array(ArrayPtrInfo {
                 descr: arr_descr.clone(),
                 lenbound: IntBound::from_constant(2),
                 items: vec![
-                    FieldEntry::Value(bound_arg(const_10)),
-                    FieldEntry::Value(bound_arg(const_20)),
+                    FieldEntry::Value(item_10.clone()),
+                    FieldEntry::Value(item_20),
                 ],
                 last_guard_pos: -1,
             }),
@@ -9496,10 +9513,7 @@ mod tests {
             PtrInfo::Array(ArrayPtrInfo {
                 descr: arr_descr,
                 lenbound: IntBound::from_constant(2),
-                items: vec![
-                    FieldEntry::Value(bound_arg(const_10)),
-                    FieldEntry::Value(bound_arg(const_30)),
-                ],
+                items: vec![FieldEntry::Value(item_10), FieldEntry::Value(item_30)],
                 last_guard_pos: -1,
             }),
         );
@@ -9612,11 +9626,11 @@ mod tests {
         let op1 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 dict.clone(),
                 key.clone(),
-                bound_arg(hash),
-                bound_arg(flag),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag, &ctx.arena),
             ],
         );
         op1.setdescr(descr.clone());
@@ -9636,11 +9650,11 @@ mod tests {
         let op2 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 dict.clone(),
                 key.clone(),
-                bound_arg(hash),
-                bound_arg(flag),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag, &ctx.arena),
             ],
         );
         op2.setdescr(descr.clone());
@@ -9692,11 +9706,11 @@ mod tests {
         let op1 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 dict.clone(),
                 key.clone(),
-                bound_arg(hash),
-                bound_arg(flag_lookup),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag_lookup, &ctx.arena),
             ],
         );
         op1.setdescr(descr.clone());
@@ -9723,11 +9737,11 @@ mod tests {
         let op2 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 dict.clone(),
                 key.clone(),
-                bound_arg(hash),
-                bound_arg(flag_store),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag_store, &ctx.arena),
             ],
         );
         op2.setdescr(descr.clone());
@@ -9771,11 +9785,11 @@ mod tests {
         let op1 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 bound_arg(dict),
                 bound_arg(key),
-                bound_arg(hash),
-                bound_arg(flag),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag, &ctx.arena),
             ],
         );
         op1.setdescr(descr.clone());
@@ -9815,11 +9829,11 @@ mod tests {
         let op2 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 bound_arg(dict),
                 bound_arg(key),
-                bound_arg(hash),
-                bound_arg(flag),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag, &ctx.arena),
             ],
         );
         op2.setdescr(descr.clone());
@@ -9874,11 +9888,11 @@ mod tests {
         let op1 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 dict.clone(),
-                bound_arg(key_a),
-                bound_arg(hash),
-                bound_arg(flag),
+                bound_const(key_a, &ctx.arena),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag, &ctx.arena),
             ],
         );
         op1.setdescr(descr.clone());
@@ -9898,11 +9912,11 @@ mod tests {
         let op2 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 dict.clone(),
-                bound_arg(key_b),
-                bound_arg(hash),
-                bound_arg(flag),
+                bound_const(key_b, &ctx.arena),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag, &ctx.arena),
             ],
         );
         op2.setdescr(descr.clone());
@@ -9990,11 +10004,11 @@ mod tests {
         let op1 = Op::new(
             OpCode::CallI,
             &[
-                bound_arg(func_addr),
+                bound_const(func_addr, &ctx.arena),
                 bound_arg(dict),
                 bound_arg(key),
-                bound_arg(hash),
-                bound_arg(flag_delete),
+                bound_const(hash, &ctx.arena),
+                bound_const(flag_delete, &ctx.arena),
             ],
         );
         op1.setdescr(descr.clone());

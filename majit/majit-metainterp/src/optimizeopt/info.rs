@@ -8,7 +8,7 @@ pub use crate::optimizeopt::rawbuffer::{
 /// Each operation can have associated analysis info (e.g., known integer bounds,
 /// pointer info, virtual object state).
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, GcRef, Op, OpCode, OpRc, Type, Value};
+use majit_ir::{CompileArena, DescrRef, GcRef, Op, OpCode, OpRc, Type, Value};
 
 fn lookup_field_descr(field_descrs: &[DescrRef], field_idx: u32) -> Option<DescrRef> {
     field_descrs.get(field_idx as usize).cloned()
@@ -153,6 +153,7 @@ fn w_class_store_is_covered_by_alloc(
 /// overwrites this entry normally (required for user-subclass instances).
 fn allocation_initialized_w_class(
     size_descr: &DescrRef,
+    arena: &CompileArena,
 ) -> Option<(u32, majit_ir::field_entry::FieldEntry)> {
     let size = size_descr.as_size_descr()?;
     let w_class = size.w_class_obj().filter(|&w| w != 0)?;
@@ -160,9 +161,10 @@ fn allocation_initialized_w_class(
     let slot = crate::optimizeopt::heap::OptHeap::header_field_slot(field.as_ref());
     Some((
         slot,
-        majit_ir::field_entry::FieldEntry::Value(Operand::const_from_value(Value::Ref(GcRef(
-            w_class as usize,
-        )))),
+        majit_ir::field_entry::FieldEntry::Value(Operand::const_from_value_in(
+            Value::Ref(GcRef(w_class as usize)),
+            arena,
+        )),
     ))
 }
 
@@ -624,7 +626,8 @@ impl PtrInfoExt for PtrInfo {
     ) -> bool {
         use majit_ir::OpRc;
         // history.py Const{Int,Float,Ptr}.value inline.
-        let alloc_const = |value: Value| Operand::const_from_value(value);
+        let arena = std::rc::Rc::clone(&ctx.arena);
+        let alloc_const = |value: Value| Operand::const_from_value_in(value, &arena);
         let op_b = op.clone();
         match self {
             // info.py: PtrInfo base — no-op
@@ -1217,7 +1220,7 @@ fn strptrinfo_getstrlen(
     };
     match action {
         Action::Plain(len) => {
-            let len_box = Operand::const_(majit_ir::Const::Int(len));
+            let len_box = Operand::const_in(majit_ir::Const::Int(len), &ctx.arena);
             sinfo.lgtop = Some(len_box.clone());
             len_box
         }
@@ -1296,7 +1299,7 @@ fn force_box_emit(
             && let Some(bound) = ctx.peek_intbound_box(b)
             && bound.is_constant()
         {
-            return Operand::const_(majit_ir::Const::Int(bound.get_constant_int()));
+            return Operand::const_in(majit_ir::Const::Int(bound.get_constant_int()), &ctx.arena);
         }
         let value_is_virtual = match &value_box {
             Some(b) => ctx.is_virtual(b),
@@ -1531,7 +1534,7 @@ fn force_box_emit(
             // non-virtual replacement with no field cache so heap.py
             // do_setfield does not MUST_ALIAS-elide the materialization
             // SETFIELD_GC against the preserved value.
-            let allocation_fields = allocation_initialized_w_class(&vinfo.descr)
+            let allocation_fields = allocation_initialized_w_class(&vinfo.descr, &ctx.arena)
                 .into_iter()
                 .collect();
             let preserved = PtrInfo::Instance(InstancePtrInfo {
@@ -1630,7 +1633,7 @@ fn force_box_emit(
                 let subbox = force_child(&item_ref, ctx, &mut optimizer);
                 // info.py ArrayPtrInfo._force_elements: force_box(item) then
                 // SETARRAYITEM_GC.
-                let idx_ref = Operand::const_(majit_ir::Const::Int(i as i64));
+                let idx_ref = Operand::const_in(majit_ir::Const::Int(i as i64), &ctx.arena);
                 let arg_alloc = Operand::from_bound_op(&alloc_rc);
                 let arg_idx = idx_ref.clone();
                 let arg_sub = ctx.resolve_operand_operand(&subbox);
@@ -1695,7 +1698,7 @@ fn force_box_emit(
             //               optforce.emit_extra(setfieldop)
             //           i += 1
             for (elem_idx, fields) in element_fields.into_iter().enumerate() {
-                let idx_ref = Operand::const_(majit_ir::Const::Int(elem_idx as i64));
+                let idx_ref = Operand::const_in(majit_ir::Const::Int(elem_idx as i64), &ctx.arena);
                 for (field_idx, value_ref) in fields {
                     if value_ref.is_none() {
                         continue;
@@ -1759,7 +1762,7 @@ fn force_box_emit(
             // force_child would force-box it and synthesize a ConstInt for a
             // constant-bound int, neither of which upstream does here.
             for (offset, _length, descr, value) in entries {
-                let offset_ref = Operand::const_(majit_ir::Const::Int(offset));
+                let offset_ref = Operand::const_in(majit_ir::Const::Int(offset), &ctx.arena);
                 let arg_alloc = Operand::from_bound_op(&alloc_rc);
                 let arg_offset = offset_ref.clone();
                 let arg_value = ctx.resolve_operand_operand(&value);
@@ -1876,7 +1879,7 @@ fn force_box_emit(
             op_box.set_forwarded_op(&newop_rc);
 
             // vstring.py: initialize_forced_string(op, optstring, op, CONST_0, mode)
-            let zero = Operand::const_(majit_ir::Const::Int(0));
+            let zero = Operand::const_in(majit_ir::Const::Int(0), &ctx.arena);
             crate::optimizeopt::vstring::initialize_forced_string_with(
                 &mut optimizer,
                 &sinfo_full,
@@ -2042,14 +2045,13 @@ mod tests {
             gc_fields: vec![init_field],
             w_class: w_class as i64,
         });
+        let mut ctx = OptContext::new(8);
         let mut info = PtrInfo::virtual_obj(size_descr.clone(), Some(0xDEAD));
         info.setfield(
             0,
-            Operand::const_from_value(Value::Ref(GcRef(stored_w_class))),
+            Operand::const_from_value_in(Value::Ref(GcRef(stored_w_class)), &ctx.arena),
         );
-        info.setfield(1, Operand::const_from_value(Value::Int(42)));
-
-        let mut ctx = OptContext::new(8);
+        info.setfield(1, Operand::const_from_value_in(Value::Int(42), &ctx.arena));
         ctx.in_final_emission = true;
         // The virtual is the result of its NEW_WITH_VTABLE, which force_box
         // emits.
@@ -2536,13 +2538,9 @@ mod tests {
         }
 
         fn propagate_postprocess(&self, _op: &Op, _op_rc: &OpRc, ctx: &mut OptContext) {
-            ctx.emit(Op::new(
-                OpCode::IntAdd,
-                &[
-                    Operand::const_from_value(Value::Int(1)),
-                    Operand::const_from_value(Value::Int(2)),
-                ],
-            ));
+            let one = Operand::const_from_value_in(Value::Int(1), &ctx.arena);
+            let two = Operand::const_from_value_in(Value::Int(2), &ctx.arena);
+            ctx.emit(Op::new(OpCode::IntAdd, &[one, two]));
         }
 
         fn name(&self) -> &'static str {
@@ -2563,7 +2561,7 @@ mod tests {
             w_class: 0,
         });
         let mut info = PtrInfo::virtual_struct(descr.clone());
-        info.setfield(0, Operand::const_from_value(Value::Int(42)));
+        info.setfield(0, Operand::const_from_value_in(Value::Int(42), &ctx.arena));
         let new_rc = OpRc::new(Op::with_descr(OpCode::New, &[], descr));
         let virtual_box = Operand::from_bound_op(&new_rc);
         ctx.set_ptr_info(&virtual_box, info);
@@ -2734,10 +2732,13 @@ mod tests {
         assert!(ctx.optstring_idx.is_some());
 
         let chars = vec![
-            Some(Operand::const_(Const::Int(b'a' as i64))),
-            Some(Operand::const_(Const::Int(b'b' as i64))),
+            Some(Operand::const_in(Const::Int(b'a' as i64), &ctx.arena)),
+            Some(Operand::const_in(Const::Int(b'b' as i64), &ctx.arena)),
         ];
-        let newstr_rc = OpRc::new(Op::new(OpCode::Newstr, &[Operand::const_(Const::Int(2))]));
+        let newstr_rc = OpRc::new(Op::new(
+            OpCode::Newstr,
+            &[Operand::const_in(Const::Int(2), &ctx.arena)],
+        ));
         let virtual_box = Operand::from_bound_op(&newstr_rc);
         ctx.set_ptr_info(
             &virtual_box,
@@ -2847,7 +2848,7 @@ mod tests {
         let (mut opt, mut ctx) = two_passon();
         let source_rc = OpRc::new(Op::new(
             OpCode::Newstr,
-            &[Operand::const_from_value(Value::Int(3))],
+            &[Operand::const_from_value_in(Value::Int(3), &ctx.arena)],
         ));
         source_rc.pos().set(OpRef::ref_op(100));
         let source_box = Operand::from_bound_op(&source_rc);
@@ -2863,7 +2864,7 @@ mod tests {
         );
         let (start, start_root) =
             crate::history::test_support::bound_inputarg_operand(Type::Int, 0);
-        let length = Operand::const_from_value(Value::Int(3));
+        let length = Operand::const_from_value_in(Value::Int(3), &ctx.arena);
         let slice_rc = OpRc::new(Op::new(OpCode::Newstr, &[length.clone()]));
         slice_rc.pos().set(OpRef::ref_op(101));
         let slice_box = Operand::from_bound_op(&slice_rc);
@@ -2916,12 +2917,8 @@ mod tests {
     #[test]
     fn force_nested_virtual_increments_opt_ops_emitted() {
         let (mut opt, mut ctx) = two_passon();
-        let (inner, inner_rc) = virtual_with_field(
-            &mut ctx,
-            Type::Int,
-            "payload",
-            Operand::const_from_value(Value::Int(42)),
-        );
+        let payload = Operand::const_from_value_in(Value::Int(42), &ctx.arena);
+        let (inner, inner_rc) = virtual_with_field(&mut ctx, Type::Int, "payload", payload);
         let (outer, outer_rc) = virtual_with_field(&mut ctx, Type::Ref, "child", inner);
         let before = opt.opt_ops_emitted;
         let before_len = ctx.new_operations.len();
@@ -2962,7 +2959,8 @@ mod tests {
             w_class: 0xCAFE,
         });
 
-        let (_, entry) = allocation_initialized_w_class(&size_descr)
+        let arena = CompileArena::new();
+        let (_, entry) = allocation_initialized_w_class(&size_descr, &arena)
             .expect("NEW_WITH_VTABLE should publish its class header value");
 
         assert_eq!(entry.as_opref(), Some(OpRef::const_ptr(GcRef(0xCAFE))));
@@ -3251,6 +3249,7 @@ mod tests {
 
     #[test]
     fn test_preamble_item_keeps_regular_array_item_visible() {
+        let arena = CompileArena::new();
         let descr: DescrRef = Arc::new(TestDescr);
         let mut info = PtrInfo::array(descr, crate::optimizeopt::intutils::IntBound::nonnegative());
         info.setitem(1, field_op(Type::Int, 77));
@@ -3263,12 +3262,12 @@ mod tests {
             OpCode::GetarrayitemGcI,
             &[
                 crate::history::test_support::rooted_resop_operand(Type::Int, 10),
-                majit_ir::operand::Operand::from_opref(OpRef::const_int(0)),
+                majit_ir::operand::Operand::from_opref_in(OpRef::const_int(0), &arena),
             ],
         );
         replay.pos().set(OpRef::int_op(88));
         let pop = PreambleOp {
-            op: majit_ir::operand::Operand::bound_from_opref(OpRef::int_op(88)),
+            op: majit_ir::operand::Operand::bound_from_opref_in(OpRef::int_op(88), &arena),
             invented_name: false,
             preamble_op: OpRc::new(replay),
             same_as_source: None,
@@ -3291,6 +3290,7 @@ mod tests {
 
     #[test]
     fn test_all_items_exposes_preamble_source_box() {
+        let arena = CompileArena::new();
         let descr: DescrRef = Arc::new(TestDescr);
         let mut info = PtrInfo::instance(Some(descr), None);
         let replay = Op::new(
@@ -3301,7 +3301,7 @@ mod tests {
             )],
         );
         let pop = PreambleOp {
-            op: majit_ir::operand::Operand::bound_from_opref(OpRef::int_op(88)),
+            op: majit_ir::operand::Operand::bound_from_opref_in(OpRef::int_op(88), &arena),
             invented_name: false,
             preamble_op: OpRc::new(replay),
             same_as_source: None,

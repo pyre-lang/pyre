@@ -285,6 +285,7 @@ impl Default for RawBuffer {
 mod tests {
     use super::*;
     use crate::OpRef;
+    use crate::compile_arena::CompileArena;
 
     /// Create an int ArrayDescr for tests (base_size=0, item_size=8, Int).
     fn int_descr() -> DescrRef {
@@ -302,6 +303,7 @@ mod tests {
 
     #[test]
     fn rawbuffer_write_and_read() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(32);
         let d = int_descr();
         let d4 = int_descr_sz(4);
@@ -309,21 +311,21 @@ mod tests {
             0,
             8,
             d.clone(),
-            Operand::bound_from_opref(OpRef::int_op(10)),
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
         )
         .unwrap();
         buf.write_value(
             8,
             4,
             d4.clone(),
-            Operand::bound_from_opref(OpRef::int_op(20)),
+            Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
         )
         .unwrap();
         buf.write_value(
             16,
             8,
             d.clone(),
-            Operand::bound_from_opref(OpRef::int_op(30)),
+            Operand::bound_from_opref_in(OpRef::int_op(30), &arena),
         )
         .unwrap();
 
@@ -343,20 +345,21 @@ mod tests {
 
     #[test]
     fn rawbuffer_update_same_offset() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(16);
         let d = int_descr();
         buf.write_value(
             0,
             8,
             d.clone(),
-            Operand::bound_from_opref(OpRef::int_op(10)),
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
         )
         .unwrap();
         buf.write_value(
             0,
             8,
             d.clone(),
-            Operand::bound_from_opref(OpRef::int_op(99)),
+            Operand::bound_from_opref_in(OpRef::int_op(99), &arena),
         )
         .unwrap();
 
@@ -369,13 +372,14 @@ mod tests {
 
     #[test]
     fn rawbuffer_overlap_next() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(32);
         let d = int_descr();
         buf.write_value(
             8,
             8,
             d.clone(),
-            Operand::bound_from_opref(OpRef::int_op(10)),
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
         )
         .unwrap();
         // Write at offset 4 with length 8 overlaps [8, 16)
@@ -384,7 +388,7 @@ mod tests {
                 4,
                 8,
                 d.clone(),
-                Operand::bound_from_opref(OpRef::int_op(20)),
+                Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
             )
             .unwrap_err();
         assert!(matches!(
@@ -395,6 +399,7 @@ mod tests {
 
     #[test]
     fn rawbuffer_overlap_prev() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(32);
         let d = int_descr();
         let d4 = int_descr_sz(4);
@@ -402,12 +407,17 @@ mod tests {
             0,
             8,
             d.clone(),
-            Operand::bound_from_opref(OpRef::int_op(10)),
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
         )
         .unwrap();
         // Write at offset 4 overlaps with [0, 8)
         let err = buf
-            .write_value(4, 4, d4, Operand::bound_from_opref(OpRef::int_op(20)))
+            .write_value(
+                4,
+                4,
+                d4,
+                Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
+            )
             .unwrap_err();
         assert!(matches!(
             err,
@@ -417,13 +427,24 @@ mod tests {
 
     #[test]
     fn rawbuffer_incompatible_length_at_same_offset() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(16);
         let d = int_descr();
         let d4 = int_descr_sz(4);
-        buf.write_value(0, 8, d, Operand::bound_from_opref(OpRef::int_op(10)))
-            .unwrap();
+        buf.write_value(
+            0,
+            8,
+            d,
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
+        )
+        .unwrap();
         let err = buf
-            .write_value(0, 4, d4, Operand::bound_from_opref(OpRef::int_op(20)))
+            .write_value(
+                0,
+                4,
+                d4,
+                Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
+            )
             .unwrap_err();
         assert!(matches!(
             err,
@@ -447,11 +468,17 @@ mod tests {
 
     #[test]
     fn rawbuffer_incompatible_read_length() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(16);
         let d = int_descr();
         let d4 = int_descr_sz(4);
-        buf.write_value(0, 8, d, Operand::bound_from_opref(OpRef::int_op(10)))
-            .unwrap();
+        buf.write_value(
+            0,
+            8,
+            d,
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
+        )
+        .unwrap();
         let err = buf.read_value(0, 4, &d4).unwrap_err();
         assert_eq!(
             err,
@@ -465,27 +492,28 @@ mod tests {
 
     #[test]
     fn rawbuffer_sorted_insertion() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(32);
         let d4 = int_descr_sz(4);
         buf.write_value(
             16,
             4,
             d4.clone(),
-            Operand::bound_from_opref(OpRef::int_op(30)),
+            Operand::bound_from_opref_in(OpRef::int_op(30), &arena),
         )
         .unwrap();
         buf.write_value(
             0,
             4,
             d4.clone(),
-            Operand::bound_from_opref(OpRef::int_op(10)),
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
         )
         .unwrap();
         buf.write_value(
             8,
             4,
             d4.clone(),
-            Operand::bound_from_opref(OpRef::int_op(20)),
+            Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
         )
         .unwrap();
 
@@ -497,11 +525,17 @@ mod tests {
 
     #[test]
     fn rawbuffer_walk_const_ptr_refs_forwards_value() {
+        let arena = CompileArena::new();
         let mut buf = make_buf(16);
         let d = int_descr();
         let stored = OpRef::const_ptr(GcRef(0x91_0000_0010));
-        buf.write_value(0, 8, d.clone(), Operand::bound_from_opref(stored))
-            .unwrap();
+        buf.write_value(
+            0,
+            8,
+            d.clone(),
+            Operand::bound_from_opref_in(stored, &arena),
+        )
+        .unwrap();
 
         // The buffer is the holder. Its walk traces the table slot.
         buf.walk_const_ptr_refs(&mut |gcref| {
@@ -551,6 +585,7 @@ mod tests {
 
         assert!(!std::sync::Arc::ptr_eq(&array_s_8_1, &array_s_8_2));
 
+        let arena = CompileArena::new();
         let mut buf = make_buf(16);
 
         // Write with ArrayS_8_1
@@ -558,7 +593,7 @@ mod tests {
             0,
             4,
             array_s_8_1.clone(),
-            Operand::bound_from_opref(OpRef::int_op(10)),
+            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
         )
         .unwrap();
 
@@ -578,7 +613,7 @@ mod tests {
             0,
             4,
             array_s_8_2.clone(),
-            Operand::bound_from_opref(OpRef::int_op(20)),
+            Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
         )
         .unwrap();
         assert_eq!(
@@ -593,7 +628,7 @@ mod tests {
                 0,
                 4,
                 array_u_8,
-                Operand::bound_from_opref(OpRef::int_op(30))
+                Operand::bound_from_opref_in(OpRef::int_op(30), &arena)
             )
             .is_err()
         );

@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use majit_backend::{Backend, JitCellToken};
 use majit_backend_cranelift::{CraneliftBackend, force_token_to_dead_frame, jit_exc_raise};
-use majit_ir::forwarding::bound_operand_from_opref as rb;
+use majit_ir::forwarding::bound_operand_from_opref;
 use majit_ir::operand::Operand;
 use majit_ir::test_support::{RecordedTrace, Trace};
 use majit_ir::{
-    ArrayDescr, Descr, DescrRef, FieldDescr, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef,
-    Type, Value,
+    ArrayDescr, CompileArena, Descr, DescrRef, FieldDescr, GcRef, InputArg, InputArgRc, Op, OpCode,
+    OpRc, OpRef, Type, Value,
 };
 
 /// The recorder's inputarg identities, cloned as handles (same boxes).
@@ -88,7 +88,7 @@ fn set_guard_failargs(trace: &RecordedTrace, guard: OpRef, args: &[OpRef]) {
 
 fn bind_trace_box(trace: &RecordedTrace, opref: OpRef) -> Operand {
     if opref.is_none() || opref.is_constant() {
-        return Operand::from_opref(opref);
+        return Operand::from_opref_in(opref, &trace.arena);
     }
     if matches!(
         opref,
@@ -101,7 +101,7 @@ fn bind_trace_box(trace: &RecordedTrace, opref: OpRef) -> Operand {
     if let Some(op) = trace.ops.iter().find(|op| op.pos().get() == opref) {
         return Operand::from_bound_op(op);
     }
-    Operand::from_opref(opref)
+    Operand::from_opref_in(opref, &trace.arena)
 }
 
 fn rebind_trace_arg_boxes(inputargs: &[InputArgRc], operations: &[OpRc]) {
@@ -2171,6 +2171,8 @@ fn test_compiled_bridge_guard_failure() {
 
 #[test]
 fn test_compiled_callee_guard_failure_preserves_fail_args() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     // Compile a callee trace with a guard that fails:
     //   input(x) -> cmp = x > 10 -> guard_true(cmp) -> finish(x)
     let callee_inputargs = vec![InputArg::new_int_rc(0)];

@@ -1722,7 +1722,7 @@ impl ProducedShortOp {
         if let Some(crate::optimizeopt::info::OpInfo::Ptr(rc)) = exported_infos.get(&source_obj) {
             ctx.setinfo_from_preamble(&source_obj, rc, Some(exported_infos));
         }
-        let index_const = Operand::const_(majit_ir::Const::Int(index));
+        let index_const = Operand::const_in(majit_ir::Const::Int(index), &ctx.arena);
         let getarrayitem_op = Op::new(
             OpCode::getarrayitem_for_type(result_type),
             &[source_obj.clone(), index_const],
@@ -3658,17 +3658,24 @@ mod tests {
         // An isolated Op::clone at produced_short_boxes_from_exported_boxes
         // mints a second identity whose args still wrap the export op, so
         // rebind_arg (key.same_box(&arg)) misses and use_box sees no info.
+        let arena = CompileArena::new();
         let i0 = rooted_inputarg_operand(Type::Int, 0);
         let add = Op::new(
             OpCode::IntAdd,
-            &[i0.clone(), Operand::const_from_value(Value::Int(1))],
+            &[
+                i0.clone(),
+                Operand::const_from_value_in(Value::Int(1), &arena),
+            ],
         );
         add.pos().set(OpRef::int_op(10));
         let add_rc = OpRc::new(add);
         let add_box = Operand::from_bound_op(&add_rc);
         let mul = Op::new(
             OpCode::IntMul,
-            &[add_box.clone(), Operand::const_from_value(Value::Int(2))],
+            &[
+                add_box.clone(),
+                Operand::const_from_value_in(Value::Int(2), &arena),
+            ],
         );
         mul.pos().set(OpRef::int_op(11));
         let mul_rc = OpRc::new(mul);
@@ -3785,9 +3792,10 @@ mod tests {
         );
         getfield.pos().set(OpRef::int_op(100));
         let preamble = OpRc::new(getfield);
+        let arena = CompileArena::new();
         let produced = ProducedShortOp {
             kind: PreambleOpKind::Heap,
-            res: Operand::const_from_value(Value::Int(0)),
+            res: Operand::const_from_value_in(Value::Int(0), &arena),
             preamble_op: preamble.clone(),
             source_op: preamble.clone(),
             invented_name: false,
@@ -4328,7 +4336,7 @@ mod tests {
             majit_ir::make_field_descr(0, 8, Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(constant);
-        let const_box = Operand::const_from_value(Value::Int(7));
+        let const_box = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         sb.add_heap_op(const_box.clone(), heap);
 
         let produced = sb.produced_ops(&mut ctx);
@@ -4366,7 +4374,7 @@ mod tests {
 
         let heap = Op::new(OpCode::GetfieldGcI, &[struct_arg.clone()]);
         heap.pos().set(constant);
-        let const_box = Operand::const_from_value(Value::Int(7));
+        let const_box = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         sb.add_heap_op(const_box, heap);
 
         let produced = sb.produced_ops(&mut ctx);
@@ -4745,9 +4753,13 @@ mod tests {
             crate::history::TargetToken::new_loop(0).as_jump_target_descr(),
             &sb,
         );
+        let arena = CompileArena::new();
         let add = Op::new(
             OpCode::IntAdd,
-            &[renamed.clone(), Operand::from_opref(OpRef::const_int(1))],
+            &[
+                renamed.clone(),
+                Operand::from_opref_in(OpRef::const_int(1), &arena),
+            ],
         );
         add.pos().set(OpRef::int_op(13));
         let initial = ShortPreamble {
@@ -4762,7 +4774,7 @@ mod tests {
             exported_state: None,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
-            arena: CompileArena::new(),
+            arena,
         };
         let mut ctx = crate::optimizeopt::OptContext::new(128);
 
@@ -4817,9 +4829,9 @@ mod tests {
         let call = Op::new(
             OpCode::CallR,
             &[
-                Operand::const_from_value(Value::Int(0x1000)),
+                Operand::const_from_value_in(Value::Int(0x1000), &ctx.arena),
                 i0.clone(),
-                Operand::const_from_value(Value::Int(1)),
+                Operand::const_from_value_in(Value::Int(1), &ctx.arena),
             ],
         );
         call.setdescr(make_call_descr(
@@ -4953,10 +4965,10 @@ mod tests {
         let new_used = GcRef(0x7200);
         let old_jump = GcRef(0x6300);
         let new_jump = GcRef(0x7300);
-        let input_box = Operand::const_from_value(Value::Ref(old_input));
-        let used_box = Operand::const_from_value(Value::Ref(old_used));
-        let jump_box = Operand::const_from_value(Value::Ref(old_jump));
         let mut short = ShortPreamble::empty();
+        let input_box = Operand::const_from_value_in(Value::Ref(old_input), &short.arena);
+        let used_box = Operand::const_from_value_in(Value::Ref(old_used), &short.arena);
+        let jump_box = Operand::const_from_value_in(Value::Ref(old_jump), &short.arena);
         short.inputargs = vec![input_box.clone()];
         short.used_boxes = vec![used_box.clone()];
         short.jump_args = vec![jump_box.clone()];
@@ -4984,10 +4996,11 @@ mod tests {
         let new_used = GcRef(0x7600);
         let old_jump = GcRef(0x6700);
         let new_jump = GcRef(0x7700);
-        let short_input = Operand::const_from_value(Value::Ref(old_input));
-        let label_box = Operand::const_from_value(Value::Ref(old_label));
-        let used_box = Operand::const_from_value(Value::Ref(old_used));
-        let jump_box = Operand::const_from_value(Value::Ref(old_jump));
+        let arena = CompileArena::new();
+        let short_input = Operand::const_from_value_in(Value::Ref(old_input), &arena);
+        let label_box = Operand::const_from_value_in(Value::Ref(old_label), &arena);
+        let used_box = Operand::const_from_value_in(Value::Ref(old_used), &arena);
+        let jump_box = Operand::const_from_value_in(Value::Ref(old_jump), &arena);
         let sb = ShortPreambleBuilder::new(
             std::slice::from_ref(&short_input),
             &[],
@@ -5023,23 +5036,24 @@ mod tests {
         use majit_ir::ptr_info::PtrInfo;
 
         let descr = majit_ir::descr::make_size_descr(16);
+        let source = CompileArena::new();
 
-        let field = Operand::bound_from_opref(OpRef::int_op(100));
+        let field = Operand::bound_from_opref_in(OpRef::int_op(100), &source);
         let field_rc = field.bound_op().expect("bound op");
         let mut info = PtrInfo::virtual_obj(descr.clone(), None);
         info.setfield(0, field);
 
-        let nested = Operand::bound_from_opref(OpRef::int_op(101));
+        let nested = Operand::bound_from_opref_in(OpRef::int_op(101), &source);
         let nested_rc = nested.bound_op().expect("bound op");
         let mut nested_info = PtrInfo::virtual_obj(descr.clone(), None);
         nested_info.setfield(0, nested);
-        let mid = Operand::bound_from_opref(OpRef::int_op(102));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(102), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_info(OpInfo::ptr(nested_info));
         let mut outer = PtrInfo::virtual_obj(descr.clone(), None);
         outer.setfield(0, mid);
 
-        let owner = Operand::bound_from_opref(OpRef::int_op(103));
+        let owner = Operand::bound_from_opref_in(OpRef::int_op(103), &source);
         let owner_rc = owner.bound_op().expect("bound op");
         let mut cyclic = PtrInfo::virtual_obj(descr, None);
         cyclic.setfield(0, owner.clone());
@@ -5054,5 +5068,42 @@ mod tests {
         assert!(sp.arena.holds_op(&mid_rc));
         assert!(sp.arena.holds_op(&nested_rc));
         assert!(sp.arena.holds_op(&owner_rc));
+    }
+
+    /// d101 Stage 5: a non-null Ref minted in a source arena stays readable
+    /// after `ExportedState.adopt_exported_graph` /
+    /// `ShortPreamble.adopt_reachable` clone the const handle and the source
+    /// arena is dropped (`unroll.py` `ExportedState`, `shortpreamble.py`
+    /// `ShortPreambleBuilder.build_short_preamble`).
+    #[test]
+    fn exported_state_and_short_preamble_keep_adopted_ref_after_source_drop() {
+        use crate::optimizeopt::unroll::ExportedState;
+
+        let source = CompileArena::new();
+        let gcref = GcRef(0xABCD_0001);
+        let exported_box = Operand::const_from_value_in(Value::Ref(gcref), &source);
+        let short_box = Operand::const_from_value_in(Value::Ref(gcref), &source);
+
+        let state = ExportedState::new(
+            vec![exported_box.clone()],
+            Vec::new(),
+            VirtualState::new(Vec::new()),
+            indexmap::IndexMap::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        state.adopt_exported_graph();
+
+        let mut short = ShortPreamble::empty();
+        short.inputargs = vec![short_box.clone()];
+        short.adopt_reachable();
+
+        drop(source);
+
+        assert_eq!(state.end_args[0].const_value(), Some(Value::Ref(gcref)));
+        assert_eq!(short.inputargs[0].const_value(), Some(Value::Ref(gcref)));
     }
 }

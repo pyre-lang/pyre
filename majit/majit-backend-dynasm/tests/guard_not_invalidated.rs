@@ -22,14 +22,20 @@ use majit_ir::make_loop_target_descr;
 use majit_ir::{InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
 
 use majit_backend_dynasm::runner::DynasmBackend;
-use majit_ir::forwarding::bound_operand_from_opref as rb;
+use majit_ir::CompileArena;
+use majit_ir::forwarding::bound_operand_from_opref;
 
 /// `guard_not_invalidated() [i0]` / `i1 = int_add(i0, 1)` / `finish(i1)`.
 ///
 /// The guard carries `i0` as its one fail argument and the finish carries `i1`,
 /// so the two exits are distinguishable by value alone: 42 means the guard was
 /// taken, 43 means it was not.
-fn compile_guarded_add(backend: &mut DynasmBackend, token: &JitCellToken) -> majit_ir::DescrRef {
+fn compile_guarded_add(
+    backend: &mut DynasmBackend,
+    token: &JitCellToken,
+    arena: &CompileArena,
+) -> majit_ir::DescrRef {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
 
@@ -57,10 +63,11 @@ fn compile_guarded_add(backend: &mut DynasmBackend, token: &JitCellToken) -> maj
 
 #[test]
 fn the_guard_is_inert_until_invalidate_loop_writes_the_branch() {
+    let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
-    compile_guarded_add(&mut backend, &token);
+    compile_guarded_add(&mut backend, &token, &arena);
 
     // Before: the guard site holds the placeholder the emitter left, so control
     // falls through it into the trace body.
@@ -97,10 +104,11 @@ fn the_guard_is_inert_until_invalidate_loop_writes_the_branch() {
 /// written branch stays written.
 #[test]
 fn a_second_invalidation_has_nothing_left_to_write() {
+    let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(2);
-    compile_guarded_add(&mut backend, &token);
+    compile_guarded_add(&mut backend, &token, &arena);
 
     backend.invalidate_loop(&token);
     backend.invalidate_loop(&token);
@@ -115,6 +123,8 @@ fn a_second_invalidation_has_nothing_left_to_write() {
 /// trace positions, not a single per-trace switch.
 #[test]
 fn every_recorded_position_in_a_trace_is_written() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(3);
@@ -174,10 +184,11 @@ fn every_recorded_position_in_a_trace_is_written() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn the_x86_site_emits_nothing_until_invalidated() {
+    let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(4);
-    let guard_descr = compile_guarded_add(&mut backend, &token);
+    let guard_descr = compile_guarded_add(&mut backend, &token, &arena);
 
     let entry = token.ll_function_addr();
     assert_ne!(entry, 0);
@@ -226,6 +237,8 @@ fn the_x86_site_emits_nothing_until_invalidated() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_label_immediately_after_the_guard_is_at_least_five_bytes_later() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(5);

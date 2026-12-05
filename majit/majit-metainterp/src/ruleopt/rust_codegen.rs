@@ -731,14 +731,18 @@ impl RustCodegen {
                             let typ = var.typ.unwrap_or(self.binding_types[&var.name]);
                             if typ == RuleType::Int {
                                 let value = &self.bindings[&var.name];
-                                args.push(format!("Operand::const_(Const::Int({value}))"));
+                                args.push(format!(
+                                    "Operand::const_in(Const::Int({value}), &ctx.arena)"
+                                ));
                             } else {
                                 args.push(format!("{}.clone()", self.bindings[&var.name]));
                             }
                         }
                         Pattern::PatternConst(value) => {
                             let value = Self::rust_constant(&value.const_value);
-                            args.push(format!("Operand::const_(Const::Int({value}))"));
+                            args.push(format!(
+                                "Operand::const_in(Const::Int({value}), &ctx.arena)"
+                            ));
                         }
                         Pattern::PatternOp(_) => {
                             unreachable!("generated targets use flat arguments")

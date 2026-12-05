@@ -56,6 +56,7 @@ mod glue;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -780,7 +781,7 @@ use failguard::{
 };
 use majit_backend::{AsmInfo, BackendError, DeadFrame, JitCellToken};
 use majit_gc::GcAllocator;
-use majit_ir::{FailDescr, GcRef, InputArgRc, Op, OpRc, Value};
+use majit_ir::{CompileArena, FailDescr, GcRef, InputArgRc, Op, OpRc, Value};
 
 /// A pending guard that has no dispatch cell (host build, or no cell array)
 /// still carries a non-zero `adr_jump_offset`, because 0 means "patched"
@@ -2547,14 +2548,17 @@ pub fn gc_rewriter() -> majit_gc::rewrite::GcRewriterImpl {
 /// The `Vec<OpRc>` keeps every producer the cloned `Op` inners' args name
 /// (`Operand` holds no count; dynasm/cranelift keep the rewritten `OpRc`s).
 #[doc(hidden)]
-pub fn rewrite_ops_for_gc(ops: Vec<Op>) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
+pub fn rewrite_ops_for_gc(
+    ops: Vec<Op>,
+    arena: Rc<CompileArena>,
+) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
     let mut rewriter = gc_rewriter();
     rewriter.call_assembler_callee_locs = Some(Box::new(|ltd| {
         ltd.token_handle_any()
             .and_then(|any| any.downcast_ref::<std::sync::Arc<JitCellToken>>())
             .and_then(|tok| ca_locs_from_token(tok))
     }));
-    rewrite_ops_for_gc_with(&rewriter, ops)
+    rewrite_ops_for_gc_with(&rewriter, ops, arena)
 }
 
 /// [`rewrite_ops_for_gc`] with an explicit rewriter (tests that need
@@ -2563,6 +2567,7 @@ pub fn rewrite_ops_for_gc(ops: Vec<Op>) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit
 pub fn rewrite_ops_for_gc_with(
     rewriter: &majit_gc::rewrite::GcRewriterImpl,
     ops: Vec<Op>,
+    arena: Rc<CompileArena>,
 ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
     use majit_gc::GcRewriter;
     // rewrite.py `gen_malloc_str` parity: inject str_descr/unicode_descr for
@@ -2574,7 +2579,7 @@ pub fn rewrite_ops_for_gc_with(
     let boxed: Vec<majit_ir::OpRc> = ops.into_iter().map(majit_ir::OpRc::new).collect();
     // `RewriteState::const_int` emits fresh `ConstInt`s inline.
     // ZeroArray scales are `st.const_int`.
-    let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(&boxed);
+    let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(&boxed, &arena);
     let (ops, mut keep) = codegen::ops_with_arg_keepalive(rewritten);
     keep.extend(boxed);
     let table = (!gcrefs.is_empty()).then(|| majit_gc::GcTable::from_gcrefs(&gcrefs));
@@ -3795,8 +3800,9 @@ impl WasmBackend {
     fn rewrite_ops_for_gc(
         &mut self,
         ops: Vec<Op>,
+        arena: Rc<CompileArena>,
     ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
-        crate::rewrite_ops_for_gc(ops)
+        crate::rewrite_ops_for_gc(ops, arena)
     }
     /// `x86/assembler.py` `gcreftracers.append(tracer)` — keep the
     /// per-loop table alive for as long as the compiled trace that bakes its
@@ -4753,9 +4759,14 @@ unsafe impl Send for WasmBackend {}
 /// out of bounds. The native backends normalize positions before codegen
 /// (dynasm `prepare_ops_for_compile`, cranelift `normalize_ops_for_codegen_simple`);
 /// the wasm backend does the same here.
-fn normalize_ops_for_codegen(inputargs: &[InputArgRc], ops: &[OpRc]) -> Vec<Op> {
+fn normalize_ops_for_codegen(
+    inputargs: &[InputArgRc],
+    ops: &[OpRc],
+    arena: &CompileArena,
+) -> Vec<Op> {
     let num_inputs = inputargs.len() as u32;
-    ops.iter()
+    let normalized: Vec<Op> = ops
+        .iter()
         .enumerate()
         .map(|(op_idx, op)| {
             let normalized = (**op).clone();
@@ -4767,7 +4778,9 @@ fn normalize_ops_for_codegen(inputargs: &[InputArgRc], ops: &[OpRc]) -> Vec<Op> 
             }
             normalized
         })
-        .collect()
+        .collect();
+    arena.adopt_args_of(ops);
+    normalized
 }
 
 fn wasm_unsupported_trace_reason(ops: &[Op], allow_ca: bool) -> Option<String> {
@@ -5479,8 +5492,9 @@ impl majit_backend::Backend for WasmBackend {
         if let Some(clt) = token.compiled_loop_token() {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
-        let mut ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops);
-        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned);
+        let arena = CompileArena::new();
+        let mut ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops, &arena);
+        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
         // Locs are read by `rewrite_ops_for_gc`. An entry bridge's tail
         // offsets depend only on the target's prefix and `frame_bytes`, which
         // `extend` keeps even when the post-rewrite slot count is larger.
@@ -5510,7 +5524,8 @@ impl majit_backend::Backend for WasmBackend {
             diag_bump(25);
             return decline_compile_loop(BackendError::Unsupported(reason));
         }
-        let (ops_owned, rewrite_keep, gc_table) = self.rewrite_ops_for_gc(ops_owned);
+        let (ops_owned, rewrite_keep, gc_table) =
+            self.rewrite_ops_for_gc(ops_owned, Rc::clone(&arena));
         let gc_table_base = gc_table.as_ref().map_or(0, |t| t.base_addr() as u32);
         let ops: &[Op] = &ops_owned;
         // Freeze this token's generated frame layout before CA resolution.  A
@@ -5656,6 +5671,7 @@ impl majit_backend::Backend for WasmBackend {
                     ..codegen::CaParams::default()
                 },
             ),
+            arena,
         };
         // `assembler.py` `_check_frame_depth`: a loop can run on a JITFRAME
         // another trace allocated (CALL_ASSEMBLER, a JUMP, a re-emitted
@@ -6016,7 +6032,8 @@ impl majit_backend::Backend for WasmBackend {
         // positional slot `k`, independently of the bridge value id, so no
         // extra recovery layout is needed. `descr_owning_jct` names the
         // source loop (`compile.py do_compile_bridge` / `assemble_bridge`).
-        let ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops);
+        let arena = CompileArena::new();
+        let ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops, &arena);
         if let Some(reason) = missing_call_assembler_locs(&ops_owned) {
             diag_bump(1);
             // This trace's callee locs are unpublished. A later trace of
@@ -6024,7 +6041,8 @@ impl majit_backend::Backend for WasmBackend {
             return Err(BackendError::CompilationFailed(reason));
         }
         // A bridge gets its own table, like `compile_loop`'s.
-        let (ops_owned, rewrite_keep, gc_table) = self.rewrite_ops_for_gc(ops_owned);
+        let (ops_owned, rewrite_keep, gc_table) =
+            self.rewrite_ops_for_gc(ops_owned, Rc::clone(&arena));
         let gc_table_base = gc_table.as_ref().map_or(0, |t| t.base_addr() as u32);
         let ops: &[Op] = &ops_owned;
         diag_bump(0); // compile_bridge entered
@@ -6606,6 +6624,7 @@ impl majit_backend::Backend for WasmBackend {
                             arg_inputargs: codegen::arg_inputargs(&ops_owned),
                             gc_table_base,
                             gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
+                            arena: Rc::clone(&arena),
                         };
                         if self.install_inline_region(&owner, region) {
                             self.trace_counter += 1;
@@ -6713,6 +6732,7 @@ impl majit_backend::Backend for WasmBackend {
                 arg_inputargs: codegen::arg_inputargs(&ops_owned),
                 gc_table_base,
                 gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
+                arena: Rc::clone(&arena),
             };
             // The owner's size prices this merge alone.
             let owner_module_bytes =
@@ -6755,6 +6775,7 @@ impl majit_backend::Backend for WasmBackend {
             external_jump_wide_slot,
             frame: source_frame,
             ca: ca_params,
+            arena,
         };
         // `assembler.py` `_assemble` takes `max(frame_depth, target jfi_frame_depth)`.
         // `assemble_bridge` always emits `_check_frame_depth` and
@@ -7436,6 +7457,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalized_ops_own_wide_args_and_failargs() {
+        use majit_ir::OpCode;
+        use majit_ir::operand::Operand;
+
+        // history.py TreeLoop.operations keeps its Const boxes reachable;
+        // deferred module builds must retain them after the frontend drops.
+        let frontend = CompileArena::new();
+        let arena = CompileArena::new();
+        let value = Value::Int(i64::MAX);
+        let guard = OpRc::new(Op::new(
+            OpCode::GuardTrue,
+            &[Operand::const_from_value_in(value, &frontend)],
+        ));
+        guard.setfailargs(smallvec::smallvec![Operand::const_from_value_in(
+            Value::Float(-0.0),
+            &frontend,
+        )]);
+        let ops = normalize_ops_for_codegen(&[], &[guard], &arena);
+        assert_eq!(arena.const_count(), 2);
+        drop(frontend);
+        assert_eq!(ops[0].arg(0).const_value(), Some(value));
+        let failargs = ops[0].getfailargs().unwrap();
+        assert_eq!(
+            failargs[0].const_value().unwrap().as_float().to_bits(),
+            (-0.0_f64).to_bits(),
+        );
+    }
+
+    #[test]
     fn force_arg_word_reads_precomputed_locs_with_holes_and_tail() {
         let source = codegen::FrameGeometry::compact(1, 0, 0, 2);
         let frame = source.extend(1, 0, 4);
@@ -7517,7 +7567,7 @@ mod tests {
     use majit_gc::collector::MiniMarkGC;
     use majit_gc::trace::TypeInfo;
     use majit_ir::InputArg;
-    use majit_ir::forwarding::bound_operand_from_opref as rb;
+    use majit_ir::forwarding::bound_operand_from_opref;
 
     #[test]
     fn boxed_identity_hash_reads_through_the_raw_mirror() {
@@ -7611,7 +7661,12 @@ mod tests {
 
     /// Peeled loop: preamble value `kept` is used after the LABEL and is not
     /// a LABEL argument, so the resume loader reads a capture slot.
-    fn compile_peeled_label(token_number: u64, capture: bool) -> (WasmBackend, JitCellToken) {
+    fn compile_peeled_label(
+        token_number: u64,
+        capture: bool,
+    ) -> (WasmBackend, JitCellToken, Rc<CompileArena>) {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = JitCellToken::new(token_number as i64);
         let label = majit_ir::make_loop_target_descr(token_number, false);
@@ -7651,19 +7706,20 @@ mod tests {
         backend
             .compile_loop(&inputargs, &[kept, carried, label_op, finish, jump], &token)
             .expect("peeled loop compiles");
-        (backend, token)
+        (backend, token, arena)
     }
 
     #[test]
     fn dispatch_key_entry_refuses_a_label_that_reads_captures() {
         let _compile_guard = failguard::lock_cpu();
-        let (capture_backend, capture_token) = compile_peeled_label(9_910_301, true);
+        let (capture_backend, capture_token, _capture_arena) =
+            compile_peeled_label(9_910_301, true);
         assert!(capture_backend.supports_dispatch_key_entry());
         assert!(
             !capture_backend.supports_dispatch_key_entry_for(&capture_token, 1),
             "a LABEL resume loader that reads a capture slot cannot take a fresh host frame"
         );
-        let (plain_backend, plain_token) = compile_peeled_label(9_910_302, false);
+        let (plain_backend, plain_token, _plain_arena) = compile_peeled_label(9_910_302, false);
         assert!(plain_backend.supports_dispatch_key_entry_for(&plain_token, 1));
     }
 
@@ -7690,6 +7746,7 @@ mod tests {
                 arg_inputargs: Vec::new(),
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             },
             remap: None,
             retry_on_sibling: false,
@@ -7719,6 +7776,8 @@ mod tests {
     #[test]
     fn free_loop_releases_slot_cells_and_registries() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = JitCellToken::new(9_910_001);
         let label = majit_ir::make_loop_target_descr(70, false);
@@ -7870,6 +7929,8 @@ mod tests {
     #[test]
     fn closing_jump_resolves_after_unrelated_loop_is_freed() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let token = JitCellToken::new(9_910_101);
@@ -7982,6 +8043,8 @@ mod tests {
     #[test]
     fn bridge_attached_reads_the_patched_descr() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = std::sync::Arc::new(JitCellToken::new(9_910_401));
         let clt = token.compiled_loop_token_expect();
@@ -8548,7 +8611,14 @@ mod tests {
     #[test]
     fn redirect_call_assembler_grows_tmp_callback_frame_info() {
         let _compile_guard = failguard::lock_cpu();
-        fn compile_with_depth(backend: &mut WasmBackend, token: &JitCellToken, value_count: u32) {
+        let arena = CompileArena::new();
+        fn compile_with_depth(
+            backend: &mut WasmBackend,
+            token: &JitCellToken,
+            value_count: u32,
+            arena: &CompileArena,
+        ) {
+            let rb = |r| bound_operand_from_opref(r, arena);
             let inputargs = vec![InputArg::new_int_rc(0)];
             let mut previous = majit_ir::OpRef::input_arg_int(0);
             let mut ops = Vec::new();
@@ -8585,8 +8655,8 @@ mod tests {
         let mut backend = WasmBackend::new();
         let tmp = JitCellToken::new(9_900_060);
         let real = JitCellToken::new(9_900_061);
-        compile_with_depth(&mut backend, &tmp, 1);
-        compile_with_depth(&mut backend, &real, 96);
+        compile_with_depth(&mut backend, &tmp, 1, &arena);
+        compile_with_depth(&mut backend, &real, 96, &arena);
 
         let tmp_clt = tmp.compiled_loop_token().expect("tmp callback CLT");
         let real_clt = real.compiled_loop_token().expect("real loop CLT");
@@ -8619,6 +8689,8 @@ mod tests {
     #[test]
     fn compile_loop_publishes_full_signed_item_depth() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = JitCellToken::new(9_900_071);
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -8751,6 +8823,8 @@ mod tests {
     #[test]
     fn compile_loop_remembers_gc_table_for_minor_collection() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(majit_gc::collector::GcConfig {
             nursery_size: 65536,
             large_object_threshold: 1024,
@@ -8803,6 +8877,8 @@ mod tests {
     #[test]
     fn nursery_alloc_params_accepts_call_malloc_nursery() {
         let _compile_guard = failguard::FAIL_DESCR_TEST_LOCK.lock();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let gc = MiniMarkGC::new();
         let mut backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
@@ -8858,9 +8934,10 @@ mod tests {
         let _ = backend;
     }
 
-    fn u1_new_setfield_ops(type_id: u32) -> (Vec<InputArgRc>, Vec<OpRc>) {
+    fn u1_new_setfield_ops(type_id: u32, arena: &CompileArena) -> (Vec<InputArgRc>, Vec<OpRc>) {
         use majit_ir::descr::{SimpleFieldDescr, SimpleSizeDescr};
         use std::sync::Arc;
+        let rb = |r| bound_operand_from_opref(r, arena);
         let pointer_field = Arc::new(SimpleFieldDescr::new(
             0,
             0,
@@ -8907,6 +8984,7 @@ mod tests {
         inputargs: Vec<InputArgRc>,
         ops: Vec<Op>,
         arg_producers: Vec<OpRc>,
+        arena: Rc<CompileArena>,
     ) -> codegen::ModuleBuildInputs {
         codegen::ModuleBuildInputs {
             inputargs,
@@ -8935,6 +9013,7 @@ mod tests {
             external_jump_key: 0,
             frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
             ca: codegen::CaParams::default(),
+            arena,
         }
     }
 
@@ -8953,15 +9032,26 @@ mod tests {
     }
 
     /// The normalize + GC rewrite half of [`WasmBackend::compile_loop`], with
-    /// the codegen that follows it left off.
+    /// the codegen that follows it left off. Returns the rewrite arena so
+    /// `Operand` `OP_CONST` cells (`RewriteState::const_int` /
+    /// `CompileArena::mint_const`) stay alive after `rewrite_ops_for_gc`
+    /// returns — the same owner `compile_loop` keeps on
+    /// `ModuleBuildInputs.arena`.
     fn prepare_ops_for_compile(
         backend: &mut WasmBackend,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
-    ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
-        let mut ops_owned = normalize_ops_for_codegen(inputargs, ops);
-        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned);
-        backend.rewrite_ops_for_gc(ops_owned)
+    ) -> (
+        Vec<Op>,
+        Vec<OpRc>,
+        Option<Arc<majit_gc::GcTable>>,
+        Rc<CompileArena>,
+    ) {
+        let arena = CompileArena::new();
+        let mut ops_owned = normalize_ops_for_codegen(inputargs, ops, &arena);
+        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
+        let (ops, keep, table) = backend.rewrite_ops_for_gc(ops_owned, Rc::clone(&arena));
+        (ops, keep, table, arena)
     }
 
     /// Adjacent `New`s merge into `CallMallocNursery` + `NurseryPtrIncrement`.
@@ -8974,8 +9064,9 @@ mod tests {
         let type_id = gc.register_type(TypeInfo::simple(16));
         let mut backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
-        let (inputargs, ops) = u1_new_setfield_ops(type_id);
-        let (prepared, _keep, _) = prepare_ops_for_compile(&mut backend, &inputargs, &ops);
+        let arena = CompileArena::new();
+        let (inputargs, ops) = u1_new_setfield_ops(type_id, &arena);
+        let (prepared, _keep, _, _arena) = prepare_ops_for_compile(&mut backend, &inputargs, &ops);
         assert!(
             prepared
                 .iter()
@@ -9000,6 +9091,8 @@ mod tests {
     #[test]
     fn gc_rewrite_on_one_table_for_operand_and_failarg_constptr() {
         let _compile_guard = failguard::FAIL_DESCR_TEST_LOCK.lock();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(majit_gc::collector::GcConfig {
             nursery_size: 65536,
             large_object_threshold: 1024,
@@ -9016,7 +9109,7 @@ mod tests {
         same.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[rb(majit_ir::OpRef::ref_op(1))]);
         finish.setfailargs(vec![rb(majit_ir::OpRef::const_ptr(root))].into());
-        let (prepared, _keep, table) =
+        let (prepared, _keep, table, _arena) =
             prepare_ops_for_compile(&mut backend, &[], &[OpRc::new(same), OpRc::new(finish)]);
         let table = table.expect("operand ConstPtr must intern into a gc table");
         assert_eq!(table.slot(0), root);
@@ -9066,6 +9159,8 @@ mod tests {
     #[test]
     fn gc_rewrite_newarray_slow_path_has_no_jit_call() {
         let _compile_guard = failguard::FAIL_DESCR_TEST_LOCK.lock();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         use majit_ir::descr::SimpleArrayDescr;
         use std::sync::Arc;
         let mut backend = WasmBackend::new();
@@ -9083,7 +9178,7 @@ mod tests {
         arr.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);
         let inputargs = vec![InputArg::from_type_rc(majit_ir::Type::Int, 0)];
-        let (prepared, keep, _) = prepare_ops_for_compile(
+        let (prepared, keep, _, arena) = prepare_ops_for_compile(
             &mut backend,
             &inputargs,
             &[OpRc::new(arr), OpRc::new(finish)],
@@ -9095,7 +9190,7 @@ mod tests {
             "runtime-length NewArray without a nursery must take the CallR slow path: {:?}",
             prepared.iter().map(|op| op.opcode).collect::<Vec<_>>()
         );
-        let inputs = test_module_inputs(inputargs, prepared, keep);
+        let inputs = test_module_inputs(inputargs, prepared, keep, arena);
         let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("slow-path module");
         let names = wasm_import_names(&bytes);
         assert!(
@@ -9133,7 +9228,7 @@ mod tests {
         new_op.setdescr(Arc::new(size));
         new_op.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);
-        let (prepared, _keep, _) =
+        let (prepared, _keep, _, _arena) =
             prepare_ops_for_compile(&mut backend, &[], &[OpRc::new(new_op), OpRc::new(finish)]);
         let word = std::mem::size_of::<usize>() as i64;
         let sized = prepared.iter().any(|op| {

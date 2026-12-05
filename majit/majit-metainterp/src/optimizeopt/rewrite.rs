@@ -281,7 +281,7 @@ impl OptRewrite {
             && ctx.get_constant_int_box(&inner.arg_ref(1).get_box_replacement(false))
                 == Some(i64::MIN)
         {
-            let arg_zero = Operand::const_(majit_ir::Const::Int(0));
+            let arg_zero = Operand::const_in(majit_ir::Const::Int(0), &ctx.arena);
             let new_op = Op::new(OpCode::IntLt, &[inner.arg(0), arg_zero.clone()]);
             new_op.pos().set(op.pos().get());
             return OptimizationResult::Emit(new_op);
@@ -926,7 +926,7 @@ impl OptRewrite {
         // Python's modulo: valid even for negative x.
         // RPython: replace_op_with + send_extra_operation (routes through passes).
         if val & (val - 1) == 0 {
-            let arg_mask = Operand::const_(Const::Int(val - 1));
+            let arg_mask = Operand::const_in(Const::Int(val - 1), &ctx.arena);
             let and_op = Op::new(OpCode::IntAnd, &[arg1, arg_mask.clone()]);
             and_op.pos().set(op.pos().get());
             let and_op = OpRc::new_in(&ctx.arena, and_op);
@@ -1028,7 +1028,7 @@ impl OptRewrite {
         // rewrite.py:756-757: x // power_of_two → x >> shift
         if val & (val - 1) == 0 {
             let shift = val.trailing_zeros() as i64;
-            let arg_shift = Operand::const_(Const::Int(shift));
+            let arg_shift = Operand::const_in(Const::Int(shift), &ctx.arena);
             let rshift_op = Op::new(OpCode::IntRshift, &[arg1, arg_shift.clone()]);
             rshift_op.pos().set(op.pos().get());
             let rshift_op = OpRc::new_in(&ctx.arena, rshift_op);
@@ -1231,7 +1231,7 @@ impl OptRewrite {
                     .map(|ad| ad.item_type())
                     .unwrap_or(majit_ir::Type::Int);
                 let opcode = OpCode::getarrayitem_for_type(item_type);
-                let arg_idx = Operand::const_(Const::Int(index + source_start));
+                let arg_idx = Operand::const_in(Const::Int(index + source_start), &ctx.arena);
                 let getop = Op::new(opcode, &[source_b.clone(), arg_idx.clone()]);
                 getop.setdescr(arraydescr.clone());
                 let getop = OpRc::new_in(&ctx.arena, getop);
@@ -1252,7 +1252,7 @@ impl OptRewrite {
                 ctx.with_ptr_info_mut(&dest_b, |info| info.setitem(idx, val.clone()));
             } else {
                 // rewrite.py: emit SETARRAYITEM_GC
-                let arg_idx = Operand::const_(Const::Int(index + dest_start));
+                let arg_idx = Operand::const_in(Const::Int(index + dest_start), &ctx.arena);
                 let arg_val = val;
                 let setop = Op::new(
                     OpCode::SetarrayitemGc,
@@ -1429,7 +1429,7 @@ impl OptRewrite {
             if Self::is_exact_power_of_two(divisor) {
                 let reciprocal = 1.0 / divisor;
                 if Self::is_exact_power_of_two(reciprocal) {
-                    let arg_recip = Operand::const_(Const::Float(reciprocal));
+                    let arg_recip = Operand::const_in(Const::Float(reciprocal), &ctx.arena);
                     let new_op = Op::new(OpCode::FloatMul, &[arg0, arg_recip.clone()]);
                     new_op.pos().set(op.pos().get());
                     return OptimizationResult::Emit(new_op);
@@ -2354,7 +2354,7 @@ mod tests {
 
     /// Producer-position trace spec. A consumer's `args` name the result
     /// positions of earlier producers in the same spec slice, so no op-arg
-    /// is constructed as a position-only `Operand::from_opref(...)` box;
+    /// is constructed as a position-only Operand Box from a bare OpRef;
     /// [`build_specs`] later binds each arg to its producing `OpRc`.
     #[derive(Clone)]
     struct OpSpec {
@@ -2605,7 +2605,7 @@ mod tests {
             }),
         );
 
-        let func = Operand::const_from_value(Value::Int(func_val));
+        let func = Operand::const_from_value_in(Value::Int(func_val), &ctx.arena);
         let mut op = Op::new(OpCode::CallLoopinvariantI, &[func]);
         op.pos().set(OpRef::int_op(2));
         resolve_op_args_in_ctx(&mut op, &mut ctx);
@@ -2994,7 +2994,7 @@ mod tests {
         let input =
             majit_ir::InputArgRc::new(majit_ir::InputArg::from_type(majit_ir::Type::Ref, 0));
         let arg = Operand::from_bound_inputarg(&input);
-        arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)));
+        arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)), &ctx.arena);
         let guard = Op::new(OpCode::GuardIsnull, std::slice::from_ref(&arg));
         guard.pos().set(OpRef::void_op(0));
         let guard_rc = OpRc::new(guard.clone());
@@ -3011,10 +3011,13 @@ mod tests {
             majit_ir::InputArgRc::new(majit_ir::InputArg::from_type(majit_ir::Type::Ref, 0));
         let arg = Operand::from_bound_inputarg(&input);
         let value = majit_ir::GcRef(42);
-        arg.set_forwarded_const(majit_ir::Const::from_gcref(value));
+        arg.set_forwarded_const(majit_ir::Const::from_gcref(value), &ctx.arena);
         let guard = Op::new(
             OpCode::GuardValue,
-            &[arg, Operand::const_from_value(majit_ir::Value::Ref(value))],
+            &[
+                arg,
+                Operand::const_from_value_in(majit_ir::Value::Ref(value), &ctx.arena),
+            ],
         );
         guard.pos().set(OpRef::void_op(0));
         let guard_rc = OpRc::new(guard.clone());
@@ -3708,6 +3711,7 @@ mod tests {
         // a live producer, and GUARD_VALUE's expected operand is the literal
         // ConstInt(0) — so every arg sheds to Operand::{InputArg,Op,Const}.
         use crate::history::test_support::bound_inputarg_operand;
+        let arena = majit_ir::CompileArena::new();
         let (_i0, i0_rc) = bound_inputarg_operand(majit_ir::Type::Int, 0);
         let (_i1, i1_rc) = bound_inputarg_operand(majit_ir::Type::Int, 1);
         // A live producer for v (IntGt result) at int_op(2), held in
@@ -3724,7 +3728,7 @@ mod tests {
             OpCode::GuardValue,
             &[
                 Operand::from_bound_op(&int_gt),
-                Operand::const_from_value(Value::Int(0)),
+                Operand::const_from_value_in(Value::Int(0), &arena),
             ],
         );
         let finish = Op::new(OpCode::Finish, &[]);
@@ -3761,7 +3765,7 @@ mod tests {
         let neg_one = b.const_int(-1);
         let prod = b.op(OpCode::IntMul, &[x.clone(), neg_one]);
         b.op(OpCode::Finish, &[prod]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![x.clone()];
@@ -3785,10 +3789,11 @@ mod tests {
         // x * (-1.0) → FLOAT_NEG(x)
         let mut b = crate::history::test_support::TraceBuilder::new();
         let x = b.input(majit_ir::Type::Float, 0);
-        let neg_one = Operand::const_from_value(Value::Float(-1.0));
+        let arena = majit_ir::CompileArena::new();
+        let neg_one = Operand::const_from_value_in(Value::Float(-1.0), &arena);
         let prod = b.op(OpCode::FloatMul, &[x.clone(), neg_one]);
         b.op(OpCode::Finish, &[prod]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![x.clone()];
@@ -3805,12 +3810,12 @@ mod tests {
     fn test_cond_call_n_zero_removes() {
         // COND_CALL_N(0, func, args...) → removed (condition is false)
         let mut b = crate::history::test_support::TraceBuilder::new();
-        let cond = Operand::const_from_value(Value::Int(0));
+        let cond = b.const_int(0);
         let func = b.input(majit_ir::Type::Int, 0);
         let arg = b.input(majit_ir::Type::Int, 1);
         b.op(OpCode::CondCallN, &[cond, func.clone(), arg.clone()]);
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![func.clone(), arg.clone()];
         opt.add_pass(Box::new(OptRewrite::new()));
@@ -3829,12 +3834,12 @@ mod tests {
     fn test_cond_call_n_nonzero_converts() {
         // COND_CALL_N(1, func, args...) → CALL_N(func, args...)
         let mut b = crate::history::test_support::TraceBuilder::new();
-        let cond = Operand::const_from_value(Value::Int(1));
+        let cond = b.const_int(1);
         let func = b.input(majit_ir::Type::Int, 0);
         let arg = b.input(majit_ir::Type::Int, 1);
         b.op(OpCode::CondCallN, &[cond, func.clone(), arg.clone()]);
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![func.clone(), arg.clone()];
         opt.add_pass(Box::new(OptRewrite::new()));

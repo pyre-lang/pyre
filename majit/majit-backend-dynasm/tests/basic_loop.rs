@@ -13,15 +13,15 @@ use std::sync::LazyLock;
 
 use majit_backend::{Backend, JitCellToken, STATUS_TYPE_MASK, make_resume_guard_descr_typed};
 use majit_ir::{
-    GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value, make_array_descr,
-    make_loop_target_descr,
+    CompileArena, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+    make_array_descr, make_loop_target_descr,
 };
 
 use majit_backend_dynasm::runner::DynasmBackend;
 
 static EXCEPTION_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref as rb};
+use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref};
 
 #[test]
 fn test_just_finish() {
@@ -51,6 +51,8 @@ fn test_just_finish() {
 
 #[test]
 fn guard_not_forced_2_arms_returned_force_token_and_preserves_failargs() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(101);
@@ -89,6 +91,8 @@ fn guard_not_forced_2_arms_returned_force_token_and_preserves_failargs() {
 
 #[test]
 fn test_simple_int_add() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
@@ -131,6 +135,8 @@ fn test_simple_int_add() {
 
 #[test]
 fn test_finish_infers_int_type_when_explicit_types_are_empty() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(11);
@@ -164,6 +170,8 @@ fn test_finish_infers_int_type_when_explicit_types_are_empty() {
 
 #[test]
 fn test_float_add() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
@@ -209,6 +217,8 @@ fn test_float_add() {
 /// the assertions compare bit patterns rather than values.
 #[test]
 fn test_float_neg_keeps_the_sign_of_zero() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
@@ -247,6 +257,8 @@ fn test_float_neg_keeps_the_sign_of_zero() {
 
 #[test]
 fn test_setarrayitem_raw_float_roundtrip() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(23);
@@ -296,6 +308,8 @@ fn test_setarrayitem_raw_float_roundtrip() {
 
 #[test]
 fn test_setarrayitem_raw_float_roundtrip_with_variable_index() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(24);
@@ -352,6 +366,8 @@ fn test_guard_and_loop() {
     // i2 = int_lt(i1, CONST_5)
     // guard_true(i2)   [fail_args: i1]
     // jump(i1)
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
@@ -409,6 +425,8 @@ fn test_guard_and_loop() {
 /// and identity-moves the invariant slot.
 #[test]
 fn a_jump_that_carries_a_label_invariant_slot_compiles() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(11);
@@ -467,6 +485,8 @@ fn a_jump_that_carries_a_label_invariant_slot_compiles() {
 #[test]
 #[should_panic(expected = "JUMP args (1)")]
 fn a_jump_shorter_than_its_label_is_rejected() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(12);
@@ -499,6 +519,8 @@ fn a_jump_shorter_than_its_label_is_rejected() {
 /// guard operand's deadframe slot, independent of the guard's fail arguments.
 #[test]
 fn guard_value_gets_a_per_value_counter_when_its_operand_is_not_a_failarg() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(2);
@@ -562,6 +584,8 @@ fn guard_value_gets_a_per_value_counter_when_its_operand_is_not_a_failarg() {
 /// `GUARD_VALUE` means it failed on entry.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_float_guard_value_loop(rhs: OpRef, f0: f64, f1: f64) -> (bool, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(3);
@@ -658,6 +682,8 @@ fn guard_value_on_a_float_against_a_float_box() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn cast_const_float_uses_cvttsd2si_and_cvtsd2ss() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(48);
@@ -727,6 +753,8 @@ fn cast_const_float_uses_cvttsd2si_and_cvtsd2ss() {
 #[test]
 fn float_frame_slots_rotated_across_jump() {
     const N: u32 = 24;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(7);
@@ -798,6 +826,8 @@ fn float_frame_slots_rotated_across_jump() {
 
 #[test]
 fn test_float_loop_carried_across_jump() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
@@ -881,6 +911,8 @@ fn test_float_loop_carried_across_jump() {
 
 #[test]
 fn test_gc_typeinfo_guards_use_dynasm_emit() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut gc = majit_gc::collector::MiniMarkGC::new();
     let root_tid = gc.register_type(majit_gc::TypeInfo::object(16));
     let child_tid = gc.register_type(majit_gc::TypeInfo::object_subclass(16, root_tid));
@@ -937,6 +969,8 @@ fn test_gc_typeinfo_guards_use_dynasm_emit() {
 
 #[test]
 fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
         let root_tid = gc.register_type(majit_gc::TypeInfo::object(16));
@@ -1094,6 +1128,8 @@ fn guard_subclass_vtable_range_without_type_info() {
     let mut other_obj = Obj { typeptr: &other };
 
     let prev = majit_backend::cpu_subclassrange_min_offset();
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     backend.set_vtable_offset(Some(0));
@@ -1149,6 +1185,8 @@ fn guard_subclass_vtable_range_without_type_info() {
 #[test]
 fn test_exception_guards_use_dynasm_emit() {
     let _guard = EXCEPTION_TEST_LOCK.lock();
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     majit_backend_dynasm::jit_exc_clear();
 
     let mut backend = DynasmBackend::new();
@@ -1195,6 +1233,8 @@ fn test_exception_guards_use_dynasm_emit() {
 #[test]
 fn guard_exception_mismatch_saves_the_value_in_jf_guard_exc() {
     let _guard = EXCEPTION_TEST_LOCK.lock();
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     majit_backend_dynasm::jit_exc_clear();
 
     let mut backend = DynasmBackend::new();
@@ -1240,6 +1280,8 @@ fn restore_exception_writes_both_cells() {
     let _guard = EXCEPTION_TEST_LOCK.lock();
 
     let run = |class: OpRef, value: OpRef, inputargs: &[InputArgRc], args: &[Value]| {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         majit_backend_dynasm::jit_exc_clear();
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
@@ -1366,6 +1408,8 @@ fn test_int_binop_wide_immediate_is_not_truncated() {
     // half, so `x & 0xFFFF_FFFF_FFFF` degenerated to `x & -1` (a no-op).
     // regloc.py:456-464 routes such immediates through the scratch register.
     let mask = 0xFFFF_FFFF_FFFFi64;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(45);
@@ -1400,6 +1444,8 @@ fn test_int_add_wide_immediate_is_not_truncated() {
     // Twin of the AND test for the LEA-form `int_add` emitter: a 2^32
     // addend truncated to imm32 would add 0.
     let addend = 1i64 << 32;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(46);
@@ -1437,6 +1483,8 @@ fn test_int_add_wide_immediate_is_not_truncated() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn gc_store_indexed_const_float_survives_ip0_index_combine() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut storage = vec![0xA5u8; 64];
     let base_ptr = storage.as_mut_ptr();
     let mut backend = DynasmBackend::new();

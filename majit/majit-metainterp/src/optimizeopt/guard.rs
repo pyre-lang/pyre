@@ -926,6 +926,7 @@ mod tests {
         let i0 = rooted_inputarg_operand(Type::Int, 0);
         let i1 = rooted_inputarg_operand(Type::Int, 1);
         opt.trace_inputargs = vec![i0.clone(), i1.clone()];
+        let arena = &opt.arena;
         // v = (i0 > i1): intbounds bounds the comparison result to [0,1].
         let int_gt = OpRc::new(Op::new(OpCode::IntGt, &[i0, i1]));
         int_gt.pos().set(OpRef::int_op(100));
@@ -933,7 +934,7 @@ mod tests {
         // guard_value(v, 1)
         let guard_value = OpRc::new(Op::new(
             OpCode::GuardValue,
-            &[v, Operand::const_from_value(Value::Int(1))],
+            &[v, Operand::const_from_value_in(Value::Int(1), arena)],
         ));
         guard_value.pos().set(OpRef::void_op(0));
 

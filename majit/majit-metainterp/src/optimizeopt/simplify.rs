@@ -146,7 +146,7 @@ mod tests {
     /// indexes. Every op-arg sheds to `Operand::{InputArg,Op,Const}` — never
     /// the position-only `Operand::Box`.
     fn run_trace(builder: TraceBuilder) -> Vec<Op> {
-        let (ops, inputs) = builder.build();
+        let (ops, inputs, _arena) = builder.build();
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.add_pass(Box::new(OptSimplify::new()));
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);

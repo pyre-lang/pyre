@@ -11,6 +11,8 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+use majit_ir::CompileArena;
 use majit_ir::operand::Operand;
 use majit_ir::{InputArg, Op, OpCode, Type, Value};
 
@@ -747,18 +749,23 @@ mod tests {
     #[test]
     fn const_operands_reserve_a_memo_slot() {
         let mut memo = VarMemo::default();
+        let arena = CompileArena::new();
         assert_eq!(memo.operand(&Operand::none()), "-");
-        assert_eq!(memo.operand(&Operand::const_from_value(Value::Int(5))), "5");
         assert_eq!(
-            memo.operand(&Operand::const_from_value(Value::Ref(majit_ir::GcRef(
-                0x1000
-            )))),
+            memo.operand(&Operand::const_from_value_in(Value::Int(5), &arena)),
+            "5"
+        );
+        assert_eq!(
+            memo.operand(&Operand::const_from_value_in(
+                Value::Ref(majit_ir::GcRef(0x1000)),
+                &arena
+            )),
             "ConstPtr(ptr1)"
         );
         // ConstInt reserved slot 0; ConstPtr reserved slot 1; the next
         // named box is 2. Value::Void must not steal a slot.
         assert_eq!(
-            memo.operand(&Operand::const_from_value(Value::Void)),
+            memo.operand(&Operand::const_from_value_in(Value::Void, &arena)),
             "None"
         );
         let i = InputArg::new_int(0);
@@ -768,12 +775,16 @@ mod tests {
     #[test]
     fn const_class_uses_addr2name() {
         let mut memo = VarMemo::default();
+        let arena = CompileArena::new();
         memo.addr2name.insert(0x10000, "alpha".into());
         assert_eq!(
-            memo.operand(&Operand::const_from_value(Value::Int(0x10000))),
+            memo.operand(&Operand::const_from_value_in(Value::Int(0x10000), &arena)),
             "ConstClass(alpha)"
         );
-        assert_eq!(memo.operand(&Operand::const_from_value(Value::Int(5))), "5");
+        assert_eq!(
+            memo.operand(&Operand::const_from_value_in(Value::Int(5), &arena)),
+            "5"
+        );
     }
 
     #[test]
@@ -799,8 +810,9 @@ mod tests {
         assert_eq!(python_float_str(f64::NEG_INFINITY), "-inf");
         assert_eq!(python_float_str(f64::NAN), "nan");
         let mut memo = VarMemo::default();
+        let arena = CompileArena::new();
         assert_eq!(
-            memo.operand(&Operand::const_from_value(Value::Float(1.0))),
+            memo.operand(&Operand::const_from_value_in(Value::Float(1.0), &arena)),
             "1.0"
         );
     }
@@ -808,8 +820,9 @@ mod tests {
     #[test]
     fn equal_const_ints_keep_separate_memo_slots() {
         let mut memo = VarMemo::default();
-        let a = Operand::const_from_value(Value::Int(5));
-        let b = Operand::const_from_value(Value::Int(5));
+        let arena = CompileArena::new();
+        let a = Operand::const_from_value_in(Value::Int(5), &arena);
+        let b = Operand::const_from_value_in(Value::Int(5), &arena);
         assert_eq!(memo.operand(&a), "5");
         assert_eq!(memo.operand(&b), "5");
         let i = InputArg::new_int(0);

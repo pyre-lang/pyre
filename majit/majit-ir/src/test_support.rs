@@ -1,17 +1,22 @@
 //! Helpers for downstream tests that need to construct backend input traces.
 
+use std::rc::Rc;
+
+use crate::compile_arena::CompileArena;
 use crate::operand::Operand;
 use crate::{DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type};
 
 pub struct RecordedTrace {
     pub inputargs: Vec<InputArgRc>,
     pub ops: Vec<OpRc>,
+    pub arena: Rc<CompileArena>,
 }
 
 pub struct Trace {
     inputargs: Vec<InputArgRc>,
     ops: Vec<OpRc>,
     next_position: u32,
+    arena: Rc<CompileArena>,
 }
 
 impl Trace {
@@ -20,6 +25,7 @@ impl Trace {
             inputargs: Vec::new(),
             ops: Vec::new(),
             next_position: 0,
+            arena: CompileArena::new(),
         }
     }
 
@@ -70,6 +76,7 @@ impl Trace {
         RecordedTrace {
             inputargs: self.inputargs,
             ops: self.ops,
+            arena: self.arena,
         }
     }
 
@@ -93,7 +100,7 @@ impl Trace {
 
     fn bind_operand(&self, opref: OpRef) -> Operand {
         if opref.is_none() || opref.is_constant() {
-            return Operand::from_opref(opref);
+            return Operand::from_opref_in(opref, &self.arena);
         }
         if matches!(
             opref,

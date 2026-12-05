@@ -18,8 +18,10 @@
 //! `rd_locs` decode removed entirely, and would be no control at all.
 mod common;
 use majit_backend::{Backend, JitCellToken};
-use majit_ir::forwarding::bound_operand_from_opref as rb;
-use majit_ir::{InputArg, Op, OpCode, OpRc, OpRef, Type, Value, make_loop_target_descr};
+use majit_ir::forwarding::bound_operand_from_opref;
+use majit_ir::{
+    CompileArena, InputArg, Op, OpCode, OpRc, OpRef, Type, Value, make_loop_target_descr,
+};
 
 use majit_backend_dynasm::runner::DynasmBackend;
 
@@ -29,6 +31,7 @@ struct Case {
     backend: DynasmBackend,
     token: JitCellToken,
     args: Vec<Value>,
+    _arena: std::rc::Rc<CompileArena>,
 }
 
 /// The same arguments in the `i64` spelling `execute_token_ints_raw` takes.
@@ -125,6 +128,8 @@ fn check_case(case: &Case) -> Vec<u16> {
 
 /// `finish(i0 + 1)` — one int fail arg, no guard.
 fn finish_one_int() -> Case {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
@@ -153,11 +158,14 @@ fn finish_one_int() -> Case {
         backend,
         token,
         args: vec![Value::Int(42)],
+        _arena: arena,
     }
 }
 
 /// A counting loop whose `guard_true` carries one int fail arg.
 fn guard_one_int() -> Case {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(2);
@@ -204,6 +212,7 @@ fn guard_one_int() -> Case {
         backend,
         token,
         args: vec![Value::Int(0)],
+        _arena: arena,
     }
 }
 
@@ -220,6 +229,8 @@ fn guard_one_int() -> Case {
 /// `size_of::<JitFrame>()` and counts BYTES (56); the encoder uses the arch
 /// one, and the two are not interchangeable.
 fn guard_float_and_int() -> Case {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(3);
@@ -292,6 +303,7 @@ fn guard_float_and_int() -> Case {
         backend,
         token,
         args: vec![Value::Float(0.0), Value::Int(0)],
+        _arena: arena,
     }
 }
 
@@ -300,6 +312,8 @@ fn guard_float_and_int() -> Case {
 /// (`llsupport/assembler.py store_info_on_descr`), which is the
 /// unmapped entry `_decode_pos` has to answer 0 for.
 fn guard_with_hole() -> Case {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(4);
@@ -352,6 +366,7 @@ fn guard_with_hole() -> Case {
         backend,
         token,
         args: vec![Value::Int(0)],
+        _arena: arena,
     }
 }
 

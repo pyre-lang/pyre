@@ -16,7 +16,7 @@
 // resume_guard_descr`.  PyPy `AbstractFailDescr._attrs_` (history.py)
 // carries none of these; Pyre's metainterp descr is the single source
 // of truth for both the `_attrs_` set and the backend-only cells.
-use majit_ir::{DescrRef, InputArgRc, OpRc};
+use majit_ir::{CompileArena, DescrRef, InputArgRc, OpRc};
 use std::sync::Arc;
 
 /// Inputs a later merged recompile (`assembler.py patch_jump_for_descr`)
@@ -34,6 +34,8 @@ pub struct MergeSource {
     /// collection may sweep its intern slot; the table slot is the copy the
     /// collector keeps forwarded.
     pub constptrs: Vec<RetainedConstPtr>,
+    /// Holds the constant cells `ops` name; the frontend arena they came from may drop first.
+    pub arena: std::rc::Rc<CompileArena>,
 }
 
 /// Where a reference constant sits in a retained op.

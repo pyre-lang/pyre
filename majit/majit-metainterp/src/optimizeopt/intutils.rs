@@ -69,8 +69,8 @@ impl IntBoundMakeGuards for IntBound {
         use majit_ir::{OpCode, OpRc, Type, Value};
 
         // history.py ConstInt: the value rides inline on the operand.
-        let const_int = |v: i64| Operand::const_from_value(Value::Int(v));
         let arena = std::rc::Rc::clone(&ctx.arena);
+        let const_int = |v: i64| Operand::const_from_value_in(Value::Int(v), &arena);
         // `op = ResOperation(opnum, [box, ConstInt(c)]); guards.append(op)`
         let mut producer = |opcode: OpCode, c: i64, guards: &mut Vec<OpRc>| {
             let op = OpRc::new_in(&arena, Op::new(opcode, &[box_.clone(), const_int(c)]));

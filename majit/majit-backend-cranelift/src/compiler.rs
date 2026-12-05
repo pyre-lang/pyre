@@ -5,6 +5,7 @@
 use indexmap::{IndexMap, IndexSet};
 use majit_ir::IndexMapExt;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -5086,8 +5087,9 @@ mod longevity_last_usage_tests {
 
         const K0: i64 = 0x00ab_c123;
         const K1: i64 = 0x007e_57ed;
-        let c0 = Operand::const_(Const::Int(K0));
-        let c1 = Operand::const_(Const::Int(K1));
+        let arena = CompileArena::new();
+        let c0 = Operand::const_in(Const::Int(K0), &arena);
+        let c1 = Operand::const_in(Const::Int(K1), &arena);
 
         let (i0, b0) = ia(Type::Int, 0);
         let unused_add = mk_rc(OpCode::IntAdd, &[c0.clone(), c1.clone()], 1);
@@ -9479,11 +9481,15 @@ fn snapshot_ops(ops: &[OpRc]) -> Vec<OpRc> {
 /// The trace id is assigned by `do_compile`; the caller fills it in once the
 /// compile succeeds.
 fn retained_merge_source(inputargs: &[InputArgRc], ops: &[OpRc]) -> MergeSource {
+    let ops = snapshot_ops(ops);
+    let arena = CompileArena::new();
+    arena.adopt_args_of(&ops);
     MergeSource {
         trace_id: 0,
         inputargs: snapshot_inputargs(inputargs),
-        ops: snapshot_ops(ops),
+        ops,
         constptrs: Vec::new(),
+        arena,
     }
 }
 
@@ -9692,14 +9698,16 @@ fn refresh_retained_constptrs(
     first_op: usize,
     constptrs: &[RetainedConstPtr],
     table: Option<&majit_gc::GcTable>,
+    arena: &CompileArena,
 ) -> Option<()> {
     for bound in constptrs {
         let Some(op) = bound.op.checked_sub(first_op).and_then(|i| ops.get(i)) else {
             continue;
         };
-        let fresh = majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-            table?.slot(bound.table_index),
-        ));
+        let fresh = majit_ir::operand::Operand::from_opref_in(
+            OpRef::const_ptr(table?.slot(bound.table_index)),
+            arena,
+        );
         match bound.at {
             ConstPtrUse::Arg(i) => op.args_slice_mut()[i] = fresh,
             ConstPtrUse::FailArg(i) => {
@@ -9870,6 +9878,7 @@ fn collect_merged_bridges(
     owner_ops: &[OpRc],
     owner: &JitCellToken,
     inherited_noexc: bool,
+    arena: &CompileArena,
 ) -> Option<Vec<MergedBridgePiece>> {
     // `guard_must_save_exception` used to make `merge_source_eligible` and
     // `ops_refuse_merge` drop every trace that contains `GuardNoException`.
@@ -9928,6 +9937,7 @@ fn collect_merged_bridges(
             0,
             &bridge_src.constptrs,
             bridge.gc_table.as_deref(),
+            arena,
         )?;
         pieces.push(MergedBridgePiece {
             source_guard_op: op_idx,
@@ -9958,6 +9968,7 @@ fn try_accept_family_member(
     owner: Arc<JitCellToken>,
     target_label_id: usize,
     members: &[FamilyMember],
+    arena: &CompileArena,
 ) -> Option<FamilyMember> {
     if std::ptr::eq(loop_token, &*owner) {
         return None;
@@ -9997,6 +10008,7 @@ fn try_accept_family_member(
             first_label,
             &src.constptrs,
             compiled.gc_table.as_deref(),
+            arena,
         )?;
         if ops_refuse_merge(&ops) {
             return None;
@@ -10004,7 +10016,7 @@ fn try_accept_family_member(
     }
     // `compiled` borrowed `owner`. Bridge collection needs `&owner` again.
     let invalidation_flag_ptr = token_invalidation_flag_ptr(&owner);
-    let bridges = collect_merged_bridges(&ops, &owner, false)?;
+    let bridges = collect_merged_bridges(&ops, &owner, false, arena)?;
     if bridges
         .iter()
         .any(|bridge| ops_refuse_merge(&bridge.ops) || !bridge_fail_arity_matches(&ops, bridge))
@@ -10065,6 +10077,7 @@ fn append_bridge_tree(
     pieces: &[MergedBridgePiece],
     owner: &JitCellToken,
     spliced: &mut Vec<usize>,
+    arena: &CompileArena,
 ) -> Option<()> {
     let mut appended = Vec::new();
     for bridge in pieces {
@@ -10083,7 +10096,8 @@ fn append_bridge_tree(
     while next < appended.len() {
         let (start, end, noexc_above) = appended[next];
         next += 1;
-        let Some(nested) = collect_merged_bridges(&combined[start..end], owner, noexc_above) else {
+        let Some(nested) = collect_merged_bridges(&combined[start..end], owner, noexc_above, arena)
+        else {
             continue;
         };
         for bridge in &nested {
@@ -10150,11 +10164,17 @@ fn prepare_merged_recompile(
             direct,
         )
     };
-    let pieces = collect_merged_bridges(&loop_ops, token, false)?;
+    let pieces = collect_merged_bridges(&loop_ops, token, false, arena)?;
     if pieces.is_empty() {
         return None;
     }
-    refresh_retained_constptrs(&loop_ops, 0, &loop_constptrs, loop_gc_table.as_deref())?;
+    refresh_retained_constptrs(
+        &loop_ops,
+        0,
+        &loop_constptrs,
+        loop_gc_table.as_deref(),
+        arena,
+    )?;
     if ops_refuse_merge(&loop_ops) {
         return None;
     }
@@ -10191,7 +10211,7 @@ fn prepare_merged_recompile(
         let Ok(owner) = handle.downcast::<JitCellToken>() else {
             continue;
         };
-        let Some(member) = try_accept_family_member(token, owner, id, &members) else {
+        let Some(member) = try_accept_family_member(token, owner, id, &members, arena) else {
             continue;
         };
         push_label_ids(&member.ops, &mut family_labels);
@@ -10214,6 +10234,7 @@ fn prepare_merged_recompile(
         &pieces,
         token,
         &mut spliced,
+        arena,
     )?;
     for member in &members {
         let input_map = member_input_map(&member.entry_args, &mut next_raw, arena);
@@ -10234,6 +10255,7 @@ fn prepare_merged_recompile(
             &member.bridges,
             &member.token,
             &mut spliced,
+            arena,
         )?;
     }
     // The recompile exists to splice the bridge just attached. A source
@@ -11779,20 +11801,22 @@ impl CraneliftBackend {
         &mut self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
-    ) -> (Vec<OpRc>, Vec<GcRef>) {
+    ) -> (Vec<OpRc>, Vec<GcRef>, Rc<CompileArena>) {
         // rewrite.py assemble_loop mutates the same ResOperation objects.
         normalize_ops_for_codegen_simple(inputargs, ops);
         inject_builtin_string_descrs(ops);
+        let arena = CompileArena::new();
         #[cfg(test)]
         if self.skip_gc_rewrite {
-            return (ops.to_vec(), vec![]);
+            return (ops.to_vec(), vec![], arena);
         }
         {
             let rewriter = self.gc_rewriter();
             // `RewriteState::const_int` emits fresh `ConstInt`s inline.
             // The rewriter emits `OpRc` producers whose consumers' args
             // point at them.
-            rewriter.rewrite_for_gc_with_constants(ops)
+            let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(ops, &arena);
+            (rewritten, gcrefs, arena)
         }
     }
 
@@ -11805,6 +11829,7 @@ impl CraneliftBackend {
         inputargs: &[InputArgRc],
         ops: &[OpRc],
         segments: &[MergeSegment],
+        arena: Rc<CompileArena>,
     ) -> Result<(Vec<OpRc>, Vec<GcRef>, Vec<usize>), BackendError> {
         normalize_ops_for_codegen_simple(inputargs, ops);
         inject_builtin_string_descrs(ops);
@@ -11821,7 +11846,7 @@ impl CraneliftBackend {
         }
         parts.push(&ops[cursor..]);
         let rewriter = self.gc_rewriter();
-        let Some((rewritten, gcrefs)) = rewriter.rewrite_for_gc_segments(&parts) else {
+        let Some((rewritten, gcrefs)) = rewriter.rewrite_for_gc_segments(&parts, &arena) else {
             return Err(BackendError::CompilationFailed(
                 "gc rewriter has no segmented rewrite".into(),
             ));
@@ -12184,20 +12209,31 @@ impl CraneliftBackend {
         is_bridge: bool,
         merge: Option<&MergePlan>,
         bridge_source_slots: Option<Vec<usize>>,
+        merge_arena: Option<Rc<CompileArena>>,
     ) -> Result<CompiledLoop, BackendError> {
         let mut merge_segment_buf: Vec<MergeSegment> =
             merge.map(|plan| plan.segments.clone()).unwrap_or_default();
         validate_call_assembler_rewrite_prereqs(ops)?;
+        let rewrite_arena;
         let (owner_prepared, gcrefs) = if merge_segment_buf.is_empty() {
-            self.prepare_ops_for_compile(inputargs, ops)
+            let (prepared, gcrefs, arena) = self.prepare_ops_for_compile(inputargs, ops);
+            rewrite_arena = arena;
+            (prepared, gcrefs)
         } else {
-            let (prepared, gcrefs, starts) =
-                self.prepare_merged_ops_for_compile(inputargs, ops, &merge_segment_buf)?;
+            let arena = merge_arena.unwrap_or_else(CompileArena::new);
+            let (prepared, gcrefs, starts) = self.prepare_merged_ops_for_compile(
+                inputargs,
+                ops,
+                &merge_segment_buf,
+                Rc::clone(&arena),
+            )?;
+            rewrite_arena = arena;
             for (segment, start) in merge_segment_buf.iter_mut().zip(starts) {
                 segment.start_op = start;
             }
             (prepared, gcrefs)
         };
+        let _keep_rewrite_arena = rewrite_arena;
         let ops = owner_prepared.as_slice();
         let source_guard_ops = resolve_merged_source_guards(ops, &merge_segment_buf)?;
         let merge_segments: &[MergeSegment] = &merge_segment_buf;
@@ -21624,9 +21660,15 @@ impl CraneliftBackend {
             return;
         };
         let flag_ptr = Arc::as_ptr(&token.invalidated) as *const AtomicBool as usize;
-        let Ok(mut merged) =
-            self.do_compile(&inputargs, &ops, Some(flag_ptr), false, Some(&plan), None)
-        else {
+        let Ok(mut merged) = self.do_compile(
+            &inputargs,
+            &ops,
+            Some(flag_ptr),
+            false,
+            Some(&plan),
+            None,
+            Some(Rc::clone(&arena)),
+        ) else {
             return;
         };
         // Keep `member_input_map` producers alive through `do_compile`.
@@ -21888,7 +21930,8 @@ impl majit_backend::Backend for CraneliftBackend {
         // would never define.
         let merge_source =
             merge_source_eligible(ops).then(|| retained_merge_source(inputargs, ops));
-        let mut compiled = self.do_compile(inputargs, ops, Some(flag_ptr), false, None, None)?;
+        let mut compiled =
+            self.do_compile(inputargs, ops, Some(flag_ptr), false, None, None, None)?;
         compiled.merge_source = merge_source.and_then(|source| {
             finish_merge_source(source, compiled.trace_id, compiled.gc_table.as_deref())
         });
@@ -22056,6 +22099,7 @@ impl majit_backend::Backend for CraneliftBackend {
             true,
             None,
             Some(bridge_source_slots),
+            None,
         );
         let mut compiled = compiled?;
         let merge_source = merge_source.and_then(|source| {
@@ -23350,8 +23394,11 @@ mod tests {
         frame
     }
 
-    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32) -> majit_ir::OpRc {
-        let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
+    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32, arena: &CompileArena) -> majit_ir::OpRc {
+        let bx: Vec<Operand> = args
+            .iter()
+            .map(|a| bound_operand_from_opref(*a, arena))
+            .collect();
         let o = Op::new(opcode, &bx);
         o.pos().set(OpRef::op_typed(pos, opcode.result_type()));
         if opcode.is_guard() && o.getfailargs().is_none() {
@@ -23363,7 +23410,7 @@ mod tests {
     /// `rewrite.py` `gen_initialize_tid`: `GcStore` of the constant tid at
     /// offset `-GcHeader::SIZE`, width one word. `following_nursery_tid`
     /// matches this as the op immediately after a nursery malloc.
-    fn gc_store_initialize_tid(obj: OpRef, tid: i64) -> majit_ir::OpRc {
+    fn gc_store_initialize_tid(obj: OpRef, tid: i64, arena: &CompileArena) -> majit_ir::OpRc {
         mk_op(
             OpCode::GcStore,
             &[
@@ -23373,19 +23420,22 @@ mod tests {
                 OpRef::const_int(std::mem::size_of::<usize>() as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         )
     }
 
     fn compile_eval_breaker_poll_trace(
         trace_id: u64,
         word_addr: usize,
-    ) -> (CraneliftBackend, JitCellToken) {
+    ) -> (CraneliftBackend, JitCellToken, std::rc::Rc<CompileArena>) {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let word = mk_op_with_descr(
             OpCode::RawLoadI,
             &[OpRef::const_int(word_addr as i64), OpRef::const_int(0)],
             0,
             majit_ir::make_array_descr_signed(0, 8, Type::Int, true),
+            &arena,
         );
         let armed = OpRc::new(Op::new(OpCode::IntIsTrue, &[Operand::from_bound_op(&word)]));
         armed.pos().set(OpRef::int_op(1));
@@ -23402,10 +23452,10 @@ mod tests {
         backend
             .compile_loop(&[], &ops, &token)
             .expect("compile eval-breaker poll IR");
-        (backend, token)
+        (backend, token, arena)
     }
 
-    use majit_ir::forwarding::bound_operand_from_opref as rb;
+    use majit_ir::forwarding::bound_operand_from_opref;
 
     /// llsupport/gc.py GcLLDescr_framework
     ///   .get_typeid_from_classptr_if_gcremovetypeptr
@@ -23473,8 +23523,12 @@ mod tests {
         args: &[OpRef],
         pos: u32,
         descr: majit_ir::DescrRef,
+        arena: &CompileArena,
     ) -> majit_ir::OpRc {
-        let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
+        let bx: Vec<Operand> = args
+            .iter()
+            .map(|a| bound_operand_from_opref(*a, arena))
+            .collect();
         let o = Op::with_descr(opcode, &bx, descr);
         o.pos().set(OpRef::op_typed(pos, opcode.result_type()));
         if opcode.is_guard() && o.getfailargs().is_none() {
@@ -23538,11 +23592,13 @@ mod tests {
     /// then fails must leave the shared descr's previous offset in place.
     #[test]
     fn compile_failure_after_trampolines_keeps_adr_jump_offset() {
-        fn guard_finish_ops(descr: DescrRef) -> [OpRc; 2] {
-            let guard = mk_op_with_descr(OpCode::GuardFalse, &[OpRef::const_int(1)], 0, descr);
+        let arena = CompileArena::new();
+        fn guard_finish_ops(descr: DescrRef, arena: &CompileArena) -> [OpRc; 2] {
+            let guard =
+                mk_op_with_descr(OpCode::GuardFalse, &[OpRef::const_int(1)], 0, descr, &arena);
             guard.setfailargs(vec![].into());
             guard.set_fail_arg_types(vec![]);
-            let finish = mk_op(OpCode::Finish, &[], 1);
+            let finish = mk_op(OpCode::Finish, &[], 1, &arena);
             finish.set_fail_arg_types(vec![]);
             finish.setfailargs(vec![].into());
             [guard, finish]
@@ -23552,7 +23608,7 @@ mod tests {
         let mut backend = CraneliftBackend::new();
         let token = JitCellToken::new(1);
         backend
-            .compile_loop(&[], &guard_finish_ops(descr.clone()), &token)
+            .compile_loop(&[], &guard_finish_ops(descr.clone(), &arena), &token)
             .expect("first compile stamps trampoline");
         let fd = descr.as_fail_descr().expect("resume guard is a FailDescr");
         let stamped = fd.adr_jump_offset();
@@ -23561,7 +23617,7 @@ mod tests {
         backend.fail_after_pending_trampolines = true;
         let token2 = JitCellToken::new(2);
         let err = backend
-            .compile_loop(&[], &guard_finish_ops(descr.clone()), &token2)
+            .compile_loop(&[], &guard_finish_ops(descr.clone(), &arena), &token2)
             .expect_err("hooked compile must fail after trampolines");
         assert!(
             format!("{err:?}").contains("fail after pending trampolines"),
@@ -24220,6 +24276,8 @@ mod tests {
 
     #[test]
     fn test_count_to_million() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -24228,15 +24286,21 @@ mod tests {
         // `InputArgInt` boxes, not `IntOp` results.
         let ia0 = OpRef::input_arg_int(0);
         let ops = [
-            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw()),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(1i64)], 1),
+            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw(), &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(1i64)], 1, &arena),
             mk_op(
                 OpCode::IntLt,
                 &[OpRef::int_op(1), OpRef::const_int(1_000_000i64)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw()),
-            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), &arena),
         ];
         ops[3].setfailargs(smallvec::smallvec![rb(ia0)]);
 
@@ -24334,14 +24398,21 @@ mod tests {
 
     #[test]
     fn test_int_is_zero_guard_false_accepts_cc() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
         let ops = [
-            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw()),
-            mk_op(OpCode::IntIsZero, &[ia0], 1),
-            mk_op(OpCode::GuardFalse, &[OpRef::int_op(1)], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[ia0], OpRef::NONE.raw()),
+            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw(), &arena),
+            mk_op(OpCode::IntIsZero, &[ia0], 1, &arena),
+            mk_op(
+                OpCode::GuardFalse,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Finish, &[ia0], OpRef::NONE.raw(), &arena),
         ];
         ops[2].setfailargs(smallvec::smallvec![rb(ia0)]);
 
@@ -24364,6 +24435,7 @@ mod tests {
 
     #[test]
     fn test_int_is_true_cond_call_n_accepts_cc() {
+        let arena = CompileArena::new();
         static mut INT_IS_TRUE_COND_CALL_N_RESULT: i64 = 0;
 
         extern "C" fn set_value(v: i64) {
@@ -24384,8 +24456,9 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::IntIsTrue, &[OpRef::input_arg_int(0)], 2),
+            mk_op(OpCode::IntIsTrue, &[OpRef::input_arg_int(0)], 2, &arena),
             mk_op_with_descr(
                 OpCode::CondCallN,
                 &[
@@ -24395,11 +24468,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -24535,6 +24610,8 @@ mod tests {
     /// against the host vcode.
     #[test]
     fn test_cond_call_n_never_taken_keeps_loop_values_in_regs() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         extern "C" fn sink(a: i64, b: i64) {
             let _ = (a, b);
         }
@@ -24551,9 +24628,14 @@ mod tests {
         let ia: Vec<OpRef> = (0..N).map(OpRef::input_arg_int).collect();
         let inputargs: Vec<_> = (0..N).map(InputArg::new_int_rc).collect();
         let mut ops = vec![
-            mk_op(OpCode::Label, &ia, OpRef::NONE.raw()),
-            mk_op(OpCode::IntLt, &[ia[0], OpRef::const_int(8)], 100),
-            mk_op(OpCode::GuardTrue, &[OpRef::int_op(100)], OpRef::NONE.raw()),
+            mk_op(OpCode::Label, &ia, OpRef::NONE.raw(), &arena),
+            mk_op(OpCode::IntLt, &[ia[0], OpRef::const_int(8)], 100, &arena),
+            mk_op(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(100)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CondCallN,
                 &[
@@ -24564,6 +24646,7 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
         ];
         let mut jump_args = Vec::with_capacity(N as usize);
@@ -24572,10 +24655,11 @@ mod tests {
                 OpCode::IntAdd,
                 &[ia[i as usize], OpRef::const_int(i as i64 + 1)],
                 101 + i,
+                &arena,
             ));
             jump_args.push(OpRef::int_op(101 + i));
         }
-        ops.push(mk_op(OpCode::Jump, &jump_args, OpRef::NONE.raw()));
+        ops.push(mk_op(OpCode::Jump, &jump_args, OpRef::NONE.raw(), &arena));
         ops[2].setfailargs(smallvec::smallvec![rb(ia[0])]);
 
         let token = JitCellToken::new(1_610_020);
@@ -24585,13 +24669,19 @@ mod tests {
 
     #[test]
     fn test_int_is_zero_later_use_materialises() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
         let ops = [
-            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw()),
-            mk_op(OpCode::IntIsZero, &[ia0], 1),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw(), &arena),
+            mk_op(OpCode::IntIsZero, &[ia0], 1, &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_610_012);
@@ -24617,6 +24707,7 @@ mod tests {
     /// grabbed value, or `memory_error` when `jf_guard_exc` is null.
     #[test]
     fn propagate_exception_exit_raises_through_the_reader() {
+        let arena = CompileArena::new();
         // Leave the process-global provider alone. A stand-in address
         // is what a later test dereferences as an exception object.
         let memory_error = majit_backend::memory_error_singleton_ref();
@@ -24630,11 +24721,13 @@ mod tests {
                 OpCode::CheckMemoryError,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(70);
@@ -24675,14 +24768,26 @@ mod tests {
 
     #[test]
     fn loop_phi_demotes_deopt_only_carried_reference() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let carried = OpRef::ref_op(1);
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let ops = [
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
-            mk_op(OpCode::Label, &[carried], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Label, &[carried], OpRef::NONE.raw(), &arena),
             guard,
-            mk_op(OpCode::Jump, &[carried], OpRef::NONE.raw()),
+            mk_op(OpCode::Jump, &[carried], OpRef::NONE.raw(), &arena),
         ];
 
         assert_eq!(
@@ -24693,15 +24798,27 @@ mod tests {
 
     #[test]
     fn loop_phi_demotes_reference_used_only_before_label() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let carried = OpRef::ref_op(1);
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(3)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(3)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let ops = [
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
-            mk_op(OpCode::SameAsR, &[carried], OpRef::ref_op(2).raw()),
-            mk_op(OpCode::Label, &[carried], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::SameAsR, &[carried], OpRef::ref_op(2).raw(), &arena),
+            mk_op(OpCode::Label, &[carried], OpRef::NONE.raw(), &arena),
             guard,
-            mk_op(OpCode::Jump, &[carried], OpRef::NONE.raw()),
+            mk_op(OpCode::Jump, &[carried], OpRef::NONE.raw(), &arena),
         ];
 
         assert_eq!(
@@ -24712,21 +24829,40 @@ mod tests {
 
     #[test]
     fn loop_phi_demotes_earlier_label_target() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let carried = OpRef::ref_op(1);
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let outer = make_label_descr(40);
         let ops = [
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
-            mk_op_with_descr(OpCode::Label, &[carried], OpRef::NONE.raw(), outer.clone()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[carried],
+                OpRef::NONE.raw(),
+                outer.clone(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried],
                 OpRef::NONE.raw(),
                 make_label_descr(41),
+                &arena,
             ),
             guard,
-            mk_op_with_descr(OpCode::Jump, &[carried], OpRef::NONE.raw(), outer),
+            mk_op_with_descr(OpCode::Jump, &[carried], OpRef::NONE.raw(), outer, &arena),
         ];
 
         assert_eq!(
@@ -24737,6 +24873,8 @@ mod tests {
 
     #[test]
     fn loop_invariant_deopt_ref_with_preamble_use_survives_nursery_collection() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -24755,15 +24893,26 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let ops = vec![
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
-            mk_op(OpCode::SameAsR, &[carried], OpRef::ref_op(2).raw()),
-            mk_op(OpCode::Label, &[carried], OpRef::NONE.raw()),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 3),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::SameAsR, &[carried], OpRef::ref_op(2).raw(), &arena),
+            mk_op(OpCode::Label, &[carried], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                3,
+                &arena,
+            ),
             guard,
-            mk_op(OpCode::Jump, &[carried], OpRef::NONE.raw()),
+            mk_op(OpCode::Jump, &[carried], OpRef::NONE.raw(), &arena),
         ];
 
         let token = JitCellToken::new(1700);
@@ -24784,6 +24933,8 @@ mod tests {
     /// address. A later LABEL's fall-through must therefore not re-store it.
     #[test]
     fn a_later_labels_fallthrough_keeps_an_already_demoted_refs_forwarded_home() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -24802,6 +24953,7 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(carried)]);
         // Both LABELs carry the same descr so the single back-edge demotes the
@@ -24809,12 +24961,34 @@ mod tests {
         // fall-through, with a collection in between.
         let label = make_label_descr(60);
         let ops = vec![
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
-            mk_op_with_descr(OpCode::Label, &[carried], OpRef::NONE.raw(), label.clone()),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 3),
-            mk_op_with_descr(OpCode::Label, &[carried], OpRef::NONE.raw(), label.clone()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[carried],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                3,
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[carried],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
             guard,
-            mk_op_with_descr(OpCode::Jump, &[carried], OpRef::NONE.raw(), label),
+            mk_op_with_descr(OpCode::Jump, &[carried], OpRef::NONE.raw(), label, &arena),
         ];
 
         let token = JitCellToken::new(1710);
@@ -24856,6 +25030,8 @@ mod tests {
     /// reference from the second iteration on.
     #[test]
     fn a_loop_labels_first_call_does_not_trace_a_word_the_back_edge_left_an_int_in() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -24879,11 +25055,16 @@ mod tests {
                 ..Default::default()
             },
         });
-        let preamble_guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let preamble_guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         preamble_guard.setfailargs(smallvec::smallvec![rb(carried)]);
-        let body_guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let body_guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         body_guard.setfailargs(smallvec::smallvec![rb(counter)]);
-        let exit_guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(7)], OpRef::NONE.raw());
+        let exit_guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(7)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         exit_guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let ops = vec![
             mk_op_with_descr(
@@ -24893,10 +25074,16 @@ mod tests {
                 )],
                 OpRef::NONE.raw(),
                 may_force_no_collect,
+                &arena,
             ),
             preamble_guard,
-            mk_op(OpCode::Label, &[carried, counter], OpRef::NONE.raw()),
-            mk_op(OpCode::ForceToken, &[], 4),
+            mk_op(
+                OpCode::Label,
+                &[carried, counter],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::ForceToken, &[], 4, &arena),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -24905,6 +25092,7 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 make_call_descr(vec![Type::Ref], Type::Void),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CallMayForceN,
@@ -24913,15 +25101,22 @@ mod tests {
                 )],
                 OpRef::NONE.raw(),
                 may_force,
+                &arena,
             ),
             body_guard,
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 6),
-            mk_op(OpCode::IntGt, &[OpRef::int_op(6), OpRef::const_int(0)], 7),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 6, &arena),
+            mk_op(
+                OpCode::IntGt,
+                &[OpRef::int_op(6), OpRef::const_int(0)],
+                7,
+                &arena,
+            ),
             exit_guard,
             mk_op(
                 OpCode::Jump,
                 &[carried, OpRef::int_op(6)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -24951,6 +25146,8 @@ mod tests {
 
     #[test]
     fn loop_invariant_deopt_ref_survives_backedge_after_nursery_collection() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -24966,24 +25163,46 @@ mod tests {
         let mut backend = backend_with_gc(gc);
         let carried = OpRef::ref_op(2);
         let next_count = OpRef::int_op(3);
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(4)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(4)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let ops = vec![
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::Label,
                 &[carried, OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 5),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                5,
+                &arena,
+            ),
             mk_op(
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(1), OpRef::const_int(1)],
                 next_count.raw(),
+                &arena,
             ),
-            mk_op(OpCode::IntGt, &[next_count, OpRef::const_int(0)], 4),
+            mk_op(OpCode::IntGt, &[next_count, OpRef::const_int(0)], 4, &arena),
             guard,
-            mk_op(OpCode::Jump, &[carried, next_count], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Jump,
+                &[carried, next_count],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1703);
@@ -25002,6 +25221,8 @@ mod tests {
 
     #[test]
     fn earlier_label_deopt_ref_survives_nursery_collection() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -25021,25 +25242,44 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let ops = vec![
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried],
                 OpRef::NONE.raw(),
                 make_label_descr(1702),
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 2),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                2,
+                &arena,
+            ),
             guard,
-            mk_op_with_descr(OpCode::Jump, &[carried], OpRef::NONE.raw(), loop_descr),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[carried],
+                OpRef::NONE.raw(),
+                loop_descr,
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1701);
@@ -25054,6 +25294,8 @@ mod tests {
 
     #[test]
     fn demoted_ref_reloads_before_kept_local_jump_arg() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -25074,47 +25316,74 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         entry_guard.setfailargs(smallvec::smallvec![
             rb(carried),
             rb(OpRef::input_arg_int(1)),
         ]);
-        let exit_guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(3)], OpRef::NONE.raw());
+        let exit_guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(3)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         exit_guard.setfailargs(smallvec::smallvec![rb(carried)]);
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
             entry_guard,
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried],
                 OpRef::NONE.raw(),
                 start_descr.clone(),
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Jump, &[carried], OpRef::NONE.raw(), start_descr),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[carried],
+                OpRef::NONE.raw(),
+                start_descr,
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried, OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 body_descr.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(1), OpRef::const_int(0)],
                 3,
+                &arena,
             ),
             exit_guard,
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 4),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                4,
+                &arena,
+            ),
             mk_op(
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(1), OpRef::const_int(1)],
                 5,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[carried, OpRef::int_op(5)],
                 OpRef::NONE.raw(),
                 body_descr.clone(),
+                &arena,
             ),
         ];
 
@@ -25129,12 +25398,14 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 body_descr,
+                &arena,
             ),
         ];
         backend
@@ -25156,7 +25427,14 @@ mod tests {
     fn register_carried_bridge_fixture(
         magic: u64,
         token_id: u64,
-    ) -> (CraneliftBackend, JitCellToken, GcRef) {
+    ) -> (
+        CraneliftBackend,
+        JitCellToken,
+        GcRef,
+        std::rc::Rc<CompileArena>,
+    ) {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
             large_object_threshold: 1024,
@@ -25175,10 +25453,14 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(i), rb(r), rb(f)]);
         guard.set_fail_arg_types(vec![Type::Int, Type::Ref, Type::Float]);
-        let loop_ops = vec![guard, mk_op(OpCode::Finish, &[i, r, f], OpRef::NONE.raw())];
+        let loop_ops = vec![
+            guard,
+            mk_op(OpCode::Finish, &[i, r, f], OpRef::NONE.raw(), &arena),
+        ];
         let inputargs = vec![
             InputArg::new_int_rc(0),
             InputArg::new_ref_rc(1),
@@ -25202,22 +25484,29 @@ mod tests {
                 OpRef::input_arg_float(2),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         finish.set_fail_arg_types(vec![Type::Int, Type::Ref, Type::Float]);
         let bridge_ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 3),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                3,
+                &arena,
+            ),
             finish,
         ];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
             .unwrap();
-        (backend, token, root)
+        (backend, token, root, arena)
     }
 
     #[test]
     fn register_carried_bridge_entry_roots_ref_before_collection() {
         let _const_ptr_guard = const_ptr_gc_test_guard();
-        let (backend, token, root) = register_carried_bridge_fixture(0xD30F_00B1, 1_500_410);
+        let (backend, token, root, _arena) =
+            register_carried_bridge_fixture(0xD30F_00B1, 1_500_410);
         let in_code = backend.execute_token(
             &token,
             &[Value::Int(42), Value::Ref(root), Value::Float(1.25)],
@@ -25231,7 +25520,8 @@ mod tests {
         assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xD30F_00B1);
         assert_eq!(backend.get_float_value(&in_code, 2), 1.25);
 
-        let (backend, token, root) = register_carried_bridge_fixture(0xD30F_00B2, 1_500_411);
+        let (backend, token, root, _arena) =
+            register_carried_bridge_fixture(0xD30F_00B2, 1_500_411);
         let compiled = token
             .compiled
             .get()
@@ -25260,7 +25550,14 @@ mod tests {
     fn overflow_failarg_bridge_fixture(
         magic: u64,
         token_id: u64,
-    ) -> (CraneliftBackend, JitCellToken, GcRef) {
+    ) -> (
+        CraneliftBackend,
+        JitCellToken,
+        GcRef,
+        std::rc::Rc<CompileArena>,
+    ) {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
             large_object_threshold: 1024,
@@ -25292,10 +25589,14 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(args.iter().copied().map(rb).collect());
         guard.set_fail_arg_types(types.clone());
-        let loop_ops = vec![guard, mk_op(OpCode::Finish, &args, OpRef::NONE.raw())];
+        let loop_ops = vec![
+            guard,
+            mk_op(OpCode::Finish, &args, OpRef::NONE.raw(), &arena),
+        ];
         let inputargs = vec![
             InputArg::new_int_rc(0),
             InputArg::new_int_rc(1),
@@ -25319,22 +25620,28 @@ mod tests {
         assert_eq!(backend.get_ref_value(&failed, 4), root);
         assert_eq!(backend.get_int_value(&failed, 5), 50);
         let guard_descr = get_latest_descr_from_deadframe(&failed).expect("guard should fail");
-        let finish = mk_op(OpCode::Finish, &args, OpRef::NONE.raw());
+        let finish = mk_op(OpCode::Finish, &args, OpRef::NONE.raw(), &arena);
         finish.set_fail_arg_types(types);
         let bridge_ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 6),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                6,
+                &arena,
+            ),
             finish,
         ];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
             .unwrap();
-        (backend, token, root)
+        (backend, token, root, arena)
     }
 
     #[test]
     fn register_carried_overflow_failargs_stay_in_frame() {
         let _const_ptr_guard = const_ptr_gc_test_guard();
-        let (backend, token, root) = overflow_failarg_bridge_fixture(0xD30F_00C1, 1_500_420);
+        let (backend, token, root, _arena) =
+            overflow_failarg_bridge_fixture(0xD30F_00C1, 1_500_420);
         let values = [
             Value::Int(10),
             Value::Int(20),
@@ -25353,7 +25660,8 @@ mod tests {
         assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xD30F_00C1);
         assert_eq!(backend.get_int_value(&in_code, 5), 50);
 
-        let (backend, token, root) = overflow_failarg_bridge_fixture(0xD30F_00C2, 1_500_421);
+        let (backend, token, root, _arena) =
+            overflow_failarg_bridge_fixture(0xD30F_00C2, 1_500_421);
         let compiled = token
             .compiled
             .get()
@@ -25386,6 +25694,8 @@ mod tests {
     /// entry; a collecting op after the LABEL must still see the Ref.
     #[test]
     fn jump_into_bridge_label_preserves_ref_failargs() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -25405,10 +25715,14 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(i), rb(r)]);
         guard.set_fail_arg_types(vec![Type::Int, Type::Ref]);
-        let loop_ops = vec![guard, mk_op(OpCode::Finish, &[i, r], OpRef::NONE.raw())];
+        let loop_ops = vec![
+            guard,
+            mk_op(OpCode::Finish, &[i, r], OpRef::NONE.raw(), &arena),
+        ];
         let token_a = Arc::new(JitCellToken::new(1_500_440));
         backend
             .compile_loop(&inputargs, &loop_ops, &token_a)
@@ -25418,11 +25732,22 @@ mod tests {
 
         let label_t = make_label_descr(1_500_441);
         bind_target_owner(&label_t, &token_a);
-        let finish = mk_op(OpCode::Finish, &[i, r], OpRef::NONE.raw());
+        let finish = mk_op(OpCode::Finish, &[i, r], OpRef::NONE.raw(), &arena);
         finish.set_fail_arg_types(vec![Type::Int, Type::Ref]);
         let bridge_ops = vec![
-            mk_op_with_descr(OpCode::Label, &[i, r], OpRef::NONE.raw(), label_t.clone()),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 2),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[i, r],
+                OpRef::NONE.raw(),
+                label_t.clone(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                2,
+                &arena,
+            ),
             finish,
         ];
         backend
@@ -25433,8 +25758,8 @@ mod tests {
         let token_b = Arc::new(JitCellToken::new(1_500_442));
         bind_target_owner(&label_b, &token_b);
         let ops_b = vec![
-            mk_op_with_descr(OpCode::Label, &[i, r], OpRef::NONE.raw(), label_b),
-            mk_op_with_descr(OpCode::Jump, &[i, r], OpRef::NONE.raw(), label_t),
+            mk_op_with_descr(OpCode::Label, &[i, r], OpRef::NONE.raw(), label_b, &arena),
+            mk_op_with_descr(OpCode::Jump, &[i, r], OpRef::NONE.raw(), label_t, &arena),
         ];
         backend.compile_loop(&inputargs, &ops_b, &token_b).unwrap();
         let from_jump = backend.execute_token(&token_b, &[Value::Int(42), Value::Ref(root)]);
@@ -25462,11 +25787,18 @@ mod tests {
     /// guard patches the same way — once, not on every subsequent hit.
     #[test]
     fn bridge_closing_onto_its_owner_is_patched_not_reemitted() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_290);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
 
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
             rb(OpRef::input_arg_int(1)),
@@ -25477,12 +25809,14 @@ mod tests {
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
             // i > 0
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 2,
+                &arena,
             ),
             guard,
             // i - 1
@@ -25490,18 +25824,21 @@ mod tests {
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 3,
+                &arena,
             ),
             // s + 10
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::const_int(10)],
                 4,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(3), OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
         ];
 
@@ -25517,7 +25854,12 @@ mod tests {
             get_latest_descr_from_deadframe(&failed).expect("guard should produce a descr");
 
         // s + 100, taken while it stays under 500, then back through the LABEL.
-        let bridge_guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(3)], OpRef::NONE.raw());
+        let bridge_guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(3)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         bridge_guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
             rb(OpRef::int_op(2)),
@@ -25527,14 +25869,21 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::const_int(100)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(2), OpRef::const_int(500)], 3),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(2), OpRef::const_int(500)],
+                3,
+                &arena,
+            ),
             bridge_guard,
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 loop_descr,
+                &arena,
             ),
         ];
         backend
@@ -25557,6 +25906,7 @@ mod tests {
             OpCode::Finish,
             &[OpRef::const_int(999)],
             OpRef::NONE.raw(),
+            &arena,
         )];
         backend
             .compile_bridge(
@@ -25579,14 +25929,26 @@ mod tests {
     /// different guards of the same loop both stay attached.
     #[test]
     fn patch_jump_leaves_sibling_bridge_in_place() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_294);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let i = OpRef::input_arg_int(0);
         let s = OpRef::input_arg_int(1);
-        let exit = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let exit = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         exit.setfailargs(smallvec::smallvec![rb(i), rb(s)]);
-        let side = mk_op(OpCode::GuardFalse, &[OpRef::int_op(3)], OpRef::NONE.raw());
+        let side = mk_op(
+            OpCode::GuardFalse,
+            &[OpRef::int_op(3)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         side.setfailargs(smallvec::smallvec![rb(i), rb(s)]);
         let loop_ops = vec![
             mk_op_with_descr(
@@ -25594,18 +25956,20 @@ mod tests {
                 &[i, s],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntGt, &[i, OpRef::const_int(0)], 2),
+            mk_op(OpCode::IntGt, &[i, OpRef::const_int(0)], 2, &arena),
             exit,
-            mk_op(OpCode::IntEq, &[i, OpRef::const_int(2)], 3),
+            mk_op(OpCode::IntEq, &[i, OpRef::const_int(2)], 3, &arena),
             side,
-            mk_op(OpCode::IntSub, &[i, OpRef::const_int(1)], 4),
-            mk_op(OpCode::IntAdd, &[s, OpRef::const_int(10)], 5),
+            mk_op(OpCode::IntSub, &[i, OpRef::const_int(1)], 4, &arena),
+            mk_op(OpCode::IntAdd, &[s, OpRef::const_int(10)], 5, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(4), OpRef::int_op(5)],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_294);
@@ -25615,7 +25979,7 @@ mod tests {
         let side_failed = backend.execute_token(&token, &[Value::Int(2), Value::Int(0)]);
         let side_descr = get_latest_descr_from_deadframe(&side_failed)
             .expect("side guard should produce a descr");
-        let finish = vec![mk_op(OpCode::Finish, &[s], OpRef::NONE.raw())];
+        let finish = vec![mk_op(OpCode::Finish, &[s], OpRef::NONE.raw(), &arena)];
         backend
             .compile_bridge(side_descr, &inputargs, &finish, &token)
             .unwrap();
@@ -25640,6 +26004,7 @@ mod tests {
             &[OpRef::const_int(4), s],
             OpRef::NONE.raw(),
             loop_descr,
+            &arena,
         )];
         backend
             .compile_bridge(exit_descr, &inputargs, &closing, &token)
@@ -25670,6 +26035,8 @@ mod tests {
     /// bridge call and is handed back to the loop at its forwarded address.
     #[test]
     fn merged_bridge_preserves_ref_input_across_collection() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 65536,
@@ -25684,9 +26051,19 @@ mod tests {
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
         let reference = OpRef::input_arg_ref(0);
         let counter = OpRef::input_arg_int(1);
-        let exit = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let exit = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         exit.setfailargs(smallvec::smallvec![rb(reference)]);
-        let enter = mk_op(OpCode::GuardFalse, &[OpRef::int_op(3)], OpRef::NONE.raw());
+        let enter = mk_op(
+            OpCode::GuardFalse,
+            &[OpRef::int_op(3)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         enter.setfailargs(smallvec::smallvec![rb(reference), rb(counter)]);
         let ops = vec![
             mk_op_with_descr(
@@ -25694,17 +26071,19 @@ mod tests {
                 &[reference, counter],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 2),
+            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 2, &arena),
             exit,
-            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(2)], 3),
+            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(2)], 3, &arena),
             enter,
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 4),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 4, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[reference, OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_292);
@@ -25720,13 +26099,15 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 make_call_descr(vec![Type::Int], Type::Void),
+                &arena,
             ),
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 2),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 2, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[reference, OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 label,
+                &arena,
             ),
         ];
         backend
@@ -25745,6 +26126,8 @@ mod tests {
     /// forwarded reference constant, just as the already compiled owner does.
     #[test]
     fn owner_preserves_reference_constant_after_collection() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 65536,
             large_object_threshold: 1024,
@@ -25758,24 +26141,46 @@ mod tests {
         let inputargs = vec![InputArg::new_int_rc(0)];
         let counter = OpRef::input_arg_int(0);
         let reference = OpRef::ref_op(1);
-        let constant = mk_op(OpCode::SameAsR, &[OpRef::const_ptr(root)], reference.raw());
-        let exit = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let constant = mk_op(
+            OpCode::SameAsR,
+            &[OpRef::const_ptr(root)],
+            reference.raw(),
+            &arena,
+        );
+        let exit = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         exit.setfailargs(smallvec::smallvec![rb(reference)]);
-        let enter = mk_op(OpCode::GuardFalse, &[OpRef::int_op(3)], OpRef::NONE.raw());
+        let enter = mk_op(
+            OpCode::GuardFalse,
+            &[OpRef::int_op(3)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         enter.setfailargs(smallvec::smallvec![rb(counter)]);
         let ops = vec![
             constant,
-            mk_op_with_descr(OpCode::Label, &[counter], OpRef::NONE.raw(), label.clone()),
-            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 2),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[counter],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 2, &arena),
             exit,
-            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(2)], 3),
+            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(2)], 3, &arena),
             enter,
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 4),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 4, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_293);
@@ -25792,8 +26197,14 @@ mod tests {
         let moved = owner.gc_table.as_ref().unwrap().slot(0);
         assert_ne!(moved, root);
         let bridge = vec![
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 1),
-            mk_op_with_descr(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), label),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 1, &arena),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label,
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge, &token)
@@ -25815,6 +26226,8 @@ mod tests {
     /// not the nursery address the ops were retained with.
     #[test]
     fn merged_recompile_reads_forwarded_loop_constant() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 65536,
             large_object_threshold: 1024,
@@ -25840,6 +26253,7 @@ mod tests {
             &[OpRef::int_op(1)],
             OpRef::NONE.raw(),
             exit_descr,
+            &arena,
         );
         exit.setfailargs(smallvec::smallvec![rb(OpRef::ref_op(3))]);
         let enter = mk_op_with_descr(
@@ -25847,21 +26261,29 @@ mod tests {
             &[OpRef::int_op(2)],
             OpRef::NONE.raw(),
             enter_descr.clone(),
+            &arena,
         );
         enter.setfailargs(smallvec::smallvec![rb(counter)]);
         let ops = vec![
-            mk_op_with_descr(OpCode::Label, &[counter], OpRef::NONE.raw(), label.clone()),
-            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 1),
-            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(2)], 2),
-            mk_op(OpCode::SameAsR, &[OpRef::const_ptr(root)], 3),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[counter],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 1, &arena),
+            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(2)], 2, &arena),
+            mk_op(OpCode::SameAsR, &[OpRef::const_ptr(root)], 3, &arena),
             exit,
             enter,
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 4),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 4, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_294);
@@ -25883,8 +26305,14 @@ mod tests {
         assert_ne!(moved, root);
         let entry_before = owner.entry_code_ptr.load(Ordering::Acquire);
         let bridge = vec![
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 1),
-            mk_op_with_descr(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), label),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 1, &arena),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label,
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(as_fd(&enter_descr), &inputargs, &bridge, &token)
@@ -25905,6 +26333,8 @@ mod tests {
     /// baked immediate would keep entering the pre-merge code.
     #[test]
     fn closing_jump_into_merge_source_owner_uses_cells() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let label_a = make_label_descr(1_500_296);
         let enter_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -25914,13 +26344,19 @@ mod tests {
             .set_rd_locs(majit_ir::RdLocs::from_vec(vec![0]));
         let inputargs = vec![InputArg::new_int_rc(0)];
         let counter = OpRef::input_arg_int(0);
-        let exit = mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw());
+        let exit = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         exit.setfailargs(smallvec::smallvec![rb(counter)]);
         let enter = mk_op_with_descr(
             OpCode::GuardFalse,
             &[OpRef::int_op(2)],
             OpRef::NONE.raw(),
             enter_descr.clone(),
+            &arena,
         );
         enter.setfailargs(smallvec::smallvec![rb(counter)]);
         let ops_a = vec![
@@ -25929,17 +26365,19 @@ mod tests {
                 &[counter],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 1),
-            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(3)], 2),
+            mk_op(OpCode::IntGt, &[counter, OpRef::const_int(0)], 1, &arena),
+            mk_op(OpCode::IntEq, &[counter, OpRef::const_int(3)], 2, &arena),
             exit,
             enter,
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 3),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(1)], 3, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(3)],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
         ];
         let token_a = Arc::new(JitCellToken::new(1_500_296));
@@ -25964,13 +26402,15 @@ mod tests {
                 &[counter],
                 OpRef::NONE.raw(),
                 label_b.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAdd, &[counter, OpRef::const_int(5)], 1),
+            mk_op(OpCode::IntAdd, &[counter, OpRef::const_int(5)], 1, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
         ];
         let token_b = JitCellToken::new(1_500_297);
@@ -25983,12 +26423,13 @@ mod tests {
 
         let entry_before = owner.entry_code_ptr.load(Ordering::Acquire);
         let bridge = vec![
-            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(2)], 1),
+            mk_op(OpCode::IntSub, &[counter, OpRef::const_int(2)], 1, &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_a,
+                &arena,
             ),
         ];
         backend
@@ -26014,13 +26455,15 @@ mod tests {
     /// instead un-demotes the first LABEL through the escape pass.
     #[test]
     fn demoted_nonref_header_updates_frame_home_after_bridge_jump() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1706);
         let body_descr = make_label_descr(1707);
         let carried = OpRef::int_op(2);
         let more = OpRef::int_op(4);
         let next = OpRef::int_op(5);
-        let exit_guard = mk_op(OpCode::GuardTrue, &[more], OpRef::NONE.raw());
+        let exit_guard = mk_op(OpCode::GuardTrue, &[more], OpRef::NONE.raw(), &arena);
         exit_guard.setfailargs(smallvec::smallvec![
             rb(carried),
             rb(OpRef::input_arg_int(1)),
@@ -26029,38 +26472,49 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         bridge_guard.setfailargs(smallvec::smallvec![rb(carried), rb(next)]);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let root_ops = vec![
-            mk_op(OpCode::SameAsI, &[OpRef::input_arg_int(0)], carried.raw()),
+            mk_op(
+                OpCode::SameAsI,
+                &[OpRef::input_arg_int(0)],
+                carried.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried, OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 start_descr.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::const_int(1), OpRef::const_int(2)],
                 3,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried, OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 body_descr.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(1), OpRef::const_int(0)],
                 more.raw(),
+                &arena,
             ),
             exit_guard,
             mk_op(
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(1), OpRef::const_int(1)],
                 next.raw(),
+                &arena,
             ),
             bridge_guard,
             mk_op_with_descr(
@@ -26068,6 +26522,7 @@ mod tests {
                 &[carried, next],
                 OpRef::NONE.raw(),
                 start_descr,
+                &arena,
             ),
         ];
 
@@ -26088,12 +26543,14 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(bridge_increment)],
                 2,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(2), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 body_descr,
+                &arena,
             ),
         ];
         backend
@@ -26113,6 +26570,8 @@ mod tests {
 
     #[test]
     fn loop_phi_keeps_ref_escaping_via_kept_backedge_position() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // A deopt-only invariant ref that also flows through a *kept* back-edge
         // position is `use_var`-resolved at the JUMP, so demoting it would feed
         // a stale (pre-collection) SSA value into the kept phi. It must stay a
@@ -26121,16 +26580,31 @@ mod tests {
         // label is absent from the per-label map.
         let inv = OpRef::ref_op(1);
         let other = OpRef::ref_op(3);
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(inv)]);
         let ops = [
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], inv.raw()),
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(1)], other.raw()),
-            mk_op(OpCode::Label, &[other, inv], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                inv.raw(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(1)],
+                other.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Label, &[other, inv], OpRef::NONE.raw(), &arena),
             guard,
             // Back-edge passes `inv` at the kept position 0 as well as its own
             // demotable position 1.
-            mk_op(OpCode::Jump, &[inv, inv], OpRef::NONE.raw()),
+            mk_op(OpCode::Jump, &[inv, inv], OpRef::NONE.raw(), &arena),
         ];
 
         assert_eq!(
@@ -26153,6 +26627,8 @@ mod tests {
     /// and no gcmap covers it.
     #[test]
     fn guard_value_parks_its_operand_past_every_exits_fail_args() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -26171,16 +26647,21 @@ mod tests {
         guard.set_fail_arg_types(vec![Type::Int]);
         guard.setfailargs(vec![rb(OpRef::int_op(2))].into());
         let ops = [
-            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw()),
+            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw(), &arena),
             // The promoted value the guard compares; not a fail arg.
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(7i64)], 1),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(7i64)], 1, &arena),
             // The GUARD_VALUE's only fail arg.
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(100i64)], 2),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(5i64)], 3),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(1i64)], 4),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(100i64)], 2, &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(5i64)], 3, &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(1i64)], 4, &arena),
             OpRc::new(wide),
             OpRc::new(guard),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(0xc0de);
@@ -26235,6 +26716,8 @@ mod tests {
     /// to the bridge callback, including when it is not a fail argument.
     #[test]
     fn call_assembler_guard_failure_passes_guard_value_operand_to_bridge_fn() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         register_call_assembler_bridge(capture_ca_bridge_operand);
         CA_BRIDGE_OPERAND.with(|c| c.set(None));
 
@@ -26254,14 +26737,19 @@ mod tests {
         guard.set_fail_arg_types(vec![Type::Int]);
         guard.setfailargs(vec![rb(OpRef::int_op(2))].into());
         let ops = [
-            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw()),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(7i64)], 1),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(100i64)], 2),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(5i64)], 3),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(1i64)], 4),
+            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw(), &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(7i64)], 1, &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(100i64)], 2, &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(5i64)], 3, &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(1i64)], 4, &arena),
             OpRc::new(wide),
             OpRc::new(guard),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = Arc::new(JitCellToken::new(0xc0df));
@@ -26305,6 +26793,8 @@ mod tests {
 
     #[test]
     fn test_guard_value_counter_sits_past_rd_locs_when_failargs_pack_small() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // Packed holes shrink the dense region below failarg-list length.
         // The spill slot is one past that dense region so it does not alias
         // the packed failarg; `get_value_direct` reads the physical word, so
@@ -26341,10 +26831,10 @@ mod tests {
             .into(),
         );
         let ops = [
-            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw()),
-            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(7i64)], 1),
+            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw(), &arena),
+            mk_op(OpCode::IntAdd, &[ia0, OpRef::const_int(7i64)], 1, &arena),
             OpRc::new(guard),
-            mk_op(OpCode::Finish, &[ia0], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[ia0], OpRef::NONE.raw(), &arena),
         ];
 
         let token = JitCellToken::new(0xc0df);
@@ -26386,6 +26876,8 @@ mod tests {
 
     #[test]
     fn test_guard_value_counter_is_physical_packed_failarg_slot() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // The guarded value is failarg 7 with holes before it, so packing
         // maps logical index 7 to physical slot 0. `consider_guard_value`
         // stamps that physical slot; `get_value_direct` reads it without
@@ -26419,9 +26911,9 @@ mod tests {
             .into(),
         );
         let ops = [
-            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw()),
+            mk_op(OpCode::Label, &[ia0], OpRef::NONE.raw(), &arena),
             OpRc::new(guard),
-            mk_op(OpCode::Finish, &[ia0], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[ia0], OpRef::NONE.raw(), &arena),
         ];
 
         let token = JitCellToken::new(0xc0e0);
@@ -26453,6 +26945,7 @@ mod tests {
 
     #[test]
     fn test_simple_add_finish() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -26461,13 +26954,20 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1);
@@ -26475,6 +26975,31 @@ mod tests {
 
         let frame = backend.execute_token(&token, &[Value::Int(40), Value::Int(2)]);
         assert_eq!(backend.get_int_value(&frame, 0), 42);
+    }
+
+    #[test]
+    fn retained_merge_source_owns_wide_args_and_failargs() {
+        // history.py TreeLoop.operations keeps its Const boxes reachable;
+        // a retained backend snapshot must survive the frontend arena too.
+        let frontend = CompileArena::new();
+        let value = Value::Int(i64::MAX);
+        let fail_value = Value::Float(-0.0);
+        let guard = OpRc::new(Op::new(
+            OpCode::GuardTrue,
+            &[Operand::const_from_value_in(value, &frontend)],
+        ));
+        guard.setfailargs(smallvec::smallvec![Operand::const_from_value_in(
+            fail_value, &frontend,
+        )]);
+        let source = retained_merge_source(&[], &[guard]);
+        assert_eq!(source.arena.const_count(), 2);
+        drop(frontend);
+        assert_eq!(source.ops[0].arg(0).const_value(), Some(value));
+        let failargs = source.ops[0].getfailargs().unwrap();
+        assert_eq!(
+            failargs[0].const_value().unwrap().as_float().to_bits(),
+            (-0.0_f64).to_bits(),
+        );
     }
 
     fn assert_merge_source_matches(
@@ -26512,21 +27037,30 @@ mod tests {
 
     #[test]
     fn merge_source_is_retained_for_an_eligible_loop_and_bridge() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let guard = mk_op(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9100);
@@ -26547,13 +27081,24 @@ mod tests {
         };
         let bridge_inputargs = vec![InputArg::new_int_rc(0)];
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(
@@ -26573,17 +27118,24 @@ mod tests {
 
     #[test]
     fn merge_source_is_none_for_an_excluded_opcode() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9101);
@@ -26599,6 +27151,7 @@ mod tests {
 
     #[test]
     fn publish_merged_entry_redirects_execute_token() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let inputargs_a = vec![InputArg::new_int_rc(0)];
         let label_a = make_label_descr(1);
@@ -26608,11 +27161,13 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token_a = JitCellToken::new(9102);
@@ -26629,13 +27184,20 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label_b,
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(0)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token_b = JitCellToken::new(9103);
         backend
@@ -26694,6 +27256,7 @@ mod tests {
 
     #[test]
     fn publish_merged_entry_keeps_the_stable_door() {
+        let arena = CompileArena::new();
         let mut backend = make_call_assembler_backend();
         let label_a = make_label_descr(1_500_640);
         let label_b = make_label_descr(1_500_641);
@@ -26701,9 +27264,9 @@ mod tests {
         let token_a = JitCellToken::new(9110);
         let token_b = JitCellToken::new(9111);
         let token_c = JitCellToken::new(9112);
-        compile_int_add_loop(&mut backend, &token_a, &label_a, 1);
-        compile_int_add_loop(&mut backend, &token_b, &label_b, 100);
-        compile_int_add_loop(&mut backend, &token_c, &label_c, 7);
+        compile_int_add_loop(&mut backend, &token_a, &label_a, 1, &arena);
+        compile_int_add_loop(&mut backend, &token_b, &label_b, 100, &arena);
+        compile_int_add_loop(&mut backend, &token_c, &label_c, 7, &arena);
 
         let (b_code, b_body, depth, family_entry) = {
             let compiled_b = token_b
@@ -26779,6 +27342,7 @@ mod tests {
     /// A yields 40; staying inside C after the first hop yields 41.
     #[test]
     fn family_merge_makes_cross_token_jumps_local() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
@@ -26789,29 +27353,48 @@ mod tests {
         stamp_one_loc(&exit_a);
         stamp_one_loc(&odd_a);
         let ops_a = vec![
-            mk_op_with_descr(OpCode::Label, &[n], OpRef::NONE.raw(), label_a.clone()),
-            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(1)], 1),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(40)], 2),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[n],
+                OpRef::NONE.raw(),
+                label_a.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(1)], 1, &arena),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(40)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_a,
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_a.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
         ];
         let token_a = Arc::new(JitCellToken::new(1_500_410));
@@ -26824,29 +27407,48 @@ mod tests {
         stamp_one_loc(&exit_c);
         stamp_one_loc(&odd_c);
         let ops_c = vec![
-            mk_op_with_descr(OpCode::Label, &[n], OpRef::NONE.raw(), label_c.clone()),
-            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(10)], 1),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(40)], 2),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[n],
+                OpRef::NONE.raw(),
+                label_c.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(10)], 1, &arena),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(40)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_c,
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_c.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_c.clone(),
+                &arena,
             ),
         ];
         let token_c = Arc::new(JitCellToken::new(1_500_411));
@@ -26858,6 +27460,7 @@ mod tests {
             &[n],
             OpRef::NONE.raw(),
             label_c.clone(),
+            &arena,
         )];
         backend
             .compile_bridge(as_fd(&odd_a), &inputargs, &bridge_to_c, &token_a)
@@ -26867,6 +27470,7 @@ mod tests {
             &[n],
             OpRef::NONE.raw(),
             label_a.clone(),
+            &arena,
         )];
         backend
             .compile_bridge(as_fd(&odd_c), &inputargs, &bridge_to_a, &token_c)
@@ -26906,6 +27510,7 @@ mod tests {
     /// the result is 47, not the 40 of staying inside A.
     #[test]
     fn family_member_with_a_preamble_joins_at_its_label() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
@@ -26916,29 +27521,48 @@ mod tests {
         stamp_one_loc(&exit_a);
         stamp_one_loc(&odd_a);
         let ops_a = vec![
-            mk_op_with_descr(OpCode::Label, &[n], OpRef::NONE.raw(), label_a.clone()),
-            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(1)], 1),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(40)], 2),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[n],
+                OpRef::NONE.raw(),
+                label_a.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(1)], 1, &arena),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(40)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_a,
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_a.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
         ];
         let token_a = Arc::new(JitCellToken::new(1_500_430));
@@ -26951,35 +27575,54 @@ mod tests {
         stamp_one_loc(&exit_c);
         stamp_one_loc(&odd_c);
         let ops_c = vec![
-            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(0)], 5),
+            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(0)], 5, &arena),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(5)],
                 OpRef::NONE.raw(),
                 label_c.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(5), OpRef::const_int(10)], 1),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(40)], 2),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(5), OpRef::const_int(10)],
+                1,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(40)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_c,
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_c.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_c.clone(),
+                &arena,
             ),
         ];
         let token_c = Arc::new(JitCellToken::new(1_500_431));
@@ -26991,6 +27634,7 @@ mod tests {
             &[n],
             OpRef::NONE.raw(),
             label_c.clone(),
+            &arena,
         )];
         backend
             .compile_bridge(as_fd(&odd_a), &inputargs, &bridge_to_c, &token_a)
@@ -27000,6 +27644,7 @@ mod tests {
             &[n],
             OpRef::NONE.raw(),
             label_a.clone(),
+            &arena,
         )];
         backend
             .compile_bridge(as_fd(&odd_c), &inputargs, &bridge_to_a, &token_c)
@@ -27026,6 +27671,7 @@ mod tests {
     /// defines cannot be carried into the merged function.
     #[test]
     fn member_entry_args_refuse_a_read_of_a_preamble_value() {
+        let arena = CompileArena::new();
         let n = OpRef::input_arg_int(0);
         let label = make_label_descr(1_500_440);
         let closed = vec![
@@ -27034,13 +27680,20 @@ mod tests {
                 &[OpRef::int_op(5)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(5), OpRef::const_int(1)], 1),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(5), OpRef::const_int(1)],
+                1,
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         assert_eq!(
@@ -27054,9 +27707,15 @@ mod tests {
                 &[OpRef::int_op(5)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(5), OpRef::int_op(6)], 1),
-            mk_op_with_descr(OpCode::Jump, &[n], OpRef::NONE.raw(), label),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(5), OpRef::int_op(6)],
+                1,
+                &arena,
+            ),
+            mk_op_with_descr(OpCode::Jump, &[n], OpRef::NONE.raw(), label, &arena),
         ];
         assert_eq!(member_entry_args(&leaking), None);
     }
@@ -27065,6 +27724,8 @@ mod tests {
     /// path that reaches C, and leaves a path that stays in A alone.
     #[test]
     fn family_member_guard_not_invalidated_reads_member_flag() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
@@ -27073,10 +27734,23 @@ mod tests {
         let to_c = mk_test_resume_guard_descr(vec![Type::Int]);
         stamp_one_loc(&to_c);
         let ops_a = vec![
-            mk_op_with_descr(OpCode::Label, &[n], OpRef::NONE.raw(), label_a.clone()),
-            mk_op(OpCode::IntEq, &[n, OpRef::const_int(0)], 1),
-            guard_op(OpCode::GuardTrue, OpRef::int_op(1), n, 10, to_c.clone()),
-            mk_op(OpCode::Finish, &[n], OpRef::NONE.raw()),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[n],
+                OpRef::NONE.raw(),
+                label_a.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::IntEq, &[n, OpRef::const_int(0)], 1, &arena),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(1),
+                n,
+                10,
+                to_c.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::Finish, &[n], OpRef::NONE.raw(), &arena),
         ];
         let token_a = Arc::new(JitCellToken::new(1_500_420));
         bind_target_owner(&label_a, &token_a);
@@ -27090,10 +27764,21 @@ mod tests {
         inv_op.set_fail_arg_types(vec![Type::Int]);
         inv_op.setfailargs(smallvec::smallvec![rb(n)]);
         let ops_c = vec![
-            mk_op_with_descr(OpCode::Label, &[n], OpRef::NONE.raw(), label_c.clone()),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[n],
+                OpRef::NONE.raw(),
+                label_c.clone(),
+                &arena,
+            ),
             OpRc::new(inv_op),
-            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(1)], 1),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(1)], 1, &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token_c = Arc::new(JitCellToken::new(1_500_421));
         bind_target_owner(&label_c, &token_c);
@@ -27104,6 +27789,7 @@ mod tests {
             &[n],
             OpRef::NONE.raw(),
             label_c.clone(),
+            &arena,
         )];
         backend
             .compile_bridge(as_fd(&to_c), &inputargs, &bridge, &token_a)
@@ -27147,18 +27833,30 @@ mod tests {
     /// IntAdd/Finish result is unchanged.
     #[test]
     fn jump_to_loop_without_merge_source_stays_external() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
         let label_t = make_label_descr(1_500_430);
-        let t_guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let t_guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         t_guard.setfailargs(smallvec::smallvec![]);
         let ops_t = vec![
-            mk_op_with_descr(OpCode::Label, &[n], OpRef::NONE.raw(), label_t.clone()),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[n],
+                OpRef::NONE.raw(),
+                label_t.clone(),
+                &arena,
+            ),
             t_guard,
-            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(7)], 1),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(OpCode::IntAdd, &[n, OpRef::const_int(7)], 1, &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token_t = Arc::new(JitCellToken::new(1_500_430));
         bind_target_owner(&label_t, &token_t);
@@ -27177,10 +27875,23 @@ mod tests {
         let to_t = mk_test_resume_guard_descr(vec![Type::Int]);
         stamp_one_loc(&to_t);
         let ops_l = vec![
-            mk_op_with_descr(OpCode::Label, &[n], OpRef::NONE.raw(), label_l.clone()),
-            mk_op(OpCode::IntLt, &[n, OpRef::const_int(0)], 1),
-            guard_op(OpCode::GuardTrue, OpRef::int_op(1), n, 10, to_t.clone()),
-            mk_op(OpCode::Finish, &[n], OpRef::NONE.raw()),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[n],
+                OpRef::NONE.raw(),
+                label_l.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::IntLt, &[n, OpRef::const_int(0)], 1, &arena),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(1),
+                n,
+                10,
+                to_t.clone(),
+                &arena,
+            ),
+            mk_op(OpCode::Finish, &[n], OpRef::NONE.raw(), &arena),
         ];
         let token_l = Arc::new(JitCellToken::new(1_500_431));
         bind_target_owner(&label_l, &token_l);
@@ -27191,6 +27902,7 @@ mod tests {
             &[n],
             OpRef::NONE.raw(),
             label_t.clone(),
+            &arena,
         )];
         backend
             .compile_bridge(as_fd(&to_t), &inputargs, &bridge, &token_l)
@@ -27223,6 +27935,8 @@ mod tests {
     /// arity as a LABEL of the loop being compiled. It still leaves the loop.
     #[test]
     fn jump_to_other_loops_label_with_same_index_is_external() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let label_a = make_label_descr(1);
@@ -27232,13 +27946,20 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token_a = JitCellToken::new(9104);
         token_a.record_target_token(label_a.clone());
@@ -27246,7 +27967,12 @@ mod tests {
 
         let label_b = make_label_descr(1);
         assert_eq!(label_a.index(), label_b.index());
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::int_op(1))]);
         let ops_b = vec![
             mk_op_with_descr(
@@ -27254,16 +27980,19 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label_b.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(100)],
                 1,
+                &arena,
             ),
             mk_op(
                 OpCode::IntLt,
                 &[OpRef::int_op(1), OpRef::const_int(1000)],
                 2,
+                &arena,
             ),
             guard,
             mk_op_with_descr(
@@ -27271,6 +28000,7 @@ mod tests {
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_a,
+                &arena,
             ),
         ];
         let token_b = JitCellToken::new(9105);
@@ -27291,6 +28021,8 @@ mod tests {
     /// `x86/assembler.py closing_jump` / `fixup_target_tokens`).
     #[test]
     fn jump_to_distinct_index_0_target_is_not_local_back_edge() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let label_a = make_label_descr(0);
@@ -27300,13 +28032,20 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label_a.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token_a = JitCellToken::new(9106);
         token_a.record_target_token(label_a.clone());
@@ -27319,7 +28058,12 @@ mod tests {
             majit_ir::descr_identity(&label_a),
             majit_ir::descr_identity(&label_b)
         );
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::int_op(1))]);
         let ops_b = vec![
             mk_op_with_descr(
@@ -27327,16 +28071,19 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label_b.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(100)],
                 1,
+                &arena,
             ),
             mk_op(
                 OpCode::IntLt,
                 &[OpRef::int_op(1), OpRef::const_int(1000)],
                 2,
+                &arena,
             ),
             guard,
             mk_op_with_descr(
@@ -27344,6 +28091,7 @@ mod tests {
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label_a,
+                &arena,
             ),
         ];
         let token_b = JitCellToken::new(9107);
@@ -27365,16 +28113,18 @@ mod tests {
         fail: OpRef,
         pos: u32,
         descr: majit_ir::DescrRef,
+        arena: &CompileArena,
     ) -> OpRc {
-        let op = Op::with_descr(opcode, &[rb(arg)], descr);
+        let op = Op::with_descr(opcode, &[bound_operand_from_opref(arg, arena)], descr);
         op.pos().set(OpRef::void_op(pos));
         op.set_fail_arg_types(vec![Type::Int]);
-        op.setfailargs(smallvec::smallvec![rb(fail)]);
+        op.setfailargs(smallvec::smallvec![bound_operand_from_opref(fail, arena)]);
         OpRc::new(op)
     }
 
     #[test]
     fn merged_bridge_jump_keeps_the_loop_exit() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(11);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -27394,33 +28144,48 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(100)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9200);
@@ -27447,12 +28212,14 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         backend
@@ -27477,6 +28244,7 @@ mod tests {
 
     #[test]
     fn merged_bridge_survives_rewrite_inserted_before_the_bridge() {
+        let arena = CompileArena::new();
         // An allocation after the source guard makes the GC rewrite insert
         // ops in the loop tail. The bridge's post-rewrite start must still
         // be the failure edge, and the loop must exit at 108.
@@ -27499,34 +28267,49 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(100)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_descr.clone(),
+                &arena,
             ),
-            mk_op_with_descr(OpCode::New, &[], 4, make_size_descr(16, 14)),
+            mk_op_with_descr(OpCode::New, &[], 4, make_size_descr(16, 14), &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9204);
@@ -27538,8 +28321,15 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 1,
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), label),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label,
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(as_fd(&odd_descr), &bridge_inputargs, &bridge_ops, &token)
@@ -27566,6 +28356,7 @@ mod tests {
 
     #[test]
     fn merged_bridge_guard_returns_its_own_descr() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(12);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -27590,33 +28381,48 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(100)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9201);
@@ -27628,6 +28434,7 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 1,
+                &arena,
             ),
             guard_op(
                 OpCode::GuardFalse,
@@ -27635,10 +28442,16 @@ mod tests {
                 OpRef::int_op(1),
                 4,
                 bridge_guard_descr.clone(),
+                &arena,
             ),
             // The guard fails on this input. The success edge still needs a
             // terminator; an empty continuation block is not a valid function.
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(as_fd(&odd_descr), &bridge_inputargs, &bridge_ops, &token)
@@ -27668,8 +28481,14 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(100)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(
@@ -27692,6 +28511,7 @@ mod tests {
     /// `adr_jump_offset` stays cleared.
     #[test]
     fn merged_recompile_keeps_attached_bridge_patched() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(14);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -27704,33 +28524,48 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(100)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9202);
@@ -27744,8 +28579,14 @@ mod tests {
                     OpCode::IntAdd,
                     &[OpRef::input_arg_int(0), OpRef::const_int(n)],
                     1,
+                    &arena,
                 ),
-                mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::int_op(1)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
             ]
         };
         let odd_bridge = vec![
@@ -27753,6 +28594,7 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 1,
+                &arena,
             ),
             guard_op(
                 OpCode::GuardFalse,
@@ -27760,8 +28602,14 @@ mod tests {
                 OpRef::int_op(1),
                 4,
                 bridge_guard_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(
@@ -27801,6 +28649,8 @@ mod tests {
     /// in the status, even when a spliced bridge widens the value area.
     #[test]
     fn merged_guard_value_parks_its_operand_in_the_stamped_slot() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(15);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -27822,35 +28672,55 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(100)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr,
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(1), OpRef::const_int(7)], 4),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(1), OpRef::const_int(7)],
+                4,
+                &arena,
+            ),
             OpRc::new(value_guard),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9203);
@@ -27875,11 +28745,13 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::int_op(1), OpRef::const_int(1000)],
                 2,
+                &arena,
             ),
             OpRc::new(wide_guard),
             mk_op_with_descr(
@@ -27887,6 +28759,7 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label,
+                &arena,
             ),
         ];
         let entry_before = token
@@ -27928,6 +28801,8 @@ mod tests {
 
     #[test]
     fn merged_exit_honours_redirected_rd_locs() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         // The carried ref is deopt-only, so `compute_loop_phi_keep` demotes
         // it and `apply_resident_failarg_locs` points `rd_locs` at that home.
@@ -27968,28 +28843,51 @@ mod tests {
         odd.setfailargs(smallvec::smallvec![rb(OpRef::int_op(2))]);
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], carried.raw()),
+            mk_op(
+                OpCode::SameAsR,
+                &[OpRef::input_arg_ref(0)],
+                carried.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[carried, OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 6),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                6,
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::const_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(2), OpRef::const_int(100)], 3),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(2), OpRef::const_int(100)],
+                3,
+                &arena,
+            ),
             OpRc::new(exit),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(2), OpRef::const_int(1)], 4),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(2), OpRef::const_int(1)],
+                4,
+                &arena,
+            ),
             OpRc::new(odd),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[carried, OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9205);
@@ -28013,8 +28911,14 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(
@@ -28045,6 +28949,8 @@ mod tests {
 
     #[test]
     fn merged_bridge_from_before_the_label_seeds_its_demoted_home() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // `i0` is loop-invariant and deopt-only, so the loop LABEL demotes it
         // to a frame home that its fall-through seeds. The merged bridge of
         // the guard ahead of that LABEL enters the loop without passing the
@@ -28081,6 +28987,7 @@ mod tests {
                 OpCode::IntLt,
                 &[OpRef::input_arg_int(1), OpRef::const_int(1000)],
                 2,
+                &arena,
             ),
             OpRc::new(pre),
             mk_op_with_descr(
@@ -28088,19 +28995,27 @@ mod tests {
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::const_int(1)],
                 3,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(3), OpRef::const_int(100)], 4),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(3), OpRef::const_int(100)],
+                4,
+                &arena,
+            ),
             OpRc::new(exit),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0), OpRef::int_op(3)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9206);
@@ -28124,12 +29039,14 @@ mod tests {
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(1), OpRef::const_int(1000)],
                 2,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 label,
+                &arena,
             ),
         ];
         backend
@@ -28163,6 +29080,7 @@ mod tests {
     /// `emit_guard_exit`. The separate bridge still runs.
     #[test]
     fn guard_no_exception_inside_bridge_stays_separate() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(16);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -28174,33 +29092,48 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(100)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAnd, &[OpRef::int_op(1), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardFalse,
                 OpRef::int_op(3),
                 OpRef::int_op(1),
                 11,
                 odd_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9206);
@@ -28217,13 +29150,20 @@ mod tests {
         // Source is `GuardFalse`. `GuardNoException` in the bridge body keeps
         // this edge on `emit_guard_exit`.
         let bridge_ops = vec![
-            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 1,
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), label),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label,
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(
@@ -28257,6 +29197,8 @@ mod tests {
     /// Execution still reaches the exit through the separate bridge.
     #[test]
     fn guard_no_exception_source_bridge_stays_separate() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(17);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -28273,20 +29215,28 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             OpRc::new(noexc),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(3)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(3)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr.clone(),
+                &arena,
             ),
             guard_op(
                 OpCode::GuardFalse,
@@ -28294,12 +29244,14 @@ mod tests {
                 OpRef::int_op(1),
                 11,
                 hot_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9207);
@@ -28318,6 +29270,7 @@ mod tests {
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
             label.clone(),
+            &arena,
         )];
         backend
             .compile_bridge(
@@ -28338,12 +29291,13 @@ mod tests {
         assert_eq!(entry_loop, entry_after_exc);
         assert!(fail_descr_bridge_ref(as_fd(&exc_descr)).is_some());
         let hot_bridge = vec![
-            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label,
+                &arena,
             ),
         ];
         backend
@@ -28377,6 +29331,8 @@ mod tests {
     /// guard so `last_ovf_flag` is set and the merge jump is emitted.
     #[test]
     fn guard_no_overflow_bridge_merges_on_a_no_exception_loop() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(18);
         let ovf_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -28391,15 +29347,22 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
-            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena),
             mk_op(
                 OpCode::IntAddOvf,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 2,
+                &arena,
             ),
             OpRc::new(ovf),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(9208);
         token.record_target_token(label.clone());
@@ -28413,12 +29376,13 @@ mod tests {
             .entry_code_ptr
             .load(Ordering::Acquire);
         let bridge_ops = vec![
-            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label,
+                &arena,
             ),
         ];
         backend
@@ -28450,6 +29414,8 @@ mod tests {
     /// `IntAddOvf` sits immediately before the guard so `last_ovf_flag` is set.
     #[test]
     fn guard_no_overflow_bridge_merges_when_bridge_has_no_exception() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(19);
@@ -28460,9 +29426,10 @@ mod tests {
         ovf.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let debug = Op::new(
             OpCode::DebugMergePoint,
-            &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                majit_ir::GcRef(0x3e5d_f0dc),
-            ))],
+            &[majit_ir::operand::Operand::from_opref_in(
+                OpRef::const_ptr(majit_ir::GcRef(0x3e5d_f0dc)),
+                &arena,
+            )],
         );
         debug.pos().set(OpRef::void_op(12));
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -28472,15 +29439,22 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             OpRc::new(debug),
             mk_op(
                 OpCode::IntAddOvf,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 2,
+                &arena,
             ),
             OpRc::new(ovf),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(9209);
         token.record_target_token(label.clone());
@@ -28494,12 +29468,13 @@ mod tests {
             .entry_code_ptr
             .load(Ordering::Acquire);
         let bridge_ops = vec![
-            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label,
+                &arena,
             ),
         ];
         backend
@@ -28530,6 +29505,7 @@ mod tests {
     /// recompile.
     #[test]
     fn debug_merge_point_does_not_keep_bridge_separate() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut backend = CraneliftBackend::new();
         let label = make_label_descr(23);
@@ -28537,9 +29513,10 @@ mod tests {
         let hot_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let debug = Op::new(
             OpCode::DebugMergePoint,
-            &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                majit_ir::GcRef(0x3e5d_f0dc),
-            ))],
+            &[majit_ir::operand::Operand::from_opref_in(
+                OpRef::const_ptr(majit_ir::GcRef(0x3e5d_f0dc)),
+                &arena,
+            )],
         );
         debug.pos().set(OpRef::void_op(12));
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -28549,20 +29526,28 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             OpRc::new(debug),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(3)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(3)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr.clone(),
+                &arena,
             ),
             guard_op(
                 OpCode::GuardFalse,
@@ -28570,12 +29555,14 @@ mod tests {
                 OpRef::int_op(1),
                 11,
                 hot_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9210);
@@ -28594,8 +29581,15 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 1,
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), label),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label,
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(
@@ -28628,6 +29622,7 @@ mod tests {
     /// cold recovery section.
     #[test]
     fn merged_bridge_and_reentered_header_stay_hot() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let outer = make_label_descr(21);
         let inner = make_label_descr(22);
@@ -28640,25 +29635,34 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 outer.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(7071)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(100)], 2),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
             guard_op(
                 OpCode::GuardTrue,
                 OpRef::int_op(2),
                 OpRef::int_op(1),
                 10,
                 exit_descr,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 inner.clone(),
+                &arena,
             ),
             guard_op(
                 OpCode::GuardFalse,
@@ -28666,8 +29670,15 @@ mod tests {
                 OpRef::int_op(1),
                 11,
                 hot_descr.clone(),
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), inner),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                inner,
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(9211);
         token.record_target_token(outer.clone());
@@ -28685,8 +29696,15 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(9091)],
                 1,
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), outer),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                outer,
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(
@@ -28745,7 +29763,8 @@ mod tests {
 
     #[test]
     fn guard_exception_still_refuses_merge() {
-        let noexc = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw());
+        let arena = CompileArena::new();
+        let noexc = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena);
         assert!(!guard_shape_refuses_merge(&noexc));
         assert!(merge_source_eligible(&[noexc]));
 
@@ -28753,11 +29772,12 @@ mod tests {
             OpCode::GuardException,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         assert!(guard_shape_refuses_merge(&exc));
         assert!(!merge_source_eligible(&[exc]));
 
-        let forced = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let forced = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         assert!(guard_shape_refuses_merge(&forced));
         assert!(!merge_source_eligible(&[forced]));
     }
@@ -28771,12 +29791,14 @@ mod tests {
     fn retained_constptr_reads_its_gc_table_slot() {
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let ptr = majit_ir::GcRef(0x93_0000_A000);
+        let arena = CompileArena::new();
         let const_op = |opcode| {
             OpRc::new(Op::new(
                 opcode,
-                &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                    ptr,
-                ))],
+                &[majit_ir::operand::Operand::from_opref_in(
+                    OpRef::const_ptr(ptr),
+                    &arena,
+                )],
             ))
         };
         for opcode in [OpCode::DebugMergePoint, OpCode::JitDebug] {
@@ -28805,7 +29827,10 @@ mod tests {
         };
         majit_ir::const_ptr_table::set_slot(index, majit_ir::GcRef(0x93_0000_C000));
         let ops = snapshot_ops(std::slice::from_ref(&used));
-        assert!(refresh_retained_constptrs(&ops, 0, &bound, Some(table.as_ref())).is_some());
+        let arena = CompileArena::new();
+        assert!(
+            refresh_retained_constptrs(&ops, 0, &bound, Some(table.as_ref()), &arena).is_some()
+        );
         assert_eq!(ops[0].arg(0).const_value(), Some(majit_ir::Value::Ref(ptr)));
     }
 
@@ -28825,11 +29850,13 @@ mod tests {
         // `gc_is_young_object` (ACTIVE_GC_IS_YOUNG_OBJECT / gc_sync) reports
         // the nursery object young and `const_ptr_table` queues the slot.
         let _backend = backend_with_gc(gc);
+        let arena = CompileArena::new();
         let used = OpRc::new(Op::new(
             OpCode::SameAsR,
-            &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                root,
-            ))],
+            &[majit_ir::operand::Operand::from_opref_in(
+                OpRef::const_ptr(root),
+                &arena,
+            )],
         ));
         with_cranelift_gc_required(|gc| gc.collect_nursery());
         let moved = table.slot(0);
@@ -28844,6 +29871,7 @@ mod tests {
 
     #[test]
     fn test_finish_preserves_float_and_ref_types() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_ref_rc(1)];
@@ -28852,11 +29880,13 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -28870,6 +29900,7 @@ mod tests {
 
     #[test]
     fn test_int_sub() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -28878,13 +29909,20 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(2);
@@ -28896,6 +29934,7 @@ mod tests {
 
     #[test]
     fn test_int_mul() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -28904,13 +29943,20 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntMul,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(3);
@@ -28922,6 +29968,7 @@ mod tests {
 
     #[test]
     fn test_bitwise_ops() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -28930,26 +29977,31 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAnd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::IntOr,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::IntXor,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 4,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::int_op(2), OpRef::int_op(3), OpRef::int_op(4)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -28964,6 +30016,7 @@ mod tests {
 
     #[test]
     fn test_shift_ops() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -28972,26 +30025,31 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntLshift,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::IntRshift,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::UintRshift,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 4,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::int_op(2), OpRef::int_op(3), OpRef::int_op(4)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29007,6 +30065,7 @@ mod tests {
 
     #[test]
     fn test_comparisons() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -29015,36 +30074,43 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntLt,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::IntLe,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::IntEq,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 4,
+                &arena,
             ),
             mk_op(
                 OpCode::IntNe,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 5,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 6,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGe,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 7,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
@@ -29057,6 +30123,7 @@ mod tests {
                     OpRef::int_op(7),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29074,23 +30141,37 @@ mod tests {
 
     #[test]
     fn test_guard_false() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntEq,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0i64)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::GuardFalse, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::GuardFalse,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1i64)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Jump, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::Jump, &[OpRef::int_op(2)], OpRef::NONE.raw(), &arena),
         ];
         ops[2].setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
 
@@ -29103,6 +30184,7 @@ mod tests {
 
     #[test]
     fn test_no_label_loop_uses_jump_arity_not_dead_extra_inputs() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         // Legacy no-LABEL traces can still carry stale extra input slots from
@@ -29120,6 +30202,7 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 5,
+                &arena,
             ),
             mk_op(
                 OpCode::Jump,
@@ -29129,6 +30212,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29138,15 +30222,22 @@ mod tests {
 
     #[test]
     fn test_fail_descr() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29161,6 +30252,8 @@ mod tests {
 
     #[test]
     fn test_compiled_guard_fail_arg_types() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
@@ -29168,6 +30261,7 @@ mod tests {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_ref(1)),
@@ -29178,12 +30272,14 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29199,6 +30295,8 @@ mod tests {
 
     #[test]
     fn test_nested_bridge_compilation_uses_source_trace_fail_descr_tree() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -29206,15 +30304,22 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         root_guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let root_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             root_guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29229,15 +30334,22 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         bridge_guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             bridge_guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29265,6 +30377,8 @@ mod tests {
 
     #[test]
     fn test_sum_loop() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -29273,27 +30387,37 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::input_arg_int(0)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1i64)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::int_op(3), OpRef::const_int(0i64)],
                 4,
+                &arena,
             ),
-            mk_op(OpCode::GuardTrue, &[OpRef::int_op(4)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(4)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::Jump,
                 &[OpRef::int_op(3), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         ops[4].setfailargs(smallvec::smallvec![
@@ -29311,6 +30435,7 @@ mod tests {
 
     #[test]
     fn test_multi_output_finish() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -29319,16 +30444,19 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::IntMul,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
@@ -29339,6 +30467,7 @@ mod tests {
                     OpRef::int_op(3),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29356,6 +30485,7 @@ mod tests {
 
     #[test]
     fn test_call_i_simple_add() {
+        let arena = CompileArena::new();
         extern "C" fn add_two(a: i64, b: i64) -> i64 {
             a + b
         }
@@ -29369,6 +30499,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CallI,
@@ -29379,8 +30510,14 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(20);
@@ -29392,6 +30529,7 @@ mod tests {
 
     #[test]
     fn test_call_pure_i() {
+        let arena = CompileArena::new();
         extern "C" fn multiply(a: i64, b: i64) -> i64 {
             a * b
         }
@@ -29405,6 +30543,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CallPureI,
@@ -29415,8 +30554,14 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(21);
@@ -29428,6 +30573,7 @@ mod tests {
 
     #[test]
     fn test_call_n_void_result() {
+        let arena = CompileArena::new();
         static mut CALL_COUNTER: i64 = 0;
 
         extern "C" fn increment_counter(amount: i64) {
@@ -29445,7 +30591,12 @@ mod tests {
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29454,11 +30605,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29472,6 +30625,7 @@ mod tests {
 
     #[test]
     fn test_call_f_double_result() {
+        let arena = CompileArena::new();
         extern "C" fn add_doubles(a: f64, b: f64) -> f64 {
             a + b
         }
@@ -29485,6 +30639,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CallF,
@@ -29495,8 +30650,14 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::float_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::float_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(23);
@@ -29509,6 +30670,8 @@ mod tests {
 
     #[test]
     fn test_call_in_loop() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         extern "C" fn add_one(a: i64) -> i64 {
             a + 1
         }
@@ -29518,7 +30681,12 @@ mod tests {
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallI,
                 &[
@@ -29527,14 +30695,21 @@ mod tests {
                 ],
                 1,
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::IntLt,
                 &[OpRef::int_op(1), OpRef::const_int(100i64)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw()),
-            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), &arena),
         ];
         ops[3].setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
 
@@ -29547,6 +30722,8 @@ mod tests {
 
     #[test]
     fn test_call_n_order_preserved_in_loop() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         use parking_lot::Mutex;
         use std::sync::OnceLock;
 
@@ -29570,7 +30747,12 @@ mod tests {
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29579,6 +30761,7 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 call_void.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CallN,
@@ -29588,15 +30771,27 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 call_void,
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(1), OpRef::const_int(3)], 2),
-            mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw()),
-            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(3)],
+                2,
+                &arena,
+            ),
+            mk_op(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), &arena),
         ];
         ops[5].setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
 
@@ -29613,6 +30808,8 @@ mod tests {
 
     #[test]
     fn test_guard_exception_exact_match_returns_value_and_clears_deadframe_exception() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
         clear_test_exception_call_log();
@@ -29622,10 +30819,20 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardException, &[OpRef::const_int(0x1111)], 1);
+        let guard = mk_op(
+            OpCode::GuardException,
+            &[OpRef::const_int(0x1111)],
+            1,
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29634,9 +30841,15 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(25);
@@ -29659,6 +30872,8 @@ mod tests {
 
     #[test]
     fn test_guard_exception_exact_mismatch_preserves_deadframe_exception() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
         clear_test_exception_call_log();
@@ -29668,10 +30883,20 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardException, &[OpRef::const_int(0x1111)], 1);
+        let guard = mk_op(
+            OpCode::GuardException,
+            &[OpRef::const_int(0x1111)],
+            1,
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29680,9 +30905,15 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(26);
@@ -29698,6 +30929,8 @@ mod tests {
 
     #[test]
     fn test_guard_no_exception_failure_preserves_deadframe_exception() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
         clear_test_exception_call_log();
@@ -29707,10 +30940,15 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29719,12 +30957,14 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29748,6 +30988,8 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_guard_no_exception_checks_only_on_taken_path() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
         clear_test_exception_call_log();
@@ -29757,10 +30999,15 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CondCallN,
                 &[
@@ -29770,12 +31017,14 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29799,6 +31048,8 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_i_guard_no_exception_failarg_is_call_result() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
         clear_test_exception_call_log();
@@ -29814,13 +31065,14 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Int);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::int_op(2))]);
         let ops = vec![
             mk_op(
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CondCallValueI,
@@ -29831,9 +31083,15 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(40_003);
@@ -29855,6 +31113,8 @@ mod tests {
 
     #[test]
     fn test_execute_token_ints_raw_preserves_exception_and_layout_metadata() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
         clear_test_exception_call_log();
@@ -29864,10 +31124,15 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29876,12 +31141,14 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -29905,6 +31172,8 @@ mod tests {
 
     #[test]
     fn test_save_restore_exception_roundtrip_matches_rpython_order() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
         clear_test_exception_call_log();
@@ -29914,10 +31183,20 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardException, &[OpRef::const_int(0x3333)], 3);
+        let guard = mk_op(
+            OpCode::GuardException,
+            &[OpRef::const_int(0x3333)],
+            3,
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29926,9 +31205,10 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::SaveExcClass, &[], 1),
-            mk_op(OpCode::SaveException, &[], 2),
+            mk_op(OpCode::SaveExcClass, &[], 1, &arena),
+            mk_op(OpCode::SaveException, &[], 2, &arena),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29937,14 +31217,21 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::RestoreException,
                 &[OpRef::int_op(1), OpRef::ref_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(28);
@@ -29961,6 +31248,8 @@ mod tests {
 
     #[test]
     fn test_deadframe_exception_ref_survives_collection_after_execute_token() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let _exception_guard = exception_test_guard();
         jit_exc_clear();
@@ -29987,10 +31276,15 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -29999,12 +31293,14 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30027,13 +31323,24 @@ mod tests {
 
     #[test]
     fn test_same_as_r() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
-            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], 1),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::SameAsR, &[OpRef::input_arg_ref(0)], 1, &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(31);
@@ -30045,6 +31352,7 @@ mod tests {
 
     #[test]
     fn test_same_as_f() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0)];
@@ -30053,9 +31361,15 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_float(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::SameAsF, &[OpRef::input_arg_float(0)], 1),
-            mk_op(OpCode::Finish, &[OpRef::float_op(1)], OpRef::NONE.raw()),
+            mk_op(OpCode::SameAsF, &[OpRef::input_arg_float(0)], 1, &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::float_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(32);
@@ -30068,6 +31382,7 @@ mod tests {
 
     #[test]
     fn test_float_mod_keeps_the_dividends_sign() {
+        let arena = CompileArena::new();
         // `eval_binop_f` executes FLOAT_MOD as `a % b` — C `fmod`, whose
         // remainder carries the sign of the dividend.  A floored lowering
         // answers 2.0 here, so a compiled loop and the blackhole it deopts
@@ -30080,13 +31395,20 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::FloatMod,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::float_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::float_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(70011);
@@ -30103,6 +31425,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_calls_when_nonzero() {
+        let arena = CompileArena::new();
         static mut COND_CALL_RESULT: i64 = 0;
 
         extern "C" fn set_value(v: i64) {
@@ -30124,6 +31447,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CondCallN,
@@ -30134,11 +31458,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30152,6 +31478,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_skips_when_zero() {
+        let arena = CompileArena::new();
         static mut COND_CALL_RESULT2: i64 = 0;
 
         extern "C" fn set_value2(v: i64) {
@@ -30173,6 +31500,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CondCallN,
@@ -30183,11 +31511,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30201,6 +31531,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_i_nonzero() {
+        let arena = CompileArena::new();
         static mut COND_CALL_VALUE_CALLS: i64 = 0;
 
         extern "C" fn compute(a: i64) -> i64 {
@@ -30223,6 +31554,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CondCallValueI,
@@ -30233,8 +31565,14 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(42);
@@ -30251,6 +31589,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_i_zero() {
+        let arena = CompileArena::new();
         extern "C" fn compute2(a: i64) -> i64 {
             a * 10
         }
@@ -30264,6 +31603,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::CondCallValueI,
@@ -30274,8 +31614,14 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(43);
@@ -30289,6 +31635,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_r_takes_both_arms() {
+        let arena = CompileArena::new();
         // The Ref twin shares the arm but returns a GC ref, so the fast path
         // hands `cont_block` a live reference rather than a scalar.
         static mut FILL_CACHE_CALLS: i64 = 0;
@@ -30314,6 +31661,7 @@ mod tests {
                     OpCode::Label,
                     &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
                     OpRef::NONE.raw(),
+                    &arena,
                 ),
                 mk_op_with_descr(
                     OpCode::CondCallValueR,
@@ -30324,8 +31672,14 @@ mod tests {
                     ],
                     2,
                     descr,
+                    &arena,
                 ),
-                mk_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::ref_op(2)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
             ];
 
             let token = JitCellToken::new(70012);
@@ -30344,18 +31698,31 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntSub,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1i64)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::GuardNonnull, &[OpRef::int_op(1)], OpRef::NONE.raw()),
-            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::GuardNonnull,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), &arena),
         ];
         ops[2].setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
 
@@ -30370,22 +31737,30 @@ mod tests {
 
     #[test]
     fn test_guard_isnull() {
+        let arena = CompileArena::new();
         let cases = [("passes", 45u64, 0i64), ("fails", 46u64, 42i64)];
         for (name, token_id, input) in cases {
             let mut backend = CraneliftBackend::new();
 
             let inputargs = vec![InputArg::new_int_rc(0)];
             let ops = vec![
-                mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_int(0)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
                 mk_op(
                     OpCode::GuardIsnull,
                     &[OpRef::input_arg_int(0)],
                     OpRef::NONE.raw(),
+                    &arena,
                 ),
                 mk_op(
                     OpCode::Finish,
                     &[OpRef::input_arg_int(0)],
                     OpRef::NONE.raw(),
+                    &arena,
                 ),
             ];
 
@@ -30399,20 +31774,28 @@ mod tests {
 
     #[test]
     fn test_guard_value() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::GuardValue,
                 &[OpRef::input_arg_int(0), OpRef::const_int(42i64)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30656,6 +32039,7 @@ mod tests {
 
     #[test]
     fn test_float_comparisons() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_float_rc(1)];
@@ -30664,36 +32048,43 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::FloatLt,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatLe,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatEq,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 4,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatNe,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 5,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatGt,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 6,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatGe,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 7,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
@@ -30706,6 +32097,7 @@ mod tests {
                     OpRef::int_op(7),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30724,6 +32116,7 @@ mod tests {
 
     #[test]
     fn test_float_comparisons_equal() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_float_rc(1)];
@@ -30732,26 +32125,31 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::FloatEq,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatNe,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatLe,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 4,
+                &arena,
             ),
             mk_op(
                 OpCode::FloatGe,
                 &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
                 5,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
@@ -30762,6 +32160,7 @@ mod tests {
                     OpRef::int_op(5),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30779,6 +32178,7 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_i() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         // Simulate a struct: [padding(8), i64_field(8)]
@@ -30787,9 +32187,25 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
-            mk_op_with_descr(OpCode::GetfieldGcI, &[OpRef::input_arg_ref(0)], 1, fd),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::GetfieldGcI,
+                &[OpRef::input_arg_ref(0)],
+                1,
+                fd,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(70);
@@ -30805,6 +32221,7 @@ mod tests {
 
     #[test]
     fn test_setfield_gc() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let fd = make_field_descr(8, 8, Type::Int, true);
@@ -30815,17 +32232,20 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 fd,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30841,6 +32261,7 @@ mod tests {
 
     #[test]
     fn test_getfield_small_signed() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         // i32 field at offset 0, signed
@@ -30848,9 +32269,25 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
-            mk_op_with_descr(OpCode::GetfieldGcI, &[OpRef::input_arg_ref(0)], 1, fd),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::GetfieldGcI,
+                &[OpRef::input_arg_ref(0)],
+                1,
+                fd,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(72);
@@ -30870,6 +32307,7 @@ mod tests {
 
     #[test]
     fn test_getarrayitem_gc_i() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         // Array: base_size=16 (header), item_size=8, items are i64
@@ -30881,14 +32319,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::GetarrayitemGcI,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 2,
                 ad,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(73);
@@ -30906,6 +32351,7 @@ mod tests {
 
     #[test]
     fn test_setarrayitem_gc() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let ad = make_array_descr(16, 8, Type::Int, None);
@@ -30924,6 +32370,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::SetarrayitemGc,
@@ -30934,11 +32381,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -30958,6 +32407,7 @@ mod tests {
 
     #[test]
     fn test_arraylen_gc() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         // Array with length at offset 8 (second i64 in header)
@@ -30965,9 +32415,25 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
-            mk_op_with_descr(OpCode::ArraylenGc, &[OpRef::input_arg_ref(0)], 1, ad),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::ArraylenGc,
+                &[OpRef::input_arg_ref(0)],
+                1,
+                ad,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(75);
@@ -30985,25 +32451,38 @@ mod tests {
 
     #[test]
     fn test_jump_target_label_args_are_declared_even_without_local_producer() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(9001);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(50)],
                 OpRef::NONE.raw(),
                 loop_descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(50)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(50)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(76_001);
@@ -31015,6 +32494,7 @@ mod tests {
 
     #[test]
     fn test_compile_loop_with_start_and_loop_labels_can_reuse_input_box_names() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let start_descr = make_label_descr(76_100);
         let loop_descr = make_label_descr(76_101);
@@ -31026,22 +32506,26 @@ mod tests {
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 start_descr,
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 loop_descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -31054,12 +32538,18 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_class_checks_object_header_and_null() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         backend.set_vtable_offset(Some(0));
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::GuardNonnullClass,
                 &[
@@ -31067,11 +32557,13 @@ mod tests {
                     OpRef::const_int(0xCAFE_BABEu64 as i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -31097,6 +32589,7 @@ mod tests {
 
     #[test]
     fn test_int_add_ovf_no_overflow() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31105,14 +32598,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAddOvf,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(80);
@@ -31127,6 +32627,7 @@ mod tests {
 
     #[test]
     fn test_int_add_ovf_overflow() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31135,14 +32636,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAddOvf,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(81);
@@ -31155,6 +32663,7 @@ mod tests {
 
     #[test]
     fn test_int_sub_ovf_overflow() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31163,14 +32672,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntSubOvf,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(82);
@@ -31183,6 +32699,7 @@ mod tests {
 
     #[test]
     fn test_int_sub_ovf_no_overflow() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31191,14 +32708,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntSubOvf,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(83);
@@ -31212,6 +32736,7 @@ mod tests {
 
     #[test]
     fn test_int_mul_ovf_no_overflow() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31220,14 +32745,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntMulOvf,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(84);
@@ -31241,6 +32773,7 @@ mod tests {
 
     #[test]
     fn test_int_mul_ovf_overflow() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31249,14 +32782,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntMulOvf,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(85);
@@ -31269,6 +32809,7 @@ mod tests {
 
     #[test]
     fn test_guard_overflow() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31277,14 +32818,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAddOvf,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::GuardOverflow, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardOverflow, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(86);
@@ -31306,6 +32854,7 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_f() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         // f64 field at offset 0
@@ -31313,9 +32862,25 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
-            mk_op_with_descr(OpCode::GetfieldGcF, &[OpRef::input_arg_ref(0)], 1, fd),
-            mk_op(OpCode::Finish, &[OpRef::float_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::GetfieldGcF,
+                &[OpRef::input_arg_ref(0)],
+                1,
+                fd,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::float_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(90);
@@ -31335,6 +32900,7 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_pure_r() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         // Ref field at offset 8
@@ -31342,9 +32908,25 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
-            mk_op_with_descr(OpCode::GetfieldGcR, &[OpRef::input_arg_ref(0)], 1, fd),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::GetfieldGcR,
+                &[OpRef::input_arg_ref(0)],
+                1,
+                fd,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(91);
@@ -31361,6 +32943,7 @@ mod tests {
 
     #[test]
     fn test_setfield_getfield_roundtrip() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let fd = make_field_descr(0, 8, Type::Int, true);
@@ -31371,15 +32954,28 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 fd.clone(),
+                &arena,
             ),
-            mk_op_with_descr(OpCode::GetfieldGcI, &[OpRef::input_arg_ref(0)], 2, fd),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op_with_descr(
+                OpCode::GetfieldGcI,
+                &[OpRef::input_arg_ref(0)],
+                2,
+                fd,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(92);
@@ -31396,6 +32992,7 @@ mod tests {
 
     #[test]
     fn test_setarrayitem_getarrayitem_roundtrip() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let ad = make_array_descr(0, 8, Type::Int, None);
@@ -31414,6 +33011,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::SetarrayitemGc,
@@ -31424,14 +33022,21 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::GetarrayitemGcI,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 3,
                 ad,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(93);
@@ -31449,11 +33054,17 @@ mod tests {
 
     #[test]
     fn test_gc_load_i_signed_itemsize() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::GcLoadI,
                 &[
@@ -31462,8 +33073,14 @@ mod tests {
                     OpRef::const_int(-4),
                 ],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(94);
@@ -31480,6 +33097,7 @@ mod tests {
 
     #[test]
     fn test_gc_load_indexed_r_uses_scale_and_base_offset() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
@@ -31488,6 +33106,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcLoadIndexedR,
@@ -31499,8 +33118,14 @@ mod tests {
                     OpRef::const_int(8),
                 ],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(95);
@@ -31515,6 +33140,7 @@ mod tests {
 
     #[test]
     fn test_gc_store_four_arg_form_stores_ref_value() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_ref_rc(1)];
@@ -31523,6 +33149,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -31533,11 +33160,13 @@ mod tests {
                     OpRef::const_int(8),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -31554,6 +33183,7 @@ mod tests {
 
     #[test]
     fn test_gc_store_indexed_roundtrip_i32() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![
@@ -31570,6 +33200,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStoreIndexed,
@@ -31582,6 +33213,7 @@ mod tests {
                     OpRef::const_int(4),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcLoadIndexedI,
@@ -31593,8 +33225,14 @@ mod tests {
                     OpRef::const_int(4),
                 ],
                 3,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(97);
@@ -31616,19 +33254,31 @@ mod tests {
 
     #[test]
     fn test_raw_load_i_unsigned_zero_extends() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let ad = make_array_descr_with_signedness(0, 1, Type::Int, false, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::RawLoadI,
                 &[OpRef::input_arg_ref(0), OpRef::const_int(0)],
                 1,
                 ad,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(98);
@@ -31643,6 +33293,7 @@ mod tests {
 
     #[test]
     fn test_raw_store_and_load_f_roundtrip() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let ad = make_array_descr(0, 8, Type::Float, None);
@@ -31652,6 +33303,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_float(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::RawStore,
@@ -31662,14 +33314,21 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::RawLoadF,
                 &[OpRef::input_arg_ref(0), OpRef::const_int(2)],
                 2,
                 ad,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::float_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::float_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(99);
@@ -31693,6 +33352,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "GC_LOAD_INDEXED scale must be ConstInt")]
     fn test_gc_load_indexed_rejects_nonconstant_scale() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![
@@ -31709,6 +33369,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcLoadIndexedI,
@@ -31720,8 +33381,14 @@ mod tests {
                     OpRef::const_int(8),
                 ],
                 3,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(100);
@@ -31730,6 +33397,7 @@ mod tests {
 
     #[test]
     fn test_getinteriorfield_gc_i_signed() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let id = make_interior_field_descr(8, 16, Type::Int, 4, 4, Type::Int, true);
@@ -31739,14 +33407,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::GetinteriorfieldGcI,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 2,
                 id,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(101);
@@ -31764,6 +33439,7 @@ mod tests {
 
     #[test]
     fn test_setinteriorfield_roundtrip() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let id = make_interior_field_descr(8, 16, Type::Int, 8, 8, Type::Int, true);
@@ -31781,6 +33457,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::SetinteriorfieldGc,
@@ -31791,14 +33468,21 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 id.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::GetinteriorfieldGcI,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
                 3,
                 id,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(102);
@@ -31825,6 +33509,8 @@ mod tests {
 
     #[test]
     fn test_bridge_attaches_to_guard() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // Compile a loop: input(x) -> guard_true(x > 0) -> finish(x * 2)
         // When guard fails (x <= 0), compile a bridge that returns x + 100.
         // After attaching the bridge, executing with x <= 0 should run the
@@ -31833,19 +33519,36 @@ mod tests {
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0i64)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntMul,
                 &[OpRef::input_arg_int(0), OpRef::const_int(2i64)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         // `x86/regalloc.py` `locs_for_fail` / `compile.py`
         // `store_final_boxes_in_guard`: the bridge's inputargs are this
@@ -31864,13 +33567,24 @@ mod tests {
         // Now compile a bridge for guard 0: bridge takes x, returns x + 100
         let bridge_inputargs = vec![InputArg::new_int_rc(0)];
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(100i64)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         // compile.py:569 / compile.py:593: bridge attaches to the actual
@@ -31911,6 +33625,8 @@ mod tests {
 
     #[test]
     fn test_bridge_with_explicit_fail_args() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // Test that when a guard has explicit fail_args, the bridge receives
         // those values as inputs.
         let mut backend = CraneliftBackend::new();
@@ -31920,6 +33636,7 @@ mod tests {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         // Explicit fail_args: save both i0 and i1 plus the computed sum (i0+i1)
         guard_op.setfailargs(smallvec::smallvec![
@@ -31932,14 +33649,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard_op,
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(203);
@@ -31958,18 +33682,26 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::int_op(2), OpRef::const_int(1000i64)],
                 3,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         // compile.py:569: bridge attaches to the actual FailDescr.
@@ -32002,6 +33734,8 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_preserve_float_and_ref_types() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![
@@ -32013,6 +33747,7 @@ mod tests {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_float(1)),
@@ -32027,12 +33762,14 @@ mod tests {
                     OpRef::input_arg_ref(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard_op,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32050,12 +33787,15 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_leave_none_holes_unwritten() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
@@ -32067,9 +33807,10 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard_op,
-            mk_op(OpCode::Finish, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[], OpRef::NONE.raw(), &arena),
         ];
 
         let token = JitCellToken::new(1002);
@@ -32082,12 +33823,18 @@ mod tests {
 
     #[test]
     fn test_zero_array_clears_requested_range() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let ad = make_array_descr(16, 4, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::ZeroArray,
                 &[
@@ -32099,11 +33846,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32124,6 +33873,7 @@ mod tests {
 
     #[test]
     fn test_zero_array_uses_scaled_start_and_size() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let ad = make_array_descr(8, 4, Type::Int, None);
@@ -32141,6 +33891,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::ZeroArray,
@@ -32153,11 +33904,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32185,11 +33938,17 @@ mod tests {
 
     #[test]
     fn test_zero_array_constant_zero_length_leaves_bytes() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let ad = make_array_descr(8, 8, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::ZeroArray,
                 &[
@@ -32201,11 +33960,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32220,11 +33981,17 @@ mod tests {
 
     #[test]
     fn test_zero_array_inlines_constant_aligned_tail() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let ad = make_array_descr(8, 8, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::ZeroArray,
                 &[
@@ -32236,11 +34003,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32259,11 +34028,17 @@ mod tests {
 
     #[test]
     fn test_zero_array_odd_constant_length_clears_exact_bytes() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let ad = make_array_descr(8, 8, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::ZeroArray,
                 &[
@@ -32275,11 +34050,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 ad,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32296,16 +34073,23 @@ mod tests {
 
     #[test]
     fn test_unsupported_void_opcode_errors() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
-            mk_op(OpCode::CallMayForceN, &[], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::CallMayForceN, &[], OpRef::NONE.raw(), &arena),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32319,13 +34103,15 @@ mod tests {
 
     #[test]
     fn test_call_may_force_n_guard_not_forced_and_savedata() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_void_values().lock().clear();
 
         let mut backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(1)),
             rb(OpRef::input_arg_int(0)),
@@ -32335,8 +34121,9 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 2),
+            mk_op(OpCode::ForceToken, &[], 2, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceN,
                 &[
@@ -32346,12 +34133,14 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard_op,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32378,9 +34167,11 @@ mod tests {
 
     #[test]
     fn test_guard_not_forced_2_preserves_overlapping_failarg_sources() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(1)),
             rb(OpRef::input_arg_int(0)),
@@ -32391,10 +34182,16 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 2),
+            mk_op(OpCode::ForceToken, &[], 2, &arena),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_401);
@@ -32408,13 +34205,15 @@ mod tests {
 
     #[test]
     fn test_execute_token_ints_raw_preserves_savedata_and_layout_for_call_may_force() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_void_values().lock().clear();
 
         let mut backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(1)),
             rb(OpRef::input_arg_int(0)),
@@ -32424,8 +34223,9 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 2),
+            mk_op(OpCode::ForceToken, &[], 2, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceN,
                 &[
@@ -32435,12 +34235,14 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             guard_op,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32467,6 +34269,8 @@ mod tests {
 
     #[test]
     fn test_call_may_force_with_intervening_ops() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         // RPython parity: `_genop_call_may_force` takes the paired guard
         // via `_find_nearby_operation(+1)` (x86/assembler.py)
@@ -32476,7 +34280,7 @@ mod tests {
         // and its guard) must be rejected at compile time.
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Int);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(1)),
             rb(OpRef::int_op(3)),
@@ -32487,8 +34291,9 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 2),
+            mk_op(OpCode::ForceToken, &[], 2, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceI,
                 &[
@@ -32500,10 +34305,16 @@ mod tests {
                 ],
                 3,
                 descr,
+                &arena,
             ),
-            mk_op(OpCode::SameAsI, &[OpRef::int_op(3)], 4),
+            mk_op(OpCode::SameAsI, &[OpRef::int_op(3)], 4, &arena),
             guard_op,
-            mk_op(OpCode::Finish, &[OpRef::int_op(4)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(4)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let mut backend = CraneliftBackend::new();
@@ -32518,13 +34329,15 @@ mod tests {
 
     #[test]
     fn test_call_may_force_i_guard_not_forced_uses_real_call_result() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_int_values().lock().clear();
 
         let mut backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Int);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(1)),
             rb(OpRef::int_op(3)),
@@ -32535,8 +34348,9 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 2),
+            mk_op(OpCode::ForceToken, &[], 2, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceI,
                 &[
@@ -32546,9 +34360,15 @@ mod tests {
                 ],
                 3,
                 descr,
+                &arena,
             ),
             guard_op,
-            mk_op(OpCode::Finish, &[OpRef::int_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_401);
@@ -32570,13 +34390,15 @@ mod tests {
 
     #[test]
     fn test_call_may_force_f_guard_not_forced_uses_real_call_result() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_float_values().lock().clear();
 
         let mut backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Float);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(1)),
             rb(OpRef::float_op(3)),
@@ -32587,8 +34409,9 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 2),
+            mk_op(OpCode::ForceToken, &[], 2, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceF,
                 &[
@@ -32598,9 +34421,15 @@ mod tests {
                 ],
                 3,
                 descr,
+                &arena,
             ),
             guard_op,
-            mk_op(OpCode::Finish, &[OpRef::float_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::float_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_402);
@@ -32624,17 +34453,29 @@ mod tests {
 
     #[test]
     fn test_call_assembler_i_executes_finish_only_target() {
+        let arena = CompileArena::new();
         let mut backend = make_call_assembler_backend();
 
         let callee_inputargs = vec![InputArg::new_int_rc(0)];
         let callee_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(2)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let callee_token = Arc::new(JitCellToken::new(1_500_200));
@@ -32644,14 +34485,25 @@ mod tests {
 
         let caller_inputargs = vec![InputArg::new_int_rc(0)];
         let caller_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallAssemblerI,
                 &[OpRef::input_arg_int(0)],
                 1,
                 make_call_assembler_descr(&callee_token, vec![Type::Int], Type::Int),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let caller_token = JitCellToken::new(1_500_201);
@@ -32665,17 +34517,29 @@ mod tests {
 
     #[test]
     fn test_call_assembler_redirect_after_caller_compiled() {
+        let arena = CompileArena::new();
         let mut backend = make_call_assembler_backend();
 
         let callee_ops = |addend: i64| {
             vec![
-                mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_int(0)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
                 mk_op(
                     OpCode::IntAdd,
                     &[OpRef::input_arg_int(0), OpRef::const_int(addend)],
                     1,
+                    &arena,
                 ),
-                mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::int_op(1)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
             ]
         };
         let callee_inputargs = vec![InputArg::new_int_rc(0)];
@@ -32686,14 +34550,25 @@ mod tests {
 
         let caller_inputargs = vec![InputArg::new_int_rc(0)];
         let caller_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallAssemblerI,
                 &[OpRef::input_arg_int(0)],
                 1,
                 make_call_assembler_descr(&callee_token, vec![Type::Int], Type::Int),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let caller_token = JitCellToken::new(1_500_611);
         backend
@@ -32737,6 +34612,7 @@ mod tests {
         token: &JitCellToken,
         label: &majit_ir::DescrRef,
         addend: i64,
+        arena: &CompileArena,
     ) {
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -32745,13 +34621,20 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(addend)],
                 1,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         token.record_target_token(label.clone());
         backend.compile_loop(&inputargs, &ops, token).unwrap();
@@ -32759,13 +34642,14 @@ mod tests {
 
     #[test]
     fn test_redirect_call_assembler_label_reentry_stays_on_old_body() {
+        let arena = CompileArena::new();
         let mut backend = make_call_assembler_backend();
         let old_label = make_label_descr(1_500_620);
         let new_label = make_label_descr(1_500_621);
         let old = JitCellToken::new(1_500_622);
         let new = JitCellToken::new(1_500_623);
-        compile_int_add_loop(&mut backend, &old, &old_label, 1);
-        compile_int_add_loop(&mut backend, &new, &new_label, 100);
+        compile_int_add_loop(&mut backend, &old, &old_label, 1, &arena);
+        compile_int_add_loop(&mut backend, &new, &new_label, 100, &arena);
 
         let ltd = old_label
             .as_loop_target_descr()
@@ -32791,12 +34675,14 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 jumper_label,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 old_label.clone(),
+                &arena,
             ),
         ];
         backend
@@ -32827,6 +34713,7 @@ mod tests {
 
     #[test]
     fn test_redirect_call_assembler_chain_reaches_final_target() {
+        let arena = CompileArena::new();
         let mut backend = make_call_assembler_backend();
         let label_a = make_label_descr(1_500_630);
         let label_b = make_label_descr(1_500_631);
@@ -32834,19 +34721,30 @@ mod tests {
         let token_a = Arc::new(JitCellToken::new(1_500_633));
         let token_b = JitCellToken::new(1_500_634);
         let token_c = JitCellToken::new(1_500_635);
-        compile_int_add_loop(&mut backend, token_a.as_ref(), &label_a, 1);
-        compile_int_add_loop(&mut backend, &token_b, &label_b, 100);
-        compile_int_add_loop(&mut backend, &token_c, &label_c, 7);
+        compile_int_add_loop(&mut backend, token_a.as_ref(), &label_a, 1, &arena);
+        compile_int_add_loop(&mut backend, &token_b, &label_b, 100, &arena);
+        compile_int_add_loop(&mut backend, &token_c, &label_c, 7, &arena);
 
         let caller_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallAssemblerI,
                 &[OpRef::input_arg_int(0)],
                 1,
                 make_call_assembler_descr(&token_a, vec![Type::Int], Type::Int),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let caller = JitCellToken::new(1_500_636);
         backend
@@ -32884,18 +34782,30 @@ mod tests {
 
     #[test]
     fn test_call_assembler_requires_gc_runtime_for_rewrite_parity() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let callee_token = Arc::new(JitCellToken::new(1_500_352));
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallAssemblerI,
                 &[OpRef::input_arg_int(0)],
                 1,
                 make_call_assembler_descr(&callee_token, vec![Type::Int], Type::Int),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let err = backend
@@ -32909,11 +34819,18 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_follows_external_jump_to_compiled_target() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_260);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let root_ops = vec![
             mk_op_with_descr(
@@ -32921,17 +34838,20 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 1,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -32943,17 +34863,24 @@ mod tests {
             get_latest_descr_from_deadframe(&failed).expect("guard should produce a descr");
 
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(5)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 loop_descr,
+                &arena,
             ),
         ];
         backend
@@ -32973,13 +34900,20 @@ mod tests {
 
     #[test]
     fn test_baked_closing_jump_to_compiled_loop_has_no_atomic_load() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_360);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
-        let gnf = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw());
+        let gnf = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         gnf.setfailargs(smallvec::smallvec![]);
         let root_ops = vec![
             mk_op_with_descr(
@@ -32987,18 +34921,21 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
             gnf,
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 1,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -33018,12 +34955,14 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(5)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 loop_descr,
+                &arena,
             ),
         ];
         backend
@@ -33043,29 +34982,49 @@ mod tests {
 
     #[test]
     fn test_key0_fallthrough_seeds_label_slots_for_guard_and_loader() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let head = make_label_descr(1_500_380);
         let field = make_field_descr(8, 8, Type::Int, true);
         let inputargs = vec![InputArg::new_ref_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::int_op(1)),
             rb(OpRef::int_op(2))
         ]);
         let root_ops = vec![
-            mk_op_with_descr(OpCode::GetfieldGcI, &[OpRef::input_arg_ref(0)], 1, field),
-            mk_op(OpCode::IntSub, &[OpRef::int_op(1), OpRef::int_op(1)], 2),
+            mk_op_with_descr(
+                OpCode::GetfieldGcI,
+                &[OpRef::input_arg_ref(0)],
+                1,
+                field,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntSub,
+                &[OpRef::int_op(1), OpRef::int_op(1)],
+                2,
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(1), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 head.clone(),
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::int_op(1), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_381);
@@ -33085,6 +35044,7 @@ mod tests {
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::NONE.raw(),
             head,
+            &arena,
         )];
         backend
             .compile_bridge(guard_descr, &bridge_inputs, &bridge_ops, &token)
@@ -33099,6 +35059,8 @@ mod tests {
 
     #[test]
     fn test_second_fallthrough_label_sees_the_first_labels_seeds() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // LABEL A swaps the entry values, so its fall-through seeds slot 0
         // with i1 and slot 1 with i0. LABEL B names them in entry order again,
         // and its guard must still publish i0 to slot 0.
@@ -33110,6 +35072,7 @@ mod tests {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
@@ -33121,18 +35084,21 @@ mod tests {
                 &[OpRef::input_arg_int(1), OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 label_a,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 label_b,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_392);
@@ -33146,6 +35112,8 @@ mod tests {
 
     #[test]
     fn test_bridge_closing_jump_keeps_resident_int_and_ref_failargs() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let head = make_label_descr(1_500_370);
         let tail = make_label_descr(1_500_371);
@@ -33154,7 +35122,12 @@ mod tests {
             InputArg::new_int_rc(1),
             InputArg::new_ref_rc(2),
         ];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(3)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(3)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
             rb(OpRef::input_arg_int(1)),
@@ -33170,11 +35143,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 head,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 3,
+                &arena,
             ),
             guard,
             mk_op_with_descr(
@@ -33186,6 +35161,7 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 tail.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
@@ -33195,6 +35171,7 @@ mod tests {
                     OpRef::input_arg_ref(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_372);
@@ -33216,6 +35193,7 @@ mod tests {
             ],
             OpRef::NONE.raw(),
             tail,
+            &arena,
         )];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
@@ -33234,11 +35212,18 @@ mod tests {
 
     #[test]
     fn test_bridge_executes_ops_before_first_label_before_external_jump() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_259);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let root_ops = vec![
             mk_op_with_descr(
@@ -33246,17 +35231,20 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 1,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -33272,14 +35260,26 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(5)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Label, &[OpRef::int_op(2)], OpRef::NONE.raw()),
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(2), OpRef::const_int(1)], 3),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(2), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(3)],
                 OpRef::NONE.raw(),
                 loop_descr,
+                &arena,
             ),
         ];
         backend
@@ -33294,6 +35294,8 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_updates_later_ref_input_slots_for_external_jump() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_262);
         let int_size = make_size_descr(16, 1_500_263);
@@ -33304,7 +35306,12 @@ mod tests {
             InputArg::new_int_rc(1),
             InputArg::new_ref_rc(2),
         ];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(4)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(4)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_ref(0)),
             rb(OpRef::input_arg_int(1)),
@@ -33320,16 +35327,28 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 loop_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::GetfieldGcI,
                 &[OpRef::input_arg_ref(2)],
                 3,
                 int_field.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntGt, &[OpRef::ref_op(3), OpRef::const_int(0)], 4),
+            mk_op(
+                OpCode::IntGt,
+                &[OpRef::ref_op(3), OpRef::const_int(0)],
+                4,
+                &arena,
+            ),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_264);
@@ -33355,13 +35374,15 @@ mod tests {
                     OpRef::input_arg_ref(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op_with_descr(OpCode::NewWithVtable, &[], 3, int_size.clone()),
+            mk_op_with_descr(OpCode::NewWithVtable, &[], 3, int_size.clone(), &arena),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::ref_op(3), OpRef::const_int(5)],
                 OpRef::NONE.raw(),
                 int_field.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
@@ -33372,6 +35393,7 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 loop_descr,
+                &arena,
             ),
         ];
         backend
@@ -33389,12 +35411,19 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_external_jump_to_second_label_skips_preamble() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1_500_265);
         let body_descr = make_label_descr(1_500_266);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let root_ops = vec![
             mk_op_with_descr(
@@ -33402,31 +35431,41 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 start_descr,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 1,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 2,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 body_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 body_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_267);
@@ -33437,17 +35476,24 @@ mod tests {
             get_latest_descr_from_deadframe(&failed).expect("guard should produce a descr");
 
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(5)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 body_descr,
+                &arena,
             ),
         ];
         backend
@@ -33462,13 +35508,20 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_external_jump_to_middle_label_uses_label_selector() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1_500_268);
         let middle_descr = make_label_descr(1_500_269);
         let final_descr = make_label_descr(1_500_270);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let root_ops = vec![
             mk_op_with_descr(
@@ -33476,44 +35529,61 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 start_descr,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 1,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 2,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 middle_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 middle_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(2), OpRef::const_int(20)], 4),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(2), OpRef::const_int(20)],
+                4,
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 final_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 final_descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(4)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(4)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_271);
@@ -33524,17 +35594,24 @@ mod tests {
             get_latest_descr_from_deadframe(&failed).expect("guard should produce a descr");
 
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(5)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 middle_descr,
+                &arena,
             ),
         ];
         backend
@@ -33553,6 +35630,8 @@ mod tests {
         `MAJIT_CL_NO_CLOSING_JUMP=1 cargo test -p majit-backend-cranelift \
         test_host_loop_external_jump_to_middle_label -- --ignored --test-threads=1`"]
     fn test_host_loop_external_jump_to_middle_label_uses_label_selector() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // Same scenario as the in-code variant above, but with closing_jump
         // disabled the cross-loop JUMP surfaces as an `is_external_jump`
         // deadframe and the host loop (`execute_with_inputs`) re-enters the
@@ -33569,7 +35648,12 @@ mod tests {
         let final_descr = make_label_descr(1_500_282);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(1)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let root_ops = vec![
             mk_op_with_descr(
@@ -33577,44 +35661,61 @@ mod tests {
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
                 start_descr,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 1,
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(10)],
                 2,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 middle_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(2)],
                 OpRef::NONE.raw(),
                 middle_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(2), OpRef::const_int(20)], 4),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(2), OpRef::const_int(20)],
+                4,
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 final_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(4)],
                 OpRef::NONE.raw(),
                 final_descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(4)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(4)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_283);
@@ -33625,17 +35726,24 @@ mod tests {
             get_latest_descr_from_deadframe(&failed).expect("guard should produce a descr");
 
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(5)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 middle_descr,
+                &arena,
             ),
         ];
         backend
@@ -33658,6 +35766,8 @@ mod tests {
         `MAJIT_CL_NO_CLOSING_JUMP=1 cargo test -p majit-backend-cranelift \
         test_host_loop_external_jump_to_first_label -- --ignored --test-threads=1`"]
     fn test_host_loop_external_jump_to_first_label_uses_label_selector() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // The first LABEL (`label_block_id` 0) is not special: `closing_jump`
         // (assembler.py:2456-2462) branches to `target._ll_loop_code` for it
         // too, never the preamble.  Here a peeled preamble (`IntAdd +1000`)
@@ -33675,7 +35785,12 @@ mod tests {
         let final_descr = make_label_descr(1_500_291);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
-        let guard = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::int_op(1))]);
         let root_ops = vec![
             // Peeled preamble: runs once on the initial host entry, before the
@@ -33684,29 +35799,48 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1000)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 start_descr.clone(),
+                &arena,
             ),
-            mk_op(OpCode::IntGt, &[OpRef::int_op(1), OpRef::const_int(0)], 2),
+            mk_op(
+                OpCode::IntGt,
+                &[OpRef::int_op(1), OpRef::const_int(0)],
+                2,
+                &arena,
+            ),
             guard,
-            mk_op(OpCode::IntAdd, &[OpRef::int_op(1), OpRef::const_int(10)], 3),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::int_op(1), OpRef::const_int(10)],
+                3,
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(3)],
                 OpRef::NONE.raw(),
                 final_descr.clone(),
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::int_op(3)],
                 OpRef::NONE.raw(),
                 final_descr,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1_500_292);
@@ -33717,17 +35851,24 @@ mod tests {
             get_latest_descr_from_deadframe(&failed).expect("guard should produce a descr");
 
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(5)],
                 1,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(1)],
                 OpRef::NONE.raw(),
                 start_descr,
+                &arena,
             ),
         ];
         backend
@@ -33750,6 +35891,7 @@ mod tests {
         `MAJIT_CL_NO_CLOSING_JUMP=1 cargo test -p majit-backend-cranelift \
         test_raw_done_ref_external_jump_matches_general -- --ignored --test-threads=1`"]
     fn test_raw_done_ref_external_jump_matches_general() {
+        let arena = CompileArena::new();
         unsafe { std::env::set_var("MAJIT_CL_NO_CLOSING_JUMP", "1") };
 
         let mut backend = CraneliftBackend::new();
@@ -33761,11 +35903,13 @@ mod tests {
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
                 target_descr.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let target_token = JitCellToken::new(1_500_411);
@@ -33775,12 +35919,18 @@ mod tests {
 
         let source_inputargs = vec![InputArg::new_ref_rc(0)];
         let source_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
                 target_descr,
+                &arena,
             ),
         ];
         let source_token = JitCellToken::new(1_500_412);
@@ -33809,6 +35959,7 @@ mod tests {
 
     #[test]
     fn test_jump_to_mismatched_local_label_lowers_as_external_jump() {
+        let arena = CompileArena::new();
         let mut backend = CraneliftBackend::new();
         let start_descr = majit_ir::make_loop_target_descr(1_500_360, true);
         let body_descr = make_label_descr(1_500_361);
@@ -33828,11 +35979,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 start_descr.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 3,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Label,
@@ -33844,6 +35997,7 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 body_descr,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::Jump,
@@ -33855,6 +36009,7 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 start_descr,
+                &arena,
             ),
         ];
 
@@ -33866,6 +36021,7 @@ mod tests {
 
     #[test]
     fn test_gc_runtime_opcodes_error() {
+        let arena = CompileArena::new();
         let cases = vec![
             (
                 OpCode::CallMallocNursery,
@@ -33915,12 +36071,13 @@ mod tests {
         for (idx, (opcode, inputargs, op_args, pos, detail)) in cases.into_iter().enumerate() {
             let label_args: Vec<OpRef> = (0..inputargs.len() as u32).map(OpRef::int_op).collect();
             let ops = vec![
-                mk_op(OpCode::Label, &label_args, OpRef::NONE.raw()),
-                mk_op(opcode, &op_args, pos),
+                mk_op(OpCode::Label, &label_args, OpRef::NONE.raw(), &arena),
+                mk_op(opcode, &op_args, pos, &arena),
                 mk_op(
                     OpCode::Finish,
                     &[OpRef::input_arg_ref(0)],
                     OpRef::NONE.raw(),
+                    &arena,
                 ),
             ];
             assert_compile_unsupported(inputargs, ops, 1400 + idx as u64, opcode, detail);
@@ -33929,11 +36086,17 @@ mod tests {
 
     #[test]
     fn test_gc_alloc_and_init_with_configured_runtime() {
+        let arena = CompileArena::new();
         let mut backend = make_gc_backend();
 
         let inputargs = vec![];
         let ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32_i64)], 0),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32_i64)],
+                0,
+                &arena,
+            ),
             mk_op(
                 OpCode::GcStore,
                 &[
@@ -33943,6 +36106,7 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -33953,8 +36117,14 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1500);
@@ -33996,6 +36166,7 @@ mod tests {
     /// cleared before the 4-byte type-id store.
     #[test]
     fn varsize_frame_fast_path_clears_recycled_has_shadow() {
+        let arena = CompileArena::new();
         let mut backend = make_gc_backend();
 
         let inputargs = vec![];
@@ -34004,6 +36175,7 @@ mod tests {
                 OpCode::CallMallocNurseryVarsizeFrame,
                 &[OpRef::const_int(32_i64)],
                 0,
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -34014,8 +36186,14 @@ mod tests {
                     OpRef::const_int((TYPE_ID_BITS / 8) as i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1506);
@@ -34061,14 +36239,30 @@ mod tests {
     /// `CallMallocNursery` does (`needs_jf_ptr` / `get_pinned_reg`).
     #[test]
     fn new_after_preamble_malloc_refreshes_jf_ptr() {
+        let arena = CompileArena::new();
         let mut backend = make_gc_backend();
         backend.skip_gc_rewrite = true;
         let inputargs = vec![];
         let ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32)], 0),
-            mk_op(OpCode::Label, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
-            mk_op_with_descr(OpCode::New, &[], 1, make_size_descr(16, 0)),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32)],
+                0,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op_with_descr(OpCode::New, &[], 1, make_size_descr(16, 0), &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(1517);
         backend
@@ -34088,6 +36282,7 @@ mod tests {
     /// the helper that runs `finish_nursery_object`.
     #[test]
     fn new_inline_bump_is_plain_types_only() {
+        let arena = CompileArena::new();
         NEW_BUMP_DESTRUCTOR_RUNS.store(0, Ordering::SeqCst);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
@@ -34100,9 +36295,14 @@ mod tests {
         backend.skip_gc_rewrite = true;
         let inputargs = vec![];
         let ops = vec![
-            mk_op_with_descr(OpCode::New, &[], 0, make_size_descr(16, dtor_tid)),
+            mk_op_with_descr(OpCode::New, &[], 0, make_size_descr(16, dtor_tid), &arena),
             // Finish keeps New live; unused mallocs are `has_no_side_effect`.
-            mk_op(OpCode::Finish, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(1518);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
@@ -34123,13 +36323,19 @@ mod tests {
 
     #[test]
     fn test_gc_batched_allocation_layout_with_configured_runtime() {
+        let arena = CompileArena::new();
         let mut backend = make_gc_backend();
         // Constants: 10000=56(total_size), 10001=-8(tid_ofs), 10002=1(tid1),
         // 10003=8(word), 10004=24(incr), 10005=2(tid2)
 
         let inputargs = vec![];
         let ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(56_i64)], 0),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(56_i64)],
+                0,
+                &arena,
+            ),
             mk_op(
                 OpCode::GcStore,
                 &[
@@ -34139,11 +36345,13 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::NurseryPtrIncrement,
                 &[OpRef::ref_op(0), OpRef::const_int(24_i64)],
                 1,
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -34154,11 +36362,13 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::ref_op(0), OpRef::ref_op(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -34191,7 +36401,13 @@ mod tests {
 
     #[test]
     fn following_nursery_tid_reads_pool_and_inline_consts() {
-        let malloc = mk_op(OpCode::CallMallocNursery, &[OpRef::int_op(10000)], 0);
+        let arena = CompileArena::new();
+        let malloc = mk_op(
+            OpCode::CallMallocNursery,
+            &[OpRef::int_op(10000)],
+            0,
+            &arena,
+        );
         let header = mk_op(
             OpCode::GcStore,
             &[
@@ -34201,6 +36417,7 @@ mod tests {
                 OpRef::const_int(std::mem::size_of::<usize>() as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         assert_eq!(super::following_nursery_tid(&malloc, &header), Some(7));
 
@@ -34213,6 +36430,7 @@ mod tests {
                 OpRef::const_int(std::mem::size_of::<usize>() as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         assert_eq!(super::following_nursery_tid(&malloc, &inline), Some(9));
 
@@ -34225,6 +36443,7 @@ mod tests {
                 OpRef::const_int((TYPE_ID_BITS / 8) as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         assert_eq!(super::following_nursery_tid(&malloc, &keep_flags), Some(11));
 
@@ -34237,6 +36456,7 @@ mod tests {
                 OpRef::const_int(std::mem::size_of::<usize>() as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         assert_eq!(super::following_nursery_tid(&malloc, &wrong_base), None);
     }
@@ -34318,13 +36538,19 @@ mod tests {
 
     #[test]
     fn test_gc_varsize_alloc_and_length_init_with_configured_runtime() {
+        let arena = CompileArena::new();
         let mut backend = make_gc_backend();
         // Constants: 10000=0(len_ofs), 10001=8(size), 10002=0(kind), 10003=8(itemsize)
 
         let ad = make_array_descr(16, 8, Type::Int, Some(0));
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             // rewrite.py:858: [ConstInt(kind), ConstInt(itemsize), v_length]
             mk_op_with_descr(
                 OpCode::CallMallocNurseryVarsize,
@@ -34335,6 +36561,7 @@ mod tests {
                 ],
                 1,
                 ad.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -34345,8 +36572,14 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1502);
@@ -34369,6 +36602,7 @@ mod tests {
 
     #[test]
     fn test_gc_call_malloc_array_helper_with_configured_runtime() {
+        let arena = CompileArena::new();
         // The production helper receives a layout-registry type id.  Keep the
         // fixture subject to that same contract: a header carrying an
         // unregistered `7` is not a typed array and becomes an out-of-bounds
@@ -34387,7 +36621,12 @@ mod tests {
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallR,
                 &[
@@ -34401,13 +36640,20 @@ mod tests {
                     let mut cache = majit_ir::descr::gc_cache().lock();
                     majit_ir::malloc_array_calldescr(&mut cache)
                 },
+                &arena,
             ),
             mk_op(
                 OpCode::CheckMemoryError,
                 &[OpRef::ref_op(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1503);
@@ -34422,6 +36668,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_gc_wb_executes_with_configured_runtime() {
+        let arena = CompileArena::new();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
             large_object_threshold: 1 << 20,
@@ -34433,16 +36680,23 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::CondCallGcWb,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -34464,6 +36718,8 @@ mod tests {
     /// the nursery for jitframe + 2 user allocs (third overflows).
     #[test]
     fn test_gc_collecting_alloc_preserves_live_ref_inputs() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let payload_size: usize = 16;
         let alloc_size = majit_gc::header::GcHeader::SIZE + payload_size; // 24
@@ -34502,22 +36758,32 @@ mod tests {
         //   finish(p2, descr=finaldescr)
         let size_arg = OpRef::const_int(alloc_size as i64);
         let inputargs = vec![];
-        let guard = mk_op(OpCode::GuardNonnull, &[OpRef::ref_op(2)], OpRef::NONE.raw());
+        let guard = mk_op(
+            OpCode::GuardNonnull,
+            &[OpRef::ref_op(2)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::ref_op(0)),
             rb(OpRef::ref_op(1)),
             rb(OpRef::ref_op(2))
         ]);
         let ops = vec![
-            mk_op(OpCode::Label, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::CallMallocNursery, &[size_arg], 0),
-            gc_store_initialize_tid(OpRef::ref_op(0), tid as i64),
-            mk_op(OpCode::CallMallocNursery, &[size_arg], 1),
-            gc_store_initialize_tid(OpRef::ref_op(1), tid as i64),
-            mk_op(OpCode::CallMallocNursery, &[size_arg], 2), // overflows
-            gc_store_initialize_tid(OpRef::ref_op(2), tid as i64),
+            mk_op(OpCode::Label, &[], OpRef::NONE.raw(), &arena),
+            mk_op(OpCode::CallMallocNursery, &[size_arg], 0, &arena),
+            gc_store_initialize_tid(OpRef::ref_op(0), tid as i64, &arena),
+            mk_op(OpCode::CallMallocNursery, &[size_arg], 1, &arena),
+            gc_store_initialize_tid(OpRef::ref_op(1), tid as i64, &arena),
+            mk_op(OpCode::CallMallocNursery, &[size_arg], 2, &arena), // overflows
+            gc_store_initialize_tid(OpRef::ref_op(2), tid as i64, &arena),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1505);
@@ -34549,6 +36815,7 @@ mod tests {
 
     #[test]
     fn test_gc_collecting_alloc_preserves_live_ref_results() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -34562,29 +36829,47 @@ mod tests {
         let fd = make_field_descr(0, 8, Type::Int, true);
         let inputargs = vec![];
         let ops = vec![
-            mk_op(OpCode::Label, &[], OpRef::NONE.raw()),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 0),
-            gc_store_initialize_tid(OpRef::ref_op(0), tid as i64),
+            mk_op(OpCode::Label, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                0,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(0), tid as i64, &arena),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::ref_op(0), OpRef::const_int(111)],
                 OpRef::NONE.raw(),
                 fd.clone(),
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32)], 1),
-            gc_store_initialize_tid(OpRef::ref_op(1), tid as i64),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32)],
+                1,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(1), tid as i64, &arena),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::ref_op(1), OpRef::const_int(222)],
                 OpRef::NONE.raw(),
                 fd,
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(24)], 2),
-            gc_store_initialize_tid(OpRef::ref_op(2), tid as i64),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(24)],
+                2,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(2), tid as i64, &arena),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::ref_op(0), OpRef::ref_op(1), OpRef::ref_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -34605,6 +36890,7 @@ mod tests {
 
     #[test]
     fn test_setfield_gc_from_old_object_keeps_young_ref_alive_across_collection() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -34636,27 +36922,45 @@ mod tests {
         let int_fd = make_field_descr(0, 8, Type::Int, true);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 1),
-            gc_store_initialize_tid(OpRef::ref_op(1), young_node_tid as i64),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                1,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(1), young_node_tid as i64, &arena),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::ref_op(1), OpRef::const_int(777)],
                 OpRef::NONE.raw(),
                 int_fd,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::input_arg_ref(0), OpRef::ref_op(1)],
                 OpRef::NONE.raw(),
                 ref_fd,
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(24)], 2),
-            gc_store_initialize_tid(OpRef::ref_op(2), young_node_tid as i64),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(24)],
+                2,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(2), young_node_tid as i64, &arena),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -34677,6 +36981,8 @@ mod tests {
 
     #[test]
     fn test_newstr_without_descr_compiles_via_builtin_layout() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
             Mutex::new(TrackingGcState::default()),
         ))));
@@ -34718,6 +37024,8 @@ mod tests {
 
     #[test]
     fn test_copystrcontent_without_descr_compiles_via_builtin_layout() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
             Mutex::new(TrackingGcState::default()),
         ))));
@@ -34765,6 +37073,8 @@ mod tests {
 
     #[test]
     fn test_newunicode_without_descr_uses_wide_items() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
             Mutex::new(TrackingGcState::default()),
         ))));
@@ -34798,6 +37108,8 @@ mod tests {
 
     #[test]
     fn test_strhash_without_descr_reads_cached_hash_layout() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -34840,6 +37152,8 @@ mod tests {
 
     #[test]
     fn test_unicodehash_without_descr_reads_cached_hash_layout() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -34880,6 +37194,7 @@ mod tests {
 
     #[test]
     fn test_call_i_preserves_live_ref_inputs_across_collection() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -34899,7 +37214,12 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Int);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallI,
                 &[
@@ -34908,11 +37228,13 @@ mod tests {
                 ],
                 1,
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0), OpRef::int_op(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -34938,6 +37260,7 @@ mod tests {
     /// which may still name the corpse. Slot 0 is the moved input ref.
     #[test]
     fn test_raw_done_ref_returns_moved_object_after_minor_collection() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -34958,7 +37281,12 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CallN,
                 &[
@@ -34967,11 +37295,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -34988,6 +37318,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_preserves_live_ref_inputs_across_collection() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -35007,7 +37338,12 @@ mod tests {
         let descr = make_call_descr(vec![Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CondCallN,
                 &[
@@ -35017,11 +37353,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -35044,6 +37382,7 @@ mod tests {
     /// nursery refs unforwarded in JitFrame slots.
     #[test]
     fn test_cond_call_n_publishes_gcmap_when_effectinfo_cannot_collect() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -35063,7 +37402,12 @@ mod tests {
         let descr = make_call_descr_cannot_collect(vec![Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op_with_descr(
                 OpCode::CondCallN,
                 &[
@@ -35073,11 +37417,13 @@ mod tests {
                 ],
                 OpRef::NONE.raw(),
                 descr,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -35094,6 +37440,7 @@ mod tests {
 
     #[test]
     fn test_deadframe_ref_survives_collection_after_execute_token() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -35112,11 +37459,17 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -35154,6 +37507,7 @@ mod tests {
     /// nothing, which is exactly what the old-gen fixture next door does.
     #[test]
     fn test_deadframe_nursery_jitframe_moves_across_collection() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
@@ -35172,11 +37526,17 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -35233,6 +37593,7 @@ mod tests {
     /// makes the holder's address irrelevant.
     #[test]
     fn test_moved_deadframe_still_reads_the_moved_jitframe() {
+        let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
@@ -35251,11 +37612,17 @@ mod tests {
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -35301,6 +37668,8 @@ mod tests {
     /// wrapper has gone away.
     #[test]
     fn test_deadframe_drop_preserves_the_frames_gcmap() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
             large_object_threshold: 1 << 20,
@@ -35315,12 +37684,17 @@ mod tests {
         let mut backend = backend_with_gc(gc);
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
-        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_ref(0))]);
         let ops = vec![
-            mk_op(OpCode::ForceToken, &[], 1),
+            mk_op(OpCode::ForceToken, &[], 1, &arena),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1509);
@@ -35342,6 +37716,7 @@ mod tests {
 
     #[test]
     fn test_guard_not_invalidated_passes() {
+        let arena = CompileArena::new();
         // GUARD_NOT_INVALIDATED should pass (not side-exit) when the loop
         // has not been invalidated.
         let mut backend = CraneliftBackend::new();
@@ -35352,15 +37727,22 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             // GUARD_NOT_INVALIDATED takes no data args
-            mk_op(OpCode::GuardNotInvalidated, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::GuardNotInvalidated, &[], OpRef::NONE.raw(), &arena),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(100);
@@ -35373,6 +37755,8 @@ mod tests {
 
     #[test]
     fn test_guard_not_invalidated_fails_after_invalidation() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // After calling invalidate(), GUARD_NOT_INVALIDATED should fail and
         // the compiled code should side-exit through the guard's fail path.
         let mut backend = CraneliftBackend::new();
@@ -35392,14 +37776,21 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             OpRc::new(guard_op),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(101);
@@ -35423,6 +37814,8 @@ mod tests {
 
     #[test]
     fn test_guard_not_invalidated_in_loop() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // Verify GUARD_NOT_INVALIDATED works inside a loop that runs
         // multiple iterations before being invalidated.
         let mut backend = CraneliftBackend::new();
@@ -35434,20 +37827,32 @@ mod tests {
         guard_inv.pos().set(OpRef::int_op(OpRef::NONE.raw()));
         guard_inv.setfailargs(smallvec::smallvec![rb(OpRef::int_op(1))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1i64)],
                 1,
+                &arena,
             ), // i = i + 1
             OpRc::new(guard_inv), // guard_not_invalidated
             mk_op(
                 OpCode::IntLt,
                 &[OpRef::int_op(1), OpRef::const_int(1_000_000i64)],
                 2,
+                &arena,
             ), // i < 1000000
-            mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw()),
-            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(OpCode::Jump, &[OpRef::int_op(1)], OpRef::NONE.raw(), &arena),
         ];
         ops[4].setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
 
@@ -35471,6 +37876,8 @@ mod tests {
 
     #[test]
     fn test_invalidate_via_backend_trait() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // Verify that Backend::invalidate_loop() properly sets the flag.
         let mut backend = CraneliftBackend::new();
 
@@ -35480,12 +37887,18 @@ mod tests {
         guard_inv.pos().set(OpRef::int_op(OpRef::NONE.raw()));
         guard_inv.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             OpRc::new(guard_inv),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -35517,22 +37930,30 @@ mod tests {
 
     #[test]
     fn test_guard_not_forced_2_keeps_failargs_after_finish() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // runner_test.py `test_guard_not_forced_2`: force a returned token,
         // not just a token inside a still-running CALL_MAY_FORCE. FINISH's
         // result slot must not overwrite the guard's frame locations.
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::int_op(2))]);
         let ops = vec![
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 3),
+            mk_op(OpCode::ForceToken, &[], 3, &arena),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(9017);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
@@ -35623,11 +38044,12 @@ mod tests {
 
     #[test]
     fn demoted_home_index_map_one_slot_per_box_across_labels() {
+        let arena = CompileArena::new();
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
         let ops = vec![
-            mk_op(OpCode::Label, &[i0, i1], 0),
-            mk_op(OpCode::Label, &[i0, i1], 1),
+            mk_op(OpCode::Label, &[i0, i1], 0, &arena),
+            mk_op(OpCode::Label, &[i0, i1], 1, &arena),
         ];
         let mut keep = IndexMap::new();
         keep.insert(0, vec![false, false]);
@@ -35640,15 +38062,36 @@ mod tests {
 
     #[test]
     fn loop_ref_root_tail_reuses_nonoverlapping_homes() {
+        let arena = CompileArena::new();
         // Two nursery mallocs whose last uses do not overlap: FrameManager
         // reuses the tail slot (`assign_bridge_homes_linear_scan`). Union
         // length would still be 2.
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 1),
-            mk_op(OpCode::PtrEq, &[OpRef::ref_op(1), OpRef::ref_op(1)], 2),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 3),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(3)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                1,
+                &arena,
+            ),
+            mk_op(
+                OpCode::PtrEq,
+                &[OpRef::ref_op(1), OpRef::ref_op(1)],
+                2,
+                &arena,
+            ),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                3,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let mut home_vars = IndexSet::new();
         home_vars.insert(1);
@@ -35699,6 +38142,7 @@ mod tests {
 
     #[test]
     fn test_compute_bridge_home_intervals_and_linear_scan_reuse() {
+        let arena = CompileArena::new();
         // Four bind ints die at the two IntAdds; the new Ref reuses slot 0.
         let inputargs = vec![
             InputArg::new_int_rc(0),
@@ -35711,14 +38155,26 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 4,
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(2), OpRef::input_arg_int(3)],
                 5,
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 6),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(6)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                6,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(6)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let mut home_vars = IndexSet::new();
         for ia in &inputargs {
@@ -35748,23 +38204,32 @@ mod tests {
 
     #[test]
     fn test_label_crossing_interval_extends_to_end() {
+        let arena = CompileArena::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
         let ops = vec![
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::const_int(0), OpRef::const_int(0)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::PtrEq,
                 &[OpRef::input_arg_ref(1), OpRef::input_arg_ref(1)],
                 3,
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let mut home_vars = IndexSet::new();
@@ -35780,6 +38245,7 @@ mod tests {
 
     #[test]
     fn test_label_bridge_identity_floor_skips_slot_zero() {
+        let arena = CompileArena::new();
         // LABEL arity 1 owns slot 0 (`_ll_initial_locs`). A later Ref must
         // not reuse a dead preamble bind home inside that span.
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -35788,13 +38254,25 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(1)], OpRef::NONE.raw()),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 3),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                3,
+                &arena,
+            ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(1), OpRef::ref_op(3)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let mut home_vars = IndexSet::new();
@@ -35826,9 +38304,11 @@ mod tests {
 
     #[test]
     fn test_gnf2_holes_and_homed_refs_add_no_dense_slots() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_ref_rc(1)];
-        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw());
+        let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::NONE),
             rb(OpRef::input_arg_ref(0)),
@@ -35841,10 +38321,16 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::ForceToken, &[], 2),
+            mk_op(OpCode::ForceToken, &[], 2, &arena),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(9018);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
@@ -35874,6 +38360,8 @@ mod tests {
 
     #[test]
     fn test_label_arity_floors_max_output_when_guards_pack_small() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         // Packed failargs can be narrower than a later LABEL. The loader
         // still reads `ITEM0 + i*8` for `0..arity`, so the dense region
         // has to cover those slots.
@@ -35883,16 +38371,19 @@ mod tests {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(0)],
             1,
+            &arena,
         );
         let add2 = mk_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::input_arg_int(0)],
             2,
+            &arena,
         );
         let guard = mk_op(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
         guard.set_fail_arg_types(vec![Type::Int]);
@@ -35903,12 +38394,14 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::int_op(1), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9022);
@@ -35934,6 +38427,8 @@ mod tests {
     /// and host `execute_bridge` must read the same physical image.
     #[test]
     fn test_bridge_bind_homes_hit_and_host() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 4096,
@@ -35959,10 +38454,14 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![rb(OpRef::NONE), rb(i0), rb(i0), rb(r),]);
         guard.set_fail_arg_types(vec![Type::Int, Type::Int, Type::Int, Type::Ref]);
-        let loop_ops = vec![guard, mk_op(OpCode::Finish, &[i0, r], OpRef::NONE.raw())];
+        let loop_ops = vec![
+            guard,
+            mk_op(OpCode::Finish, &[i0, r], OpRef::NONE.raw(), &arena),
+        ];
         let token = JitCellToken::new(9_100_001);
         backend
             .compile_loop(&loop_inputargs, &loop_ops, &token)
@@ -35987,7 +38486,7 @@ mod tests {
         ];
         // Live walk of `[NONE, i0, i0, r]` binds both int inputargs to the
         // same home; Finish names both so a missed load would show.
-        let finish = mk_op(OpCode::Finish, &[i0, i1, r], OpRef::NONE.raw());
+        let finish = mk_op(OpCode::Finish, &[i0, i1, r], OpRef::NONE.raw(), &arena);
         finish.set_fail_arg_types(vec![Type::Int, Type::Int, Type::Ref]);
         backend
             .compile_bridge(guard_descr, &bridge_inputargs, &[finish], &token)
@@ -36024,6 +38523,8 @@ mod tests {
     /// hole reuse must be strictly smaller on this 4-ref parent.
     #[test]
     fn test_bridge_frame_depth_reuses_bind_and_holes() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 4096,
@@ -36045,10 +38546,14 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(args.iter().copied().map(rb).collect());
         guard.set_fail_arg_types(types.clone());
-        let loop_ops = vec![guard, mk_op(OpCode::Finish, &args, OpRef::NONE.raw())];
+        let loop_ops = vec![
+            guard,
+            mk_op(OpCode::Finish, &args, OpRef::NONE.raw(), &arena),
+        ];
         let token = JitCellToken::new(9_100_002);
         backend.compile_loop(&inputargs, &loop_ops, &token).unwrap();
         let values: Vec<Value> = roots.iter().copied().map(Value::Ref).collect();
@@ -36064,10 +38569,15 @@ mod tests {
             .unwrap_or(0);
         assert!(bind_span > inputargs.len(), "parent refs are tailed homes");
 
-        let finish = mk_op(OpCode::Finish, &args, OpRef::NONE.raw());
+        let finish = mk_op(OpCode::Finish, &args, OpRef::NONE.raw(), &arena);
         finish.set_fail_arg_types(types);
         let bridge_ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(64)], 4),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(64)],
+                4,
+                &arena,
+            ),
             finish,
         ];
         backend
@@ -36097,6 +38607,8 @@ mod tests {
 
     #[test]
     fn test_bridge_gnf2_force_preserves_int_inputarg_from_slot_0() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         let mut backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
@@ -36105,12 +38617,13 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(smallvec::smallvec![rb(i0)]);
         parent_guard.set_fail_arg_types(vec![Type::Int]);
         let loop_ops = vec![
             parent_guard,
-            mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw(), &arena),
         ];
         let token = JitCellToken::new(9_100_030);
         backend
@@ -36122,11 +38635,11 @@ mod tests {
         assert_eq!(rd[0], 0, "parent int failarg lives in slot 0");
 
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Int);
-        let gnf2 = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw());
+        let gnf2 = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         gnf2.setfailargs(smallvec::smallvec![rb(i0)]);
         gnf2.set_fail_arg_types(vec![Type::Int]);
         let bridge_ops = vec![
-            mk_op(OpCode::ForceToken, &[], 1),
+            mk_op(OpCode::ForceToken, &[], 1, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceI,
                 &[
@@ -36138,9 +38651,15 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
             gnf2,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(guard_descr, &loop_inputargs, &bridge_ops, &token)
@@ -36169,6 +38688,8 @@ mod tests {
 
     #[test]
     fn test_bridge_gnf2_force_preserves_ref_inputarg_from_slot_0() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let _guard = may_force_test_lock().lock();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -36183,13 +38704,19 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(smallvec::smallvec![rb(OpRef::ref_op(0))]);
         parent_guard.set_fail_arg_types(vec![Type::Ref]);
         let loop_ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 0),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                0,
+                &arena,
+            ),
             parent_guard,
-            mk_op(OpCode::Finish, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[], OpRef::NONE.raw(), &arena),
         ];
         let token = JitCellToken::new(9_100_031);
         backend.compile_loop(&[], &loop_ops, &token).unwrap();
@@ -36200,11 +38727,11 @@ mod tests {
 
         let r0 = OpRef::input_arg_ref(0);
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Int);
-        let gnf2 = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw());
+        let gnf2 = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         gnf2.setfailargs(smallvec::smallvec![rb(r0)]);
         gnf2.set_fail_arg_types(vec![Type::Ref]);
         let bridge_ops = vec![
-            mk_op(OpCode::ForceToken, &[], 1),
+            mk_op(OpCode::ForceToken, &[], 1, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceI,
                 &[
@@ -36216,9 +38743,15 @@ mod tests {
                 ],
                 2,
                 descr,
+                &arena,
             ),
             gnf2,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(guard_descr, &[InputArg::new_ref_rc(0)], &bridge_ops, &token)
@@ -36253,6 +38786,8 @@ mod tests {
 
     #[test]
     fn test_bridge_without_gnf2_still_binds_slot_0() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -36260,12 +38795,13 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(smallvec::smallvec![rb(i0)]);
         parent_guard.set_fail_arg_types(vec![Type::Int]);
         let loop_ops = vec![
             parent_guard,
-            mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw(), &arena),
         ];
         let token = JitCellToken::new(9_100_032);
         backend.compile_loop(&inputargs, &loop_ops, &token).unwrap();
@@ -36273,7 +38809,7 @@ mod tests {
         let guard_descr = get_latest_descr_from_deadframe(&failed).expect("parent guard");
         assert_eq!(guard_descr.rd_locs()[0], 0);
 
-        let finish = mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw());
+        let finish = mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw(), &arena);
         finish.set_fail_arg_types(vec![Type::Int]);
         backend
             .compile_bridge(guard_descr, &inputargs, &[finish], &token)
@@ -36298,6 +38834,8 @@ mod tests {
     /// so frame depth is the peak occupancy, not bind-count plus a fresh root.
     #[test]
     fn test_bridge_dead_bind_home_reused_by_new_ref() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -36318,12 +38856,13 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(args.iter().copied().map(rb).collect());
         parent_guard.set_fail_arg_types(types);
         let loop_ops = vec![
             parent_guard,
-            mk_op(OpCode::Finish, &args, OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &args, OpRef::NONE.raw(), &arena),
         ];
         let token = JitCellToken::new(9_100_040);
         backend.compile_loop(&inputargs, &loop_ops, &token).unwrap();
@@ -36338,6 +38877,7 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         fail.setfailargs(smallvec::smallvec![rb(OpRef::ref_op(6))]);
         fail.set_fail_arg_types(vec![Type::Ref]);
@@ -36346,24 +38886,42 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 4,
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(2), OpRef::input_arg_int(3)],
                 5,
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 6),
-            gc_store_initialize_tid(OpRef::ref_op(6), tid as i64),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                6,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(6), tid as i64, &arena),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::ref_op(6), OpRef::const_int(99)],
                 OpRef::NONE.raw(),
                 field,
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 7),
-            gc_store_initialize_tid(OpRef::ref_op(7), tid as i64),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                7,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(7), tid as i64, &arena),
             fail,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(6)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(6)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
@@ -36401,6 +38959,8 @@ mod tests {
     /// hold the frame). The new int takes the next free slot.
     #[test]
     fn test_bridge_guard_dense_reuses_dead_inputarg_home() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -36408,12 +38968,13 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(smallvec::smallvec![rb(i0)]);
         parent_guard.set_fail_arg_types(vec![Type::Int]);
         let loop_ops = vec![
             parent_guard,
-            mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[i0], OpRef::NONE.raw(), &arena),
         ];
         let token = JitCellToken::new(9_100_041);
         backend.compile_loop(&inputargs, &loop_ops, &token).unwrap();
@@ -36424,13 +38985,19 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         fail.setfailargs(smallvec::smallvec![rb(OpRef::int_op(1))]);
         fail.set_fail_arg_types(vec![Type::Int]);
         let bridge_ops = vec![
-            mk_op(OpCode::IntAdd, &[i0, OpRef::const_int(100)], 1),
+            mk_op(OpCode::IntAdd, &[i0, OpRef::const_int(100)], 1, &arena),
             fail,
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
@@ -36456,6 +39023,8 @@ mod tests {
     /// A box live past GNF2 keeps its bind home; the call result packs around it.
     #[test]
     fn test_bridge_gnf2_live_past_box_keeps_home() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         let mut backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
@@ -36470,12 +39039,13 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(smallvec::smallvec![rb(i0), rb(i1), rb(i2)]);
         parent_guard.set_fail_arg_types(vec![Type::Int, Type::Int, Type::Int]);
         let loop_ops = vec![
             parent_guard,
-            mk_op(OpCode::Finish, &[i0, i1, i2], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[i0, i1, i2], OpRef::NONE.raw(), &arena),
         ];
         let token = JitCellToken::new(9_100_042);
         backend
@@ -36486,11 +39056,11 @@ mod tests {
         let guard_descr = get_latest_descr_from_deadframe(&failed).expect("parent guard");
 
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Int);
-        let gnf2 = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw());
+        let gnf2 = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         gnf2.setfailargs(smallvec::smallvec![rb(OpRef::int_op(4)), rb(i2)]);
         gnf2.set_fail_arg_types(vec![Type::Int, Type::Int]);
         let bridge_ops = vec![
-            mk_op(OpCode::ForceToken, &[], 3),
+            mk_op(OpCode::ForceToken, &[], 3, &arena),
             mk_op_with_descr(
                 OpCode::CallMayForceI,
                 &[
@@ -36502,10 +39072,16 @@ mod tests {
                 ],
                 4,
                 descr,
+                &arena,
             ),
             gnf2,
-            mk_op(OpCode::IntAdd, &[i2, OpRef::const_int(1)], 5),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(3)], OpRef::NONE.raw()),
+            mk_op(OpCode::IntAdd, &[i2, OpRef::const_int(1)], 5, &arena),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(3)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         backend
             .compile_bridge(guard_descr, &loop_inputargs, &bridge_ops, &token)
@@ -36533,6 +39109,8 @@ mod tests {
     /// A LABEL-bridge loop keeps a pre-label Ref alive across the back edge.
     #[test]
     fn test_label_bridge_keeps_pre_label_ref_across_back_edge() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -36552,12 +39130,13 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(smallvec::smallvec![rb(i0), rb(r0)]);
         parent_guard.set_fail_arg_types(vec![Type::Int, Type::Ref]);
         let loop_ops = vec![
             parent_guard,
-            mk_op(OpCode::Finish, &[i0, r0], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[i0, r0], OpRef::NONE.raw(), &arena),
         ];
         let token = Arc::new(JitCellToken::new(9_100_043));
         backend.compile_loop(&inputargs, &loop_ops, &token).unwrap();
@@ -36567,10 +39146,20 @@ mod tests {
         let label_t = make_label_descr(9_100_044);
         bind_target_owner(&label_t, &token);
         let field = make_field_descr(0, 8, Type::Int, true);
-        let magic_ok = mk_op(OpCode::GuardTrue, &[OpRef::int_op(4)], OpRef::NONE.raw());
+        let magic_ok = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(4)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         magic_ok.setfailargs(smallvec::smallvec![rb(i0)]);
         magic_ok.set_fail_arg_types(vec![Type::Int]);
-        let exit = mk_op(OpCode::GuardTrue, &[OpRef::int_op(7)], OpRef::NONE.raw());
+        let exit = mk_op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(7)],
+            OpRef::NONE.raw(),
+            &arena,
+        );
         exit.setfailargs(smallvec::smallvec![rb(OpRef::int_op(6))]);
         exit.set_fail_arg_types(vec![Type::Int]);
         let bridge_ops = vec![
@@ -36578,20 +39167,43 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::const_int(0), OpRef::const_int(0)],
                 2,
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Label, &[i0], OpRef::NONE.raw(), label_t.clone()),
-            mk_op_with_descr(OpCode::GetfieldGcI, &[r0], 3, field),
-            mk_op(OpCode::IntEq, &[OpRef::int_op(3), OpRef::const_int(99)], 4),
+            mk_op_with_descr(
+                OpCode::Label,
+                &[i0],
+                OpRef::NONE.raw(),
+                label_t.clone(),
+                &arena,
+            ),
+            mk_op_with_descr(OpCode::GetfieldGcI, &[r0], 3, field, &arena),
+            mk_op(
+                OpCode::IntEq,
+                &[OpRef::int_op(3), OpRef::const_int(99)],
+                4,
+                &arena,
+            ),
             magic_ok,
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 5),
-            mk_op(OpCode::IntAdd, &[i0, OpRef::const_int(1)], 6),
-            mk_op(OpCode::IntLt, &[OpRef::int_op(6), OpRef::const_int(2)], 7),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                5,
+                &arena,
+            ),
+            mk_op(OpCode::IntAdd, &[i0, OpRef::const_int(1)], 6, &arena),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(6), OpRef::const_int(2)],
+                7,
+                &arena,
+            ),
             exit,
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::int_op(6)],
                 OpRef::NONE.raw(),
                 label_t,
+                &arena,
             ),
         ];
         backend
@@ -36610,6 +39222,8 @@ mod tests {
     /// dead preamble inputarg takes a slot past `_ll_initial_locs`.
     #[test]
     fn test_label_bridge_new_ref_sits_past_identity_slots() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -36625,12 +39239,13 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         parent_guard.setfailargs(smallvec::smallvec![rb(i0), rb(i1)]);
         parent_guard.set_fail_arg_types(vec![Type::Int, Type::Int]);
         let loop_ops = vec![
             parent_guard,
-            mk_op(OpCode::Finish, &[i0, i1], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[i0, i1], OpRef::NONE.raw(), &arena),
         ];
         let token = Arc::new(JitCellToken::new(9_100_045));
         backend.compile_loop(&inputargs, &loop_ops, &token).unwrap();
@@ -36644,24 +39259,36 @@ mod tests {
             OpCode::GuardFalse,
             &[OpRef::const_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         );
         fail.setfailargs(smallvec::smallvec![rb(OpRef::ref_op(4))]);
         fail.set_fail_arg_types(vec![Type::Ref]);
         let bridge_ops = vec![
-            mk_op(OpCode::IntAdd, &[i0, OpRef::const_int(1)], 2),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(16)], 4),
-            gc_store_initialize_tid(OpRef::ref_op(4), tid as i64),
+            mk_op(OpCode::IntAdd, &[i0, OpRef::const_int(1)], 2, &arena),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(16)],
+                4,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(4), tid as i64, &arena),
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::ref_op(4), OpRef::const_int(99)],
                 OpRef::NONE.raw(),
                 field,
+                &arena,
             ),
-            mk_op_with_descr(OpCode::Label, &[i1], OpRef::NONE.raw(), label_t),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(256)], 5),
-            gc_store_initialize_tid(OpRef::ref_op(5), tid as i64),
+            mk_op_with_descr(OpCode::Label, &[i1], OpRef::NONE.raw(), label_t, &arena),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(256)],
+                5,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(5), tid as i64, &arena),
             fail,
-            mk_op(OpCode::Finish, &[i1], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[i1], OpRef::NONE.raw(), &arena),
         ];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
@@ -36692,7 +39319,8 @@ mod tests {
     #[test]
     fn test_bridge_homed_ref_rooted_across_collect() {
         let _const_ptr_guard = const_ptr_gc_test_guard();
-        let (backend, token, root) = register_carried_bridge_fixture(0xB1D0_00C1, 9_100_010);
+        let (backend, token, root, _arena) =
+            register_carried_bridge_fixture(0xB1D0_00C1, 9_100_010);
         let in_code = backend.execute_token(
             &token,
             &[Value::Int(42), Value::Ref(root), Value::Float(1.25)],
@@ -36713,12 +39341,15 @@ mod tests {
 
     #[test]
     fn test_guard_duplicate_box_one_dense_slot() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let guard = mk_op(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
@@ -36726,12 +39357,18 @@ mod tests {
         ]);
         guard.set_fail_arg_types(vec![Type::Int, Type::Int]);
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(9019);
@@ -36756,12 +39393,15 @@ mod tests {
 
     #[test]
     fn test_guard_hole_rd_loc_is_ffff() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard_op.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
@@ -36774,9 +39414,10 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard_op,
-            mk_op(OpCode::Finish, &[], OpRef::NONE.raw()),
+            mk_op(OpCode::Finish, &[], OpRef::NONE.raw(), &arena),
         ];
         let token = JitCellToken::new(9020);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
@@ -36799,6 +39440,8 @@ mod tests {
 
     #[test]
     fn test_bridge_from_guard_with_hole_reads_packed_values() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
         let tail = make_label_descr(1_500_380);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -36806,6 +39449,7 @@ mod tests {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
@@ -36818,6 +39462,7 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard,
             mk_op_with_descr(
@@ -36825,11 +39470,13 @@ mod tests {
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
                 tail.clone(),
+                &arena,
             ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1_500_381);
@@ -36844,6 +39491,7 @@ mod tests {
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::NONE.raw(),
             tail,
+            &arena,
         )];
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
@@ -36857,6 +39505,8 @@ mod tests {
 
     #[test]
     fn test_compiled_guard_fail_arg_types_include_int_ref_float() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![
@@ -36868,6 +39518,7 @@ mod tests {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
@@ -36883,12 +39534,14 @@ mod tests {
                     OpRef::input_arg_float(2),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -36910,27 +39563,46 @@ mod tests {
     /// is the primary guarantee (enforced by CI warning checks).
     #[test]
     fn test_all_opcodes_covered_in_backend() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(42i64)],
                 1,
+                &arena,
             ),
             mk_op(
                 OpCode::IntGt,
                 &[OpRef::int_op(1), OpRef::const_int(7i64)],
                 2,
+                &arena,
             ),
             {
-                let g = mk_op(OpCode::GuardTrue, &[OpRef::int_op(2)], OpRef::NONE.raw());
+                let g = mk_op(
+                    OpCode::GuardTrue,
+                    &[OpRef::int_op(2)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                );
                 g.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
                 g
             },
-            mk_op(OpCode::Finish, &[OpRef::int_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(99_999);
@@ -36947,7 +39619,7 @@ mod tests {
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
-        let (backend, token) = compile_eval_breaker_poll_trace(518, word_addr);
+        let (backend, token, _arena) = compile_eval_breaker_poll_trace(518, word_addr);
         let frame = backend.execute_token(&token, &[]);
         assert!(
             backend.get_latest_descr(&frame).is_finish(),
@@ -36966,7 +39638,7 @@ mod tests {
         );
         test_word.fetch_and(!majit_ir::eval_breaker_word::EB_STW, Ordering::Relaxed);
 
-        let (backend_after_clear, token_after_clear) =
+        let (backend_after_clear, token_after_clear, _arena_after_clear) =
             compile_eval_breaker_poll_trace(519, word_addr);
         let frame = backend_after_clear.execute_token(&token_after_clear, &[]);
         assert!(
@@ -37001,9 +39673,9 @@ mod tests {
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
-        let (backend_a, token_a) = compile_eval_breaker_poll_trace(520, word_addr);
+        let (backend_a, token_a, _arena_a) = compile_eval_breaker_poll_trace(520, word_addr);
         test_word.fetch_or(majit_ir::eval_breaker_word::EB_ASYNC, Ordering::Relaxed);
-        let (backend_b, token_b) = compile_eval_breaker_poll_trace(521, word_addr);
+        let (backend_b, token_b, _arena_b) = compile_eval_breaker_poll_trace(521, word_addr);
 
         let frame_a = backend_a.execute_token(&token_a, &[]);
         assert!(

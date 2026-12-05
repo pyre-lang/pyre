@@ -1704,7 +1704,8 @@ mod tests {
     #[test]
     fn setfield_does_not_reserve_a_six_field_144b_list() {
         let mut info = PtrInfo::instance(None, None);
-        let value = Operand::from_opref(OpRef::ConstInt(1));
+        let arena = crate::compile_arena::CompileArena::new();
+        let value = Operand::from_opref_in(OpRef::ConstInt(1), &arena);
         assert_eq!(
             info.fields_capacity(),
             4,

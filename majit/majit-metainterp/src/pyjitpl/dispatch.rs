@@ -3073,11 +3073,12 @@ where
         }
     }
 
-    fn read_typeptr_from_exception(&self, exc_value: i64) -> i64 {
+    fn read_typeptr_from_exception(&self, ctx: &TraceCtx, exc_value: i64) -> i64 {
         // model.py: ConstPtr wrap then cpu.cls_of_box(box).
-        let const_box = majit_ir::operand::Operand::const_from_value(majit_ir::Value::Ref(
-            majit_ir::GcRef(exc_value as usize),
-        ));
+        let const_box = majit_ir::operand::Operand::const_from_value_in(
+            majit_ir::Value::Ref(majit_ir::GcRef(exc_value as usize)),
+            &ctx.recorder.arena,
+        );
         self.cpu.cls_of_box(&const_box)
     }
 
@@ -3308,7 +3309,7 @@ where
         self.last_exception_value = exc;
         self.class_of_last_exc_is_const = false;
         let class_is_const = self.class_of_last_exc_is_const;
-        let typeptr = self.read_typeptr_from_exception(exc);
+        let typeptr = self.read_typeptr_from_exception(ctx, exc);
         let exc_class_box = ctx.const_int(typeptr);
         let guard_op = self.record_state_guard_with_value(
             ctx,
@@ -3353,7 +3354,7 @@ where
         self.last_exception_value = exc;
         self.class_of_last_exc_is_const = false;
         let class_is_const = self.class_of_last_exc_is_const;
-        let typeptr = self.read_typeptr_from_exception(exc);
+        let typeptr = self.read_typeptr_from_exception(ctx, exc);
         let exc_class_box = ctx.const_int(typeptr);
         let guard_op = self.record_state_guard_with_value(
             ctx,

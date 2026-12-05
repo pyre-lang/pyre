@@ -12,12 +12,13 @@
 /// The residual-call trampoline scratch is stored separately at the static
 /// base returned by `jit_call_area_addr`.
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use majit_backend::BackendError;
 use majit_gc::header::{GcHeader, TYPE_ID_MASK};
 use majit_ir::operand::Operand;
-use majit_ir::{InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type};
+use majit_ir::{CompileArena, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
     FunctionSection, GlobalSection, GlobalType, ImportSection, InstructionSink, MemArg, MemoryType,
@@ -33,7 +34,11 @@ use wasm_encoder::{
 /// locals start at zero, so a later deopt writes a null local back as
 /// bytecode state. Clone an existing array load in this trace — same
 /// descr, same array pointer — and store into the missing LABEL id.
-pub fn materialize_unbound_label_args(inputargs: &[InputArgRc], ops: &mut Vec<Op>) {
+pub fn materialize_unbound_label_args(
+    inputargs: &[InputArgRc],
+    ops: &mut Vec<Op>,
+    arena: &CompileArena,
+) {
     let produced: std::collections::HashSet<u32> = ops
         .iter()
         .filter_map(result_value_raw)
@@ -102,7 +107,10 @@ pub fn materialize_unbound_label_args(inputargs: &[InputArgRc], ops: &mut Vec<Op
         let load = template.clone();
         load.setarg(
             1,
-            majit_ir::operand::Operand::const_from_value(majit_ir::Value::Int(array_index)),
+            majit_ir::operand::Operand::const_from_value_in(
+                majit_ir::Value::Int(array_index),
+                arena,
+            ),
         );
         let result_ty = match template.opcode {
             OpCode::GetarrayitemGcI => Type::Int,
@@ -4874,6 +4882,7 @@ pub struct ModuleBuildInputs {
     pub external_jump_wide_slot: u32,
     pub frame: FrameGeometry,
     pub ca: CaParams,
+    pub arena: Rc<CompileArena>,
 }
 
 /// The cross-module target of a region's closing JUMP, as `compile_bridge`
@@ -4932,6 +4941,7 @@ pub struct InlinedBridge {
     pub gc_table_base: u32,
     /// `GcTable::compile_key` for each slot at `gc_table_base`, in order.
     pub gc_const_keys: Vec<usize>,
+    pub arena: Rc<CompileArena>,
 }
 
 /// Whether the exact operation stream emitted for `inputs` has a local loop
@@ -5083,6 +5093,7 @@ impl Clone for InlinedBridge {
             arg_inputargs: self.arg_inputargs.clone(),
             gc_table_base: self.gc_table_base,
             gc_const_keys: self.gc_const_keys.clone(),
+            arena: Rc::clone(&self.arena),
         }
     }
 }
@@ -5116,6 +5127,7 @@ impl Clone for ModuleBuildInputs {
             external_jump_wide_slot: self.external_jump_wide_slot,
             frame: self.frame,
             ca: self.ca.clone(),
+            arena: Rc::clone(&self.arena),
         }
     }
 }
@@ -5209,7 +5221,12 @@ fn rebase_region_value_ids(
             if after != before {
                 op.setarg(
                     i,
-                    mint_rebased_operand(after, &mut minted_ops, &mut minted_inputargs),
+                    mint_rebased_operand(
+                        after,
+                        &mut minted_ops,
+                        &mut minted_inputargs,
+                        &bridge.arena,
+                    ),
                 );
             }
         }
@@ -5219,7 +5236,12 @@ fn rebase_region_value_ids(
                 let before = slot.to_opref();
                 let after = shift(before);
                 if after != before {
-                    *slot = mint_rebased_operand(after, &mut minted_ops, &mut minted_inputargs);
+                    *slot = mint_rebased_operand(
+                        after,
+                        &mut minted_ops,
+                        &mut minted_inputargs,
+                        &bridge.arena,
+                    );
                     moved = true;
                 }
             }
@@ -5246,19 +5268,23 @@ fn rebase_region_value_ids(
             ops,
             gc_table_base: bridge.gc_table_base,
             gc_const_keys: bridge.gc_const_keys.clone(),
+            arena: Rc::clone(&bridge.arena),
         },
         width,
     ))
 }
 
 /// Mint a synthetic producer for a shifted region id with
-/// `Operand::bound_from_opref_into` so `InlinedBridge.arg_producers` / `arg_inputargs` own it.
+/// `Operand::bound_from_opref_into` so `InlinedBridge.arg_producers` /
+/// `arg_inputargs` own it. Constant cells live on `arena`
+/// (`InlinedBridge.arena`).
 fn mint_rebased_operand(
     after: OpRef,
     arg_producers: &mut Vec<OpRc>,
     arg_inputargs: &mut Vec<InputArgRc>,
+    arena: &CompileArena,
 ) -> Operand {
-    Operand::bound_from_opref_into(after, arg_producers, arg_inputargs)
+    Operand::bound_from_opref_into(after, arg_producers, arg_inputargs, arena)
 }
 
 /// Build a wasm module from majit IR.
@@ -5302,6 +5328,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         external_jump_wide_slot,
         frame,
         ca,
+        arena: _,
     } = inputs;
     let ops_with_string_descrs;
     let ops: &[Op] = if ops.iter().any(needs_builtin_string_descr) {
@@ -13664,7 +13691,9 @@ mod tests {
         // Value boxes are opencoder `_index`; voids are `_count` and must
         // not widen the wasm local namespace to the all-ops sequence.
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
         let guard = Op::new(OpCode::GuardTrue, &[rb(OpRef::input_arg_int(0))]);
         guard.pos().set(OpRef::void_op(1));
@@ -13687,7 +13716,9 @@ mod tests {
         // writes getarglist() (`genop_finish` / `exit_fail_args`). A guard
         // reads getfailargs() (`locs_for_fail`).
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let i0 = rb(OpRef::input_arg_int(0));
         let finish = Op::new(OpCode::Finish, std::slice::from_ref(&i0));
         assert!(finish.getfailargs().is_none());
@@ -13731,6 +13762,7 @@ mod tests {
             external_jump_key: 0,
             frame: FrameGeometry::fixed(),
             ca: CaParams::default(),
+            arena: Rc::clone(&arena),
         };
         build_wasm_module(&inputs).expect("FINISH getarglist arity must find a param type");
     }
@@ -13738,7 +13770,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "GuardTrue reached the backend without fail args")]
     fn absent_guard_fail_args_are_malformed() {
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let i0 = rb(OpRef::input_arg_int(0));
         let guard_no_fa = Op::new(OpCode::GuardTrue, std::slice::from_ref(&i0));
         assert!(guard_no_fa.getfailargs().is_none());
@@ -13750,7 +13784,9 @@ mod tests {
         // A later VoidOp(_count) must not retag the FloatOp(_index) that
         // already owns that payload; the wasm local stays f64.
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
         let add = Op::new(
             OpCode::FloatAdd,
@@ -13773,7 +13809,9 @@ mod tests {
     fn jump_phi_coalesces_new_onto_dead_label_slot() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let label = Op::new(OpCode::Label, &[rb(p0)]);
@@ -13798,7 +13836,9 @@ mod tests {
     fn loop_invariant_keeps_its_local_across_the_backedge() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let label = Op::new(OpCode::Label, &[]);
         label.setdescr(descr.clone());
@@ -13828,7 +13868,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_jump_arg_defined_before_label() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let new = Op::new(OpCode::NewWithVtable, &[]);
@@ -13866,7 +13908,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_when_label_slot_is_still_live() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let label = Op::new(OpCode::Label, &[rb(p0)]);
@@ -13888,7 +13932,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_swapped_label_args() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let p1 = OpRef::input_arg_ref(1);
@@ -13907,7 +13953,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_rotated_label_args() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let p1 = OpRef::input_arg_ref(1);
@@ -13927,7 +13975,9 @@ mod tests {
     fn ref_homes_keep_distinct_slots_for_swapped_label_args() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let p1 = OpRef::input_arg_ref(1);
@@ -13952,7 +14002,9 @@ mod tests {
     #[test]
     fn label_arg_import_hole_is_not_an_unbound_read() {
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
@@ -13974,7 +14026,9 @@ mod tests {
     #[test]
     fn debug_merge_point_import_hole_is_not_an_unbound_read() {
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
@@ -13997,7 +14051,9 @@ mod tests {
     #[test]
     fn guard_failarg_import_hole_is_not_an_unbound_read() {
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),

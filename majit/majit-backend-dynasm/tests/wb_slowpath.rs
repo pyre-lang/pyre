@@ -10,14 +10,17 @@ use majit_backend_dynasm::runner::DynasmBackend;
 use majit_gc::GcFlags;
 use majit_gc::collector::MiniMarkGC;
 use majit_gc::header::{GcHeader, header_of};
-use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref as rb};
-use majit_ir::{GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref};
+use majit_ir::{CompileArena, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
 
 /// Same card-carrying large array as x86/assembler.rs `CARD_ARRAY_LENGTH`.
 const LENGTH: usize = 17024;
 
-fn op(opcode: OpCode, args: &[OpRef], pos: OpRef) -> Op {
-    let bx: Vec<_> = args.iter().map(|a| rb(*a)).collect();
+fn op(opcode: OpCode, args: &[OpRef], pos: OpRef, arena: &CompileArena) -> Op {
+    let bx: Vec<_> = args
+        .iter()
+        .map(|a| bound_operand_from_opref(*a, arena))
+        .collect();
     let op = Op::new(opcode, &bx);
     op.pos().set(pos);
     op
@@ -25,6 +28,8 @@ fn op(opcode: OpCode, args: &[OpRef], pos: OpRef) -> Op {
 
 #[test]
 fn cond_call_gc_wb_slowpath_reaches_the_gc_and_keeps_live_registers() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut gc = MiniMarkGC::new();
     let item_size = std::mem::size_of::<GcRef>();
     let array_tid = gc.register_type(majit_gc::TypeInfo::varsize(
@@ -81,10 +86,15 @@ fn cond_call_gc_wb_slowpath_reaches_the_gc_and_keeps_live_registers() {
             OpRef::int_op(3),
             OpRef::input_arg_ref(0),
         ];
-        let guard = op(OpCode::GuardTrue, &[OpRef::int_op(6)], OpRef::void_op(7));
+        let guard = op(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(6)],
+            OpRef::void_op(7),
+            &arena,
+        );
         guard.set_fail_arg_types(vec![Type::Float, Type::Int, Type::Ref]);
         guard.setfailargs(fail_args.iter().map(|r| rb(*r)).collect::<Vec<_>>().into());
-        let finish = op(OpCode::Finish, &[], OpRef::void_op(8));
+        let finish = op(OpCode::Finish, &[], OpRef::void_op(8), &arena);
         finish.set_fail_arg_types(vec![]);
         finish.setfailargs(vec![].into());
         let ops = vec![
@@ -92,17 +102,20 @@ fn cond_call_gc_wb_slowpath_reaches_the_gc_and_keeps_live_registers() {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::input_arg_int(1)],
                 OpRef::int_op(3),
+                &arena,
             ),
             op(
                 OpCode::FloatAdd,
                 &[OpRef::input_arg_float(2), OpRef::input_arg_float(2)],
                 OpRef::float_op(4),
+                &arena,
             ),
-            op(opcode, barrier_args, OpRef::void_op(5)),
+            op(opcode, barrier_args, OpRef::void_op(5), &arena),
             op(
                 OpCode::IntLt,
                 &[OpRef::input_arg_int(1), OpRef::const_int(0)],
                 OpRef::int_op(6),
+                &arena,
             ),
             guard,
             finish,

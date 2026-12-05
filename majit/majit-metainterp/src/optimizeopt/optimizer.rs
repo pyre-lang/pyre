@@ -2123,6 +2123,7 @@ impl Optimizer {
     ) -> majit_ir::operand::Operand {
         // optimizer.py Optimizer.force_box: op = get_box_replacement(op)
         if op.is_constant() {
+            ctx.arena.adopt_operand(op);
             return op.clone();
         }
         let resolved_box = op.get_box_replacement(false);
@@ -2158,8 +2159,10 @@ impl Optimizer {
         }
         // `optimizer.py Optimizer.force_box` returns a Const unchanged after
         // the potential-extra-op lookup: Const carries no PtrInfo and cannot
-        // be virtual.
+        // be virtual. `CompileArena::adopt_operand` is the owner of that
+        // non-forwarded Const (`history.py` Const in `ResOp.args`).
         if resolved_box.is_constant() {
+            ctx.arena.adopt_operand(&resolved_box);
             return resolved_box;
         }
         // optimizer.py Optimizer.force_box: if op.type == 'i' and
@@ -2171,9 +2174,10 @@ impl Optimizer {
             && let Some(bound) = ctx.peek_intbound_box(&resolved_box)
             && bound.is_constant()
         {
-            return majit_ir::operand::Operand::const_(majit_ir::Const::Int(
-                bound.get_constant_int(),
-            ));
+            return majit_ir::operand::Operand::const_in(
+                majit_ir::Const::Int(bound.get_constant_int()),
+                &ctx.arena,
+            );
         }
         if ctx.is_virtual(&resolved_box) {
             // Virtualizable represents an existing heap object with tracked
@@ -6957,7 +6961,7 @@ mod tests {
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::Jump, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         let num_inputs = inputs.len();
         let result = opt
@@ -6989,7 +6993,7 @@ mod tests {
                 OpCode::IntGt,
                 &[
                     rooted_resop_operand(Type::Int, 5),
-                    Operand::const_from_value(majit_ir::Value::Int(27)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(27), &opt.arena),
                 ],
             ),
         ];
@@ -7033,7 +7037,7 @@ mod tests {
                 OpCode::IntGt,
                 &[
                     rooted_resop_operand(Type::Int, 3),
-                    Operand::const_from_value(majit_ir::Value::Int(27)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(27), &opt.arena),
                 ],
             ),
         ];
@@ -7130,7 +7134,7 @@ mod tests {
         let x = b.input(Type::Int, 0);
         let y = b.input(Type::Int, 1);
         b.op(OpCode::Finish, std::slice::from_ref(&x));
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
         opt.optimize_with_constants_and_inputs_oprc(
@@ -7167,7 +7171,7 @@ mod tests {
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::GuardNonnull, &[x.clone()]);
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         let num_inputs = inputs.len();
         opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
@@ -7830,8 +7834,8 @@ mod tests {
         let call_rc = OpRc::new(Op::with_descr(
             OpCode::CallI,
             &[
-                Operand::const_from_value(majit_ir::Value::Int(0x2000)),
-                Operand::const_from_value(majit_ir::Value::Int(24)),
+                Operand::const_from_value_in(majit_ir::Value::Int(0x2000), &ctx.arena),
+                Operand::const_from_value_in(majit_ir::Value::Int(24), &ctx.arena),
             ],
             malloc_descr,
         ));
@@ -7846,7 +7850,10 @@ mod tests {
         let mut opt = Optimizer::new();
         let op = Op::with_descr(
             OpCode::RawLoadI,
-            &[b10, Operand::const_from_value(majit_ir::Value::Int(16))],
+            &[
+                b10,
+                Operand::const_from_value_in(majit_ir::Value::Int(16), &ctx.arena),
+            ],
             array_descr,
         );
         let (mut seeded_ops, snapshots) =
@@ -7951,7 +7958,7 @@ mod tests {
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::GuardTrue, std::slice::from_ref(&x));
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         // The GuardTrue (ops[1]) keeps both header inputs as fail args; bind
         // them to the same canonical InputArg boxes the header threads.
         ops[1].setfailargs(vec![x.clone(), y.clone()].into());
@@ -8121,7 +8128,8 @@ mod tests {
 
         let a = rooted_inputarg_operand(Type::Int, 0);
         let b_arg = rooted_inputarg_operand(Type::Int, 1);
-        let four = Operand::const_from_value(majit_ir::Value::Int(4));
+        let mut unroll = UnrollOptimizer::new();
+        let four = Operand::const_from_value_in(majit_ir::Value::Int(4), &unroll.compile_arena);
         let cmp = Op::new(OpCode::IntGe, &[a.clone(), b_arg.clone()]);
         cmp.pos().set(OpRef::int_op(2));
         let guard_true = Op::with_descr(
@@ -8140,7 +8148,6 @@ mod tests {
         jump.pos().set(OpRef::void_op(5));
         let ops = vec![cmp, guard_true, guard_value, jump];
         let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
-        let mut unroll = UnrollOptimizer::new();
         unroll.trace_inputargs = vec![a.clone(), b_arg.clone()];
         unroll.snapshot_boxes = snapshots;
         let (result, _) = unroll.optimize_trace_with_constants_and_inputs(
@@ -8224,7 +8231,7 @@ mod tests {
         let y = b.input(Type::Int, 1);
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::Jump, &[x.clone(), x.clone()]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         let result = opt
             .optimize_with_constants_and_inputs_oprc(
@@ -8288,7 +8295,7 @@ mod tests {
         let mut b = TraceBuilder::new();
         let p_new = b.op_with_descr(OpCode::New, &[], make_size_descr(16));
         b.op(OpCode::Jump, std::slice::from_ref(&p_new));
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::default_pipeline();
         let mut constants = majit_ir::ConstMap::default();

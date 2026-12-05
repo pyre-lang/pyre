@@ -613,8 +613,8 @@ mod tests {
         assert_eq!(load() & EB_MEMORY_ERROR, 0);
     }
 
-    fn int(value: i64) -> crate::operand::Operand {
-        crate::operand::Operand::const_(Const::Int(value))
+    fn int(arena: &crate::compile_arena::CompileArena, value: i64) -> crate::operand::Operand {
+        crate::operand::Operand::const_in(Const::Int(value), arena)
     }
 
     /// The compiled poll compares the whole word against `JIT_BREAKER_FLOOR`
@@ -635,11 +635,14 @@ mod tests {
 
     /// Build the recorded back-edge poll over `load_addr`, which the caller
     /// varies to separate "this word" from "some other raw load".
-    fn poll_guard(load_addr: usize) -> Op {
-        let load = bind(Op::new(OpCode::RawLoadI, &[int(load_addr as i64), int(0)]));
+    fn poll_guard(arena: &crate::compile_arena::CompileArena, load_addr: usize) -> Op {
+        let load = bind(Op::new(
+            OpCode::RawLoadI,
+            &[int(arena, load_addr as i64), int(arena, 0)],
+        ));
         let armed = bind(Op::new(
             OpCode::UintGe,
-            &[load, int(JIT_BREAKER_FLOOR as i64)],
+            &[load, int(arena, JIT_BREAKER_FLOOR as i64)],
         ));
         Op::new(OpCode::GuardFalse, &[armed])
     }
@@ -658,14 +661,16 @@ mod tests {
         let addr = eval_breaker_word_addr();
         assert_ne!(addr, 0, "publish_addr must make the address readable");
 
-        assert!(is_back_edge_poll_guard(&poll_guard(addr)));
+        let arena = crate::compile_arena::CompileArena::new();
+        assert!(is_back_edge_poll_guard(&poll_guard(&arena, addr)));
         // Same shape, a different word: the JIT records other raw loads.
         assert!(!is_back_edge_poll_guard(&poll_guard(
+            &arena,
             addr + EVAL_BREAKER_WORD_SIZE
         )));
         // A guard on traced values — the population whose failures the
         // `guard_failures` total is meant to describe.
-        let value = bind(Op::new(OpCode::IntAdd, &[int(1), int(2)]));
+        let value = bind(Op::new(OpCode::IntAdd, &[int(&arena, 1), int(&arena, 2)]));
         let is_true = bind(Op::new(OpCode::IntIsTrue, &[value]));
         assert!(!is_back_edge_poll_guard(&Op::new(
             OpCode::GuardTrue,

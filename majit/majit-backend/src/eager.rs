@@ -26,15 +26,16 @@
 //! use std::sync::Arc;
 //! use majit_backend::{Backend, JitCellToken};
 //! use majit_backend::eager::CompiledIr;
-//! use majit_ir::{InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
+//! use majit_ir::{CompileArena, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
 //! use majit_ir::operand::Operand;
 //! use majit_ir::descr::make_finish_descr;
 //!
 //! fn add_one(cpu: &mut dyn Backend, fresh_token: Arc<JitCellToken>) {
+//!     let arena = CompileArena::new();
 //!     let x = InputArg::new_int_rc(0);
 //!     let add = OpRc::new(Op::new(OpCode::IntAdd, &[
 //!         Operand::from_bound_inputarg(&x),
-//!         Operand::from_opref(OpRef::const_int(1)),
+//!         Operand::from_opref_in(OpRef::const_int(1), &arena),
 //!     ]));
 //!     add.pos().set(OpRef::int_op(1));
 //!     let finish = OpRc::new(Op::with_descr(OpCode::Finish,

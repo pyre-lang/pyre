@@ -1,17 +1,17 @@
 //! Regression coverage for pure.py callbacks and RecentPureOps lookup.
 use majit_ir::operand::Operand;
-use majit_ir::{ConstMap, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, ConstMap, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
 use majit_metainterp::optimizeopt::optimizer::Optimizer;
 use majit_metainterp::optimizeopt::{OptContext, Optimization, OptimizationResult, pure::OptPure};
 
-fn const_int(value: i64) -> Operand {
-    Operand::const_from_value(Value::Int(value))
+fn const_int(value: i64, arena: &CompileArena) -> Operand {
+    Operand::const_from_value_in(Value::Int(value), arena)
 }
 
 /// An emitted int box standing in for the op whose result the pure cache
 /// records.
 fn emit_result_box(ctx: &mut OptContext) -> Operand {
-    let op = OpRc::new(Op::new(OpCode::SameAsI, &[const_int(0)]));
+    let op = OpRc::new(Op::new(OpCode::SameAsI, &[const_int(0, &ctx.arena)]));
     ctx.emit_rc(op.clone());
     Operand::from_bound_op(&op).get_box_replacement(false)
 }
@@ -53,7 +53,7 @@ fn pure_lookup_keeps_forwarding_and_commutative_matching() {
     let mut pure = OptPure::new();
     let x_op = OpRc::new(Op::new(
         OpCode::SameAsI,
-        &[Operand::const_from_value(Value::Int(9))],
+        &[Operand::const_from_value_in(Value::Int(9), &ctx.arena)],
     ));
     ctx.emit_rc(x_op.clone());
     let x = Operand::from_bound_op(&x_op).get_box_replacement(false);
@@ -62,10 +62,19 @@ fn pure_lookup_keeps_forwarding_and_commutative_matching() {
     let alias = Operand::from_bound_op(&alias_op).get_box_replacement(false);
     ctx.make_equal_to(&alias, &x);
     let result = emit_result_box(&mut ctx);
-    pure.pure_from_args2(OpCode::IntAdd, &x, &const_int(5), &result, &mut ctx);
+    pure.pure_from_args2(
+        OpCode::IntAdd,
+        &x,
+        &const_int(5, &ctx.arena),
+        &result,
+        &mut ctx,
+    );
     let query = Op::new(
         OpCode::IntAdd,
-        &[Operand::const_from_value(Value::Int(5)), alias],
+        &[
+            Operand::const_from_value_in(Value::Int(5), &ctx.arena),
+            alias,
+        ],
     );
     assert_eq!(
         pure.get_pure_result(&query, &mut ctx).map(|r| r.to_opref()),
@@ -73,7 +82,7 @@ fn pure_lookup_keeps_forwarding_and_commutative_matching() {
     );
     let different = Op::new(
         OpCode::IntAdd,
-        &[Operand::const_from_value(Value::Int(6)), x],
+        &[Operand::const_from_value_in(Value::Int(6), &ctx.arena), x],
     );
     assert_eq!(pure.get_pure_result(&different, &mut ctx), None);
 }
@@ -89,13 +98,13 @@ fn unchecked_arithmetic_reuses_checked_arithmetic() {
         let mut pure = OptPure::new();
         let x_op = OpRc::new(Op::new(
             OpCode::SameAsI,
-            &[Operand::const_from_value(Value::Int(9))],
+            &[Operand::const_from_value_in(Value::Int(9), &ctx.arena)],
         ));
         ctx.emit_rc(x_op.clone());
         let x = Operand::from_bound_op(&x_op).get_box_replacement(false);
         let result = emit_result_box(&mut ctx);
-        pure.pure_from_args2(checked, &x, &const_int(5), &result, &mut ctx);
-        let query = Op::new(plain, &[x, const_int(5)]);
+        pure.pure_from_args2(checked, &x, &const_int(5, &ctx.arena), &result, &mut ctx);
+        let query = Op::new(plain, &[x, const_int(5, &ctx.arena)]);
         assert_eq!(
             pure.get_pure_result(&query, &mut ctx).map(|r| r.to_opref()),
             Some(result.to_opref())
@@ -114,15 +123,15 @@ fn checked_arithmetic_does_not_reuse_unchecked_arithmetic() {
         let mut pure = OptPure::new();
         let x_op = OpRc::new(Op::new(
             OpCode::SameAsI,
-            &[Operand::const_from_value(Value::Int(9))],
+            &[Operand::const_from_value_in(Value::Int(9), &ctx.arena)],
         ));
         ctx.emit_rc(x_op.clone());
         let x = Operand::from_bound_op(&x_op).get_box_replacement(false);
         let result = emit_result_box(&mut ctx);
-        pure.pure_from_args2(plain, &x, &const_int(5), &result, &mut ctx);
+        pure.pure_from_args2(plain, &x, &const_int(5, &ctx.arena), &result, &mut ctx);
         let ovf = OpRc::new(Op::new(
             checked,
-            &[x, Operand::const_from_value(Value::Int(5))],
+            &[x, Operand::const_from_value_in(Value::Int(5), &ctx.arena)],
         ));
         ovf.pos().set(OpRef::int_op(3));
         assert!(matches!(

@@ -19,6 +19,7 @@
 //! Optimizer-side consumption uses `decode_knowledge_box`, which returns
 //! the live InputArg / Const box already in hand.
 
+use majit_ir::CompileArena;
 use majit_ir::OpRef;
 use majit_ir::operand::Operand;
 
@@ -293,9 +294,10 @@ pub fn deserialize_optimizer_knowledge(
                 // bridgeopt.py deserialize_optimizer_knowledge
                 // `optimizer.cpu.cls_of_box(box)` — the runtime box is a
                 // `ConstPtr` carrying the GcRef payload.
-                let const_box = majit_ir::operand::Operand::const_from_value(majit_ir::Value::Ref(
-                    majit_ir::GcRef(raw_ref as usize),
-                ));
+                let const_box = majit_ir::operand::Operand::const_from_value_in(
+                    majit_ir::Value::Ref(majit_ir::GcRef(raw_ref as usize)),
+                    &ctx.arena,
+                );
                 let cls = cpu.cls_of_box(&const_box);
                 // optimizer.py `make_constant_class` updates
                 // `_forwarded` after `get_box_replacement`.
@@ -309,10 +311,10 @@ pub fn deserialize_optimizer_knowledge(
     let mut result_struct = Vec::new();
     for _ in 0..length {
         let tagged = reader.next_item() as i16;
-        let object = decode_knowledge_box(tagged, rd_consts, liveboxes, &livebox_boxes);
+        let object = decode_knowledge_box(tagged, rd_consts, liveboxes, &livebox_boxes, &ctx.arena);
         let descr_index = reader.next_item();
         let tagged2 = reader.next_item() as i16;
-        let value = decode_knowledge_box(tagged2, rd_consts, liveboxes, &livebox_boxes);
+        let value = decode_knowledge_box(tagged2, rd_consts, liveboxes, &livebox_boxes, &ctx.arena);
         // bridgeopt.py deserialize_optimizer_knowledge:
         // descr = metainterp_sd.all_descrs[descr_index]
         let descr = &all_descrs[descr_index as usize];
@@ -323,11 +325,11 @@ pub fn deserialize_optimizer_knowledge(
     let mut result_array = Vec::new();
     for _ in 0..length {
         let tagged = reader.next_item() as i16;
-        let object = decode_knowledge_box(tagged, rd_consts, liveboxes, &livebox_boxes);
+        let object = decode_knowledge_box(tagged, rd_consts, liveboxes, &livebox_boxes, &ctx.arena);
         let index = reader.next_item() as i64;
         let descr_index = reader.next_item();
         let tagged2 = reader.next_item() as i16;
-        let value = decode_knowledge_box(tagged2, rd_consts, liveboxes, &livebox_boxes);
+        let value = decode_knowledge_box(tagged2, rd_consts, liveboxes, &livebox_boxes, &ctx.arena);
         // bridgeopt.py deserialize_optimizer_knowledge:
         // descr = metainterp_sd.all_descrs[descr_index]
         let descr = &all_descrs[descr_index as usize];
@@ -344,7 +346,8 @@ pub fn deserialize_optimizer_knowledge(
     let mut result_loopinvariant = Vec::new();
     for _ in 0..length {
         let tagged1 = reader.next_item() as i16;
-        let const_box = decode_knowledge_box(tagged1, rd_consts, liveboxes, &livebox_boxes);
+        let const_box =
+            decode_knowledge_box(tagged1, rd_consts, liveboxes, &livebox_boxes, &ctx.arena);
         // bridgeopt.py deserialize_optimizer_knowledge:
         // assert isinstance(const, ConstInt); i = const.getint()
         let Some(const_int) = const_box.const_int() else {
@@ -354,7 +357,8 @@ pub fn deserialize_optimizer_knowledge(
             );
         };
         let tagged2 = reader.next_item() as i16;
-        let result = decode_knowledge_box(tagged2, rd_consts, liveboxes, &livebox_boxes);
+        let result =
+            decode_knowledge_box(tagged2, rd_consts, liveboxes, &livebox_boxes, &ctx.arena);
         // bridgeopt.py deserialize_optimizer_knowledge:
         // result_loopinvariant.append((i, box))
         // No sentinel check — ConstInt(0) is a valid func_ptr value.
@@ -372,6 +376,7 @@ fn decode_knowledge_box(
     rd_consts: &[majit_ir::Const],
     liveboxes: &[OpRef],
     livebox_boxes: &[Operand],
+    arena: &CompileArena,
 ) -> Operand {
     use crate::resume::{NULLREF, TAG_CONST_OFFSET, TAGBOX, TAGCONST, TAGINT, tagged_eq, untag};
     let (num, tag_type) = untag(tagged);
@@ -388,10 +393,10 @@ fn decode_knowledge_box(
                 )
             })
         }
-        TAGINT => Operand::const_(majit_ir::Const::Int(num as i64)),
+        TAGINT => Operand::const_in(majit_ir::Const::Int(num as i64), arena),
         TAGCONST => {
             if tagged_eq(tagged, NULLREF) {
-                Operand::const_(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL))
+                Operand::const_in(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL), arena)
             } else {
                 let idx = (num - TAG_CONST_OFFSET) as usize;
                 let c = rd_consts.get(idx).copied().unwrap_or_else(|| {
@@ -403,7 +408,7 @@ fn decode_knowledge_box(
                         rd_consts.len()
                     )
                 });
-                Operand::const_(c)
+                Operand::const_in(c, arena)
             }
         }
         _ => unreachable!(

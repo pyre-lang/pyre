@@ -1765,6 +1765,7 @@ mod tests {
     };
     use majit_ir::GcRef;
     use std::cell::Cell;
+    use std::rc::Rc;
 
     fn initialize_imported_short_pure_builder(
         ctx: &mut OptContext,
@@ -1824,6 +1825,7 @@ mod tests {
         res
     }
     use crate::optimizeopt::optimizer::Optimizer;
+    use majit_ir::CompileArena;
     use majit_ir::Descr;
     use majit_ir::OpRc;
     use majit_ir::Type;
@@ -1853,7 +1855,7 @@ mod tests {
         /// Earlier producer's result, referenced by the producing op's
         /// index in the spec slice (`from_bound_op`, sheds to `Operand::Op`).
         Prod(usize),
-        /// Const literal arg (`const_from_value`, sheds to `Operand::Const`).
+        /// Const literal arg (`const_from_value_in`, sheds to `Operand::Const`).
         Const(Value),
     }
 
@@ -1892,7 +1894,11 @@ mod tests {
     /// positions starting at `num_inputs`. Drive the result through
     /// `optimize_with_constants_and_inputs_oprc` so these OpRcs are the
     /// canonical producers later args name via `from_bound_op`.
-    fn build_trace(num_inputs: u32, specs: &[OpSpec]) -> (Vec<OpRc>, Vec<Type>) {
+    fn build_trace(
+        num_inputs: u32,
+        specs: &[OpSpec],
+        arena: &CompileArena,
+    ) -> (Vec<OpRc>, Vec<Type>) {
         let mut input_types = vec![Type::Int; num_inputs as usize];
         let mut ops: Vec<OpRc> = Vec::new();
         // Lazily bind a header input box, recording its type from first use.
@@ -1914,7 +1920,7 @@ mod tests {
                             .clone()
                     }
                     Arg::Prod(pos) => Operand::from_bound_op(&ops[*pos]),
-                    Arg::Const(v) => Operand::const_from_value(*v),
+                    Arg::Const(v) => Operand::const_from_value_in(*v, arena),
                 })
                 .collect();
             let op = match &spec.descr {
@@ -1942,9 +1948,9 @@ mod tests {
         constants: &mut majit_ir::ConstMap<majit_ir::Value>,
         extra_passes: &[fn() -> Box<dyn crate::optimizeopt::Optimization>],
         seed_guard_snapshots: bool,
-    ) -> Vec<Op> {
-        let (producers, inputs) = build_trace(num_inputs, specs);
+    ) -> (Vec<Op>, Rc<CompileArena>) {
         let mut opt = Optimizer::new();
+        let (producers, inputs) = build_trace(num_inputs, specs, &opt.arena);
         opt.trace_inputargs = trace_inputargs_from_ops(&producers, &inputs);
         for make in extra_passes {
             opt.add_pass(make());
@@ -1970,12 +1976,13 @@ mod tests {
             .map(|rc| (*rc).clone())
             .collect();
         drop(producers);
-        result
+        let arena = Rc::clone(&opt.arena);
+        (result, arena)
     }
 
     #[test]
     fn two_int_eq_of_the_same_input_and_const_cse() {
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             1,
             &[
                 op_spec(OpCode::IntEq, &[Arg::In(0), Arg::Const(Value::Int(97))]),
@@ -2004,7 +2011,7 @@ mod tests {
             .map(|i| op_spec(OpCode::IntNeg, &[Arg::In(i)]))
             .collect();
         specs.push(op_spec(OpCode::IntNeg, &[Arg::In(0)]));
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             limit,
             &specs,
             &mut majit_ir::ConstMap::default(),
@@ -2035,14 +2042,15 @@ mod tests {
                 }
             }
         }
+        let mut optimizer = Optimizer::new();
         let (ops, types) = build_trace(
             1,
             &[
                 op_spec(OpCode::IntNeg, &[Arg::In(0)]),
                 op_spec(OpCode::IntNeg, &[Arg::In(0)]),
             ],
+            &optimizer.arena,
         );
-        let mut optimizer = Optimizer::new();
         optimizer.add_pass(Box::new(OptPure::new()));
         optimizer.add_pass(Box::new(RemoveFirst(Cell::new(false))));
         let result = optimizer
@@ -2093,7 +2101,7 @@ mod tests {
     fn test_cse_int_add() {
         // i2 = int_add(i0, i1)
         // i3 = int_add(i0, i1)  <- should be eliminated, replaced by i2
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
@@ -2113,7 +2121,7 @@ mod tests {
     fn test_cse_different_args_not_eliminated() {
         // i2 = int_add(i0, i1)
         // i3 = int_add(i0, i2)  <- different args, should NOT be eliminated
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             3,
             &[
                 op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
@@ -2131,7 +2139,7 @@ mod tests {
     fn test_cse_commutative() {
         // i2 = int_add(i0, i1)
         // i3 = int_add(i1, i0)  <- commutative, should be eliminated
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
@@ -2149,7 +2157,7 @@ mod tests {
     fn test_cse_non_commutative() {
         // i2 = int_sub(i0, i1)
         // i3 = int_sub(i1, i0)  <- NOT commutative, should NOT be eliminated
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntSub, &[Arg::In(0), Arg::In(1)]),
@@ -2167,7 +2175,7 @@ mod tests {
     fn test_cse_multiple_opcodes() {
         // i2 = int_add(i0, i1)
         // i3 = int_mul(i0, i1)  <- different opcode, should NOT be eliminated
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
@@ -2186,7 +2194,7 @@ mod tests {
         // i2 = int_add(i0, i1)
         // i3 = int_add(i0, i1)  <- eliminated
         // i4 = int_add(i0, i1)  <- eliminated
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
@@ -2204,7 +2212,7 @@ mod tests {
     #[test]
     fn test_call_pure_demoted_to_call() {
         // call_pure_i(args...) -> should become call_i(args...)
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[op_spec(OpCode::CallPureI, &[Arg::In(0), Arg::In(1)])],
             &mut majit_ir::ConstMap::default(),
@@ -2233,7 +2241,7 @@ mod tests {
         let mut b = crate::history::test_support::TraceBuilder::new();
         let funcptr = b.input(Type::Ref, 0);
         b.op(OpCode::CallPureR, &[funcptr]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2259,7 +2267,7 @@ mod tests {
         let struct_box = b.input(Type::Ref, 0);
         let value = b.input(Type::Int, 1);
         b.op(OpCode::SetfieldGc, &[struct_box, value]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2286,7 +2294,7 @@ mod tests {
     #[test]
     fn test_cse_getarrayitem_gc_pure_r() {
         let arr_descr = majit_ir::descr::make_array_descr(8, 8, Type::Ref);
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             1,
             &[
                 op_spec_descr(
@@ -2315,7 +2323,7 @@ mod tests {
     #[test]
     fn test_cse_getarrayitem_gc_pure_r_distinct_index_not_folded() {
         let arr_descr = majit_ir::descr::make_array_descr(8, 8, Type::Ref);
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             1,
             &[
                 op_spec_descr(
@@ -2341,7 +2349,7 @@ mod tests {
     fn test_cse_unary_ops() {
         // i1 = int_neg(i0)
         // i2 = int_neg(i0)  <- should be eliminated
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             1,
             &[
                 op_spec(OpCode::IntNeg, &[Arg::In(0)]),
@@ -2364,7 +2372,7 @@ mod tests {
         let f1 = b.input(Type::Float, 1);
         b.op(OpCode::FloatAdd, &[f0.clone(), f1.clone()]);
         b.op(OpCode::FloatAdd, &[f0, f1]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2385,12 +2393,13 @@ mod tests {
         // FLOAT_NEG(x) then FLOAT_MUL(x, -1.0). OptRewrite turns the mul
         // into FLOAT_NEG(x); OptPure must CSE against the first FLOAT_NEG,
         // reading the replaced op rather than the walked-in FLOAT_MUL box.
+        let arena = CompileArena::new();
         let mut b = crate::history::test_support::TraceBuilder::new();
         let x = b.input(Type::Float, 0);
         b.op(OpCode::FloatNeg, &[x.clone()]);
-        let neg_one = Operand::const_from_value(Value::Float(-1.0));
+        let neg_one = Operand::const_from_value_in(Value::Float(-1.0), &arena);
         b.op(OpCode::FloatMul, &[x, neg_one]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2423,14 +2432,15 @@ mod tests {
         // INT_ADD_OVF then FLOAT_MUL(x, -1.0). OptRewrite replaces the mul
         // with FLOAT_NEG; OptPure has postponed the ovf, so the replacement
         // is `nextop` (`pure.py OptPure.optimize_default`).
+        let arena = CompileArena::new();
         let mut b = crate::history::test_support::TraceBuilder::new();
         let a = b.input(Type::Int, 0);
         let rhs = b.input(Type::Int, 1);
         let x = b.input(Type::Float, 2);
         b.op(OpCode::IntAddOvf, &[a, rhs]);
-        let neg_one = Operand::const_from_value(Value::Float(-1.0));
+        let neg_one = Operand::const_from_value_in(Value::Float(-1.0), &arena);
         b.op(OpCode::FloatMul, &[x, neg_one]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2460,11 +2470,12 @@ mod tests {
 
     #[test]
     fn postponed_received_nextop_mints_a_replaced_op() {
+        let arena = CompileArena::new();
         let original = OpRc::new(Op::new(
             OpCode::FloatMul,
             &[
-                Operand::const_from_value(Value::Float(1.0)),
-                Operand::const_from_value(Value::Float(-1.0)),
+                Operand::const_from_value_in(Value::Float(1.0), &arena),
+                Operand::const_from_value_in(Value::Float(-1.0), &arena),
             ],
         ));
         let replacement = Op::new(OpCode::FloatNeg, std::slice::from_ref(&original.arg(0)));
@@ -2487,9 +2498,8 @@ mod tests {
         // Re-insert op #0: same args as specs[0]
         specs.push(op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(100)]));
         let num_inputs = 117u32;
-        let (ops, inputs) = build_trace(num_inputs, &specs);
-
         let mut opt = Optimizer::new();
+        let (ops, inputs) = build_trace(num_inputs, &specs, &opt.arena);
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
         opt.add_pass(Box::new(OptPure::with_history_limit(16)));
         let result = opt
@@ -2540,10 +2550,11 @@ mod tests {
         let mut ctx = OptContext::with_num_inputs(16, 0);
         let mut pass = OptPure::new();
         let mut keep = Vec::new();
+        let arena = Rc::clone(&ctx.arena);
         let make_arg = |keep: &mut Vec<OpRc>| {
             let op = OpRc::new(Op::new(
                 OpCode::SameAsI,
-                &[Operand::const_from_value(Value::Int(7))],
+                &[Operand::const_from_value_in(Value::Int(7), &arena)],
             ));
             op.pos().set(OpRef::int_op(2));
             let operand = Operand::from_bound_op(&op);
@@ -2583,10 +2594,8 @@ mod tests {
             &a.bound_op().unwrap(),
         ));
         ctx.make_constant_box(&a, Value::Int(7));
-        let query = Op::new(
-            OpCode::IntAdd,
-            &[Operand::const_from_value(Value::Int(7)), b],
-        );
+        let c7 = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
+        let query = Op::new(OpCode::IntAdd, &[c7, b]);
         assert!(
             pass.get_pure_result(&query, &mut ctx)
                 .is_some_and(|r| r.same_box(&Operand::from_bound_op(&op)))
@@ -2595,10 +2604,11 @@ mod tests {
 
     #[test]
     fn commutative_lookup_resolves_each_stored_argument_once() {
+        let arena = CompileArena::new();
         let mut recent = RecentPureOps::new(4);
         let keep_result = OpRc::new(Op::new(
             OpCode::SameAsI,
-            &[Operand::const_from_value(Value::Int(3))],
+            &[Operand::const_from_value_in(Value::Int(3), &arena)],
         ));
         keep_result.pos().set(OpRef::int_op(3));
         let operand = Operand::from_bound_op(&keep_result);
@@ -2606,17 +2616,19 @@ mod tests {
             PureOpKey {
                 opcode: OpCode::IntAdd,
                 args: smallvec::smallvec![
-                    Operand::const_from_value(Value::Int(2)),
-                    Operand::const_from_value(Value::Int(1))
+                    Operand::const_from_value_in(Value::Int(2), &arena),
+                    Operand::const_from_value_in(Value::Int(1), &arena)
                 ],
                 descr_identity: None,
             },
             operand,
         );
         let resolved = std::cell::Cell::new(0);
+        let c1 = Operand::const_from_value_in(Value::Int(1), &arena);
+        let c2 = Operand::const_from_value_in(Value::Int(2), &arena);
         let result = recent.lookup2(
-            &Operand::const_from_value(Value::Int(1)),
-            &Operand::const_from_value(Value::Int(2)),
+            &c1,
+            &c2,
             None,
             true,
             |arg| {
@@ -2635,9 +2647,10 @@ mod tests {
 
     #[test]
     fn pure_keys_keep_unary_and_binary_arguments_inline() {
+        let arena = CompileArena::new();
         for arity in [1, 2, 8] {
             let args: Vec<_> = (0..arity)
-                .map(|i| Operand::const_from_value(Value::Int(i)))
+                .map(|i| Operand::const_from_value_in(Value::Int(i), &arena))
                 .collect();
             let op = Op::new(OpCode::CallPureI, &args);
             let key = PureOpKey::from_operand_op(&op);
@@ -2672,7 +2685,7 @@ mod tests {
 
     #[test]
     fn test_commutative_xor() {
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntXor, &[Arg::In(0), Arg::In(1)]),
@@ -2688,7 +2701,7 @@ mod tests {
 
     #[test]
     fn test_commutative_int_and() {
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntAnd, &[Arg::In(0), Arg::In(1)]),
@@ -2706,7 +2719,7 @@ mod tests {
     fn test_comparison_cse() {
         // i2 = int_lt(i0, i1)
         // i3 = int_lt(i0, i1)  <- should be eliminated
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntLt, &[Arg::In(0), Arg::In(1)]),
@@ -2731,7 +2744,7 @@ mod tests {
         let f0 = b.input(Type::Float, 0);
         b.op(OpCode::CallPureF, std::slice::from_ref(&f0));
         b.op(OpCode::CallPureN, &[f0]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2754,7 +2767,7 @@ mod tests {
     #[test]
     fn test_mixed_pure_and_non_pure() {
         // Mix of pure and non-pure operations, only duplicated pure ops get CSE'd.
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]), // pure, kept
@@ -2780,7 +2793,7 @@ mod tests {
         // Two identical CALL_LOOPINVARIANT_I calls → second eliminated.
         // The func pointer (arg0) is a known Const; arg1 a regular input.
         let func = Arg::Const(Value::Int(0xCAFE));
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             1,
             &[
                 op_spec(OpCode::CallLoopinvariantI, &[func.clone(), Arg::In(0)]),
@@ -2801,7 +2814,7 @@ mod tests {
         // CALL_LOOPINVARIANT_I with different args → both kept. The func
         // pointer is a plain input here (not a known constant), so OptRewrite
         // only demotes to CallI without loop-invariant CSE.
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             3,
             &[
                 op_spec(OpCode::CallLoopinvariantI, &[Arg::In(0), Arg::In(1)]),
@@ -2825,7 +2838,7 @@ mod tests {
             (OpCode::CallLoopinvariantF, OpCode::CallF),
             (OpCode::CallLoopinvariantN, OpCode::CallN),
         ] {
-            let result = run_pure(
+            let (result, _arena) = run_pure(
                 1,
                 &[op_spec(loopinv_op, &[Arg::In(0)])],
                 &mut majit_ir::ConstMap::default(),
@@ -2856,7 +2869,7 @@ mod tests {
             OpCode::CallLoopinvariantI,
             &[Arg::Const(Value::Int(100)), Arg::In(0)],
         ));
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             1,
             &specs,
             &mut majit_ir::ConstMap::default(),
@@ -2874,7 +2887,7 @@ mod tests {
         // func pointer is a known Const; its other arg and the pure-op operands
         // are inputs.
         let func = Arg::Const(Value::Int(0xBEEF));
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             3,
             &[
                 op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]), // pure
@@ -2896,7 +2909,7 @@ mod tests {
     fn test_constant_fold_int_add() {
         // IntAdd(const(3), const(4)) → eliminated, result = const(7).
         // Finish consumes the result so the fold is observed.
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             0,
             &[
                 op_spec(
@@ -2919,7 +2932,7 @@ mod tests {
     #[test]
     fn test_constant_fold_int_lt() {
         // IntLt(const(3), const(5)) → const(1) (true)
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             0,
             &[
                 op_spec(
@@ -2940,7 +2953,7 @@ mod tests {
     fn test_ovf_postponement_cse() {
         // INT_ADD_OVF(a, b) + GUARD_NO_OVERFLOW
         // then same INT_ADD_OVF(a, b) + GUARD_NO_OVERFLOW → CSE'd away
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::IntAddOvf, &[Arg::In(0), Arg::In(1)]),
@@ -2965,7 +2978,7 @@ mod tests {
     #[test]
     fn test_ovf_constant_fold() {
         // INT_ADD_OVF(const(3), const(4)) + GUARD_NO_OVERFLOW → both removed
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             0,
             &[
                 op_spec(
@@ -2995,7 +3008,7 @@ mod tests {
     /// `Err`. The op and its guard then stay, and the runtime guard fires.
     #[test]
     fn test_ovf_constant_fold_declines_on_real_overflow() {
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             0,
             &[
                 op_spec(
@@ -3120,7 +3133,7 @@ mod tests {
     #[test]
     fn test_guard_no_exception_after_removed_call_pure() {
         // CALL_PURE_I(same args) × 2 → second removed → GUARD_NO_EXCEPTION after removed
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             2,
             &[
                 op_spec(OpCode::CallPureI, &[Arg::In(0), Arg::In(1)]),
@@ -3169,13 +3182,16 @@ mod tests {
         // bound ResOp box; the constants are Const operands.
         let x_box = rooted_resop_operand(Type::Int, 7);
         let x8_box = rooted_resop_operand(Type::Int, 8);
-        let c5 = Operand::const_from_value(Value::Int(5));
+        let c5 = Operand::const_from_value_in(Value::Int(5), &ctx.arena);
         let result42 = rooted_resop_operand(Type::Int, 42);
         pass.pure_from_args2(OpCode::IntAdd, &c5, &x_box, &result42, &mut ctx);
 
         let q = Op::new(
             OpCode::IntAdd,
-            &[Operand::const_from_value(Value::Int(5)), x_box.clone()],
+            &[
+                Operand::const_from_value_in(Value::Int(5), &ctx.arena),
+                x_box.clone(),
+            ],
         );
         q.pos().set(OpRef::int_op(99));
         assert!(
@@ -3187,7 +3203,10 @@ mod tests {
         // A non-constant slot mismatch must still miss.
         let q_miss = Op::new(
             OpCode::IntAdd,
-            &[Operand::const_from_value(Value::Int(5)), x8_box.clone()],
+            &[
+                Operand::const_from_value_in(Value::Int(5), &ctx.arena),
+                x8_box.clone(),
+            ],
         );
         q_miss.pos().set(OpRef::int_op(100));
         assert_eq!(pass.get_pure_result(&q_miss, &mut ctx), None);
@@ -3337,7 +3356,7 @@ mod tests {
         // unless this compilation emits it again.
         let pass = OptPure::new();
         let mut ctx = OptContext::with_num_inputs(6, 0);
-        let const_box = Operand::const_from_value(Value::Int(7));
+        let const_box = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         ctx.seed_constant(&const_box.clone(), majit_ir::Value::Int(7));
         let box0 = rooted_resop_operand(Type::Int, 0);
         let result = rooted_resop_operand(Type::Int, 2);
@@ -3447,7 +3466,7 @@ mod tests {
         // args must force the preamble slot rather than miss it.
         let pass = OptPure::new();
         let mut ctx = OptContext::with_num_inputs(6, 0);
-        let const_box = Operand::const_from_value(Value::Int(7));
+        let const_box = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         ctx.seed_constant(&const_box.clone(), majit_ir::Value::Int(7));
         let arg0 = rooted_resop_operand(Type::Int, 0);
         let result = rooted_resop_operand(Type::Int, 2);
@@ -3477,7 +3496,7 @@ mod tests {
         // Bind the non-const call arg so same_box resolves the
         // dispatched op's arg to the same box the imported op recorded.
         let arg0 = rooted_resop_operand(Type::Int, 0);
-        let const_box = Operand::const_from_value(Value::Int(0x1234));
+        let const_box = Operand::const_from_value_in(Value::Int(0x1234), &ctx.arena);
         let call_descr = majit_ir::descr::make_call_descr_full(
             77,
             vec![majit_ir::Type::Int, majit_ir::Type::Int],
@@ -3519,10 +3538,8 @@ mod tests {
         pass.setup();
         pass.install_preamble_pure_ops(&mut ctx);
 
-        let op = Op::new(
-            OpCode::CallPureI,
-            &[Operand::const_from_value(Value::Int(0x1234)), arg0.clone()],
-        );
+        let c1234 = Operand::const_from_value_in(Value::Int(0x1234), &ctx.arena);
+        let op = Op::new(OpCode::CallPureI, &[c1234, arg0.clone()]);
         op.pos().set(OpRef::int_op(2));
         op.setdescr(call_descr);
         let op_rc = OpRc::new(op.clone());
@@ -3760,7 +3777,7 @@ mod tests {
         // COND_CALL_VALUE_I(cond, func, arg) → CSE using args[1..]
         // A second COND_CALL_VALUE_I with same func+arg should reuse result.
         // The two conds differ (inputs 0/1); func and arg are shared inputs.
-        let result = run_pure(
+        let (result, _arena) = run_pure(
             4,
             &[
                 op_spec(
@@ -3785,6 +3802,7 @@ mod tests {
     #[test]
     fn test_cond_call_value_uses_call_pure_results_starting_at_arg1() {
         // cond is a header input; func and arg are Const literals.
+        let mut opt = Optimizer::new();
         let (ops, inputs) = build_trace(
             1,
             &[op_spec(
@@ -3795,8 +3813,8 @@ mod tests {
                     Arg::Const(Value::Int(7)),
                 ],
             )],
+            &opt.arena,
         );
-        let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
         opt.record_call_pure_result(vec![Value::Int(0xCAFE), Value::Int(7)], Value::Int(42));
         opt.add_pass(Box::new(OptPure::new()));
@@ -3841,6 +3859,7 @@ mod tests {
         // into the backend constant pool — that pool has no GC root walker, so
         // refs live only in the GC-traced gc_table. (The Int analog DOES export
         // to the pool; ints carry no GC concern.)
+        let mut opt = Optimizer::new();
         let (ops, inputs) = build_trace(
             0,
             &[
@@ -3858,6 +3877,7 @@ mod tests {
                     &[Arg::Const(Value::Int(0xF00D)), Arg::Prod(0)],
                 ),
             ],
+            &opt.arena,
         );
         // `build_trace` types op.pos via result_type() → CallPureR gives a
         // Ref-typed position OpRef.
@@ -3867,7 +3887,6 @@ mod tests {
             "CallPureR position must be Ref-typed (resoperation.py:638)"
         );
 
-        let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
         // Seed the cross-call result keyed on [funcptr, ref_arg] (Ref
         // value), as record_result_of_call_pure does at trace time.

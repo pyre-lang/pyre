@@ -455,7 +455,7 @@ mod tests {
     use crate::regalloc::compute_vars_longevity;
     use crate::regalloc::rebind_trace_arg_boxes;
     use majit_ir::effectinfo::{EffectInfo, ExtraEffect, OopSpecIndex};
-    use majit_ir::forwarding::bound_operand_from_opref as rb;
+    use majit_ir::forwarding::bound_operand_from_opref;
     use majit_ir::{InputArg, OpRc};
 
     /// `CallHints64.hint` sends an argument to XMM when `arg.type == 'f'`
@@ -463,6 +463,8 @@ mod tests {
     /// GPR slot, so the next integer argument still gets ARGUMENTS_GPR[0].
     #[test]
     fn call_hint_singlefloat_takes_xmm() {
+        let arena = majit_ir::CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let f = Operand::from_bound_inputarg(&inputargs[0]);
         let i = Operand::from_bound_inputarg(&inputargs[1]);
@@ -516,6 +518,8 @@ mod tests {
     /// negation; it falls through to `_consider_binop`.
     #[test]
     fn int_sub_hint_of_i64_min_constant() {
+        let arena = majit_ir::CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let x = OpRef::input_arg_int(0);
         let inputargs = vec![InputArg::new_int_rc(0)];
         let c = OpRef::const_int(i64::MIN);

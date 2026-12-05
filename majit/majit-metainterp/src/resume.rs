@@ -10,12 +10,13 @@ use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use majit_backend::{ExitPendingFieldLayout, ExitValueSourceLayout, FailArgSource};
 use majit_gc::shadow_stack::ShadowRoot;
 use majit_ir::operand::Operand;
-use majit_ir::{Const, GcRef, OpRef, Type};
+use majit_ir::{CompileArena, Const, GcRef, OpRef, Type};
 
 // RPython resume.py TagOverflow — structural port (i16 tags).
 
@@ -511,16 +512,17 @@ pub struct SimpleBoxEnv {
     /// env holds no producer Ops, so it memoizes here to give `Rc::ptr_eq` dedup
     /// parity with production (where `from_bound_op` memoizes on the Op).
     box_cache: std::cell::RefCell<indexmap::IndexMap<majit_ir::OpRef, majit_ir::operand::Operand>>,
+    arena: Rc<CompileArena>,
 }
 
 impl Default for SimpleBoxEnv {
     fn default() -> Self {
-        Self::new()
+        Self::new(CompileArena::new())
     }
 }
 
 impl SimpleBoxEnv {
-    pub fn new() -> Self {
+    pub fn new(arena: Rc<CompileArena>) -> Self {
         SimpleBoxEnv {
             constants: indexmap::IndexMap::new(),
             replacements: indexmap::IndexMap::new(),
@@ -528,6 +530,7 @@ impl SimpleBoxEnv {
             virtuals: indexmap::IndexSet::new(),
             virtual_fields: indexmap::IndexMap::new(),
             box_cache: std::cell::RefCell::new(indexmap::IndexMap::new()),
+            arena,
         }
     }
 }
@@ -569,9 +572,9 @@ impl BoxEnv for SimpleBoxEnv {
         // keyed liveboxes/cached maps reject a position-only box). The method
         // is never reached in non-test builds, where `from_opref` is retained.
         #[cfg(test)]
-        let b = crate::history::test_support::rooted_operand_from_opref(root);
+        let b = crate::history::test_support::rooted_operand_from_opref(root, &self.arena);
         #[cfg(not(test))]
-        let b = majit_ir::operand::Operand::from_opref(root);
+        let b = majit_ir::operand::Operand::from_opref_in(root, &self.arena);
         self.box_cache.borrow_mut().insert(root, b.clone());
         b
     }
@@ -4379,9 +4382,9 @@ pub fn decode_box(
 
 #[cfg(test)]
 mod tests {
-    fn planted(opref: majit_ir::OpRef) -> super::SnapshotBox {
+    fn planted(opref: majit_ir::OpRef, arena: &majit_ir::CompileArena) -> super::SnapshotBox {
         super::SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
-            opref,
+            opref, arena,
         ))
     }
 
@@ -4575,8 +4578,9 @@ mod tests {
                 self.inner.is_virtual_raw(box_)
             }
         }
+        let arena = CompileArena::new();
         let env = Env {
-            inner: SimpleBoxEnv::new(),
+            inner: SimpleBoxEnv::new(arena.clone()),
             resolutions: std::cell::Cell::new(0),
         };
         let (canon, canon_op) =
@@ -4586,13 +4590,14 @@ mod tests {
         src.set_forwarded_op(&canon_op);
         let (fwd_const, _fwd_op) =
             crate::history::test_support::bound_resop_operand(majit_ir::Type::Int, 2);
-        fwd_const.set_forwarded_const(majit_ir::Const::Int(7));
+        fwd_const.set_forwarded_const(majit_ir::Const::Int(7), &arena);
         let boxes = [
             SnapshotBox::from_cached(src.clone()),
             SnapshotBox::from_cached(src.clone()),
             SnapshotBox::from_cached(fwd_const),
             SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                 majit_ir::OpRef::const_int(9),
+                &arena,
             )),
         ];
         let mut state = NumberingState::new(4);
@@ -4618,11 +4623,15 @@ mod tests {
         // bound to a rooted producer so they shed to Operand::InputArg / Op.
         // Under ptr_eq keying they stay distinct keys (PyPy `box is box`),
         // never collapsed by a shared raw slot index.
+        let arena = CompileArena::new();
         let input = crate::history::test_support::rooted_operand_from_opref(
             majit_ir::OpRef::input_arg_int(0),
+            &arena,
         );
-        let op =
-            crate::history::test_support::rooted_operand_from_opref(majit_ir::OpRef::int_op(0));
+        let op = crate::history::test_support::rooted_operand_from_opref(
+            majit_ir::OpRef::int_op(0),
+            &arena,
+        );
 
         liveboxes.insert(input.clone(), UNASSIGNED);
         liveboxes.insert(op.clone(), UNASSIGNEDVIRTUAL);
@@ -4749,14 +4758,15 @@ mod tests {
     fn test_memo_number_simple() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let env = SimpleBoxEnv::new(arena.clone());
         let snapshot = Snapshot::single_frame_boxes(
             0,
             8,
             vec![
-                planted(OpRef::const_int(42)),
-                planted(OpRef::int_op(1)),
-                planted(OpRef::int_op(2)),
+                planted(OpRef::const_int(42), &arena),
+                planted(OpRef::int_op(1), &arena),
+                planted(OpRef::int_op(2), &arena),
             ],
         );
         let numb_state = memo.number(&snapshot, &env, -1).unwrap();
@@ -4793,12 +4803,16 @@ mod tests {
     fn number_from_parts_preserves_an_empty_framestack_with_vable_state() {
         // opencoder.py create_empty_top_snapshot, reached after
         // pyjitpl.py finishframe has popped the last MIFrame.
+        let arena = CompileArena::new();
         let snapshot = Snapshot {
             framestack: Vec::new(),
-            vable_array: vec![planted(OpRef::ref_op(0)), planted(OpRef::const_int(7))],
+            vable_array: vec![
+                planted(OpRef::ref_op(0), &arena),
+                planted(OpRef::const_int(7), &arena),
+            ],
             vref_array: Vec::new(),
         };
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(arena.clone());
         let expected = ResumeDataLoopMemo::new()
             .number(&snapshot, &env, -1)
             .unwrap()
@@ -4815,21 +4829,22 @@ mod tests {
         // A single-frame sizes entry is the implicit layout `number` already
         // emits. Using it as an explicit split would drop snapshot boxes
         // past that count.
+        let arena = CompileArena::new();
         let snapshot = Snapshot {
             framestack: vec![SnapshotFrame {
                 jitcode_index: 3,
                 pc: 4,
                 py_pc: 5,
                 boxes: vec![
-                    planted(OpRef::ref_op(0)),
-                    planted(OpRef::const_int(9)),
-                    planted(OpRef::ref_op(1)),
+                    planted(OpRef::ref_op(0), &arena),
+                    planted(OpRef::const_int(9), &arena),
+                    planted(OpRef::ref_op(1), &arena),
                 ],
             }],
             vable_array: Vec::new(),
             vref_array: Vec::new(),
         };
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(arena.clone());
         let expected = ResumeDataLoopMemo::new()
             .number(&snapshot, &env, -1)
             .unwrap()
@@ -4850,14 +4865,15 @@ mod tests {
     fn test_number_rebuild_roundtrip() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let env = SimpleBoxEnv::new(arena.clone());
         let snapshot = Snapshot::single_frame_boxes(
             0,
             8,
             vec![
-                planted(OpRef::const_int(42)),
-                planted(OpRef::int_op(1)),
-                planted(OpRef::int_op(2)),
+                planted(OpRef::const_int(42), &arena),
+                planted(OpRef::int_op(1), &arena),
+                planted(OpRef::int_op(2), &arena),
             ],
         );
         let mut numb_state = memo.number(&snapshot, &env, -1).unwrap();
@@ -4890,16 +4906,17 @@ mod tests {
     fn test_number_rebuild_with_virtual() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let mut env = SimpleBoxEnv::new(arena.clone());
         env.virtuals.insert(2); // OpRef::ref_op(2) is virtual (Ref type)
         env.types.insert(2, majit_ir::Type::Ref);
         let snapshot = Snapshot::single_frame_boxes(
             0,
             10,
             vec![
-                planted(OpRef::int_op(1)),
-                planted(OpRef::ref_op(2)),
-                planted(OpRef::int_op(3)),
+                planted(OpRef::int_op(1), &arena),
+                planted(OpRef::ref_op(2), &arena),
+                planted(OpRef::int_op(3), &arena),
             ],
         );
         let mut numb_state = memo.number(&snapshot, &env, -1).unwrap();
@@ -4928,16 +4945,17 @@ mod tests {
     fn test_memo_number_with_virtual() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let mut env = SimpleBoxEnv::new(arena.clone());
         env.virtuals.insert(2);
         env.types.insert(2, majit_ir::Type::Ref);
         let snapshot = Snapshot::single_frame_boxes(
             0,
             10,
             vec![
-                planted(OpRef::int_op(1)),
-                planted(OpRef::ref_op(2)),
-                planted(OpRef::int_op(3)),
+                planted(OpRef::int_op(1), &arena),
+                planted(OpRef::ref_op(2), &arena),
+                planted(OpRef::int_op(3), &arena),
             ],
         );
         let numb_state = memo.number(&snapshot, &env, -1).unwrap();
@@ -5002,7 +5020,8 @@ mod tests {
                 }
                 // Synthesize a rooted bound producer so the box sheds to
                 // `Operand::Op`/`InputArg` for the Operand-keyed liveboxes map.
-                let b = crate::history::test_support::rooted_operand_from_opref(root);
+                let arena = CompileArena::new();
+                let b = crate::history::test_support::rooted_operand_from_opref(root, &arena);
                 self.box_cache.borrow_mut().insert(root, b.clone());
                 b
             }
@@ -5079,7 +5098,8 @@ mod tests {
     fn test_multi_frame_snapshot() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let env = SimpleBoxEnv::new(arena.clone());
 
         let snapshot = Snapshot {
             vable_array: vec![],
@@ -5089,13 +5109,19 @@ mod tests {
                     jitcode_index: 0,
                     pc: 10,
                     py_pc: 10,
-                    boxes: vec![planted(OpRef::int_op(1)), planted(OpRef::const_int(99))],
+                    boxes: vec![
+                        planted(OpRef::int_op(1), &arena),
+                        planted(OpRef::const_int(99), &arena),
+                    ],
                 },
                 SnapshotFrame {
                     jitcode_index: 1,
                     pc: 20,
                     py_pc: 20,
-                    boxes: vec![planted(OpRef::int_op(2)), planted(OpRef::int_op(3))],
+                    boxes: vec![
+                        planted(OpRef::int_op(2), &arena),
+                        planted(OpRef::int_op(3), &arena),
+                    ],
                 },
             ],
         };
@@ -5144,7 +5170,8 @@ mod tests {
     fn test_finish_produces_rd_numb_and_liveboxes() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let mut env = SimpleBoxEnv::new(arena.clone());
         env.virtuals.insert(2);
         env.types.insert(2, majit_ir::Type::Ref);
 
@@ -5152,10 +5179,10 @@ mod tests {
             0,
             8,
             vec![
-                planted(OpRef::const_int(42)),
-                planted(OpRef::int_op(1)),
-                planted(OpRef::ref_op(2)),
-                planted(OpRef::int_op(3)),
+                planted(OpRef::const_int(42), &arena),
+                planted(OpRef::int_op(1), &arena),
+                planted(OpRef::ref_op(2), &arena),
+                planted(OpRef::int_op(3), &arena),
             ],
         );
         let numb_state = memo.number(&snapshot, &env, -1).unwrap();
@@ -5245,11 +5272,14 @@ mod tests {
 
         let numbered = OpRef::input_arg_ref(231);
         let collapsed = OpRef::input_arg_ref(1);
+        let arena = CompileArena::new();
         let env = KeepNumberedInputArgEnv {
-            inner: SimpleBoxEnv::new(),
+            inner: SimpleBoxEnv::new(arena.clone()),
             numbered,
             collapsed,
-            collapsed_operand: crate::history::test_support::rooted_operand_from_opref(collapsed),
+            collapsed_operand: crate::history::test_support::rooted_operand_from_opref(
+                collapsed, &arena,
+            ),
         };
         assert_eq!(env.get_box_replacement(numbered), numbered);
         assert_eq!(
@@ -5314,14 +5344,16 @@ mod tests {
     #[test]
     fn guard_storages_share_the_memos_growing_const_pool() {
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let env = SimpleBoxEnv::new(arena.clone());
 
-        let first = Snapshot::single_frame_boxes(0, 1, vec![planted(OpRef::const_int(1))]);
+        let first = Snapshot::single_frame_boxes(0, 1, vec![planted(OpRef::const_int(1), &arena)]);
         let first_state = memo.number(&first, &env, -1).unwrap();
         let (_, first_pool, _, _) = memo.finish(first_state, &env, &mut [], None).unwrap();
         assert!(first_pool.is_empty());
 
-        let second = Snapshot::single_frame_boxes(0, 2, vec![planted(OpRef::const_int(100_000))]);
+        let second =
+            Snapshot::single_frame_boxes(0, 2, vec![planted(OpRef::const_int(100_000), &arena)]);
         let second_state = memo.number(&second, &env, -1).unwrap();
         let (_, second_pool, _, _) = memo.finish(second_state, &env, &mut [], None).unwrap();
 
@@ -5334,12 +5366,15 @@ mod tests {
         use majit_ir::OpRef;
 
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let arena = CompileArena::new();
+        let mut env = SimpleBoxEnv::new(arena.clone());
         env.types.insert(7, majit_ir::Type::Ref);
         env.types.insert(1, majit_ir::Type::Int);
 
-        let payload = crate::history::test_support::rooted_operand_from_opref(OpRef::int_op(1));
-        let ident = crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(7));
+        let payload =
+            crate::history::test_support::rooted_operand_from_opref(OpRef::int_op(1), &arena);
+        let ident =
+            crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(7), &arena);
         let snapshot = Snapshot {
             // pyjitpl.py:3326-3330 parity: payload slots first,
             // virtualizable identity (`virtualizable_boxes[-1]`) last.

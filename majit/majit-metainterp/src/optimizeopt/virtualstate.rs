@@ -2491,7 +2491,7 @@ impl GuardRequirement {
     /// (`NotVirtualStateInfo._generate_guards`,
     /// `NotVirtualStateInfoPtr._generate_guards_knownclass`,
     /// `IntBound.make_guards`); pyre builds those constant args with
-    /// `Operand::const_from_value`.
+    /// `Operand::const_from_value_in`.
     ///
     /// Most variants emit a single guard; `GuardBounds` expands to the
     /// int_ge/int_le/int_and pairs of `IntBound::make_guards`
@@ -2514,7 +2514,7 @@ impl GuardRequirement {
                 // backend/model.py `cls_of_box()` returns
                 // `ConstInt(ptr2int(obj.typeptr))`, and backend regalloc
                 // reads `op.getarg(1).getint()`.
-                let class_b = Operand::const_from_value(Value::Int(*expected_class));
+                let class_b = Operand::const_from_value_in(Value::Int(*expected_class), &ctx.arena);
                 let op = Op::new(OpCode::GuardClass, &[box_.clone(), class_b]);
                 op.setfailargs(Default::default());
                 let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
@@ -2529,7 +2529,7 @@ impl GuardRequirement {
                 // virtualstate.py GUARD_NONNULL_CLASS [box, self.known_class].
                 // The class operand is the same ConstInt vtable address used
                 // by GUARD_CLASS.
-                let class_b = Operand::const_from_value(Value::Int(*expected_class));
+                let class_b = Operand::const_from_value_in(Value::Int(*expected_class), &ctx.arena);
                 let op = Op::new(OpCode::GuardNonnullClass, &[box_.clone(), class_b]);
                 op.setfailargs(Default::default());
                 let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
@@ -2556,7 +2556,7 @@ impl GuardRequirement {
                 // in `_generate_guards` LEVEL_CONSTANT arm above).
                 let val_b = match expected_value {
                     Value::Void => unreachable!("LEVEL_CONSTANT cannot be Void"),
-                    v => Operand::const_from_value(*v),
+                    v => Operand::const_from_value_in(*v, &ctx.arena),
                 };
                 let op = Op::new(OpCode::GuardValue, &[box_.clone(), val_b]);
                 op.setfailargs(Default::default());
@@ -3016,7 +3016,7 @@ mod tests {
     use crate::history::test_support::rooted_resop_operand;
     use crate::optimizeopt::info::{VirtualArrayInfo, VirtualStructInfo};
     use majit_ir::operand::Operand;
-    use majit_ir::{Descr, FieldDescr, GcRef, Type, Value};
+    use majit_ir::{CompileArena, Descr, FieldDescr, GcRef, Type, Value};
     use std::sync::Arc;
 
     #[derive(Debug)]
@@ -3181,7 +3181,7 @@ mod tests {
         assert!(nonnegative.generalization_of(&no_bound, &mut ctx));
 
         let box_ = rooted_resop_operand(Type::Ref, 10);
-        let runtime = Operand::const_from_value(Value::Ref(GcRef(0x100)));
+        let runtime = Operand::const_from_value_in(Value::Ref(GcRef(0x100)), &ctx.arena);
         assert!(
             expected
                 .generate_guards(
@@ -3227,7 +3227,7 @@ mod tests {
         let incoming = vs1(VirtualStateInfo::Constant(Value::Ref(GcRef(0x200))));
         let mut ctx = OptContext::new(128);
         ctx.cpu = crate::cpu::cpu_from_bh_classof_fn(|raw| if raw == 0x200 { 0x300 } else { 0 });
-        let box_ = Operand::const_from_value(Value::Ref(GcRef(0x200)));
+        let box_ = Operand::const_from_value_in(Value::Ref(GcRef(0x200)), &ctx.arena);
         assert!(
             expected
                 .generate_guards(&incoming, &[box_.clone()], &[box_.clone()], &mut ctx, false)
@@ -3235,7 +3235,7 @@ mod tests {
         );
 
         let null_incoming = vs1(VirtualStateInfo::Constant(Value::Ref(GcRef::NULL)));
-        let null_box = Operand::const_from_value(Value::Ref(GcRef::NULL));
+        let null_box = Operand::const_from_value_in(Value::Ref(GcRef::NULL), &ctx.arena);
         assert!(
             expected
                 .generate_guards(
@@ -3255,7 +3255,7 @@ mod tests {
         let incoming = vs1(VirtualStateInfo::Constant(Value::Ref(GcRef(0x200))));
         let mut ctx = OptContext::new(128);
         ctx.cpu = crate::cpu::cpu_from_bh_classof_fn(|raw| if raw == 0x200 { 0x100 } else { 0 });
-        let box_ = Operand::const_from_value(Value::Ref(GcRef(0x200)));
+        let box_ = Operand::const_from_value_in(Value::Ref(GcRef(0x200)), &ctx.arena);
         let guards = expected
             .generate_guards(&incoming, &[box_.clone()], &[box_.clone()], &mut ctx, false)
             .unwrap();
@@ -3431,8 +3431,8 @@ mod tests {
         // Slot 1 (NonNull) only requires runtime_box.is_some(); reuse
         // the same const-pool ref.
         ctx.cpu = crate::cpu::cpu_from_bh_classof_fn(|raw| if raw == 0x200 { 0x100 } else { 0 });
-        let rb0 = Operand::const_from_value(Value::Ref(GcRef(0x200)));
-        let rb1 = Operand::const_from_value(Value::Ref(GcRef(0x300)));
+        let rb0 = Operand::const_from_value_in(Value::Ref(GcRef(0x200)), &ctx.arena);
+        let rb1 = Operand::const_from_value_in(Value::Ref(GcRef(0x300)), &ctx.arena);
         let boxes = vec![
             rooted_resop_operand(Type::Ref, 100),
             rooted_resop_operand(Type::Ref, 101),
@@ -3468,13 +3468,13 @@ mod tests {
         let mut ctx = OptContext::new(128);
         let boxes = vec![rooted_resop_operand(Type::Int, 10)];
 
-        let matching_runtime = Operand::const_from_value(Value::Int(7));
+        let matching_runtime = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         let guards = expected
             .generate_guards(&incoming, &boxes, &[matching_runtime], &mut ctx, false)
             .unwrap();
         assert_eq!(guards.len(), 1);
 
-        let mismatching_runtime = Operand::const_from_value(Value::Int(8));
+        let mismatching_runtime = Operand::const_from_value_in(Value::Int(8), &ctx.arena);
         assert!(
             expected
                 .generate_guards(&incoming, &boxes, &[mismatching_runtime], &mut ctx, false)
@@ -3494,7 +3494,7 @@ mod tests {
         let incoming = VirtualState::new(vec![VirtualStateInfo::Constant(Value::Int(8))]);
         let mut ctx = OptContext::new(128);
         let boxes = vec![rooted_resop_operand(Type::Int, 10)];
-        let runtime = Operand::const_from_value(Value::Int(7));
+        let runtime = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         assert!(
             expected
                 .generate_guards(&incoming, &boxes, &[runtime], &mut ctx, false)
@@ -3522,7 +3522,7 @@ mod tests {
             lenbound: None,
         }]);
         let boxes = vec![rooted_resop_operand(Type::Ref, 10)];
-        let runtime = Operand::const_from_value(Value::Ref(GcRef(0x1234)));
+        let runtime = Operand::const_from_value_in(Value::Ref(GcRef(0x1234)), &ctx.arena);
         assert!(
             expected
                 .generate_guards(&incoming, &boxes, &[runtime], &mut ctx, false)
@@ -3556,7 +3556,8 @@ mod tests {
         let new_box = GcRef(0x3000);
         let new_expected = GcRef(0x4000);
 
-        let box_ = Operand::const_from_value(Value::Ref(old_box));
+        let arena = CompileArena::new();
+        let box_ = Operand::const_from_value_in(Value::Ref(old_box), &arena);
         let mut requirement = GuardRequirement::GuardValue {
             arg_index: 0,
             box_: box_.clone(),
@@ -3790,8 +3791,8 @@ mod tests {
     #[test]
     fn independent_const_int_uses_do_not_share_virtualstate_position() {
         let ctx = OptContext::new(32);
-        let a = Operand::const_from_value(Value::Int(5));
-        let b = Operand::const_from_value(Value::Int(5));
+        let a = Operand::const_from_value_in(Value::Int(5), &ctx.arena);
+        let b = Operand::const_from_value_in(Value::Int(5), &ctx.arena);
         // history.py ConstInt.__init__ mints a fresh instance per use.
         // Operand Eq is that object identity; Const.same_box is value
         // identity (`same_constant`), so two `ConstInt(5)` are same_box

@@ -715,6 +715,16 @@ impl InputArg {
     pub fn opref(&self) -> crate::resoperation::OpRef {
         crate::resoperation::OpRef::input_arg_typed(self.index, self.tp.get())
     }
+
+    /// Trace `_forwarded` ConstPtr and `_resref` (`resoperation.py`
+    /// `AbstractResOpOrInputArg._attrs_` / `RefOp._resref`).
+    pub fn walk_const_ptr_refs_mut(&self, visitor: &mut dyn FnMut(&mut GcRef)) {
+        self.forwarded.borrow().walk_const_ptr_refs(visitor);
+        if let Some(Value::Ref(mut gcref)) = self.get_value() {
+            visitor(&mut gcref);
+            self.set_value(Value::Ref(gcref));
+        }
+    }
 }
 
 /// Shared `InputArg` identity (resoperation.py `AbstractInputArg`).

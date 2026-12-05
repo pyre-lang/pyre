@@ -594,7 +594,8 @@ mod tests {
         let class_word = 0xC1A5_u64;
         let object = [class_word as usize];
         let gcref = GcRef(object.as_ptr() as usize);
-        let box_ = Operand::const_from_value(Value::Ref(gcref));
+        let arena = majit_ir::CompileArena::new();
+        let box_ = Operand::const_from_value_in(Value::Ref(gcref), &arena);
         let cpu = DefaultCpu;
         assert_eq!(cpu.cls_of_box(&box_), class_word as i64);
         assert_eq!(cpu.bh_classof(gcref), class_word as i64);

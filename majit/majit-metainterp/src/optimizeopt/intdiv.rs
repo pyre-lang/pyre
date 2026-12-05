@@ -57,8 +57,8 @@ fn full_mul_u64(a: u64, b: u64) -> (u64, u64) {
     (result as u64, (result >> 64) as u64)
 }
 
-fn const_int(value: i64) -> Operand {
-    Operand::const_(Const::Int(value))
+fn const_int(value: i64, arena: &CompileArena) -> Operand {
+    Operand::const_in(Const::Int(value), arena)
 }
 
 /// intdiv.py `division_operations`: the operations computing `n // m`,
@@ -91,7 +91,7 @@ pub fn division_operations(
             arena,
             Op::new(
                 OpCode::IntRshift,
-                &[n_box.clone(), const_int(i64::from(i64::BITS - 1))],
+                &[n_box.clone(), const_int(i64::from(i64::BITS - 1), arena)],
             ),
         );
         arena.adopt_op(&t_box);
@@ -111,14 +111,17 @@ pub fn division_operations(
     };
     let mul_box = OpRc::new_in(
         arena,
-        Op::new(OpCode::UintMulHigh, &[nt, const_int(kk as i64)]),
+        Op::new(OpCode::UintMulHigh, &[nt, const_int(kk as i64, arena)]),
     );
     arena.adopt_op(&mul_box);
     let sh_box = OpRc::new_in(
         arena,
         Op::new(
             OpCode::UintRshift,
-            &[Operand::from_bound_op(&mul_box), const_int(i64::from(ii))],
+            &[
+                Operand::from_bound_op(&mul_box),
+                const_int(i64::from(ii), arena),
+            ],
         ),
     );
     arena.adopt_op(&sh_box);
@@ -151,7 +154,10 @@ pub fn modulo_operations(
 ) -> Vec<OpRc> {
     let mut operations = division_operations(n_box, m, known_nonneg, arena);
     let quotient = Operand::from_bound_op(operations.last().expect("a division emits operations"));
-    let mul_box = OpRc::new_in(arena, Op::new(OpCode::IntMul, &[quotient, const_int(m)]));
+    let mul_box = OpRc::new_in(
+        arena,
+        Op::new(OpCode::IntMul, &[quotient, const_int(m, arena)]),
+    );
     arena.adopt_op(&mul_box);
     let diff_box = OpRc::new_in(
         arena,
@@ -171,8 +177,8 @@ mod tests {
     use super::*;
     use majit_ir::OpRef;
 
-    fn input() -> Operand {
-        Operand::bound_from_opref(OpRef::int_op(0))
+    fn input(arena: &CompileArena) -> Operand {
+        Operand::bound_from_opref_in(OpRef::int_op(0), arena)
     }
 
     fn opcodes(operations: &[OpRc]) -> Vec<OpCode> {
@@ -263,8 +269,9 @@ mod tests {
 
     #[test]
     fn test_division_ops_emits_correct_sequence() {
-        let n = input();
-        let operations = division_operations(&n, 7, false, &CompileArena::new());
+        let arena = CompileArena::new();
+        let n = input(&arena);
+        let operations = division_operations(&n, 7, false, &arena);
         assert_eq!(
             opcodes(&operations),
             [
@@ -284,8 +291,9 @@ mod tests {
 
     #[test]
     fn test_division_ops_known_nonneg() {
-        let n = input();
-        let operations = division_operations(&n, 7, true, &CompileArena::new());
+        let arena = CompileArena::new();
+        let n = input(&arena);
+        let operations = division_operations(&n, 7, true, &arena);
         assert_eq!(
             opcodes(&operations),
             [OpCode::UintMulHigh, OpCode::UintRshift]
@@ -297,8 +305,9 @@ mod tests {
 
     #[test]
     fn test_modulo_ops_emits_correct_sequence() {
-        let n = input();
-        let operations = modulo_operations(&n, 7, false, &CompileArena::new());
+        let arena = CompileArena::new();
+        let n = input(&arena);
+        let operations = modulo_operations(&n, 7, false, &arena);
         assert_eq!(operations.len(), 7);
         assert_eq!(operations[5].opcode, OpCode::IntMul);
         assert_eq!(operations[6].opcode, OpCode::IntSub);
@@ -312,8 +321,9 @@ mod tests {
 
     #[test]
     fn test_modulo_ops_known_nonneg() {
-        let n = input();
-        let operations = modulo_operations(&n, 7, true, &CompileArena::new());
+        let arena = CompileArena::new();
+        let n = input(&arena);
+        let operations = modulo_operations(&n, 7, true, &arena);
         assert_eq!(
             opcodes(&operations),
             [

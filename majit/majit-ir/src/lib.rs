@@ -3,6 +3,7 @@ pub mod icf;
 pub use icf::{icf_identity_token, icf_path_hash};
 pub mod bitstring;
 pub mod compile_arena;
+mod const_cell;
 pub mod const_ptr_table;
 pub mod debug;
 pub mod descr;

@@ -1240,7 +1240,7 @@ impl IndexVar {
                 OpCode::IntMul,
                 &[
                     var_box(var, &mut first),
-                    majit_ir::operand::Operand::from_opref(c),
+                    majit_ir::operand::Operand::from_opref_in(c, arena),
                 ],
             );
             var = op.pos().get();
@@ -1258,7 +1258,7 @@ impl IndexVar {
                 OpCode::IntAdd,
                 &[
                     var_box(var, &mut first),
-                    majit_ir::operand::Operand::from_opref(c),
+                    majit_ir::operand::Operand::from_opref_in(c, arena),
                 ],
             );
             var = op.pos().get();
@@ -1271,7 +1271,7 @@ impl IndexVar {
                 OpCode::IntSub,
                 &[
                     var_box(var, &mut first),
-                    majit_ir::operand::Operand::from_opref(c),
+                    majit_ir::operand::Operand::from_opref_in(c, arena),
                 ],
             );
             #[allow(unused_assignments)]
@@ -1723,8 +1723,8 @@ mod tests {
     use super::*;
     use majit_ir::value::Const;
 
-    fn int_operand(index: u32) -> Operand {
-        Operand::const_(Const::Int(index.into()))
+    fn int_operand(index: u32, arena: &CompileArena) -> Operand {
+        Operand::const_in(Const::Int(index.into()), arena)
     }
 
     #[test]
@@ -1747,8 +1747,15 @@ mod tests {
 
     #[test]
     fn path_purity_skips_imaginary_nodes_and_updates_priority() {
-        let pure_op = Op::new(OpCode::IntAdd, &[int_operand(0), int_operand(1)]);
-        let impure_op = Op::new(OpCode::SetfieldGc, &[int_operand(2), int_operand(3)]);
+        let arena = CompileArena::new();
+        let pure_op = Op::new(
+            OpCode::IntAdd,
+            &[int_operand(0, &arena), int_operand(1, &arena)],
+        );
+        let impure_op = Op::new(
+            OpCode::SetfieldGc,
+            &[int_operand(2, &arena), int_operand(3, &arena)],
+        );
         let mut nodes = vec![Node::new(pure_op, 0), Node::new(impure_op, 1)];
         let imaginary_idx = nodes.len();
         nodes.push(Node::new_imaginary("synthetic"));
@@ -1836,8 +1843,13 @@ mod tests {
         assert!(!g.nodes[0].provides()[0].is_failarg());
     }
 
-    fn real_graph(n: usize) -> DependencyGraph {
-        let op = || Op::new(OpCode::IntAdd, &[int_operand(0), int_operand(1)]);
+    fn real_graph(n: usize, arena: &CompileArena) -> DependencyGraph {
+        let op = || {
+            Op::new(
+                OpCode::IntAdd,
+                &[int_operand(0, arena), int_operand(1, arena)],
+            )
+        };
         DependencyGraph {
             nodes: (0..n).map(|i| Node::new(op(), i)).collect(),
             memory_refs: indexmap::IndexMap::new(),
@@ -1849,7 +1861,8 @@ mod tests {
 
     #[test]
     fn existing_edge_failarg_downgrade_updates_forward_and_back_edges() {
-        let mut g = real_graph(2);
+        let arena = CompileArena::new();
+        let mut g = real_graph(2, &arena);
 
         g.edge_to(0, 1, None, true);
         assert!(g.nodes[0].provides()[0].is_failarg());
@@ -1862,7 +1875,8 @@ mod tests {
 
     #[test]
     fn depends_on_arg_downgrades_existing_failarg_edge_pair() {
-        let mut g = real_graph(2);
+        let arena = CompileArena::new();
+        let mut g = real_graph(2, &arena);
         let arg = OpRef::int_op(0);
         let mut tracker = DefTracker::new(&g);
         tracker.define(arg, 0);
@@ -1880,7 +1894,8 @@ mod tests {
     #[test]
     fn edge_to_and_remove_edge_to_keep_adjacency_and_compat_vectors_in_sync() {
         // Three real ops; 0 -> 2 and 1 -> 2.
-        let mut g = real_graph(3);
+        let arena = CompileArena::new();
+        let mut g = real_graph(3, &arena);
         g.edge_to(0, 2, None, false);
         g.edge_to(1, 2, None, false);
 

@@ -9,13 +9,14 @@ use std::sync::atomic::Ordering;
 
 use majit_backend::{Backend, JitCellToken};
 use majit_backend_dynasm::runner::DynasmBackend;
-use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref as rb};
+use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref};
 use majit_ir::operand::Operand;
-use majit_ir::{InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value};
 
 const BRIDGE_LIVE_INTS: u32 = 48;
 
-fn live_int_adds(i0: OpRef, count: u32) -> (Vec<Op>, Vec<Operand>) {
+fn live_int_adds(i0: OpRef, count: u32, arena: &CompileArena) -> (Vec<Op>, Vec<Operand>) {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let mut ops = Vec::with_capacity(count as usize);
     let mut finished = vec![rb(i0)];
     for n in 0..count {
@@ -52,7 +53,14 @@ fn store_frame_info(token: &JitCellToken, depth: isize, size: isize) {
     info.jfi_frame_size.store(size, Ordering::Relaxed);
 }
 
-fn compile_guarded_loop() -> (DynasmBackend, JitCellToken, Vec<InputArgRc>) {
+fn compile_guarded_loop() -> (
+    DynasmBackend,
+    JitCellToken,
+    Vec<InputArgRc>,
+    std::rc::Rc<CompileArena>,
+) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(0xA64F_0001);
@@ -70,11 +78,12 @@ fn compile_guarded_loop() -> (DynasmBackend, JitCellToken, Vec<InputArgRc>) {
     backend
         .compile_loop(&inputargs, &ops, &token)
         .unwrap_or_else(|err| panic!("compile guarded loop: {err:?}"));
-    (backend, token, inputargs)
+    (backend, token, inputargs, arena)
 }
 
-fn bridge_with_live_ints(i0: OpRef, count: u32) -> Vec<Op> {
-    let (adds, finished) = live_int_adds(i0, count);
+fn bridge_with_live_ints(i0: OpRef, count: u32, arena: &CompileArena) -> Vec<Op> {
+    let rb = |r| bound_operand_from_opref(r, arena);
+    let (adds, finished) = live_int_adds(i0, count, arena);
     // `genop_finish` writes only arglocs[0] and leaves `rd_locs` empty, so
     // `get_int_value` of later finish args is not the add results. A failing
     // guard records every failarg in `rd_locs`.
@@ -98,7 +107,7 @@ fn bridge_with_live_ints(i0: OpRef, count: u32) -> Vec<Op> {
 /// onto `_frame_realloc_slowpath`; the finish values survive the copy.
 #[test]
 fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
-    let (mut backend, token, inputargs) = compile_guarded_loop();
+    let (mut backend, token, inputargs, arena) = compile_guarded_loop();
     let (loop_depth, loop_size) = frame_info_words(&token);
     let i0 = inputargs[0].opref();
 
@@ -109,7 +118,7 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
     assert_ne!(guard_descr.as_fail_descr().unwrap().adr_jump_offset(), 0);
     drop(failed);
 
-    let bridge_ops: Vec<OpRc> = bridge_with_live_ints(i0, BRIDGE_LIVE_INTS)
+    let bridge_ops: Vec<OpRc> = bridge_with_live_ints(i0, BRIDGE_LIVE_INTS, &arena)
         .into_iter()
         .map(OpRc::new)
         .collect();

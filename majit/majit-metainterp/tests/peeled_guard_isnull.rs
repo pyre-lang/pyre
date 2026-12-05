@@ -11,7 +11,7 @@
 //! without it.
 
 use majit_ir::operand::Operand;
-use majit_ir::{ConstMap, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, ConstMap, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
 use majit_metainterp::optimizeopt::unroll::UnrollOptimizer;
 
 fn positioned(opcode: OpCode, args: &[Operand], raw: u32) -> Op {
@@ -29,6 +29,7 @@ fn peeled_integer_loop_drops_the_loop_invariant_null_guard() {
     index.set_value(Value::Int(0));
     null.set_value(Value::Ref(GcRef(0)));
 
+    let arena = CompileArena::new();
     let acc_arg = Operand::from_bound_inputarg(&acc);
     let index_arg = Operand::from_bound_inputarg(&index);
     let null_arg = Operand::from_bound_inputarg(&null);
@@ -39,7 +40,7 @@ fn peeled_integer_loop_drops_the_loop_invariant_null_guard() {
         OpCode::IntLt,
         &[
             index_arg.clone(),
-            Operand::const_from_value(Value::Int(100)),
+            Operand::const_from_value_in(Value::Int(100), &arena),
         ],
         4,
     ));
@@ -48,7 +49,10 @@ fn peeled_integer_loop_drops_the_loop_invariant_null_guard() {
     let next_acc = OpRc::new(positioned(OpCode::IntAdd, &[acc_arg, index_arg.clone()], 6));
     let next_index = OpRc::new(positioned(
         OpCode::IntAdd,
-        &[index_arg, Operand::const_from_value(Value::Int(1))],
+        &[
+            index_arg,
+            Operand::const_from_value_in(Value::Int(1), &arena),
+        ],
         7,
     ));
     let jump = positioned(

@@ -9336,12 +9336,17 @@ fn walker_emit_user_mapdict_empty<Sym: WalkSym>(
     terminator: pyre_object::mapdict::MapRef,
     concrete: pyre_object::PyObjectRef,
 ) {
+    // mapdict.py BaseUserClassMapdict.user_setup keeps the instance and
+    // w_subtype.terminator live across the stores. Recording those stores
+    // can collect too, so reload both references before the concrete writes.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let roots_base = pyre_object::gc_roots::pin_roots(&[concrete, terminator as _]);
+    let terminator = pyre_object::gc_roots::shadow_stack_get(roots_base + 1);
     let terminator_const = ctx.trace_ctx.const_ref(terminator as i64);
     let map_idx = map_descr.index();
     // `record` → `_record_op` can minor-collect. The caller handed a
     // nursery instance; re-read it from the pin after the two SETFIELD_GC
     // records, then store.
-    let concrete_pin = residual_call::owner_root_if_gc(concrete as usize);
     ctx.trace_ctx.record_op_with_descr(
         OpCode::SetfieldGc,
         &[new_op, terminator_const],
@@ -9358,9 +9363,8 @@ fn walker_emit_user_mapdict_empty<Sym: WalkSym>(
     );
     ctx.trace_ctx
         .heapcache_setfield_cached(new_op, storage_idx, storage);
-    let concrete = concrete_pin
-        .as_ref()
-        .map_or(concrete, |pin| pin.get().0 as pyre_object::PyObjectRef);
+    let concrete = pyre_object::gc_roots::shadow_stack_get(roots_base);
+    let terminator = pyre_object::gc_roots::shadow_stack_get(roots_base + 1);
     if !concrete.is_null() {
         ctx.trace_ctx.field_store(
             concrete as i64,
@@ -9475,8 +9479,16 @@ pub(crate) fn try_walker_inline_float_subclass_new<Sym: WalkSym>(
         return Ok(None);
     };
 
+    // objspace.py StdObjSpace.allocate_instance keeps w_subtype live across
+    // instantiate, then mapdict.py BaseUserClassMapdict.user_setup reads its
+    // terminator. Guard recording and coercion can collect here too.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let class_slot = pyre_object::gc_roots::pin_roots(&[cls, terminator as _, arg]);
+    let terminator_slot = class_slot + 1;
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let cls = pyre_object::gc_roots::shadow_stack_get(class_slot);
     let type_const = walker_guard_stamped_type_version(ctx, op.pc, r_args[0], cls)?;
+    let arg = pyre_object::gc_roots::shadow_stack_get(class_slot + 2);
     let raw =
         walker_coerce_dispatching_operand_to_float(ctx, op.pc, r_args[2], arg, is_int, val, false)?;
 
@@ -9485,11 +9497,11 @@ pub(crate) fn try_walker_inline_float_subclass_new<Sym: WalkSym>(
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
         return Ok(None);
     }
+    let cls = pyre_object::gc_roots::shadow_stack_get(class_slot);
     let concrete = pyre_interpreter::typedef::tag_subclass_instance(concrete, cls);
     // Nursery-born (`w_float_subclass_new`). `emit_box_float_inline`
     // records a collecting `NewWithVtable`; reload after
     // (`shadowstack.py expand_pop_roots`).
-    let _roots = pyre_object::gc_roots::push_roots();
     let concrete_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(concrete);
     let new_op = crate::helpers::emit_box_float_inline(
@@ -9510,7 +9522,7 @@ pub(crate) fn try_walker_inline_float_subclass_new<Sym: WalkSym>(
         new_op,
         crate::descr::float_user_map_descr(),
         crate::descr::float_user_storage_descr(),
-        terminator,
+        pyre_object::gc_roots::shadow_stack_get(terminator_slot) as _,
         concrete,
     );
     let concrete = pyre_object::gc_roots::shadow_stack_get(concrete_slot);
@@ -9520,6 +9532,7 @@ pub(crate) fn try_walker_inline_float_subclass_new<Sym: WalkSym>(
     );
     write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', new_op)?;
     if fbw_inline_diag_enabled() {
+        let cls = pyre_object::gc_roots::shadow_stack_get(class_slot);
         eprintln!("[float-subclass-new] pc={} class={}", op.pc, unsafe {
             pyre_object::w_type_get_name(cls)
         });
@@ -9851,7 +9864,14 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
         return Ok(None);
     };
 
+    // StdObjSpace.allocate_instance / BaseUserClassMapdict.user_setup:
+    // w_subtype, its terminator and the argument survive allocating guards
+    // and unboxing before user_setup installs the instance's map.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let class_slot = pyre_object::gc_roots::pin_roots(&[cls, terminator as _, arg]);
+    let terminator_slot = class_slot + 1;
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let cls = pyre_object::gc_roots::shadow_stack_get(class_slot);
     let type_const = walker_guard_stamped_type_version(ctx, op.pc, r_args[0], cls)?;
     let type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
     let raw = walker_unbox_int_typed(
@@ -9863,6 +9883,7 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
     )?;
     ctx.trace_ctx
         .set_opref_concrete(raw, majit_ir::Value::Int(val));
+    let arg = pyre_object::gc_roots::shadow_stack_get(class_slot + 2);
     walker_guard_exact_w_class(ctx, op.pc, r_args[2], walker_numeric_builtin_class(arg))?;
 
     let concrete = pyre_object::w_int_subclass_new(val);
@@ -9870,11 +9891,11 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
         return Ok(None);
     }
+    let cls = pyre_object::gc_roots::shadow_stack_get(class_slot);
     let concrete = pyre_interpreter::typedef::tag_subclass_instance(concrete, cls);
     // Nursery-born (`w_int_subclass_new`). `emit_box_int_inline` records
     // a collecting `NewWithVtable`; reload after
     // (`shadowstack.py expand_pop_roots`).
-    let _roots = pyre_object::gc_roots::push_roots();
     let concrete_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(concrete);
     super::assert_int_bank_box(raw, "walker_box_int");
@@ -9896,7 +9917,7 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
         new_op,
         crate::descr::int_user_map_descr(),
         crate::descr::int_user_storage_descr(),
-        terminator,
+        pyre_object::gc_roots::shadow_stack_get(terminator_slot) as _,
         concrete,
     );
     let concrete = pyre_object::gc_roots::shadow_stack_get(concrete_slot);
@@ -9906,6 +9927,7 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
     );
     write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', new_op)?;
     if fbw_inline_diag_enabled() {
+        let cls = pyre_object::gc_roots::shadow_stack_get(class_slot);
         eprintln!("[int-subclass-new] pc={} class={}", op.pc, unsafe {
             pyre_object::w_type_get_name(cls)
         });

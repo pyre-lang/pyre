@@ -756,7 +756,7 @@ where
             Operand::None
         } else if let Some(value) = opref.inline_const_to_value() {
             // ConstInt.__init__ — Const-namespace OpRef is the box.
-            Operand::const_from_value(value)
+            Operand::const_from_value_in(value, &self.arena)
         } else {
             self._get(opref.raw() as usize)
         }
@@ -810,6 +810,11 @@ where
         for i in 0..src.num_args() {
             let a = src.arg(i);
             args.push(if a.is_constant() {
+                // `opencoder.py` `TraceIterator.next` keeps the recorded
+                // Const box. An `OP_CONST` cell lives in the source
+                // `TreeLoop.arena`; `prepare_retrace_snapshot` then
+                // replaces that field with this iterator's arena.
+                self.arena.adopt_operand(&a);
                 a
             } else {
                 self._untag(a.to_opref())
@@ -834,7 +839,7 @@ where
         // this structured walker must keep the stamp or fannkuch grows
         // two extra JUMP bridges (22 → 24, 5049 → 5450 guard_failures).
         if let Some(v) = src.get_value() {
-            res.set_value(v);
+            res.set_value(v, &self.arena);
         }
         if let Some(vecinfo) = src.get_vecinfo() {
             res.set_vecinfo(vecinfo);
@@ -844,6 +849,7 @@ where
                 .iter()
                 .map(|arg| {
                     if arg.is_constant() {
+                        self.arena.adopt_operand(arg);
                         arg.clone()
                     } else {
                         self._untag(arg.to_opref())
@@ -1254,22 +1260,25 @@ impl<'a> ByteTraceIter<'a> {
             }
             TAGINT => {
                 // opencoder.py `_untag` ConstInt(v) — signed small int.
-                Operand::const_from_value(Value::Int(v))
+                Operand::const_from_value_in(Value::Int(v), &self.arena)
             }
             TAGCONSTPTR => {
                 // opencoder.py `_untag` ConstPtr(self.trace._refs[v]).
                 let addr = self.trace._refs[v as usize];
-                Operand::const_from_value(Value::Ref(majit_ir::GcRef(addr as usize)))
+                Operand::const_from_value_in(
+                    Value::Ref(majit_ir::GcRef(addr as usize)),
+                    &self.arena,
+                )
             }
             TAGCONSTOTHER => {
                 // opencoder.py `_untag` bigint vs float split on bit 0.
                 let pool_idx = (v >> 1) as usize;
                 if v & 1 != 0 {
                     let bits = self.trace._floats[pool_idx];
-                    Operand::const_from_value(Value::Float(f64::from_bits(bits)))
+                    Operand::const_from_value_in(Value::Float(f64::from_bits(bits)), &self.arena)
                 } else {
                     let val = self.trace._bigints[pool_idx];
-                    Operand::const_from_value(Value::Int(val))
+                    Operand::const_from_value_in(Value::Int(val), &self.arena)
                 }
             }
             other => unreachable!("ByteTraceIter: unknown tag {}", other),
@@ -3937,7 +3946,7 @@ mod tests {
     /// body / inputarg refs shed to `Operand::Op` / `Operand::InputArg` via
     /// the rooted drop-in (same `to_opref()`), constants shed to
     /// `Operand::Const`.
-    fn box_arg_operand(opref: OpRef) -> majit_ir::operand::Operand {
+    fn box_arg_operand(opref: OpRef, arena: &CompileArena) -> majit_ir::operand::Operand {
         use crate::history::test_support::{rooted_inputarg_operand, rooted_resop_operand};
         use majit_ir::Type;
         match opref {
@@ -3949,15 +3958,20 @@ mod tests {
             OpRef::RefOp(x) => rooted_resop_operand(Type::Ref, x),
             OpRef::VoidOp(x) => rooted_resop_operand(Type::Void, x),
             // Constants / None shed without minting Operand::Box.
-            _ => majit_ir::operand::Operand::from_opref(opref),
+            _ => majit_ir::operand::Operand::from_opref_in(opref, arena),
         }
     }
 
     /// Helper: build an Op with a specific trace position and the same
     /// typed result class RPython's `opclasses[opnum]` would instantiate.
-    fn op_at(pos: u32, opcode: majit_ir::OpCode, args: &[OpRef]) -> majit_ir::Op {
+    fn op_at(
+        pos: u32,
+        opcode: majit_ir::OpCode,
+        args: &[OpRef],
+        arena: &CompileArena,
+    ) -> majit_ir::Op {
         let op_args: Vec<majit_ir::operand::Operand> =
-            args.iter().map(|a| box_arg_operand(*a)).collect();
+            args.iter().map(|a| box_arg_operand(*a, arena)).collect();
         let op = majit_ir::Op::new(opcode, &op_args);
         op.pos().set(OpRef::op_typed(pos, opcode.result_type()));
         op
@@ -3981,17 +3995,17 @@ mod tests {
         // Phase-1 iteration over a 2-inputarg trace producing two IntAdd
         // results. Inputargs occupy positions [0, 2); the first non-void
         // result is allocated as BoxInt at position 2 (= start_fresh = num_inputargs).
+        let arena = CompileArena::new();
         let ops = vec![
-            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)]),
-            op_at(3, majit_ir::OpCode::IntAdd, &[iop(2), iarg(0)]),
-            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(iop(3))]),
+            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)], &arena),
+            op_at(3, majit_ir::OpCode::IntAdd, &[iop(2), iarg(0)], &arena),
+            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(iop(3), &arena)]),
         ];
         let inputarg_types = vec![majit_ir::Type::Int; 2];
 
         // Phase 1 / legacy layout: start_fresh = 0 → inputargs allocated
         // as InputArgInt(0..2), op results follow as BoxInt(2..).
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(
             Rc::clone(&arena),
             &ops,
@@ -4028,13 +4042,13 @@ mod tests {
     fn compile_arena_holds_iterator_minted_ops() {
         // `opencoder.py TraceIterator` `cls()` boxes stay reachable through
         // the compile arena after the walk drops.
+        let arena = CompileArena::new();
         let ops = vec![
-            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)]),
-            majit_ir::Op::new(majit_ir::OpCode::Jump, &[box_arg_operand(iop(2))]),
+            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)], &arena),
+            majit_ir::Op::new(majit_ir::OpCode::Jump, &[box_arg_operand(iop(2), &arena)]),
         ];
         let inputarg_types = vec![majit_ir::Type::Int; 2];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(
             Rc::clone(&arena),
             &ops,
@@ -4072,12 +4086,13 @@ mod tests {
 
     #[test]
     fn trace_iterator_keeps_an_already_decoded_const_operand() {
-        let constant = majit_ir::operand::Operand::const_from_value(majit_ir::Value::Int(7));
+        let arena = CompileArena::new();
+        let constant =
+            majit_ir::operand::Operand::const_from_value_in(majit_ir::Value::Int(7), &arena);
         let ops = vec![majit_ir::Op::new(
             majit_ir::OpCode::IntAdd,
             &[constant.clone(), constant.clone()],
         )];
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(Rc::clone(&arena), &ops, 0, ops.len(), None, &[], 0);
 
         let decoded = iter.next().expect("one encoded operation");
@@ -4087,22 +4102,53 @@ mod tests {
     }
 
     #[test]
+    fn trace_iterator_adopts_source_const_cells_into_its_arena() {
+        // `prepare_retrace_snapshot` walks a cut `TreeLoop` with a fresh
+        // iterator arena, then stores that arena on the returned loop.
+        // Copied `OP_CONST` cells must be adopted before the source arena
+        // drops (`opencoder.py` `TraceIterator.next` Const pass-through).
+        let src_arena = CompileArena::new();
+        let constant = majit_ir::operand::Operand::const_from_value_in(
+            majit_ir::Value::Float(1.5),
+            &src_arena,
+        );
+        let ops = vec![OpRc::new(majit_ir::Op::new(
+            majit_ir::OpCode::FloatAdd,
+            &[constant.clone(), constant.clone()],
+        ))];
+        let dst_arena = CompileArena::new();
+        let decoded = {
+            let mut iter =
+                TraceIterator::new(Rc::clone(&dst_arena), &ops, 0, ops.len(), None, &[], 0);
+            iter.next().expect("one encoded operation")
+        };
+        drop(ops);
+        drop(src_arena);
+        assert_eq!(
+            decoded.arg(0).const_value(),
+            Some(majit_ir::Value::Float(1.5))
+        );
+        assert!(decoded.arg(0).same_box(&decoded.arg(1)));
+        let _keep = dst_arena;
+    }
+
+    #[test]
     fn trace_iterator_seeds_sparse_guard_history_positions() {
         // `Trace(max_num_inputargs=3)` reserved position 1, but
         // `History.set_inputargs([box0, box2])` filtered that dead box.
         // `TraceIterator.__init__` must seed `_cache` by each surviving
         // box's recorded position, not by its compact vector index.
+        let arena = CompileArena::new();
         let ops = vec![OpRc::new(op_at(
             3,
             majit_ir::OpCode::IntAdd,
             &[iarg(0), iarg(2)],
+            &arena,
         ))];
         let inputargs = vec![
             majit_ir::InputArg::new_int(0),
             majit_ir::InputArg::new_int(2),
         ];
-
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new_with_inputargs(
             Rc::clone(&arena),
             &ops,
@@ -4131,17 +4177,17 @@ mod tests {
         // trace position. majit lacks separate identity from position, so
         // each phase passes a different `start_fresh` and the iterator
         // produces disjoint OpRefs by construction.
+        let arena = CompileArena::new();
         let ops = vec![
-            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)]),
-            op_at(3, majit_ir::OpCode::IntAdd, &[iop(2), iarg(0)]),
-            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(iop(3))]),
+            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)], &arena),
+            op_at(3, majit_ir::OpCode::IntAdd, &[iop(2), iarg(0)], &arena),
+            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(iop(3), &arena)]),
         ];
         let inputarg_types = vec![majit_ir::Type::Int; 2];
 
         // Phase 1: start_fresh = 0 reproduces the legacy positional layout
         // (inputargs at [0, num_inputargs), op results at [num_inputargs, …)).
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut p1 = TraceIterator::new(
             Rc::clone(&arena),
             &ops,
@@ -4205,10 +4251,15 @@ mod tests {
         // pass through unchanged. In majit, constant OpRefs (inline-Const
         // variants) must NOT be remapped through `_cache`.
         let const_ref = OpRef::const_int(5);
-        let ops = vec![op_at(1, majit_ir::OpCode::IntAdd, &[iarg(0), const_ref])];
+        let arena = CompileArena::new();
+        let ops = vec![op_at(
+            1,
+            majit_ir::OpCode::IntAdd,
+            &[iarg(0), const_ref],
+            &arena,
+        )];
         let inputarg_types = vec![majit_ir::Type::Int; 1];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(
             Rc::clone(&arena),
             &ops,
@@ -4233,17 +4284,17 @@ mod tests {
         // shifted phase (Phase 2 with `start_fresh` >> 0) the cache key
         // is still the raw trace position, so `_index` must stay in raw
         // trace position coordinates.
+        let arena = CompileArena::new();
         let ops = vec![
-            op_at(1, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(0)]),
-            op_at(2, majit_ir::OpCode::IntAdd, &[iop(1), iarg(0)]),
-            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(iop(2))]),
+            op_at(1, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(0)], &arena),
+            op_at(2, majit_ir::OpCode::IntAdd, &[iop(1), iarg(0)], &arena),
+            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(iop(2), &arena)]),
         ];
         // Shifted phase: start_fresh = 100 so any confusion between
         // _index (raw trace position) and _fresh (fresh OpRef counter)
         // surfaces as an out-of-bounds panic or stale cache slot.
         let inputarg_types = vec![majit_ir::Type::Int; 1];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(
             Rc::clone(&arena),
             &ops,
@@ -4260,7 +4311,7 @@ mod tests {
         // replace_last_cached(oldbox=BoxInt(101), new_box=BoxInt(999))
         // must target _cache[_index - 1] = _cache[1], where the last
         // write placed BoxInt(101).
-        iter.replace_last_cached(iop(101), box_arg_operand(iop(999)));
+        iter.replace_last_cached(iop(101), box_arg_operand(iop(999), &arena));
         assert_eq!(cache_opref(&iter, 1), Some(iop(999)));
 
         // The next op references raw pos 1 as its first arg, so the
@@ -4276,15 +4327,21 @@ mod tests {
     fn test_trace_iterator_fail_args_remapped() {
         // opencoder.py next() routes guard fail_args through the
         // same _untag/_get path as regular args.
-        let guard = op_at(2, majit_ir::OpCode::GuardTrue, &[iop(1)]);
-        guard.setfailargs(vec![box_arg_operand(iarg(0)), box_arg_operand(iop(1))].into());
+        let arena = CompileArena::new();
+        let guard = op_at(2, majit_ir::OpCode::GuardTrue, &[iop(1)], &arena);
+        guard.setfailargs(
+            vec![
+                box_arg_operand(iarg(0), &arena),
+                box_arg_operand(iop(1), &arena),
+            ]
+            .into(),
+        );
         let ops = vec![
-            op_at(1, majit_ir::OpCode::IntEq, &[iarg(0), iarg(0)]),
+            op_at(1, majit_ir::OpCode::IntEq, &[iarg(0), iarg(0)], &arena),
             guard,
         ];
         let inputarg_types = vec![majit_ir::Type::Int; 1];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(
             Rc::clone(&arena),
             &ops,
@@ -4309,11 +4366,11 @@ mod tests {
     fn test_trace_iterator_keeps_frontend_stamp() {
         // history.py FrontendOp `_resint` lives on the recorded box.
         // The structured walker must copy it onto the cls() result.
-        let add = op_at(1, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(0)]);
-        add.set_value(majit_ir::value::Value::Int(7));
+        let arena = CompileArena::new();
+        let add = op_at(1, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(0)], &arena);
+        add.set_value(majit_ir::value::Value::Int(7), &arena);
         let ops = vec![add];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(
             Rc::clone(&arena),
             &ops,
@@ -4331,10 +4388,16 @@ mod tests {
     fn test_trace_iterator_overwrites_inputarg_cache_slot_with_fresh_result() {
         // RPython next() allocates a fresh result box even when the raw trace
         // position collides with an already-seeded inputarg cache slot.
+        let arena = CompileArena::new();
         let ops = vec![
-            op_at(3, majit_ir::OpCode::GetfieldRawI, &[rarg(0)]),
-            op_at(1, majit_ir::OpCode::GetarrayitemGcR, &[iop(3), rarg(1)]),
-            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(rop(1))]),
+            op_at(3, majit_ir::OpCode::GetfieldRawI, &[rarg(0)], &arena),
+            op_at(
+                1,
+                majit_ir::OpCode::GetarrayitemGcR,
+                &[iop(3), rarg(1)],
+                &arena,
+            ),
+            majit_ir::Op::new(majit_ir::OpCode::Finish, &[box_arg_operand(rop(1), &arena)]),
         ];
         let inputarg_types = vec![
             majit_ir::Type::Ref,
@@ -4343,7 +4406,6 @@ mod tests {
             majit_ir::Type::Int,
         ];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let arena = CompileArena::new();
         let mut iter = TraceIterator::new(
             Rc::clone(&arena),
             &ops,

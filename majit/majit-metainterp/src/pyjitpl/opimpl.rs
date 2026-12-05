@@ -3864,7 +3864,7 @@ where
         // resolution wired through `MetaInterp::cls_of_box`; the
         // standalone fallback returns the raw value for tests
         // that pre-date typed exception dispatch.
-        let typeptr = self.read_typeptr_from_exception(exc_value);
+        let typeptr = self.read_typeptr_from_exception(ctx, exc_value);
         let opref = ctx.const_int(typeptr);
         self.set_int_reg(ctx, dst, Some(opref), Some(typeptr));
         TraceAction::Continue
@@ -3946,7 +3946,7 @@ where
         // resolution (`handler_goto_if_exception_mismatch` in
         // `blackhole.rs` calls `cpu.bh_issubclass`) over RPython
         // subclass ranges.
-        let exc_typeptr = self.read_typeptr_from_exception(exc_value);
+        let exc_typeptr = self.read_typeptr_from_exception(ctx, exc_value);
         if !self.issubclass_of(exc_typeptr, bounding_vtable) {
             self.frames.current_mut().code_cursor = target;
         }
@@ -8938,7 +8938,7 @@ where
         if concrete == 0 {
             return TraceAction::Abort;
         }
-        let typeptr = self.read_typeptr_from_exception(concrete);
+        let typeptr = self.read_typeptr_from_exception(ctx, concrete);
         let cls_const = ctx.const_int(typeptr);
         if !ctx.heap_cache().is_class_known(opref) {
             self.record_state_guard(
@@ -9000,7 +9000,7 @@ where
         // — that is what justifies the unconditional
         // `class_of_last_exc_is_const = true` below.
         if !ctx.heap_cache().is_class_known(opref) {
-            let typeptr = self.read_typeptr_from_exception(concrete);
+            let typeptr = self.read_typeptr_from_exception(ctx, concrete);
             let cls_const = ctx.const_int(typeptr);
             // pyjitpl.py generate_guard(..., resumepc=orgpc):
             // GUARD_CLASS belongs to the regular-opimpl family, so

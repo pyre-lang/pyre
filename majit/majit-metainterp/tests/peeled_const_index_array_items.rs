@@ -4,7 +4,9 @@
 
 use majit_ir::descr::{make_array_descr_full, make_field_descr_with_parent, make_size_descr_full};
 use majit_ir::operand::Operand;
-use majit_ir::{ArrayFlag, ConstMap, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{
+    ArrayFlag, CompileArena, ConstMap, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value,
+};
 use majit_metainterp::optimizeopt::unroll::UnrollOptimizer;
 
 fn positioned(opcode: OpCode, args: &[Operand], raw: u32) -> OpRc {
@@ -30,6 +32,7 @@ fn optimize_sum_of_three_items(array_is_a_field: bool) -> Vec<OpRc> {
     index.set_value(Value::Int(0));
     obj.set_value(Value::Ref(GcRef(0x1000)));
 
+    let arena = CompileArena::new();
     let acc_arg = Operand::from_bound_inputarg(&acc);
     let index_arg = Operand::from_bound_inputarg(&index);
     let obj_arg = Operand::from_bound_inputarg(&obj);
@@ -65,7 +68,10 @@ fn optimize_sum_of_three_items(array_is_a_field: bool) -> Vec<OpRc> {
         .map(|i| {
             with_descr(
                 OpCode::GetarrayitemGcF,
-                &[array.clone(), Operand::const_from_value(Value::Int(i))],
+                &[
+                    array.clone(),
+                    Operand::const_from_value_in(Value::Int(i), &arena),
+                ],
                 4 + i as u32,
                 &float_array_descr,
             )
@@ -86,7 +92,7 @@ fn optimize_sum_of_three_items(array_is_a_field: bool) -> Vec<OpRc> {
         OpCode::IntLt,
         &[
             index_arg.clone(),
-            Operand::const_from_value(Value::Int(100)),
+            Operand::const_from_value_in(Value::Int(100), &arena),
         ],
         10,
     );
@@ -96,7 +102,10 @@ fn optimize_sum_of_three_items(array_is_a_field: bool) -> Vec<OpRc> {
     ops.push(in_range);
     let next_index = positioned(
         OpCode::IntAdd,
-        &[index_arg, Operand::const_from_value(Value::Int(1))],
+        &[
+            index_arg,
+            Operand::const_from_value_in(Value::Int(1), &arena),
+        ],
         12,
     );
     ops.push(next_index.clone());

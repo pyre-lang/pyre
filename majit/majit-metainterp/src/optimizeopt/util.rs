@@ -180,22 +180,25 @@ fn hash_arg<H: Hasher>(arg: &Operand, state: &mut H) {
 #[cfg(test)]
 mod tests {
     use super::{args_eq, args_hash};
+    use majit_ir::CompileArena;
     use majit_ir::OpRef;
     use majit_ir::operand::Operand;
     use majit_ir::value::Const;
 
     #[test]
     fn args_eq_uses_same_box_const_value_semantics() {
-        let a = Some(Operand::const_(Const::Int(5)));
-        let b = Some(Operand::const_(Const::Int(5)));
+        let arena = CompileArena::new();
+        let a = Some(Operand::const_in(Const::Int(5), &arena));
+        let b = Some(Operand::const_in(Const::Int(5), &arena));
         assert!(args_eq(std::slice::from_ref(&a), std::slice::from_ref(&b)));
         assert_eq!(args_hash(&[a]), args_hash(&[b]));
     }
 
     #[test]
     fn args_eq_distinguishes_non_const_box_identity() {
-        let a = Some(Operand::bound_from_opref(OpRef::int_op(0)));
-        let b = Some(Operand::bound_from_opref(OpRef::int_op(0)));
+        let arena = CompileArena::new();
+        let a = Some(Operand::bound_from_opref_in(OpRef::int_op(0), &arena));
+        let b = Some(Operand::bound_from_opref_in(OpRef::int_op(0), &arena));
         assert!(!args_eq(&[a], &[b]));
     }
 

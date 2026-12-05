@@ -32,8 +32,9 @@ pub fn install_const_ptr_table_walker() {
 /// 4. Stack maps for compiled code
 ///
 /// Reference: rpython/memory/gc/incminimark.py, rpython/jit/backend/llsupport/gc.py
-use majit_ir::{GcRef, OpRc};
+use majit_ir::{CompileArena, GcRef, OpRc};
 pub use nursery_clock::{HostNurseryClock, charge_translated_nursery, synthetic_ticks};
+use std::rc::Rc;
 pub use trace::{
     ClassTypeLayout, CustomDataLayout, TypeEntry, TypeEntryTail, TypeInfo, TypeInfoLayout,
     VarSizeTypeInfoLayout,
@@ -2397,15 +2398,19 @@ pub trait GcRewriter: Send {
     /// Input and output stay `OpRc` so the rewriter can hand the same
     /// objects `rewrite.py GcRewriterAssembler.rewrite` appends to
     /// `self.newops` — no `Op` clone at the backend boundary.
-    fn rewrite_for_gc(&self, ops: &[OpRc]) -> Vec<OpRc>;
+    fn rewrite_for_gc(&self, ops: &[OpRc], arena: &Rc<CompileArena>) -> Vec<OpRc>;
     /// Rewrite and collect the gc_table gcrefs. The gcrefs list is the
     /// per-loop reference-constant list collected by `remove_constptr`
     /// (`GcRewriterAssembler.rewrite`'s `gcrefs_output_list`); the backend
     /// builds a `GcTable` from it and bakes its base address into the
     /// `LoadFromGcTable` loads. Scalar constants travel as `ConstInt`
     /// operands (`rewrite.py` `isinstance(arg, ConstInt)` → `getint()`).
-    fn rewrite_for_gc_with_constants(&self, ops: &[OpRc]) -> (Vec<OpRc>, Vec<GcRef>) {
-        (self.rewrite_for_gc(ops), Vec::new())
+    fn rewrite_for_gc_with_constants(
+        &self,
+        ops: &[OpRc],
+        arena: &Rc<CompileArena>,
+    ) -> (Vec<OpRc>, Vec<GcRef>) {
+        (self.rewrite_for_gc(ops, arena), Vec::new())
     }
 
     /// `GcRewriterAssembler.rewrite` once per segment (`assemble_bridge`).
@@ -2414,8 +2419,9 @@ pub trait GcRewriter: Send {
     fn rewrite_for_gc_segments(
         &self,
         segments: &[&[OpRc]],
+        arena: &Rc<CompileArena>,
     ) -> Option<(Vec<Vec<OpRc>>, Vec<GcRef>)> {
-        let _ = segments;
+        let _ = (segments, arena);
         None
     }
 }

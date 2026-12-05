@@ -115,7 +115,8 @@ mod tests {
     use majit_ir::forwarding::bound_operand_from_opref;
     use majit_ir::operand::Operand;
     use majit_ir::{
-        GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value, make_array_descr_signed,
+        CompileArena, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value,
+        make_array_descr_signed,
     };
 
     use crate::regalloc::rebind_trace_arg_boxes;
@@ -133,10 +134,11 @@ mod tests {
     fn malloc_nursery_result_does_not_grow_frame_depth() {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
 
         let malloc = OpRc::new(Op::new(
             OpCode::CallMallocNursery,
-            &[Operand::from_opref(OpRef::const_int(32))],
+            &[Operand::from_opref_in(OpRef::const_int(32), &arena)],
         ));
         malloc.pos().set(OpRef::ref_op(0));
 
@@ -168,16 +170,17 @@ mod tests {
     fn compile_eval_breaker_poll_trace(
         trace_id: u64,
         word_addr: usize,
-    ) -> (DynasmBackend, JitCellToken) {
+    ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
+        let arena = CompileArena::new();
 
         let word = OpRc::new(Op::with_descr(
             OpCode::RawLoadI,
             &[
-                Operand::from_opref(OpRef::const_int(word_addr as i64)),
-                Operand::from_opref(OpRef::const_int(0)),
+                Operand::from_opref_in(OpRef::const_int(word_addr as i64), &arena),
+                Operand::from_opref_in(OpRef::const_int(0), &arena),
             ],
             make_array_descr_signed(0, 8, Type::Int, true),
         ));
@@ -198,7 +201,7 @@ mod tests {
         backend
             .compile_loop(&[], &rebind_ops_2, &token)
             .expect("compile eval-breaker poll IR");
-        (backend, token)
+        (backend, token, arena)
     }
 
     #[test]
@@ -206,7 +209,7 @@ mod tests {
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
-        let (backend, token) = compile_eval_breaker_poll_trace(518, word_addr);
+        let (backend, token, _arena) = compile_eval_breaker_poll_trace(518, word_addr);
         let frame = backend.execute_token(&token, &[]);
         assert!(backend.get_latest_descr(&frame).is_finish());
 
@@ -215,7 +218,7 @@ mod tests {
         assert!(!backend.get_latest_descr(&frame).is_finish());
         test_word.fetch_and(!majit_ir::eval_breaker_word::EB_STW, Ordering::Relaxed);
 
-        let (backend_after_clear, token_after_clear) =
+        let (backend_after_clear, token_after_clear, _arena_after_clear) =
             compile_eval_breaker_poll_trace(519, word_addr);
         let frame = backend_after_clear.execute_token(&token_after_clear, &[]);
         assert!(backend_after_clear.get_latest_descr(&frame).is_finish());
@@ -230,9 +233,9 @@ mod tests {
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
-        let (backend_a, token_a) = compile_eval_breaker_poll_trace(520, word_addr);
+        let (backend_a, token_a, _arena_a) = compile_eval_breaker_poll_trace(520, word_addr);
         test_word.fetch_or(majit_ir::eval_breaker_word::EB_ASYNC, Ordering::Relaxed);
-        let (backend_b, token_b) = compile_eval_breaker_poll_trace(521, word_addr);
+        let (backend_b, token_b, _arena_b) = compile_eval_breaker_poll_trace(521, word_addr);
 
         let frame_a = backend_a.execute_token(&token_a, &[]);
         assert!(!backend_a.get_latest_descr(&frame_a).is_finish());
@@ -247,12 +250,13 @@ mod tests {
     fn float_constant_loads_from_literal_pool() {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_float_rc(0)];
         let add = OpRc::new(Op::new(
             OpCode::FloatAdd,
             &[
-                majit_ir::forwarding::bound_operand_from_opref(OpRef::input_arg_float(0)),
-                Operand::from_opref(OpRef::const_float(1.5)),
+                majit_ir::forwarding::bound_operand_from_opref(OpRef::input_arg_float(0), &arena),
+                Operand::from_opref_in(OpRef::const_float(1.5), &arena),
             ],
         ));
         add.pos().set(OpRef::float_op(1));
@@ -358,14 +362,19 @@ mod tests {
         );
         effect.can_collect = false;
 
+        let arena = CompileArena::new();
         let mut args = Vec::with_capacity(10);
-        args.push(Operand::from_opref(OpRef::const_int(
-            ninth as *const () as i64,
-        )));
+        args.push(Operand::from_opref_in(
+            OpRef::const_int(ninth as *const () as i64),
+            &arena,
+        ));
         for i in 0..8 {
-            args.push(Operand::from_opref(OpRef::const_float((i as f64) + 10.0)));
+            args.push(Operand::from_opref_in(
+                OpRef::const_float((i as f64) + 10.0),
+                &arena,
+            ));
         }
-        args.push(Operand::from_opref(OpRef::const_float(1.5)));
+        args.push(Operand::from_opref_in(OpRef::const_float(1.5), &arena));
 
         let call = OpRc::new(Op::new(OpCode::CallF, &args));
         call.pos().set(OpRef::float_op(0));
@@ -404,14 +413,15 @@ mod tests {
         let mut buf = [0u8; 8];
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_ref_rc(0)];
         let store = OpRc::new(Op::new(
             OpCode::GcStore,
             &[
                 Operand::from_bound_inputarg(&inputargs[0]),
-                Operand::from_opref(OpRef::const_int(0)),
-                Operand::from_opref(OpRef::const_float(1.5)),
-                Operand::from_opref(OpRef::const_int(8)),
+                Operand::from_opref_in(OpRef::const_int(0), &arena),
+                Operand::from_opref_in(OpRef::const_float(1.5), &arena),
+                Operand::from_opref_in(OpRef::const_int(8), &arena),
             ],
         ));
         store.pos().set(OpRef::void_op(1));
@@ -444,14 +454,15 @@ mod tests {
     fn guard_fail_arg_float_box() {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
         let same = OpRc::new(Op::new(
             OpCode::SameAsF,
-            &[Operand::from_opref(OpRef::const_float(1.5))],
+            &[Operand::from_opref_in(OpRef::const_float(1.5), &arena)],
         ));
         same.pos().set(OpRef::float_op(0));
         let armed = OpRc::new(Op::new(
             OpCode::IntIsTrue,
-            &[Operand::from_opref(OpRef::const_int(0))],
+            &[Operand::from_opref_in(OpRef::const_int(0), &arena)],
         ));
         armed.pos().set(OpRef::int_op(1));
         let guard = Op::new(OpCode::GuardTrue, &[Operand::from_bound_op(&armed)]);
@@ -505,21 +516,22 @@ mod tests {
     fn run_cond_call_gc_wb_array(trace_id: u64, obj: GcRef, index: i64, index_in_register: bool) {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
 
         let mut inputargs = vec![InputArg::new_ref_rc(0)];
         let mut values = vec![Value::Ref(obj)];
         let index_operand = if index_in_register {
             inputargs.push(InputArg::new_int_rc(1));
             values.push(Value::Int(index));
-            bound_operand_from_opref(OpRef::input_arg_int(1))
+            bound_operand_from_opref(OpRef::input_arg_int(1), &arena)
         } else {
-            bound_operand_from_opref(OpRef::const_int(index))
+            bound_operand_from_opref(OpRef::const_int(index), &arena)
         };
 
         let barrier = Op::new(
             OpCode::CondCallGcWbArray,
             &[
-                bound_operand_from_opref(OpRef::input_arg_ref(0)),
+                bound_operand_from_opref(OpRef::input_arg_ref(0), &arena),
                 index_operand,
             ],
         );

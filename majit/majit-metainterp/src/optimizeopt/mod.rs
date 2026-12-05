@@ -274,14 +274,6 @@ pub(crate) fn walk_live_op(op: &Op, visitor: &mut dyn FnMut(&mut GcRef)) {
             }
         })
     };
-    // A folded const can sit on `_forwarded` before emit copies it into an arg.
-    // `ForwardedSlot::borrow` copies the packed word; `walk_const_ptr_refs`
-    // still traces the `SmallWide` index.
-    op.forwarded().borrow().walk_const_ptr_refs(visitor);
-    if let Some(Value::Ref(mut gcref)) = op.get_value() {
-        visitor(&mut gcref);
-        op.set_value(Value::Ref(gcref));
-    }
     // recorder.rs `walk_const_ptr_refs` walks each slot's QuasiImmutDescr
     // (`quasiimmut.py self.struct` / `constantfieldbox`). After
     // `compile_tracing` is taken, this published-op walk is that holder.
@@ -304,11 +296,7 @@ fn walk_live_inputarg_operand(arg: &Operand, visitor: &mut dyn FnMut(&mut GcRef)
     let Some(ia) = arg.bound_inputarg() else {
         return;
     };
-    ia.forwarded.borrow().walk_const_ptr_refs(visitor);
-    if let Some(Value::Ref(mut gcref)) = ia.get_value() {
-        visitor(&mut gcref);
-        ia.set_value(Value::Ref(gcref));
-    }
+    ia.walk_const_ptr_refs_mut(visitor);
 }
 
 #[cfg(test)]
@@ -365,7 +353,8 @@ mod walk_live_op_quasiimmut_tests {
             std::sync::Arc::new(Handle),
             None,
         )) as DescrRef;
-        let obj = Operand::bound_from_opref(OpRef::input_arg_typed(0, Type::Ref));
+        let arena = CompileArena::new();
+        let obj = Operand::bound_from_opref_in(OpRef::input_arg_typed(0, Type::Ref), &arena);
         let op = OpRc::new(Op::with_descr(
             OpCode::QuasiimmutField,
             &[obj],
@@ -386,9 +375,8 @@ mod walk_live_op_quasiimmut_tests {
     fn published_context_walks_imported_label_boxes() {
         let old = GcRef(0x4100);
         let new = GcRef(0x5100);
-        let label = Operand::const_from_value(Value::Ref(old));
-
         let mut ctx = OptContext::new(0);
+        let label = Operand::const_from_value_in(Value::Ref(old), &ctx.arena);
         ctx.imported_label_args = Some(vec![label.clone()]);
 
         let mut roots = CompileLiveOpRoots::default();
@@ -406,10 +394,9 @@ mod walk_live_op_quasiimmut_tests {
     fn published_context_walks_preview_short_inputarg_boxes() {
         let old = GcRef(0x4100);
         let new = GcRef(0x5100);
-        let short_box = Operand::const_from_value(Value::Ref(old));
-        let virtual_box = Operand::const_from_value(Value::Ref(old));
-
         let mut ctx = OptContext::new(0);
+        let short_box = Operand::const_from_value_in(Value::Ref(old), &ctx.arena);
+        let virtual_box = Operand::const_from_value_in(Value::Ref(old), &ctx.arena);
         ctx.preview_short_state = Some(PreviewShortState {
             short_inputargs: vec![short_box.clone()],
             short_inputarg_refs: Vec::new(),
@@ -440,8 +427,9 @@ mod walk_live_op_quasiimmut_tests {
         let new_input = GcRef(0x5100);
         let old_used = GcRef(0x4200);
         let new_used = GcRef(0x5200);
-        let short_input = Operand::const_from_value(Value::Ref(old_input));
-        let used_box = Operand::const_from_value(Value::Ref(old_used));
+        let mut ctx = OptContext::new(0);
+        let short_input = Operand::const_from_value_in(Value::Ref(old_input), &ctx.arena);
+        let used_box = Operand::const_from_value_in(Value::Ref(old_used), &ctx.arena);
 
         let mut builder = crate::optimizeopt::shortpreamble::ShortPreambleBuilder::new(
             std::slice::from_ref(&short_input),
@@ -458,7 +446,6 @@ mod walk_live_op_quasiimmut_tests {
         };
         builder.add_preamble_op_from_pop(&pop, used_box.clone());
 
-        let mut ctx = OptContext::new(0);
         ctx.imported_short_preamble_builder = Some(builder);
 
         let mut roots = CompileLiveOpRoots::default();
@@ -484,9 +471,10 @@ mod walk_live_op_quasiimmut_tests {
         let old_same = GcRef(0x4300);
         let new_same = GcRef(0x5300);
 
-        let op_box = Operand::const_from_value(Value::Ref(old_op));
-        let preamble_arg = Operand::const_from_value(Value::Ref(old_preamble));
-        let same_as_source = Operand::const_from_value(Value::Ref(old_same));
+        let mut ctx = OptContext::new(0);
+        let op_box = Operand::const_from_value_in(Value::Ref(old_op), &ctx.arena);
+        let preamble_arg = Operand::const_from_value_in(Value::Ref(old_preamble), &ctx.arena);
+        let same_as_source = Operand::const_from_value_in(Value::Ref(old_same), &ctx.arena);
         let replay_op = Op::new(OpCode::GetfieldGcR, std::slice::from_ref(&preamble_arg));
         replay_op.pos().set(OpRef::ref_op(14));
         let pop = crate::optimizeopt::info::PreambleOp {
@@ -495,8 +483,6 @@ mod walk_live_op_quasiimmut_tests {
             preamble_op: OpRc::new(replay_op),
             same_as_source: Some(same_as_source.clone()),
         };
-
-        let mut ctx = OptContext::new(0);
         ctx.imported_loop_invariant_results.push((0xCAFE, pop));
 
         let mut roots = CompileLiveOpRoots::default();
@@ -540,16 +526,16 @@ mod walk_live_op_quasiimmut_tests {
         let old_cache = GcRef(0x4600);
         let new_cache = GcRef(0x5600);
 
-        let arg = Operand::const_from_value(Value::Ref(old_arg));
-        let result = Operand::const_from_value(Value::Ref(old_result));
-        let op_box = Operand::const_from_value(Value::Ref(old_op));
-        let preamble_arg = Operand::const_from_value(Value::Ref(old_preamble));
-        let same_as_source = Operand::const_from_value(Value::Ref(old_same));
-        let cache_arg = Operand::const_from_value(Value::Ref(old_cache));
+        let mut ctx = OptContext::new(0);
+        let arg = Operand::const_from_value_in(Value::Ref(old_arg), &ctx.arena);
+        let result = Operand::const_from_value_in(Value::Ref(old_result), &ctx.arena);
+        let op_box = Operand::const_from_value_in(Value::Ref(old_op), &ctx.arena);
+        let preamble_arg = Operand::const_from_value_in(Value::Ref(old_preamble), &ctx.arena);
+        let same_as_source = Operand::const_from_value_in(Value::Ref(old_same), &ctx.arena);
+        let cache_arg = Operand::const_from_value_in(Value::Ref(old_cache), &ctx.arena);
         let replay_op = Op::new(OpCode::GetfieldGcR, std::slice::from_ref(&preamble_arg));
         replay_op.pos().set(OpRef::ref_op(14));
 
-        let mut ctx = OptContext::new(0);
         ctx.imported_short_pure_ops.push(ImportedShortPureOp {
             opcode: OpCode::GetfieldGcR,
             descr: None,
@@ -637,8 +623,8 @@ mod walk_live_op_quasiimmut_tests {
     fn test_context_walks_emitted_op_arg_constptr() {
         let old = GcRef(0x4100);
         let new = GcRef(0x5100);
-        let arg = Operand::const_from_value(Value::Ref(old));
         let mut ctx = OptContext::new(8);
+        let arg = Operand::const_from_value_in(Value::Ref(old), &ctx.arena);
         ctx.emit(Op::new(OpCode::SameAsR, std::slice::from_ref(&arg)));
 
         let mut roots = CompileLiveOpRoots::default();
@@ -654,6 +640,179 @@ mod walk_live_op_quasiimmut_tests {
             ctx.new_operations[0].arg(0).const_value(),
             Some(Value::Ref(new))
         );
+    }
+
+    /// Stamp a nursery object on an arena-owned `Op`, publish it through
+    /// `CompileLiveOpRoots`, and assert a moving minor rewrites `get_value`
+    /// while the stored `const_ptr_table` index stays the same
+    /// (`resoperation.py` `RefOp._resref`).
+    #[test]
+    fn wide_ref_stamp_survives_moving_gc() {
+        use majit_gc::TypeInfo;
+        use majit_gc::collector::{GcConfig, MiniMarkGC};
+        use majit_gc::shadow_stack::{
+            MutatorExtraAreaGuard, mutator_is_registered, register_mutator, unregister_mutator,
+        };
+
+        struct UnregisterOnDrop(bool);
+        impl Drop for UnregisterOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    unregister_mutator();
+                }
+            }
+        }
+
+        unsafe fn walk_compile_live_ops(data: *const (), visitor: &mut dyn FnMut(&mut GcRef)) {
+            // SAFETY: `data` is the `CompileLiveOpRoots` that outlives the
+            // extra-area guard; collection walks it on this thread.
+            let roots = unsafe { &*(data as *const CompileLiveOpRoots) };
+            roots.walk(visitor);
+        }
+
+        let registered_here = !mutator_is_registered();
+        if registered_here {
+            register_mutator();
+        }
+        let _unregister = UnregisterOnDrop(registered_here);
+
+        let mut gc = MiniMarkGC::with_config(GcConfig {
+            nursery_size: 65536,
+            large_object_threshold: 1024,
+            ..GcConfig::default()
+        });
+        let type_id = gc.register_type(TypeInfo::simple(16));
+        let obj = gc.alloc_with_type(type_id, 16);
+        // SAFETY: `alloc_with_type` returned a 16-byte nursery payload.
+        unsafe {
+            *(obj.0 as *mut u64) = 0xA11C_E7A7;
+        }
+
+        let arena = CompileArena::new();
+        let op = OpRc::new(Op::new(OpCode::SameAsR, &[]));
+        op.set_value(Value::Ref(obj), &arena);
+        let index = majit_ir::const_ptr_table::intern(obj);
+        assert_eq!(op.get_value(), Some(Value::Ref(obj)));
+
+        let ops = vec![op];
+        let mut roots = CompileLiveOpRoots::default();
+        let _published = roots.publish_vec(&ops);
+        // SAFETY: `roots` outlives this guard; the walker only reads it
+        // during `do_collect_nursery` on this thread.
+        let _area = unsafe {
+            MutatorExtraAreaGuard::new(
+                walk_compile_live_ops,
+                &roots as *const CompileLiveOpRoots as *const (),
+                "wide_ref_stamp_survives_moving_gc",
+            )
+        };
+
+        gc.do_collect_nursery();
+
+        let Some(Value::Ref(moved)) = ops[0].get_value() else {
+            panic!("stamp stays a Ref after the minor");
+        };
+        assert_ne!(moved, obj, "minor forwards the stamped nursery object");
+        // SAFETY: `moved` is the forwarded payload of `obj`.
+        assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xA11C_E7A7);
+        assert_eq!(
+            majit_ir::const_ptr_table::resolve(index),
+            moved,
+            "stored const_ptr_table index is unchanged"
+        );
+    }
+
+    /// A bound op forwards to a young Ref constant, is published through
+    /// `CompileLiveOpRoots`, and a moving minor rewrites the Const identity
+    /// (`resoperation.py` `AbstractResOpOrInputArg.set_forwarded`).
+    #[test]
+    fn forwarded_wide_ref_const_survives_moving_gc() {
+        use majit_gc::TypeInfo;
+        use majit_gc::collector::{GcConfig, MiniMarkGC};
+        use majit_gc::shadow_stack::{
+            MutatorExtraAreaGuard, mutator_is_registered, register_mutator, unregister_mutator,
+        };
+        use majit_ir::forwarding::ForwardingHost;
+
+        struct UnregisterOnDrop(bool);
+        impl Drop for UnregisterOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    unregister_mutator();
+                }
+            }
+        }
+
+        // SAFETY: `data` is the `CompileLiveOpRoots` that outlives the
+        // extra-area guard; collection walks it on this thread.
+        unsafe fn walk_compile_live_ops(data: *const (), visitor: &mut dyn FnMut(&mut GcRef)) {
+            // SAFETY: see the function safety comment.
+            let roots = unsafe { &*(data as *const CompileLiveOpRoots) };
+            roots.walk(visitor);
+        }
+
+        let registered_here = !mutator_is_registered();
+        if registered_here {
+            register_mutator();
+        }
+        let _unregister = UnregisterOnDrop(registered_here);
+
+        let mut gc = MiniMarkGC::with_config(GcConfig {
+            nursery_size: 65536,
+            large_object_threshold: 1024,
+            ..GcConfig::default()
+        });
+        let type_id = gc.register_type(TypeInfo::simple(16));
+        let obj = gc.alloc_with_type(type_id, 16);
+        // SAFETY: `alloc_with_type` returned a 16-byte nursery payload.
+        unsafe {
+            *(obj.0 as *mut u64) = 0xA11C_E7A7;
+        }
+
+        let arena = CompileArena::new();
+        let op = OpRc::new(Op::new(OpCode::SameAsR, &[]));
+        op.set_forwarded_const(majit_ir::Const::from_gcref(obj), &arena);
+        let index = majit_ir::const_ptr_table::intern(obj);
+        let host = Operand::from_bound_op(&op);
+        assert_eq!(
+            host.get_box_replacement(false).const_value(),
+            Some(Value::Ref(obj))
+        );
+
+        let ops = vec![op];
+        let mut roots = CompileLiveOpRoots::default();
+        let _published = roots.publish_vec(&ops);
+        // SAFETY: `roots` outlives this guard; the walker only reads it
+        // during `do_collect_nursery` on this thread.
+        let _area = unsafe {
+            MutatorExtraAreaGuard::new(
+                walk_compile_live_ops,
+                &roots as *const CompileLiveOpRoots as *const (),
+                "forwarded_wide_ref_const_survives_moving_gc",
+            )
+        };
+
+        gc.do_collect_nursery();
+
+        let first = Operand::from_bound_op(&ops[0]).get_box_replacement(false);
+        let second = Operand::from_bound_op(&ops[0]).get_box_replacement(false);
+        assert_eq!(
+            first, second,
+            "get_box_replacement reuses the same Const identity"
+        );
+        assert!(first.is_constant());
+        let Some(Value::Ref(moved)) = first.const_value() else {
+            panic!("forwarded const stays a Ref after the minor");
+        };
+        assert_ne!(moved, obj, "minor forwards the nursery ConstPtr");
+        // SAFETY: `moved` is the forwarded payload of `obj`.
+        assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xA11C_E7A7);
+        assert_eq!(
+            majit_ir::const_ptr_table::resolve(index),
+            moved,
+            "stored const_ptr_table index is unchanged"
+        );
+        assert_eq!(second.const_value(), Some(Value::Ref(moved)));
     }
 }
 
@@ -3188,7 +3347,7 @@ impl OptContext {
             .getptrinfo(&resolved_box)
             .and_then(|info| info.get_known_str_length(self, mode));
         if let Some(len) = known_len {
-            let len_box = Operand::const_(majit_ir::Const::Int(len));
+            let len_box = Operand::const_in(majit_ir::Const::Int(len), &self.arena);
             self.set_str_lgtop(&resolved_box, len_box.clone());
             return len_box;
         }
@@ -4273,7 +4432,7 @@ impl OptContext {
                 !matches!(value, Value::Void),
                 "emit_const_guard: ConstVoid not allowed"
             );
-            let c = Operand::const_from_value(*value);
+            let c = Operand::const_from_value_in(*value, &arena);
             let rc = majit_ir::OpRc::new_in(&arena, Op::new(OpCode::GuardValue, &[arg.clone(), c]));
             arena.adopt_op(&rc);
             guards.push(rc);
@@ -4375,8 +4534,7 @@ impl OptContext {
         let result = match &fwd {
             majit_ir::forwarding::Forwarded::Info(info) => Some(info.clone()),
             majit_ir::forwarding::Forwarded::Const(_)
-            | majit_ir::forwarding::Forwarded::SmallConst(_)
-            | majit_ir::forwarding::Forwarded::SmallWide(_) => {
+            | majit_ir::forwarding::Forwarded::SmallConst(_) => {
                 // optimizer.py `getinfo` parity for the Const
                 // terminal — Refs surface as `ConstPtrInfo`, Floats as
                 // `FloatConstInfo`, Ints as `IntBound::from_constant`.
@@ -4868,7 +5026,7 @@ impl OptContext {
 
     /// `pure_from_args(ARRAYLEN_GC, [op], ConstInt(len))`.
     pub fn pure_from_args_arraylen(&mut self, array: Operand, length: i64) {
-        let len = Operand::const_from_value(Value::Int(length));
+        let len = Operand::const_from_value_in(Value::Int(length), &self.arena);
         self.register_pure_from_args1(OpCode::ArraylenGc, &array, &len);
     }
 
@@ -5001,13 +5159,10 @@ impl OptContext {
             ) => Some(opinfo.clone()),
             _ => None,
         };
-        // `optimizer.py Optimizer.make_equal_to`: `newop` is the box the
-        // writer minted. An unbound operand here is a writer bug.
+        // `optimizer.py Optimizer.make_equal_to`: `op.set_forwarded(newop)`
+        // keeps `newop`'s Const identity.
         if newop.is_constant() {
-            let value = newop
-                .const_value()
-                .expect("is_constant() implies const_value() Some");
-            op.set_forwarded_const(majit_ir::Const::from_value(value));
+            op.set_forwarded_const_operand(newop, &self.arena);
         } else if let Some(target_op) = newop.bound_op() {
             // Op-target chain step: route through Forwarded::Op(Rc<Op>)
             // so the chain refers to the canonical Rc<Op> (PyPy
@@ -5491,7 +5646,7 @@ impl OptContext {
             // `Forwarded::None` so an earlier pass's PtrInfo / IntBound /
             // Box(Const) forwarding is never clobbered.
             if matches!(box_.get_forwarded(), majit_ir::forwarding::Forwarded::None) {
-                box_.set_forwarded_const(majit_ir::Const::from_value(value));
+                box_.set_forwarded_const(majit_ir::Const::from_value(value), &self.arena);
             }
         }
     }
@@ -5736,7 +5891,7 @@ impl OptContext {
         if matches!(value, Value::Void) {
             panic!("make_constant: Value::Void has no ConstVoid upstream (history.py:220/261/307)");
         }
-        op.set_forwarded_const(value.to_const());
+        op.set_forwarded_const(value.to_const(), &self.arena);
     }
 
     /// info.py (AbstractStructPtrInfo) + info.py (ArrayPtrInfo)
@@ -6223,6 +6378,7 @@ impl OptContext {
     pub(crate) fn force_box_inline(&mut self, op: &Operand) -> Operand {
         // optimizer.py: op = get_box_replacement(op)
         if op.is_constant() {
+            self.arena.adopt_operand(op);
             return op.clone();
         }
         let resolved_box = self.resolve_operand_operand(op);
@@ -6233,6 +6389,7 @@ impl OptContext {
         // const-resolved results — otherwise the Const reaches `used_boxes`
         // and the carried label slot trips `OpRef::raw()` in unroll.rs.
         if resolved_box.is_constant() {
+            self.arena.adopt_operand(&resolved_box);
             return resolved_box;
         }
         let tracked = self
@@ -6257,7 +6414,7 @@ impl OptContext {
             && let Some(bound) = self.peek_intbound_box(&resolved_box)
             && bound.is_constant()
         {
-            return Operand::const_(majit_ir::Const::Int(bound.get_constant_int()));
+            return Operand::const_in(majit_ir::Const::Int(bound.get_constant_int()), &self.arena);
         }
         // optimizer.py force_box reads the live info. Only the recursive
         // materialization path needs an owned snapshot across &mut self.
@@ -7488,7 +7645,6 @@ impl OptContext {
                 // walker into a fresh operand whose own slot is None.
                 Forwarded::Const(_)
                 | Forwarded::SmallConst(_)
-                | Forwarded::SmallWide(_)
                 | Forwarded::Op(_)
                 | Forwarded::InputArg(_) => {
                     unreachable!(
@@ -7652,7 +7808,6 @@ impl OptContext {
                 // walker into a fresh operand whose own slot is None.
                 Forwarded::Const(_)
                 | Forwarded::SmallConst(_)
-                | Forwarded::SmallWide(_)
                 | Forwarded::Op(_)
                 | Forwarded::InputArg(_) => {
                     unreachable!(
@@ -7787,11 +7942,14 @@ impl OptContext {
         match fd.field_type() {
             Type::Ref => {
                 let val = unsafe { (ptr as *const usize).read_unaligned() };
-                Some(Operand::const_from_value(Value::Ref(majit_ir::GcRef(val))))
+                Some(Operand::const_from_value_in(
+                    Value::Ref(majit_ir::GcRef(val)),
+                    &self.arena,
+                ))
             }
             Type::Float => {
                 let val = unsafe { (ptr as *const f64).read_unaligned() };
-                Some(Operand::const_from_value(Value::Float(val)))
+                Some(Operand::const_from_value_in(Value::Float(val), &self.arena))
             }
             Type::Int => {
                 let size = fd.field_size();
@@ -7807,7 +7965,7 @@ impl OptContext {
                         _ => (ptr as *const i64).read_unaligned(),
                     }
                 };
-                Some(Operand::const_from_value(Value::Int(val)))
+                Some(Operand::const_from_value_in(Value::Int(val), &self.arena))
             }
             _ => None,
         }
@@ -7906,9 +8064,9 @@ impl OptContext {
     /// unobserved or void slot.
     fn const_from_runtime_value(&self, field: &Operand) -> Option<Operand> {
         match self.runtime_value_of(field)? {
-            Value::Int(v) => Some(Operand::const_from_value(Value::Int(v))),
-            Value::Float(v) => Some(Operand::const_from_value(Value::Float(v))),
-            Value::Ref(v) => Some(Operand::const_from_value(Value::Ref(v))),
+            Value::Int(v) => Some(Operand::const_from_value_in(Value::Int(v), &self.arena)),
+            Value::Float(v) => Some(Operand::const_from_value_in(Value::Float(v), &self.arena)),
+            Value::Ref(v) => Some(Operand::const_from_value_in(Value::Ref(v), &self.arena)),
             Value::Void => None,
         }
     }
@@ -7957,11 +8115,14 @@ impl OptContext {
         match ad.item_type() {
             Type::Ref => {
                 let val = unsafe { (ptr as *const usize).read_unaligned() };
-                Some(Operand::const_from_value(Value::Ref(majit_ir::GcRef(val))))
+                Some(Operand::const_from_value_in(
+                    Value::Ref(majit_ir::GcRef(val)),
+                    &self.arena,
+                ))
             }
             Type::Float => {
                 let val = unsafe { (ptr as *const f64).read_unaligned() };
-                Some(Operand::const_from_value(Value::Float(val)))
+                Some(Operand::const_from_value_in(Value::Float(val), &self.arena))
             }
             Type::Int => {
                 let size = itemsize as usize;
@@ -7977,7 +8138,7 @@ impl OptContext {
                         _ => (ptr as *const i64).read_unaligned(),
                     }
                 };
-                Some(Operand::const_from_value(Value::Int(val)))
+                Some(Operand::const_from_value_in(Value::Int(val), &self.arena))
             }
             _ => None,
         }
@@ -8030,11 +8191,14 @@ impl OptContext {
         match fd.field_type() {
             Type::Ref => {
                 let val = unsafe { (ptr as *const usize).read_unaligned() };
-                Some(Operand::const_from_value(Value::Ref(majit_ir::GcRef(val))))
+                Some(Operand::const_from_value_in(
+                    Value::Ref(majit_ir::GcRef(val)),
+                    &self.arena,
+                ))
             }
             Type::Float => {
                 let val = unsafe { (ptr as *const f64).read_unaligned() };
-                Some(Operand::const_from_value(Value::Float(val)))
+                Some(Operand::const_from_value_in(Value::Float(val), &self.arena))
             }
             Type::Int => {
                 let size = fd.field_size();
@@ -8050,7 +8214,7 @@ impl OptContext {
                         _ => (ptr as *const i64).read_unaligned(),
                     }
                 };
-                Some(Operand::const_from_value(Value::Int(val)))
+                Some(Operand::const_from_value_in(Value::Int(val), &self.arena))
             }
             _ => None,
         }
@@ -8209,7 +8373,6 @@ impl OptContext {
                         // and this arm fired.
                         Forwarded::Const(_)
                         | Forwarded::SmallConst(_)
-                        | Forwarded::SmallWide(_)
                         | Forwarded::Op(_)
                         | Forwarded::InputArg(_) => {
                             unreachable!("chain walker terminal")
@@ -9150,7 +9313,7 @@ mod get_runtime_field_tests {
 
         let field: DescrRef = Arc::new(SimpleFieldDescr::new(0x1000_0001, 0, 8, Type::Int, false));
         let mut fields = VirtualFieldList::new();
-        fields.push((0, Operand::const_from_value(Value::Int(1))));
+        fields.push((0, Operand::const_from_value_in(Value::Int(1), &ctx.arena)));
         ctx.set_ptr_info(
             &runtime_box,
             PtrInfo::Virtual(VirtualInfo {
@@ -9183,7 +9346,7 @@ mod get_runtime_field_tests {
         let field = Arc::new(SimpleFieldDescr::new(0x1000_0001, 0, 8, Type::Int, false));
         let field_descr: DescrRef = field.clone();
         let mut fields = VirtualFieldList::new();
-        fields.push((0, Operand::const_from_value(Value::Int(17))));
+        fields.push((0, Operand::const_from_value_in(Value::Int(17), &ctx.arena)));
         ctx.set_ptr_info(
             &runtime_box,
             PtrInfo::Virtual(VirtualInfo {
@@ -9234,7 +9397,10 @@ mod opt_context_pos_tests {
         let pos = OpRef::int_op(5);
         let op = Op::new(OpCode::SameAsI, &[]);
         op.pos().set(pos);
-        op.set_forwarded_const(majit_ir::Const::from_value(majit_ir::Value::Int(7)));
+        op.set_forwarded_const(
+            majit_ir::Const::from_value(majit_ir::Value::Int(7)),
+            &ctx.arena,
+        );
         let op_rc = OpRc::new(op);
         let info = ctx
             .take_preamble_forwarded_opinfo(&op_rc)
@@ -9426,7 +9592,7 @@ mod boxref_forwarding_tests {
     fn with_resolved_operand_matches_resolve_operand_operand() {
         let (ctx, inputarg, _b1, _ia_holder) = ctx_with_two_int_boxes();
 
-        let constant = Operand::const_from_value(Value::Int(7));
+        let constant = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         ctx.with_resolved_operand(&constant, |got| {
             assert!(got.same_box(&ctx.resolve_operand_operand(&constant)));
         });
@@ -9438,7 +9604,7 @@ mod boxref_forwarding_tests {
         let (a, _op_a) = bound_resop_operand(Type::Int, 10);
         let (b, op_b) = bound_resop_operand(Type::Int, 11);
         a.set_forwarded_op(&op_b);
-        b.set_forwarded_const(majit_ir::Const::Int(99));
+        b.set_forwarded_const(majit_ir::Const::Int(99), &ctx.arena);
         ctx.with_resolved_operand(&a, |got| {
             let owned = ctx.resolve_operand_operand(&a);
             assert!(got.same_box(&owned), "op-chain terminals must match");
@@ -9573,7 +9739,7 @@ mod boxref_forwarding_tests {
         ctx.setintbound(&b0, &bound);
         // Forward to an inline-Const target — history.py ConstInt.value
         // carries the value on the Box itself, no const_pool seed needed.
-        let b_const = Operand::const_from_value(Value::Int(42));
+        let b_const = Operand::const_from_value_in(Value::Int(42), &ctx.arena);
         ctx.make_equal_to(&b0, &b_const);
         // The IntBound on old is gone (overwritten by Forwarded::Op(const)).
         // Const targets do not carry transferred info — PyPy skips this case.
@@ -9639,13 +9805,13 @@ mod boxref_forwarding_tests {
         let (b0, _ia0) = bound_inputarg_operand(Type::Int, 0);
         let (b1, _ia1) = bound_inputarg_operand(Type::Int, 1);
         // (a) Const-namespace OpRef terminates at a Const box.
-        let const_box = Operand::const_from_value(Value::Int(7));
+        let const_box = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         assert!(const_box.get_box_replacement(false).is_constant());
         // (b) `Forwarded::Const(constval)` chain on a non-Const-namespace box.
         ctx.make_equal_to(&b0, &const_box);
         assert!(b0.get_box_replacement(false).is_constant());
         // `Forwarded::Const(constval)` planted directly via set_forwarded_const.
-        b1.set_forwarded_const(majit_ir::Const::Int(42));
+        b1.set_forwarded_const(majit_ir::Const::Int(42), &ctx.arena);
         let first = b1.get_box_replacement(false);
         let second = b1.get_box_replacement(false);
         assert!(first.is_constant());
@@ -9721,7 +9887,7 @@ mod boxref_forwarding_tests {
     #[test]
     fn h3_4_replace_op_const_target_mirrors_value_box() {
         let (mut ctx, b0, _b1, _ia_holder) = ctx_with_two_int_boxes();
-        let b_const = Operand::const_from_value(Value::Int(42));
+        let b_const = Operand::const_from_value_in(Value::Int(42), &ctx.arena);
         ctx.make_equal_to(&b0, &b_const);
         match &b0.get_forwarded() {
             other if other.const_value() == Some(majit_ir::Value::Int(42)) => {}
@@ -9736,7 +9902,7 @@ mod boxref_forwarding_tests {
     #[test]
     fn get_box_replacement_not_const_stops_before_const_target() {
         let (mut ctx, b0, b1, _ia_holder) = ctx_with_two_int_boxes();
-        let b_const = Operand::const_from_value(Value::Int(42));
+        let b_const = Operand::const_from_value_in(Value::Int(42), &ctx.arena);
         ctx.make_equal_to(&b0, &b_const);
 
         assert!(b0.get_box_replacement(false).same_box(&b_const));
@@ -10093,7 +10259,7 @@ mod boxref_forwarding_tests {
         use majit_ir::GcRef;
 
         let (ctx, live, _ia) = ctx_with_one_ref_box();
-        let constant = Operand::const_from_value(Value::Ref(GcRef(0x1000)));
+        let constant = Operand::const_from_value_in(Value::Ref(GcRef(0x1000)), &ctx.arena);
         ctx.with_ptrinfo(&constant, |info| {
             assert!(matches!(info, Some(PtrInfo::Constant(g)) if g.0 == 0x1000));
         });
@@ -10106,7 +10272,7 @@ mod boxref_forwarding_tests {
             assert!(matches!(info, Some(PtrInfo::NonNull { last_guard_pos: 3 })));
         });
 
-        let raw = Operand::const_from_value(Value::Int(42));
+        let raw = Operand::const_from_value_in(Value::Int(42), &ctx.arena);
         ctx.with_ptrinfo(&raw, |info| {
             assert!(matches!(info, Some(PtrInfo::Constant(g)) if g.0 == 42));
         });
@@ -10216,7 +10382,7 @@ mod boxref_forwarding_tests {
         use majit_ir::Value;
 
         let ctx = OptContext::with_num_inputs(0, 0);
-        let c = Operand::const_from_value(Value::Int(7));
+        let c = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         let h1 = ctx.getintbound_handle(&c);
         let h2 = ctx.getintbound_handle(&c);
         assert!(
@@ -10238,7 +10404,7 @@ mod boxref_forwarding_tests {
         use majit_ir::Value;
 
         let ctx = OptContext::with_num_inputs(0, 0);
-        let c = Operand::const_from_value(Value::Int(7));
+        let c = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
         let h = ctx.getintbound_handle(&c);
         // Direct field mutation through the RefMut — `make_ge_const`
         // would reject 20 on `from_constant(7)` (empty interval); the
@@ -10462,7 +10628,7 @@ mod boxref_forwarding_tests {
         let recorder = majit_ir::InputArg::from_type_rc(Type::Ref, SLOT);
         let host = majit_ir::InputArg::from_type_rc(Type::Ref, BASE + SLOT);
         let host_arg = Operand::from_bound_inputarg(&host);
-        host_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)));
+        host_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)), &ctx.arena);
         ctx.inputargs = vec![Operand::none(); NUM_INPUTS];
         ctx.inputargs[SLOT as usize] = host_arg.clone();
 
@@ -10583,7 +10749,7 @@ mod boxref_forwarding_tests {
         // The position a shifted read would land on if the base were not 0.
         let decoy = majit_ir::InputArg::from_type_rc(Type::Ref, SLOT + 11);
         let decoy_arg = Operand::from_bound_inputarg(&decoy);
-        decoy_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)));
+        decoy_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)), &ctx.arena);
 
         let body_arg = Operand::from_bound_inputarg(&recorder);
         let resolved = ctx
@@ -11917,7 +12083,7 @@ mod imported_short_preamble_fallback_tests {
         // pop.op carries the body-visible OpRef directly (no forwarding chain
         // installed for non-invented Pure).
         let pop = crate::optimizeopt::info::PreambleOp {
-            op: majit_ir::operand::Operand::bound_from_opref(OpRef::int_op(41)),
+            op: majit_ir::operand::Operand::bound_from_opref_in(OpRef::int_op(41), &ctx.arena),
             invented_name: false,
             preamble_op: OpRc::new(replay_op),
             same_as_source: None,
@@ -12028,7 +12194,7 @@ mod opt_box_env_tests {
             Value::Float(-0.0),
             Value::Ref(GcRef::NULL),
         ] {
-            let constant = Operand::const_from_value(value);
+            let constant = Operand::const_from_value_in(value, &ctx.arena);
             assert!(env.is_const(&constant));
             assert_eq!(env.get_const(&constant), const_value_as_word(value));
         }
