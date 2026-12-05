@@ -3366,6 +3366,88 @@ pub(in crate::front::mir) fn tyref_is_raw_value(
     )
 }
 
+/// Class-root spelling of a by-value or borrowed `RootScope`.
+///
+/// Name is the fact: PhantomData on the defining crate can look like a
+/// second field, and a depending crate may see Opaque / a published copy.
+/// The residual ABI is one `save_point` word either way
+/// (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+pub(in crate::front::mir) fn tyref_rootscope_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let src = tyref_shared_borrow_rootscope_pointee(ty, llbc).unwrap_or_else(|| ty.clone());
+    let root = tyref_node(&src, llbc)
+        .and_then(|n| strip_ty_indirections(n, llbc))
+        .and_then(|n| adt_node_class_root_with(n, llbc, tombstoned))?;
+    super::gcroot::is_root_scope_class_root(&root).then_some(root)
+}
+
+/// `RootScope` is one `save_point` word (`history.py` `getkind` of a
+/// `Ptr` whose `TO._gckind == 'raw'` is int; `llmemory.Address` is the
+/// same bank). Residual `push_roots` must not occupy a JITFRAME GCREF slot.
+pub(in crate::front::mir) fn tyref_is_rootscope_word(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    _gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    tyref_shared_borrow_rootscope_pointee(ty, llbc).is_none()
+        && tyref_rootscope_class_root(ty, llbc, tombstoned).is_some()
+}
+
+/// `&RootScope` is the save_point word: `Rvalue::Ref` is identity on a
+/// one-word raw ADT, so a `fn f(&self)` method receives the int
+/// (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+///
+/// Peels one `Ref` only (`&` / `&mut`), matching
+/// [`tyref_is_borrowed_fieldless_enum_free`]. `*const RootScope` stays an
+/// address other code may compare.
+pub(in crate::front::mir) fn tyref_is_borrowed_rootscope_word(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    _gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    tyref_shared_borrow_rootscope_pointee(ty, llbc).is_some()
+        && tyref_rootscope_class_root(ty, llbc, tombstoned).is_some()
+}
+
+fn tyref_shared_borrow_rootscope_pointee(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let mut v: &serde_json::Value = match ty {
+        TyRef::Inline { value: (_, v) } | TyRef::Other(v) => v,
+        TyRef::Dedup { id } => llbc.dedup_body(*id)?,
+    };
+    let mut peeled_ref = false;
+    loop {
+        let obj = v.as_object()?;
+        if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            v = llbc.dedup_body(id)?;
+            continue;
+        }
+        if let Some(arr) = obj.get("Value").and_then(serde_json::Value::as_array)
+            && arr.len() == 2
+        {
+            v = &arr[1];
+            continue;
+        }
+        if obj.get("RawPtr").is_some() {
+            return None;
+        }
+        if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
+            if peeled_ref {
+                return None;
+            }
+            peeled_ref = true;
+            v = arr.get(1)?;
+            continue;
+        }
+        break;
+    }
+    peeled_ref.then(|| TyRef::Other(v.clone().into()))
+}
+
 pub(in crate::front::mir) fn field_ty_is_raw_word(
     ty: &TyRef,
     llbc: &Llbc,
@@ -3669,7 +3751,8 @@ pub(in crate::front::mir) fn operand_is_declared_raw(
 /// true for a one-word pointer. A flavor-raw pointee (`rclass.py
 /// getgcflavor`) stays a front `Ref`: `crosses_raw_ref` must not emit
 /// `cast_ptr_to_int` for it. A borrow of a storage-raw struct
-/// (`rffi.py` `CStruct`) stays `Ref`.
+/// (`rffi.py` `CStruct`) stays `Ref`. `&RootScope` is Int through the
+/// identity-borrow arm of [`tyref_to_value_type_with`], not here.
 pub(in crate::front::mir) fn ty_is_raw_address(
     ty: &TyRef,
     llbc: &Llbc,
@@ -3730,10 +3813,12 @@ pub(in crate::front::mir) fn ty_is_raw_address(
             return true;
         }
         // `&mut Enum` / `&Enum` of raw storage is one address word. A raw
-        // struct borrow stays `Ref`. A fieldless enum is the tag integer
-        // (`type_decl_is_fieldless_enum`); `Rvalue::Ref` is the identity
-        // on that word, so the borrow is not an address (`rclass.py` has
-        // no `cast_pointer` of an int).
+        // struct borrow stays `Ref` here; `&RootScope` is Int via
+        // [`tyref_is_borrowed_rootscope_word`] so `RootScope::get` is
+        // `[Int, Int]` called with `[Int, Int]`.
+        // A fieldless enum is the tag integer (`type_decl_is_fieldless_enum`);
+        // `Rvalue::Ref` is the identity on that word, so the borrow is not
+        // an address (`rclass.py` has no `cast_pointer` of an int).
         if is_borrow
             && borrowed_pointee_is_raw_enum(pointee, llbc, gc_struct_ids, raw_alloc_flavor_structs)
         {
@@ -4342,6 +4427,12 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
         raw_alloc_flavor_structs,
     ) {
         return ValueType::Ref(Some(root));
+    }
+    // `RootScope.save_point` is the shadow-stack depth word
+    // (`shadowstack.py` `root_stack_top`). `history.py` `getkind` of a
+    // raw `Ptr` / `llmemory.Address` is int.
+    if tyref_is_rootscope_word(ty, llbc, tombstoned, gc_struct_ids) {
+        return ValueType::Int;
     }
     ValueType::Ref(None)
 }
@@ -6239,6 +6330,22 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
                 gc_struct_ids,
                 raw_alloc_flavor_structs,
             ) {
+                return Some(format!("raw:{root}"));
+            }
+            // `RootScope` / `&RootScope` is already Int from
+            // `tyref_to_value_type_with`. Name the owner so the stub
+            // keeps it; kind stays int.
+            if (tyref_is_rootscope_word(kind_src, llbc, no_tombstoned_leaves(), gc_struct_ids)
+                || tyref_is_borrowed_rootscope_word(
+                    kind_src,
+                    llbc,
+                    no_tombstoned_leaves(),
+                    gc_struct_ids,
+                ))
+                && let Some(root) = tyref_node(kind_src, llbc)
+                    .and_then(|node| strip_ty_indirections(node, llbc))
+                    .and_then(|node| adt_node_class_root_with(node, llbc, no_tombstoned_leaves()))
+            {
                 return Some(format!("raw:{root}"));
             }
             // `getcalldescr` reads FUNC.RESULT; `get_call_descr` takes
@@ -15110,6 +15217,10 @@ pub(in crate::front::mir) fn tyref_mut_ref_pointee(ty: &TyRef, llbc: &Llbc) -> O
 /// `InteriorPtrRepr` on the live `FieldInterior` (`rptr.py`
 /// `InteriorPtrRepr.__init__`); this predicate still names `&mut T` of
 /// a GC payload, including `&mut *mut T` when `*mut T` is that payload.
+///
+/// `*mut GCREF` / `&mut GCREF` is a pointer to a GCREF *slot*:
+/// `classify_gc_mut_ref_arg` wraps that argument as the cell
+/// (`collect_and_reserve` traces `*root`).
 pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     ty: &TyRef,
     llbc: &Llbc,
@@ -15118,16 +15229,38 @@ pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
-    tyref_mut_ref_pointee(ty, llbc).and_then(|pointee| {
-        mut_ref_cell_root_of(
-            &pointee,
-            llbc,
-            tombstoned,
-            gc_struct_ids,
-            raw_alloc_flavor_structs,
-            struct_fields,
-        )
-    })
+    tyref_mut_ref_pointee(ty, llbc)
+        .and_then(|pointee| {
+            mut_ref_cell_root_of(
+                &pointee,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+        })
+        .or_else(|| tyref_gcref_slot_cell_root(ty, llbc))
+}
+
+/// One pointer onto a GCREF word: `*mut GCREF`, `&mut GCREF`. The word
+/// lives in the cell's `value` field; a residual that takes the slot
+/// receives the cell (`collect_and_reserve` traces `*root`). The GCREF
+/// spelling itself (`tyref_is_gcref_spelling`) is the payload, not the
+/// slot.
+pub(in crate::front::mir) fn tyref_gcref_slot_cell_root(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    if tyref_is_gcref_spelling(ty, llbc) {
+        return None;
+    }
+    let node = tyref_node(ty, llbc)?;
+    let pointee = one_level_pointer_pointee(node, llbc)?;
+    if !fn_ptr_pointee_is_gcref(pointee, llbc) {
+        return None;
+    }
+    Some(format!(
+        "MutRef<{}>",
+        tyref_to_ast_string(&TyRef::Other(pointee.clone().into()), llbc)
+    ))
 }
 
 pub(in crate::front::mir) fn tyref_is_type_var(ty: &TyRef, llbc: &Llbc) -> bool {
@@ -17045,24 +17178,31 @@ pub(in crate::front::mir) fn charon_fn_ptr_to_ast_string(
 }
 
 /// Resolve a `TraitType [traitref, assoc, generics]` projection through the
-/// trait's unique impl, rendering the bound concrete type.
+/// selected impl, rendering the bound concrete type.
 ///
 /// `traitref` names the trait via `trait_decl_ref.id`
 /// (possibly behind `Value`/`Deduplicated` / `skip_binder` indirections);
 /// `assoc` selects the associated item (an index in current Charon
-/// output).  Returns `None` — keeping the caller's `??TraitType`
-/// fallback — when the trait id cannot be recovered, when zero or
-/// more than one impl of the trait exists in this LLBC (a multi-impl
-/// projection is genuinely instantiation-dependent), or when the
-/// unique impl carries no binding for the selected item.
+/// output).  A unique impl of the trait, a `TraitImpl` ref, or the
+/// single impl whose `impl_trait` generics unify with this projection's
+/// predicate (`getuniqueclassdef`) supplies the binding; a generic
+/// impl's own type parameters are substituted into that binding.
+/// Returns `None` — keeping the caller's `??TraitType` fallback — when
+/// the trait id cannot be recovered, when zero or more than one impl
+/// applies, or when the selected impl carries no binding for the item.
 pub(in crate::front::mir) fn resolve_trait_assoc_type(
     traitref: &serde_json::Value,
     assoc: &serde_json::Value,
     llbc: &Llbc,
     depth: usize,
 ) -> Option<String> {
-    let value = resolve_trait_assoc_type_value(traitref, assoc, llbc)?;
-    Some(charon_type_value_to_ast_string(value, llbc, depth + 1))
+    let (value, subst) = resolve_trait_assoc_binding(traitref, assoc, llbc)?;
+    if subst.is_empty() {
+        return Some(charon_type_value_to_ast_string(value, llbc, depth + 1));
+    }
+    let mut value = value.clone();
+    crate::front::clause_spec::substitute_type_vars(&mut value, llbc, &subst, &[]);
+    Some(charon_type_value_to_ast_string(&value, llbc, depth + 1))
 }
 
 /// Peel a trait associated-type projection to the type the trait's unique
@@ -17146,6 +17286,14 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
     assoc: &serde_json::Value,
     llbc: &'a Llbc,
 ) -> Option<&'a serde_json::Value> {
+    Some(resolve_trait_assoc_binding(traitref, assoc, llbc)?.0)
+}
+
+fn resolve_trait_assoc_binding<'a>(
+    traitref: &serde_json::Value,
+    assoc: &serde_json::Value,
+    llbc: &'a Llbc,
+) -> Option<(&'a serde_json::Value, Vec<serde_json::Value>)> {
     // A spec copy's clause substitution leaves a concrete `TraitImpl`
     // ref. That impl's `types[]` binding wins; `unique_trait_assoc_value`
     // is only the fallback when the ref is not an impl or the impl has
@@ -17153,14 +17301,16 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
     if let Some(impl_id) = traitref_impl_id(traitref, llbc, 0)
         && let Some(value) = trait_impl_assoc_value(llbc, impl_id, assoc)
     {
-        return Some(value);
+        return Some((value, Vec::new()));
     }
     let trait_id = traitref_decl_id(traitref, llbc, 0)?;
     // One index per LLBC: the same projection is rendered once per
     // instantiation, and scanning every impl each time is quadratic in
     // the crate.
-    llbc.unique_trait_assoc_value(trait_id, assoc)
-        .or_else(|| assoc_value_for_matching_impl(llbc, traitref, trait_id, assoc))
+    if let Some(value) = llbc.unique_trait_assoc_value(trait_id, assoc) {
+        return Some((value, Vec::new()));
+    }
+    assoc_binding_for_matching_impl(llbc, traitref, trait_id, assoc)
 }
 
 /// When several impls of the trait exist, the projection's own
@@ -17168,16 +17318,18 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
 /// match. Unique-impl lookup is instantiation-dependent for a
 /// multi-impl trait; the predicate is the declared Self / args of this
 /// use, so the bound associated type is that instantiation's payload
-/// (`getuniqueclassdef`). Zero or several matches stay unresolved.
-fn assoc_value_for_matching_impl<'a>(
+/// (`getuniqueclassdef`). A fully substituted impl wins over a generic
+/// one that unifies; zero or several matches in the same bucket stay
+/// unresolved.
+fn assoc_binding_for_matching_impl<'a>(
     llbc: &'a Llbc,
     traitref: &serde_json::Value,
     trait_id: u64,
     assoc: &serde_json::Value,
-) -> Option<&'a serde_json::Value> {
+) -> Option<(&'a serde_json::Value, Vec<serde_json::Value>)> {
     let pred = crate::front::clause_spec::trait_decl_pred(traitref_unwrap(traitref, llbc, 0)?)?;
-    let pred_types = pred
-        .get("generics")?
+    let pred_generics = pred.get("generics")?;
+    let pred_types = pred_generics
         .get("types")
         .and_then(serde_json::Value::as_array)?;
     if pred_types.is_empty() {
@@ -17189,10 +17341,19 @@ fn assoc_value_for_matching_impl<'a>(
     {
         return None;
     }
-    let mut found = None;
+    let pred_consts = pred_generics
+        .get("const_generics")
+        .and_then(serde_json::Value::as_array);
+    let mut exact = None;
+    let mut exact_n = 0usize;
+    let mut generic = None;
+    let mut generic_n = 0usize;
     for (i, row) in llbc.trait_impl_rows_of(trait_id) {
-        let Some(impl_types) = row
-            .pointer("/impl_trait/generics/types")
+        let Some(impl_generics) = row.get("impl_trait").and_then(|t| t.get("generics")) else {
+            continue;
+        };
+        let Some(impl_types) = impl_generics
+            .get("types")
             .and_then(serde_json::Value::as_array)
         else {
             continue;
@@ -17200,22 +17361,90 @@ fn assoc_value_for_matching_impl<'a>(
         if impl_types.len() != pred_types.len() {
             continue;
         }
-        if !impl_types
+        let Some(value) = trait_row_assoc_value(llbc.trait_impl_types(i), assoc) else {
+            continue;
+        };
+        if impl_types
             .iter()
             .zip(pred_types.iter())
             .all(|(left, right)| tyexpr_same(left, right, llbc))
         {
+            exact_n += 1;
+            exact = Some((value, Vec::new()));
             continue;
         }
-        let Some(value) = trait_row_assoc_value(llbc.trait_impl_types(i), assoc) else {
+        if !impl_types
+            .iter()
+            .any(|ty| assoc_impl_pattern_is_open(ty, llbc))
+        {
             continue;
-        };
-        if found.is_some() {
-            return None;
         }
-        found = Some(value);
+        let mut subst = Vec::new();
+        let mut const_subst = Vec::new();
+        if !unify_generic_type_lists(
+            Some(impl_types),
+            Some(pred_types),
+            &mut subst,
+            &mut const_subst,
+            llbc,
+        ) {
+            continue;
+        }
+        let impl_consts = impl_generics
+            .get("const_generics")
+            .and_then(serde_json::Value::as_array);
+        if !unify_const_generic_lists(impl_consts, pred_consts, &mut const_subst) {
+            continue;
+        }
+        let types = subst
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        generic_n += 1;
+        generic = Some((value, types));
     }
-    found
+    if exact_n == 1 {
+        return exact;
+    }
+    if exact_n > 1 {
+        return None;
+    }
+    if generic_n == 1 {
+        return generic;
+    }
+    None
+}
+
+/// True when `ty` still names an impl type parameter: a depth-0
+/// `TypeVar`, including one nested under a constructor (`Vec<T>`).
+fn assoc_impl_pattern_is_open(ty: &serde_json::Value, llbc: &Llbc) -> bool {
+    assoc_impl_pattern_is_open_at(ty, llbc, 0)
+}
+
+fn assoc_impl_pattern_is_open_at(ty: &serde_json::Value, llbc: &Llbc, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let ty = strip_ty_indirections(ty, llbc).unwrap_or(ty);
+    if depth0_typevar_index(ty).is_some() {
+        return true;
+    }
+    if let Some(types) = ty
+        .get("Adt")
+        .and_then(|adt| adt.get("generics"))
+        .and_then(|generics| generics.get("types"))
+        .and_then(serde_json::Value::as_array)
+    {
+        return types
+            .iter()
+            .any(|inner| assoc_impl_pattern_is_open_at(inner, llbc, depth + 1));
+    }
+    if let Some(pref) = ty.get("Ref") {
+        let (inner, _) = ref_inner_and_kind(pref);
+        return inner.is_some_and(|inner| assoc_impl_pattern_is_open_at(inner, llbc, depth + 1));
+    }
+    false
 }
 
 fn tyexpr_same(left: &serde_json::Value, right: &serde_json::Value, llbc: &Llbc) -> bool {

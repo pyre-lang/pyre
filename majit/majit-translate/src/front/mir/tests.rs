@@ -14932,6 +14932,50 @@ fn raw_ptr_is_null_of_gc_instance_and_gc_string_keeps_is_none() {
     );
 }
 
+/// `<*mut GCREFOpaque>::is_null` is `eq(bool(p), False)` (`SomePtr.bool`
+/// / `PtrRepr.rtype_bool`). The operand is typed GCREF so `bool` lowers
+/// to `ptr_nonzero` rather than `int_is_true` (`w_pytraceback_new`
+/// `raw.is_null()`).
+#[test]
+fn raw_ptr_is_null_of_gcref_is_bool_of_a_gcref_operand() {
+    let gcrefopaque = named_adt(0, vec![]);
+    let gcref_ptr = serde_json::json!({"RawPtr": [gcrefopaque, "Mut"]});
+    let graph = lower_raw_ptr_is_null(
+        gcref_ptr,
+        vec![type_decl_struct(
+            0,
+            &["majit_gc", "header", "GCREFOpaque"],
+            vec![],
+        )],
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        is_null_bool_form(&ops),
+        "*mut GCREFOpaque is_null must be eq(bool(p), False); ops={ops:?}"
+    );
+    let has_ptr_iszero = ops.iter().any(
+        |op| matches!(&op.kind, crate::model::OpKind::UnaryOp { op, .. } if op == "ptr_iszero"),
+    );
+    assert!(
+        !has_ptr_iszero,
+        "*mut GCREFOpaque is_null must not emit ptr_iszero; ops={ops:?}"
+    );
+    assert!(
+        !is_null_is_none_form(&ops),
+        "*mut GCREFOpaque is_null must not be is_(p, None); ops={ops:?}"
+    );
+    let bool_operand_is_gcref = ops.iter().any(|op| match &op.kind {
+        crate::model::OpKind::UnaryOp { op, operand, .. } if op == "bool" => {
+            FunctionGraph::concretetype_of(operand) == crate::model::ConcreteType::GcRef
+        }
+        _ => false,
+    });
+    assert!(
+        bool_operand_is_gcref,
+        "*mut GCREFOpaque is_null bool operand must be GCREF; ops={ops:?}"
+    );
+}
+
 #[test]
 fn default_lookalike_path_stays_residual() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
@@ -15153,6 +15197,119 @@ fn trait_as_ref_str_of_string_is_identity() {
     assert!(
         !call_leafs(&ops).iter().any(|leaf| *leaf == "as_ref"),
         "Trait AsRef::as_ref of a string-family receiver to &str is identity; ops={ops:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// Tagged `Option<RawStruct>::as_ref` is the disc / payload / null diamond,
+/// not a residual `option::Option::as_ref`. The FunDecl is Opaque
+/// (`call.py guess_call_kind` residual of a funcobj without a graph).
+#[test]
+fn tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond() {
+    use crate::model::OpKind;
+
+    let raw_adt = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": window_empty_generics()
+        }
+    });
+    let mut raw = struct_decl(
+        1,
+        ident_path(&["fixture", "RawPins"]),
+        serde_json::json!([
+            {
+                "name": "save_point",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            },
+            {
+                "name": "arg_slot",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    raw["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"repr_algo": "C", "transparent": false}
+        }
+    }]);
+    let option_ty = option_adt_node(0, raw_adt.clone());
+    let option_ref = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Shared"]});
+    let dest_ty = option_adt_node(
+        0,
+        serde_json::json!({"Ref": ["Erased", raw_adt.clone(), "Shared"]}),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_ref = window_opaque_fun(
+        1,
+        &["core", "option", "<Impl>", "as_ref"],
+        vec![option_ref.clone()],
+        dest_ty.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "tagged_option_as_ref"], true),
+        "signature": {"is_unsafe": false, "inputs": [option_ref.clone()], "output": dest_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &option_ref)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &option_ref)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![option_enum(0), raw], vec![caller, as_ref]);
+    let graph = crate::test_support::lower_function(&llbc, "tagged_option_as_ref")
+        .expect("lower tagged Option::as_ref");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        !leafs.iter().any(|leaf| leaf == "as_ref"),
+        "tagged Option::as_ref must not residualize; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let ops = window_graph_ops(&graph);
+    let disc_reads = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+            )
+        })
+        .count();
+    let payload_reads = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+            )
+        })
+        .count();
+    assert!(
+        disc_reads >= 1 && payload_reads >= 1,
+        "tagged Option::as_ref is disc + payload; disc={disc_reads} payload={payload_reads} graph={}",
         graph.dump()
     );
 }
@@ -32527,8 +32684,10 @@ fn option_u8_window_discriminant_is_pointer_null_test() {
 /// `is_(SomePtr, ConstNone)` folds because `SomePtr.can_be_none` is
 /// False (`binaryop.py` `is__default`); `transform.py`
 /// `transform_dead_code` would cut the None arm.
+/// The operand is typed GCREF so the legacy `bool` lowering reads a
+/// ref register, not the int bank.
 #[test]
-fn option_gcref_discriminant_is_ptr_nonzero() {
+fn option_gcref_discriminant_is_bool_of_a_gcref_operand() {
     use crate::model::OpKind;
 
     let disc_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
@@ -32590,6 +32749,18 @@ fn option_gcref_discriminant_is_ptr_nonzero() {
         "Option<GCREF> Discriminant must emit bool(self); graph={}",
         graph.dump()
     );
+    for op in &ops {
+        if let OpKind::UnaryOp { op, operand, .. } = &op.kind
+            && op == "bool"
+        {
+            assert_eq!(
+                FunctionGraph::concretetype_of(operand),
+                crate::model::ConcreteType::GcRef,
+                "Option<GCREF> Discriminant bool operand must be GCREF; graph={}",
+                graph.dump()
+            );
+        }
+    }
     let has_is_const_none = ops
         .iter()
         .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "is_"))
@@ -70386,6 +70557,261 @@ fn raw_repr_c_substruct_borrow_emits_int_add() {
     assert_eq!(
         ops.iter()
             .filter(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+            .count(),
+        0
+    );
+}
+
+/// `&(*p).__pos_0` on a classdef-less container whose field 0 is a
+/// data-carrying Result intern. That field is a GC pointer the
+/// container holds (`InstanceRepr.getfield`), not
+/// `rewrite_op_getsubstruct`. Offset 0 of the getsubstruct path would
+/// alias the parent as the Result.
+#[test]
+fn classdef_less_gc_enum_field_borrow_emits_field_read() {
+    let ptr_ty =
+        serde_json::json!({"RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]});
+    let i64_ty = interior_i64();
+    let result_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [ptr_ty.clone(), i64_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let typevar0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let typevar1 = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let inner = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["alloc", "sync", "Inner"], true),
+        "kind": {"Struct": [
+            {"name": "__pos_0", "ty": typevar0, "attr_info": null},
+            {"name": "__pos_1", "ty": typevar1, "attr_info": null}
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 16,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0, 8]}],
+                "repr": {
+                    "repr_algo": "C",
+                    "align_modif": null,
+                    "transparent": false
+                }
+            }
+        }]
+    });
+    let result_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["core", "result", "Result"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Ok",
+                "fields": [{"name": "_0", "is_positional": true, "ty": ptr_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Err",
+                "fields": [{"name": "_0", "is_positional": true, "ty": i64_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 16,
+                "align": 8,
+                "variant_layouts": [
+                    {"field_offsets": [8], "tag": 0},
+                    {"field_offsets": [8], "tag": 1}
+                ],
+                "repr": {"repr_algo": "Rust", "align_modif": null, "transparent": false}
+            }
+        }]
+    });
+    let inner_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [result_ty.clone(), ptr_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let ptr = interior_raw_mut(inner_ty.clone());
+    let ret = interior_shared(result_ty.clone());
+    let field = interior_field(1, &ptr, &inner_ty, &result_ty, 0);
+    let caller = interior_caller(
+        "borrow_pos_0",
+        1,
+        vec![ptr.clone()],
+        ret.clone(),
+        vec![
+            interior_local(0, None, &ret),
+            interior_local(1, Some("p"), &ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &ret),
+                serde_json::json!({
+                    "Ref": {"place": field, "kind": "Shared", "ptr_metadata": null}
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![inner, result_decl], vec![caller]);
+    let graph = lower_interior(&llbc, "borrow_pos_0");
+    let ops = graph_ops(&graph);
+    let field_names: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_names, vec!["__pos_0"]);
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add"))
+            .count(),
+        0
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(&op.kind, OpKind::Abort { .. }))
+            .count(),
+        0
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| match &op.kind {
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => true,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => true,
+                _ => false,
+            })
+            .count(),
+        0
+    );
+}
+
+/// Live `eval_frame_plain_with_resume` `combined.0.is_ok()`: `&tuple.0`
+/// is Field of a by-value Tuple local (no Deref). Field 0 is a
+/// data-carrying Result intern, a GC pointer the Tuple holds
+/// (`TupleRepr.getitem`). Aliasing the Tuple as the Result would
+/// `cast_ptr_to_int` the Tuple.
+#[test]
+fn by_value_tuple_result_field_borrow_emits_field_read() {
+    let ptr_ty =
+        serde_json::json!({"RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]});
+    let i64_ty = interior_i64();
+    let result_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [ptr_ty.clone(), i64_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [result_ty.clone(), ptr_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let result_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["core", "result", "Result"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Ok",
+                "fields": [{"name": "_0", "is_positional": true, "ty": ptr_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Err",
+                "fields": [{"name": "_0", "is_positional": true, "ty": i64_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 16,
+                "align": 8,
+                "variant_layouts": [
+                    {"field_offsets": [8], "tag": 0},
+                    {"field_offsets": [8], "tag": 1}
+                ],
+                "repr": {"repr_algo": "Rust", "align_modif": null, "transparent": false}
+            }
+        }]
+    });
+    let ret = interior_shared(result_ty.clone());
+    let field = interior_local_field(1, &tuple_ty, &result_ty, 0);
+    let caller = interior_caller(
+        "borrow_tuple_pos_0",
+        1,
+        vec![tuple_ty.clone()],
+        ret.clone(),
+        vec![
+            interior_local(0, None, &ret),
+            interior_local(1, Some("combined"), &tuple_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &ret),
+                serde_json::json!({
+                    "Ref": {"place": field, "kind": "Shared", "ptr_metadata": null}
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![result_decl], vec![caller]);
+    let graph = lower_interior(&llbc, "borrow_tuple_pos_0");
+    let ops = graph_ops(&graph);
+    let field_names: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        field_names,
+        vec!["__pos_0"],
+        "Field of a by-value Tuple local must getfield the item; ops={ops:?}"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| match &op.kind {
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => true,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => true,
+                _ => false,
+            })
             .count(),
         0
     );

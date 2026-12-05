@@ -1020,6 +1020,9 @@ const RECOGNIZED_JITDRIVER_RECEIVER_ROOTS: &[&str] = &[
     "UnpackIterableJitDriver",
     "GeneratorEntryJitDriver",
     "TupleHashJitDriver",
+    "ListExtendJitDriver",
+    "FilterJitDriver",
+    "UnpackIntoJitDriver",
 ];
 
 /// The null-pointer builtins `HostEnv::bootstrap` registers
@@ -1607,14 +1610,24 @@ fn drop_guarded_gc_write_barriers(graph: &mut FunctionGraph) {
     }
     drops.sort_by(|a, b| b.cmp(a));
     for (bi, oi) in drops {
-        let is_void_list_wb = match &graph.blocks[bi].operations[oi].kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => is_list_write_barrier_path(segments),
-            _ => false,
-        };
-        if is_void_list_wb {
+        // `lloperation.py` `gc_writebarrier` / `rewrite.py` `gen_write_barrier`
+        // are void (`COND_CALL_GC_WB`). `list_write_barrier` is the same.
+        // A leftover Bool dest becomes `ConstBool(true)` so a reader of that
+        // dest stays defined; a void call is just removed.
+        let op = &graph.blocks[bi].operations[oi];
+        let is_void = op.result.is_none()
+            || match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    result_ty,
+                    ..
+                } => is_list_write_barrier_path(segments) || matches!(result_ty, ValueType::Void),
+                OpKind::CallResidual {
+                    result_kind: 'v', ..
+                } => true,
+                _ => false,
+            };
+        if is_void {
             graph.blocks[bi].operations.remove(oi);
         } else {
             graph.blocks[bi].operations[oi].kind = OpKind::ConstBool(true);
@@ -3665,6 +3678,13 @@ fn rust_vec_header_substruct_offset(
 /// for `_gckind == 'raw'`. The interior address does not depend on the
 /// field's `get_type_flag`: a FLAG_POINTER `String` slot is still a
 /// substructure address when `taken_by_address` is set.
+///
+/// A positional Tuple intern is `rtuple.py` `TUPLE_TYPE` (`Ptr(GcStruct)`).
+/// `StructLayout::from_type_strings` still spells that layout `_gckind`
+/// `'raw'`, so a `taken_by_address` item would otherwise become
+/// `cast_ptr_to_int` of the Tuple (`rewrite_raw_substruct_address` of
+/// offset 0). The item is a pointer the Tuple holds
+/// (`TupleRepr.getitem` / `InstanceRepr.getfield`).
 fn raw_field_layout_offset(
     field: &FieldDescriptor,
     cc: Option<&crate::call::CallControl>,
@@ -3672,8 +3692,11 @@ fn raw_field_layout_offset(
     if field.vec_part.is_some() {
         return None;
     }
-    let cc = cc?;
     let owner = field.owner_root.as_deref()?;
+    if majit_ir::descr::positional_shape_id(owner).is_some() {
+        return None;
+    }
+    let cc = cc?;
     if let Some(layout) = cc.struct_layout_for(owner)
         && let Some(row) = layout.fields.iter().find(|row| row.name == field.name)
     {
@@ -3923,6 +3946,7 @@ impl<'a> Transformer<'a> {
     /// `copygraph(graph, shallowvars=True)` and `Transformer.transform`
     /// rewrites that object.
     pub fn transform_owned(&mut self, graph: FunctionGraph) -> GraphTransformResult {
+        crate::translator::rtyper::cutover::stamp_rootscope_int_bank(&graph);
         if let Some(cc) = self.callcontrol.as_deref_mut() {
             self.analysis_cache = std::mem::take(&mut cc.analysis_cache);
         }
@@ -24475,6 +24499,79 @@ mod tests {
             raw_taken_by_address_offset(&field, Some(&CallControl::new())),
             None
         );
+        assert_eq!(
+            raw_field_layout_offset(&field, Some(&CallControl::new())),
+            None,
+            "synthesized Tuple layout is not a raw getsubstruct owner"
+        );
+    }
+
+    /// `&tuple.0` of a `TUPLE_TYPE` intern is `TupleRepr.getitem`
+    /// (`getfield` of the item pointer). Offset 0 of the synthesized
+    /// raw layout would `cast_ptr_to_int` the Tuple itself.
+    #[test]
+    fn positional_tuple_item_borrow_keeps_getfield_of_gc_tuple() {
+        use crate::call::CallControl;
+        use crate::model::FieldDescriptor;
+
+        let owner = "Tuple<core::result::Result<*mut u8,i64>,*mut u8>";
+        assert!(majit_ir::descr::positional_shape_id(owner).is_some());
+        let field = FieldDescriptor::new("__pos_0", Some(owner.into())).with_taken_by_address(true);
+        let mut cc = CallControl::new();
+        assert_eq!(raw_field_layout_offset(&field, Some(&cc)), None);
+
+        let mut graph = FunctionGraph::new("borrow_tuple_item");
+        let tup =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.push_inputarg_var(graph.startblock, tup.clone());
+        let item = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: tup,
+                    field,
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(item));
+
+        let out = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = out
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .collect();
+        let item = ops.iter().find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0" => op.result.clone(),
+            _ => None,
+        });
+        assert!(
+            item.is_some(),
+            "Tuple item borrow stays getfield; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| match &op.kind {
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => false,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => false,
+                _ => true,
+            }),
+            "offset 0 of a Tuple intern must not cast_ptr_to_int; ops={ops:?}"
+        );
+        let item = item.expect("item");
+        assert_ne!(
+            crate::model::FunctionGraph::concretetype_of(&item),
+            crate::codewriter::type_state::ConcreteType::Signed,
+            "the item pointer stays a GC reference; ops={ops:?}"
+        );
     }
 
     /// `&code.obj_name` on a flavor-raw `CodeObject` is
@@ -37146,6 +37243,23 @@ mod tests {
             jit_marker_key_from_target(&tuplehash_merge, &default_jitdriver_receiver_roots()),
             Some(JitMarkerKey::JitMergePoint)
         );
+        let list_extend_merge =
+            CallTarget::method("jit_merge_point", Some("ListExtendJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&list_extend_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
+        let filter_merge = CallTarget::method("jit_merge_point", Some("FilterJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&filter_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
+        let unpack_into_merge =
+            CallTarget::method("jit_merge_point", Some("UnpackIntoJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&unpack_into_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
 
         let merge = CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into()));
         assert_eq!(
@@ -43045,7 +43159,7 @@ mod tests {
         OpKind::Call {
             target: CallTarget::function_path(["pyre_object", "gc_hook", leaf]),
             args: crate::model::call_args(vec![obj.clone()]),
-            result_ty: ValueType::Bool,
+            result_ty: ValueType::Void,
         }
     }
 
@@ -43072,7 +43186,7 @@ mod tests {
                 "try_gc_write_barrier_from_array",
             ]),
             args: crate::model::call_args(vec![obj.clone(), index.clone()]),
-            result_ty: ValueType::Bool,
+            result_ty: ValueType::Void,
         }
     }
 
@@ -43111,8 +43225,8 @@ mod tests {
         graph.push_op_var(entry, wb_store(&obj, &stored), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let ops = &graph.blocks[entry.0].operations;
-        assert!(matches!(ops[0].kind, OpKind::ConstBool(true)));
-        assert!(matches!(ops[1].kind, OpKind::FieldWrite { .. }));
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0].kind, OpKind::FieldWrite { .. }));
     }
 
     /// `rewrite.py gen_write_barrier`: the barrier belongs to the store,
@@ -43127,8 +43241,8 @@ mod tests {
         graph.push_op_var(entry, wb_call(&obj, "try_gc_write_barrier"), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let ops = &graph.blocks[entry.0].operations;
+        assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0].kind, OpKind::FieldWrite { .. }));
-        assert!(matches!(ops[1].kind, OpKind::ConstBool(true)));
     }
 
     /// A barrier whose argument has no neighbouring GC store in its block
@@ -43317,14 +43431,14 @@ mod tests {
             kind: OpKind::Call {
                 target: target.clone(),
                 args: crate::model::call_args(vec![obj.clone()]),
-                result_ty: ValueType::Bool,
+                result_ty: ValueType::Void,
             },
         };
         match transformer.rewrite_op_direct_call(
             &op,
             &target,
             std::slice::from_ref(&obj),
-            &ValueType::Bool,
+            &ValueType::Void,
             "wb_before_move",
             &mut graph,
         ) {
@@ -43357,8 +43471,9 @@ mod tests {
         graph.push_op_var(entry, wb_store(&list, &stored), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let ops = &graph.blocks[entry.0].operations;
-        assert!(matches!(ops[1].kind, OpKind::ConstBool(true)));
-        assert!(matches!(ops[2].kind, OpKind::FieldWrite { .. }));
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(ops[0].kind, OpKind::UnaryOp { .. }));
+        assert!(matches!(ops[1].kind, OpKind::FieldWrite { .. }));
     }
 
     /// `jtransform.py _handle_list_call` rewrites `list.int_set_items` to
@@ -43413,8 +43528,8 @@ mod tests {
         graph.blocks[entry.0].operations[1] = ops.into_iter().next().unwrap();
         drop_guarded_gc_write_barriers(&mut graph);
         let kinds = &graph.blocks[entry.0].operations;
-        assert!(matches!(kinds[0].kind, OpKind::ConstBool(true)));
-        assert!(matches!(kinds[1].kind, OpKind::FieldWrite { .. }));
+        assert_eq!(kinds.len(), 1);
+        assert!(matches!(kinds[0].kind, OpKind::FieldWrite { .. }));
     }
 
     /// `jtransform.py handle_residual_call` rewrites a `dont_look_inside`
@@ -43446,13 +43561,13 @@ mod tests {
                 funcptr: CallFuncPtr::Value(fnaddr),
                 descriptor: CallDescriptor::from_signature(
                     &[majit_ir::value::Type::Ref],
-                    majit_ir::value::Type::Int,
+                    majit_ir::value::Type::Void,
                     EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
                 ),
                 args_i: vec![],
                 args_r: vec![obj.clone()],
                 args_f: vec![],
-                result_kind: 'i',
+                result_kind: 'v',
                 indirect_targets: None,
             },
             false,
@@ -43461,14 +43576,10 @@ mod tests {
         graph.push_op_var(entry, wb_store(&obj, &stored), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let kinds = &graph.blocks[entry.0].operations;
+        assert_eq!(kinds.len(), 3);
         assert!(matches!(kinds[0].kind, OpKind::ConstFnAddr { .. }));
-        assert!(
-            matches!(kinds[1].kind, OpKind::ConstBool(true)),
-            "residual barrier stayed {:?}",
-            kinds[1].kind
-        );
-        assert!(matches!(kinds[2].kind, OpKind::Live { .. }));
-        assert!(matches!(kinds[3].kind, OpKind::FieldWrite { .. }));
+        assert!(matches!(kinds[1].kind, OpKind::Live { .. }));
+        assert!(matches!(kinds[2].kind, OpKind::FieldWrite { .. }));
     }
 
     fn residual_wb(
@@ -43479,13 +43590,13 @@ mod tests {
             funcptr: CallFuncPtr::Value(fnaddr),
             descriptor: CallDescriptor::from_signature(
                 &[majit_ir::value::Type::Ref],
-                majit_ir::value::Type::Int,
+                majit_ir::value::Type::Void,
                 EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
             ),
             args_i: vec![],
             args_r: vec![obj.clone()],
             args_f: vec![],
-            result_kind: 'i',
+            result_kind: 'v',
             indirect_targets: None,
         }
     }
@@ -43506,10 +43617,7 @@ mod tests {
         graph.push_op_var(store_block, wb_store(&obj, &stored), false);
         graph.set_goto(entry, store_block, vec![]);
         drop_guarded_gc_write_barriers(&mut graph);
-        assert!(matches!(
-            graph.blocks[entry.0].operations[0].kind,
-            OpKind::ConstBool(true)
-        ));
+        assert!(graph.blocks[entry.0].operations.is_empty());
         assert!(matches!(
             graph.blocks[store_block.0].operations[0].kind,
             OpKind::FieldWrite { .. }
@@ -43543,13 +43651,9 @@ mod tests {
         graph.set_goto(entry, store_block, vec![]);
         drop_guarded_gc_write_barriers(&mut graph);
         let kinds = &graph.blocks[entry.0].operations;
+        assert_eq!(kinds.len(), 2);
         assert!(matches!(kinds[0].kind, OpKind::ConstFnAddr { .. }));
-        assert!(
-            matches!(kinds[1].kind, OpKind::ConstBool(true)),
-            "residual barrier stayed {:?}",
-            kinds[1].kind
-        );
-        assert!(matches!(kinds[2].kind, OpKind::Live { .. }));
+        assert!(matches!(kinds[1].kind, OpKind::Live { .. }));
         assert!(matches!(
             graph.blocks[store_block.0].operations[0].kind,
             OpKind::FieldWrite { .. }
@@ -43582,10 +43686,7 @@ mod tests {
             vec![normal, except],
         );
         drop_guarded_gc_write_barriers(&mut graph);
-        assert!(matches!(
-            graph.blocks[entry.0].operations[0].kind,
-            OpKind::ConstBool(true)
-        ));
+        assert!(graph.blocks[entry.0].operations.is_empty());
     }
 
     /// A bool switch is not a unique fall-through: the store on one arm is

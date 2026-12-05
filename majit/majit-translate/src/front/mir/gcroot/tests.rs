@@ -335,6 +335,249 @@ fn rust_vec_drop_of_definitely_init_vec_frees_at_the_drop() {
     );
 }
 
+/// `TermKind::Drop` of a local whose glue (or the `Drop::drop` it
+/// calls) does `get` then `pop_to` of one receiver field is that
+/// call, so the destructor still runs (`execute_frame` `finally:
+/// executioncontext.leave`). Other glue stays a goto.
+#[test]
+fn drop_of_local_with_glue_body_calls_the_destructor() {
+    let unit = owned_vec_unit_ty();
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let guard_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let name = "drop_guard_with_glue";
+    let field0 = serde_json::json!({
+        "kind": {"Projection": [
+            owned_vec_place(1, &guard_ty),
+            {"Field": [null, 0]}
+        ]},
+        "ty": usize_ty.clone()
+    });
+    let empty_generics = serde_json::json!({
+        "regions": [],
+        "types": [],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let call_fun = |fun: u64,
+                    arg_local: u64,
+                    arg_ty: &serde_json::Value,
+                    dest_local: u64,
+                    dest_ty: &serde_json::Value,
+                    target: u64,
+                    unwind: u64| {
+        serde_json::json!({"Call": {
+            "call": {
+                "func": {"Regular": {
+                    "kind": {"Fun": fun},
+                    "generics": empty_generics.clone()
+                }},
+                "args": [{"Read": owned_vec_place(arg_local, arg_ty)}]
+            },
+            "dest": owned_vec_place(dest_local, dest_ty),
+            "target": target,
+            "on_unwind": unwind
+        }})
+    };
+    let opaque_fun = |def_id: u64,
+                      path: &[&str],
+                      inputs: Vec<serde_json::Value>,
+                      output: serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": {
+                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+                "span": owned_vec_span(),
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [],
+                    "inline": null,
+                    "rename": null,
+                    "public": true
+                },
+                "is_local": true
+            },
+            "signature": {
+                "is_unsafe": false,
+                "inputs": inputs,
+                "output": output
+            },
+            "body": "Opaque"
+        })
+    };
+    let drop_glue = serde_json::json!({
+        "def_id": 3,
+        "item_meta": {
+            "name": [{"Ident": ["fixture", 0]}, {"Ident": ["drop_glue", 0]}],
+            "span": owned_vec_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [guard_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": owned_vec_span(),
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [
+                        owned_vec_local(0, &unit),
+                        owned_vec_local(1, &guard_ty)
+                    ]
+                },
+                "body": [
+                    owned_vec_block(
+                        vec![],
+                        serde_json::json!({"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 4},
+                                    "generics": empty_generics.clone()
+                                }},
+                                "args": [{"Move": owned_vec_place(1, &guard_ty)}]
+                            },
+                            "dest": owned_vec_place(0, &unit),
+                            "target": 1,
+                            "on_unwind": 2
+                        }})
+                    ),
+                    owned_vec_return_unit(&unit),
+                    owned_vec_block(vec![], serde_json::json!("UnwindResume")),
+                ]
+            }
+        }
+    });
+    let drop = serde_json::json!({
+        "def_id": 4,
+        "item_meta": {
+            "name": [{"Ident": ["fixture", 0]}, {"Ident": ["drop", 0]}],
+            "span": owned_vec_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [guard_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": owned_vec_span(),
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [
+                        owned_vec_local(0, &unit),
+                        owned_vec_local(1, &guard_ty),
+                        owned_vec_local(2, &usize_ty),
+                        owned_vec_local(3, &usize_ty)
+                    ]
+                },
+                "body": [
+                    owned_vec_block(
+                        vec![serde_json::json!({
+                            "span": owned_vec_span(),
+                            "kind": {"Assign": [
+                                owned_vec_place(2, &usize_ty),
+                                {"Use": [{"Read": field0}, "No"]}
+                            ]}
+                        })],
+                        call_fun(5, 2, &usize_ty, 3, &usize_ty, 1, 3)
+                    ),
+                    owned_vec_block(
+                        vec![],
+                        call_fun(6, 2, &usize_ty, 0, &unit, 2, 3)
+                    ),
+                    owned_vec_block(vec![], serde_json::json!("Return")),
+                    owned_vec_block(vec![], serde_json::json!("UnwindResume")),
+                ]
+            }
+        }
+    });
+    let get = opaque_fun(
+        5,
+        &["majit_gc", "shadow_stack", "get"],
+        vec![usize_ty.clone()],
+        usize_ty.clone(),
+    );
+    let pop_to = opaque_fun(
+        6,
+        &["majit_gc", "shadow_stack", "pop_to"],
+        vec![usize_ty.clone()],
+        unit.clone(),
+    );
+    let guard_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [{"Ident": ["fixture", 0]}, {"Ident": ["Guard", 0]}],
+            "span": owned_vec_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        },
+        "kind": {"Struct": [{
+            "name": "saved",
+            "is_positional": false,
+            "ty": usize_ty
+        }]}
+    });
+    let drop_term = serde_json::json!({"Drop": {
+        "place": owned_vec_place(1, &guard_ty),
+        "fn_ptr": {"kind": {"Fun": 3}, "generics": {}},
+        "target": 1,
+        "on_unwind": 2
+    }});
+    let llbc = owned_vec_drop_llbc(
+        name,
+        1,
+        vec![owned_vec_local(0, &unit), owned_vec_local(1, &guard_ty)],
+        vec![
+            owned_vec_block(vec![], drop_term),
+            owned_vec_return_unit(&unit),
+            owned_vec_block(vec![], serde_json::json!("UnwindResume")),
+        ],
+        vec![guard_decl],
+        vec![drop_glue, drop, get, pop_to],
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, name).expect("lower drop_guard_with_glue");
+    let leaves = owned_vec_leaves(&graph);
+    assert!(
+        leaves.iter().any(|leaf| {
+            leaf == "drop_glue" || leaf == "drop" || leaf == "get" || leaf == "pop_to"
+        }),
+        "Drop of a paired raw owned-root-guard must run the destructor: {leaves:?}"
+    );
+}
+
 /// A `Vec` moved into a call is uninitialised at the trailing Drop;
 /// elaboration turns that Drop into a Goto, so this graph does not free.
 #[test]
@@ -600,6 +843,57 @@ fn root_scope_drop_is_classified_and_live() {
     };
     assert!(super::is_root_scope_drop_glue_call(&close));
     assert!(super::is_shadow_stack_bracket_close(&close));
+    let guard_drop = crate::model::OpKind::Call {
+        target: crate::model::CallTarget::FunctionPath {
+            segments: vec!["fixture".to_string(), "drop_glue".to_string()],
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        },
+        args: Vec::new(),
+        result_ty: crate::model::ValueType::Void,
+    };
+    assert!(
+        super::is_shadow_stack_bracket_close(&guard_drop),
+        "paired raw owned-root-guard Drop glue must replay on the raise edge"
+    );
+    let impl_drop = crate::model::OpKind::Call {
+        target: crate::model::CallTarget::FunctionPath {
+            segments: vec![
+                "fixture".to_string(),
+                "Guard".to_string(),
+                "<Impl>".to_string(),
+                "drop".to_string(),
+            ],
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        },
+        args: vec![crate::model::LinkArg::Const(
+            crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::Int(0)),
+        )],
+        result_ty: crate::model::ValueType::Void,
+    };
+    assert!(
+        super::is_shadow_stack_bracket_close(&impl_drop),
+        "Drop::drop of a paired raw owned-root-guard must replay on the raise edge"
+    );
+    let mem_drop = crate::model::OpKind::Call {
+        target: crate::model::CallTarget::FunctionPath {
+            segments: vec!["core".to_string(), "mem".to_string(), "drop".to_string()],
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        },
+        args: vec![crate::model::LinkArg::Const(
+            crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::Int(0)),
+        )],
+        result_ty: crate::model::ValueType::Void,
+    };
+    assert!(
+        !super::is_shadow_stack_bracket_close(&mem_drop),
+        "core::mem::drop is not a paired raw owned-root-guard close"
+    );
 
     // `_1` is written in bb0 and read only by bb1's Drop.
     let span = || {
@@ -1531,6 +1825,73 @@ fn root_bracket_erasure_answers_a_pin_roots_run() {
     for bb in [1, 3, 5] {
         assert_eq!(plan.free_sites.get(&bb), Some(&3), "free call in bb{bb}");
     }
+
+    // `_5 = try_gc_write_barrier(arr); _5 = pin_roots(&[..])`: the dest is
+    // not a unique Call def, so the pin stays. Erasing it would leave
+    // `shadow_stack_get` reading the barrier Int (`rewrite.py`
+    // `gen_write_barrier` / `llop.gc_writebarrier` VOID).
+    let mut shared_dest = body_of(vec![mv(19), mv(20)]);
+    shared_dest.body_mut()[1].statements.pop();
+    shared_dest.body_mut()[1].set_terminator_kind(call(6, vec![mv(9)], 5, 2));
+    shared_dest.body_mut()[3].statements.remove(0);
+    shared_dest.body_mut()[3].set_terminator_kind(call(7, vec![copy(12)], 13, 4));
+    shared_dest.body_mut()[4].statements.remove(0);
+    shared_dest.body_mut()[5].set_terminator_kind(call(7, vec![mv(16)], 17, 6));
+    shared_dest.body_mut()[2].set_terminator_kind(call(5, vec![copy(6)], 5, 3));
+    let plan = super::analyze_root_brackets_with(
+        &fixture_llbc(),
+        &shared_dest,
+        &super::MovedOutLocals::with_set(&shared_dest, bit_set::BitSet::new()),
+        name_of,
+        touches,
+    );
+    assert!(
+        !plan.scopes.contains(3),
+        "a pin_roots dest another Call writes keeps the bracket"
+    );
+
+    // `pin_roots` whose `get` this pass cannot name stays: erasing the pin
+    // leaves `shadow_stack_get` of that dest (`dunder_import_inner`
+    // `reload_import`).
+    let mut unread = body_of(vec![mv(19), mv(20)]);
+    unread.body_mut()[1].statements.pop();
+    unread.body_mut()[1].set_terminator_kind(call(6, vec![mv(9)], 5, 2));
+    unread.body_mut()[3].statements.remove(0);
+    unread.body_mut()[3].set_terminator_kind(call(5, vec![copy(1)], 13, 4));
+    unread.body_mut()[4].statements.remove(0);
+    unread.body_mut()[5].set_terminator_kind(call(5, vec![copy(1)], 17, 6));
+    let plan = super::analyze_root_brackets_with(
+        &fixture_llbc(),
+        &unread,
+        &super::MovedOutLocals::with_set(&unread, bit_set::BitSet::new()),
+        name_of,
+        touches,
+    );
+    assert!(
+        !plan.scopes.contains(3),
+        "a pin_roots run with no named get keeps the bracket"
+    );
+
+    // A classified `get` of a different dest (`shadow_stack_len` /
+    // `w_mod`) is not a read of the `pin_roots` dest.
+    let mut run_dests = std::collections::HashMap::new();
+    run_dests.insert(5usize, (3usize, 1usize));
+    let mut bases = std::collections::HashMap::new();
+    bases.insert(5usize, 3usize);
+    let offsets: std::collections::HashMap<usize, super::RootSlotSum> =
+        std::collections::HashMap::new();
+    assert!(
+        !super::scope_gets_read_pin_run(3, &[(4, 8, 0)], &run_dests, &bases, &offsets),
+        "a get of a len dest is not a read of the pin_roots dest"
+    );
+    assert!(
+        super::scope_gets_read_pin_run(3, &[(4, 5, 0)], &run_dests, &bases, &offsets),
+        "a get of the pin_roots dest is a read"
+    );
+    assert!(
+        super::scope_gets_read_pin_run(3, &[], &std::collections::HashMap::new(), &bases, &offsets),
+        "a pin_root-only bracket has no pin_roots dest to require"
+    );
 
     // A read of a slot some other guard's pin filled is not this one's.
     let mut stray = body_of(vec![mv(19), mv(20)]);

@@ -550,6 +550,34 @@ fn tuplehash_portal_reachable_symbolic_residual_scan_is_empty() {
 }
 
 #[test]
+fn list_extend_portal_reachable_symbolic_residual_scan_is_empty() {
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    let canonical =
+        crate::jitcode_runtime::portal_jitcode_for_key(crate::extend_state::LIST_EXTEND_PORTAL_KEY)
+            .expect("the build-time table registers the list_extend portal");
+    let portal = crate::jitcode_runtime::get_runtime_jitcode_by_index(canonical.index())
+        .expect("the list_extend portal index resolves to a runtime jitcode");
+
+    let scan = portal.reachable_symbolic_residuals();
+    let fresh = majit_metainterp::jitcode::compute_reachable_symbolic_residuals(&portal);
+    assert_eq!(
+        scan, &fresh,
+        "the build-time table must name the same closure a body scan walks",
+    );
+    assert!(
+        scan.visited_jitcodes > 0,
+        "the list_extend portal itself must be visited"
+    );
+    assert_eq!(
+        scan.targets,
+        Vec::<i64>::new(),
+        "named shadow_stack_get / next / drain residuals must resolve; \
+         a leftover target:closure.call hash aborts the jd3 walk",
+    );
+}
+
+#[test]
 fn propagated_subwalk_abort_cannot_rebind_its_pc_to_a_caller_frame() {
     let mut session = WalkSession::default();
 
@@ -29846,6 +29874,29 @@ fn residual_call_refused_up_front_records_exc_materialize_may_force_in_transpare
     assert_eq!(
         refused, None,
         "pyerror_to_exc_object must record inside a transparent helper: {refused:?}"
+    );
+}
+
+#[test]
+fn residual_call_refused_up_front_records_filter_portal_residual_in_transparent_helper() {
+    // `W_Filter.next_w` residual of `_filter_jitdriver`. `do_recursive_call`
+    // records that portal call from a helper MIFrame; the ABI wrapper is
+    // the codewriter's residual of the same call.
+    let addr = pyre_interpreter::jit_trace_fnaddrs()
+        .into_iter()
+        .find(|(path, _)| path.ends_with("filter_jitdriver_jit_abi"))
+        .map(|(_, addr)| addr)
+        .expect("filter_jitdriver_jit_abi is published");
+    let refused = residual_call_refused_up_front_probe_at(
+        majit_ir::OpCode::CallMayForceR,
+        majit_ir::ExtraEffect::RandomEffects,
+        true,
+        true,
+        addr,
+    );
+    assert_eq!(
+        refused, None,
+        "filter portal residual must record inside a transparent helper: {refused:?}"
     );
 }
 

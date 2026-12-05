@@ -10,6 +10,7 @@ use super::{
     cast_pointer_marker_op, dont_look_inside_return_token, no_tombstoned_leaves,
     push_cast_ptr_to_int, push_direct_ptradd, push_ptr_to_unsigned_cast,
     scalar_replace_named_struct_aggregates, tyref_to_attr_value_type_for_struct_field,
+    tyref_to_value_type,
 };
 
 use crate::flowspace::model::Variable;
@@ -3206,6 +3207,63 @@ fn ordinary_raw_adt_pointer_stamps_raw_owner_func_result() {
         header_of(i64_fd).return_type.as_deref(),
         Some("i64"),
         "a machine i64 result still stamps FUNC.RESULT"
+    );
+}
+
+/// `push_roots() -> RootScope` is a by-value raw ADT (save_point word).
+/// `history.getkind` of that word is int; a `"ref"` token would put the
+/// save_point in a JITFRAME GCREF slot.
+#[test]
+fn by_value_raw_adt_stamps_raw_owner_return_token() {
+    use std::collections::HashSet;
+    let owner = struct_decl(0, ident_path(&["fixture", "RootScope"]), i64_field(), false);
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "push_roots"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": {"Adt": {"id": 0, "generics": {
+                "regions": [], "types": [],
+                "const_generics": [], "trait_refs": []
+            }, "builtin": null}}
+        },
+        "body": "Opaque"
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [owner],
+            "fun_decls": [fun],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let empty_gc: HashSet<majit_ir::descr::StructId> = HashSet::new();
+    let fd = llbc.fn_by_id(0).expect("push_roots");
+    assert!(
+        matches!(
+            tyref_to_value_type(&fd.signature.output, &llbc),
+            ValueType::Int
+        ),
+        "by-value one-word raw ADT lives in the int bank, matching FUNC.RESULT"
+    );
+    assert_eq!(
+        dont_look_inside_return_token(
+            &fd.signature.output,
+            &llbc,
+            crate::ErrorCarrierSpec::default(),
+            &empty_gc,
+            &HashSet::<String>::new(),
+            None,
+        )
+        .as_deref(),
+        Some("raw:RootScope"),
+        "by-value raw ADT residual stays an int-bank token"
     );
 }
 
@@ -14980,6 +15038,135 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
     assert!(lowering.gc_mut_ref_signature(&call(2), &[]).is_none());
 }
 
+/// A `dont_look_inside` residual whose parameter is `*mut GCREF` wraps
+/// that extra-root slot as a MutRef cell. `collect_and_reserve` traces
+/// `*root`.
+#[test]
+fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let empty_g = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let gcrefopaque = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_g.clone()}
+    });
+    let gcref_alias = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": empty_g.clone()}
+    });
+    let gcref_slot = serde_json::json!({"RawPtr": [gcref_alias.clone(), "Mut"]});
+    let item = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        })
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": item(&["majit_gc", "header", "GCREFOpaque"]),
+                    "kind": "Opaque",
+                    "layout": [],
+                    "generics": empty_g.clone()
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": item(&["majit_gc", "header", "GCREF"]),
+                    "kind": {"Alias": {"aliased_ty": {"RawPtr": [gcrefopaque.clone(), "Mut"]}}},
+                    "layout": [],
+                    "generics": empty_g.clone()
+                }
+            ],
+            "fun_decls": [{
+                "def_id": 0,
+                "item_meta": item(&["gc_hook", "residual_gcref_slot"]),
+                "signature": {
+                    "is_unsafe": true,
+                    "inputs": [gcref_slot],
+                    "output": gcref_alias
+                },
+                "body": {"Unstructured": {
+                    "locals": {"arg_count": 0, "locals": []},
+                    "body": [],
+                    "span": span.clone()
+                }}
+            }],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+    let mut dont_look_inside = std::collections::HashSet::new();
+    dont_look_inside.insert("residual_gcref_slot".to_string());
+    let specialize_memo = std::collections::HashSet::new();
+    let subject: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {"arg_count": 0, "locals": []},
+        "body": [],
+    }))
+    .unwrap();
+    let accum = super::AccumulatorFacts::build(&llbc, &subject);
+    let tombstoned_leaves = std::collections::HashSet::new();
+    let gc_struct_ids = std::collections::HashSet::new();
+    let lowering = super::Lowering::new(
+        &llbc,
+        "fixture::holder".into(),
+        &subject,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        &specialize_memo,
+        &tombstoned_leaves,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &std::collections::HashSet::<String>::new(),
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+    let call = serde_json::from_value::<super::CallFunc>(serde_json::json!({
+        "Regular": {
+            "kind": {"Fun": 0},
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }))
+    .unwrap();
+    let sig = lowering
+        .gc_mut_ref_signature(&call, &[])
+        .expect("dont_look_inside *mut GCREF is a MutRef cell");
+    assert_eq!(sig.0, Some(0));
+    assert_eq!(sig.1.len(), 1);
+    assert_eq!(sig.1[0].0, 0);
+    assert!(
+        sig.1[0].1.starts_with("MutRef<"),
+        "extra-root cell name, got {}",
+        sig.1[0].1
+    );
+}
+
 /// `Arguments::new` holds `Option<Vec<PyObjectRef>>`. A `Vec` of one-word
 /// items is the address of its raw header, never null, so that `Option`
 /// keeps its enum tag instead of a null test, and no ref-kinded null
@@ -15073,8 +15260,11 @@ fn struct_ptr_write_copies_inlined_struct_field_leaves() {
                 _ => None,
             })
             .collect();
+        // The `ob_type` leaf copy is a class-word read feeding only a
+        // `typeptr` store, which `prune_dead_boxing_remnants` sweeps
+        // (`jtransform.py rewrite_op_setfield` `is_typeptr_getset`).
         assert!(
-            header_leaves.contains(&"ob_type") && header_leaves.contains(&"w_class"),
+            header_leaves.contains(&"w_class") && !header_leaves.contains(&"ob_type"),
             "offset-0 header is the `super` chain: inner PyObject descriptors, got {header_leaves:?}"
         );
     });
@@ -15125,8 +15315,11 @@ fn snapshot_frame_ctor_stores_inlined_header_as_leaves() {
                 _ => None,
             })
             .collect();
+        // The `ob_type` leaf copy is a class-word read feeding only a
+        // `typeptr` store, which `prune_dead_boxing_remnants` sweeps
+        // (`jtransform.py rewrite_op_setfield` `is_typeptr_getset`).
         assert!(
-            header_leaves.contains(&"ob_type") && header_leaves.contains(&"w_class"),
+            header_leaves.contains(&"w_class") && !header_leaves.contains(&"ob_type"),
             "offset-0 header is the `super` chain: inner PyObject descriptors, got {header_leaves:?}"
         );
     });

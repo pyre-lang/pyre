@@ -2473,6 +2473,44 @@ pub(in crate::front::mir) fn emit_payload_read(
     payload
 }
 
+/// Address of a tagged Option `Some` payload (`Option::as_ref` /
+/// `as_mut` → `Option<&T>`). `rewrite_op_getsubstruct` is
+/// `int_add(ptr, offsetof)` for `_gckind == raw`; `owner_declared_gc =
+/// Some(false)` is the same raw owner `mark_place_address_of` records
+/// for `BorrowAddress::RawEnumField`.
+pub(in crate::front::mir) fn emit_payload_addr(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    recv: Variable,
+    owner: &str,
+    owner_id: Option<majit_ir::descr::StructId>,
+    ty: ValueType,
+) -> Variable {
+    let payload = graph.alloc_value_var();
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: Some(payload.clone()),
+        kind: OpKind::FieldRead {
+            base: recv,
+            field: FieldDescriptor {
+                name: "__pos_0".to_string(),
+                owner_root: Some(owner.to_string()),
+                owner_id,
+                base_is_deref: None,
+                taken_by_address: true,
+                inline_vec: false,
+                vec_part: None,
+                owner_declared_gc: Some(false),
+                owner_typeptr_hint: false,
+                host_index: None,
+                scalar_word: None,
+            },
+            ty,
+            pure: true,
+        },
+    });
+    payload
+}
+
 /// Two Charon type-decl layouts describe the same bits: size, alignment,
 /// per-variant field offsets, and the discriminant encoding.
 pub(in crate::front::mir) fn type_layouts_equal(

@@ -39,7 +39,16 @@
 //! nested `RootScope`, as `RootedItems::new` packages one) is the
 //! nested-Open shape: the leftover is that dest, the caller drops it,
 //! and ParamSlots methods of the dest read the nested bracket the
-//! callee kept rather than this body's slot locals. A call whose resolved path is the
+//! callee kept rather than this body's slot locals.
+//!
+//! A raw owned-root-guard is the same leftover packaged in an ADT field:
+//! a free `majit_gc::shadow_stack::push` dest stored in a field of the
+//! returned struct, whose Drop does `get` then `pop_to` of that field
+//! (`shadowstack.py` `push_roots` / `pop_roots`). The pass scalar-replaces
+//! that pair: the field is a GC-reference holding the pushed value (the
+//! push argument before any `GcRef` wrap) and the jitcode root sets root
+//! it, so the constructor and Drop are depth-neutral. Recognition is the
+//! leaf calls and the index flow, not the type or function name. A call whose resolved path is the
 //! same declaration `alias_extended_functions_to_origportal` shares with the
 //! rewritten origportal takes that portal's effect: the portal body is
 //! RootScope-balanced. Anything the interpretation cannot model refuses
@@ -55,7 +64,7 @@ use std::time::Instant;
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
     CallFunc, FunDecl, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue, SpanRef,
-    Statement, StmtKind, SwitchTargets, TermKind, TyRef, Unstructured, UnwindKind,
+    Statement, StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured, UnwindKind,
     operand_json_place, splice_call_site,
 };
 use serde_json::{Value, json};
@@ -104,6 +113,17 @@ enum Leaf {
     GuardNew,
     /// `DictOperationGuard::root(k)`: Get of the k-th slot this guard published.
     GuardRoot,
+    /// Free `majit_gc::shadow_stack::push`. A dest that flows into a
+    /// returned ADT field whose Drop does `get` then `pop_to` of that
+    /// field is value-replaced (the field holds the GC word). Unpaired
+    /// calls stay residual: they are not this body's slots.
+    RawPush,
+    /// Free `majit_gc::shadow_stack::get` of a paired owned-root-guard
+    /// field. Dest is the GC word the field holds.
+    RawGet,
+    /// Free `majit_gc::shadow_stack::pop_to` / `try_pop_to`. Value-cell
+    /// of a paired Drop is a nop; unpaired calls stay residual.
+    RawPopTo,
     /// Touches the stack in a way this pass does not model.
     Unmodeled,
 }
@@ -154,6 +174,9 @@ fn classify_call(
             "drop" | "drop_in_place" => return Some((Leaf::Close, true)),
             _ => {}
         }
+    }
+    if let Some(kind) = classify_raw_shadow_stack_leaf(fd) {
+        return Some((kind, false));
     }
     if !segments.contains(&super::ROOT_SCOPE_MODULE) {
         return None;
@@ -227,6 +250,1026 @@ fn classify_call(
         _ => Leaf::Unmodeled,
     };
     Some((kind, false))
+}
+
+/// Free `majit_gc::shadow_stack::{push,get,pop_to,try_pop_to}`. Methods
+/// (`ShadowStackSlot::push`, `OwnerRootGuard::get`) carry an `Impl`
+/// segment; `gc_roots` wrappers (`shadow_stack_get`) live in that module
+/// and keep the modeled spelling.
+fn classify_raw_shadow_stack_leaf(fd: &FunDecl) -> Option<Leaf> {
+    if fd.item_meta.name.iter().any(|s| s.is_impl()) {
+        return None;
+    }
+    let path = fd.item_meta.name_path_str();
+    let mut segs = path.rsplit("::");
+    let leaf = segs.next()?;
+    let parent = segs.next()?;
+    if parent != "shadow_stack" {
+        return None;
+    }
+    if path.split("::").any(|s| s == super::ROOT_SCOPE_MODULE) {
+        return None;
+    }
+    match leaf {
+        "push" => Some(Leaf::RawPush),
+        "get" => Some(Leaf::RawGet),
+        "pop_to" | "try_pop_to" => Some(Leaf::RawPopTo),
+        _ => None,
+    }
+}
+
+fn is_raw_stack_leaf(leaf: Leaf) -> bool {
+    matches!(leaf, Leaf::RawPush | Leaf::RawGet | Leaf::RawPopTo)
+}
+
+/// ADT def_id of `ty`, peeling `Ref` / `RawPtr`. Used to match a Drop
+/// receiver (`&mut T` / `*mut T`) to the constructor's returned `T`.
+fn tyref_adt_def_id_peeled(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    if let Some(id) = super::output_adt_def_id_free(ty, llbc) {
+        return Some(id);
+    }
+    let node = super::tyref_node(ty, llbc)?;
+    let node = super::strip_ty_wrappers(node, llbc)?;
+    if let Some(id) = super::adt_node_def_id(node) {
+        return Some(id);
+    }
+    let inner = node.as_object()?.get("RawPtr")?.as_array()?.first()?;
+    let inner = super::strip_ty_wrappers(inner, llbc)?;
+    super::adt_node_def_id(inner)
+}
+
+/// Locals that `Use`-copy a seed, closed under forward-reachable assigns.
+fn close_use_copies(body: &Unstructured, llbc: &Llbc, seeds: &mut HashSet<usize>) {
+    let forward = super::forward_reachable_mask(llbc, body);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb, block) in body.body().iter().enumerate() {
+            if !forward.get(bb).copied().unwrap_or(false) {
+                continue;
+            }
+            for stmt in &block.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let Some(dest) = place_local(place) else {
+                    continue;
+                };
+                if seeds.contains(&dest) {
+                    continue;
+                }
+                let from = match rvalue {
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
+                        place_local(src).filter(|l| seeds.contains(l))
+                    }
+                    _ => None,
+                };
+                if from.is_some() {
+                    seeds.insert(dest);
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+fn local_flows_to_return(body: &Unstructured, llbc: &Llbc, local: usize) -> bool {
+    if local == 0 {
+        return true;
+    }
+    let mut copies = HashSet::from([local]);
+    close_use_copies(body, llbc, &mut copies);
+    copies.contains(&0)
+}
+
+/// Unique `RawPush` dest stored in field `F` of an ADT that reaches local 0.
+/// `None` when the body has a second push, a pop, or no such field.
+fn body_ctor_raw_field(body: &Unstructured, llbc: &Llbc) -> Option<(u64, u64, usize)> {
+    let forward = super::forward_reachable_mask(llbc, body);
+    let mut push_dest: Option<usize> = None;
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        match classify_call(call, llbc) {
+            Some((Leaf::RawPush, _)) => {
+                let dest = place_local(&call.dest)?;
+                if push_dest.replace(dest).is_some() {
+                    return None;
+                }
+            }
+            Some((Leaf::RawPopTo, _)) => return None,
+            _ => {}
+        }
+    }
+    let dest = push_dest?;
+    let adt = body
+        .locals
+        .locals
+        .first()
+        .and_then(|l| tyref_adt_def_id_peeled(&l.ty, llbc))?;
+    let mut copies = HashSet::from([dest]);
+    close_use_copies(body, llbc, &mut copies);
+    let mut found_field: Option<u64> = None;
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            match rvalue {
+                Rvalue::Aggregate(_, operands) => {
+                    let Some(agg_local) = place_local(place) else {
+                        continue;
+                    };
+                    if !local_flows_to_return(body, llbc, agg_local) {
+                        continue;
+                    }
+                    for (i, op) in operands.iter().enumerate() {
+                        if operand_local(op).is_some_and(|l| copies.contains(&l)) {
+                            if found_field.is_some_and(|f| f != i as u64) {
+                                return None;
+                            }
+                            found_field = Some(i as u64);
+                        }
+                    }
+                }
+                Rvalue::Use(op, _) => {
+                    let Some((base, field)) = tuple_field_of_local(place) else {
+                        continue;
+                    };
+                    if !local_flows_to_return(body, llbc, base) {
+                        continue;
+                    }
+                    if !operand_local(op).is_some_and(|l| copies.contains(&l)) {
+                        continue;
+                    }
+                    if found_field.is_some_and(|f| f != field) {
+                        return None;
+                    }
+                    found_field = Some(field);
+                }
+                _ => {}
+            }
+        }
+    }
+    let field = found_field?;
+    Some((adt, field, dest))
+}
+
+fn operand_index_field(op: &Operand, aliases: &HashSet<usize>) -> Option<u64> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            let (base, field) = tuple_field_of_local(p)?;
+            aliases.contains(&base).then_some(field)
+        }
+        Operand::Const(_) => None,
+    }
+}
+
+/// Drop of an ADT: `get` and `pop_to` of the same field of the receiver.
+fn body_drop_raw_field(body: &Unstructured, llbc: &Llbc) -> Option<(u64, u64)> {
+    if body.locals.arg_count < 1 {
+        return None;
+    }
+    let receiver = 1usize;
+    let adt = body
+        .locals
+        .locals
+        .get(receiver)
+        .and_then(|l| tyref_adt_def_id_peeled(&l.ty, llbc))?;
+    let forward = super::forward_reachable_mask(llbc, body);
+    let mut aliases = HashSet::from([receiver]);
+    close_use_copies(body, llbc, &mut aliases);
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let Some(dest) = place_local(place) else {
+                continue;
+            };
+            match rvalue {
+                Rvalue::Ref { place: src, .. } | Rvalue::RawPtr { place: src, .. } => {
+                    if place_local(src)
+                        .or_else(|| deref_of_local(src))
+                        .is_some_and(|l| aliases.contains(&l))
+                    {
+                        aliases.insert(dest);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && matches!(classify_call(call, llbc), Some((Leaf::RawPush, _)))
+        {
+            return None;
+        }
+    }
+    let mut field_origin: HashMap<usize, u64> = HashMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb, block) in body.body().iter().enumerate() {
+            if !forward.get(bb).copied().unwrap_or(false) {
+                continue;
+            }
+            for stmt in &block.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let Some(dest) = place_local(place) else {
+                    continue;
+                };
+                if field_origin.contains_key(&dest) {
+                    continue;
+                }
+                let Rvalue::Use(op, _) = rvalue else {
+                    continue;
+                };
+                let field = operand_index_field(op, &aliases)
+                    .or_else(|| operand_local(op).and_then(|l| field_origin.get(&l).copied()));
+                if let Some(field) = field {
+                    field_origin.insert(dest, field);
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut get_fields = HashSet::new();
+    let mut pop_fields = HashSet::new();
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        let Some(op) = call.args.first() else {
+            continue;
+        };
+        let field = operand_index_field(op, &aliases)
+            .or_else(|| operand_local(op).and_then(|l| field_origin.get(&l).copied()));
+        let Some(field) = field else {
+            continue;
+        };
+        match classify_call(call, llbc) {
+            Some((Leaf::RawGet, _)) => {
+                get_fields.insert(field);
+            }
+            Some((Leaf::RawPopTo, _)) => {
+                pop_fields.insert(field);
+            }
+            _ => {}
+        }
+    }
+    let mut shared = get_fields.intersection(&pop_fields);
+    let field = *shared.next()?;
+    if shared.next().is_some() {
+        return None;
+    }
+    Some((adt, field))
+}
+
+fn llbc_has_paired_drop(llbc: &Llbc, adt: u64, field: u64) -> bool {
+    llbc.iter_fun_decls().any(|fd| {
+        if !fd.has_unstructured_body() {
+            return false;
+        }
+        let Some(recv) = fd.signature.inputs.first() else {
+            return false;
+        };
+        if tyref_adt_def_id_peeled(recv, llbc) != Some(adt) {
+            return false;
+        }
+        let Some(body) = fd.unstructured_shared() else {
+            return false;
+        };
+        body_drop_raw_field(&body, llbc) == Some((adt, field))
+    })
+}
+
+/// Unstructured body (or one hop through a `Call`) does `get` then
+/// `pop_to` of one receiver field. Recognition is the leaf calls and
+/// the index flow, not the type or function name.
+///
+/// Drop glue is typically a single `Call` of `Drop::drop`; the
+/// destructor itself holds the pair. Walks this `FunDecl` only.
+pub(in crate::front::mir) fn fun_is_paired_raw_owned_root_guard_drop(
+    fd: &FunDecl,
+    llbc: &Llbc,
+) -> bool {
+    let Some(body) = fd.unstructured_shared() else {
+        return false;
+    };
+    body_or_callee_drop_raw_field(&body, llbc)
+}
+
+fn body_or_callee_drop_raw_field(body: &Unstructured, llbc: &Llbc) -> bool {
+    if body_drop_raw_field(body, llbc).is_some() {
+        return true;
+    }
+    let forward = super::forward_reachable_mask(llbc, body);
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        let Some(callee) = callee_fun_decl(call, llbc) else {
+            continue;
+        };
+        let Some(callee_body) = callee.unstructured_shared() else {
+            continue;
+        };
+        if body_drop_raw_field(&callee_body, llbc).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn llbc_has_paired_ctor(llbc: &Llbc, adt: u64, field: u64) -> bool {
+    llbc.iter_fun_decls().any(|fd| {
+        if !fd.has_unstructured_body() {
+            return false;
+        }
+        if tyref_adt_def_id_peeled(&fd.signature.output, llbc) != Some(adt) {
+            return false;
+        }
+        let Some(body) = fd.unstructured_shared() else {
+            return false;
+        };
+        body_ctor_raw_field(&body, llbc).is_some_and(|(a, f, _)| a == adt && f == field)
+    })
+}
+
+/// One-level pointer onto an ADT, or `llmemory.GCREF`. The `GcRef`
+/// integer newtype is not this: harvest peels it to the index word.
+fn tyref_is_gc_word(ty: &TyRef, llbc: &Llbc) -> bool {
+    if super::tyref_is_gcref_spelling(ty, llbc) {
+        return true;
+    }
+    if tyref_is_gcref_wrapper(ty, llbc) {
+        return false;
+    }
+    let Some(node) = super::tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(node) = super::strip_ty_wrappers(node, llbc) else {
+        return false;
+    };
+    let pointee = node
+        .get("RawPtr")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .or_else(|| {
+            node.get("Ref")
+                .and_then(Value::as_array)
+                .and_then(|a| a.get(1))
+        });
+    let Some(pointee) = pointee.and_then(|p| super::strip_ty_wrappers(p, llbc)) else {
+        return false;
+    };
+    super::adt_node_def_id(pointee).is_some()
+}
+
+/// `majit_ir::GcRef`: transparent usize newtype around pointer bits.
+fn tyref_is_gcref_wrapper(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(id) = tyref_adt_def_id_peeled(ty, llbc) else {
+        return false;
+    };
+    llbc.type_by_id(id)
+        .is_some_and(|td| majit_ir::descr::class_root_leaf(&td.item_meta.name_path()) == "GcRef")
+}
+
+fn struct_field_ty(llbc: &Llbc, adt: u64, field: u64) -> Option<&TyRef> {
+    let td = llbc.type_by_id(adt)?;
+    match &td.kind {
+        TypeDeclKind::Struct(fields) => fields.get(field as usize).map(|f| &f.ty),
+        _ => None,
+    }
+}
+
+fn json_to_tyref(value: &Value) -> TyRef {
+    serde_json::from_value(value.clone()).unwrap_or(TyRef::Other(value.clone().into()))
+}
+
+/// `*mut GCREFOpaque`: the Ref-kind GCREF word when the wrap chain is
+/// not visible. The pointee is the Opaque decl, never the `GCREF` alias.
+fn gcref_opaque_ptr_ty(llbc: &Llbc) -> Option<TyRef> {
+    let td = llbc.iter_type_decls().find(|td| {
+        matches!(td.kind, TypeDeclKind::Opaque)
+            && crate::annotator::bookkeeper::is_gcref_type_spelling(td.item_meta.name_path_str())
+    })?;
+    let adt = json!({
+        "Adt": {
+            "id": td.def_id,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    Some(TyRef::Other(json!({ "RawPtr": [adt, "Mut"] }).into()))
+}
+
+fn unique_raw_push_arg_local(body: &Unstructured, llbc: &Llbc) -> Option<usize> {
+    let forward = super::forward_reachable_mask(llbc, body);
+    let mut arg = None;
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        if !matches!(classify_call(call, llbc), Some((Leaf::RawPush, _))) {
+            continue;
+        }
+        let local = operand_local(call.args.first()?)?;
+        if arg.replace(local).is_some() {
+            return None;
+        }
+    }
+    arg
+}
+
+fn wrap_src_local(body: &Unstructured, llbc: &Llbc, dest: usize) -> Option<usize> {
+    let mut found = None;
+    for block in body.body() {
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            if place_local(place) != Some(dest) {
+                continue;
+            }
+            let src = match rvalue {
+                Rvalue::Use(op, _) | Rvalue::UnaryOp(_, op) | Rvalue::Cast(_, op, _) => {
+                    operand_local(op)
+                }
+                Rvalue::Aggregate(_, operands) if operands.len() == 1 => {
+                    let dest_ty = &body.locals.locals.get(dest)?.ty;
+                    tyref_is_gcref_wrapper(dest_ty, llbc)
+                        .then(|| operand_local(&operands[0]))
+                        .flatten()
+                }
+                _ => None,
+            };
+            if found.is_some() {
+                return None;
+            }
+            found = src;
+        }
+    }
+    found
+}
+
+fn wrap_chain_gc_source(body: &Unstructured, llbc: &Llbc, start: usize) -> Option<(usize, TyRef)> {
+    let mut cur = start;
+    let mut seen = HashSet::new();
+    for _ in 0..16 {
+        if !seen.insert(cur) {
+            break;
+        }
+        let ty = body.locals.locals.get(cur)?.ty.clone();
+        if tyref_is_gc_word(&ty, llbc) {
+            return Some((cur, ty));
+        }
+        cur = wrap_src_local(body, llbc, cur)?;
+    }
+    None
+}
+
+fn ctor_push_gc_ty(body: &Unstructured, llbc: &Llbc) -> Option<TyRef> {
+    let arg = unique_raw_push_arg_local(body, llbc)?;
+    if let Some((_, ty)) = wrap_chain_gc_source(body, llbc, arg) {
+        return Some(ty);
+    }
+    let ty = body.locals.locals.get(arg)?.ty.clone();
+    if tyref_is_gc_word(&ty, llbc) {
+        return Some(ty);
+    }
+    gcref_opaque_ptr_ty(llbc)
+}
+
+fn paired_raw_owned_root_guard_fields(llbc: &Llbc) -> Vec<(u64, u64, TyRef)> {
+    let mut out = Vec::new();
+    for fd in llbc.iter_fun_decls() {
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        let Some(body) = fd.unstructured_shared() else {
+            continue;
+        };
+        let Some((adt, field, _)) = body_ctor_raw_field(&body, llbc) else {
+            continue;
+        };
+        if !llbc_has_paired_drop(llbc, adt, field) {
+            continue;
+        }
+        if out.iter().any(|(a, f, _)| *a == adt && *f == field) {
+            continue;
+        }
+        let Some(gc_ty) = ctor_push_gc_ty(&body, llbc) else {
+            continue;
+        };
+        out.push((adt, field, gc_ty));
+    }
+    out
+}
+
+/// Retype each paired raw owned-root-guard field to the pushed GC word
+/// before intern harvest, so the STRUCT field kind the codewriter reads
+/// is Ref.
+pub(crate) fn retype_paired_raw_owned_root_guard_fields(llbc: &mut Llbc) {
+    let pairs = paired_raw_owned_root_guard_fields(llbc);
+    if pairs.is_empty() {
+        return;
+    }
+    for td in llbc.type_decls_mut() {
+        for (adt, field, gc_ty) in &pairs {
+            if td.def_id != *adt {
+                continue;
+            }
+            let TypeDeclKind::Struct(fields) = &mut td.kind else {
+                continue;
+            };
+            if let Some(f) = fields.get_mut(*field as usize) {
+                f.ty = gc_ty.clone();
+            }
+        }
+    }
+}
+
+fn paired_field_gc_ty(llbc: &Llbc, adt: u64, field: u64) -> Option<TyRef> {
+    if let Some(ty) = struct_field_ty(llbc, adt, field).filter(|ty| tyref_is_gc_word(ty, llbc)) {
+        return Some(ty.clone());
+    }
+    paired_raw_owned_root_guard_fields(llbc)
+        .into_iter()
+        .find(|(a, f, _)| *a == adt && *f == field)
+        .map(|(_, _, ty)| ty)
+}
+
+fn place_json_is_field(place: &Value) -> Option<(&Value, u64)> {
+    let arr = place.get("kind")?.get("Projection")?.as_array()?;
+    let field = arr.get(1)?.get("Field")?.as_array()?.get(1)?.as_u64()?;
+    Some((arr.first()?, field))
+}
+
+fn place_paired_gc_ty_json(place: &Value, llbc: &Llbc) -> Option<Value> {
+    let (inner, field) = place_json_is_field(place)?;
+    let adt = ty_json_adt_id(inner.get("ty")?, llbc)?;
+    let field_ty = struct_field_ty(llbc, adt, field)?;
+    tyref_is_gc_word(field_ty, llbc).then(|| super::tyref_as_json(field_ty))
+}
+
+fn rvalue_use_place(rvalue: &Value) -> Option<&Value> {
+    operand_json_place(rvalue.get("Use")?.get(0)?)
+}
+
+fn json_is_place(v: &Value) -> bool {
+    v.get("kind").is_some() && v.get("ty").is_some()
+}
+
+fn place_json_local(place: &Value) -> Option<usize> {
+    place
+        .get("kind")?
+        .get("Local")?
+        .as_u64()
+        .map(|n| n as usize)
+}
+
+fn json_ty_is_gc_word(ty: &Value, llbc: &Llbc) -> bool {
+    tyref_is_gc_word(&json_to_tyref(ty), llbc)
+}
+
+/// ADT id of an Aggregate dest. The place's own `ty` is preferred; a
+/// `Local(n)` whose place ty is intern-elided (`Deduplicated`) falls
+/// back to the local's declared type.
+fn dest_adt_id(
+    dest: &Value,
+    llbc: &Llbc,
+    local_ty: impl Fn(usize) -> Option<TyRef>,
+) -> Option<u64> {
+    if let Some(id) = dest.get("ty").and_then(|ty| ty_json_adt_id(ty, llbc)) {
+        return Some(id);
+    }
+    local_ty(place_json_local(dest)?).and_then(|ty| tyref_adt_def_id_peeled(&ty, llbc))
+}
+
+fn aggregate_field_mismatch(assign: &Value, llbc: &Llbc, adt: Option<u64>) -> bool {
+    let Some(operands) = assign
+        .get(1)
+        .and_then(|rv| rv.get("Aggregate"))
+        .and_then(|agg| agg.get(1))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let Some(adt) = adt else {
+        return false;
+    };
+    for (i, op) in operands.iter().enumerate() {
+        let Some(field_ty) = struct_field_ty(llbc, adt, i as u64) else {
+            continue;
+        };
+        if !tyref_is_gc_word(field_ty, llbc) {
+            continue;
+        }
+        let Some(op_ty) = operand_json_ty(op) else {
+            continue;
+        };
+        if !tyref_is_gc_word(&json_to_tyref(&op_ty), llbc) {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_needs_guard_retype(
+    v: &Value,
+    llbc: &Llbc,
+    locals: &[majit_charon_reader::ullbc::Local],
+) -> bool {
+    if let Some(assign) = v.get("Assign") {
+        let adt = assign
+            .get(0)
+            .and_then(|dest| dest_adt_id(dest, llbc, |n| locals.get(n).map(|l| l.ty.clone())));
+        if aggregate_field_mismatch(assign, llbc, adt) {
+            return true;
+        }
+    }
+    if json_is_place(v) {
+        if place_paired_gc_ty_json(v, llbc).is_some()
+            && v.get("ty").is_some_and(|ty| !json_ty_is_gc_word(ty, llbc))
+        {
+            return true;
+        }
+        // Emit patches the dest place ty to the GC word while the local
+        // declaration stays the index word. That mismatch is the body
+        // retype signal; a place whose local is already a GC word is
+        // not. A `GcRef.0` of a wrapper is rewritten only when that
+        // local is already in the retype set (the Drop GET dest).
+        if let Some(local) = place_json_local(v)
+            && v.get("ty").is_some_and(|ty| json_ty_is_gc_word(ty, llbc))
+            && locals
+                .get(local)
+                .is_some_and(|l| !tyref_is_gc_word(&l.ty, llbc))
+        {
+            return true;
+        }
+    }
+    match v {
+        Value::Object(map) => map
+            .values()
+            .any(|nested| json_needs_guard_retype(nested, llbc, locals)),
+        Value::Array(items) => items
+            .iter()
+            .any(|nested| json_needs_guard_retype(nested, llbc, locals)),
+        _ => false,
+    }
+}
+
+fn body_needs_guard_retype(body: &Unstructured, llbc: &Llbc) -> bool {
+    let locals = body.locals.locals.as_slice();
+    for block in body.body() {
+        if json_needs_guard_retype(block.terminator.kind_value(), llbc, locals) {
+            return true;
+        }
+        for stmt in &block.statements {
+            if json_needs_guard_retype(stmt.kind_value(), llbc, locals) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn note_assign_retype(
+    kind: &Value,
+    llbc: &Llbc,
+    local_ty: impl Fn(usize) -> Option<TyRef>,
+    map: &mut HashMap<usize, Value>,
+) -> bool {
+    let Some(assign) = kind.get("Assign") else {
+        return false;
+    };
+    let Some(dest) = assign.get(0) else {
+        return false;
+    };
+    let Some(rvalue) = assign.get(1) else {
+        return false;
+    };
+    let mut grew = false;
+    if let Some(gc_ty) = place_paired_gc_ty_json(dest, llbc)
+        && let Some(src) = rvalue_use_place(rvalue).and_then(place_json_local)
+    {
+        grew |= map.insert(src, gc_ty).is_none();
+    }
+    if let Some(dest_l) = place_json_local(dest) {
+        if let Some(ty) = dest.get("ty")
+            && json_ty_is_gc_word(ty, llbc)
+            && local_ty(dest_l).is_none_or(|declared| !tyref_is_gc_word(&declared, llbc))
+        {
+            grew |= map.insert(dest_l, ty.clone()).is_none();
+        }
+        if let Some(src_place) = rvalue_use_place(rvalue) {
+            if let Some(gc_ty) = place_paired_gc_ty_json(src_place, llbc) {
+                grew |= map.insert(dest_l, gc_ty).is_none();
+            }
+            if let Some(src_l) = place_json_local(src_place)
+                && let Some(ty) = map.get(&src_l).cloned()
+            {
+                grew |= map.insert(dest_l, ty).is_none();
+            }
+        }
+        if let Some(operands) = rvalue
+            .get("Aggregate")
+            .and_then(|agg| agg.get(1))
+            .and_then(Value::as_array)
+            && let Some(adt) = dest_adt_id(dest, llbc, &local_ty)
+        {
+            for (i, op) in operands.iter().enumerate() {
+                let Some(field_ty) = struct_field_ty(llbc, adt, i as u64) else {
+                    continue;
+                };
+                if !tyref_is_gc_word(field_ty, llbc) {
+                    continue;
+                }
+                let Some(src) = operand_json_place(op).and_then(place_json_local) else {
+                    continue;
+                };
+                grew |= map.insert(src, super::tyref_as_json(field_ty)).is_none();
+            }
+        }
+    }
+    grew
+}
+
+fn json_local_ty(locals: &[Value], n: usize) -> Option<TyRef> {
+    locals
+        .get(n)
+        .and_then(|loc| loc.get("ty"))
+        .map(json_to_tyref)
+}
+
+fn collect_retype_locals(u: &Value, llbc: &Llbc) -> HashMap<usize, Value> {
+    let mut map = HashMap::new();
+    let Some(blocks) = u.get("body").and_then(Value::as_array) else {
+        return map;
+    };
+    let locals = u
+        .get("locals")
+        .and_then(|l| l.get("locals"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in blocks {
+            if let Some(stmts) = block.get("statements").and_then(Value::as_array) {
+                for stmt in stmts {
+                    let kind = stmt.get("kind").unwrap_or(stmt);
+                    if note_assign_retype(kind, llbc, |n| json_local_ty(locals, n), &mut map) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn rewrite_places_in_value(
+    v: &mut Value,
+    retype: &HashMap<usize, Value>,
+    unwrap: &HashSet<usize>,
+    llbc: &Llbc,
+) {
+    match v {
+        Value::Object(map) => {
+            let is_place = map.contains_key("kind") && map.contains_key("ty");
+            if is_place {
+                let field0 = map
+                    .get("kind")
+                    .and_then(|k| k.get("Projection"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        let field = arr.get(1)?.get("Field")?.as_array()?.get(1)?.as_u64()?;
+                        (field == 0)
+                            .then(|| arr.first()?.get("kind")?.get("Local")?.as_u64())
+                            .flatten()
+                    });
+                if let Some(local) = field0.map(|n| n as usize)
+                    && unwrap.contains(&local)
+                    && let Some(ty) = retype.get(&local)
+                {
+                    map.insert("kind".into(), json!({ "Local": local }));
+                    map.insert("ty".into(), ty.clone());
+                    return;
+                }
+                if let Some(local) = map
+                    .get("kind")
+                    .and_then(|k| k.get("Local"))
+                    .and_then(Value::as_u64)
+                    && let Some(ty) = retype.get(&(local as usize))
+                {
+                    map.insert("ty".into(), ty.clone());
+                }
+            }
+            for nested in map.values_mut() {
+                rewrite_places_in_value(nested, retype, unwrap, llbc);
+            }
+            if is_place {
+                let field_ty = map.get("kind").and_then(|kind| {
+                    let arr = kind.get("Projection")?.as_array()?;
+                    let field = arr.get(1)?.get("Field")?.as_array()?.get(1)?.as_u64()?;
+                    let inner_ty = arr.first()?.get("ty")?;
+                    let adt = ty_json_adt_id(inner_ty, llbc)?;
+                    let field_ty = struct_field_ty(llbc, adt, field)?;
+                    tyref_is_gc_word(field_ty, llbc).then(|| super::tyref_as_json(field_ty))
+                });
+                if let Some(ty) = field_ty {
+                    map.insert("ty".into(), ty);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for nested in items {
+                rewrite_places_in_value(nested, retype, unwrap, llbc);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn retype_paired_guard_in_body(body: &mut Unstructured, llbc: &Llbc) {
+    if !body_needs_guard_retype(body, llbc) {
+        return;
+    }
+    let unwrap: HashSet<usize> = body
+        .locals
+        .locals
+        .iter()
+        .enumerate()
+        .filter(|(_, loc)| tyref_is_gcref_wrapper(&loc.ty, llbc))
+        .map(|(i, _)| i)
+        .collect();
+    let mut u = unstructured_json_from_body(body);
+    let retype = collect_retype_locals(&u, llbc);
+    if retype.is_empty() {
+        return;
+    }
+    let retype_keys: HashSet<usize> = retype.keys().copied().collect();
+    let unwrap_cells: HashSet<usize> = unwrap.intersection(&retype_keys).copied().collect();
+    if let Some(locals) = u
+        .get_mut("locals")
+        .and_then(|l| l.get_mut("locals"))
+        .and_then(Value::as_array_mut)
+    {
+        for (i, loc) in locals.iter_mut().enumerate() {
+            if let Some(ty) = retype.get(&i) {
+                loc["ty"] = ty.clone();
+            }
+        }
+    }
+    if let Some(blocks) = u.get_mut("body").and_then(Value::as_array_mut) {
+        for block in blocks {
+            rewrite_places_in_value(block, &retype, &unwrap_cells, llbc);
+        }
+    }
+    if let Ok(next) = serde_json::from_value::<Unstructured>(u) {
+        *body = next;
+    }
+}
+
+/// Locals (and Drop receiver field) that hold the rooted word after
+/// value-replace. Empty when this body is not half of a paired raw guard.
+struct RawValueErase {
+    locals: HashSet<usize>,
+    drop_field: Option<(usize, u64)>,
+    gc_src: Option<usize>,
+    gc_ty: Option<Value>,
+}
+
+impl RawValueErase {
+    fn none() -> Self {
+        Self {
+            locals: HashSet::new(),
+            drop_field: None,
+            gc_src: None,
+            gc_ty: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.locals.is_empty() && self.drop_field.is_none()
+    }
+
+    fn is_local(&self, local: usize) -> bool {
+        self.locals.contains(&local)
+    }
+
+    fn is_operand(&self, op: Option<&Operand>) -> bool {
+        let Some(op) = op else {
+            return false;
+        };
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => {
+                if place_local(p).is_some_and(|l| self.locals.contains(&l)) {
+                    return true;
+                }
+                tuple_field_of_local(p).is_some_and(|key| self.drop_field == Some(key))
+            }
+            Operand::Const(_) => false,
+        }
+    }
+}
+
+fn raw_value_erase(body: &Unstructured, llbc: &Llbc) -> RawValueErase {
+    if let Some((adt, field, dest)) = body_ctor_raw_field(body, llbc)
+        && llbc_has_paired_drop(llbc, adt, field)
+    {
+        let mut locals = HashSet::from([dest]);
+        close_use_copies(body, llbc, &mut locals);
+        let gc_ty = ctor_push_gc_ty(body, llbc);
+        let gc_src = unique_raw_push_arg_local(body, llbc)
+            .and_then(|arg| wrap_chain_gc_source(body, llbc, arg).map(|(l, _)| l));
+        return RawValueErase {
+            locals,
+            drop_field: None,
+            gc_src,
+            gc_ty: gc_ty.as_ref().map(super::tyref_as_json),
+        };
+    }
+    if let Some((adt, field)) = body_drop_raw_field(body, llbc)
+        && llbc_has_paired_ctor(llbc, adt, field)
+    {
+        let mut aliases = HashSet::from([1usize]);
+        close_use_copies(body, llbc, &mut aliases);
+        let mut locals = HashSet::new();
+        let forward = super::forward_reachable_mask(llbc, body);
+        for (bb, block) in body.body().iter().enumerate() {
+            if !forward.get(bb).copied().unwrap_or(false) {
+                continue;
+            }
+            for stmt in &block.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let Some(dest) = place_local(place) else {
+                    continue;
+                };
+                match rvalue {
+                    Rvalue::Ref { place: src, .. } | Rvalue::RawPtr { place: src, .. } => {
+                        if place_local(src)
+                            .or_else(|| deref_of_local(src))
+                            .is_some_and(|l| aliases.contains(&l))
+                        {
+                            aliases.insert(dest);
+                        }
+                    }
+                    Rvalue::Use(op, _) => {
+                        if operand_index_field(op, &aliases) == Some(field) {
+                            locals.insert(dest);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+                && matches!(classify_call(call, llbc), Some((Leaf::RawGet, _)))
+                && let Some(dest) = place_local(&call.dest)
+            {
+                locals.insert(dest);
+            }
+        }
+        close_use_copies(body, llbc, &mut locals);
+        return RawValueErase {
+            locals,
+            drop_field: Some((1, field)),
+            gc_src: None,
+            gc_ty: paired_field_gc_ty(llbc, adt, field).map(|ty| super::tyref_as_json(&ty)),
+        };
+    }
+    RawValueErase::none()
 }
 
 /// `FrameAnchor` ops are identities (`frame_anchor::classify`); they do
@@ -814,6 +1857,16 @@ fn copy_operand_json(op: &Value) -> Value {
     }
 }
 
+fn ty_json_adt_id(ty: &Value, llbc: &Llbc) -> Option<u64> {
+    super::strip_ty_wrappers(ty, llbc).and_then(super::adt_node_def_id)
+}
+
+/// Copy `src` into `dest`. Both sides are one GC word after the paired
+/// field is retyped; the `GcRef.0` integer projection is not emitted.
+fn value_replace_rvalue(_dest_json: &Value, src_op: &Value, _llbc: &Llbc) -> Value {
+    json!({ "Use": [copy_operand_json(src_op), "Yes"] })
+}
+
 fn operand_json_ty(value: &Value) -> Option<Value> {
     operand_json_place(value).and_then(|p| p.get("ty")).cloned()
 }
@@ -1276,10 +2329,21 @@ enum GetterAnswer {
     Slice { slice_local: usize, k: usize },
 }
 
-/// Peel a closure call of a [`SlotGetter`] down to the static slot index and
-/// the temporaries that only build the capture (`peel_closure_capture`,
-/// `peel_captured_index`, `peel_getter_addend`).
-fn try_slot_getter_call(
+/// Own pin dests [`try_slot_getter_call`] peels a capture against.
+fn slot_getter_own_pin_spec(spec: &Special) -> bool {
+    matches!(
+        spec,
+        Special::Index { .. }
+            | Special::IndexPair { .. }
+            | Special::SliceBase { .. }
+            | Special::SliceIndex { .. }
+            | Special::SliceIndexPair { .. }
+    )
+}
+
+/// Peel a classified [`SlotGetter`] as far as the captured own pin dest.
+/// `None` means the capture is not an own pin dest in `specials`.
+fn slot_getter_own_index_local(
     body: &Unstructured,
     llbc: &Llbc,
     call: &majit_charon_reader::ullbc::CallPayload,
@@ -1288,7 +2352,7 @@ fn try_slot_getter_call(
     call_dests: &bit_set::BitSet,
     forward_blocks: &[bool],
     cache: &mut HashMap<u64, Option<SlotGetter>>,
-) -> Option<(GetterAnswer, Vec<usize>)> {
+) -> Option<(SlotGetter, usize, super::PeeledCapture, Vec<usize>)> {
     let CallFunc::Regular(reg) = &call.func else {
         return None;
     };
@@ -1298,14 +2362,7 @@ fn try_slot_getter_call(
     let mut bases = HashMap::new();
     let mut candidates = bit_set::BitSet::new();
     for (local, spec) in specials {
-        if matches!(
-            spec,
-            Special::Index { .. }
-                | Special::IndexPair { .. }
-                | Special::SliceBase { .. }
-                | Special::SliceIndex { .. }
-                | Special::SliceIndexPair { .. }
-        ) {
+        if slot_getter_own_pin_spec(spec) {
             bases.insert(*local, 0);
             candidates.insert(0);
         }
@@ -1332,9 +2389,59 @@ fn try_slot_getter_call(
     };
     let (index_local, _, index_carriers) =
         super::peel_captured_index(llbc, body, &index, &peeled.capture)?;
+    specials
+        .get(&index_local)
+        .is_some_and(slot_getter_own_pin_spec)
+        .then_some((kind, index_local, peeled, index_carriers))
+}
+
+/// Peel a closure call of a [`SlotGetter`] down to the static slot index and
+/// the temporaries that only build the capture (`peel_closure_capture`,
+/// `peel_captured_index`, `peel_getter_addend`).
+fn try_slot_getter_call(
+    body: &Unstructured,
+    llbc: &Llbc,
+    call: &majit_charon_reader::ullbc::CallPayload,
+    specials: &HashMap<usize, Special>,
+    assigned: &HashMap<usize, usize>,
+    call_dests: &bit_set::BitSet,
+    forward_blocks: &[bool],
+    cache: &mut HashMap<u64, Option<SlotGetter>>,
+) -> Option<(GetterAnswer, Vec<usize>)> {
+    let (kind, index_local, peeled, index_carriers) = slot_getter_own_index_local(
+        body,
+        llbc,
+        call,
+        specials,
+        assigned,
+        call_dests,
+        forward_blocks,
+        cache,
+    )?;
     let peel_kind = match kind {
         SlotGetter::Capture | SlotGetter::CapturePlusConst(_) => super::RootSlotGetter::Capture,
         SlotGetter::CapturePlusArg => super::RootSlotGetter::CapturePlusArg,
+    };
+    let offsets: HashMap<usize, super::RootSlotSum> = HashMap::new();
+    let len_index: HashMap<usize, (usize, usize)> = HashMap::new();
+    let aliases: HashMap<usize, usize> = HashMap::new();
+    let mut bases = HashMap::new();
+    let mut candidates = bit_set::BitSet::new();
+    for (local, spec) in specials {
+        if slot_getter_own_pin_spec(spec) {
+            bases.insert(*local, 0);
+            candidates.insert(0);
+        }
+    }
+    let index = super::RootGetterIndex {
+        assigned,
+        bases: &bases,
+        offsets: &offsets,
+        len_index: &len_index,
+        candidates: &candidates,
+        aliases: &aliases,
+        call_dests,
+        forward_blocks,
     };
     let addend = super::peel_getter_addend(llbc, body, &index, peel_kind, &call.args)?;
     let body_addend = match kind {
@@ -1374,6 +2481,16 @@ fn try_slot_getter_call(
         return None;
     }
     Some((answer, carriers))
+}
+
+fn call_is_slot_getter(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+    cache: &mut HashMap<u64, Option<SlotGetter>>,
+) -> bool {
+    call_fun_decl_id(call)
+        .and_then(|id| slot_getter_of(llbc, id, cache))
+        .is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1494,6 +2611,9 @@ struct EraseWalk<'a> {
     slice_set_sites: &'a mut Vec<SliceSetSite>,
     /// Published slices whose `CopyRange` restore was dropped.
     copy_range_slices: &'a mut Vec<usize>,
+    /// Value-cells of a paired raw owned-root-guard (`RawPush` dest /
+    /// Drop field). Empty when this body is not that shape.
+    raw_value: &'a RawValueErase,
 }
 
 impl<'a> EraseWalk<'a> {
@@ -2865,6 +3985,23 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             ));
                         }
                     }
+                    Leaf::RawGet => {
+                        if !cx.raw_value.is_operand(call.args.get(arg0)) {
+                            return Err("unmodeled-stack-op");
+                        }
+                        if cx.emit() {
+                            let src = args_json.get(arg0).ok_or("pin-value-untyped")?;
+                            let mut dest = dest_json.clone();
+                            if let Some(ty) = cx.raw_value.gc_ty.as_ref() {
+                                dest["ty"] = ty.clone();
+                            }
+                            let rvalue = value_replace_rvalue(&dest, src, cx.llbc);
+                            stmts.push(assign_json(dest, rvalue));
+                        }
+                        cx.record_term(bb, *target, stmts);
+                        cx.reach(bb, ERASE_SINGLE_EDGE, depth, lo, rel, open)?;
+                        continue;
+                    }
                     Leaf::Get => {
                         let index_local = call.args.get(arg0).and_then(operand_local);
                         match index_local.and_then(|l| cx.specials.get(&l).copied()) {
@@ -3098,6 +4235,71 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             ));
                         }
                     }
+                    Leaf::RawPush => {
+                        let dest = dest.ok_or("index-dest-projected")?;
+                        let value = args_json.get(0).ok_or("pin-value-untyped")?;
+                        if cx.raw_value.is_local(dest) {
+                            if cx.emit() {
+                                let mut dest_place = dest_json.clone();
+                                if let Some(ty) = cx.raw_value.gc_ty.as_ref() {
+                                    dest_place["ty"] = ty.clone();
+                                }
+                                let src = if let (Some(local), Some(ty)) =
+                                    (cx.raw_value.gc_src, dest_place.get("ty"))
+                                {
+                                    json!({ "Read": local_place_json(local, ty) })
+                                } else {
+                                    copy_operand_json(value)
+                                };
+                                let rvalue = value_replace_rvalue(&dest_place, &src, cx.llbc);
+                                stmts.push(assign_json(dest_place, rvalue));
+                            }
+                        } else {
+                            let ty = operand_json_ty(value).ok_or("pin-value-untyped")?;
+                            cx.ensure_slot_ty(ty.clone());
+                            cx.record_slot_ty(depth, &ty)?;
+                            if cx.emit() {
+                                stmts.push(assign_json(
+                                    local_place_json(cx.slot_local(depth), &ty),
+                                    json!({ "Use": [copy_operand_json(value), "Yes"] }),
+                                ));
+                            }
+                            cx.bind(
+                                dest,
+                                Special::Index {
+                                    k: depth,
+                                    relative: false,
+                                    floor: 0,
+                                },
+                            )?;
+                            pin_depth(&mut depth, &mut lo, 1);
+                            cx.bump_slot_count(depth);
+                        }
+                    }
+                    Leaf::RawPopTo => {
+                        if cx.raw_value.is_operand(call.args.first()) {
+                            // Value-cell: the matching push was replaced by a
+                            // copy of the GC word; nothing remains to rewind.
+                        } else {
+                            let index_local = call
+                                .args
+                                .first()
+                                .and_then(operand_local)
+                                .ok_or("close-without-guard")?;
+                            let k = match cx.specials.get(&index_local).copied() {
+                                Some(Special::Index { k, .. } | Special::IndexPair { k, .. }) => k,
+                                _ => return Err("close-without-guard"),
+                            };
+                            if k > depth {
+                                return Err("close-above-depth");
+                            }
+                            if k <= lo {
+                                lo = k;
+                                rel = 0;
+                            }
+                            depth = k;
+                        }
+                    }
                     Leaf::Unmodeled => unreachable!("refused above"),
                 }
                 cx.record_term(bb, *target, stmts);
@@ -3175,6 +4377,7 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
     let n_locals = body.locals.locals.len();
     let mut classified: HashMap<usize, (Leaf, bool)> = HashMap::new();
     let forward_blocks = super::forward_reachable_mask(llbc, body);
+    let raw_value = raw_value_erase(body, llbc);
     for (bb, block) in body.body().iter().enumerate() {
         if !forward_blocks[bb] {
             continue;
@@ -3182,6 +4385,9 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
             && let Some(class) = classify_call(call, llbc)
         {
+            if is_raw_stack_leaf(class.0) && raw_value.is_empty() {
+                continue;
+            }
             classified.insert(bb, class);
         }
     }
@@ -3215,6 +4421,13 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
             && classify_call(call, llbc).is_none()
             && !call_is_anchor_identity(call, llbc)
         {
+            // `reload_import = |i| get(base + i)` is ParamSlots on the
+            // addend, but the captured `base` is this body's pin dest.
+            // The walk answers it as Get (`shadowstack.py` `push_roots`);
+            // refusing here would keep residual `pin_roots` + `get`.
+            if call_is_slot_getter(call, llbc, &mut getter_cache) {
+                continue;
+            }
             let effect = resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
             if effect.refuses_erase()
                 && !callee_leftover_is_owned_scope(call, llbc, &owned_scope_locals)
@@ -3339,6 +4552,7 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
             arm_exit: &mut arm_exit,
             slice_set_sites: &mut slice_set_sites,
             copy_range_slices: &mut copy_range_slices,
+            raw_value: &raw_value,
         };
         run_erase_walk(&mut cx)?;
     }
@@ -3411,6 +4625,7 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
             arm_exit: &mut arm_exit,
             slice_set_sites: &mut slice_set_sites,
             copy_range_slices: &mut copy_range_slices,
+            raw_value: &raw_value,
         };
         run_erase_walk(&mut cx)?;
     }
@@ -3654,7 +4869,7 @@ fn block_rewinds_scope(
 ) -> bool {
     if matches!(
         classified.get(&bb),
-        Some((Leaf::Close | Leaf::ItemsClose, _))
+        Some((Leaf::Close | Leaf::ItemsClose | Leaf::RawPopTo, _))
     ) {
         return true;
     }
@@ -3801,7 +5016,7 @@ fn block_rewind_open_depth(
 ) -> Option<usize> {
     if matches!(
         classified.get(&bb),
-        Some((Leaf::Close | Leaf::ItemsClose, _))
+        Some((Leaf::Close | Leaf::ItemsClose | Leaf::RawPopTo, _))
     ) {
         let call = match body.body().get(bb).and_then(|b| b.term_ref(llbc).ok()) {
             Some(TermKind::Call { call, .. }) => call,
@@ -3811,8 +5026,14 @@ fn block_rewind_open_depth(
             .args
             .first()
             .and_then(operand_local)
-            .and_then(|l| special_open_guard(specials, l))
-            .map(|(d, _)| d);
+            .and_then(|l| match specials.get(&l) {
+                Some(Special::Index { k, .. } | Special::IndexPair { k, .. })
+                    if matches!(classified.get(&bb), Some((Leaf::RawPopTo, _))) =>
+                {
+                    Some(*k)
+                }
+                _ => special_open_guard(specials, l).map(|(d, _)| d),
+            });
     }
     match body.body().get(bb).and_then(|b| b.term_ref(llbc).ok()) {
         Some(TermKind::Drop { place, .. }) => {
@@ -4701,6 +5922,7 @@ pub(super) fn erase_shadow_stack(
     // The root-stack runtime itself implements the leaves this pass removes;
     // its bodies stay as written for the callers that keep their brackets.
     if fd.item_meta.name_path_str().contains("::gc_roots::")
+        || classify_raw_shadow_stack_leaf(fd).is_some()
         || super::frame_anchor::is_helper(fd, llbc)
     {
         return Ok(None);
@@ -4804,9 +6026,10 @@ pub(super) fn erase_shadow_stack(
         }
         block["statements"] = Value::Array(new);
     }
-    serde_json::from_value::<Unstructured>(u)
-        .map(Some)
-        .map_err(|_| "rewritten-body-unparsable")
+    let mut erased =
+        serde_json::from_value::<Unstructured>(u).map_err(|_| "rewritten-body-unparsable")?;
+    retype_paired_guard_in_body(&mut erased, llbc);
+    Ok(Some(erased))
 }
 
 fn span_ref_json(span: &SpanRef) -> Value {
@@ -5033,13 +6256,19 @@ pub(super) fn erase_or_keep(
 ) -> Unstructured {
     match erase_after_inlining(fd, &body, llbc, always_inline) {
         Ok(Some(erased)) => erased,
-        Ok(None) => body,
+        Ok(None) => {
+            let mut body = body;
+            retype_paired_guard_in_body(&mut body, llbc);
+            body
+        }
         Err(reason) => {
             crate::decline::record(
                 crate::decline::gate::SHADOW_STACK_ERASE,
                 reason,
                 format_args!("{}", fd.item_meta.name_path_str()),
             );
+            let mut body = body;
+            retype_paired_guard_in_body(&mut body, llbc);
             body
         }
     }
@@ -5673,6 +6902,48 @@ fn copy_field_maps(
     }
 }
 
+/// Pin dests and leftover-slice dests as [`try_slot_getter_call`] specials.
+/// CapturePlusArg peels the captured local against this map so harvest
+/// treats `reload_import(k)` as Get of an own index (`shadowstack.py`
+/// `push_roots`), not ParamSlots of the relative addend.
+fn harvest_own_index_specials(
+    indices: &HashMap<usize, Depth>,
+    pairs: &HashMap<usize, Depth>,
+    slice_bases: &HashSet<usize>,
+) -> HashMap<usize, Special> {
+    let mut specials = HashMap::new();
+    for (&local, &d) in indices {
+        if let Some(k) = d.lower_bound() {
+            specials.insert(
+                local,
+                Special::Index {
+                    k,
+                    relative: false,
+                    floor: 0,
+                },
+            );
+        }
+    }
+    for (&local, &d) in pairs {
+        if let Some(k) = d.lower_bound() {
+            specials.insert(
+                local,
+                Special::IndexPair {
+                    k,
+                    relative: false,
+                    floor: 0,
+                },
+            );
+        }
+    }
+    for &local in slice_bases {
+        specials
+            .entry(local)
+            .or_insert(Special::SliceBase { slice_local: local });
+    }
+    specials
+}
+
 fn stack_walk(
     body: &Unstructured,
     llbc: &Llbc,
@@ -5690,6 +6961,28 @@ fn stack_walk(
             returns_index: false,
         };
     }
+    let raw_value = raw_value_erase(body, llbc);
+    let forward_blocks = super::forward_reachable_mask(llbc, body);
+    let mut stmt_assigned: HashMap<usize, usize> = HashMap::new();
+    let mut call_dests = bit_set::BitSet::new();
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward_blocks[bb] {
+            continue;
+        }
+        for stmt in &block.statements {
+            if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
+                && let Some(dest) = place_local(place)
+            {
+                *stmt_assigned.entry(dest).or_default() += 1;
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && let Some(dest) = place_local(&call.dest)
+        {
+            call_dests.insert(dest);
+        }
+    }
+    let mut getter_cache: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     let mut why = String::new();
     let mut saw_open = false;
     let mut depth_in: Vec<Option<Depth>> = vec![None; n_blocks];
@@ -5977,7 +7270,9 @@ fn stack_walk(
                     slice_bases.remove(&dest);
                 }
                 let path = callee_path(call, llbc);
-                match classify_call(call, llbc) {
+                let classified_leaf = classify_call(call, llbc)
+                    .filter(|(leaf, _)| !is_raw_stack_leaf(*leaf) || !raw_value.is_empty());
+                match classified_leaf {
                     Some((leaf, method)) => {
                         let arg0 = usize::from(method);
                         let guard = call
@@ -6077,6 +7372,10 @@ fn stack_walk(
                             | Leaf::ItemsNop
                             | Leaf::ItemsLen
                             | Leaf::ItemsIsEmpty => {}
+                            Leaf::RawGet => {
+                                // Value-cell: the word is the GC ref, not a
+                                // stack index (`shadowstack.py` `push_roots`).
+                            }
                             Leaf::Get | Leaf::Set | Leaf::CopyRange => {
                                 if !call
                                     .args
@@ -6089,6 +7388,37 @@ fn stack_walk(
                                 {
                                     reads_below = true;
                                     why = format!("index-not-own bb{bb}");
+                                }
+                            }
+                            Leaf::RawPush => {
+                                let dest = place_local(&call.dest);
+                                if dest.is_some_and(|d| raw_value.is_local(d)) {
+                                    // Depth-neutral: dest holds the GC word.
+                                } else {
+                                    if let Some(dest) = dest {
+                                        indices.insert(dest, depth);
+                                    }
+                                    depth = depth.add(1);
+                                }
+                            }
+                            Leaf::RawPopTo => {
+                                if raw_value.is_operand(call.args.first()) {
+                                    // Value-cell Drop: nothing to rewind.
+                                } else if let Some(d) = call
+                                    .args
+                                    .first()
+                                    .and_then(operand_local)
+                                    .and_then(|l| indices.get(&l).copied())
+                                {
+                                    depth = d;
+                                } else {
+                                    if !call.args.first().and_then(operand_local).is_some_and(|l| {
+                                        accept_index(l, &indices, &params, &mut param_slots)
+                                    }) {
+                                        reads_below = true;
+                                        why = format!("index-not-own bb{bb}");
+                                    }
+                                    depth = Depth::Unknown;
                                 }
                             }
                             Leaf::ItemsGet => {
@@ -6124,7 +7454,22 @@ fn stack_walk(
                                 depth = d;
                             }
                         }
-                        if !call_is_anchor_identity(call, llbc) {
+                        // CapturePlusArg of an own pin dest is Get of
+                        // that dest plus the call-site addend, not
+                        // ParamSlots of Const 0 (`shadowstack.py`
+                        // `push_roots`).
+                        let getter_own = try_slot_getter_call(
+                            body,
+                            llbc,
+                            call,
+                            &harvest_own_index_specials(&indices, &pairs, &slice_bases),
+                            &stmt_assigned,
+                            &call_dests,
+                            &forward_blocks,
+                            &mut getter_cache,
+                        )
+                        .is_some();
+                        if !getter_own && !call_is_anchor_identity(call, llbc) {
                             let callee = resolved_callee_effect(call, llbc, effect);
                             // Four fields independently (`GraphAnalyzer` product
                             // transfer). Observes does not gate param-slots or
@@ -10651,6 +11996,63 @@ mod tests {
         })
     }
 
+    fn type_opaque(def_id: u64, name: &[&str]) -> Value {
+        let mut td = type_struct(def_id, name);
+        td["kind"] = json!("Opaque");
+        td
+    }
+
+    fn type_struct_fields(def_id: u64, name: &[&str], fields: Vec<Value>) -> Value {
+        let mut td = type_struct(def_id, name);
+        td["kind"] = json!({ "Struct": fields });
+        td
+    }
+
+    fn field_named(name: &str, ty: Value) -> Value {
+        json!({
+            "name": name,
+            "ty": ty,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            }
+        })
+    }
+
+    fn gcref_opaque_adt() -> Value {
+        json!({
+            "Adt": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })
+    }
+
+    fn gcref_ptr_ty() -> Value {
+        json!({ "RawPtr": [gcref_opaque_adt(), "Mut"] })
+    }
+
+    fn gcref_wrapper_adt() -> Value {
+        json!({
+            "Adt": {
+                "id": 2,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })
+    }
+
     fn rooted_items_adt() -> Value {
         json!({
             "Adt": {
@@ -11720,5 +13122,364 @@ mod tests {
             Ok(None) => panic!("expected set-slice-unmirrored, got no bracket"),
             Err(reason) => panic!("expected set-slice-unmirrored, got {reason}"),
         }
+    }
+
+    fn guard_adt() -> Value {
+        json!({
+            "Adt": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })
+    }
+
+    fn guard_ref() -> Value {
+        json!({"Ref": ["Erased", guard_adt(), "Mut"]})
+    }
+
+    fn raw_stack_paths(body: &Unstructured, llbc: &Llbc) -> Vec<String> {
+        body.body()
+            .iter()
+            .filter_map(|bb| match bb.term_ref(llbc) {
+                Ok(TermKind::Call { call, .. }) => callee_path(call, llbc).filter(|path| {
+                    path.contains("shadow_stack::push")
+                        || path.contains("shadow_stack::get")
+                        || path.contains("shadow_stack::pop_to")
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn raw_owned_guard_llbc(ctor: Value, drop: Value) -> Llbc {
+        let adt = guard_adt();
+        let unit = unit_ty();
+        let us = usize_ty();
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [
+                    type_struct_fields(
+                        0,
+                        &["m", "Guard"],
+                        vec![
+                            field_named("home", us.clone()),
+                            field_named("prev_root", us.clone())
+                        ]
+                    ),
+                    type_opaque(1, &["majit_gc", "header", "GCREFOpaque"]),
+                    type_struct_fields(
+                        2,
+                        &["majit_ir", "GcRef"],
+                        vec![json!({
+                            "name": "_0",
+                            "is_positional": true,
+                            "ty": us
+                        })]
+                    )
+                ],
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["majit_gc", "shadow_stack", "push"], json!("Opaque")),
+                    opaque_fun(2, &["majit_gc", "shadow_stack", "get"], json!("Opaque")),
+                    opaque_fun(3, &["majit_gc", "shadow_stack", "pop_to"], json!("Opaque")),
+                    opaque_fun_sig(
+                        4,
+                        &["m", "ctor"],
+                        vec![usize_ty(), gcref_ptr_ty()],
+                        adt.clone(),
+                        json!({ "Unstructured": ctor })
+                    ),
+                    opaque_fun_sig(
+                        5,
+                        &["m", "drop_glue"],
+                        vec![guard_ref()],
+                        unit,
+                        json!({ "Unstructured": drop })
+                    )
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        llbc.mark_stack_sensitive_fns_complete();
+        llbc
+    }
+
+    fn raw_owned_guard_ctor_body() -> Value {
+        let adt = guard_adt();
+        let us = usize_ty();
+        let ptr = gcref_ptr_ty();
+        let wrap = gcref_wrapper_adt();
+        let adt_kind = |id: u64| {
+            json!({
+                "Adt": [
+                    {"builtin": null, "generics": {
+                        "const_generics": [], "regions": [], "trait_refs": [], "types": []
+                    }, "id": id},
+                    0,
+                    null
+                ]
+            })
+        };
+        json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    local_ty(0, adt.clone()),
+                    local_ty(1, us.clone()),
+                    local_ty(2, ptr.clone()),
+                    local_ty(3, us.clone()),
+                    local_ty(4, wrap.clone()),
+                    local_ty(5, us.clone())
+                ]
+            },
+            "body": [
+                bb_stmts(
+                    vec![
+                        assign_local(
+                            3,
+                            json!({"UnaryOp": [
+                                {"Cast": {"RawPtr": [ptr.clone(), us.clone()]}},
+                                {"Read": place_ty(2, &ptr)}
+                            ]})
+                        ),
+                        assign_local(
+                            4,
+                            json!({"Aggregate": [adt_kind(2), [
+                                json!({"Read": place_ty(3, &us)})
+                            ]]})
+                        )
+                    ],
+                    call_term(
+                        1,
+                        vec![json!({"Read": place_ty(4, &wrap)})],
+                        place_ty(5, &us),
+                        1,
+                        9
+                    )
+                ),
+                bb_stmts(
+                    vec![assign_local(
+                        0,
+                        json!({"Aggregate": [adt_kind(0), [
+                            json!({"Read": place_ty(1, &us)}),
+                            json!({"Read": place_ty(5, &us)})
+                        ]]})
+                    )],
+                    json!("Return")
+                )
+            ]
+        })
+    }
+
+    fn raw_owned_guard_drop_body(with_get: bool) -> Value {
+        let adt = guard_adt();
+        let recv = guard_ref();
+        let us = usize_ty();
+        let unit = unit_ty();
+        let wrap = gcref_wrapper_adt();
+        let field1 = json!({
+            "kind": {"Projection": [
+                {"kind": {"Projection": [place_ty(1, &recv), "Deref"]}, "ty": adt},
+                {"Field": [null, 1]}
+            ]},
+            "ty": us
+        });
+        let field0 = json!({
+            "kind": {"Projection": [
+                place_ty(3, &wrap),
+                {"Field": [null, 0]}
+            ]},
+            "ty": us
+        });
+        let get_block = if with_get {
+            bb_stmts(
+                vec![assign_local(
+                    2,
+                    json!({"Use": [{"Read": field1.clone()}, "No"]}),
+                )],
+                call_term(
+                    2,
+                    vec![json!({"Read": place_ty(2, &us)})],
+                    place_ty(3, &wrap),
+                    1,
+                    9,
+                ),
+            )
+        } else {
+            bb_stmts(
+                vec![assign_local(2, json!({"Use": [{"Read": field1}, "No"]}))],
+                json!({"Goto": {"target": 1}}),
+            )
+        };
+        let pop_stmts = if with_get {
+            vec![assign_local(4, json!({"Use": [{"Read": field0}, "No"]}))]
+        } else {
+            vec![]
+        };
+        json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    local_ty(0, unit.clone()),
+                    local_ty(1, recv),
+                    local_ty(2, us.clone()),
+                    local_ty(3, wrap),
+                    local_ty(4, us.clone())
+                ]
+            },
+            "body": [
+                get_block,
+                bb_stmts(
+                    pop_stmts,
+                    call_term(
+                        3,
+                        vec![json!({"Read": place_ty(2, &us)})],
+                        place_ty(0, &unit),
+                        2,
+                        9
+                    )
+                ),
+                bb_stmts(vec![], json!("Return"))
+            ]
+        })
+    }
+
+    fn json_has_field0(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => {
+                if let Some(arr) = map.get("Field").and_then(Value::as_array)
+                    && arr.get(1) == Some(&json!(0))
+                {
+                    return true;
+                }
+                map.values().any(json_has_field0)
+            }
+            Value::Array(items) => items.iter().any(json_has_field0),
+            _ => false,
+        }
+    }
+
+    fn body_has_field0(body: &Unstructured) -> bool {
+        body.body().iter().any(|bb| {
+            json_has_field0(bb.terminator.kind_value())
+                || bb
+                    .statements
+                    .iter()
+                    .any(|st| json_has_field0(st.kind_value()))
+        })
+    }
+
+    /// `push` dest stored in a returned ADT field, Drop `get` + `pop_to`
+    /// of that field: both bodies lose the raw shadow-stack calls.
+    /// After the pass the guard field is the Ref-kind GC word and no
+    /// `GcRef.0` integer projection of the pushed value remains.
+    #[test]
+    fn raw_owned_root_guard_ctor_and_drop_are_erased() {
+        let mut llbc =
+            raw_owned_guard_llbc(raw_owned_guard_ctor_body(), raw_owned_guard_drop_body(true));
+        retype_paired_raw_owned_root_guard_fields(&mut llbc);
+        let td = llbc.type_by_id(0).expect("Guard");
+        let majit_charon_reader::ullbc::TypeDeclKind::Struct(fields) = &td.kind else {
+            panic!("Guard is a struct");
+        };
+        assert!(fields.len() >= 2, "Guard must declare the paired field");
+        assert!(
+            tyref_is_gc_word(&fields[1].ty, &llbc),
+            "paired field must be a GC word after retype"
+        );
+        assert!(
+            super::super::tyref_is_gcref_spelling(&fields[1].ty, &llbc)
+                || matches!(
+                    super::super::tyref_to_value_type(&fields[1].ty, &llbc),
+                    crate::model::ValueType::Ref(_)
+                ),
+            "lowering must see a Ref-kind field type"
+        );
+
+        let ctor = llbc.fn_by_id(4).expect("ctor");
+        let ctor_body = ctor.unstructured().expect("ctor body");
+        let walk = stack_walk(&ctor_body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            walk.effect().is_none(),
+            "paired ctor must be depth-neutral: {:?}",
+            walk.effect()
+        );
+        let erased_ctor = match erase_shadow_stack(ctor, &ctor_body, &llbc) {
+            Ok(Some(body)) => body,
+            Ok(None) => panic!("expected ctor bracket to erase"),
+            Err(reason) => panic!("expected ctor erase, got {reason}"),
+        };
+        let ctor_paths = raw_stack_paths(&erased_ctor, &llbc);
+        assert!(
+            ctor_paths.is_empty(),
+            "ctor still names a raw stack call: {ctor_paths:?}"
+        );
+        assert!(
+            !body_has_field0(&erased_ctor),
+            "ctor still projects GcRef.0 of the pushed value"
+        );
+
+        let drop = llbc.fn_by_id(5).expect("drop");
+        let drop_body = drop.unstructured().expect("drop body");
+        let walk = stack_walk(&drop_body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            walk.effect().is_none(),
+            "paired Drop must be depth-neutral: {:?}",
+            walk.effect()
+        );
+        let erased_drop = match erase_shadow_stack(drop, &drop_body, &llbc) {
+            Ok(Some(body)) => body,
+            Ok(None) => panic!("expected Drop bracket to erase"),
+            Err(reason) => panic!("expected Drop erase, got {reason}"),
+        };
+        let drop_paths = raw_stack_paths(&erased_drop, &llbc);
+        assert!(
+            drop_paths.is_empty(),
+            "Drop still names a raw stack call: {drop_paths:?}"
+        );
+        assert!(
+            !body_has_field0(&erased_drop),
+            "Drop still projects GcRef.0 of the pushed value"
+        );
+        assert!(
+            tyref_is_gc_word(&erased_ctor.locals.locals[5].ty, &llbc),
+            "ctor push dest must be the Ref-kind GC word"
+        );
+        assert!(
+            tyref_is_gc_word(&erased_drop.locals.locals[2].ty, &llbc),
+            "Drop field copy must be the Ref-kind GC word"
+        );
+    }
+
+    /// `push` into a returned field whose Drop only `pop_to`s (no `get`)
+    /// is not the owned-guard shape; the constructor keeps the call.
+    #[test]
+    fn raw_push_into_struct_without_drop_get_keeps_the_call() {
+        let llbc = raw_owned_guard_llbc(
+            raw_owned_guard_ctor_body(),
+            raw_owned_guard_drop_body(false),
+        );
+        let ctor = llbc.fn_by_id(4).expect("ctor");
+        let ctor_body = ctor.unstructured().expect("ctor body");
+        match erase_shadow_stack(ctor, &ctor_body, &llbc) {
+            Ok(Some(_)) => panic!("unpaired ctor must not erase the push"),
+            Ok(None) | Err(_) => {}
+        }
+        let kept = erase_or_keep(ctor, ctor_body, &llbc, &|_| false);
+        let paths = raw_stack_paths(&kept, &llbc);
+        assert!(
+            paths.iter().any(|p| p.ends_with("shadow_stack::push")),
+            "unpaired ctor should keep push, got {paths:?}"
+        );
     }
 }

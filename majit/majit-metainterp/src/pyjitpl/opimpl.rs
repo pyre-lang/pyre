@@ -12,8 +12,9 @@ where
     // per arm, dispatched through `OPCODE_IMPLEMENTATIONS`.
     // `pyjitpl.py` `setup_insns` / `_get_opimpl_method` / `opcode_implementations`.
 
-    /// `pyjitpl.py` `MetaInterpStaticData.opcode_implementations`, filled by
-    /// `setup_insns` from `_get_opimpl_method`. Indexed by opcode byte.
+    /// `pyjitpl.py` `MetaInterpStaticData.opcode_implementations` for
+    /// static `BC_*` bytes. Dynamically numbered keys are filled at
+    /// `setup_insns` and selected by [`Self::resolve_opimpl`].
     const OPCODE_IMPLEMENTATIONS: [OpImplFn<'mi, S, R>; 256] = {
         let mut table: [OpImplFn<'mi, S, R>; 256] = [Self::opimpl_unknown; 256];
         table[jitcode::insns::BC_LIVE as usize] = Self::opimpl_live;
@@ -1218,6 +1219,20 @@ where
             };
             (op, loaded)
         };
+        // `execute_and_record` / `execute_with_descr`: `_record_helper`
+        // is born with `resvalue`. A null struct withholds that from the
+        // funnel so a fabricated 0 does not fold, and a heapcache hit can
+        // answer with a box that was recorded without a payload. Stamp
+        // the executed (or fabricated) load onto the result box so a later
+        // register read sees it.
+        if ctx.box_value(op).is_none() {
+            let value = if is_ref {
+                Value::Ref(majit_ir::GcRef(reg_concrete as usize))
+            } else {
+                Value::Int(reg_concrete)
+            };
+            ctx.set_opref_concrete(op, value);
+        }
         if is_ref {
             self.set_ref_reg(ctx, dest, Some(op), Some(reg_concrete));
         } else {
@@ -1438,6 +1453,58 @@ where
             Some(Value::Float(f64::from_bits(loaded_bits as u64))),
         );
         self.set_float_reg(ctx, dest, Some(op), Some(loaded_bits));
+        TraceAction::Continue
+    }
+
+    #[inline(never)]
+    #[allow(unused_variables)]
+    fn opimpl_getfield_raw_r(
+        &mut self,
+        ctx: &mut TraceCtx,
+        sym: &mut S,
+        _runtime: &R,
+        bytecode: u8,
+    ) -> TraceAction {
+        // pyjitpl.py `opimpl_getfield_raw_r`:
+        // `execute_with_descr(rop.GETFIELD_RAW_R, fielddescr, box)`
+        // (pure only). `blackhole.py bhimpl_getfield_raw_r` (`id>r`).
+        let (struct_reg, descr_idx, dest) = {
+            let frame = self.frames.current_mut();
+            frame.read_getfield_gc()
+        };
+        let (offset, fielddescr) = {
+            let frame = self.frames.current_mut();
+            let bh = frame.runtime_bh_descr(descr_idx).unwrap_or_else(|| {
+                panic!("getfield_raw_r: descrs[{descr_idx}] is not a BhDescr entry")
+            });
+            let offset = field_offset_from_bh(bh, "getfield_raw_r");
+            let fielddescr = frame
+                .runtime_optimizer_descr(descr_idx)
+                .unwrap_or_else(|| field_descr_ref_from_bh(bh).1);
+            (offset, fielddescr)
+        };
+        let (struct_opref, struct_ptr) = self.read_int_reg(ctx, struct_reg);
+        let loaded = if struct_ptr == 0 {
+            0
+        } else if let Some(fd) = fielddescr.as_field_descr() {
+            self.cpu
+                .bh_getfield_gc_r(struct_ptr as usize, fd)
+                .0 as i64
+        } else {
+            let addr = (struct_ptr as usize).wrapping_add(offset);
+            unsafe { core::ptr::read_unaligned(addr as *const usize) as i64 }
+        };
+        ctx.profiler()
+            .count_ops(OpCode::GetfieldRawR, crate::counters::OPS);
+        ctx.profiler()
+            .count_ops(OpCode::GetfieldRawR, crate::counters::RECORDED_OPS);
+        let op = ctx.record_op_with_descr_value(
+            OpCode::GetfieldRawR,
+            &[struct_opref],
+            fielddescr,
+            Some(Value::Ref(majit_ir::GcRef(loaded as usize))),
+        );
+        self.set_ref_reg(ctx, dest, Some(op), Some(loaded));
         TraceAction::Continue
     }
 
@@ -2805,14 +2872,36 @@ where
     fn opimpl_record_quasiimmut_field(
         &mut self,
         ctx: &mut TraceCtx,
-        sym: &mut S,
+        _sym: &mut S,
         _runtime: &R,
         bytecode: u8,
+    ) -> TraceAction {
+        self.opimpl_record_quasiimmut_field_kind(ctx, bytecode, false)
+    }
+
+    #[inline(never)]
+    fn opimpl_record_quasiimmut_field_idd(
+        &mut self,
+        ctx: &mut TraceCtx,
+        _sym: &mut S,
+        _runtime: &R,
+        bytecode: u8,
+    ) -> TraceAction {
+        self.opimpl_record_quasiimmut_field_kind(ctx, bytecode, true)
+    }
+
+    fn opimpl_record_quasiimmut_field_kind(
+        &mut self,
+        ctx: &mut TraceCtx,
+        _bytecode: u8,
+        owner_is_raw: bool,
     ) -> TraceAction {
         // pyjitpl.py opimpl_record_quasiimmut_field:
         //   @arguments("box", "descr", "descr", "orgpc")
         // last_opcode_position is orgpc: execute_one_instruction saved
         // the cursor before consuming the opcode byte.
+        // `/idd` is the same body with the struct in the Int bank
+        // (address of a non-GC static).
         let opcode_pc = self.frames.current_mut().last_opcode_position;
         let (struct_reg, field_idx, mutate_idx) = {
             let frame = self.frames.current_mut();
@@ -2839,7 +2928,11 @@ where
                 });
             (fielddescr, mutate_bh)
         };
-        let (struct_opref, struct_ptr) = self.read_ref_reg(ctx, struct_reg);
+        let (struct_opref, struct_ptr) = if owner_is_raw {
+            self.read_int_reg(ctx, struct_reg)
+        } else {
+            self.read_ref_reg(ctx, struct_reg)
+        };
         if ctx
             .heap_cache()
             .is_quasi_immut_known(fielddescr.index(), struct_opref)
@@ -5755,6 +5848,7 @@ where
                         &raw_f,
                     );
                 }
+                note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -5866,6 +5960,7 @@ where
                     &raw_f,
                 );
             }
+            note_executed_walk_residual(effectinfo);
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
             {
@@ -6111,6 +6206,7 @@ where
                         &raw_f,
                     );
                 }
+                note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -6204,6 +6300,7 @@ where
                     &raw_f,
                 )
             };
+            note_executed_walk_residual(effectinfo);
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
             {
@@ -6458,6 +6555,7 @@ where
                         &raw_f,
                     );
                 }
+                note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -6553,6 +6651,7 @@ where
                     &raw_f,
                 )
             };
+            note_executed_walk_residual(effectinfo);
             // `history.py` `ConstPtr` keeps this word alive across
             // `record_nospec`. Drop pops it on every return below.
             let residual_ref = ResidualRefRoot::pin(concrete);
@@ -6766,6 +6865,7 @@ where
                         &raw_f,
                     );
                 }
+                note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -6844,6 +6944,7 @@ where
                     &raw_f,
                 )
             };
+            note_executed_walk_residual(effectinfo);
             // pyjitpl.py — vrefs_after_residual_call
             // (see void arm for the explanation; gated on
             // `is_forces` because the before-hook only stamps
@@ -7229,6 +7330,7 @@ where
                                     &raw_f,
                                 );
                             }
+                            note_executed_walk_residual(&calldescr.extra_info);
                         }
                         if let Some(action) = host_requested_walk_abort(
                             ctx,
@@ -7279,7 +7381,7 @@ where
                         let n = if concrete_ptr.is_null() {
                             0
                         } else {
-                            unsafe {
+                            let n = unsafe {
                                 majit_backend::call_stub::bh_call_i_by_classes(
                                     concrete_ptr as usize,
                                     &calldescr.arg_classes,
@@ -7287,7 +7389,9 @@ where
                                     &raw_r,
                                     &raw_f,
                                 )
-                            }
+                            };
+                            note_executed_walk_residual(&calldescr.extra_info);
+                            n
                         };
                         if let Some(action) = host_requested_walk_abort(
                             ctx,
@@ -7394,7 +7498,7 @@ where
                         let p = if concrete_ptr.is_null() {
                             0
                         } else {
-                            unsafe {
+                            let p = unsafe {
                                 majit_backend::call_stub::bh_call_i_by_classes(
                                     concrete_ptr as usize,
                                     &calldescr.arg_classes,
@@ -7402,7 +7506,9 @@ where
                                     &raw_r,
                                     &raw_f,
                                 )
-                            }
+                            };
+                            note_executed_walk_residual(&calldescr.extra_info);
+                            p
                         };
                         if let Some(action) = host_requested_walk_abort(
                             ctx,
@@ -7647,6 +7753,7 @@ where
                                     &raw_f,
                                 );
                             }
+                            note_executed_walk_residual(&extra_info);
                         }
                         if let Some(action) =
                             host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes)
@@ -7691,7 +7798,7 @@ where
                         let n = if concrete_ptr.is_null() {
                             0
                         } else {
-                            unsafe {
+                            let n = unsafe {
                                 majit_backend::call_stub::bh_call_i_by_classes(
                                     concrete_ptr as usize,
                                     &arg_classes,
@@ -7699,7 +7806,9 @@ where
                                     &raw_r,
                                     &raw_f,
                                 )
-                            }
+                            };
+                            note_executed_walk_residual(&extra_info);
+                            n
                         };
                         if let Some(action) =
                             host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes)
@@ -7801,7 +7910,7 @@ where
                         let p = if concrete_ptr.is_null() {
                             0
                         } else {
-                            unsafe {
+                            let p = unsafe {
                                 majit_backend::call_stub::bh_call_i_by_classes(
                                     concrete_ptr as usize,
                                     &arg_classes,
@@ -7809,7 +7918,9 @@ where
                                     &raw_r,
                                     &raw_f,
                                 )
-                            }
+                            };
+                            note_executed_walk_residual(&extra_info);
+                            p
                         };
                         if let Some(action) =
                             host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes)
@@ -9407,6 +9518,25 @@ where
         TraceAction::Continue
     }
 
+    // pyjitpl.py `opimpl_current_trace_length`:
+    // `return ConstInt(self.metainterp.history.length())`. No IR op.
+    // Operand layout `/>i`: `[dst]`.
+    #[inline(never)]
+    #[allow(unused_variables)]
+    fn opimpl_current_trace_length(
+        &mut self,
+        ctx: &mut TraceCtx,
+        _sym: &mut S,
+        _runtime: &R,
+        _bytecode: u8,
+    ) -> TraceAction {
+        let dest = self.frames.current_mut().next_reg() as usize;
+        let len = ctx.num_ops() as i64;
+        let dest_box = ctx.const_int(len);
+        self.set_int_reg(ctx, dest, Some(dest_box), Some(len));
+        TraceAction::Continue
+    }
+
     // pyjitpl.py `_opimpl_isconstant` / `opimpl_int_isconstant`:
     // `return ConstInt(isinstance(box, Const))`.  No IR op.
     // Byte layout `[src][dst]` per `bhhandler_i_i!`.
@@ -9603,6 +9733,12 @@ where
         _runtime: &R,
         bytecode: u8,
     ) -> TraceAction {
-        panic!("unknown jitcode bytecode {bytecode}");
+        let fr = self.frames.current_mut();
+        panic!(
+            "unknown jitcode bytecode {bytecode} at {} in {} (cursor {})",
+            fr.last_opcode_position,
+            fr.jitcode.name(),
+            fr.code_cursor,
+        );
     }
 }

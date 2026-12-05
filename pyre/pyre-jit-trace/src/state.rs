@@ -960,8 +960,7 @@ pub fn ensure_build_time_jitcode_at(index: usize) -> Option<std::sync::Arc<crate
         return Some(payload);
     }
 
-    let canonical = crate::jitcode_runtime::get_jitcode_by_index(index)?;
-    let runtime = majit_metainterp::JitCode::from_canonical((*canonical).clone());
+    let runtime = crate::jitcode_runtime::get_runtime_jitcode_by_index(index)?;
     // Assembler `has_abort_flag` is not serialized on frozen helper
     // JitCode. Scan the body so the published flag matches `abort/`
     // in the bytecode (`ssa_emitter.rs` `has_abort_flag`). Capture
@@ -971,7 +970,7 @@ pub fn ensure_build_time_jitcode_at(index: usize) -> Option<std::sync::Arc<crate
     let has_abort =
         crate::jitcode_runtime::decoded_ops(runtime.code.as_slice()).any(|op| op.opname == "abort");
     let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
-        std::sync::Arc::new(runtime),
+        runtime,
         std::ptr::null(),
         has_abort,
     ));
