@@ -759,6 +759,7 @@ static BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock:
 /// Generated `error.py OperationError.get_w_value` landing conversion.
 /// Leaf name is unique in the translated helper closure.
 static EXC_CELL_W_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+static FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Generated Regular `executioncontext.py call_trace` graph.
 static CALL_TRACE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Translated `gil_ready_word` body (`gil.py` `gil_ready?` quasi-immut).
@@ -997,6 +998,16 @@ pub fn bytecode_only_trace_access_directly_jitcode_index() -> Option<usize> {
 /// exception pushed on the bytecode value stack.
 pub fn exc_cell_w_value_jitcode_index() -> Option<usize> {
     *EXC_CELL_W_VALUE_JITCODE_INDEX.get_or_init(|| compute_named_jitcode_index("exc_cell_w_value"))
+}
+
+/// `error.py OperationError` catch landing: `from_exc_object(last_exc_value)`.
+/// Identity for a non-prebuilt carrier; wraps a Python instance. `pyopcode.py
+/// FOR_ITER` `e.match` reads `e.w_type` off this handle.
+pub fn from_exc_object_jitcode_index() -> Option<usize> {
+    *FROM_EXC_OBJECT_JITCODE_INDEX.get_or_init(|| {
+        compute_pathed_jitcode_index("pyre_interpreter::error::pyerror_from_exc_object")
+            .or_else(|| compute_named_jitcode_index("pyerror_from_exc_object"))
+    })
 }
 
 /// Regular `executioncontext.py call_trace` (`pyframe.py execute_frame`

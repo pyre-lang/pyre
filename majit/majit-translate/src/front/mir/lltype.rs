@@ -2813,6 +2813,63 @@ pub(in crate::front::mir) fn one_level_pointer_pointee<'a>(
     None
 }
 
+/// One GCREF / Ptr word (`llmemory.GCREF`, `symbolic.get_field_token`).
+///
+/// A `#[repr(transparent)]` wrapper of one (`NonNull<T>` or a handle over
+/// it) is the same word (`rclass.py` `InstanceRepr` lowleveltype). A fat
+/// pointer stays off this arm: its pointee is unsized.
+pub(in crate::front::mir) fn type_node_is_thin_gcref_word(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let node = strip_ty_indirections(node, llbc).unwrap_or(node);
+    let Some(node) = type_node_peel_aliases(node, llbc) else {
+        return false;
+    };
+    if type_node_is_fn_ptr(node, llbc) {
+        return true;
+    }
+    if let Some(pointee) = one_level_pointer_pointee(node, llbc) {
+        return json_ty_is_statically_sized(pointee, llbc);
+    }
+    let Some(def_id) = adt_node_def_id(node) else {
+        return false;
+    };
+    let Some(td) = llbc.type_by_id(def_id) else {
+        return false;
+    };
+    let Some((index, _)) = transparent_nonzst_field(td, llbc) else {
+        return false;
+    };
+    let TypeDeclKind::Struct(fields) = &td.kind else {
+        return false;
+    };
+    let Some(field) = fields.get(index) else {
+        return false;
+    };
+    let Some(inner) = tyref_node(&field.ty, llbc) else {
+        return false;
+    };
+    type_node_is_thin_gcref_word(inner, llbc, depth + 1)
+}
+
+/// Whether a named ADT's Charon layout row is keyed for `TARGET`.
+///
+/// `None` is not an ADT. Empty `TARGET` is the sole-extraction case and
+/// matches (`TypeDecl::has_layout_entry_for`). A foreign triple's sole
+/// entry is not this target (`llmemory.offsetof` is WORD).
+pub(in crate::front::mir) fn tyref_adt_has_target_layout(ty: &TyRef, llbc: &Llbc) -> Option<bool> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let def_id = adt_node_def_id(node)?;
+    let td = llbc.type_by_id(def_id)?;
+    let target = std::env::var("TARGET").unwrap_or_default();
+    Some(td.has_layout_entry_for(&target))
+}
+
 /// After exactly one `Ref` ([`strip_ty_indirections`], not
 /// [`strip_ty_wrappers`]) plus alias peel, the Option payload is still a
 /// raw pointer (`Option<&*mut T>` / `Option<&mut *mut T>` / alias such as
@@ -17511,13 +17568,15 @@ fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass
 /// The return binding is the union of every definition that reaches the
 /// return place, followed through copies/moves/temporaries and across
 /// blocks (`annrpython.py` `RPythonAnnotator.recursivecall` /
-/// `addpendingblock` / `flowin`). A rust-heap `String` source
-/// (`format!`, `String::new`/`from`, `push_str`, an opaque `String`
-/// call) makes the union `NotStr`. Recursion starts at `Uninit`
-/// (ImpossibleValue), never at `Str`: a cycle with no non-recursive STR
-/// source stays `Uninit` and is not identity; a recursive function whose
-/// every non-recursive source is STR joins to `Str` and reflows callers,
-/// the annotator's notify-on-returnblock fixpoint.
+/// `addpendingblock` / `reflowpendingblock` / `flowin`). A rust-heap
+/// `String` source (`format!`, `String::new`/`from`, `push_str`, an
+/// opaque `String` call) makes the union `NotStr`. Recursion starts at
+/// `Uninit` (ImpossibleValue), never at `Str`: a cycle with no
+/// non-recursive STR source stays `Uninit` and is not identity; a
+/// recursive function whose every non-recursive source is STR joins to
+/// `Str` and reflows callers, the annotator's notify-on-returnblock
+/// fixpoint. A `String` formal that is returned unchanged is the union
+/// of reaching actuals (`bookkeeper.py` `Bookkeeper.pbc_call`).
 pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
     llbc: &Llbc,
     fd: &FunDecl,
@@ -17536,29 +17595,80 @@ fn string_return_is_ll_str(llbc: &Llbc, fd: &FunDecl) -> bool {
 }
 
 /// Return-var binding of `start_id`, computed as the annotator's
-/// union-until-stable over the String-returning call closure. The map is
-/// that query's `binding(getreturnvar())`, discarded when the query
-/// returns — not a persistent name side-table.
+/// union-until-stable over the String-returning call closure. The maps
+/// are that query's `binding(getreturnvar())` and start-block
+/// `inputcells`, discarded when the query returns — not a persistent
+/// name side-table.
+///
+/// Formals of rust-heap `String` start from callers' actuals
+/// (`annrpython.py` `RPythonAnnotator.recursivecall` /
+/// `bookkeeper.py` `Bookkeeper.pbc_call` union `inputcells` into the
+/// start block). Public, address-taken, trait-impl, and trait-provided
+/// functions keep those formals `NotStr`
+/// (`string_formals_are_external`): some caller outside the Regular-call
+/// family may pass a native String. The loop is `addpendingblock` /
+/// `reflowpendingblock` until the join is stable.
 fn string_return_class_of(llbc: &Llbc, start_id: u64) -> StrReturnClass {
-    let worklist = string_return_closure(llbc, start_id);
+    let mut worklist = string_return_closure(llbc, start_id);
     if worklist.is_empty() {
         return StrReturnClass::Uninit;
     }
+    // Caller actuals only matter when a private rust-heap `String`
+    // formal can be returned (`recursivecall` `inputcells`). A `&str`
+    // identity, and a trait-dispatch / public / address-taken method,
+    // needs no whole-program scan.
+    let needs_formal_union = worklist_has_private_string_formal(llbc, &worklist);
+    let address_taken = if needs_formal_union {
+        expand_string_return_callers(llbc, &mut worklist);
+        collect_address_taken_funs(llbc)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let workset: std::collections::HashSet<u64> = worklist.iter().copied().collect();
+    let call_sites = if needs_formal_union {
+        collect_regular_call_sites(llbc, &workset)
+    } else {
+        Vec::new()
+    };
     let mut classes: std::collections::HashMap<u64, StrReturnClass> = worklist
         .iter()
         .copied()
         .map(|id| (id, StrReturnClass::Uninit))
         .collect();
+    let mut formal_seeds: std::collections::HashMap<(u64, usize), StrReturnClass> =
+        std::collections::HashMap::new();
+    for &id in &worklist {
+        seed_string_formals(llbc, id, &address_taken, &mut formal_seeds);
+    }
     loop {
         let mut changed = false;
         for &id in &worklist {
             let Some(fd) = llbc.fn_by_id(id) else {
                 continue;
             };
-            let next = string_return_class_in_body(llbc, fd, &classes);
+            let (next, call_actuals) =
+                string_return_class_in_body(llbc, fd, &classes, &formal_seeds);
             if classes.get(&id).copied() != Some(next) {
                 classes.insert(id, next);
                 changed = true;
+            }
+            if needs_formal_union {
+                for (callee, index, class) in call_actuals {
+                    if !workset.contains(&callee) {
+                        continue;
+                    }
+                    if union_string_formal_actual(llbc, callee, index, class, &mut formal_seeds) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for site in &call_sites {
+            for (i, arg) in site.args.iter().enumerate() {
+                let class = operand_ty_str_class(llbc, arg);
+                if union_string_formal_actual(llbc, site.callee, i + 1, class, &mut formal_seeds) {
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -17569,6 +17679,264 @@ fn string_return_class_of(llbc: &Llbc, start_id: u64) -> StrReturnClass {
         .get(&start_id)
         .copied()
         .unwrap_or(StrReturnClass::Uninit)
+}
+
+/// Callers the Regular-call scan cannot enumerate
+/// (`bookkeeper.py` `Bookkeeper.pbc_call`: a call family the annotator
+/// cannot list gets no narrowed `inputcells`). Address-taken is the
+/// set collected for this query, or empty when it is not yet known.
+fn string_formals_are_external(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    address_taken: &std::collections::HashSet<u64>,
+) -> bool {
+    fd.item_meta.attr_info.public
+        || address_taken.contains(&fd.def_id)
+        || fd.item_meta.trait_impl_id().is_some()
+        || llbc.iter_trait_decls().any(|td| {
+            td.methods
+                .iter()
+                .any(|method| method.default_id == Some(fd.def_id))
+        })
+}
+
+fn worklist_has_private_string_formal(llbc: &Llbc, worklist: &[u64]) -> bool {
+    let no_address_taken = std::collections::HashSet::new();
+    for &id in worklist {
+        let Some(fd) = llbc.fn_by_id(id) else {
+            continue;
+        };
+        if string_formals_are_external(llbc, fd, &no_address_taken) {
+            continue;
+        }
+        let Some(body) = fd.unstructured_transient() else {
+            continue;
+        };
+        let arg_count = body.locals.arg_count as usize;
+        for index in 1..=arg_count {
+            let Some(local) = body.locals.locals.get(index) else {
+                continue;
+            };
+            if tyref_is_rust_heap_string(&local.ty, llbc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_string_return_callers(llbc: &Llbc, worklist: &mut Vec<u64>) {
+    let mut seen: std::collections::HashSet<u64> = worklist.iter().copied().collect();
+    loop {
+        let mut added = false;
+        for fd in llbc.iter_fun_decls() {
+            if seen.contains(&fd.def_id) {
+                continue;
+            }
+            if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
+                continue;
+            }
+            if !fd.has_unstructured_body() {
+                continue;
+            }
+            let Some(body) = fd.unstructured_transient() else {
+                continue;
+            };
+            let mut calls_worklist = false;
+            for_each_regular_fun_call(llbc, &body, |callee| {
+                if seen.contains(&callee) {
+                    calls_worklist = true;
+                }
+            });
+            if calls_worklist {
+                worklist.push(fd.def_id);
+                seen.insert(fd.def_id);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+}
+
+fn collect_address_taken_funs(llbc: &Llbc) -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    for fd in llbc.iter_fun_decls() {
+        let Some(body) = fd.unstructured_transient() else {
+            continue;
+        };
+        for block in body.body() {
+            for stmt in &block.statements {
+                if let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() {
+                    visit_rvalue_fn_defs(llbc, rvalue, &mut out);
+                }
+            }
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+                continue;
+            };
+            match &call.func {
+                CallFunc::Regular(reg) => {
+                    if let CallKind::Ptr(v) = &reg.kind
+                        && let Some(id) =
+                            majit_charon_reader::ullbc::const_fn_def_regular_id(llbc, v)
+                    {
+                        out.insert(id);
+                    }
+                }
+                CallFunc::Dynamic(op, _) => visit_operand_fn_def(llbc, op, &mut out),
+                CallFunc::Unknown => {}
+            }
+            for arg in &call.args {
+                visit_operand_fn_def(llbc, arg, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn visit_rvalue_fn_defs(llbc: &Llbc, rvalue: &Rvalue, out: &mut std::collections::HashSet<u64>) {
+    match rvalue {
+        Rvalue::Use(op, _)
+        | Rvalue::UnaryOp(_, op)
+        | Rvalue::Cast(_, op, _)
+        | Rvalue::ShallowInitBox(op, _) => visit_operand_fn_def(llbc, op, out),
+        Rvalue::BinaryOp(_, a, b) => {
+            visit_operand_fn_def(llbc, a, out);
+            visit_operand_fn_def(llbc, b, out);
+        }
+        Rvalue::Aggregate(_, ops) => {
+            for op in ops {
+                visit_operand_fn_def(llbc, op, out);
+            }
+        }
+        Rvalue::Repeat { operand, .. } => visit_operand_fn_def(llbc, operand, out),
+        _ => {}
+    }
+}
+
+fn visit_operand_fn_def(llbc: &Llbc, op: &Operand, out: &mut std::collections::HashSet<u64>) {
+    if let Some(id) = operand_fundef(llbc, op) {
+        out.insert(id);
+    }
+}
+
+struct RegularCallSite {
+    callee: u64,
+    args: Vec<Operand>,
+}
+
+fn collect_regular_call_sites(
+    llbc: &Llbc,
+    workset: &std::collections::HashSet<u64>,
+) -> Vec<RegularCallSite> {
+    let mut out = Vec::new();
+    for fd in llbc.iter_fun_decls() {
+        if workset.contains(&fd.def_id) {
+            continue;
+        }
+        let Some(body) = fd.unstructured_transient() else {
+            continue;
+        };
+        let forward = forward_reachable_mask(llbc, &body);
+        for (bb_idx, block) in body.body().iter().enumerate() {
+            if !forward.get(bb_idx).copied().unwrap_or(false) || block.is_cleanup {
+                continue;
+            }
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+                continue;
+            };
+            let CallFunc::Regular(reg) = &call.func else {
+                continue;
+            };
+            let Some(callee) = regular_call_fun_decl_id(&reg.kind) else {
+                continue;
+            };
+            if !workset.contains(&callee) {
+                continue;
+            }
+            out.push(RegularCallSite {
+                callee,
+                args: call.args.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn seed_string_formals(
+    llbc: &Llbc,
+    id: u64,
+    address_taken: &std::collections::HashSet<u64>,
+    formal_seeds: &mut std::collections::HashMap<(u64, usize), StrReturnClass>,
+) {
+    let Some(fd) = llbc.fn_by_id(id) else {
+        return;
+    };
+    let Some(body) = fd.unstructured_transient() else {
+        return;
+    };
+    let arg_count = body.locals.arg_count as usize;
+    let external = string_formals_are_external(llbc, fd, address_taken);
+    for index in 1..=arg_count {
+        let Some(local) = body.locals.locals.get(index) else {
+            continue;
+        };
+        let class = if to_string_input_is_rstr_ll_str(llbc, &local.ty) {
+            StrReturnClass::Str
+        } else if tyref_is_rust_heap_string(&local.ty, llbc) {
+            if external {
+                StrReturnClass::NotStr
+            } else {
+                StrReturnClass::Uninit
+            }
+        } else {
+            StrReturnClass::NotStr
+        };
+        formal_seeds.insert((id, index), class);
+    }
+}
+
+fn union_string_formal_actual(
+    llbc: &Llbc,
+    callee: u64,
+    index: usize,
+    class: StrReturnClass,
+    formal_seeds: &mut std::collections::HashMap<(u64, usize), StrReturnClass>,
+) -> bool {
+    let Some(fd) = llbc.fn_by_id(callee) else {
+        return false;
+    };
+    let Some(body) = fd.unstructured_transient() else {
+        return false;
+    };
+    let Some(local) = body.locals.locals.get(index) else {
+        return false;
+    };
+    if !tyref_is_rust_heap_string(&local.ty, llbc) {
+        return false;
+    }
+    let key = (callee, index);
+    let prev = formal_seeds
+        .get(&key)
+        .copied()
+        .unwrap_or(StrReturnClass::Uninit);
+    let joined = str_return_class_join(prev, class);
+    if joined != prev {
+        formal_seeds.insert(key, joined);
+        true
+    } else {
+        false
+    }
+}
+
+fn operand_ty_str_class(llbc: &Llbc, op: &Operand) -> StrReturnClass {
+    match op {
+        Operand::Copy(place) | Operand::Move(place) => ty_str_class(llbc, &place.ty),
+        Operand::Const(_) => const_operand_tyref(op, llbc)
+            .map(|ty| ty_str_class(llbc, &ty))
+            .unwrap_or(StrReturnClass::NotStr),
+    }
 }
 
 fn string_return_closure(llbc: &Llbc, start_id: u64) -> Vec<u64> {
@@ -17619,36 +17987,38 @@ fn string_return_class_in_body(
     llbc: &Llbc,
     fd: &FunDecl,
     classes: &std::collections::HashMap<u64, StrReturnClass>,
-) -> StrReturnClass {
+    formal_seeds: &std::collections::HashMap<(u64, usize), StrReturnClass>,
+) -> (StrReturnClass, Vec<(u64, usize, StrReturnClass)>) {
     let Some(body) = fd.unstructured_transient() else {
-        return StrReturnClass::Uninit;
+        return (StrReturnClass::Uninit, Vec::new());
     };
     let n_locals = body.locals.locals.len();
     if n_locals == 0 {
-        return StrReturnClass::Uninit;
+        return (StrReturnClass::Uninit, Vec::new());
     }
     let n_blocks = body.body().len();
     let forward = forward_reachable_mask(llbc, &body);
     let mut entry = vec![vec![StrReturnClass::Uninit; n_locals]; n_blocks];
     let arg_count = body.locals.arg_count as usize;
-    // Formals of rust-heap `String` / `&str` start from the declared
-    // type (`NotStr` for `String`, `Str` for already-STR `&str`).
-    // `annrpython.py` `RPythonAnnotator.recursivecall` unions each
-    // caller's `inputcells` into the callee formals. This query walks
-    // callees of `start_id` only, so call sites outside the closure
-    // (unknown caller, address taken, trait object, exported symbol)
-    // are not knowable here. A half-union that stamps a formal STR
-    // while some caller still passes a native String would be unsound.
-    // Whole-program call-site collection is the missing pass.
+    // Formals of already-STR `&str` start `Str` from the declared type.
+    // Rust-heap `String` formals are the union of reaching actuals
+    // (`annrpython.py` `RPythonAnnotator.recursivecall` /
+    // `addpendingblock`), seeded by `seed_string_formals`:
+    // `string_formals_are_external` stays `NotStr`.
     for index in 1..=arg_count {
         let Some(local) = body.locals.locals.get(index) else {
             continue;
         };
-        entry[0][index] = if to_string_input_is_rstr_ll_str(llbc, &local.ty) {
-            StrReturnClass::Str
-        } else {
-            StrReturnClass::NotStr
-        };
+        entry[0][index] = formal_seeds
+            .get(&(fd.def_id, index))
+            .copied()
+            .unwrap_or_else(|| {
+                if to_string_input_is_rstr_ll_str(llbc, &local.ty) {
+                    StrReturnClass::Str
+                } else {
+                    StrReturnClass::NotStr
+                }
+            });
     }
     let mut work = vec![0usize];
     let mut queued = vec![false; n_blocks];
@@ -17656,10 +18026,11 @@ fn string_return_class_in_body(
     // `annrpython.py` `RPythonAnnotator.addpendingblock` schedules a
     // block on first reach (`block not in self.annotated`) even when
     // the incoming cells are still `s_ImpossibleValue`. Lattice change
-    // is a later reflow, not the first visit.
+    // is a later `reflowpendingblock`, not the first visit.
     let mut visited = vec![false; n_blocks];
     visited[0] = true;
     let mut return_class = StrReturnClass::Uninit;
+    let mut call_actuals = Vec::new();
     while let Some(bb) = work.pop() {
         queued[bb] = false;
         if !forward.get(bb).copied().unwrap_or(false) || body.body()[bb].is_cleanup {
@@ -17689,6 +18060,14 @@ fn string_return_class_in_body(
         };
         match term {
             TermKind::Call { call, .. } => {
+                if let CallFunc::Regular(reg) = &call.func
+                    && let Some(callee) = regular_call_fun_decl_id(&reg.kind)
+                {
+                    for (i, arg) in call.args.iter().enumerate() {
+                        let class = operand_str_class(llbc, arg, &state);
+                        call_actuals.push((callee, i + 1, class));
+                    }
+                }
                 let class = call_str_class(llbc, call, classes);
                 assign_str_class(&call.dest, class, &mut state);
             }
@@ -17722,7 +18101,7 @@ fn string_return_class_in_body(
             }
         }
     }
-    return_class
+    (return_class, call_actuals)
 }
 
 fn rvalue_str_class(llbc: &Llbc, rvalue: &Rvalue, state: &mut [StrReturnClass]) -> StrReturnClass {

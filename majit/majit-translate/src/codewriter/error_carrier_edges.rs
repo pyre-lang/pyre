@@ -16,7 +16,12 @@
 //! It is the carrier-level analogue of `translator/exceptiontransform.py`
 //! fixing the exception representation after rtyping:
 //!
-//! - A direct raise `raise e` becomes `raise to_exc_object(e)`.
+//! - A `PyError::<kind>(msg)` raise becomes `raise to_exc_object(e)` so
+//!   `fuse_kind_ctor_raise` can rewrite the transparent constructor.
+//! - `error.py OperationError.setup` / `oefmt` malloc a carrier and raise
+//!   it as itself. `pyopcode.py FOR_ITER` `e.match` reads `e.w_type`;
+//!   `handle_operation_error` is the sole `normalize_exception` before a
+//!   Python stack push.
 //! - An `except OperationError as e` link lands on a fresh block computing
 //!   `e = from_exc_object(last_exc_value)`, and the link becomes catch-all.
 //!   Every exception the runtime delivers is carrier-derived, so the class
@@ -51,7 +56,7 @@ pub fn lower_error_carrier_edges(
     });
     lower_carrier_catches(graph, from_exc_object.as_deref());
     if let Some(to_exc_object) = carrier.to_exc_object.as_deref() {
-        lower_carrier_raises(graph, to_exc_object, class_belongs);
+        lower_carrier_raises(graph, carrier, to_exc_object, class_belongs);
         crate::front::result_exc::fuse_kind_ctor_raise(graph);
     }
 }
@@ -116,9 +121,11 @@ fn land_from_exc_object(
     Some(landing)
 }
 
-/// `raise e` → `raise to_exc_object(e)`.
+/// `raise e` → `raise to_exc_object(e)` for a kind-ctor / unknown class.
+/// `error.py OperationError.setup` keeps the carrier.
 fn lower_carrier_raises(
     graph: &mut FunctionGraph,
+    carrier: &crate::OwnedErrorCarrierSpec,
     to_exc_object: &[String],
     class_belongs: &dyn Fn(&str) -> bool,
 ) {
@@ -176,6 +183,14 @@ fn lower_carrier_raises(
         // treat that object as a carrier. `raise_link_through_closes`
         // is this shape: cleanup, then `type(caught)` + exceptblock.
         if comes_from_last_exception(graph, block_id) {
+            continue;
+        }
+        // `error.py OperationError.setup` mallocs a carrier and raises it.
+        // `pyopcode.py FOR_ITER` `e.match` reads `e.w_type` and drops the
+        // value; `handle_operation_error` is the sole `normalize_exception`
+        // before a Python stack push. Kind-ctor sites still convert so
+        // `fuse_kind_ctor_raise` can rewrite them.
+        if crate::front::result_exc::raised_value_keeps_carrier(graph, carrier, &evalue) {
             continue;
         }
         // The raise below takes the type of the converted value instead.
@@ -314,7 +329,7 @@ mod tests {
     fn carrier() -> crate::OwnedErrorCarrierSpec {
         crate::OwnedErrorCarrierSpec {
             carrier_path: "pyre_interpreter::error::PyError".into(),
-            carrier_class: String::new(),
+            carrier_class: "error::PyErrorObject".into(),
             carrier_wrappers: Vec::new(),
             to_exc_object: Some(vec![
                 "pyre_interpreter".into(),
@@ -543,6 +558,179 @@ mod tests {
         assert!(link.catches_all_exceptions());
         assert_eq!(link.target, handler);
         assert_eq!(graph.blocks.len(), nblocks);
+    }
+
+    /// `error.py OperationError.setup` mallocs a carrier and raises it.
+    /// `pyopcode.py FOR_ITER` `e.match` reads `e.w_type`; `to_exc_object` is
+    /// `handle_operation_error`, not the raise.
+    #[test]
+    fn a_looked_inside_setup_raise_keeps_the_carrier() {
+        let spec = carrier();
+        let mut graph = FunctionGraph::new("setup_raise");
+        let entry = graph.startblock;
+        let e = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_object",
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(spec.carrier_class.clone())),
+                },
+                true,
+            )
+            .unwrap();
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, entry, e);
+        lower_error_carrier_edges(&mut graph, &spec, &|_| false);
+
+        let names: Vec<_> = graph.blocks[entry.0]
+            .operations
+            .iter()
+            .filter_map(|op| call_segments(op).and_then(|s| s.last()).map(String::as_str))
+            .collect();
+        assert!(
+            names.contains(&"malloc_typed_managed"),
+            "looked-inside setup keeps the malloc: {names:?}"
+        );
+        assert!(
+            !names.contains(&"pyerror_to_exc_object"),
+            "setup raise must not convert: {names:?}"
+        );
+    }
+
+    /// `return Err(e)` after a close block: the raise reads a block input
+    /// whose predecessor is the looked-inside setup Call. `error.py
+    /// OperationError.setup` still raises the carrier.
+    #[test]
+    fn a_raise_of_a_forwarded_setup_call_keeps_the_carrier() {
+        let spec = carrier();
+        let mut graph = FunctionGraph::new("forwarded_setup_raise");
+        let entry = graph.startblock;
+        let e = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "oefmt_noargs",
+                    ]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(spec.carrier_path.clone())),
+                },
+                true,
+            )
+            .unwrap();
+        let (raise_block, inputs) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, raise_block, vec![e]);
+        crate::front::exc_from_raise::set_raise_from_instance(
+            &mut graph,
+            raise_block,
+            inputs[0].clone(),
+        );
+        lower_error_carrier_edges(&mut graph, &spec, &|_| false);
+
+        let names: Vec<_> = graph.blocks[raise_block.0]
+            .operations
+            .iter()
+            .filter_map(|op| call_segments(op).and_then(|s| s.last()).map(String::as_str))
+            .collect();
+        assert!(
+            !names.contains(&"pyerror_to_exc_object"),
+            "forwarded setup raise must not convert: {names:?}"
+        );
+    }
+
+    /// `impl From<BytecodeCorruption> for PyError` is a method on the
+    /// carrier type. `eval_loop` raises that `from` result as itself.
+    #[test]
+    fn a_from_impl_raise_keeps_the_carrier() {
+        let spec = carrier();
+        let mut graph = FunctionGraph::new("from_impl_raise");
+        let entry = graph.startblock;
+        let e = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "error",
+                        "PyError::<impl core::convert::From<pyre_interpreter::error::PyError,pyre_interpreter::pycode::BytecodeCorruption>>",
+                        "from",
+                    ]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(spec.carrier_path.clone())),
+                },
+                true,
+            )
+            .unwrap();
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, entry, e);
+        lower_error_carrier_edges(&mut graph, &spec, &|_| false);
+
+        let names: Vec<_> = graph.blocks[entry.0]
+            .operations
+            .iter()
+            .filter_map(|op| call_segments(op).and_then(|s| s.last()).map(String::as_str))
+            .collect();
+        assert!(
+            !names.contains(&"pyerror_to_exc_object"),
+            "From::from raise must not convert: {names:?}"
+        );
+    }
+
+    /// A merge keeps the carrier only when every predecessor does. One
+    /// carrier-typed source and one untyped `make_error` therefore
+    /// convert: the input's own type is not the carrier's.
+    #[test]
+    fn a_mixed_predecessor_merge_converts() {
+        let spec = carrier();
+        let mut graph = FunctionGraph::new("mixed_pred_raise");
+        let entry = graph.startblock;
+        let (left, _) = graph.create_block_with_arg_vars(0);
+        let (right, _) = graph.create_block_with_arg_vars(0);
+        let (merge, inputs) = graph.create_block_with_arg_vars(1);
+        let e_keep = graph
+            .push_op_var(
+                left,
+                OpKind::Call {
+                    target: CallTarget::function_path(["lltype", "malloc_typed_managed"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(spec.carrier_class.clone())),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_goto(left, merge, vec![e_keep]);
+        let e_unknown = graph
+            .push_op_var(
+                right,
+                OpKind::Call {
+                    target: CallTarget::function_path(["make_error"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_goto(right, merge, vec![e_unknown]);
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, merge, inputs[0].clone());
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .unwrap();
+        graph.set_branch(entry, cond, left, Vec::new(), right, Vec::new());
+        lower_error_carrier_edges(&mut graph, &spec, &|_| false);
+
+        let names: Vec<_> = graph.blocks[merge.0]
+            .operations
+            .iter()
+            .filter_map(|op| call_segments(op).and_then(|s| s.last()).map(String::as_str))
+            .collect();
+        assert!(
+            names.contains(&"pyerror_to_exc_object"),
+            "mixed predecessor merge must convert: {names:?}"
+        );
     }
 
     /// `raise PyError::value_error("literal")` in one block fuses through

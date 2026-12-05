@@ -31694,17 +31694,123 @@ fn assert_wrap_residual_converts(
     let helper_idx = ops.iter().position(|kind| {
         matches!(
             kind,
-            OpKind::ConstFnAddr { path, .. } if path == "jit_ll_str_from_rust_string"
+            OpKind::ConstFnAddr { path, .. } if path == "jit_ll_str_from_owned_rust_string"
         )
     });
     assert!(
         helper_idx.is_some(),
-        "residual call to {callee_name} converts via jit_ll_str_from_rust_string; ops={ops:?}"
+        "residual call to {callee_name} converts via jit_ll_str_from_owned_rust_string; ops={ops:?}"
     );
     let helper_idx = helper_idx.unwrap();
     assert!(
         matches!(ops.get(helper_idx + 1), Some(OpKind::CallResidual { .. })),
         "helper ConstFnAddr is followed by CallResidual; ops={ops:?}"
+    );
+}
+
+/// Flattened `call; live; catch_exception` adjacency for both the native
+/// residual and the String conversion (`blackhole.py`
+/// `handle_exception_in_frame` skips one live and requires the catch).
+fn assert_wrap_residual_conversion_catch_adjacent(
+    program: &crate::front::semantic::SemanticProgram,
+    wrap_name: &str,
+    callee_name: &str,
+) {
+    use crate::call::CallControl;
+    use crate::codewriter::flatten::{FlatOp, flatten_graph};
+    use crate::codewriter::jtransform::{GraphTransformConfig, Transformer};
+    use crate::model::{ExitSwitch, LinkArg, OpKind, exception_exitcase};
+    use crate::parse::CallPath;
+
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let wrap_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == wrap_name)
+        .unwrap_or_else(|| panic!("expected {wrap_name}, functions={names:?}"));
+    let callee_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == callee_name)
+        .unwrap_or_else(|| panic!("expected {callee_name}, functions={names:?}"));
+    let call_segments = wrap_fn
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some(callee_name) => Some(segments.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wrap_name} must call {callee_name}"));
+    let mut cc = CallControl::new();
+    cc.register_function_graph(
+        CallPath::from_segments(call_segments.iter().map(String::as_str)),
+        callee_fn.graph().clone(),
+    );
+    let mut graph = wrap_fn.graph().clone();
+    for idx in 0..graph.blocks.len() {
+        let has_call = graph.blocks[idx]
+            .operations
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Call { .. }));
+        if !has_call || graph.blocks[idx].canraise() || graph.blocks[idx].exits.is_empty() {
+            continue;
+        }
+        let (exc_block, last_exception_var, last_exc_value_var) = graph.exceptblock_arg_vars();
+        let mut exits = graph.blocks[idx].exits.clone();
+        let exc_link = crate::model::Link::from_variables(
+            &graph,
+            vec![last_exception_var.clone(), last_exc_value_var.clone()],
+            exc_block,
+            Some(exception_exitcase()),
+        )
+        .extravars(
+            Some(LinkArg::Value(last_exception_var)),
+            Some(LinkArg::Value(last_exc_value_var)),
+        );
+        exits.push(exc_link);
+        graph.set_control_flow_metadata(
+            graph.blocks[idx].id,
+            Some(ExitSwitch::LastException),
+            exits,
+        );
+    }
+    let transformed = Transformer::new(&GraphTransformConfig::default())
+        .with_callcontrol(&mut cc)
+        .transform(&graph);
+    let mut transformed_graph = transformed.graph;
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed_graph);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed_graph);
+    let flat = flatten_graph(&transformed_graph, &mut regallocs);
+    let mut residual_calls = 0usize;
+    for (i, insn) in flat.insns.iter().enumerate() {
+        let is_residual = matches!(
+            insn,
+            FlatOp::Op(inner) if matches!(inner.kind, OpKind::CallResidual { .. })
+        );
+        if !is_residual {
+            continue;
+        }
+        residual_calls += 1;
+        assert!(
+            matches!(flat.insns.get(i + 1), Some(FlatOp::Live { .. })),
+            "CallResidual must be followed by live; insns={:?}",
+            flat.insns
+        );
+        assert!(
+            matches!(flat.insns.get(i + 2), Some(FlatOp::CatchException { .. })),
+            "live after CallResidual must be adjacent to catch_exception; insns={:?}",
+            flat.insns
+        );
+    }
+    assert!(
+        residual_calls >= 2,
+        "native residual and conversion residual both flatten; residual_calls={residual_calls}, insns={:?}",
+        flat.insns
     );
 }
 
@@ -32074,6 +32180,207 @@ fn string_return_identity_residual_native_is_str() {
         "residual call is typed Ptr(STR): {call_tys:?}"
     );
     assert_wrap_residual_converts(&program, "residual_wrap", "direct");
+    assert_wrap_residual_conversion_catch_adjacent(&program, "residual_wrap", "direct");
+}
+
+fn set_fun_public(mut fun: serde_json::Value, public: bool) -> serde_json::Value {
+    fun["item_meta"]["attr_info"]["public"] = serde_json::json!(public);
+    fun
+}
+
+fn set_fun_trait_impl(mut fun: serde_json::Value, trait_impl_id: u64) -> serde_json::Value {
+    let name = fun["item_meta"]["name"]
+        .as_array_mut()
+        .expect("item_meta.name");
+    let leaf = name.pop().expect("function leaf");
+    name.push(serde_json::json!({"Impl": {"Trait": trait_impl_id}}));
+    name.push(leaf);
+    fun
+}
+
+fn string_forwarder(def_id: u64, name: &str, string_ty: &serde_json::Value) -> serde_json::Value {
+    string_identity_fun(
+        def_id,
+        name,
+        1,
+        vec![string_ty.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, string_ty),
+            interior_local(1, Some("s"), string_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, string_ty),
+                interior_use(interior_place(1, string_ty)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn str_to_forward_caller(
+    def_id: u64,
+    name: &str,
+    forward_id: u64,
+    recv: &serde_json::Value,
+    str_ty: &serde_json::Value,
+    string_ty: &serde_json::Value,
+) -> serde_json::Value {
+    string_identity_fun(
+        def_id,
+        name,
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, string_ty),
+            interior_local(1, Some("s"), recv),
+            interior_local(2, Some("t"), string_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(2, string_ty), recv, str_ty, 1, 3),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    forward_id,
+                    vec![interior_copy(interior_place(2, string_ty))],
+                    interior_place(0, string_ty),
+                    2,
+                    3,
+                    vec![],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+/// Private `String` forwarder whose only actuals are already-STR
+/// (`annrpython.py` `RPythonAnnotator.recursivecall` unions `inputcells`).
+#[test]
+fn string_forwarder_all_str_callers_is_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let forward = set_fun_public(string_forwarder(2, "forward", &string_ty), false);
+    let caller = str_to_forward_caller(3, "only_str", 2, &recv, &str_ty, &string_ty);
+    let llbc = string_return_dataflow_llbc(vec![forward, caller]);
+    let fd = fn_by_name(&llbc, "forward");
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "a private forwarder fed only STR actuals is STR"
+    );
+}
+
+/// One rust-heap `String` caller keeps the formal `NotStr`.
+#[test]
+fn string_forwarder_one_not_str_caller_is_not_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let forward = set_fun_public(string_forwarder(2, "forward", &string_ty), false);
+    let caller = str_to_forward_caller(3, "only_str", 2, &recv, &str_ty, &string_ty);
+    let format = format_opaque(4, &string_ty);
+    let from_format = string_identity_fun(
+        5,
+        "from_format",
+        0,
+        vec![],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("t"), &string_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(4, vec![], interior_place(1, &string_ty), 1, 3, vec![]),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    2,
+                    vec![interior_copy(interior_place(1, &string_ty))],
+                    interior_place(0, &string_ty),
+                    2,
+                    3,
+                    vec![],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc(vec![forward, caller, format, from_format]);
+    let fd = fn_by_name(&llbc, "forward");
+    assert!(
+        !super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "a format! caller is a rust-heap String actual"
+    );
+}
+
+/// Address-taken forwarder keeps `NotStr` even when analyzed actuals are STR.
+#[test]
+fn string_forwarder_address_taken_is_not_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let forward = set_fun_public(string_forwarder(2, "forward", &string_ty), false);
+    let caller = str_to_forward_caller(3, "only_str", 2, &recv, &str_ty, &string_ty);
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": 2},
+            "generics": empty_generics()
+        }
+    });
+    let taker = string_identity_fun(
+        4,
+        "take_addr",
+        0,
+        vec![],
+        fn_ty.clone(),
+        vec![interior_local(0, None, &fn_ty)],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &fn_ty),
+                serde_json::json!({"Use": [{"Const": [{
+                    "FnDef": {
+                        "kind": {"Fun": 2},
+                        "generics": empty_generics()
+                    }
+                }, fn_ty.clone()]}, "No"]}),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = string_return_dataflow_llbc(vec![forward, caller, taker]);
+    let fd = fn_by_name(&llbc, "forward");
+    assert!(
+        !super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "an address-taken forwarder keeps NotStr"
+    );
+}
+
+/// Trait-impl method is reached through `CallKind::Trait` / vtables
+/// (`bookkeeper.py` `Bookkeeper.pbc_call` does not narrow `inputcells`
+/// for a call family the annotator cannot enumerate).
+#[test]
+fn string_forwarder_trait_impl_is_not_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let forward = set_fun_trait_impl(
+        set_fun_public(string_forwarder(2, "forward", &string_ty), false),
+        0,
+    );
+    let caller = str_to_forward_caller(3, "only_str", 2, &recv, &str_ty, &string_ty);
+    let llbc = string_return_dataflow_llbc(vec![forward, caller]);
+    let fd = fn_by_name(&llbc, "forward");
+    assert!(
+        fd.item_meta.trait_impl_id().is_some(),
+        "the fixture lives in a trait impl"
+    );
+    assert!(
+        !super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "a trait-impl forwarder keeps NotStr"
+    );
 }
 
 /// `_elidable_function_` is opaque (`policy.py` `JitPolicy._reject_function`).

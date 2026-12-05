@@ -388,8 +388,8 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "rlib/jit.py look_inside_iff unroll_safe(_pow_nomod)",
     ),
     // `error.py OperationError.normalize_exception` is `@jit.unroll_safe`.
-    // Both pyre methods that share this leaf (the throw-surface table and
-    // the `PyError` materialiser) are loop-free, so `look_inside_graph`
+    // Both pyre bodies of it (the throw-surface table and the `PyError`
+    // materialiser `pyerror_normalize_exception`) are loop-free, so `look_inside_graph`
     // already admits them; the hint is the upstream decorator, not a
     // descent-scope change. Harvest keys each `{owner}::{leaf}`.
     (
@@ -397,8 +397,8 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "error.py OperationError.normalize_exception throw-surface table",
     ),
     (
-        "error::PyError::normalize_exception",
-        "error.py OperationError.normalize_exception PyError materialiser",
+        "error::pyerror_normalize_exception",
+        "error.py OperationError.normalize_exception PyError materialiser (GCREF ABI body)",
     ),
     // `pyframe.py dropvaluesuntil` is `@jit.unroll_safe` and promotes
     // `finaldepth`. The exception-table handler calls it after

@@ -601,6 +601,51 @@ fn root_scope_drop_is_classified_and_live() {
     assert!(super::is_root_scope_drop_glue_call(&close));
     assert!(super::is_shadow_stack_bracket_close(&close));
 
+    // User `Drop::drop` / drop-glue: the finally body Result rewrites
+    // replay (`FinallyBlock.handle`). Leaf `drop` is the trait method,
+    // not a type-name list.
+    let user_drop = crate::model::OpKind::Call {
+        target: crate::model::CallTarget::FunctionPath {
+            segments: vec![
+                "pyre_interpreter".to_string(),
+                "eval".to_string(),
+                "CurrentFrameGuard".to_string(),
+                "<Impl>".to_string(),
+                "drop".to_string(),
+            ],
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        },
+        args: Vec::new(),
+        result_ty: crate::model::ValueType::Void,
+    };
+    assert!(super::is_user_drop_glue_call(&user_drop));
+    assert!(super::is_shadow_stack_bracket_close(&user_drop));
+    let glue = crate::model::OpKind::Call {
+        target: crate::model::CallTarget::FunctionPath {
+            segments: vec![
+                "fixture".to_string(),
+                "Flag".to_string(),
+                "drop_in_place".to_string(),
+            ],
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        },
+        args: Vec::new(),
+        result_ty: crate::model::ValueType::Void,
+    };
+    assert!(super::is_user_drop_glue_call(&glue));
+    assert!(super::is_shadow_stack_bracket_close(&glue));
+    let method_drop = crate::model::OpKind::Call {
+        target: crate::model::CallTarget::method("drop", None),
+        args: Vec::new(),
+        result_ty: crate::model::ValueType::Void,
+    };
+    assert!(super::is_user_drop_glue_call(&method_drop));
+    assert!(super::is_shadow_stack_bracket_close(&method_drop));
+
     // `_1` is written in bb0 and read only by bb1's Drop.
     let span = || {
         serde_json::json!({

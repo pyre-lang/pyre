@@ -5996,6 +5996,11 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
     ) else {
         return Ok(None);
     };
+    // Mixed-stage cell: `error.py OperationError.get_w_value` before
+    // `pyopcode.py CHECK_EXC_MATCH` `space.type(w_1)`. A carrier whose
+    // typeptr was not stamped still has the OperationError STRUCT id;
+    // `instance_getclass` on that word treats `ob_type` as a `PyType`.
+    let (exc_op, exc) = exc_cell_w_value_for_recording(ctx.trace_ctx, exc_op, exc);
     // `validate_check_exc_match_class` gates `except <non-exception>:`
     // (raising `TypeError`); on a validity error decline so the residual
     // reproduces the raise instead of baking a wrong bool into the trace.
@@ -17506,6 +17511,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
 
     let walk_start = ctx.trace_ctx.get_trace_position();
     let saved_fbw_mode = ctx.fbw_mode.clone();
+    // Nested helper is its own `MIFrame` (`pyjitpl.py MetaInterp.perform_call`
+    // / `newframe`). Helper `step` resets `live_after_jit_pc` on this shared
+    // `WalkContext`; the parent's frame pc (`_get_opimpl_method` /
+    // `finishframe_exception`) must survive so later guards capture it.
+    let saved_live_after = ctx.live_after_jit_pc;
+    let saved_live_before = ctx.live_before_jit_pc;
     // Pause this Python MIFrame (portal or inlined callee) with the banks
     // `convert_and_run_from_pyjitpl` / `_copy_data_from_miframe` copy.
     // A nested helper walk already occupies a helper MIFrame — rebinding
@@ -17535,6 +17546,8 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     );
     drop(helper_frame);
     ctx.fbw_mode = saved_fbw_mode;
+    ctx.live_after_jit_pc = saved_live_after;
+    ctx.live_before_jit_pc = saved_live_before;
     ctx.entry_py_pc = saved_entry;
     ctx.outer_resume_marker_jit_pc = saved_marker;
     ctx.outer_jitcode_index = saved_oji;

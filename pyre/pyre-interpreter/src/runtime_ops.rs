@@ -2632,12 +2632,25 @@ pub extern "C" fn jit_int_set_add_already_present(set: PyObjectRef, value: PyObj
 }
 
 /// `pyopcode.py` FOR_ITER exception discrimination:
-/// `e.match(space, space.w_StopIteration)`. The caught object and match class
-/// are Python-level objects, so use the same MRO-aware helper as
-/// CHECK_EXC_MATCH. This is infallible and deliberately never publishes a
-/// backend or blackhole exception.
+/// `e.match(space, space.w_StopIteration)`. `error.py OperationError.match`
+/// is `space.exception_match(self.w_type, w_check_class)` and never
+/// normalizes. A Python instance uses the same MRO helper as CHECK_EXC_MATCH.
+/// This is infallible and deliberately never publishes a backend or blackhole
+/// exception.
 pub extern "C" fn jit_exception_match(exc: PyObjectRef, match_class: PyObjectRef) -> i64 {
-    crate::eval::check_exc_match_against(exc, match_class) as i64
+    if crate::error::is_pyerror_object(exc) {
+        let _roots = pyre_object::gc_roots::push_roots();
+        let slots = _roots.pin_roots(&[exc, match_class]);
+        let w_type = unsafe { (*(_roots.get(slots) as *const crate::error::PyErrorObject)).w_type };
+        let type_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_type);
+        crate::baseobjspace::exception_match(
+            pyre_object::gc_roots::shadow_stack_get(type_slot),
+            _roots.get(slots + 1),
+        ) as i64
+    } else {
+        crate::eval::check_exc_match_against(exc, match_class) as i64
+    }
 }
 
 /// Ref-returning bridge for the `next(w_iterator)` residual call in

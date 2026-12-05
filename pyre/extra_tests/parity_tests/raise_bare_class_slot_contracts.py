@@ -46,6 +46,18 @@ def module_not_found():
     raise ModuleNotFoundError
 
 
+def file_not_found():
+    raise FileNotFoundError
+
+
+def unbound_local():
+    raise UnboundLocalError
+
+
+def missing_attribute(obj):
+    return obj.missing
+
+
 def value_error():
     raise ValueError
 
@@ -62,6 +74,27 @@ def import_pair():
     raise ImportError("import message", "second")
 
 
+def check_user_layout_and_missing_attr():
+    for cls, fn in (
+        (ModuleNotFoundError, module_not_found),
+        (FileNotFoundError, file_not_found),
+        (UnboundLocalError, unbound_local),
+    ):
+        exc = caught(fn, cls)
+        assert type(exc) is cls and exc.args == ()
+        exc.marker = "user-layout"
+        assert exc.marker == "user-layout"
+        assert exc.__dict__["marker"] == "user-layout"
+    probe = type("Probe", (), {})()
+    try:
+        missing_attribute(probe)
+    except AttributeError as attr_miss:
+        assert attr_miss.name == "missing" and attr_miss.obj is probe
+    else:
+        raise AssertionError("expected AttributeError")
+
+
+check_user_layout_and_missing_attr()
 for _ in range(3000):
     stop = caught(stop_iteration, StopIteration)
     assert stop.value is None and stop.args == ()
@@ -75,6 +108,7 @@ for _ in range(3000):
     assert (imp.name, imp.path, imp.msg, imp.args) == (None, None, None, ())
     missing = caught(module_not_found, ModuleNotFoundError)
     assert (missing.name, missing.path, missing.msg, missing.args) == (None, None, None, ())
+    check_user_layout_and_missing_attr()
     assert caught(value_error, ValueError).args == ()
     attr = caught(attribute_value, AttributeError)
     assert (attr.args, attr.name, attr.obj) == (("attr message",), None, None)
@@ -170,5 +204,61 @@ assert getattr(caught(raise_new_side, NewSide), "marker", None) == "new"
 for _ in range(3000):
     assert getattr(caught(raise_init_side, InitSide), "marker", None) == "init"
     assert getattr(caught(raise_new_side, NewSide), "marker", None) == "new"
+
+
+class InitRaises(Exception):
+    calls = 0
+
+    def __init__(self):
+        InitRaises.calls += 1
+        raise RuntimeError("init-boom")
+
+
+class NewRaises(Exception):
+    calls = 0
+
+    def __new__(cls):
+        NewRaises.calls += 1
+        raise RuntimeError("new-boom")
+
+
+def raising_ctor_tb_names(exc):
+    names = []
+    tb = exc.__traceback__
+    while tb is not None:
+        names.append(tb.tb_frame.f_code.co_name)
+        tb = tb.tb_next
+    return names
+
+
+def raise_init_raises():
+    raise InitRaises
+
+
+def raise_new_raises():
+    raise NewRaises
+
+
+def check_raising_ctor(fn, cls, ctor_name, msg, n=3000):
+    cls.calls = 0
+    last = None
+    for _ in range(n):
+        try:
+            fn()
+        except RuntimeError as exc:
+            last = exc
+        except Exception as exc:
+            raise AssertionError("%s: expected RuntimeError, got %r" % (cls, type(exc)))
+    assert cls.calls == n, (cls, cls.calls, n)
+    assert type(last) is RuntimeError, type(last)
+    assert last.args == (msg,), last.args
+    assert str(last) == msg, str(last)
+    names = raising_ctor_tb_names(last)
+    assert ctor_name in names, names
+    assert fn.__name__ in names, names
+
+
+check_raising_ctor(raise_init_raises, InitRaises, "__init__", "init-boom")
+check_raising_ctor(raise_new_raises, NewRaises, "__new__", "new-boom")
 
 print("OK")

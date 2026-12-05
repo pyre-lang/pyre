@@ -5626,6 +5626,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::jit_ll_str_from_rust_string",
         pyre_object::lowlevel_string::jit_ll_str_from_rust_string,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_object::lowlevel_string::jit_ll_str_from_owned_rust_string",
+        "pyre_object::jit_ll_str_from_owned_rust_string",
+        pyre_object::lowlevel_string::jit_ll_str_from_owned_rust_string,
+    );
     // `rgc.ll_shrink_array` residual target for the StringBuilder `build` tree
     // (`_handle_rgc_call` rewrites the oopspec residual to `["jit_ll_shrink_array"]`).
     // The non-virtual shrink reallocs a raw low-level string down to its final
@@ -6115,6 +6121,22 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::baseobjspace::operation_error_match_stop_iteration_mro",
         "pyre_interpreter::operation_error_match_stop_iteration_mro",
         crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi,
+    );
+    // `W_Zip.next_w` first/second StopIteration arms. Remaining-body of
+    // `zip_two_tuple_next` still `inline_call`s these after the kind
+    // `goto_if_not_int_eq`; a symbolic hash interprets the whole body
+    // and hits `zip_strict_{longer,shorter}` (`@dont_look_inside`).
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::zip_two_tuple_first_stopped",
+        "pyre_interpreter::zip_two_tuple_first_stopped",
+        crate::baseobjspace::zip_two_tuple_first_stopped_jit_abi,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::zip_two_tuple_second_stopped",
+        "pyre_interpreter::zip_two_tuple_second_stopped",
+        crate::baseobjspace::zip_two_tuple_second_stopped_jit_abi,
     );
     cpa1!(
         &mut entries,
@@ -11951,6 +11973,28 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::operation_error_match_stop_iteration_mro"],
             match_mro
+        );
+        let first_stopped: extern "C" fn(i64, i64) -> i64 =
+            crate::baseobjspace::zip_two_tuple_first_stopped_jit_abi;
+        let first_stopped = first_stopped as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::zip_two_tuple_first_stopped"],
+            first_stopped
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::zip_two_tuple_first_stopped"],
+            first_stopped
+        );
+        let second_stopped: extern "C" fn(i64) -> i64 =
+            crate::baseobjspace::zip_two_tuple_second_stopped_jit_abi;
+        let second_stopped = second_stopped as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::zip_two_tuple_second_stopped"],
+            second_stopped
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::zip_two_tuple_second_stopped"],
+            second_stopped
         );
         assert_eq!(
             bindings["pyre_interpreter::PyError::from_exc_object"],

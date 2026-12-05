@@ -1495,6 +1495,14 @@ fn abort_op() -> Vec<u8> {
     ]
 }
 
+fn unreachable_op() -> Vec<u8> {
+    vec![
+        *insns_opname_to_byte()
+            .get("unreachable/")
+            .expect("`unreachable/` must be in insns table"),
+    ]
+}
+
 /// `conditional_call_ir_v/iiIRd` with empty I/R lists, funcbox in the second
 /// Int operand.
 fn conditional_call_ir_v_with_funcbox(funcbox: u8) -> Vec<u8> {
@@ -1963,8 +1971,10 @@ fn a_raise_caught_in_this_frame_reaches_its_handler() {
 #[test]
 fn a_blocker_in_a_handler_reads_its_funcbox_from_the_surviving_constants() {
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
-    let handler = 4 + 1;
-    let mut code = catch_exception(handler);
+    let mut code = raise_r(0);
+    code.extend(live());
+    let handler = code.len() + 4 + 1;
+    code.extend(catch_exception(handler));
     code.extend(void_return());
     assert_eq!(code.len(), handler, "the handler follows the fallthrough");
     code.extend(residual_call_with_funcbox(1));
@@ -2015,14 +2025,17 @@ fn a_handler_protecting_an_earlier_call_is_not_a_later_resume_blocker() {
         &[real, symbolic],
         |_| None,
     );
-    assert_eq!(resume_at_catch.blocker_after_effect, Some(symbolic));
+    // `bhimpl_catch_exception` is a no-op; the completed call is not a
+    // remaining-body raising predecessor.
+    assert_eq!(resume_at_catch.blocker_after_effect, None);
 }
 
-/// Resume after a residual call lands on the trailing `live/` before
-/// `catch_exception` (`helper_residual_guard_lands_on_catch`). That
-/// handler is still reachable.
+/// Resume on the trailing `live/` after a residual call
+/// (`helper_residual_guard_lands_on_catch`). The completed call's
+/// exception edge is not remaining-body (`handle_exception_in_frame`
+/// only from a raising instruction this scan still runs).
 #[test]
-fn a_resume_on_the_trailing_live_reaches_the_catch_handler() {
+fn a_resume_on_the_trailing_live_skips_the_completed_call_handler() {
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     let mut code = residual_call_with_funcbox(1);
@@ -2042,11 +2055,180 @@ fn a_resume_on_the_trailing_live_reaches_the_catch_handler() {
         &[real, symbolic],
         |_| None,
     );
-    assert_eq!(resume.blocker_after_effect, Some(symbolic));
+    assert_eq!(resume.blocker_after_effect, None);
+    assert_eq!(resume.blocker_effect_free, None);
+}
+
+/// Must-execute resume at the trailing live of a call that a back edge
+/// re-executes: the landing catch is skipped only on the initial visit
+/// (`bhimpl_catch_exception`). The later execution's handler is a
+/// reachable blocker (`handle_exception_in_frame`).
+#[test]
+fn a_loop_reexecuting_the_resume_call_scans_its_handler() {
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    let mut code = residual_call_with_funcbox(1);
+    let live_pc = code.len();
+    code.extend(live());
+    let goto_bytes = goto_if_not(0, 0);
+    let handler = code.len() + 4 + goto_bytes.len() + 1;
+    code.extend(catch_exception(handler));
+    code.extend(goto_bytes);
+    code.extend(void_return());
+    assert_eq!(code.len(), handler, "the handler follows the loop exit");
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+
+    let resume = super::inline_call::summarize_body_blockers_resume_must_execute(
+        live_pc,
+        &code,
+        1,
+        &[real, symbolic],
+        |_| None,
+    );
+    assert_eq!(
+        resume.blocker_after_effect,
+        Some(symbolic),
+        "re-executing the resume call through a back edge reaches the \
+         handler's unresolved residual"
+    );
+    assert!(!resume.body_not_walked);
+}
+
+/// Back edge onto the trailing live / catch without re-executing the
+/// call: `bhimpl_catch_exception` stays a no-op, so the completed
+/// call's handler is not remaining-body.
+#[test]
+fn a_backedge_onto_the_landing_catch_without_the_call_skips_the_handler() {
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    let mut code = residual_call_with_funcbox(1);
+    let live_pc = code.len();
+    code.extend(live());
+    let goto_bytes = goto_if_not(0, live_pc);
+    let handler = code.len() + 4 + goto_bytes.len() + 1;
+    code.extend(catch_exception(handler));
+    code.extend(goto_bytes);
+    code.extend(void_return());
+    assert_eq!(code.len(), handler, "the handler follows the loop exit");
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+
+    let resume = super::inline_call::summarize_body_blockers_resume_must_execute(
+        live_pc,
+        &code,
+        1,
+        &[real, symbolic],
+        |_| None,
+    );
+    assert_eq!(resume.blocker_after_effect, None);
+    assert_eq!(resume.blocker_effect_free, None);
+    assert!(!resume.body_not_walked);
+}
+
+/// Remaining-body `raise` seeds its handler (`handle_exception_in_frame`).
+/// `bhimpl_catch_exception` is a no-op; the exception edge comes from the
+/// raising instruction.
+#[test]
+fn a_remaining_body_raise_scans_its_handler() {
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    let mut code = live();
+    let resume_pc = 0;
+    code.extend(raise_r(0));
+    code.extend(live());
+    let handler = code.len() + 4 + 1;
+    code.extend(catch_exception(handler));
+    code.extend(void_return());
+    assert_eq!(code.len(), handler);
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+
+    let resume = super::inline_call::summarize_body_blockers_resume_must_execute(
+        resume_pc,
+        &code,
+        1,
+        &[real, symbolic],
+        |_| None,
+    );
+    assert_eq!(
+        resume.blocker_after_effect,
+        Some(symbolic),
+        "remaining-body raise must scan the catch dest"
+    );
+    assert!(!resume.body_not_walked);
+}
+
+/// A red `switch/id` discriminant joins every listed arm
+/// (`bhimpl_switch`). Case 0 returning and case 1 naming an unresolved
+/// callee still reports that callee; a recording-time observation of 0
+/// is not an encoded constant and must not prune case 1. The no-default
+/// `unreachable/` miss (`flatten.py`) is not a legal arm.
+#[test]
+fn a_red_switch_disc_scans_every_legal_arm() {
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    let switch = *insns_opname_to_byte()
+        .get("switch/id")
+        .expect("`switch/id` must be in insns table");
+    // 0: switch i0 d0  4: unreachable  5: return (case 0)  6: residual (case 1)
+    let mut code = vec![switch, 0, 0, 0];
+    code.extend(unreachable_op());
+    let case0 = code.len();
+    code.extend(void_return());
+    let case1 = code.len();
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+    assert_eq!(case0, 5);
+    assert_eq!(case1, 6);
+
+    let descr_refs = switch_descr_pool(&[(0, case0), (1, case1)]);
+    let red = super::inline_call::summarize_body_blockers_with(
+        &code,
+        1,
+        &[real, symbolic],
+        |_, _, _| None,
+        &mut |_, _| true,
+        &mut |_| false,
+        &mut |_| Some(vec![case0, case1]),
+        &[],
+        &descr_refs,
+    );
+    assert_eq!(
+        red.blocker_effect_free,
+        Some(symbolic),
+        "unknown red disc must still scan the blocked arm"
+    );
+    assert_eq!(red.blocker_after_effect, None);
+    assert!(!red.body_not_walked);
+
+    // Encoded constant slot 1 holds 0 (`constants_i`); that table fact
+    // may take case 0 only.
+    let mut const_code = vec![switch, 1, 0, 0];
+    const_code.extend(unreachable_op());
+    const_code.extend(void_return());
+    const_code.extend(residual_call_with_funcbox(2));
+    const_code.extend(void_return());
+    let encoded = super::inline_call::summarize_body_blockers_with(
+        &const_code,
+        1,
+        &[0, symbolic],
+        |_, _, _| None,
+        &mut |_, _| true,
+        &mut |_| false,
+        &mut |_| Some(vec![case0, case1]),
+        &[],
+        &descr_refs,
+    );
+    assert_eq!(encoded.blocker_effect_free, None);
+    assert_eq!(encoded.blocker_after_effect, None);
+    assert!(!encoded.body_not_walked);
 }
 
 /// An `abort` only in a handler that protects an earlier call is not a
-/// resume blocker past that catch; it is one when resume is at the catch.
+/// resume blocker past that catch. `bhimpl_catch_exception` is
+/// fallthrough, so resume at the catch also skips the completed call's
+/// handler.
 #[test]
 fn a_handler_abort_is_not_a_later_resume_blocker() {
     let mut code = residual_call_with_funcbox(1);
@@ -2071,8 +2253,8 @@ fn a_handler_abort_is_not_a_later_resume_blocker() {
 
     let resume_at_catch =
         super::inline_call::summarize_body_blockers_resume(6, &code, 1, &[0x1234_5678], |_| None);
-    assert!(resume_at_catch.has_reachable_abort);
-    assert_eq!(resume_at_catch.blocker_after_effect, Some(0));
+    assert_eq!(resume_at_catch.blocker_after_effect, None);
+    assert_eq!(resume_at_catch.blocker_effect_free, None);
 }
 
 /// `GUARD_NOT_FORCED` resumes at the live-after the residual (`blackhole.py`
@@ -2307,6 +2489,100 @@ fn helper_resume_from_a_pruned_goto_if_still_reaches_abort() {
     assert!(
         super::inline_call::helper_resume_reaches_blocker(index, 0, None),
         "a seated pc that can reach abort is a resume blocker"
+    );
+}
+
+fn install_codeless_resume_body(
+    name: &str,
+    code: Vec<u8>,
+    starts: &[usize],
+    num_regs_i: u8,
+) -> usize {
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some(starts.iter().copied().collect()),
+        c_num_regs_i: num_regs_i,
+        ..Default::default()
+    });
+    let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
+        std::sync::Arc::new(runtime_jc),
+        std::ptr::null(),
+        true,
+    ));
+    crate::state::install_codeless_jitcode(payload) as usize
+}
+
+/// Remaining-body `handle_exception_in_frame` (`blackhole.py`) jumps to
+/// the handler of a raising call. The public abort gate must take that
+/// edge, using the same helper-local descr pool as
+/// [`helper_resume_reaches_blocker`] (`JitCode.descr_at` / `self.descrs`).
+#[test]
+fn helper_resume_abort_from_a_raising_call_reaches_the_handler() {
+    let mut code = residual_call_with_funcbox(1);
+    let handler = code.len() + 4 + 1;
+    code.extend(catch_exception(handler));
+    code.extend(void_return());
+    assert_eq!(code.len(), handler);
+    code.extend(abort_op());
+    code.extend(void_return());
+    let index =
+        install_codeless_resume_body("raising_call_handler_abort", code, &[0, 6, 10, 11, 12], 1);
+    assert!(
+        super::inline_call::helper_resume_can_reach_abort(index, 0),
+        "raising residual_call seeds the handler that holds abort"
+    );
+    assert!(
+        super::inline_call::helper_resume_reaches_blocker(index, 0, None),
+        "both public predicates see the handler abort"
+    );
+}
+
+/// Remaining-body `raise` also seeds its handler
+/// (`handle_exception_in_frame`). The abort gate must not treat raise as
+/// a frame exit that drops the handler.
+#[test]
+fn helper_resume_abort_from_a_raise_reaches_the_handler() {
+    let mut code = raise_r(0);
+    let handler = code.len() + 4 + 1;
+    code.extend(catch_exception(handler));
+    code.extend(void_return());
+    assert_eq!(code.len(), handler);
+    code.extend(abort_op());
+    code.extend(void_return());
+    let index = install_codeless_resume_body("raise_handler_abort", code, &[0, 2, 6, 7, 8], 1);
+    assert!(
+        super::inline_call::helper_resume_can_reach_abort(index, 0),
+        "raise seeds the handler that holds abort"
+    );
+    assert!(
+        super::inline_call::helper_resume_reaches_blocker(index, 0, None),
+        "both public predicates see the raise-handler abort"
+    );
+}
+
+/// `bhimpl_catch_exception` is fallthrough. A completed call sitting
+/// before the seated pc is not a remaining-body raising predecessor, so
+/// an abort only in that call's handler is not reachable.
+#[test]
+fn helper_resume_abort_skips_the_completed_call_handler() {
+    let mut code = residual_call_with_funcbox(1);
+    let catch_pc = code.len();
+    let handler = catch_pc + 4 + 1;
+    code.extend(catch_exception(handler));
+    code.extend(void_return());
+    assert_eq!(code.len(), handler);
+    code.extend(abort_op());
+    code.extend(void_return());
+    let index =
+        install_codeless_resume_body("completed_call_handler_abort", code, &[0, 6, 10, 11, 12], 1);
+    assert!(
+        !super::inline_call::helper_resume_can_reach_abort(index, catch_pc),
+        "completed-call catch is fallthrough; handler abort is not remaining-body"
+    );
+    assert!(
+        !super::inline_call::helper_resume_must_execute_reaches_blocker(index, catch_pc, None),
+        "must-execute remaining body from the catch does not seed the completed call"
     );
 }
 
@@ -4216,6 +4492,106 @@ fn guard_not_forced_2_residual_trailing_live_is_after_call_not_after_pops() {
         super::resume_snapshot::after_pops_of_trailing_live(&pyjit, live_before_pops),
         None,
         "opcode-start is not a trailing live",
+    );
+    assert_eq!(
+        super::resume_snapshot::after_residual_guard_marker(&pyjit, call_pc, None),
+        Some(after_call),
+        "GUARD_EXCEPTION trailing live is the after-call marker, not after-pops",
+    );
+}
+
+/// Catch-before-residual SEND (`async_gen_asend_sent_once`): a later
+/// `GUARD_CLASS` captured at the CALL orgpc is rewound to after-pops and
+/// re-executes asend (`blackhole.py _resume_mainloop`). After
+/// `MetaInterp.finishframe_exception` (`pyjitpl.py`) the frame pc is the
+/// handler live; `generate_guard` / `capture_resumedata` snapshot that pc.
+#[test]
+fn class_guard_after_finishframe_exception_resumes_at_handler_live() {
+    let live = crate::state::op_live();
+    let residual = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("residual_call_r_r/iRd>r must be in the insns table");
+    // live (opcode-start) / live (after-pops) / catch / residual /
+    // live (trailing) / live (handler)
+    let mut code = vec![live, 0, 0, live, 0, 0];
+    let live_before_pops = 0usize;
+    let live_before_call = 3usize;
+    let handler = 19usize;
+    code.extend(catch_exception(handler));
+    let call_pc = code.len();
+    code.extend_from_slice(&[residual, 0, 0, 0, 0, 0]);
+    let trailing = code.len();
+    code.extend_from_slice(&[live, 0, 0]);
+    assert_eq!(code.len(), handler, "handler live follows trailing live");
+    code.extend_from_slice(&[live, 0, 0]);
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("asend_catch_before_residual");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some(
+            [
+                live_before_pops,
+                live_before_call,
+                call_pc,
+                trailing,
+                handler,
+            ]
+            .into_iter()
+            .collect(),
+        ),
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.resume_marker_pred_by_jit_pc = vec![
+        (0, Some(0)),
+        (3, Some(0)),
+        (6, Some(0)),
+        (call_pc, Some(0)),
+        (trailing, Some(0)),
+        (handler, Some(handler)),
+    ];
+    pyjit.metadata.py_exact_by_jit_pc = vec![
+        (0, 4),
+        (3, 8),
+        (6, 4),
+        (call_pc as u32, 4),
+        (trailing as u32, 8),
+        (handler as u32, 12),
+    ];
+
+    assert_eq!(
+        super::resume_snapshot::after_pops_live_marker_in_opcode(&pyjit, call_pc),
+        Some(live_before_call),
+    );
+    assert_eq!(
+        super::resume_snapshot::resume_pc_past_call_pops(&pyjit, call_pc, live_before_call as i32),
+        live_before_call as i32,
+        "CALL orgpc still snaps to after-pops (the asend reuse bug)",
+    );
+    let capture = super::resume_snapshot::current_frame_guard_capture_pc(&pyjit, call_pc, handler);
+    assert_eq!(
+        capture, handler,
+        "finishframe_exception frame pc is the handler live",
+    );
+    assert_eq!(
+        super::resume_snapshot::resume_pc_past_call_pops(&pyjit, capture, capture as i32),
+        handler as i32,
+        "a class guard at the handler live must keep that pc",
+    );
+    let capture_trailing =
+        super::resume_snapshot::current_frame_guard_capture_pc(&pyjit, call_pc, trailing);
+    assert_eq!(
+        capture_trailing, trailing,
+        "post-call MIFrame.pc is the trailing live before catch jump",
+    );
+    assert_eq!(
+        super::resume_snapshot::resume_pc_past_call_pops(
+            &pyjit,
+            capture_trailing,
+            capture_trailing as i32
+        ),
+        trailing as i32,
+        "a class guard at the trailing live must keep that pc",
     );
 }
 
@@ -15952,6 +16328,200 @@ fn zip_two_tuple_first_stopped_strict_arm_remaining_body_is_runnable() {
         majit_jitcode::codewriter::call::is_callable_fnaddr(mro.fnaddr),
         "MRO arm must have a getfunctionptr address; fnaddr={:#x}",
         mro.fnaddr
+    );
+}
+
+/// Exhaustive `ExcKind` match (`error.rs` `PyError::kind_from_exc`).
+/// Remaining-body at the `switch/id` must number: every listed arm
+/// returns a constant tag; the no-default `unreachable/` miss
+/// (`flatten.py`) is not a legal successor.
+#[test]
+fn kind_from_exc_switch_remaining_body_is_runnable() {
+    let jc = named_jitcode("kind_from_exc").expect("kind_from_exc must be a discovered jitcode");
+    let index = jc
+        .try_index()
+        .expect("kind_from_exc must have a jitcode index");
+    let payload = crate::state::ensure_build_time_jitcode_at(index)
+        .expect("publish kind_from_exc so the resume scan has a payload");
+    let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&jc.code).collect();
+    let switch = ops
+        .iter()
+        .find(|op| op.opname == "switch")
+        .expect("kind_from_exc dispatches ExcKind with switch/id");
+    let ops_s: Vec<_> = ops.iter().map(|o| format!("{}@{}", o.key, o.pc)).collect();
+    assert!(
+        !helper_resume_can_reach_abort(index, switch.pc),
+        "kind_from_exc must not treat the no-default unreachable miss as a reachable abort; pc={} ops={:?} descrs={}",
+        switch.pc,
+        ops_s,
+        payload.jitcode.exec.descrs.len(),
+    );
+    assert!(
+        !helper_resume_reaches_blocker(index, switch.pc, None),
+        "kind_from_exc remaining body from switch pc={} must stay numbered; ops={:?} descrs={}",
+        switch.pc,
+        ops_s,
+        payload.jitcode.exec.descrs.len(),
+    );
+    assert!(
+        !helper_resume_success_remaining_reaches_blocker(index, switch.pc, None),
+        "kind_from_exc success-remaining from switch pc={} must stay numbered; ops={:?}",
+        switch.pc,
+        ops_s,
+    );
+}
+
+fn helper_resume_scan_dump(index: usize, pc: usize) -> String {
+    format!(
+        "pc={pc} cfg={} must={} success={} carrier={} abort={}",
+        helper_resume_reaches_blocker(index, pc, None),
+        helper_resume_must_execute_reaches_blocker(index, pc, None),
+        helper_resume_success_remaining_reaches_blocker(index, pc, None),
+        helper_resume_carrier_section_reaches_blocker(index, pc, None),
+        helper_resume_can_reach_abort(index, pc),
+    )
+}
+
+/// SSA `last_exc` reconstructs through `pyerror_from_exc_object`
+/// (`error_carrier_edges` `land_from_exc_object`). Remaining-body after
+/// the `kind_from_exc` switch is `alloc_pyerror_object` (`new_with_vtable`);
+/// a native `bhimpl_inline_call_*` of this helper, or an interpreted
+/// remaining body, must finish without an unresolved residual.
+#[test]
+fn pyerror_from_exc_object_remaining_body_is_runnable() {
+    let jc =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::error::pyerror_from_exc_object")
+            .or_else(|| named_jitcode("pyerror_from_exc_object"))
+            .expect("pyerror_from_exc_object must be a discovered jitcode");
+    let index = jc
+        .try_index()
+        .expect("pyerror_from_exc_object must have a jitcode index");
+    let payload = crate::state::ensure_build_time_jitcode_at(index)
+        .expect("publish pyerror_from_exc_object so the resume scan has a payload");
+    let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&jc.code).collect();
+    let ops_s: Vec<_> = ops.iter().map(|o| format!("{}@{}", o.key, o.pc)).collect();
+    let calls = jitcode_named_calls(&jc.code);
+    let fnaddr = jc.fnaddr;
+    let native = majit_jitcode::codewriter::call::is_callable_fnaddr(fnaddr);
+    let lives: Vec<usize> = ops
+        .iter()
+        .filter(|op| op.opname == "live")
+        .map(|op| op.pc)
+        .collect();
+    let kind_call = ops.iter().find(|op| op.opname.starts_with("inline_call"));
+    let kind_live = kind_call.and_then(|call| {
+        ops.iter()
+            .find(|op| op.opname == "live" && op.pc >= call.next_pc)
+            .map(|op| op.pc)
+    });
+    let dump = format!(
+        "fnaddr={fnaddr:#x} native={native} descrs={} ops={ops_s:?} calls={calls:?} lives={lives:?} kind_live={kind_live:?} entry={} after_kind={}",
+        payload.jitcode.exec.descrs.len(),
+        helper_resume_scan_dump(index, 0),
+        kind_live
+            .map(|pc| helper_resume_scan_dump(index, pc))
+            .unwrap_or_else(|| "none".into()),
+    );
+    assert!(
+        native
+            || !helper_resume_reaches_blocker(index, 0, None)
+                && !helper_resume_success_remaining_reaches_blocker(index, 0, None),
+        "pyerror_from_exc_object remaining body must stay numbered; {dump}"
+    );
+    if let Some(pc) = kind_live {
+        assert!(
+            !helper_resume_success_remaining_reaches_blocker(index, pc, None),
+            "pyerror_from_exc_object remaining body after kind_from_exc live pc={pc} must stay numbered; {dump}"
+        );
+        assert!(
+            !helper_resume_reaches_blocker(index, pc, None),
+            "pyerror_from_exc_object cfg remaining body after kind_from_exc live pc={pc} must stay numbered; {dump}"
+        );
+    }
+}
+
+/// Production FBW remaining-body of `zip_two_tuple_next` from the
+/// `goto_if_not_int_eq` after the first `space.next` (`pc≈365` in the
+/// abort log). Overlay-free: encoded `constants_i` only. A reachable
+/// unresolved residual here is the ancestor trailing blocker of the
+/// `kind_from_exc` numbered-helper-guard collapse.
+#[test]
+fn zip_two_tuple_next_remaining_body_from_int_eq_is_runnable() {
+    let zip = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::zip_two_tuple_next",
+    )
+    .expect("zip_two_tuple_next must be a discovered jitcode");
+    let zip_index = zip
+        .try_index()
+        .expect("zip_two_tuple_next must have a jitcode index");
+    let payload = crate::state::ensure_build_time_jitcode_at(zip_index)
+        .expect("publish zip_two_tuple_next so the resume scan has a payload");
+    let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&zip.code).collect();
+    let ops_s: Vec<_> = ops.iter().map(|o| format!("{}@{}", o.key, o.pc)).collect();
+    let calls = jitcode_named_calls(&zip.code);
+    let first_stopped_pc = ops
+        .iter()
+        .zip(calls.iter())
+        .find(|(_, (kind, name))| {
+            kind.starts_with("inline_call") && name.contains("zip_two_tuple_first_stopped")
+        })
+        .map(|(op, _)| op.pc)
+        .expect("zip_two_tuple_next must inline_call zip_two_tuple_first_stopped");
+    let int_eq = ops
+        .iter()
+        .rev()
+        .find(|op| op.key.contains("goto_if_not_int_eq") && op.pc < first_stopped_pc)
+        .expect("StopIteration kind is goto_if_not_int_eq before first_stopped");
+    let resume = ops
+        .iter()
+        .find(|op| op.opname == "live" && op.pc >= int_eq.pc && op.pc < first_stopped_pc)
+        .map(|op| op.pc)
+        .unwrap_or(int_eq.pc);
+    let first_stopped = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::zip_two_tuple_first_stopped",
+    )
+    .expect("zip_two_tuple_first_stopped must be a discovered jitcode");
+    let first_fnaddr = first_stopped.fnaddr;
+    let first_native = majit_jitcode::codewriter::call::is_callable_fnaddr(first_fnaddr);
+    let to_exc =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::error::pyerror_to_exc_object")
+            .or_else(|| named_jitcode("pyerror_to_exc_object"));
+    let to_exc_native = to_exc
+        .as_ref()
+        .map(|jc| majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr))
+        .unwrap_or(false);
+    let dump = format!(
+        "int_eq={}@{} resume={resume} descrs={} fnaddr={:#x} native={} first_fnaddr={first_fnaddr:#x} first_native={first_native} to_exc_native={to_exc_native} calls={calls:?} ops={ops_s:?} int_eq_scan={} resume_scan={}",
+        int_eq.key,
+        int_eq.pc,
+        payload.jitcode.exec.descrs.len(),
+        zip.fnaddr,
+        majit_jitcode::codewriter::call::is_callable_fnaddr(zip.fnaddr),
+        helper_resume_scan_dump(zip_index, int_eq.pc),
+        helper_resume_scan_dump(zip_index, resume),
+    );
+    assert!(
+        first_native,
+        "first_stopped must have a getfunctionptr address so remaining-body does not interpret zip_strict_longer; {dump}"
+    );
+    assert!(
+        !helper_resume_can_reach_abort(zip_index, int_eq.pc),
+        "zip_two_tuple_next abort gate from int_eq pc={} must use the helper-local pool; {dump}",
+        int_eq.pc,
+    );
+    assert!(
+        !helper_resume_success_remaining_reaches_blocker(zip_index, int_eq.pc, None),
+        "zip_two_tuple_next success-remaining from int_eq pc={} must stay numbered; {dump}",
+        int_eq.pc,
+    );
+    assert!(
+        !helper_resume_carrier_section_reaches_blocker(zip_index, int_eq.pc, None),
+        "zip_two_tuple_next carrier remaining body from int_eq pc={} must stay numbered; {dump}",
+        int_eq.pc,
+    );
+    assert!(
+        !helper_resume_success_remaining_reaches_blocker(zip_index, resume, None),
+        "zip_two_tuple_next success-remaining from live pc={resume} must stay numbered; {dump}"
     );
 }
 
@@ -32141,6 +32711,52 @@ fn residual_call_refused_up_front_records_exc_materialize_may_force_in_transpare
     assert_eq!(
         refused, None,
         "pyerror_to_exc_object must record inside a transparent helper: {refused:?}"
+    );
+}
+
+#[test]
+fn pyerror_to_exc_object_jitcode_is_looked_inside() {
+    // `error.py OperationError.normalize_exception` for (Class, None) is
+    // `space.call_function(w_type)`. The looked-inside residual ABI is
+    // [`pyre_interpreter::error::pyerror_to_exc_object`]; its graph must
+    // stay field reads plus a call into that normalizer, not a residual
+    // of the whole materialiser.
+    let jc =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::error::pyerror_to_exc_object")
+            .or_else(|| named_jitcode("pyerror_to_exc_object"))
+            .expect("pyerror_to_exc_object must be a discovered jitcode");
+    let ops: Vec<String> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .map(|op| op.key.to_string())
+        .collect();
+    let calls = jitcode_named_calls(&jc.code);
+    assert!(
+        ops.iter().any(|op| op.contains("getfield")),
+        "looked-inside pyerror_to_exc_object reads carrier fields; ops={ops:?} calls={calls:?}"
+    );
+    let names: Vec<&str> = calls.iter().map(|(_, n)| n.as_str()).collect();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains("pyerror_normalize_exception"))
+            || ops.iter().any(|op| op.contains("new_with_vtable")),
+        "un-normalized arm must call pyerror_normalize_exception or record new_with_vtable; ops={ops:?} calls={calls:?}"
+    );
+    let norm = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::error::pyerror_normalize_exception",
+    )
+    .expect("pyerror_normalize_exception must be a discovered jitcode");
+    let nops: Vec<String> = crate::jitcode_runtime::decoded_ops(&norm.code)
+        .map(|op| op.key.to_string())
+        .collect();
+    let ncalls = jitcode_named_calls(&norm.code);
+    let nnames: Vec<&str> = ncalls.iter().map(|(_, n)| n.as_str()).collect();
+    assert!(
+        nnames.iter().any(|n| n.contains("call_function")
+            || n.contains("normalize_exception")
+            || n.contains("descr_new")
+            || n.contains("setup_empty"))
+            || nops.iter().any(|op| op.contains("new_with_vtable")),
+        "pyerror_normalize_exception must call the class or record new_with_vtable; ops={nops:?} calls={ncalls:?}"
     );
 }
 

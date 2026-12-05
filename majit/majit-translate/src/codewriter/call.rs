@@ -1182,6 +1182,29 @@ fn stamp_access_directly_annotation(
     ))));
 }
 
+/// `annrpython.py bindinputargs` onto formals listed in
+/// `FunctionGraph.access_directly_inputs` /
+/// `fresh_virtualizable_inputs`. Writes `SomeInstance.flags` only when
+/// a classdef is already present (`stamp_access_directly_annotation`);
+/// `copygraph` copyvar (`flowspace/model.py`) cleared the slot. A
+/// Drop/`free_owned_contents` receiver is `SomePtr`, so this is a
+/// no-op there — `jtransform.py rewrite_op_hint` files `vable_flags`
+/// from the lists.
+fn stamp_formals_from_input_lists(graph: &FunctionGraph) {
+    let ad = graph.access_directly_inputs.clone().unwrap_or_default();
+    let fresh = graph.fresh_virtualizable_inputs.clone().unwrap_or_default();
+    if ad.is_empty() && fresh.is_empty() {
+        return;
+    }
+    for var in &graph.block(graph.startblock).inputargs {
+        let id = var.id();
+        let is_fresh = fresh.contains(&id);
+        if is_fresh || ad.contains(&id) {
+            stamp_access_directly_annotation(var, None, is_fresh);
+        }
+    }
+}
+
 /// `warmspot.py split_graph_and_record_jitdriver`: the portal copy keeps
 /// the original graph's annotations. Bind each flagged merge-point red
 /// onto the split startblock formal (`annrpython.py bindinputargs` →
@@ -6508,7 +6531,7 @@ impl StructLayout {
             );
             // Explicit sum-shell / positional payload (`rclass.py`
             // variant subclass, `rtuple.py` item): the nested ADT is a
-            // GCREF word (`explicit_sum_shell` 8-byte slot; Field descrs
+            // GCREF word (`explicit_sum_shell` WORD slot; Field descrs
             // mint FLAG_POINTER). Recursing into a scalar pointee would
             // miss the pointer on this layout.
             if name.starts_with("__pos_") && flag == majit_ir::descr::ArrayFlag::Struct {
@@ -11228,6 +11251,21 @@ impl CallControl {
         hinted
     }
 
+    /// `annrpython.py mergeinputargs` closure of the bindinputargs lists.
+    /// `jtransform.py is_virtualizable_getset` files `vable_flags` from
+    /// these ids; skip the annotate-time lone-fresh assertion so a
+    /// transform-only graph can carry `fresh_virtualizable` without a
+    /// matching `access_directly` hint op.
+    pub(crate) fn bound_virtualizable_flag_ids(
+        graph: &FunctionGraph,
+    ) -> (HashSet<u64>, HashSet<u64>) {
+        let unknown = HashSet::new();
+        (
+            Self::access_directly_hinted_ids(graph, &unknown),
+            Self::fresh_virtualizable_hinted_ids(graph, &unknown),
+        )
+    }
+
     fn access_directly_hinted_ids(graph: &FunctionGraph, unknown: &HashSet<u64>) -> HashSet<u64> {
         let annotated = vec![BlockAnn::Done; graph.blocks.len()];
         let followed = all_links_followed(graph);
@@ -11361,13 +11399,20 @@ impl CallControl {
             .funcobj_identity(origin)
             .unwrap_or_else(|| access_directly_identity_origin(origin, &aliases));
         let ad_path = access_directly_path(&identity_origin);
+        // Check origin and identity before a `contains_key` hit: an
+        // unstamped header can mint the copy, and a later residual stamp
+        // must still refuse retarget (`warmspot.py
+        // check_access_directly_sanity` / `helper_func` on
+        // `ll_portal_runner`).
+        if self.graph_forbids_access_directly_copy(origin)
+            || self.graph_forbids_access_directly_copy(&identity_origin)
+        {
+            return None;
+        }
         if self.function_graphs.contains_key(&ad_path) {
             return Some(ad_path);
         }
         let origin_graph = self.function_graphs.get(origin)?;
-        if origin_graph.func.jit_look_inside == Some(false) {
-            return None;
-        }
         // `description.py FunctionDesc.cachedgraph` → `copygraph`: a
         // distinct graph with fresh Variables. `FunctionGraph.clone`
         // aliases `Variable` identity (`Rc`), so the AccessDirect
@@ -11389,6 +11434,14 @@ impl CallControl {
             }
         }
         Some(ad_path)
+    }
+
+    /// `_jit_look_inside_ = False` (`stamp_portal_runner_dont_look_inside`).
+    /// `default_specialize` must not mint AccessDirect for that graph.
+    fn graph_forbids_access_directly_copy(&self, path: &CallPath) -> bool {
+        self.function_graphs
+            .get(path)
+            .is_some_and(|graph| graph.func.jit_look_inside == Some(false))
     }
 
     fn retarget_call_op(
@@ -12342,6 +12395,7 @@ impl CallControl {
                         merge_bound_input_ids(&mut callee.access_directly_inputs, seeded);
                     let changed_fresh =
                         merge_bound_input_ids(&mut callee.fresh_virtualizable_inputs, seeded_fresh);
+                    stamp_formals_from_input_lists(callee);
                     changed_ad || changed_fresh
                 };
                 if changed {
@@ -24592,6 +24646,58 @@ mod tests {
         let stored = assert_access_directly_copy(&cc, &inner_path, &[0]);
         let input = stored.block(stored.startblock).inputargs[0].id();
         assert_eq!(stored.fresh_virtualizable_inputs, Some(vec![input]));
+    }
+
+    /// `copygraph` copyvar (`flowspace/model.py`) clears
+    /// `Variable.annotation`. `annrpython.py bindinputargs` records the
+    /// flagged formals on `FunctionGraph.access_directly_inputs` /
+    /// `fresh_virtualizable_inputs`; cloning the origin annotation onto
+    /// the copy would union a leftover `SomeInstance` with the copy's
+    /// Input-op cell (`binaryop.py` `pairtype(SomeInstance,
+    /// SomeInstance).union`).
+    #[test]
+    fn access_directly_copy_formals_keep_copygraph_empty_annotation() {
+        let mut cc = CallControl::new();
+        let inner_path = CallPath::from_segments(["inner"]);
+        let mut inner = graph_with_formals("inner", 1);
+        let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        let formal = inner.block(inner.startblock).inputargs[0].clone();
+        stamp_instance_annotation(&bk, &formal, "Frame", true);
+        let id = formal.id();
+        inner.access_directly_inputs = Some(vec![id]);
+        inner.fresh_virtualizable_inputs = Some(vec![id]);
+        cc.register_function_graph(inner_path.clone(), inner);
+
+        let caller_path = CallPath::from_segments(["caller"]);
+        let mut caller = FunctionGraph::new("caller");
+        let entry = caller.startblock;
+        let frame = caller.alloc_value_var();
+        let hinted = push_hint_access_directly(&mut caller, entry, frame);
+        let fresh = push_hint_fresh_virtualizable(&mut caller, entry, hinted);
+        caller.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: CallTarget::function_path(inner_path.segments.iter().map(String::as_str)),
+                args: crate::model::call_args([fresh]),
+                result_ty: ValueType::Void,
+            },
+        });
+        cc.register_function_graph(caller_path.clone(), caller);
+
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_helper_graphs(&mut policy, &[caller_path]);
+        let stored = assert_access_directly_copy(&cc, &inner_path, &[0]);
+        assert_fresh_virtualizable_inputs(&stored, &[0]);
+        let copy_formal = &stored.block(stored.startblock).inputargs[0];
+        assert!(
+            copy_formal.annotation.borrow().is_none(),
+            "copygraph copyvar keeps concretetype only, got {:?}",
+            copy_formal
+                .annotation
+                .borrow()
+                .as_ref()
+                .map(|rc| rc.as_ref())
+        );
     }
 
     /// An `access_directly` actual that is not `fresh_virtualizable`

@@ -7139,6 +7139,15 @@ pub(crate) fn derive_subject_inputcells(
             let fresh = fresh_ids.contains(&id);
             if fresh || ad_ids.contains(&id) {
                 crate::annotator::builtin::stamp_bound_virtualizable_flags(&mut cells[idx], fresh);
+                // `annrpython.py bindinputargs` writes the actual's
+                // `SomeInstance` onto this formal. `seed_variable` already
+                // copied the empty slot onto the flowspace twin; this is the
+                // legacy Variable `VableFlags::from_annotation` reads.
+                if let crate::annotator::model::SomeValue::Instance(inst) = &cells[idx]
+                    && inst.classdef.is_some()
+                {
+                    *var.annotation.borrow_mut() = Some(std::rc::Rc::new(cells[idx].clone()));
+                }
             }
         }
     }

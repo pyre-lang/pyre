@@ -267,6 +267,19 @@ impl FrameAnchor {
         unsafe { Self::from_raw(frame as *mut PyFrame) }
     }
 
+    /// Adopt a frame word `pin_roots` already published and normalized.
+    ///
+    /// `depth` is that gc_roots slot. [`Self::new`] would push the caller's
+    /// copy, which a collection during the pin may already have moved; this
+    /// reads the forwarded slot first, then publishes it on the FrameAnchor
+    /// stack so [`Self::live`] keeps its current reader.
+    #[inline(always)]
+    #[majit_macros::always_inline]
+    pub fn from_published_slot(depth: usize) -> Self {
+        let frame = pyre_object::gc_roots::shadow_stack_get(depth) as *mut PyFrame;
+        unsafe { Self::from_raw(frame) }
+    }
+
     /// Anchor a frame the caller holds as a raw pointer.
     ///
     /// `executioncontext`, the frame typedef and the introspection builtins
@@ -2123,15 +2136,21 @@ pub fn handle_exception_with_context(
     // so `frame` names the abandoned copy after any of them collect.  Anchor it
     // once and re-read at each point the frame is next used.
     //
-    // The carrier is a young `PyErrorObject`. `to_exc_object`'s
-    // `pin_root` / `w_exception_setup_empty` is a safepoint
-    // (`gc_roots.rs pin_root` / `shadowstack.py expand_pop_roots`), so
-    // the handle must already sit on the shadow stack — otherwise the
-    // first field load in `pyerror_to_exc_object` reads a recycled
-    // nursery word (`MAJIT_GC_NURSERY_POISON`).
+    // The carrier is a young `PyErrorObject`. `pin_root` is a safepoint
+    // (`gc_roots.rs pin_root`), and so is `to_exc_object`'s
+    // `normalize_exception` / `space.call_function(w_type)`. `shadowstack.py`
+    // `ShadowStackFrameworkGCTransformer.push_roots` writes the complete
+    // live-variable set before that collecting operation, and
+    // `shadowcolor.py` `expand_pop_roots` reloads every one after it. Pin
+    // the carrier and the frame together so neither is still a raw copy
+    // when the first normalize runs; then reload both.
     let _exc_roots = pyre_object::gc_roots::push_roots();
-    let mut err_slot = err.pin(&_exc_roots);
-    let frame_anchor = FrameAnchor::new(frame);
+    let mut err_slot = _exc_roots.pin_roots(&[
+        err.as_gc_ref(),
+        frame as *mut PyFrame as pyre_object::PyObjectRef,
+    ]);
+    // Slot 0 is the carrier, slot 1 the frame.
+    let frame_anchor = FrameAnchor::from_published_slot(err_slot + 1);
     err.reload(&_exc_roots, err_slot);
     let exc_obj = err.to_exc_object();
     err.reload(&_exc_roots, err_slot);

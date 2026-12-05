@@ -20709,9 +20709,19 @@ fn operation_error_match_stop_iteration_mro(err: &mut PyError) -> bool {
 
 /// Word ABI for [`operation_error_match_stop_iteration_mro`].
 /// `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`.
+///
+/// The residual word is the `PyErrorObject` GC ref, the same object pointer
+/// `__majit_call_target_pyerror_to_exc_object` takes as `*mut PyErrorObject`
+/// and `from_exc_object_method_jit_abi` reconstructs with `from_raw`.
+/// Extra-indirection (`&mut *(err as *mut PyError)`) aliases `ob_header.ob_type`
+/// as the handle, so `w_type` reads `PyType.name.len` of `"OperationError"` (14)
+/// and `exception_match` loads through `0xe`
+/// (`pyerror_to_exc_object_residual_word_is_the_instance`).
+/// `error.py OperationError.match` is a method on the instance.
 pub extern "C" fn operation_error_match_stop_iteration_mro_jit_abi(err: i64) -> i64 {
     majit_ir::icf_identity!("baseobjspace::operation_error_match_stop_iteration_mro_jit_abi");
-    unsafe { operation_error_match_stop_iteration_mro(&mut *(err as *mut PyError)) as i64 }
+    let mut err = PyError::from_raw(err as PyObjectRef);
+    operation_error_match_stop_iteration_mro(&mut err) as i64
 }
 
 /// `functional.py` `W_Zip.next_w` recordable leaf. Arm selection is
@@ -20877,6 +20887,26 @@ unsafe fn zip_two_tuple_second_stopped(zip_obj: PyObjectRef) -> PyObjectRef {
         return PY_NULL;
     }
     zip_strict_shorter()
+}
+
+/// Word ABI for [`zip_two_tuple_first_stopped`].
+/// `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`; a
+/// symbolic hash makes this callee a remaining-body blocker of
+/// `zip_two_tuple_next` after the first `space.next` StopIteration
+/// (`goto_if_not_int_eq` then this call). The blackhole then interprets
+/// the whole first-stopped body, including `zip_strict_longer`
+/// (`@dont_look_inside`).
+pub extern "C" fn zip_two_tuple_first_stopped_jit_abi(zip_obj: i64, it1: i64) -> i64 {
+    majit_ir::icf_identity!("baseobjspace::zip_two_tuple_first_stopped_jit_abi");
+    unsafe { zip_two_tuple_first_stopped(zip_obj as PyObjectRef, it1 as PyObjectRef) as i64 }
+}
+
+/// Word ABI for [`zip_two_tuple_second_stopped`]. Same remaining-body
+/// native call as [`zip_two_tuple_first_stopped_jit_abi`] for the second
+/// `space.next` StopIteration arm.
+pub extern "C" fn zip_two_tuple_second_stopped_jit_abi(zip_obj: i64) -> i64 {
+    majit_ir::icf_identity!("baseobjspace::zip_two_tuple_second_stopped_jit_abi");
+    unsafe { zip_two_tuple_second_stopped(zip_obj as PyObjectRef) as i64 }
 }
 
 /// `functional.py` `W_Zip._raise_strict_error`. `format!` does not record,

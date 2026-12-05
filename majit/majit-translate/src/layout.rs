@@ -885,4 +885,88 @@ mod tests {
             .expect("key");
         assert_eq!(unpeeled_key.flag, majit_ir::descr::ArrayFlag::Struct);
     }
+
+    /// Explicit sum-shell payload slots are WORD (`rclass.py`
+    /// `InstanceRepr._setup_repr`; `symbolic.get_field_token` of
+    /// `llmemory.GCREF`). wasm32 WORD is 4; a host-sized 8-byte slot
+    /// would classify as `FLAG_STRUCT` (`descr.py` `get_type_flag`).
+    ///
+    /// `target_word_size` is a `OnceLock` from
+    /// `CARGO_CFG_TARGET_POINTER_WIDTH` and cannot be overridden here, so
+    /// the wasm32 numbers are the helpers' `word` argument and the host
+    /// layout path uses `target_word_size()`.
+    #[test]
+    fn explicit_sum_shell_wasm32_pointer_payload_is_flag_pointer_word() {
+        use crate::front::mir::{
+            sum_shell_discriminant_type, sum_shell_field_offset, sum_shell_size_for,
+            sum_shell_size_from_exact,
+        };
+        use crate::front::semantic::ExactFieldMap;
+        use majit_ir::descr::ArrayFlag;
+
+        let wasm_word = 4u64;
+        assert_eq!(sum_shell_field_offset(wasm_word, 1), 4);
+        let mut wasm_offsets = HashMap::new();
+        wasm_offsets.insert("__discriminant".to_string(), 0);
+        wasm_offsets.insert("__pos_0".to_string(), sum_shell_field_offset(wasm_word, 1));
+        assert_eq!(sum_shell_size_for(&wasm_offsets, wasm_word), 8);
+        let mut wasm_exact = ExactFieldMap::from_offsets(wasm_offsets);
+        wasm_exact.set_type_size("__pos_0", wasm_word);
+        assert_eq!(wasm_exact.get("__pos_0").copied(), Some(4));
+        assert_eq!(wasm_exact.type_size("__pos_0"), Some(4));
+        assert_eq!(sum_shell_size_from_exact(&wasm_exact, wasm_word), 8);
+        // An i64 payload is eight bytes at WORD; field-end 12 rounds to
+        // 16 (`lltype.py` `Struct._compute_ll_sizes`, align 8).
+        let mut wasm_i64_offsets = HashMap::new();
+        wasm_i64_offsets.insert("__discriminant".to_string(), 0);
+        wasm_i64_offsets.insert("__pos_0".to_string(), wasm_word);
+        let mut wasm_i64 = ExactFieldMap::from_offsets(wasm_i64_offsets);
+        wasm_i64.set_type_size("__pos_0", 8);
+        assert_eq!(sum_shell_size_from_exact(&wasm_i64, wasm_word), 16);
+        assert!(
+            wasm_exact.type_size("__pos_0").unwrap() as usize <= wasm_word as usize,
+            "a GCREF slot wider than WORD is FLAG_STRUCT"
+        );
+
+        let word = target_word_size();
+        // Host WORD is 8, so `i64` stays `i64`. wasm32 WORD is 4, and
+        // `sum_shell_discriminant_type` then interns `isize`.
+        assert_eq!(sum_shell_discriminant_type(Some("u8")), "u8");
+        if word == 8 {
+            assert_eq!(sum_shell_discriminant_type(Some("i64")), "i64");
+        } else if word == 4 {
+            assert_eq!(sum_shell_discriminant_type(Some("i64")), "isize");
+        }
+        let mut host_offsets = HashMap::new();
+        host_offsets.insert("__discriminant".to_string(), 0u64);
+        host_offsets.insert("__pos_0".to_string(), word as u64);
+        let mut host_exact = ExactFieldMap::from_offsets(host_offsets);
+        host_exact.set_type_size("__pos_0", word as u64);
+        let layout = struct_layout_from_rows_and_exact(
+            &[
+                ("__discriminant".to_string(), "u8".to_string()),
+                ("__pos_0".to_string(), "*mut payload::Object".to_string()),
+            ],
+            &host_exact,
+            Some(sum_shell_size_from_exact(&host_exact, word as u64)),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        let pos0 = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "__pos_0")
+            .expect("__pos_0");
+        assert_eq!(pos0.flag, ArrayFlag::Pointer);
+        assert_eq!(pos0.size, word);
+        assert_eq!(pos0.offset, word);
+        assert!(
+            layout.holds_gc_pointer(),
+            "FLAG_POINTER payload makes the shell GC"
+        );
+    }
 }

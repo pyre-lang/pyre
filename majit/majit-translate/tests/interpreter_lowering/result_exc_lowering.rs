@@ -651,8 +651,8 @@ fn list_append_underflow_lowers_to_raise_links() {
     }
     assert_eq!(result_ctors, 0, "Result shells must be gone");
     assert_eq!(
-        to_exc_object_calls, 1,
-        "Err arm materialises the exception object"
+        to_exc_object_calls, 0,
+        "Err arm raises the OperationError carrier"
     );
     assert!(except_links >= 1, "Err arm raises towards exceptblock");
     eprintln!(
@@ -1239,16 +1239,16 @@ fn gateway_wrapper_refusals_all_residualize() {
 fn exact_int_zero_division_raise_sites_raise_a_lazy_noargs_carrier() {
     // `int_floordiv` and `int_mod` raise ZeroDivisionError through
     // `oefmt_noargs`, the lazy no-args carrier intobject.py `_floordiv` /
-    // `_mod` build with `oefmt`.  The raise converts that carrier through
-    // the ordinary `pyerror_to_exc_object` body, not a fused materialiser,
-    // and no eager `PyError::<kind>` constructor survives.
+    // `_mod` build with `oefmt`. `error.py oefmt` / `OperationError.setup`
+    // malloc the carrier; `pyopcode.py FOR_ITER` `e.match` reads `e.w_type`
+    // and `handle_operation_error` is the sole `normalize_exception`.
     for name in ["int_floordiv", "int_mod"] {
         let (fused, materialise, ctors) = raise_path_calls(name);
         assert_eq!(fused, 0, "{name}: no fused materialiser");
         assert_eq!(ctors, 0, "{name}: no PyError constructor may survive");
-        assert!(
-            materialise > 0,
-            "{name}: the raise converts through pyerror_to_exc_object"
+        assert_eq!(
+            materialise, 0,
+            "{name}: looked-inside oefmt_noargs stays a carrier"
         );
     }
 }
@@ -1257,8 +1257,9 @@ fn exact_int_zero_division_raise_sites_raise_a_lazy_noargs_carrier() {
 fn formatted_message_raise_sites_keep_the_two_call_form() {
     // `list_extend_value` words its non-iterable refusal with `format!`,
     // whose result is not the `box_str_constant` object the helper reads.
-    // That site must keep the constructor plus `pyerror_to_exc_object`: the
-    // fusion is additive and never replaces its own fallback.
+    // Fusion declines; the `PyError::type_error` kind-ctor still converts
+    // so the fallback pair remains. Other OperationError constructors
+    // (`error.py OperationError.setup`) stay the carrier.
     let (fused, materialise, ctors) = raise_path_calls("list_extend_value");
     assert_eq!(fused, 0, "a formatted message must not fuse");
     assert!(
@@ -1266,8 +1267,8 @@ fn formatted_message_raise_sites_keep_the_two_call_form() {
         "the fixture must still raise through a constructor"
     );
     assert_eq!(
-        materialise, ctors,
-        "every declined site keeps both halves of the pair"
+        materialise, 1,
+        "the formatted type_error site keeps the fusion fallback"
     );
 }
 
@@ -1313,9 +1314,11 @@ fn list_extend_value_guarded_err_lowers() {
 #[test]
 fn list_append_underflow_keeps_its_unfused_materialisation() {
     // `opcode_list_append` raises through
-    // `shared_opcode::stack_underflow_error`, not a `PyError` constructor, so
-    // there is nothing to fuse and the single materialisation call stands.
-    assert_eq!(raise_path_calls("opcode_list_append"), (0, 1, 0));
+    // `shared_opcode::stack_underflow_error`. That helper returns the
+    // OperationError carrier; `pyopcode.py FOR_ITER` `e.match` reads
+    // `e.w_type` and `handle_operation_error` is the sole
+    // `normalize_exception`.
+    assert_eq!(raise_path_calls("opcode_list_append"), (0, 0, 0));
 }
 
 /// Family C: the dual-gate slot on always-`Err` `__new__` wrappers is
@@ -1459,9 +1462,10 @@ fn jit_publish_residual_error_ref_raises_the_carrier() {
 
 #[test]
 fn jit_publish_residual_error_ref_raises_the_runtime_exception() {
-    // `exceptiontransform.py` `transform_jump_to_except_block` raises
-    // the instance. The residual ABI stores `to_exc_object` in
-    // `BH_LAST_EXC_VALUE` (`error_carrier_edges`).
+    // `error.py OperationError` is raised as itself. `pyopcode.py FOR_ITER`
+    // `e.match` reads `e.w_type`; `handle_operation_error` is the sole
+    // `normalize_exception`. The residual publisher's argument is that
+    // carrier (`exceptiontransform.py` `transform_jump_to_except_block`).
     let graph = lower_function_to_runtime_edges(
         interp(),
         "pyre_interpreter::runtime_ops::jit_publish_residual_error_ref",
@@ -1471,15 +1475,15 @@ fn jit_publish_residual_error_ref_raises_the_runtime_exception() {
         |op| matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. } if segments.last().map(String::as_str) == Some("pyerror_to_exc_object")),
     );
     assert!(
-        to_exc,
-        "carrier raise converts through pyerror_to_exc_object: {graph:#?}"
+        !to_exc,
+        "carrier raise stays the OperationError: {graph:#?}"
     );
     assert!(
         graph.blocks.iter().any(|block| block
             .exits
             .iter()
             .any(|link| link.target == graph.exceptblock)),
-        "the converted exception must raise to exceptblock: {graph:#?}"
+        "the carrier must raise to exceptblock: {graph:#?}"
     );
 }
 
@@ -1654,6 +1658,46 @@ fn pyerror_new_is_one_word_retag() {
     let name = "pyre_interpreter::error::<Impl>::new";
     let graph = lower_function(interp(), name).expect("lower PyError::new");
     assert_pyerror_wrap_is_one_word(&graph, name);
+}
+
+fn assert_no_pyerror_pos0_write(graph: &majit_translate::model::FunctionGraph, name: &str) {
+    let mut pos0_writes = Vec::new();
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        if let OpKind::FieldWrite { field, .. } = &op.kind
+            && field.name == "__pos_0"
+            && field
+                .owner_root
+                .as_deref()
+                .is_some_and(is_pyerror_handle_root)
+        {
+            pos0_writes.push(field.owner_root.clone());
+        }
+    }
+    assert!(
+        pos0_writes.is_empty(),
+        "{name}: PyError payload store is an SSA rebind (`shadowstack.py` \
+         `expand_pop_roots`), not setattr of __pos_0: {pos0_writes:?}"
+    );
+}
+
+/// `PyError::reload` writes `self.0 = roots.get(slot)`. That is
+/// `shadowstack.py expand_pop_roots` / `expand_one_pop_roots`
+/// `gc_restore_root` of the GCREF local.
+#[test]
+fn pyerror_reload_does_not_setattr_pos0() {
+    let name = "pyre_interpreter::error::<Impl>::reload";
+    let graph = lower_function(interp(), name).expect("lower PyError::reload");
+    assert_no_pyerror_pos0_write(&graph, name);
+}
+
+/// Inlined `reload` / `pin` in `handle_exception_with_context` used to
+/// `SetfieldGc` `error::PyError.__pos_0` onto the carrier after
+/// `new_with_vtable` stamped `PYERROR_TYPE`.
+#[test]
+fn handle_exception_with_context_does_not_setattr_pyerror_pos0() {
+    let name = "pyre_interpreter::eval::handle_exception_with_context";
+    let graph = lower_function(interp(), name).expect("lower handle_exception_with_context");
+    assert_no_pyerror_pos0_write(&graph, name);
 }
 
 #[test]
@@ -1934,8 +1978,8 @@ fn space_index_w_returns_ok_i64() {
 /// takes the `with_roots!` bracket out, so the callee raises instead of
 /// returning a Result shell). Reminting it to `i64` would make the CFG
 /// return `void` while `FUNC.RESULT` is `i` (`func_result_kind`,
-/// `history.getkind`). The two `int_w` `Err` arms still raise through
-/// `lower_error_carrier_edges` / `pyerror_to_exc_object`.
+/// `history.getkind`). The two `int_w` `Err` arms raise the
+/// `error.py OperationError` carrier.
 #[test]
 fn getindex_w_index_from_residual_raises() {
     use majit_translate::model::{LinkArg, ValueType};
@@ -2014,8 +2058,8 @@ fn getindex_w_index_from_residual_raises() {
         "space_index ? is an exception exit of that call"
     );
     assert_eq!(
-        exc_materialisers, 2,
-        "two int_w Err arms raise through pyerror_to_exc_object"
+        exc_materialisers, 0,
+        "int_w Err arms raise the OperationError carrier"
     );
     let mut raised_overflow_rewrite = false;
     let mut raised_except_link = false;
@@ -2026,37 +2070,23 @@ fn getindex_w_index_from_residual_raises() {
         for op in &block.operations {
             let OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
-                args,
                 ..
             } = &op.kind
             else {
                 continue;
             };
-            if segments.last().map(String::as_str) != Some("pyerror_to_exc_object") {
-                continue;
+            if segments.last().map(String::as_str) == Some("new")
+                && segments.iter().any(|s| s == "PyError")
+            {
+                raised_overflow_rewrite = true;
             }
-            let Some(arg) = args.first().and_then(LinkArg::as_variable) else {
-                continue;
-            };
-            match return_producer(&g, arg) {
-                Some(OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                }) if segments.last().map(String::as_str) == Some("new")
-                    && segments.iter().any(|s| s == "PyError") =>
-                {
-                    raised_overflow_rewrite = true;
-                }
-                Some(OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                }) if segments.last().map(String::as_str) == Some("from_exc_object") => {
-                    // `Err(e) => Err(e)` after the bracket is gone: int_w's
-                    // exception is caught, wrapped, then raised again.
-                    raised_except_link = true;
-                }
-                None => raised_except_link = true,
-                other => panic!("pyerror_to_exc_object arg producer {other:?}"),
+            if segments.last().map(String::as_str) == Some("from_exc_object") {
+                raised_except_link = true;
+            }
+        }
+        for link in &block.exits {
+            if link.target == g.exceptblock && link.last_exc_value.is_some() {
+                raised_except_link = true;
             }
         }
     }
@@ -2074,7 +2104,8 @@ fn getindex_w_index_from_residual_raises() {
 /// error is `BytecodeCorruption` and the function returns `PyError` through
 /// `impl From<BytecodeCorruption> for PyError`. `FromResidual::from_residual`
 /// is `Err(From::from(e))`, so the raised carrier is that `from` result.
-/// `lower_error_carrier_edges` wraps it in `pyerror_to_exc_object`.
+/// `error.py OperationError` is raised as itself; `pyopcode.py FOR_ITER`
+/// `e.match` / `handle_operation_error` normalize later.
 #[test]
 fn eval_loop_converts_bytecode_corruption_before_raising() {
     use majit_translate::model::LinkArg;
@@ -2125,20 +2156,21 @@ fn eval_loop_converts_bytecode_corruption_before_raising() {
             else {
                 continue;
             };
-            if segments.last().map(String::as_str) != Some("pyerror_to_exc_object") {
+            if segments.last().map(String::as_str) == Some("pyerror_to_exc_object") {
+                let Some(arg) = args.first().and_then(LinkArg::as_variable) else {
+                    continue;
+                };
+                if let Some(OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                }) = return_producer(&g, arg)
+                    && segments.last().map(String::as_str) == Some("from")
+                    && segments.iter().any(|seg| seg == "PyError")
+                {
+                    panic!("{path}: BytecodeCorruption From::from must raise the carrier");
+                }
                 continue;
             }
-            let Some(arg) = args.first().and_then(LinkArg::as_variable) else {
-                continue;
-            };
-            let Some(OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args: from_args,
-                ..
-            }) = return_producer(&g, arg)
-            else {
-                continue;
-            };
             if segments.last().map(String::as_str) != Some("from")
                 || !segments.iter().any(|seg| seg == "PyError")
                 || !segments
@@ -2148,7 +2180,7 @@ fn eval_loop_converts_bytecode_corruption_before_raising() {
                 continue;
             }
             assert!(
-                !from_args.is_empty(),
+                !args.is_empty(),
                 "BytecodeCorruption is a named empty class; From::from receives the instance"
             );
             converted = true;
@@ -2957,4 +2989,17 @@ fn int_pow_trampoline_residual_is_canraise_with_catch_to_ovf2long() {
             Err(err) => eprintln!("int_pow_nomod_trampoline jitcode FAIL: {err}"),
         }
     }
+}
+
+/// RecursionDepthGuard Drop is a residual Call on every `?` / return
+/// (`FinallyBlock.handle`). Projecting `Ok(Wtf8Buf)` through that
+/// forwarding block must keep the payload `Str`, not classless `Ref(None)`.
+#[test]
+fn base_exception_str_wtf8_annotates_after_user_drop() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::display::base_exception_str_wtf8",
+    )
+    .expect("lower base_exception_str_wtf8");
+    majit_translate::translator::rtyper::legacy_annotator::annotate(&graph);
 }

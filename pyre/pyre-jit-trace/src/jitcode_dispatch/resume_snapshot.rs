@@ -644,6 +644,29 @@ fn after_pops_live_following_get_pops_decode(
     None
 }
 
+/// After `do_residual_call` / `execute_varargs`, `MIFrame._get_opimpl_method`
+/// (`pyjitpl.py`) has already advanced `self.pc` past the call. After
+/// `MetaInterp.finishframe_exception`, that pc is the `catch_exception`
+/// target. `MetaInterp.generate_guard` / `capture_resumedata` snapshot that
+/// live frame pc. `live_after_jit_pc` is the walker word for it; a nested
+/// helper walk must not clobber it (`run_orthodox_helper_subwalk`).
+pub(crate) fn current_frame_guard_capture_pc(
+    payload: &crate::PyJitCode,
+    op_pc: usize,
+    live_after_jit_pc: usize,
+) -> usize {
+    let op_live = crate::state::op_live();
+    if live_after_jit_pc != usize::MAX
+        && payload
+            .jitcode
+            .can_decode_live_vars(live_after_jit_pc, op_live)
+    {
+        live_after_jit_pc
+    } else {
+        op_pc
+    }
+}
+
 /// When a guard is captured at or after the after-pops `-live-`, resume
 /// there rather than at the opcode-start twin.
 ///
@@ -1288,11 +1311,30 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_scoped<Sym: WalkSym>(
         && walked_snapshot_jitcode(ctx)
             .and_then(|jc| trailing_live_marker(&jc.payload, op_pc))
             .is_some());
+    // `optimizer.py Optimizer.emit_guard_operation` copies resume data onto
+    // `GUARD_EXCEPTION` from `GUARD_NOT_FORCED`, then `_last_guard_op = None`
+    // so a later guard does not inherit that catch-resume. `generate_guard`
+    // (`pyjitpl.py MetaInterp.generate_guard`) sets `after_residual_call`
+    // from the current opcode only.
     let scope = GuardCaptureScope {
         residual_call_catch_resume: scope.residual_call_catch_resume || after_residual_call,
         ..scope
     };
-    walker_capture_snapshot_for_last_guard_impl(ctx, op_pc, after_residual_call, scope)
+    // After residual, `MIFrame._get_opimpl_method` (`pyjitpl.py`) has already
+    // advanced `self.pc` past the call; `finishframe_exception` then sets
+    // `frame.pc` to the handler. `capture_resumedata` snapshots that live
+    // frame pc. A later guard still passing the CALL orgpc is rewound to
+    // after-pops by `resume_pc_past_call_pops` and re-executes the call
+    // (`blackhole.py _resume_mainloop`). Use the current frame pc for every
+    // non-after-residual guard.
+    let capture_pc = if after_residual_call || scope.carried_resume_jit_pc.is_some() {
+        op_pc
+    } else {
+        walked_snapshot_jitcode(ctx)
+            .map(|jc| current_frame_guard_capture_pc(&jc.payload, op_pc, ctx.live_after_jit_pc))
+            .unwrap_or(op_pc)
+    };
+    walker_capture_snapshot_for_last_guard_impl(ctx, capture_pc, after_residual_call, scope)
 }
 
 fn inline_snapshot_has_complete_parent_chain(n_parents: usize, n_callees: usize) -> bool {
@@ -6957,6 +6999,23 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
                 &shadow.opref,
                 None,
             );
+        }
+    }
+    // `pyjitpl.py setup_call` seeds the callee's frame red
+    // (`interp_jit.py` `reds = ['frame', 'ec']`). `resume.py
+    // consume_one_section` writes `portal_frame_reg` from the section
+    // `-live-` R-bank. A color the sub-walk left NONE is that same box.
+    {
+        let (portal_frame_reg, _) = crate::state::portal_red_regs_at(callee_jitcode_index);
+        if portal_frame_reg != u16::MAX {
+            let idx = portal_frame_reg as usize;
+            if idx < recovered_regs_r.len() && recovered_regs_r[idx].is_none() {
+                if let Some(shadow) = ctx.frame_state.borrow().callee_shadow.as_ref() {
+                    if !shadow.frame_box.is_none() {
+                        recovered_regs_r[idx] = shadow.frame_box;
+                    }
+                }
+            }
         }
     }
     // `get_list_of_active_boxes` (`pyjitpl.py`) reads `registers_r` at the

@@ -17868,6 +17868,13 @@ pub fn pyerror_exc_object_descr() -> DescrRef {
     field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "exc_object")
 }
 
+/// `error.py OperationError.w_type`. `pyopcode.py FOR_ITER` `e.match` is
+/// `space.exception_match(self.w_type, w_check_class)` and never reads
+/// the application instance.
+pub fn pyerror_w_type_descr() -> DescrRef {
+    field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "w_type")
+}
+
 pub fn pyerror_application_traceback_descr() -> DescrRef {
     field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "application_traceback")
 }

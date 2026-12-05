@@ -234,6 +234,12 @@ impl<'a> Lowering<'a> {
     }
 
     /// Lower a local `Drop` as the glue call named by its MIR terminator.
+    ///
+    /// The compiled call is `<T as Drop>::drop(&mut place)` then field glue
+    /// (`FinallyBlock.handle`). Its dest is `()`. Binding that unit onto the
+    /// dropped MIR local would reuse the slot a successor may assign a
+    /// payload to (`Str ∪ Ref(None)`). The destructor consumed the place, so
+    /// the slot is dead after the call.
     pub(in crate::front::mir) fn lower_drop_as_glue_call(
         &mut self,
         mir_bb: usize,
@@ -256,7 +262,11 @@ impl<'a> Lowering<'a> {
                 ty: unit_tyref(),
             },
         };
-        self.lower_call(mir_bb, call, target, on_unwind)
+        self.lower_call(mir_bb, call, target, on_unwind)?;
+        if (dest_local as usize) < self.local_var.len() {
+            self.local_var[dest_local as usize] = None;
+        }
+        Ok(())
     }
 
     /// Lower one call of a bracket [`RootBracketPlan`] erased, and report
@@ -1337,6 +1347,245 @@ pub(in crate::front::mir) fn drop_lowers_as_glue_call(
         .is_some_and(|name| gc_root_scope_drop_glue_path(name))
 }
 
+/// Local `Drop::drop` for `ty`, when this artefact defines that impl
+/// (`ItemMeta::is_local`). Alloc/core `Drop` (`Vec`/`Box`/`String`) is
+/// not local; those keep the host-memory lowering (`emit_place_drop` /
+/// `Goto`).
+pub(in crate::front::mir) fn tyref_has_local_user_drop(ty: &TyRef, llbc: &Llbc) -> bool {
+    local_user_drop_method(ty, llbc).is_some()
+}
+
+/// Place type whose class declared `_virtualizable_`
+/// (`virtualizable_decl::is_virtualizable_hierarchy_root`, seeded from
+/// `AnalyzeConfig` / `vable_fields`).
+pub(in crate::front::mir) fn tyref_is_virtualizable_hierarchy_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> bool {
+    adt_path_of_tyref(ty, llbc)
+        .is_some_and(|path| crate::virtualizable_decl::is_virtualizable_hierarchy_root(&path))
+}
+
+/// Deref of a pointer/ref to the `_virtualizable_` hierarchy root: the
+/// portal red virtualizable (`jtransform.py is_virtualizable_getset`
+/// when the base is a deref). A `PlaceKind::Local` of the struct is a
+/// constructor aggregate (`FieldDescriptor::base_is_local_aggregate`)
+/// and is never that live place. Deref of `Box<T>` is owned drop glue,
+/// not the portal red.
+///
+/// `pyframe.py` `PyFrame` has no `__del__`; teardown is
+/// `executioncontext.py` `ExecutionContext.leave`. Host `Drop for
+/// PyFrame` is `std::alloc` free of a non-GC snapshot. The live jit
+/// frame is GC-owned and must not run that destructor, so this place
+/// stays `Goto`.
+pub(in crate::front::mir) fn drop_place_is_live_virtualizable(place: &Place, llbc: &Llbc) -> bool {
+    let PlaceKind::Projection(inner, _) = &place.kind else {
+        return false;
+    };
+    if !place.is_deref_projection() {
+        return false;
+    }
+    tyref_is_virtualizable_hierarchy_root(&place.ty, llbc)
+        && tyref_is_ref_or_raw_ptr(&inner.ty, llbc)
+}
+
+fn tyref_is_ref_or_raw_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    obj.contains_key("Ref") || obj.contains_key("RawPtr")
+}
+
+fn tyref_receiver_is_virtualizable_root(ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_is_virtualizable_hierarchy_root(ty, llbc) {
+        return true;
+    }
+    // `drop_in_place` takes `*mut T`; `adt_path_of_tyref` peels `Ref` only.
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let Some(arr) = node
+        .as_object()
+        .and_then(|obj| obj.get("RawPtr"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let Some(pointee) = arr.first() else {
+        return false;
+    };
+    let Some(stripped) = strip_ty_wrappers(pointee, llbc) else {
+        return false;
+    };
+    adt_node_def_id(stripped)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|td| {
+            crate::virtualizable_decl::is_virtualizable_hierarchy_root(td.item_meta.name_path_str())
+        })
+}
+
+fn tyref_adt_id_peeling_ptrs(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let mut node = tyref_node(ty, llbc)?;
+    for _ in 0..8 {
+        let stripped = strip_ty_indirections(node, llbc)?;
+        if let Some(id) = adt_node_def_id(stripped) {
+            return Some(id);
+        }
+        let obj = stripped.as_object()?;
+        let inner = if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
+            arr.get(1)?
+        } else {
+            obj.get("RawPtr")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.first())?
+        };
+        node = inner;
+    }
+    None
+}
+
+fn fun_decl_path_leaf(fd: &FunDecl) -> Option<&str> {
+    fd.item_meta.name_path_str().rsplit("::").next()
+}
+
+/// `Drop::drop` / Charon `drop_in_place` of the `_virtualizable_`
+/// hierarchy root. Identified by the Drop trait (`drop_method_id`) or
+/// Drop glue leaf plus the registered virtualizable root of the
+/// receiver, not a type-name list.
+fn fun_decl_is_vable_root_user_drop(fd: &FunDecl, llbc: &Llbc) -> bool {
+    let leaf = fun_decl_path_leaf(fd);
+    let is_drop_glue = matches!(leaf, Some("drop_in_place" | "DropGlue"));
+    let is_drop_method = leaf == Some("drop");
+    if !is_drop_glue && !is_drop_method {
+        return false;
+    }
+    let Some(recv) = fd.signature.inputs.first() else {
+        return false;
+    };
+    if !tyref_receiver_is_virtualizable_root(recv, llbc) {
+        return false;
+    }
+    if is_drop_glue {
+        return true;
+    }
+    tyref_adt_id_peeling_ptrs(recv, llbc)
+        .is_some_and(|adt_id| gc_root_registration::drop_method_id(llbc, adt_id) == Some(fd.def_id))
+}
+
+/// Stamp `fresh_virtualizable` (and `access_directly`) on the receiver
+/// of a hierarchy-root destructor graph.
+///
+/// `pyframe.py` `PyFrame` has no `__del__`. `Drop::drop` calls
+/// `free_owned_contents`, which null-checks `locals_cells_stack_w` — a
+/// vable array. `jtransform.py` `is_virtualizable_getset` returns false
+/// when `'fresh_virtualizable' in flags`; `rlib/jit.py` `hint`
+/// `fresh_virtualizable=True` is what `Frame.__init__` uses to store
+/// into a just-allocated frame. The receiver is `&mut PyFrame`
+/// (`SomePtr`), so `VableFlags::from_annotation` is empty; the flags
+/// live on `FunctionGraph.access_directly_inputs` /
+/// `fresh_virtualizable_inputs` (`annrpython.py bindinputargs`) and
+/// `jtransform.py rewrite_op_hint` files `vable_flags` from those
+/// lists. The live portal red stays `Goto`
+/// (`drop_place_is_live_virtualizable`).
+pub(in crate::front::mir) fn stamp_vable_root_drop_receiver_fresh(
+    graph: &mut FunctionGraph,
+    fd: &FunDecl,
+    llbc: &Llbc,
+) {
+    if !fun_decl_is_vable_root_user_drop(fd, llbc) {
+        return;
+    }
+    let Some(recv) = graph.block(graph.startblock).inputargs.first().cloned() else {
+        return;
+    };
+    let id = recv.id();
+    if let Some(rc) = recv.annotation.borrow().as_ref() {
+        let mut s = (**rc).clone();
+        crate::annotator::builtin::stamp_bound_virtualizable_flags(&mut s, true);
+        *recv.annotation.borrow_mut() = Some(std::rc::Rc::new(s));
+    }
+    graph.access_directly_inputs = Some(vec![id]);
+    graph.fresh_virtualizable_inputs = Some(vec![id]);
+}
+
+pub(in crate::front::mir) fn local_user_drop_method<'a>(
+    ty: &TyRef,
+    llbc: &'a Llbc,
+) -> Option<&'a FunDecl> {
+    let node = tyref_node(ty, llbc)?;
+    let node = strip_ty_indirections(node, llbc)?;
+    let adt_id = adt_node_def_id(node)?;
+    let id = gc_root_registration::drop_method_id(llbc, adt_id)?;
+    let fd = llbc.fn_by_id(id)?;
+    fd.item_meta.is_local.then_some(fd)
+}
+
+fn regular_call_has_unstructured_body(reg: &RegularCall, llbc: &Llbc) -> bool {
+    match &reg.kind {
+        CallKind::Fun(FunId::Regular { id }) => llbc
+            .fn_by_id(*id)
+            .is_some_and(|fd| fd.has_unstructured_body()),
+        _ => false,
+    }
+}
+
+/// Glue Charon named on the Drop terminator, or the local `Drop::drop`
+/// method when that glue has no body (`core::ptr::drop_in_place` is
+/// Opaque and must not become a residual). Root-scope and object-lock
+/// drops stay on `emit_place_drop`; this returns `None` for those so
+/// they are not emitted twice.
+pub(in crate::front::mir) fn user_drop_call_for_place(
+    place: &Place,
+    glue: Option<&RegularCall>,
+    llbc: &Llbc,
+) -> Option<RegularCall> {
+    if !matches!(place.kind, PlaceKind::Local(_)) {
+        return None;
+    }
+    if drop_place_is_object_lock_guard(place, llbc) {
+        return None;
+    }
+    // A `PlaceKind::Local` of the `_virtualizable_` root is a constructor
+    // aggregate (`FieldDescriptor::base_is_local_aggregate`), never the
+    // portal red. The live virtualizable is a Deref of a pointer/ref and
+    // is not `Local`, so this arm does not emit it.
+    if let Some(fn_ptr) = glue
+        && drop_lowers_as_glue_call(place, fn_ptr, llbc)
+    {
+        return None;
+    }
+    let method = local_user_drop_method(&place.ty, llbc)?;
+    if let Some(fn_ptr) = glue
+        && regular_call_has_unstructured_body(fn_ptr, llbc)
+    {
+        return Some(fn_ptr.clone());
+    }
+    if method.has_unstructured_body() {
+        let generics = glue.map(|g| g.generics.clone()).unwrap_or_else(|| {
+            JsonVal::from(serde_json::json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }))
+        });
+        return Some(RegularCall {
+            kind: CallKind::Fun(FunId::Regular { id: method.def_id }),
+            generics,
+        });
+    }
+    None
+}
+
 /// Match the lowered RootScope close used by result/exception rewrites.
 ///
 /// #1689 hoists Charon's `drop_in_place` glue; this branch emits the named
@@ -1357,13 +1606,38 @@ pub(crate) fn is_root_scope_drop_glue_call(kind: &OpKind) -> bool {
 }
 
 /// Guard releases that an exceptional Result rewrite must replay on the
-/// raise edge: shadow-stack closes, the shared object-lock release and the
-/// free of a raw array buffer that ends with the frame.
+/// raise edge: shadow-stack closes, the shared object-lock release, the
+/// free of a raw array buffer that ends with the frame, and a user
+/// `Drop::drop` / drop-glue call. That last is the finally body
+/// `flowspace/flowcontext.py` `FinallyBlock.handle` runs on every exit.
 pub(crate) fn is_shadow_stack_bracket_close(kind: &OpKind) -> bool {
     is_root_scope_drop_glue_call(kind)
         || is_object_lock_release_call(kind)
         || is_slice_buffer_free_call(kind)
         || is_rust_vec_free_call(kind)
+        || is_user_drop_glue_call(kind)
+}
+
+/// A user `Drop::drop` or Charon drop-glue call `lower_drop_as_glue_call`
+/// emitted. Leaf `drop` is the Drop trait method (`drop_method_id`);
+/// leaf `drop_in_place` is Charon's Builtin DropGlue
+/// (`builtin_path_label`). Result/exception rewrites replay it on the
+/// raise edge (`FinallyBlock.handle`).
+pub(crate) fn is_user_drop_glue_call(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => {
+            let leaf = segments.last().map(String::as_str);
+            leaf == Some("drop") || leaf == Some("drop_in_place")
+        }
+        OpKind::Call {
+            target: CallTarget::Method { name, .. },
+            ..
+        } => name == "drop" || name == "drop_in_place",
+        _ => false,
+    }
 }
 
 /// Match the `ll_slice_buffer_free` a raw array's frame exit emits.
@@ -1611,13 +1885,19 @@ pub(in crate::front::mir) fn glue_call_drop_blocks(
             },
             _ => continue,
         };
-        // A later block's Drop reads the guard or Vec header word to emit
-        // the release or glue call. An unmarked word is absent there, and
-        // the destructor is skipped.
+        // A later block's Drop reads the guard, Vec header, or user-Drop
+        // place to emit the release or glue call. An unmarked word is
+        // absent there, and the destructor is skipped.
         let lowers = drop_place_is_object_lock_guard(place, llbc)
             || match glue {
-                Some(fn_ptr) => drop_lowers_as_glue_call(place, fn_ptr, llbc),
-                None => place_ty_is_root_scope(place, llbc),
+                Some(fn_ptr) => {
+                    drop_lowers_as_glue_call(place, fn_ptr, llbc)
+                        || user_drop_call_for_place(place, Some(fn_ptr), llbc).is_some()
+                }
+                None => {
+                    place_ty_is_root_scope(place, llbc)
+                        || user_drop_call_for_place(place, None, llbc).is_some()
+                }
             };
         if lowers {
             out.insert(bb_idx);

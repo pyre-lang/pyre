@@ -449,6 +449,11 @@ pub fn record_context_on_exception(exc: PyObjectRef, ec: *const crate::PyExecuti
     if exc.is_null() || ec.is_null() {
         return;
     }
+    // `error.py OperationError.record_context` / `chain_exceptions` write
+    // `__context__` on `get_w_value`, not on the JIT cell word
+    // (`pyjitpl.py MetaInterp.last_exc_value`). `exc_cell_w_value` is
+    // that read (`error.py OperationError.get_w_value`).
+    let mut exc = exc_cell_w_value(exc);
     if !unsafe { pyre_object::is_exception(exc) } {
         return;
     }
@@ -467,6 +472,16 @@ pub fn record_context_on_exception(exc: PyObjectRef, ec: *const crate::PyExecuti
         } else {
             pyre_object::PY_NULL
         }
+    };
+    let last = if last.is_null() {
+        last
+    } else {
+        // `error.py OperationError.chain_exceptions` / `get_w_value`.
+        // `exc_cell_w_value` on a carrier calls `to_exc_object` and can
+        // collect; `shadowcolor.py expand_pop_roots` reloads the live
+        // exception after that call. The bracket is the `RootBracketPlan`
+        // shape the codewriter erases from this looked-inside body.
+        pyre_object::with_roots!(exc => exc_cell_w_value(last))
     };
     chain_context(exc, last);
 }
@@ -623,7 +638,7 @@ pub fn exc_cell_w_value(word: PyObjectRef) -> PyObjectRef {
     // `to_exc_object` is `error.py OperationError.normalize_exception`'s
     // tail for a memoised `_w_value`: it copies `_application_traceback`
     // onto the value before returning it.
-    if !word.is_null() && std::ptr::eq(unsafe { (*word).ob_type }, &PYERROR_TYPE) {
+    if is_pyerror_object(word) {
         PyError::from_raw(word).to_exc_object()
     } else {
         word
@@ -921,6 +936,15 @@ fn make_pyerror(
     // collection can move, so it is copied before the first allocation.
     // The copy is a malloc'd Wtf8Buf; malloc never collects.
     let message = message.to_owned();
+    // Resolve a missing class here, not in [`alloc_pyerror_object`]: that
+    // malloc is looked inside (`pyerror_from_exc_object`), and
+    // `lookup_exc_class_for_kind`'s atomic `usize` load would be stored
+    // into the Ptr `w_type` field (`operation_error_setup`).
+    let w_type = if w_type.is_null() {
+        pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind_to_exc_kind(kind))
+    } else {
+        w_type
+    };
     let mut err = alloc_pyerror_object(
         kind,
         exc_object,
@@ -953,6 +977,13 @@ fn make_pyerror_from_exc_object(
     w_obj_context: pyre_object::PyObjectRef,
     w_type: pyre_object::PyObjectRef,
 ) -> pyre_object::PyObjectRef {
+    // Same split as [`make_pyerror`]: this residual may pass a null class
+    // at bootstrap; the looked-inside malloc must see a Ptr parameter.
+    let w_type = if w_type.is_null() {
+        pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind_to_exc_kind(kind))
+    } else {
+        w_type
+    };
     alloc_pyerror_object(
         kind,
         exc_object,
@@ -968,6 +999,14 @@ fn make_pyerror_from_exc_object(
     .as_ptr()
 }
 
+/// `error.py OperationError.setup` / `make_pyerror_deferred_t` split:
+/// `#[inline(never)]` so `fuse_boxing_alloc` sees a constant type word
+/// and lowers to `new_with_vtable` (`jtransform.py rewrite_op_malloc`).
+/// `w_type` is a Ptr parameter so `lower_struct_ptr_writes` stores a
+/// pointer; looking up the class inside this body (now walked from
+/// `pyerror_from_exc_object`) leaves `lookup_exc_class_for_kind`'s
+/// atomic `usize` load as an Int in `w_type`.
+#[inline(never)]
 fn alloc_pyerror_object(
     kind: PyErrorKind,
     exc_object: pyre_object::PyObjectRef,
@@ -979,15 +1018,6 @@ fn alloc_pyerror_object(
     w_obj_context: pyre_object::PyObjectRef,
     w_type: pyre_object::PyObjectRef,
 ) -> PyError {
-    // Resolve the class from `kind` when the caller did not supply one.
-    // Before exception-class initialisation the lookup is null and `kind`
-    // remains the bootstrap fallback (`error.py OperationError.w_type`
-    // is otherwise always set).
-    let w_type = if w_type.is_null() {
-        pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind_to_exc_kind(kind))
-    } else {
-        w_type
-    };
     let obj = pyre_object::lltype::malloc_typed_managed(PyErrorObject {
         ob_header: pyre_object::PyObject {
             ob_type: &PYERROR_TYPE,
@@ -1332,6 +1362,8 @@ impl PyError {
     /// GC word this handle names. [`Self::pin`] appends; a slot reserved
     /// before a nested bracket is filled with `RootScope::set` and this
     /// word so that bracket's `pop_roots` cannot discard it.
+    #[inline(always)]
+    #[majit_macros::always_inline]
     pub fn as_gc_ref(&self) -> pyre_object::PyObjectRef {
         self.0.as_ptr()
     }
@@ -1399,13 +1431,14 @@ fn traceback_frame_names_module(co_filename: &str, module_names: &[&str]) -> boo
 /// pointer to a handle.
 ///
 /// Looked inside for the un-normalized carrier (`error.py
-/// OperationError.setup` with `_w_value is None`): the body is malloc +
-/// setfield of an empty `W_BaseException`, so a same-trace raise→catch
-/// virtualizes both objects. Fused `pyerror_*_to_exc_object` constructors
-/// stay `dont_look_inside`. The pointer spellings are load-bearing: the
-/// call-target trampoline reads word-sized arguments and cannot see
-/// through a reference or the `PyObjectRef` alias. The word *is* the
-/// `PyError` instance (`GcPtr`), matching
+/// OperationError.setup` with `_w_value is None`):
+/// `error.py OperationError.normalize_exception` (`@jit.unroll_safe`)
+/// does `w_value = space.call_function(w_type)` then the
+/// BaseException-instance check. Fused `pyerror_*_to_exc_object`
+/// constructors stay `dont_look_inside`. The pointer spellings are
+/// load-bearing: the call-target trampoline reads word-sized arguments
+/// and cannot see through a reference or the `PyObjectRef` alias. The
+/// word *is* the `PyError` instance (`GcPtr`), matching
 /// `InstanceRepr.rtype_method("to_exc_object")` and
 /// `error.py OperationError.get_w_value(self)`.
 ///
@@ -1420,74 +1453,151 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
         // GCREF; the residual ABI word *is* the instance.
         let exc_object = (*err).exc_object;
         if !exc_object.is_null() && pyre_object::is_exception(exc_object) {
-            return exc_object;
+            // `error.py OperationError.normalize_exception` tail for a
+            // memoised `_w_value`: publish `_application_traceback` on the
+            // value. An interpreter-owned `PyTraceback` is the direct
+            // `W_BaseException.w_traceback` store; any other traceback goes
+            // through `space.setattr` in the materialize body.
+            let tb = (*err).application_traceback;
+            if tb.is_null() {
+                return exc_object;
+            }
+            if crate::pytraceback::is_pytraceback(tb) {
+                pyre_object::interp_exceptions::w_exception_set_traceback(exc_object, tb);
+                return exc_object;
+            }
+            return pyerror_to_exc_object_materialize(err);
         }
         // Un-normalized carrier: `error.py OperationError.setup(w_type)`
         // with `_w_value is None`. `OperationError.normalize_exception`
-        // does `Class()` when the value is read. The empty shell stands
-        // in only where that call is unobservable: `w_type` is the
-        // canonical builtin class for `kind` (getfield + `@jit.elidable`
-        // `lookup_exc_class_for_kind` + ptr_eq). A user class, or a
-        // carrier whose class is not that identity, goes through
-        // `normalize_exception` / `objspace.py allocate_instance`
-        // (`user_setup`, finalizer registration).
+        // does `space.call_function(w_type)` then the BaseException-instance
+        // check. Deferred `name` / `obj` (`enrich_attribute_error`) ride
+        // the same call; `PyError::normalize_exception` stamps them after
+        // the constructor returns.
         if exc_object.is_null()
             && (*err).message.is_null()
             && (*err).fmt_valuefmt_len == 0
             && !(*err).w_type.is_null()
         {
-            let w_type = (*err).w_type;
-            let canonical = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
-                kind_to_exc_kind((*err).kind),
-            );
-            if std::ptr::eq(w_type, canonical) {
-                return pyerror_to_exc_object_unnormalized(err);
+            // `err` is a young `PyErrorObject`. `normalize_exception` calls
+            // the class (`objspace.py allocate_instance` inside
+            // `descr_new_base_exception`) and can collect; the handle word
+            // sits on the shadow stack (`gc_roots.rs pin_root` /
+            // `shadowstack.py expand_pop_roots` / `shadowcolor.py
+            // expand_one_pop_roots`). The bracket is the
+            // `RootBracketPlan` shape the codewriter erases from a
+            // looked-inside body. The GCREF-ABI helper is
+            // `pyerror_to_exc_object` itself: a method receiver is
+            // `&mut NonNull` and `look_inside_graph` does not treat that
+            // as the instance.
+            //
+            // `error.py OperationError.normalize_exception` calls
+            // `space.call_function(w_type)` once and propagates that
+            // failure (`pyopcode.py RAISE_VARARGS`). Materialising the
+            // original carrier would run the constructor again. The Err
+            // carrier is the constructor's exception. `get(err_slot)` is
+            // the HEAD residual; the constructor's word is what
+            // materialise sees. Bootstrap (`w_type` null) never enters
+            // this arm.
+            let roots = pyre_object::gc_roots::push_roots();
+            let err_slot = pyre_object::gc_roots::shadow_stack_len();
+            let err = roots.pin_root(err as pyre_object::PyObjectRef) as *mut PyErrorObject;
+            match pyerror_normalize_exception(err, pyre_object::PY_NULL) {
+                Ok(w_value) => return w_value,
+                Err(error) => {
+                    // `shadowcolor.py _gc_save_root`: overwrite the existing
+                    // slot with the constructor's exception, then the HEAD
+                    // `get` residual materialises that word.
+                    roots.set(err_slot, error.as_gc_ref());
+                    return pyerror_to_exc_object_materialize(
+                        roots.get(err_slot) as *mut PyErrorObject
+                    );
+                }
             }
         }
         pyerror_to_exc_object_materialize(err)
     }
 }
 
-/// Empty `W_BaseException` shell for `(Class, None)`.
-///
-/// `#[inline(never)]` so `fuse_boxing_alloc` sees `w_exception_setup_empty`
-/// as `new_with_vtable` + setfield, the `make_pyerror_deferred_t` split.
-#[inline(never)]
-unsafe fn pyerror_to_exc_object_unnormalized(
-    err: *mut PyErrorObject,
-) -> *mut pyre_object::PyObject {
-    unsafe {
-        // `err` is a young `PyErrorObject`. `w_exception_setup_empty` is
-        // `objspace.py allocate_instance` / `malloc_typed_managed` and
-        // can collect; the handle word sits on the shadow stack
-        // (`gc_roots.rs pin_root` / `shadowstack.py expand_pop_roots`)
-        // so the write-back names the forwarded carrier. The bracket is
-        // the `RootBracketPlan` shape the codewriter erases from a
-        // looked-inside body.
-        let roots = pyre_object::gc_roots::push_roots();
-        let err_slot = pyre_object::gc_roots::shadow_stack_len();
-        let err = roots.pin_root(err as pyre_object::PyObjectRef) as *mut PyErrorObject;
-        let kind = (*err).kind;
-        let type_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _w_type = roots.pin_root((*err).w_type);
-        let exc = pyre_object::interp_exceptions::w_exception_setup_empty(
-            kind_to_exc_kind(kind),
-            roots.get(type_slot),
-        );
-        let err = roots.get(err_slot) as *mut PyErrorObject;
-        (*err).exc_object = exc;
-        pyre_object::gc_hook::try_gc_write_barrier(err as pyre_object::gc_hook::GCREF);
-        exc
-    }
-}
-
 /// Message / already-a-value materialisation. Separate from
-/// [`pyerror_to_exc_object_unnormalized`] so `look_inside_graph` can
-/// accept the un-normalized raise without this body's
-/// `w_exception_new_empty` / `normalize_exception` residual.
+/// [`PyError::normalize_exception`] so `look_inside_graph` can accept the
+/// un-normalized raise without this body's `w_exception_new_empty` residual.
 #[inline(never)]
 fn pyerror_to_exc_object_materialize(err: *mut PyErrorObject) -> *mut pyre_object::PyObject {
     PyError::from_raw(err as PyObjectRef).to_exc_object_materialize()
+}
+
+/// `error.py OperationError.normalize_exception` at the residual ABI:
+/// the carrier word is the GCREF, matching [`pyerror_to_exc_object`].
+/// Instantiates `w_type()` when `_w_value is None`
+/// (`space.call_function(w_type)`), then the BaseException-instance check.
+///
+/// `#[inline(never)]` so rustc does not fold this into
+/// [`pyerror_to_exc_object`]; `look_inside_graph` records the `(Class, None)`
+/// arm as a call plus the looked-inside constructor
+/// (`interp_exceptions.py descr_new_base_exception`), the
+/// `make_pyerror_deferred_t` split.
+///
+/// `getfunctionptr` is `lltype.getfunctionptr` / `blackhole.py
+/// bhimpl_inline_call_*`: the blackhole remaining-body treats a callable
+/// `fnaddr` as a native effectful leaf. Without it the looked-inside
+/// body is interpreted and the remaining-body scan follows
+/// `space.call_function` into `call_function_impl`.
+#[majit_macros::getfunctionptr]
+#[majit_macros::unroll_safe]
+#[inline(never)]
+pub unsafe fn pyerror_normalize_exception(
+    err: *mut PyErrorObject,
+    space: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let mut this = PyError::from_raw(err as PyObjectRef);
+    if this.has_exception_instance() {
+        this.copy_application_traceback_to_w()?;
+        return Ok(this.exc_object);
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let handle_slot = this.pin(&_roots);
+    let mut w_type = this.resolved_w_type();
+    if w_type.is_null() {
+        // Bootstrap: exception classes are not registered yet, so
+        // `w_type` stays null and `kind` names the class. The instance
+        // is built by [`PyError::to_exc_object`]'s kind path.
+        this.reload(&_roots, handle_slot);
+        return Err(PyError::type_error("exception class not initialised"));
+    }
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let space_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(space);
+    this.reload(&_roots, handle_slot);
+    let w_value = this.get_w_value(pyre_object::gc_roots::shadow_stack_get(space_slot));
+    w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
+    // The traceback is attached once, after the constructor ran, by
+    // `copy_application_traceback_to_w` below: it reads the carrier's
+    // field, which the GC relocates, rather than a copy taken before
+    // the constructor could collect.
+    let mut norm = ExceptionNormalization::new(w_type, w_value);
+    let w_value = pyre_object::with_roots!(w_type => {
+        norm.normalize_exception(pyre_object::gc_roots::shadow_stack_get(space_slot))
+    })?;
+    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_value);
+    this.reload(&_roots, handle_slot);
+    let w_value = pyre_object::gc_roots::shadow_stack_get(value_slot);
+    this.set_w_type(norm.w_type);
+    this.set_exc_object(w_value);
+    this.copy_application_traceback_to_w()?;
+    if !this.w_name_context.is_null() {
+        unsafe {
+            pyre_object::interp_exceptions::w_exception_set_name(w_value, this.w_name_context)
+        };
+    }
+    if !this.w_obj_context.is_null() {
+        unsafe {
+            pyre_object::interp_exceptions::w_exception_set_attr_obj(w_value, this.w_obj_context)
+        };
+    }
+    Ok(w_value)
 }
 
 /// [`PyError::from_exc_object`] behind the residual-call ABI:
@@ -1495,11 +1605,17 @@ fn pyerror_to_exc_object_materialize(err: *mut PyErrorObject) -> *mut pyre_objec
 ///
 /// `error_carrier_edges` `land_from_exc_object` rebuilds the carrier from
 /// `last_exc_value` the way `exceptiontransform.py` rewrites
-/// `except OperationError as e`. Looked inside: `w_exception_get_kind` /
-/// `instance_getclass` are getfields, and `alloc_pyerror_object` is
-/// `malloc_typed_managed`, so a same-trace raise→catch reads the virtual
-/// exception back (`optimizeopt/virtualize`). The display string is
-/// derived lazily from `exc_object` (`message_text`), never here.
+/// `except OperationError as e`. Looked inside: `w_exception_get_kind` is
+/// a getfield, `exception_getclass` is `error.py
+/// OperationError._exception_getclass` / `baseobjspace.py
+/// exception_getclass` (`StdObjSpace.type`: `jit.promote(w_obj.__class__)`
+/// then `getclass`), and `alloc_pyerror_object` is `malloc_typed_managed`,
+/// so a same-trace raise→catch reads the virtual exception back
+/// (`optimizeopt/virtualize`). A raw `instance_getclass` skips that
+/// promote; the looked-inside body then `Call`s `mapdict_access.getclass`
+/// through a red field word (FOR_ITER `__next__` AttributeError jumped
+/// to `0x149`). The display string is derived lazily from `exc_object`
+/// (`message_text`), never here.
 /// The pointer spellings are load-bearing: the call-target trampoline
 /// reads word-sized arguments and cannot see through a reference or the
 /// `PyObjectRef` alias.
@@ -1538,7 +1654,11 @@ pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *m
         let obj = roots.get(obj_slot);
         let kind = pyre_object::interp_exceptions::w_exception_get_kind(obj);
         let type_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _w_class = roots.pin_root(pyre_object::mapdict::instance_getclass(obj));
+        // `error.py OperationError._exception_getclass` /
+        // `baseobjspace.py exception_getclass`: `space.type(w_obj)`,
+        // not a raw `instance_getclass`. `StdObjSpace.type` promotes
+        // `ob_type` before `getclass` (`rclass.py getclsfield`).
+        let _w_class = roots.pin_root(crate::baseobjspace::exception_getclass(obj));
         alloc_pyerror_object(
             PyError::kind_from_exc(kind),
             roots.get(obj_slot),
@@ -1554,23 +1674,15 @@ pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *m
     }
 }
 
-/// Word-ABI trampoline for [`pyerror_to_exc_object`].
+/// Word-ABI trampoline for [`pyerror_from_exc_object`]. Twin of
+/// [`__majit_call_target_pyerror_to_exc_object`] (emitted by
+/// `#[majit_macros::getfunctionptr]` on [`pyerror_to_exc_object`];
+/// `from_exc_object` has no such attribute).
 ///
 /// `dont_look_inside` used to emit this (`rlib/jit.py dont_look_inside`
-/// plus `lltype.getfunctionptr`). The conversion is now looked inside for
-/// the un-normalized carrier (`error.py OperationError.setup` with
-/// `_w_value is None`); the residual ABI still needs a published fnaddr
-/// (`error_carrier_edges` `lower_carrier_raises`, blackhole
-/// `bhimpl_inline_call_*`). Same one-word shape as
-/// [`from_exc_object_method_jit_abi`].
-#[doc(hidden)]
-pub extern "C" fn __majit_call_target_pyerror_to_exc_object(__majit_arg_0: i64) -> i64 {
-    majit_ir::icf_identity!("error::__majit_call_target_pyerror_to_exc_object");
-    unsafe { pyerror_to_exc_object(__majit_arg_0 as *mut PyErrorObject) as i64 }
-}
-
-/// Word-ABI trampoline for [`pyerror_from_exc_object`]. Twin of
-/// [`__majit_call_target_pyerror_to_exc_object`].
+/// plus `lltype.getfunctionptr`). The conversion is looked inside
+/// (`error_carrier_edges` `land_from_exc_object`); the residual ABI still
+/// needs a published fnaddr (`bhimpl_inline_call_*`).
 #[doc(hidden)]
 pub extern "C" fn __majit_call_target_pyerror_from_exc_object(__majit_arg_0: i64) -> i64 {
     majit_ir::icf_identity!("error::__majit_call_target_pyerror_from_exc_object");
@@ -3138,8 +3250,9 @@ impl PyError {
     /// calls return the same instance (`get_w_value` write-once, error.py:349).
     ///
     /// `#[inline(never)]` is load-bearing: rustc otherwise folds this into
-    /// `pyerror_to_exc_object` and the un-normalized empty-malloc arm is
-    /// lost in the materialise graph. Twin of `make_pyerror_deferred_t`.
+    /// `pyerror_to_exc_object` and the un-normalized
+    /// `normalize_exception` arm is lost in the materialise graph. Twin of
+    /// `make_pyerror_deferred_t`.
     ///
     /// Mirrors `pypy/interpreter/error.py:OperationError.get_w_value`'s
     /// upgrade-to-exception-instance path: when the OperationError
@@ -3167,9 +3280,9 @@ impl PyError {
     }
 
     /// Message / already-a-value materialisation. Separate from
-    /// [`pyerror_to_exc_object_unnormalized`] so `look_inside_graph` can
-    /// accept the un-normalized raise without this body's
-    /// `w_exception_new_empty` / `normalize_exception` residual.
+    /// [`Self::normalize_exception`] so `look_inside_graph` can accept the
+    /// un-normalized raise without this body's `w_exception_new_empty`
+    /// residual.
     #[inline(never)]
     fn to_exc_object_materialize(&mut self) -> PyObjectRef {
         if self.has_exception_instance() {
@@ -3344,67 +3457,31 @@ impl PyError {
                 roots.get(args_slot),
             );
         }
-        let carrier = self.raw();
-        pyre_object::gc_hook::try_gc_write_barrier(carrier as pyre_object::gc_hook::GCREF);
-        unsafe { (*carrier).exc_object = roots.get(exc_slot) };
+        self.set_exc_object(roots.get(exc_slot));
+        // `error.py OperationError.normalize_exception` copies
+        // `_application_traceback` onto `_w_value` after the constructor.
+        // `to_exc_object_materialize` has the same tail; this arm is the
+        // fieldless stored-message replacement and must copy as well.
+        let _ = self.copy_application_traceback_to_w();
         self.exc_object
     }
 
     /// `error.py OperationError.normalize_exception` is `@jit.unroll_safe`.
     /// Instantiates `w_type(w_value)` on first need and caches the instance
-    /// in `exc_object` (`_w_value`).
-    #[majit_macros::unroll_safe]
+    /// in `exc_object` (`_w_value`). The GCREF-ABI body is
+    /// [`pyerror_normalize_exception`].
     pub fn normalize_exception(&mut self, space: PyObjectRef) -> Result<PyObjectRef, PyError> {
-        if self.has_exception_instance() {
-            self.copy_application_traceback_to_w()?;
-            return Ok(self.exc_object);
-        }
-        let _roots = pyre_object::gc_roots::push_roots();
-        let handle_slot = self.pin(&_roots);
-        let mut w_type = self.resolved_w_type();
-        if w_type.is_null() {
-            // Bootstrap: exception classes are not registered yet, so
-            // `w_type` stays null and `kind` names the class. The instance
-            // is built by [`Self::to_exc_object`]'s kind path.
-            self.reload(&_roots, handle_slot);
-            return Err(PyError::type_error("exception class not initialised"));
-        }
-        let type_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_type);
-        let space_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(space);
-        self.reload(&_roots, handle_slot);
-        let w_value = self.get_w_value(pyre_object::gc_roots::shadow_stack_get(space_slot));
-        w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
-        // The traceback is attached once, after the constructor ran, by
-        // `copy_application_traceback_to_w` below: it reads the carrier's
-        // field, which the GC relocates, rather than a copy taken before
-        // the constructor could collect.
-        let mut norm = ExceptionNormalization::new(w_type, w_value);
-        let w_value = pyre_object::with_roots!(w_type => {
-            norm.normalize_exception(pyre_object::gc_roots::shadow_stack_get(space_slot))
-        })?;
-        let value_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_value);
-        self.reload(&_roots, handle_slot);
-        let w_value = pyre_object::gc_roots::shadow_stack_get(value_slot);
-        self.set_w_type(norm.w_type);
-        self.set_exc_object(w_value);
-        self.copy_application_traceback_to_w()?;
-        if !self.w_name_context.is_null() {
-            unsafe {
-                pyre_object::interp_exceptions::w_exception_set_name(w_value, self.w_name_context)
-            };
-        }
-        if !self.w_obj_context.is_null() {
-            unsafe {
-                pyre_object::interp_exceptions::w_exception_set_attr_obj(
-                    w_value,
-                    self.w_obj_context,
-                )
-            };
-        }
-        Ok(w_value)
+        // The GCREF-ABI body reconstructs a separate handle and pins that
+        // copy. `shadowcolor.py expand_one_pop_roots` restores every live
+        // reference after the call, so this wrapper pins the caller's
+        // `self` around it and reloads the forwarded word
+        // (`shadowstack.py expand_pop_roots`).
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = self.pin(&roots);
+        let result =
+            unsafe { pyerror_normalize_exception(self.raw() as *mut PyErrorObject, space) };
+        self.reload(&roots, slot);
+        result
     }
 
     /// `error.py` — `OperationError.get_traceback`:
@@ -3729,7 +3806,19 @@ impl PyError {
             self.reload(&roots, handle_slot);
             let w_value = self.to_exc_object();
             self.reload(&roots, handle_slot);
-            chain_context(w_value, roots.get(last_slot));
+            // `error.py OperationError.chain_exceptions` takes
+            // `last.get_w_value` (`exc_cell_w_value` for a cell word).
+            // `to_exc_object` on a carrier can collect; `shadowstack.py`
+            // `ShadowStackFrameworkGCTransformer.push_roots` already holds
+            // the carrier and `last`, and `shadowcolor.py expand_pop_roots`
+            // reloads every live GC reference after that call, including
+            // this `w_value`.
+            let w_value_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(w_value);
+            self.reload(&roots, handle_slot);
+            let last_value = exc_cell_w_value(roots.get(last_slot));
+            chain_context(roots.get(w_value_slot), last_value);
+            self.reload(&roots, handle_slot);
         }
         self.set_context_recorded(true);
     }
@@ -7470,6 +7559,124 @@ mod tests {
     }
 
     #[test]
+    fn to_exc_object_class_none_calls_the_class() {
+        // `error.py OperationError.normalize_exception` for (Class, None):
+        // `w_value = space.call_function(w_type)` then
+        // `_exception_getclass`. `descr_new_base_exception` stores
+        // `exc.args_w = []`; an empty shell would leave `args_w` null.
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
+        let w_type = crate::builtins::lookup_exc_class("ValueError").expect("ValueError");
+        let roots = pyre_object::gc_roots::push_roots();
+        let type_slot = roots.pin_roots(&[w_type]);
+        let mut err = PyError::from_type_and_value(roots.get(type_slot), pyre_object::w_none());
+        let err_slot = err.pin(&roots);
+        err.reload(&roots, err_slot);
+        assert!(err.exc_object.is_null());
+        assert!(err.message.is_null());
+        let exc = err.to_exc_object();
+        let exc_slot = roots.pin_roots(&[exc]);
+        err.reload(&roots, err_slot);
+        assert_eq!(err.exc_object, roots.get(exc_slot));
+        assert_eq!(
+            crate::baseobjspace::exception_getclass(roots.get(exc_slot)),
+            roots.get(type_slot)
+        );
+        let args = unsafe {
+            pyre_object::interp_exceptions::w_exception_get_args_storage(roots.get(exc_slot))
+        };
+        assert!(
+            !args.is_null(),
+            "descr_new_base_exception stores args_w = []"
+        );
+        assert_eq!(
+            unsafe { pyre_object::interp_exceptions::rlist_len(args) },
+            0
+        );
+        err.reload(&roots, err_slot);
+        assert_eq!(err.to_exc_object(), roots.get(exc_slot));
+    }
+
+    #[test]
+    fn normalize_exception_class_none_reloads_the_caller_handle() {
+        // `shadowcolor.py expand_one_pop_roots`: the caller's handle is the
+        // live reference, so `PyError::normalize_exception` pins `self` and
+        // reloads it. A second read of the memoised `_w_value` uses that
+        // forwarded word (`error.py OperationError.normalize_exception`).
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
+        let w_type = crate::builtins::lookup_exc_class("ValueError").expect("ValueError");
+        let roots = pyre_object::gc_roots::push_roots();
+        let type_slot = roots.pin_roots(&[w_type]);
+        let mut err = PyError::from_type_and_value(roots.get(type_slot), pyre_object::w_none());
+        let err_slot = err.pin(&roots);
+        err.reload(&roots, err_slot);
+        assert!(err.exc_object.is_null());
+        let exc = err
+            .normalize_exception(pyre_object::PY_NULL)
+            .expect("normalize ValueError");
+        let exc_slot = roots.pin_roots(&[exc]);
+        err.reload(&roots, err_slot);
+        assert_eq!(err.exc_object, roots.get(exc_slot));
+        assert_eq!(
+            crate::baseobjspace::exception_getclass(roots.get(exc_slot)),
+            roots.get(type_slot)
+        );
+        err.reload(&roots, err_slot);
+        assert_eq!(
+            err.normalize_exception(pyre_object::PY_NULL)
+                .expect("memoised normalize"),
+            roots.get(exc_slot)
+        );
+    }
+
+    #[test]
+    fn to_exc_object_null_w_type_uses_the_kind_path() {
+        // Bootstrap: the carrier's `w_type` field is null. `make_pyerror`
+        // / `make_pyerror_from_exc_object` fill the class from the
+        // registry once it is live, so this uses `alloc_pyerror_object`
+        // to keep the field null. `pyerror_to_exc_object` does not enter
+        // the un-normalized arm (`error.py
+        // OperationError.normalize_exception` / `pyopcode.py
+        // RAISE_VARARGS`); `to_exc_object_materialize` builds the
+        // instance from `kind`. The TypeError sentinel from
+        // `pyerror_normalize_exception` ("exception class not
+        // initialised") is not reported as a constructor failure.
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
+        let w_value_error = crate::builtins::lookup_exc_class("ValueError").expect("ValueError");
+        let roots = pyre_object::gc_roots::push_roots();
+        let type_slot = roots.pin_roots(&[w_value_error]);
+        let mut err = super::alloc_pyerror_object(
+            PyErrorKind::ValueError,
+            pyre_object::PY_NULL,
+            std::ptr::null_mut(),
+            true,
+            false,
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            pyre_object::PY_NULL,
+        );
+        let err_slot = err.pin(&roots);
+        err.reload(&roots, err_slot);
+        assert!(err.w_type.is_null());
+        assert!(err.exc_object.is_null());
+        let exc = err.to_exc_object();
+        let exc_slot = roots.pin_roots(&[exc]);
+        err.reload(&roots, err_slot);
+        assert!(!roots.get(exc_slot).is_null());
+        assert!(unsafe { pyre_object::is_exception(roots.get(exc_slot)) });
+        assert_eq!(
+            crate::baseobjspace::exception_getclass(roots.get(exc_slot)),
+            roots.get(type_slot)
+        );
+    }
+
+    #[test]
     fn pyerror_to_exc_object_residual_word_is_the_instance() {
         // The residual ABI word is the handle. Extra-indirection
         // (`*mut PyError` as a stack slot) reads `ob_type` as the handle.
@@ -7483,6 +7690,16 @@ mod tests {
         );
         let carrier = PyError(std::ptr::NonNull::new(word as pyre_object::PyObjectRef).unwrap());
         assert_eq!(carrier.kind, PyErrorKind::ValueError);
+    }
+
+    #[test]
+    fn operation_error_match_stop_iteration_mro_jit_abi_takes_the_object_word() {
+        // `handler_inline_call_r_i` / `bh_call_i` pass the `PyErrorObject*`
+        // GC word.
+        let err = PyError::new(PyErrorKind::TypeError, "x");
+        let word = err.0.as_ptr() as i64;
+        let matched = crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi(word);
+        assert_eq!(matched, 0);
     }
 
     #[test]

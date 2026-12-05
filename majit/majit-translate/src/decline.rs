@@ -160,7 +160,16 @@ pub mod gate {
     /// or the call-site generics could not be rewritten into that crate's
     /// tables). The call keeps the unspecialized path.
     pub const CROSS_CRATE_SPEC: &str = "clause_spec::cross_crate_spec";
+    /// A MIR `Drop` of a local type with a user `Drop` impl that this
+    /// front end did not emit as a call. Looking inside that callee would
+    /// record the body's stores and skip the destructor.
+    pub const USER_DROP: &str = "mir::user_drop";
 }
+
+/// [`FunctionGraph::notes`] token for a body that still contains an
+/// unlowered local user `Drop`. `policy.py` `look_inside_graph` refuses
+/// that graph so the compiled destructor runs as a residual call.
+pub const UNLOWERED_USER_DROP: &str = "unlowered-user-drop";
 
 /// Verbosity of the decline census.  Resolved once, from the environment.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

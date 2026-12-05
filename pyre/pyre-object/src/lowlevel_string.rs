@@ -994,6 +994,39 @@ pub extern "C" fn jit_ll_str_from_rust_string(
     out as *mut crate::unicodeobject::Utf8Str
 }
 
+/// Owning residual conversion of a by-value rust-heap `String`.
+///
+/// `rstr.py` `StringRepr.lowleveltype` is `Ptr(STR)`; `jtransform.py`
+/// `Transformer.handle_residual_call` still sees that lltype. Native ABI
+/// returns a 3-word aggregate; `helper_return_to_i64` moves it into a
+/// `write_raw_owned_header` CHAR header. This helper copies the bytes into
+/// a fresh STR, drops the `String` (releases its buffer), and `raw_free`s
+/// the header. Sibling [`jit_ll_str_from_rust_string`] is leftover `str()`
+/// of a borrowed `*const String` and must not drop.
+///
+/// A null header is the trampoline's failed raw malloc (`rffi.py`
+/// `MakeEntry.specialize_call`): MemoryError is already pending, so do
+/// not treat this as empty STR and do not free. A non-null header is
+/// always dropped and `raw_free`d once, including when `mallocstr` fails
+/// (`ll_str.py` `ll_int2dec`).
+#[majit_macros::dont_look_inside]
+pub extern "C" fn jit_ll_str_from_owned_rust_string(
+    s: *mut String,
+) -> *mut crate::unicodeobject::Utf8Str {
+    if s.is_null() {
+        return std::ptr::null_mut();
+    }
+    let out = jit_ll_str_from_rust_string(s);
+    unsafe {
+        let _owned = std::ptr::read(s);
+        majit_rlib::lltypesystem::rffi::raw_free(s as usize);
+    }
+    if out.is_null() {
+        return raise_ll_memory_error();
+    }
+    out
+}
+
 /// `ll_str.py ll_int2dec` — `@jit.elidable` decimal render of a Signed
 /// into a fresh rstr `STR`, returned as the `Ptr(STR)` it is.
 /// `descr_repr` (intobject.py) wraps the result with
@@ -1249,6 +1282,48 @@ mod tests {
         assert_ne!(buf as usize, (&src as *const String) as usize);
         assert_eq!(bh_lowlevel_string_len(buf as i64), 0);
         bh_free_lowlevel_string(buf as i64, LOWLEVEL_STR_BASE_SIZE, 1);
+    }
+
+    #[test]
+    fn jit_ll_str_from_owned_rust_string_copies_bytes_and_releases_header() {
+        let src = String::from("int");
+        let src_bytes_ptr = src.as_ptr();
+        let header = majit_rlib::lltypesystem::rffi::write_raw_owned_header(src) as *mut String;
+        assert!(!header.is_null());
+        let buf = jit_ll_str_from_owned_rust_string(header);
+        assert!(!buf.is_null());
+        let buf = buf as i64;
+        assert_eq!(bh_lowlevel_string_len(buf), 3);
+        assert_eq!(
+            bh_read_lowlevel_string(buf, 1),
+            vec![b'i' as i64, b'n' as i64, b't' as i64]
+        );
+        assert_ne!(buf as *const u8, src_bytes_ptr);
+        bh_free_lowlevel_string(buf, LOWLEVEL_STR_BASE_SIZE, 1);
+    }
+
+    #[test]
+    fn jit_ll_str_from_owned_rust_string_empty_string_releases_header() {
+        let src = String::new();
+        let header = majit_rlib::lltypesystem::rffi::write_raw_owned_header(src) as *mut String;
+        assert!(!header.is_null());
+        let buf = jit_ll_str_from_owned_rust_string(header);
+        assert!(!buf.is_null());
+        assert_eq!(bh_lowlevel_string_len(buf as i64), 0);
+        bh_free_lowlevel_string(buf as i64, LOWLEVEL_STR_BASE_SIZE, 1);
+    }
+
+    /// A null header is the trampoline's failed raw malloc
+    /// (`rffi.py` `MakeEntry.specialize_call`). Do not treat it as empty
+    /// STR; there is no header to free. MemoryError is already pending
+    /// from `raw_malloc_varsize_char`. There is no fail-next hook for a
+    /// live `mallocstr` of a small String, so the STR-fail arm is the
+    /// null return of [`jit_ll_str_from_rust_string`] after the header
+    /// has been dropped.
+    #[test]
+    fn jit_ll_str_from_owned_rust_string_null_header_returns_null() {
+        let buf = jit_ll_str_from_owned_rust_string(std::ptr::null_mut());
+        assert!(buf.is_null());
     }
 
     #[test]

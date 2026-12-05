@@ -3891,6 +3891,31 @@ fn emit_exc_cell_w_value_inline_call(
     )
 }
 
+/// `error.py OperationError` catch: `from_exc_object(last_exc_value)`.
+/// Identity for a non-prebuilt carrier so `pyopcode.py FOR_ITER` `e.match`
+/// can read `e.w_type` without `normalize_exception`.
+fn emit_from_exc_object_inline_call(
+    graph: &mut super::flow::FunctionGraph,
+    block: &super::flow::BlockRef,
+    exc_cell_value: super::flow::FlowValue,
+    offset: i64,
+) -> super::flow::Variable {
+    use super::flow::{FlowListOfKind, SpaceOperationArg};
+    let jitcode_index = pyre_jit_trace::jitcode_runtime::from_exc_object_jitcode_index()
+        .expect("pyerror_from_exc_object jitcode");
+    emit_graph_op_with_result(
+        graph,
+        block,
+        "inline_call_r_r",
+        vec![
+            pyre_jit_trace::descr::make_jitcode_descr(jitcode_index).into(),
+            SpaceOperationArg::ListOfKind(FlowListOfKind::new(Kind::Ref, vec![exc_cell_value])),
+        ],
+        Kind::Ref,
+        offset,
+    )
+}
+
 /// A helper call's paused Python frame, before its result has been delivered
 /// (`pyjitpl.py MIFrame.get_list_of_active_boxes(in_a_call=True)`).
 struct InlineCallContinuation {
@@ -7727,6 +7752,14 @@ fn filter_liveness_in_place(
         }
         existing.extend(non_register);
     }
+    // `liveness.py compute_liveness`: extra `-live-` args stay alive even
+    // when SSA-dead afterwards. `interp_jit.py` `reds = ['frame', 'ec']`
+    // are those extras on every marker, including a `flatten.py`
+    // raise-boundary `-live-` that is not a per-PC walker marker.
+    // `resume.py consume_one_section` writes `portal_frame_reg` from that
+    // R-bank; an inlined callee section with the color missing panics in
+    // `blackhole_resume_via_rd_numb`.
+    force_portal_reds_on_all_live_markers(ssarepr, portal_frame_reg, portal_ec_reg);
     if catch_live_census_enabled() {
         catch_live_coverage_census(
             ssarepr,
@@ -7743,6 +7776,54 @@ fn filter_liveness_in_place(
         first_insn_post_merge,
         marker_pcdep,
     )
+}
+
+/// Keep portal reds on every `-live-`, including a flatten raise-boundary
+/// marker that is not a per-PC walker group and not an after-call group.
+///
+/// `liveness.py compute_liveness` keeps extra `-live-` args even when they
+/// are SSA-dead afterwards. `interp_jit.py` `reds = ['frame', 'ec']` are
+/// those extras. `resume.py consume_one_section` writes `portal_frame_reg`
+/// from that R-bank; an inlined callee section with the color missing
+/// panics in `blackhole_resume_via_rd_numb`.
+fn force_portal_reds_on_all_live_markers(
+    ssarepr: &mut super::flatten::SSARepr,
+    portal_frame_reg: u16,
+    portal_ec_reg: u16,
+) {
+    use super::flatten::{Kind as SsaKind, Operand as SsaOperand};
+    if portal_frame_reg == u16::MAX && portal_ec_reg == u16::MAX {
+        return;
+    }
+    for insn in &mut ssarepr.insns {
+        let Some(args) = insn.live_args_mut() else {
+            continue;
+        };
+        let has_ref = |args: &[SsaOperand], idx: u16| {
+            args.iter().any(|op| {
+                matches!(
+                    op,
+                    SsaOperand::Register(reg) if reg.kind == SsaKind::Ref && reg.index == idx
+                )
+            })
+        };
+        let insert_ref = |args: &mut Vec<SsaOperand>, idx: u16| {
+            let insert_at = args
+                .iter()
+                .position(|op| !matches!(op, SsaOperand::Register(_)))
+                .unwrap_or(args.len());
+            args.insert(
+                insert_at,
+                SsaOperand::Register(super::flatten::Register::new(SsaKind::Ref, idx)),
+            );
+        };
+        if portal_frame_reg != u16::MAX && !has_ref(args, portal_frame_reg) {
+            insert_ref(args, portal_frame_reg);
+        }
+        if portal_ec_reg != u16::MAX && !has_ref(args, portal_ec_reg) {
+            insert_ref(args, portal_ec_reg);
+        }
+    }
 }
 
 /// Stage 1a (#348, ADDITIVE / gated by `PYRE_PCDEP_VALIDATE`): build the
@@ -13793,11 +13874,12 @@ impl CodeWriter {
                                 .unwrap_or_else(|| fresh_ref_value(&mut graph));
                             // `pyopcode.py FOR_ITER` catches the interpreter-level
                             // OperationError and then tests
-                            // `e.match(space, space.w_StopIteration)`. Pyre's raised
-                            // object is already the Python exception, so materialize
-                            // the catch unconditionally and perform the Python-level
-                            // MRO match in its landing block. The matched edge
-                            // supplies NULL and rejoins the existing `ptr_nonzero`
+                            // `e.match(space, space.w_StopIteration)`
+                            // (`error.py OperationError.match` on `e.w_type`).
+                            // The landing rebuilds the carrier
+                            // (`from_exc_object`) and matches `w_type` without
+                            // `normalize_exception`. The matched edge supplies
+                            // NULL and rejoins the existing `ptr_nonzero`
                             // exhaustion split below.
                             let stop_match = SpamBlockRef::new(graph.new_block(Vec::new()), None);
                             all_walker_blocks.push(stop_match.clone());
@@ -13846,7 +13928,7 @@ impl CodeWriter {
                                 .framestate()
                                 .expect("FOR_ITER catch must have a FrameState");
                             let (_, stop_is_exc_value) = exception_edge_extravars(&stop_is_state);
-                            let stop_is_w_exc_value = emit_exc_cell_w_value_inline_call(
+                            let stop_is_carrier = emit_from_exc_object_inline_call(
                                 &mut graph,
                                 &stop_match.block(),
                                 stop_is_exc_value.into(),
@@ -13859,7 +13941,7 @@ impl CodeWriter {
                             // below selects the loop exit or the re-raise.
                             inline_call_continuations.push(InlineCallContinuation {
                                 block: stop_match.block(),
-                                result: stop_is_w_exc_value,
+                                result: stop_is_carrier,
                                 state: stop_is_state.clone(),
                                 py_pc,
                                 result_on_stack: false,
@@ -13869,8 +13951,8 @@ impl CodeWriter {
                                 &stop_match.block(),
                                 "getfield_gc_r",
                                 vec![
-                                    stop_is_w_exc_value.into(),
-                                    pyre_jit_trace::descr::w_class_descr().into(),
+                                    stop_is_carrier.into(),
+                                    pyre_jit_trace::descr::pyerror_w_type_descr().into(),
                                 ],
                                 Kind::Ref,
                                 py_pc as i64,
@@ -14033,7 +14115,7 @@ impl CodeWriter {
                             // residual match, true is the same matched edge.
                             append_exit(&stop_is_block.block(), {
                                 let mut args = stop_is_state.getoutputargs(&stop_match_state);
-                                args.push(stop_is_w_exc_value.into());
+                                args.push(stop_is_carrier.into());
                                 super::flow::Link::new(args, Some(stop_match.block()), None)
                                     .into_ref()
                             });
@@ -21990,6 +22072,30 @@ mod tests {
             !extra_refs.contains_key(&0),
             "pre-merge ownership would widen the earlier PC's marker",
         );
+    }
+
+    #[test]
+    fn raise_boundary_live_keeps_portal_reds() {
+        // `liveness.py compute_liveness` extra `-live-` args;
+        // `interp_jit.py` reds = ['frame', 'ec']. A flatten raise-boundary
+        // live with empty extras still names those portal reds.
+        let mut ssarepr = SSARepr::new("t");
+        ssarepr
+            .insns
+            .push(Insn::live(vec![Operand::TLabel(TLabel::new("Lexc"))]));
+        super::force_portal_reds_on_all_live_markers(&mut ssarepr, 5, 6);
+        let args = ssarepr.insns[0]
+            .live_args()
+            .expect("raise-boundary marker stays a -live-");
+        let refs: Vec<u16> = args
+            .iter()
+            .filter_map(|op| match op {
+                Operand::Register(reg) if reg.kind == Kind::Ref => Some(reg.index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refs, vec![5, 6]);
+        assert!(matches!(args.last(), Some(Operand::TLabel(_))));
     }
 
     #[test]
