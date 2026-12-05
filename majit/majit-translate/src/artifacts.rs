@@ -99,7 +99,8 @@ impl EmbeddedArtifacts {
 /// plus how many jitcodes the walk entered.
 ///
 /// A residual-call opcode at a `startpoints` pc reads `code[pc + 1]` as the
-/// funcptr register. The register is a constant when it is `>= num_regs_i`,
+/// funcptr register; a conditional call reads `code[pc + 2]` after its
+/// condition/value register. The register is a constant when it is `>= num_regs_i`,
 /// and the constant is `constants_i[reg - num_regs_i]`. It is recorded when
 /// [`crate::call::is_symbolic_fnaddr`] is true. An inline-call opcode reads
 /// `u16::from_le_bytes(code[pc + 1..pc + 3])` as a descr index and continues
@@ -156,8 +157,20 @@ fn reachable_symbolic_residuals_from(
             let Some(&opcode) = body.code.get(pc) else {
                 continue;
             };
-            if is_residual_call_opcode(opcode) {
-                let Some(&funcptr_reg) = body.code.get(pc + 1) else {
+            let funcptr_offset = if is_residual_call_opcode(opcode) {
+                Some(1)
+            } else if matches!(
+                opcode,
+                crate::insns::BC_CONDITIONAL_CALL_IR_V
+                    | crate::insns::BC_CONDITIONAL_CALL_VALUE_IR_I
+                    | crate::insns::BC_CONDITIONAL_CALL_VALUE_IR_R
+            ) {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(offset) = funcptr_offset {
+                let Some(&funcptr_reg) = body.code.get(pc + offset) else {
                     continue;
                 };
                 let funcptr_reg = funcptr_reg as usize;
@@ -311,6 +324,29 @@ mod tests {
             ..Default::default()
         });
         jitcode
+    }
+
+    #[test]
+    fn reachable_symbolic_residual_table_includes_conditional_calls() {
+        for opcode in [
+            crate::insns::BC_CONDITIONAL_CALL_IR_V,
+            crate::insns::BC_CONDITIONAL_CALL_VALUE_IR_I,
+            crate::insns::BC_CONDITIONAL_CALL_VALUE_IR_R,
+        ] {
+            // cond/value is register 0, funcptr is constant register 1.
+            let target = symbolic(7);
+            let code = assembled(
+                "conditional",
+                0,
+                1,
+                vec![opcode, 0, 1],
+                vec![target],
+                vec![0],
+            );
+            let table = reachable_symbolic_residual_table(&[code], &[]);
+            assert_eq!(table.values, [target]);
+            assert_eq!(table.visited, [1]);
+        }
     }
 
     /// A diamond plus a cycle, a non-constant funcptr, a real address, a

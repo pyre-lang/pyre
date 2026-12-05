@@ -3816,9 +3816,9 @@ fn block_rewind_open_depth(
     }
     match body.body().get(bb).and_then(|b| b.term_ref(llbc).ok()) {
         Some(TermKind::Drop { place, .. }) => {
-            place_local(place).and_then(|l| special_open_guard(specials, l).map(|(d, _)| d))
+            place_local(&place).and_then(|l| special_open_guard(specials, l).map(|(d, _)| d))
         }
-        Some(TermKind::Call { call, .. }) => mem_drop_guard_depth(call, llbc, specials),
+        Some(TermKind::Call { call, .. }) => mem_drop_guard_depth(&call, llbc, specials),
         _ => None,
     }
 }

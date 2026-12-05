@@ -99,23 +99,33 @@ pub unsafe extern "C" fn PyByteArray_Size(object: *mut CPyObject) -> isize {
 
 /// `bytearrayobject.py PyByteArray_AsString` — the payload, writable.
 ///
-/// The array carries a terminating NUL one past the length, which is what lets
-/// an extension hand it to anything reading a C string. It lives in the
-/// backing allocation's spare capacity rather than in the payload, so the
-/// length Python sees does not count it; any later write through the object can
-/// overwrite it, which is the same moment the pointer stops being current.
+/// `reserve(1)` first makes room for a terminating NUL one past the length,
+/// which may replace the `BytesBlock`. `w_bytearray_raw_address` then installs
+/// a nonmoving block so the returned `char *` stays valid across a collection
+/// that does not resize the object. The NUL lives in spare capacity rather
+/// than in the payload, so the length Python sees does not count it; any
+/// later write through the object can overwrite it, which is the same
+/// moment the pointer stops being current.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyByteArray_AsString(object: *mut CPyObject) -> *mut c_char {
     let Some(value) = bytearray_argument(object, "PyByteArray_AsString") else {
         return std::ptr::null_mut();
     };
     unsafe {
-        let data = pyre_object::bytearrayobject::w_bytearray_vec_mut(value);
-        // Room for the terminator, which may move the allocation -- so it is
-        // taken before the pointer this answers with is read.
-        data.reserve(1);
-        let pointer = data.as_mut_ptr();
-        *pointer.add(data.len()) = 0;
+        let (len, value) = {
+            let mut data = pyre_object::bytearrayobject::w_bytearray_vec_mut(value);
+            // Room for the terminator, which may replace the block -- so it is
+            // taken before the pointer this answers with is read.
+            data.reserve(1);
+            (data.len(), data.obj())
+        };
+        let addr = pyre_object::bytearrayobject::w_bytearray_raw_address(value);
+        if addr == 0 {
+            super::pyerrors::set_pending_error(crate::PyError::memory_error(""));
+            return std::ptr::null_mut();
+        }
+        let pointer = addr as *mut u8;
+        *pointer.add(len) = 0;
         pointer as *mut c_char
     }
 }
@@ -141,8 +151,9 @@ pub unsafe extern "C" fn PyByteArray_Resize(object: *mut CPyObject, length: isiz
     }
     unsafe {
         let old = pyre_object::bytearrayobject::w_bytearray_len(value);
-        pyre_object::bytearrayobject::w_bytearray_vec_mut(value).resize(length as usize, 0);
-        pyre_object::bytearrayobject::w_bytearray_sync_alloc(value, old);
+        let mut vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(value);
+        vec.resize(length as usize, 0);
+        pyre_object::bytearrayobject::w_bytearray_sync_alloc(vec.obj(), old);
     }
     0
 }

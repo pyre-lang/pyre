@@ -381,12 +381,13 @@ impl<'a> Lowering<'a> {
         // concrete instantiation (`Option<usize>`, `Option<*mut PyObject>`),
         // which is the ClassDef the producer and the match must share
         // (`bookkeeper.py` `getuniqueclassdef(cls)`).
-        let fd_output = match &call.func {
-            CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
-                .and_then(|id| self.llbc.fn_by_id(id))
-                .map(|fd| clone_tyref(&fd.signature.output)),
+        let callee_fd = match &call.func {
+            CallFunc::Regular(reg) => {
+                regular_call_fun_decl_id(&reg.kind).and_then(|id| self.llbc.fn_by_id(id))
+            }
             _ => None,
         };
+        let fd_output = callee_fd.map(|fd| clone_tyref(&fd.signature.output));
         let dest_class_ty: &TyRef = match &fd_output {
             Some(out)
                 if tyref_enum_instantiation_suffix(
@@ -402,6 +403,10 @@ impl<'a> Lowering<'a> {
             }
             _ => &call.dest.ty,
         };
+        // `AbstractStringRepr.ll_str` identity: a `-> String` callee whose
+        // body is `to_string` of an already-STR value yields `Ptr(STR)`.
+        let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
+            && callee_fd.is_some_and(|fd| fun_decl_string_return_is_ll_str_identity(self.llbc, fd));
         let result_ty = if is_unit_type(&call.dest.ty, self.llbc) {
             ValueType::Void
         } else if callee_is_std_alloc_raw {
@@ -420,6 +425,8 @@ impl<'a> Lowering<'a> {
             && let Some(raw) = raw_scalar_address_value_type(&call.dest.ty, self.llbc)
         {
             raw
+        } else if string_return_is_ll_str {
+            ValueType::Str
         } else {
             self.value_type_of(dest_class_ty)
         };
@@ -1229,6 +1236,13 @@ impl<'a> Lowering<'a> {
                     && !from_bytes_identity
                     && !regular_call_is_slice_to_vec(&reg, self.llbc) =>
             {
+                self.fill_header_view_pairs(
+                    mir_bb,
+                    &reg,
+                    &mut args,
+                    &mut pair_lens,
+                    &arg_operands,
+                )?;
                 // A pair slice's `.len()` / `.is_empty()` is its length
                 // word (`Rvalue::Len`). A string-byte-view window planted
                 // that word as `ll_strlen`; an object-list view keeps
@@ -2612,6 +2626,26 @@ impl<'a> Lowering<'a> {
                         first_arg_ty.as_ref(),
                         &call.dest.ty,
                     ) {
+                        // A later window / pair `from_raw_parts` must keep
+                        // chars as a displaced ptr (`length_relaxed` is not
+                        // `ll_strlen`). Aliasing the add dest to the header
+                        // would make that dest `(header, live_len)` and
+                        // would drop the peel `ptr_add_chars_offset_header`
+                        // needs. Bind CCHARP (`direct_arrayitems` of
+                        // `STR.chars`), not `r_uint`.
+                        if self.add_dest_feeds_window_from_raw_parts(dest_local) {
+                            let chars = self.chars_ptr_of_header(
+                                mir_bb,
+                                args[0].clone(),
+                                lowlevel_string_chars_byte_offset(),
+                            );
+                            let ptr = emit_cast_int_to_ccharp(&mut self.graph, bb_id, chars);
+                            self.local_var[dest_local] = Some(LocalValue::One(ptr));
+                            let target_bb = self.block_id[target];
+                            let link_args = self.edge_args(mir_bb, target)?;
+                            self.graph.set_goto(bb_id, target_bb, link_args);
+                            return Ok(());
+                        }
                         self.alias_dest_to_arg0(dest_local, args[0].clone(), true);
                         let target_bb = self.block_id[target];
                         let link_args = self.edge_args(mir_bb, target)?;
@@ -4771,7 +4805,7 @@ impl<'a> Lowering<'a> {
                 // list's logical length may be below capacity).
                 if args.len() == 2
                     && let Some(block) =
-                        self.bytes_block_header_from_raw_parts(bb_id, &reg, &args[0])
+                        self.bytes_block_header_from_raw_parts(bb_id, &reg, &args[0], &args[1])
                 {
                     self.alias_dest_to_arg0(dest_local, block, true);
                     let target_bb = self.block_id[target];
@@ -7661,6 +7695,13 @@ impl<'a> Lowering<'a> {
                         {
                             self.keep_dyn_call_receiver(mir_bb, &mut args);
                         }
+                        self.fill_header_view_pairs(
+                            mir_bb,
+                            &reg,
+                            &mut args,
+                            &mut pair_lens,
+                            &arg_operands,
+                        )?;
                         if !pair_lens.is_empty() {
                             let name = regular_call_name_path(&reg, self.llbc).unwrap_or_default();
                             self.pair_callee_decl(
@@ -10291,6 +10332,15 @@ impl<'a> Lowering<'a> {
             && crate::front::mir::type_spelling_is_typed_items_block(root)
         {
             *result_ty = ValueType::Ref(Some(root.clone()));
+        }
+        // Identity `-> String` dest typing already set `ValueType::Str`
+        // (`fun_decl_string_return_is_ll_str_identity`). Dual-gate may
+        // wipe the STRPTR cell; stamp it from that same FunDecl fact.
+        if let OpKind::Call { result_ty, .. } = &op_kind
+            && matches!(result_ty, ValueType::Str)
+            && tyref_is_rust_heap_string(dest_class_ty, self.llbc)
+        {
+            stamp_as_rstr_str(&result_var);
         }
         self.note_rust_heap_string_attr_call(
             &op_kind,

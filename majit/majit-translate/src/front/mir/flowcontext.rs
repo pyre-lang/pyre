@@ -4994,6 +4994,10 @@ impl<'a> Lowering<'a> {
                     .locals
                     .first()
                     .is_some_and(|local| tyref_is_mut_u8_slice(&local.ty, self.llbc))
+                    // An SSA-proven STR chars view has the explicit pair-return
+                    // ABI (`pair_len_shadows` / `ret_len_slot_index`), including
+                    // mutable views (`lltype.py direct_arrayitems`).
+                    && self.ret_len_slot_local.is_none()
                 {
                     let ret = self.one_word_of_mut_u8_pair(mir_bb, 0)?;
                     self.graph.set_return(bb_id, Some(ret));

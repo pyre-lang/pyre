@@ -77,6 +77,30 @@ static PyObject *ba_write_through(PyObject *s, PyObject *o)
     Py_RETURN_NONE;
 }
 
+/* The address AsString answers with, kept as an integer so a later
+   collection can be shown not to move it. */
+static PyObject *ba_as_string_addr(PyObject *s, PyObject *o)
+{
+    (void)s;
+    char *data = PyByteArray_AsString(o);
+    if (data == NULL) return failed("asstring-failed");
+    return PyLong_FromVoidPtr(data);
+}
+
+/* Read `n` bytes through an AsString pointer the caller kept. */
+static PyObject *ba_read_at(PyObject *s, PyObject *args)
+{
+    (void)s;
+    PyObject *addr_obj;
+    Py_ssize_t n;
+    void *p;
+    if (!PyArg_ParseTuple(args, "On", &addr_obj, &n)) return NULL;
+    if (n < 0) return failed("negative");
+    p = PyLong_AsVoidPtr(addr_obj);
+    if (p == NULL && PyErr_Occurred()) return NULL;
+    return PyBytes_FromStringAndSize((const char *)p, n);
+}
+
 static PyObject *ba_resize(PyObject *s, PyObject *args)
 {
     (void)s;
@@ -352,9 +376,11 @@ static PyMethodDef methods[] = {
     M("ba_size", ba_size), M("ba_from_null", ba_from_null),
     M("ba_from_object", ba_from_object), M("ba_as_string", ba_as_string),
     M("ba_write_through", ba_write_through),
+    M("ba_as_string_addr", ba_as_string_addr),
     {"ba_from_string_and_size", ba_from_string_and_size, METH_VARARGS, NULL},
     {"ba_concat", ba_concat, METH_VARARGS, NULL},
     {"ba_resize", ba_resize, METH_VARARGS, NULL},
+    {"ba_read_at", ba_read_at, METH_VARARGS, NULL},
 
     M("cx_check", cx_check), M("cx_check_exact", cx_check_exact),
     M("cx_round_trip", cx_round_trip), M("cx_parts", cx_parts),

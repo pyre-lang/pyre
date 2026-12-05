@@ -866,7 +866,9 @@ fn walker_specialize_traceback_walk_field<Sym: WalkSym>(
         // continuation for a non-null link never gets a bridge.
         // Stamped ahead of the guard because `stamp_guard_value_concrete` only
         // does it for a GUARD_VALUE, and the snapshot the guard captures reads
-        // the slot's concrete.
+        // the slot's concrete. `generate_guard` sets `after_residual_call`
+        // only for GUARD_EXCEPTION / NO_EXCEPTION / NOT_FORCED / ALWAYS_FAILS;
+        // GUARD_ISNULL is not in that set.
         ctx.trace_ctx
             .set_opref_concrete(raw_value, majit_ir::Value::Ref(majit_ir::GcRef(0)));
         walker_guard_stamped_isnull(ctx, op_pc, raw_value)?;
@@ -7059,8 +7061,8 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
         (sid, index)
     };
 
-    // Walk `getitem_list`. A missing body or an unfinished walk
-    // leaves the generic residual. A helper `SubRaise` is the CALL
+    // Walk `getitem_list`. A missing body or an unfinished walk leaves
+    // the generic residual. A helper `SubRaise` is the CALL
     // outcome (`pyjitpl.py` `MetaInterp.finishframe_exception`).
     match try_walker_orthodox_list_getitem(
         ctx, op_pc, list_op, key_op, list_obj, key_obj, sid, index,
@@ -7700,6 +7702,14 @@ const INT_INVERT_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "INT-INVERT-SUBWALK",
 };
 
+/// [`pos`] past its `__pos__` override probe. Exact int is identity
+/// (`_self_unaryop('pos')` / `W_IntObject.int`); bool stays on the
+/// rewrapping arm.
+const POS_INNER_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::objspace::descroperation::pos_inner",
+    decline_tag: "POS-INNER-SUBWALK",
+};
+
 pub(crate) fn binary_value_from_tag_jitcode()
 -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
     crate::jitcode_runtime::pathed_runtime_jitcode_cached(BINARY_OP_DESCENT.path)
@@ -7853,6 +7863,58 @@ pub(crate) fn helper_reached_funccall_body(
     } else {
         None
     }
+}
+
+fn jitcode_body_is_path(sub_body: &super::SubJitCodeBody, path: &str) -> bool {
+    crate::jitcode_runtime::pathed_jitcode_cached(path)
+        .is_some_and(|jc| std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr()))
+}
+
+pub(crate) fn jitcode_name_is_unary_invert(name: &str) -> bool {
+    name == "invert" || name.ends_with("::invert") || name.ends_with("::invert_inner")
+}
+
+/// Portal `inline_call` of `invert` lives in the per-fn descr pool.
+/// `get_jitcode_ref_by_index` of that slot names an unrelated
+/// `ALL_JITCODES` entry (`RawDescrPool::inline_callee_name`).
+pub(crate) fn jitcode_is_unary_invert(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    if pool
+        .inline_callee_name(sub_index)
+        .is_some_and(jitcode_name_is_unary_invert)
+    {
+        return true;
+    }
+    jitcode_body_is_path(
+        sub_body,
+        "pyre_interpreter::objspace::descroperation::invert",
+    ) || jitcode_body_is_path(
+        sub_body,
+        "pyre_interpreter::objspace::descroperation::invert_inner",
+    ) || jitcode_body_is_path(sub_body, INT_INVERT_DESCENT.path)
+}
+
+pub(crate) fn jitcode_name_is_unary_pos(name: &str) -> bool {
+    name == "pos" || name.ends_with("::pos") || name.ends_with("::pos_inner")
+}
+
+/// Same per-fn slot vs `ALL_JITCODES` join as [`jitcode_is_unary_invert`].
+pub(crate) fn jitcode_is_unary_pos(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    if pool
+        .inline_callee_name(sub_index)
+        .is_some_and(jitcode_name_is_unary_pos)
+    {
+        return true;
+    }
+    jitcode_body_is_path(sub_body, "pyre_interpreter::objspace::descroperation::pos")
+        || jitcode_body_is_path(sub_body, POS_INNER_DESCENT.path)
 }
 
 /// Tag for a declined helper walk that is `binary_value_from_tag` or a
@@ -8208,21 +8270,44 @@ pub(crate) fn try_walker_orthodox_unary_invert<Sym: WalkSym>(
     )
 }
 
-/// Exact builtin `float`/`int` `UNARY_POSITIVE` stay residual.
-/// `descr_pos` → `descr_float` returns `self` for an exact float;
-/// `_self_unaryop('pos')` returns `self` for exact int. Walking
-/// `_float_pos` would allocate a fresh box.
+/// Exact builtin `int` `UNARY_POSITIVE`: walk `pos_inner`. Bool stays
+/// on the rewrapping arm (`+True` is a plain int). The override probe on
+/// `pos` is `dont_look_inside`; entering `pos_inner` after the exact-int
+/// proof records the identity arm.
 pub(crate) fn try_walker_orthodox_unary_pos<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    _op_pc: usize,
+    op_pc: usize,
     r_args: &[OpRef],
-    _dst: usize,
+    dst: usize,
     dst_bank: char,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
     if !ctx.is_authoritative_executor || r_args.len() != 1 || dst_bank != 'r' {
         return Ok(None);
     }
-    Ok(None)
+    let Some(obj) = walker_concrete_ref_object(ctx, r_args[0]) else {
+        return Ok(None);
+    };
+    let admitted = unsafe {
+        pyre_object::is_exact_builtin_instance(obj)
+            && pyre_object::is_int(obj)
+            && !pyre_object::is_bool(obj)
+    };
+    if !admitted {
+        return Ok(None);
+    }
+    let type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
+    let _xa = walker_unbox_int(ctx, op_pc, r_args[0], type_addr)?;
+    walker_guard_exact_w_class(ctx, op_pc, r_args[0], walker_numeric_builtin_class(obj))?;
+    try_walker_orthodox_descent(
+        ctx,
+        op_pc,
+        &[],
+        &[(r_args[0], obj)],
+        &[],
+        dst,
+        dst_bank,
+        &POS_INNER_DESCENT,
+    )
 }
 
 fn orthodox_helper_sub_body<Sym: WalkSym>(
@@ -8235,7 +8320,7 @@ fn orthodox_helper_sub_body<Sym: WalkSym>(
 fn orthodox_list_getitem_body_and_sym<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<(SubJitCodeBody, *const Sym)> {
-    let jc_arc = crate::jitcode_runtime::list_getitem_jitcode()?;
+    let jc_arc = crate::jitcode_runtime::getitem_list_jitcode()?;
     let sub_body = orthodox_helper_sub_body(ctx, jc_arc.index())?;
     let sym_ptr = ctx.fbw_mode.snapshot_sym;
     if sym_ptr.is_null() {
@@ -8247,7 +8332,17 @@ fn orthodox_list_getitem_body_and_sym<Sym: WalkSym>(
     Some((sub_body, sym_ptr))
 }
 
-/// Descend `getitem_list` the way `getitem_str` descends its descr_getitem.
+/// Descend `baseobjspace::getitem_list` (`descr_getitem` after index
+/// coercion) the way str-getitem descends `getitem_str`.
+///
+/// A BINARY_OP walk that skipped this frame and entered
+/// `w_list_getitem_inner` directly left the resume chain without the
+/// `match` that maps `None` to IndexError (`pyjitpl.py
+/// capture_resumedata`, `resume.py rebuild_from_resumedata`: every
+/// inlined call is a framestack frame). The inner is reached from this
+/// body's look-inside call, so a helper-innermost guard still rebuilds
+/// this section.
+///
 /// Returns `Ok(None)` when the body is missing or the walk does not finish.
 /// A helper `SubRaise` is the CALL outcome (`pyjitpl.py`
 /// `MetaInterp.finishframe_exception`); the recorded body is kept.
@@ -11364,7 +11459,8 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
         return Ok(None);
     }
     let sym = unsafe { &*sym_ptr };
-    // Next item is the call dest.
+    // `descr_next` returns the yielded item, so the helper return is the
+    // FOR_ITER dest (`finish_inline_callee_return` / `HelperReturn::CallResult`).
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
         return Ok(None);
@@ -15126,6 +15222,33 @@ fn walker_guard_fold_class<Sym: WalkSym>(
     Ok(())
 }
 
+/// `GuardClass` for a range-iterator FOR_ITER. Always records on a
+/// non-constant box.
+///
+/// `SubWalkDriver` cuts the specialize preamble and restores a heap-cache
+/// snapshot taken at helper suspend (`snapshot_residual_heap_before_suspend`),
+/// after this fold already ran `class_now_known`. The frame-loaded iterator
+/// predates the CALL, so `drop_dead_frontend_ops` leaves that flag and a
+/// replay through [`walker_guard_fold_class`] would skip. PyPy's
+/// `opimpl_guard_class` after `getarrayitem_gc_r` of the generator valuestack
+/// keeps `GUARD_CLASS` (`W_IntRangeOneArgIterator.next` has no JIT hint).
+/// `optimize_GUARD_CLASS` still drops a later same-box `NewWithVtable`.
+fn walker_guard_range_iter_class<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pc: usize,
+    obj: OpRef,
+    type_addr: i64,
+) -> Result<(), DispatchError> {
+    if !obj.is_constant() {
+        let type_const = ctx.trace_ctx.const_int(type_addr);
+        ctx.trace_ctx
+            .record_guard(OpCode::GuardClass, &[obj, type_const]);
+        walker_capture_snapshot_for_last_guard(ctx, pc)?;
+    }
+    ctx.trace_ctx.heap_cache_mut().class_now_known(obj);
+    Ok(())
+}
+
 /// Unstamped `GuardClass` plus GETFIELD `w_class` + `GuardValue`.
 /// `is_plain_int1` / `is_plain_float_strict` read `value.w_class`.
 fn walker_guard_fold_value_w_class<Sym: WalkSym>(
@@ -17305,6 +17428,11 @@ pub(crate) fn orthodox_helper_nested_entry<Sym: WalkSym>(
     op_pc: usize,
     ret: HelperReturn,
 ) -> Result<HelperEntry, InlineCallerFrameDecline> {
+    // Nested `gettrace` under `call_trace` keeps CalleePrologue
+    // (`HelperReturn::nested_entry_return`). Hardcoding `ret` as CallResult
+    // (`run_codewriter_helper_inline_call_body`) overwrote the parent walk
+    // so capture numbered the nested helper at `frame.pc` after `-live-`.
+    let ret = ctx.fbw_mode.helper_return.nested_entry_return(ret);
     let nested = ctx.fbw_mode.inline_subwalk;
     let level = helper_subwalk_level(ctx, op_pc, ret)?;
     debug_assert!(
@@ -17573,6 +17701,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ctx.fbw_mode.inline_subwalk = true;
     ctx.fbw_mode.subwalk_floor = Some(walk_start);
     ctx.fbw_mode.helper_return = nested_entry.ret;
+    // `MIFrame.jitcode` (`pyjitpl.py setup_call`). Capture encodes the
+    // helper section from this index (`capture_resumedata`).
+    if ctx.fbw_mode.transparent_helper_jitcode_index.is_none() {
+        ctx.fbw_mode.transparent_helper_jitcode_index =
+            crate::jitcode_runtime::jitcode_index_for_loaded_code_ptr(sub_body.code.as_ptr());
+    }
     let helper_frame = enter_helper_level(ctx, nested_entry.level);
     let walk_result = run_sub_jitcode_walk(
         ctx,
@@ -17600,7 +17734,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     // kills the enclosing portal/bridge walk; the fold contract
     // (`try_walker_orthodox_list_append` / `_opcode`) is to residualize
     // the helper instead, matching `inline_call.rs` rolling a declined
-    // descent back to the ordinary residual.
+    // descent back to the ordinary residual. `DeclinedResidualCall` is the
+    // same wall: an unexecuted residual (`do_residual_call` refused) that
+    // `history.cut` must roll back to the helper CALL.
+    // `JitMergePointGreenKeyUnresolved` is a nested jitdriver merge point
+    // (`generator.py` `generatorentry_driver` / `should_not_inline`):
+    // residualize this helper rather than abort the enclosing portal.
     //
     // `perform_call` does not refuse a null ref argument. A
     // `MayForceNullRefArgUnsupported` from an empty extra-args array interned
@@ -17622,7 +17761,11 @@ pub(crate) fn orthodox_helper_subwalk_result(
     walk_result: Result<DispatchOutcome, DispatchError>,
 ) -> Result<DispatchOutcome, DispatchError> {
     match walk_result {
-        Err(DispatchError::AbortMarkerReached { pc }) => {
+        Err(DispatchError::AbortMarkerReached { pc })
+        | Err(DispatchError::GuardResumeCoordinateUnavailable { pc })
+        | Err(DispatchError::RegisterReadUnbound { pc, .. })
+        | Err(DispatchError::DeclinedResidualCall { pc })
+        | Err(DispatchError::JitMergePointGreenKeyUnresolved { pc }) => {
             Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
         }
         other => other,
@@ -17653,6 +17796,7 @@ pub(crate) fn run_codewriter_helper_inline_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     sub_body: &SubJitCodeBody,
+    helper_jitcode_index: usize,
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
     ref_args: &[OpRef],
@@ -17663,6 +17807,7 @@ pub(crate) fn run_codewriter_helper_inline_call<Sym: WalkSym>(
         ctx,
         op_pc,
         sub_body,
+        helper_jitcode_index,
         None,
         int_args,
         int_arg_concretes,
@@ -17685,6 +17830,7 @@ pub(crate) fn run_codewriter_helper_inline_call_under_parent<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     sub_body: &SubJitCodeBody,
+    helper_jitcode_index: usize,
     extra_parent: InlineParentFrame,
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
@@ -17696,6 +17842,7 @@ pub(crate) fn run_codewriter_helper_inline_call_under_parent<Sym: WalkSym>(
         ctx,
         op_pc,
         sub_body,
+        helper_jitcode_index,
         Some(extra_parent),
         int_args,
         int_arg_concretes,
@@ -17710,6 +17857,7 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     sub_body: &SubJitCodeBody,
+    helper_jitcode_index: usize,
     extra_parent: Option<InlineParentFrame>,
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
@@ -17736,10 +17884,8 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
     // `helper_subwalk_level` therefore numbers the caller at the CALL;
     // install the callee index only after that pause, matching
     // `walk_translated_builtin_wrapper`.
-    let saved_th_index = ctx.fbw_mode.transparent_helper_jitcode_index;
-    if let Some(index) = residual_call::helper_index_for_sub_body(sub_body) {
-        ctx.fbw_mode.transparent_helper_jitcode_index = Some(index);
-    }
+    let saved_helper = ctx.fbw_mode.transparent_helper_jitcode_index;
+    ctx.fbw_mode.transparent_helper_jitcode_index = Some(helper_jitcode_index);
     let result = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -17751,10 +17897,9 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
         ref_args,
         ref_arg_concretes,
         float_args,
-    )
-    .map(|(outcome, _)| outcome);
-    ctx.fbw_mode.transparent_helper_jitcode_index = saved_th_index;
-    result
+    );
+    ctx.fbw_mode.transparent_helper_jitcode_index = saved_helper;
+    result.map(|(outcome, _)| outcome)
 }
 
 /// Re-read a ref the collector may have moved.
@@ -20870,7 +21015,10 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         return Ok(None);
     };
     let sym = unsafe { &*sym_ptr };
-    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
+    // `descr_next` returns the yielded item, so the helper return
+    // is the FOR_ITER dest (`HelperReturn::CallResult`).
+    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
+    else {
         return Ok(None);
     };
     if take_operator_residual_decline::<Sym>(op_pc) {
@@ -20887,7 +21035,7 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
     let type_addr = shape.type_addr();
     // The guard appends to `opencoder.py Trace._ops` and can minor-collect.
     let iter_pin = residual_call::owner_root_if_gc(iter_obj as usize);
-    walker_guard_fold_class(ctx, op_pc, iter_op, type_addr)?;
+    walker_guard_range_iter_class(ctx, op_pc, iter_op, type_addr)?;
     let iter_obj = pinned_obj(&iter_pin, iter_obj);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let journal_mark = fbw_effect_journal_mark();
@@ -21025,9 +21173,11 @@ pub(crate) fn try_walker_specialize_for_iter_next<Sym: WalkSym>(
         .unwrap_or_else(|| InflightForiterBody::Py(ctx.entry_py_pc() as usize + 1));
     fbw_foriter_inflight_mark_attempt(InflightForiterOwner::current(ctx.session), body);
 
-    // guard_class W_IntRangeIterator, unless the operand is already known.
+    // guard_class W_IntRangeIterator. Always recorded: the three range-iter
+    // layouts share the Python type name `range_iterator`, so a compiled
+    // loop must re-check `ob_type` after a generator-frame reload.
     let range_iter_type_addr = &pyre_object::functional::RANGE_ITER_TYPE as *const _ as i64;
-    walker_guard_fold_class(ctx, op_pc, iter_op, range_iter_type_addr)?;
+    walker_guard_range_iter_class(ctx, op_pc, iter_op, range_iter_type_addr)?;
 
     if !concrete_continues {
         // Exhausted arrival: the walker concretely reached remaining==0 (a nested

@@ -3934,6 +3934,20 @@ impl AssemblerEncode for Assembler {
                 }
                 let opname = op_kind_to_opname_with_kinds(other, &operand_kinds);
                 let key = format!("{opname}/{argcodes}");
+                // `blackhole.py` integer ops are `@arguments("i", "i")`.
+                // Mixed ref/int `int_add` is a kind-flow bug
+                // (`rewrite_op_getsubstruct` / `history.getkind`).
+                if matches!(
+                    key.as_str(),
+                    "int_add/ri>i" | "int_add/ir>i" | "int_add/rr>i"
+                ) {
+                    panic!(
+                        "mixed-kind {key} in graph {:?} op={:?} — fix at \
+                         jtransform (`rewrite_op_getsubstruct` raw int_add, \
+                         GC raise), not a blackhole handler",
+                        self.current_graph_name, self.current_flatop_debug
+                    );
+                }
                 let opnum = self.get_opnum(&key);
                 state.code[startposition] = opnum;
             }

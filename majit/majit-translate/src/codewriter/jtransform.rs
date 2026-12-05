@@ -5994,8 +5994,8 @@ impl<'a> Transformer<'a> {
     /// the call to the declared void so the residual_call emits a `_v`
     /// opname with no result slot.  Emitting the `Ref` slot would hand GC a
     /// register holding the void call's garbage.  The declared-void shell
-    /// case, a declared int-bank `RESULT` under a frontend `Ref` token, and
-    /// a declared raw `Ptr` (`history.py` `getkind` `'int'`) /
+    /// case, a declared int-bank or float `RESULT` under a frontend `Ref`
+    /// token, and a declared raw `Ptr` (`history.py` `getkind` `'int'`) /
     /// `llmemory.GCREF` whose frontend dest disagrees are rewritten; other
     /// calls keep `result_ty`.
     ///
@@ -6013,6 +6013,8 @@ impl<'a> Transformer<'a> {
         let resolved_kind = self.resolve_call_result(op_result, result_ty).kind;
         if declared == Some(majit_ir::value::Type::Void) && resolved_kind == 'r' {
             ValueType::Void
+        } else if declared == Some(majit_ir::value::Type::Float) && resolved_kind == 'r' {
+            ValueType::Float
         } else if matches!(result_ty, ValueType::Ref(_))
             && declared == Some(majit_ir::value::Type::Int)
         {
@@ -7833,6 +7835,32 @@ impl<'a> Transformer<'a> {
             {
                 self.abort_unwired_ref_result(op.result.clone())
             }
+            // `jtransform.py rewrite_op_getsubstruct` is `int_add(ptr, ofs)`
+            // only for `gckind=raw`; a GC STRUCT raises.
+            // `rewrite_op_cast_ptr_to_adr` raises for GC. Mixed `add` of a
+            // Ref and an Int is that raise. A Signed word that is also a
+            // GC field base is the same raise: `try_alloc_bytes_block`
+            // aliases `s.chars` to the STR header then adds the length,
+            // and `promote_gc_field_bases` restamps that malloc result
+            // as GcRef, which would assemble `int_add/ri>i`.
+            // Unknown leftover-raw reports `'r'` (`get_value_kind_var`);
+            // do not stamp it Signed here — leftover-raw must already
+            // be int-kind (`history.getkind` of a raw Ptr).
+            OpKind::BinOp {
+                op: binop_name,
+                lhs,
+                rhs,
+                ..
+            } if matches!(binop_name.as_str(), "add" | "int_add")
+                && (self.var_is_gc_getsubstruct_base(graph, lhs)
+                    || self.var_is_gc_getsubstruct_base(graph, rhs)
+                    || (self.get_value_kind_var(lhs) == 'r'
+                        && self.get_value_kind_var(rhs) == 'i')
+                    || (self.get_value_kind_var(lhs) == 'i'
+                        && self.get_value_kind_var(rhs) == 'r')) =>
+            {
+                self.abort_raw_addr(op.result.clone())
+            }
             OpKind::UnaryOp {
                 op: unop_name,
                 operand,
@@ -8644,6 +8672,51 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    /// `std::alloc::alloc_zeroed(layout)`: `getfield` of `layout.size`
+    /// (`__pos_0` of the GC Layout aggregate) and residualize
+    /// `ll_raw_malloc_fixedsize_zero`. `raw_malloc` never returns null.
+    fn rewrite_alloc_zeroed_from_layout(
+        &mut self,
+        op: &SpaceOperation,
+        layout: &crate::flowspace::model::Variable,
+        graph_name: &str,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        if self.callcontrol.is_none() {
+            return RewriteResult::Keep;
+        }
+        let owner = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|seen| match &seen.kind {
+                OpKind::FieldWrite { base, field, .. } | OpKind::FieldRead { base, field, .. }
+                    if base == layout =>
+                {
+                    field.owner_root.clone()
+                }
+                _ => None,
+            });
+        let size =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        let mut ops = vec![SpaceOperation {
+            result: Some(size.clone()),
+            kind: OpKind::FieldRead {
+                base: layout.clone(),
+                field: FieldDescriptor::new("__pos_0", owner),
+                ty: ValueType::Unsigned,
+                pure: true,
+            },
+        }];
+        match self.rewrite_ll_raw_malloc_call(op, graph_name, graph, size, true, false, true) {
+            RewriteResult::Replace(call_ops) => {
+                ops.extend(call_ops);
+                RewriteResult::Replace(ops)
+            }
+            other => other,
+        }
+    }
+
     fn rewrite_op_raw_malloc(
         &mut self,
         op: &SpaceOperation,
@@ -9244,6 +9317,53 @@ impl<'a> Transformer<'a> {
             result: op.result,
             kind,
         }])
+    }
+
+    /// `jtransform.py rewrite_op_getsubstruct` raises unless `gckind=raw`;
+    /// `rewrite_op_cast_ptr_to_adr` raises for GC. Bind the result on the
+    /// abort so later SSA uses stay defined.
+    fn abort_raw_addr(&self, result: Option<crate::flowspace::model::Variable>) -> RewriteResult {
+        RewriteResult::Replace(vec![SpaceOperation {
+            result,
+            kind: OpKind::Abort {
+                kind: crate::model::UnknownKind::UnsupportedExpr {
+                    variant: crate::model::UnsupportedExprKind::RawAddr,
+                },
+            },
+        }])
+    }
+
+    /// A GC STRUCT used as `getsubstruct` / `direct_ptradd` / interior
+    /// `int_add`. `concretetype` GcRef is the live gckind; a Signed cell
+    /// that is also a GC field base is the same STRUCT after a leftover
+    /// `as *mut u8` stamp (`promote_gc_field_bases` restamps it).
+    fn var_is_gc_getsubstruct_base(
+        &self,
+        graph: &FunctionGraph,
+        var: &crate::flowspace::model::Variable,
+    ) -> bool {
+        let var = resolve_alias(var, &self.aliases);
+        if FunctionGraph::concretetype_of(&var)
+            == crate::codewriter::type_state::ConcreteType::GcRef
+        {
+            return true;
+        }
+        let id = var.id();
+        let cc = self.callcontrol.as_deref();
+        for block in &graph.blocks {
+            for op in &block.operations {
+                let (base, field) = match &op.kind {
+                    OpKind::FieldRead { base, field, .. }
+                    | OpKind::FieldWrite { base, field, .. } => (base, field),
+                    _ => continue,
+                };
+                let base = resolve_alias(base, &self.aliases);
+                if base.id() == id && crate::codewriter::type_state::field_owner_is_gc(field, cc) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Abort a leftover kind-`'r'` `str` / `add` that has no rstr `ll_str` /
@@ -10172,8 +10292,8 @@ impl<'a> Transformer<'a> {
     }
 
     /// `jtransform.py rewrite_op_getsubstruct`: `int_add(ptr, ofs)`.
-    /// The result stays in the int bank. Offset 0 is `cast_ptr_to_int`
-    /// of a ref base, or the base itself when it is already an int.
+    /// The result stays in the int bank. A GC STRUCT raises; a raw Ptr
+    /// is already int-kind (`history.getkind`). Offset 0 is identity.
     fn rewrite_raw_substruct_address(
         &mut self,
         op: &SpaceOperation,
@@ -10181,26 +10301,27 @@ impl<'a> Transformer<'a> {
         offset: usize,
         graph: &mut FunctionGraph,
     ) -> RewriteResult {
-        let (addr, mut ops) = self.coerce_operand_to_int(graph, base);
+        if self.var_is_gc_getsubstruct_base(graph, base) {
+            return self.abort_raw_addr(op.result.clone());
+        }
+        self.stamp_int_banked_cast_int_to_ptr_result(graph, Some(base.clone()));
+        let addr = resolve_alias(base, &self.aliases);
+        self.stamp_int_banked_cast_int_to_ptr_result(graph, Some(addr.clone()));
         self.stamp_value_kind_from_value_type(graph, op.result.clone(), &ValueType::Int);
         if offset == 0 {
             if let Some(result) = op.result.clone() {
                 self.aliases.insert(result, addr.clone());
             }
-            return if ops.is_empty() {
-                RewriteResult::Identity(addr)
-            } else {
-                RewriteResult::Replace(ops)
-            };
+            return RewriteResult::Identity(addr);
         }
         let shift = self.fresh_synthetic_variable_typed(
             graph,
             crate::codewriter::type_state::ConcreteType::Signed,
         );
-        ops.push(SpaceOperation {
+        let mut ops = vec![SpaceOperation {
             result: Some(shift.clone()),
             kind: OpKind::ConstInt(offset as i64),
-        });
+        }];
         ops.push(SpaceOperation {
             result: op.result.clone(),
             kind: OpKind::BinOp {
@@ -10236,6 +10357,16 @@ impl<'a> Transformer<'a> {
             crate::codewriter::type_state::ConcreteType::GcRef
         ) {
             return RewriteResult::Keep;
+        }
+        // `rewrite_op_direct_ptradd` is `int_add(args[0], v_shift)` of an
+        // already-int raw Ptr (`CCHARP` / `history.getkind`). A GC STRUCT
+        // is `rewrite_op_getsubstruct` / `rewrite_op_cast_ptr_to_adr`
+        // raising. Do not emit `cast_ptr_to_int`: `bhimpl_cast_ptr_to_int`
+        // is tagged-immediate identity. Abort before scaling: a later
+        // `promote_gc_field_bases` restamp of a leftover Signed header
+        // would otherwise assemble `int_add/ri>i`.
+        if self.var_is_gc_getsubstruct_base(graph, ptr) {
+            return self.abort_raw_addr(op.result.clone());
         }
         // `rewrite_op_direct_ptradd` reads `sizeof(args[0].concretetype.TO.OF)`.
         // `push_direct_ptradd` leaves a GC pointer as the operand (so
@@ -10323,19 +10454,17 @@ impl<'a> Transformer<'a> {
                 crate::codewriter::type_state::ConcreteType::Signed,
             );
         }
-        // A GC pointer is ref-kind. `int_add` wants the address integer
-        // (`cast_ptr_to_int`), which is what a raw `Ptr` already is.
-        let (addr, cast_ops) = if self.get_value_kind_var(ptr) == 'r' {
-            self.coerce_operand_to_int(graph, ptr)
-        } else {
-            (ptr.clone(), Vec::new())
-        };
-        ops.extend(cast_ops);
+        // Leftover-raw Unknown reports `'r'` (`get_value_kind_var`);
+        // `history.getkind` of a raw Ptr is `'int'`. Stamp without
+        // `cast_ptr_to_int`.
+        if self.get_value_kind_var(ptr) == 'r' {
+            self.stamp_int_banked_cast_int_to_ptr_result(graph, Some(ptr.clone()));
+        }
         ops.push(SpaceOperation {
             result: op.result.clone(),
             kind: OpKind::BinOp {
                 op: "int_add".to_string(),
-                lhs: addr,
+                lhs: ptr.clone(),
                 rhs: shift_v,
                 result_ty: ValueType::Int,
             },
@@ -11408,10 +11537,10 @@ impl<'a> Transformer<'a> {
         // `jtransform.py rewrite_op_getfield`: a raw STRUCT with
         // `(kind, pure) == ('r', '')` raises. The assembler keys raw vs gc
         // off the *base register* (`is_gc = kc == 'r'`), not the owner's
-        // recorded gckind. When that base is already Int, stamp the loaded
-        // word into the int bank so assemble emits `getfield_raw_i`.
-        // Immutable fields already returned `_pure` above (a raw
-        // overlay GCREF).
+        // recorded gckind. A flavor-raw host ADT is `'int'`
+        // (`history.getkind`); a leftover Ref on an Int base is the same
+        // word and restamps as Int (`getfield_raw_i`). Immutable fields
+        // already returned `_pure` above (a raw overlay GCREF).
         //
         // A GC owner with a Signed base is not that raw-struct arm:
         // `promote_gc_field_bases` rehomes the base (`cast_int_to_ptr` /
@@ -11429,11 +11558,15 @@ impl<'a> Transformer<'a> {
             if self.gc_pointer_field_stays_ref(field, ty, op.result.as_ref()) {
                 self.stamp_value_kind_from_value_type(graph, op.result.clone(), ty);
             } else {
+                let base = base.clone();
+                if let Some(split) = self.split_raw_ref_field_access(op, graph) {
+                    return split;
+                }
                 self.stamp_value_kind_from_value_type(graph, op.result.clone(), &ValueType::Int);
                 return RewriteResult::Replace(vec![SpaceOperation {
                     result: op.result.clone(),
                     kind: OpKind::FieldRead {
-                        base: base.clone(),
+                        base,
                         field: field.clone(),
                         ty: ValueType::Int,
                         pure: false,
@@ -11694,6 +11827,13 @@ impl<'a> Transformer<'a> {
                 },
             ]);
         }
+        // `jtransform.py rewrite_op_setfield`: `if argname == 'raw' and
+        // kind == 'r': raise Exception("setfield_raw_r not supported")`.
+        // A flavor-raw host ADT is already `'int'` (`history.getkind`);
+        // a leftover Ref on an Int base restamps as Int (`setfield_raw_i`).
+        if let Some(split) = self.split_raw_ref_field_access(op, graph) {
+            return split;
+        }
         // `jtransform.py rewrite_op_setfield`:
         //     if argname == 'raw' and kind == 'r':
         //         raise Exception("setfield_raw_r not supported")
@@ -11749,6 +11889,91 @@ impl<'a> Transformer<'a> {
             segments.last().map(String::as_str),
             Some("items_block_items_base" | "items_block_items_ptr")
         )
+    }
+
+    /// A reference field of a raw (`Int`-based) STRUCT.
+    ///
+    /// `jtransform.py rewrite_op_getfield` / `rewrite_op_setfield` refuse
+    /// `getfield_raw_r` (without `_pure`) and `setfield_raw_r`. A flavor-raw
+    /// host ADT is already `'int'` (`rclass.py getgcflavor` /
+    /// `history.getkind`), so the field is `getfield_raw_i` /
+    /// `setfield_raw_i` with no tagged-pointer cast. A leftover Ref on an
+    /// Int base can be that word when its lltype or allocation flavor
+    /// proves the stored pointer is raw. The base's kind alone does not
+    /// prove it: true GC values retain their Ref kind and reach the
+    /// `rewrite_op_setfield` rejection. `cast_ptr_to_int` /
+    /// `cast_int_to_ptr` stay tagged-immediate identity
+    /// (`blackhole.py bhimpl_cast_ptr_to_int`).
+    fn split_raw_ref_field_access(
+        &mut self,
+        op: &SpaceOperation,
+        graph: &mut crate::model::FunctionGraph,
+    ) -> Option<RewriteResult> {
+        match &op.kind {
+            OpKind::FieldRead {
+                base,
+                field,
+                ty,
+                pure,
+            } => {
+                // `Vec` header words (`buf`/`len`/`cap`) are already int;
+                // `rewrite_op_getsubstruct` leaves the interior address in
+                // the int bank and the subsequent word read stays a field.
+                if field.vec_part.is_some() {
+                    return None;
+                }
+                let result = op.result.as_ref()?;
+                if self.get_value_kind_var(base) != 'i' {
+                    return None;
+                }
+                let typed_ty = self.get_value_type(result).unwrap_or_else(|| ty.clone());
+                if !matches!(typed_ty, ValueType::Ref(_)) || self.get_value_kind_var(result) != 'r'
+                {
+                    return None;
+                }
+                self.stamp_int_banked_cast_int_to_ptr_result(graph, Some(result.clone()));
+                Some(RewriteResult::Replace(vec![SpaceOperation {
+                    result: Some(result.clone()),
+                    kind: OpKind::FieldRead {
+                        base: base.clone(),
+                        field: field.clone(),
+                        ty: ValueType::Int,
+                        pure: *pure,
+                    },
+                }]))
+            }
+            OpKind::FieldWrite {
+                base,
+                field,
+                value: crate::model::LinkArg::Value(value),
+                ty,
+            } => {
+                if field.vec_part.is_some() {
+                    return None;
+                }
+                if self.get_value_kind_var(base) != 'i' || self.get_value_kind_var(value) != 'r' {
+                    return None;
+                }
+                // `jtransform.py rewrite_op_setfield` checks getkind(RESULT),
+                // independently of the raw owner. An Int base alone does not
+                // prove the stored value is raw: a real GC reference must reach
+                // the setfield_raw_r rejection below.
+                if !result_lltype_is_raw_ptr(value) && !self.flavor_raw_ref_is_int_banked(ty) {
+                    return None;
+                }
+                self.stamp_int_banked_cast_int_to_ptr_result(graph, Some(value.clone()));
+                Some(RewriteResult::Replace(vec![SpaceOperation {
+                    result: op.result.clone(),
+                    kind: OpKind::FieldWrite {
+                        base: base.clone(),
+                        field: field.clone(),
+                        value: crate::model::LinkArg::Value(value.clone()),
+                        ty: ValueType::Int,
+                    },
+                }]))
+            }
+            _ => None,
+        }
     }
 
     /// A reference item of a raw (`Int`-based) array crosses as a word.
@@ -12849,6 +13074,14 @@ impl<'a> Transformer<'a> {
                     ValueType::Float,
                 );
             }
+            // `alloc_zeroed` leaf is unique (`cutover::is_std_alloc_raw`).
+            // The Layout argument is the GC `{size, align}` aggregate;
+            // load size (`__pos_0`) and residualize
+            // `ll_raw_malloc_fixedsize_zero` (`_rewrite_raw_malloc`
+            // with `zero=True`).
+            if args.len() == 1 && segments.last().map(String::as_str) == Some("alloc_zeroed") {
+                return self.rewrite_alloc_zeroed_from_layout(op, &args[0], graph_name, graph);
+            }
         }
         // RPython `IntegerRepr.rtype_float` (`rint.py`) converts an
         // Unsigned input to Float, emitting `cast_uint_to_float`; jtransform
@@ -13047,6 +13280,108 @@ impl<'a> Transformer<'a> {
                 },
             };
             return self.rewrite_operation(&helper_call, graph_name, graph);
+        }
+        // `__getslice_range` on a BytesBlock / untyped byte-string view.
+        // `w_bytearray_data` stamps `ValueType::Str` but the payload is a
+        // length-prefixed GcArray of `Char` (`BytesBlock`), not rstr `STR`
+        // (no hash word). `_ll_stringslice` / `stroruni.slice` would use
+        // STR offsets and `_handle_stroruni_call` panics on `Other`.
+        // `RStringIO.read` slices `__bigbuffer` as a list of chars; mint
+        // `ll_listslice_startstop` for `[u8]` the same way a GC-array
+        // marker does. A typed `Ptr(STR)` / `Ptr(UNICODE)` keeps the
+        // list-identity miss so rtyper's stringslice path owns it.
+        if crate::codewriter::getslice::is_getslice_range(op)
+            && crate::codewriter::getslice::getslice_base_is_str(graph, op)
+            && crate::codewriter::getslice::getslice_marker_identity(graph, op).is_none()
+            && matches!(stroruni_first_arg_kind(&args[0]), StrOrUniKind::Other)
+            && let Some(cc) = self.callcontrol.as_deref_mut()
+        {
+            let path = crate::codewriter::getslice::listslice_range_path(
+                cc,
+                &ValueType::Int,
+                Some("[u8]"),
+            );
+            let helper_call = SpaceOperation {
+                result: op.result.clone(),
+                kind: OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                        segments: path.segments.clone(),
+                        resolved_path: None,
+                        fun_decl_id: None,
+                    },
+                    args: crate::model::call_args(args.iter().cloned()),
+                    result_ty: result_ty.clone(),
+                },
+            };
+            return match self.rewrite_operation(&helper_call, graph_name, graph) {
+                RewriteResult::Keep => RewriteResult::Replace(vec![helper_call]),
+                other => other,
+            };
+        }
+        // Leftover `list` / `to_vec` of a STR is `rtype_bltn_list`
+        // (`rstr.py` `AbstractStringRepr.rtype_bltn_list` → `ll_string2list`,
+        // `rlist.py` `AbstractBaseListRepr.rtype_bltn_list` → `ll_copy`).
+        // The skip-spine marker has no rtyper; mint the copy helper so it
+        // does not stay a host-less residual. Do not alias the dest onto
+        // the source STR or listslice result.
+        if args.len() == 1
+            && let CallTarget::FunctionPath { segments, .. } = target
+            && (segments.as_slice() == ["list"]
+                || matches!(
+                    segments.as_slice(),
+                    [a, b, c, d]
+                        if a == "alloc" && b == "slice" && c == "<Impl>" && d == "to_vec"
+                ))
+            && crate::codewriter::getslice::value_is_str(graph, &args[0])
+        {
+            let helper_call =
+                if crate::codewriter::getslice::value_is_str_listslice_result(graph, &args[0]) {
+                    // `ll_listslice_startstop` already allocated; leftover
+                    // `list(sliced)` is `ll_copy`. `_ll_stringslice` is a STR
+                    // box and takes the `ll_str2uintlist` arm below.
+                    let path = match self.callcontrol.as_deref_mut() {
+                        Some(cc) => crate::codewriter::getslice::list_copy_path(
+                            cc,
+                            &ValueType::Int,
+                            Some("[u8]"),
+                        ),
+                        None => crate::parse::CallPath::from_segments([
+                            crate::codewriter::getslice::LL_COPY,
+                        ]),
+                    };
+                    SpaceOperation {
+                        result: op.result.clone(),
+                        kind: OpKind::Call {
+                            target: CallTarget::FunctionPath {
+                                specialization: crate::parse::GraphSpecialization::Regular,
+                                segments: path.segments.clone(),
+                                resolved_path: None,
+                                fun_decl_id: None,
+                            },
+                            args: crate::model::call_args(args.iter().cloned()),
+                            result_ty: result_ty.clone(),
+                        },
+                    }
+                } else {
+                    if let Some(cc) = self.callcontrol.as_deref_mut() {
+                        crate::front::join_chars::register_ll_str2uintlist_helper(cc);
+                    }
+                    SpaceOperation {
+                        result: op.result.clone(),
+                        kind: OpKind::Call {
+                            target: CallTarget::function_path([
+                                crate::front::join_chars::LL_STR2UINTLIST,
+                            ]),
+                            args: crate::model::call_args(args.iter().cloned()),
+                            result_ty: ValueType::Ref(None),
+                        },
+                    }
+                };
+            return match self.rewrite_operation(&helper_call, graph_name, graph) {
+                RewriteResult::Keep => RewriteResult::Replace(vec![helper_call]),
+                other => other,
+            };
         }
         // `core::cmp::{min,max}` — the front's residual of an Opaque
         // core call.  `rtype_builtin_min` (`rbuiltin.py`) turns the
@@ -15075,30 +15410,56 @@ impl<'a> Transformer<'a> {
             // `single_write_descr_array` from writeanalyze of
             // `rgc.ll_arraycopy`, whose body is `setarrayitem` on dest.
             // The residual helper has no graph, so name dest's ARRAY
-            // (`copy_args[1]`) with `newlist_clear_shape`. Fallback and
-            // Resized leave `extradescrs` unset so
+            // (`copy_args[1]`) with `newlist_clear_shape`. A minted
+            // `ll_listslice_*` dest is the `NewArrayClear` in this graph
+            // (`rlist.py` `RESLIST.ll_newlist`); that ARRAY identity is
+            // the write descr, including `[u8]` / BytesBlock. Kind-collapsed
+            // dests without a producer still fall through. A kind-collapsed
+            // `GcRef` is an erased ARRAY (`PyObjectRef` items block): naming
+            // `GcArray(OBJECTPTR)` would copy int/float items as GC pointers.
+            // The native `jit_ll_arraycopy` reads the layout at run time.
+            // Fallback and Resized leave `extradescrs` unset so
             // `effectinfo_from_writeanalyze` takes `WriteAnalyzer.top_result`.
-            // A kind-collapsed `GcRef` is an erased ARRAY (`PyObjectRef`
-            // items block): naming `GcArray(OBJECTPTR)` would copy
-            // int/float items as GC pointers. The native
-            // `jit_ll_arraycopy` reads the layout at run time.
-            let array_descrs =
-                self.callcontrol.as_deref().and_then(|cc| {
-                    match newlist_clear_shape(Some(&copy_args[1]), Some(cc)) {
-                        NewlistClearShape::Fixed {
-                            item_ty,
-                            array_type_id,
-                            array,
-                        } => Some(vec![cc.arraydescrof_for_op(
+            let dest_identity =
+                crate::codewriter::getslice::array_identity_of_base(graph, &copy_args[1]);
+            let array_descrs = self.callcontrol.as_deref().and_then(|cc| {
+                let shape = if let Some((item_ty, array_type_id)) = dest_identity {
+                    NewlistClearShape::Fixed {
+                        item_ty,
+                        array_type_id,
+                        array: None,
+                    }
+                } else {
+                    newlist_clear_shape(Some(&copy_args[1]), Some(cc))
+                };
+                match shape {
+                    NewlistClearShape::Fixed {
+                        item_ty,
+                        array_type_id,
+                        array,
+                    } => {
+                        // A `&[PyObjectRef]` dest without a sibling array op
+                        // still names `OBJECT_REF_GCARRAY_TYPE_ID`
+                        // (`array_identity_of_base`); keep that ARRAY even
+                        // if a producer left `array_type_id` unset, so
+                        // `arraydescrof_concrete` does not mint `cache_key` 0.
+                        let array_type_id = match (&item_ty, array_type_id) {
+                            (ValueType::Ref(_), None) => {
+                                Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID.to_string())
+                            }
+                            (_, id) => id,
+                        };
+                        Some(vec![cc.arraydescrof_for_op(
                             &item_ty,
                             &array_type_id,
                             &array,
                             value_type_to_ir_type(&item_ty),
                             Some(0),
-                        )]),
-                        NewlistClearShape::Fallback | NewlistClearShape::Resized { .. } => None,
+                        )])
                     }
-                });
+                    NewlistClearShape::Fallback | NewlistClearShape::Resized { .. } => None,
+                }
+            });
             // rgc.py `ll_arraycopy` `_canraise` is False (`call.py`).
             // The Rust body still has `assert!` on negative starts, which
             // the graph analyser reports as CanRaise; a transparent
@@ -21207,6 +21568,9 @@ fn operand_is_rstr_str(
     graph: &crate::model::FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> bool {
+    if crate::front::mir::variable_repr_is_rstr_str(var) {
+        return true;
+    }
     operand_is_rstr_str_visited(graph, var, &mut Vec::new())
 }
 
@@ -21233,9 +21597,19 @@ fn operand_is_rstr_str_visited(
     };
     match &op.kind {
         crate::model::OpKind::Input { ty, .. }
-        | crate::model::OpKind::FieldRead { ty, .. }
         | crate::model::OpKind::VableFieldRead { ty, .. } => {
             matches!(ty, crate::model::ValueType::Str)
+        }
+        crate::model::OpKind::FieldRead { ty, .. } => {
+            if matches!(ty, crate::model::ValueType::Str) {
+                return true;
+            }
+            if let Some(written) = crate::front::mir::unwrap_fmt_arg_tuple_ref(graph, var)
+                && written.id() != var.id()
+            {
+                return operand_is_rstr_str_visited(graph, &written, visited);
+            }
+            false
         }
         crate::model::OpKind::ArrayRead { item_ty: ty, .. }
         | crate::model::OpKind::InteriorFieldRead { item_ty: ty, .. }
@@ -28928,6 +29302,225 @@ mod tests {
         assert!(matches!(ops[3].kind, OpKind::Live { .. }));
     }
 
+    fn getslice_is_listslice_or_arraycopy(ops: &[SpaceOperation]) -> bool {
+        ops.iter().any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments
+                .last()
+                .is_some_and(|leaf| leaf.starts_with("ll_listslice_") || leaf == "ll_arraycopy"),
+            OpKind::InlineCall { jitcode, .. } => jitcode.0.name.contains("ll_listslice_"),
+            OpKind::ConstFnAddr { path, .. } => {
+                path.contains("ll_listslice_") || path.contains("ll_arraycopy")
+            }
+            OpKind::NewArrayClear {
+                array_type_id: Some(id),
+                ..
+            } => id == "[u8]",
+            _ => false,
+        })
+    }
+
+    fn getslice_still_marker(ops: &[SpaceOperation]) -> bool {
+        ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.first().map(String::as_str) == Some("__getslice_range")
+            )
+        })
+    }
+
+    fn leftover_list_or_to_vec(ops: &[SpaceOperation]) -> bool {
+        ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice()
+                    == ["alloc", "slice", "<Impl>", "to_vec"]
+                    || segments.first().map(String::as_str) == Some("list")
+            )
+        })
+    }
+
+    /// Leftover `list` / `to_vec` must mint `ll_str2uintlist` (`rtype_bltn_list`
+    /// of a STR) or `ll_copy` (`rtype_bltn_list` of a list). `ll_listslice_*`
+    /// / `ll_arraycopy` is the slice itself, not that second copy.
+    fn copy_helper_name(name: &str) -> bool {
+        name.contains("ll_str2uintlist") || name.contains("ll_copy")
+    }
+
+    fn ops_have_list_or_str_copy_helper(ops: &[SpaceOperation]) -> bool {
+        ops.iter().any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().is_some_and(|leaf| copy_helper_name(leaf)),
+            OpKind::InlineCall { jitcode, .. } => copy_helper_name(&jitcode.0.name),
+            OpKind::ConstFnAddr { path, .. } => copy_helper_name(path),
+            _ => false,
+        })
+    }
+
+    fn startblock_return_var(graph: &FunctionGraph) -> crate::flowspace::model::Variable {
+        graph
+            .block(graph.startblock)
+            .exits
+            .first()
+            .and_then(|link| link.args.first())
+            .and_then(LinkArg::as_variable)
+            .cloned()
+            .expect("startblock returns a value")
+    }
+
+    /// `s[start:stop]` on a `BytesBlock` Input is `ll_listslice_startstop`
+    /// for `[u8]` (`rStringIO.read` slices `__bigbuffer` as a list of
+    /// chars), not `_ll_stringslice` (STR offsets) and not a leftover
+    /// `__getslice_range` marker.
+    #[test]
+    fn transform_graph_rewrites_bytesblock_getslice_range_to_listslice() {
+        let mut graph = FunctionGraph::new("read_bytes");
+        let s = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "s".into(),
+                    ty: ValueType::Str,
+                    class_root: Some("BytesBlock".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let start = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "start".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let stop = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "stop".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["__getslice_range"]),
+                    args: crate::model::call_args(vec![s.clone(), start.clone(), stop.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result_var.clone()));
+
+        let mut cc = crate::call::CallControl::new();
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        assert!(
+            !getslice_still_marker(ops),
+            "BytesBlock getslice must not stay a marker: {ops:?}"
+        );
+        assert!(
+            getslice_is_listslice_or_arraycopy(ops),
+            "BytesBlock getslice must lower to ll_listslice_startstop: {ops:?}"
+        );
+    }
+
+    /// `w_bytearray_data` stamps `ValueType::Str` with no Input identity.
+    /// The untyped byte-string view is `StrOrUniKind::Other`; mint
+    /// `ll_listslice_startstop` for `[u8]`.
+    #[test]
+    fn transform_graph_rewrites_bytearray_data_getslice_range_to_listslice() {
+        let mut graph = FunctionGraph::new("read_bytes");
+        let owner = graph.alloc_value_var();
+        let buf = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["w_bytearray_data"]),
+                    args: crate::model::call_args(vec![owner]),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        let start = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "start".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let stop = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "stop".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["__getslice_range"]),
+                    args: crate::model::call_args(vec![buf.clone(), start.clone(), stop.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result_var.clone()));
+
+        let mut cc = crate::call::CallControl::new();
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        assert!(
+            !getslice_still_marker(ops),
+            "bytearray_data getslice must not stay a marker: {ops:?}"
+        );
+        assert!(
+            getslice_is_listslice_or_arraycopy(ops),
+            "bytearray_data getslice must lower to ll_listslice_startstop: {ops:?}"
+        );
+    }
+
     fn graph_mentions_leaf(graph: &FunctionGraph, leaf: &str) -> bool {
         graph
             .blocks
@@ -29075,6 +29668,313 @@ mod tests {
                     if op == "add" && *result_ty == ValueType::Int
             )),
             "p + count must stay int add; ops: {ops:?}"
+        );
+    }
+
+    /// `buf[a..b].to_vec()` on a byte-string view is `ll_listslice_startstop`
+    /// then leftover `list()` → `ll_copy` (`rtype_bltn_list`). The slice
+    /// helper already copied; leftover `to_vec` still allocates.
+    #[test]
+    fn transform_graph_identity_to_vec_of_str_getslice() {
+        let mut graph = FunctionGraph::new("read_bytes");
+        let s = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "s".into(),
+                    ty: ValueType::Str,
+                    class_root: Some("BytesBlock".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let start = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "start".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let stop = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "stop".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let sliced = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["__getslice_range"]),
+                    args: crate::model::call_args(vec![s.clone(), start.clone(), stop.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let copied = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["alloc", "slice", "<Impl>", "to_vec"]),
+                    args: crate::model::call_args(vec![sliced.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(copied.clone()));
+
+        let mut cc = crate::call::CallControl::new();
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        assert!(
+            !leftover_list_or_to_vec(ops),
+            "to_vec of a STR getslice must not stay a leftover marker: {ops:?}"
+        );
+        assert!(
+            !getslice_still_marker(ops),
+            "STR getslice must not stay a marker: {ops:?}"
+        );
+        assert!(
+            getslice_is_listslice_or_arraycopy(ops),
+            "STR getslice must lower to ll_listslice_startstop: {ops:?}"
+        );
+        assert!(
+            ops_have_list_or_str_copy_helper(ops),
+            "leftover to_vec of a listslice must mint ll_copy: {ops:?}"
+        );
+        let ret = startblock_return_var(&transformed.graph);
+        assert_ne!(
+            ret, s,
+            "return must not alias the BytesBlock input: {ops:?}"
+        );
+        assert_ne!(
+            ret, sliced,
+            "return must not alias the listslice dest: {ops:?}"
+        );
+    }
+
+    /// `to_vec` of a live BytesBlock Input is `list(str)` → `ll_str2uintlist`,
+    /// not an identity alias of the source STR.
+    #[test]
+    fn transform_graph_to_vec_of_str_input_is_a_copy() {
+        let mut graph = FunctionGraph::new("snapshot");
+        let s = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "s".into(),
+                    ty: ValueType::Str,
+                    class_root: Some("BytesBlock".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let copied = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["alloc", "slice", "<Impl>", "to_vec"]),
+                    args: crate::model::call_args(vec![s.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(copied.clone()));
+
+        let mut cc = crate::call::CallControl::new();
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        assert!(
+            !leftover_list_or_to_vec(ops),
+            "to_vec of a STR input must not stay a leftover marker: {ops:?}"
+        );
+        assert!(
+            ops_have_list_or_str_copy_helper(ops),
+            "to_vec of a STR input must mint ll_str2uintlist: {ops:?}"
+        );
+        let ret = startblock_return_var(&transformed.graph);
+        assert_ne!(
+            ret, s,
+            "return must not alias the BytesBlock input: {ops:?}"
+        );
+    }
+
+    /// `to_vec` of a `w_bytearray_data` view is `list(str)` → `ll_str2uintlist`,
+    /// not an identity alias of the live bytearray buffer.
+    #[test]
+    fn transform_graph_to_vec_of_bytearray_data_is_a_copy() {
+        let mut graph = FunctionGraph::new("snapshot");
+        let owner = graph.alloc_value_var();
+        let buf = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["w_bytearray_data"]),
+                    args: crate::model::call_args(vec![owner]),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        let copied = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["alloc", "slice", "<Impl>", "to_vec"]),
+                    args: crate::model::call_args(vec![buf.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(copied.clone()));
+
+        let mut cc = crate::call::CallControl::new();
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        assert!(
+            !leftover_list_or_to_vec(ops),
+            "to_vec of w_bytearray_data must not stay a leftover marker: {ops:?}"
+        );
+        assert!(
+            ops_have_list_or_str_copy_helper(ops),
+            "to_vec of w_bytearray_data must mint ll_str2uintlist: {ops:?}"
+        );
+        let ret = startblock_return_var(&transformed.graph);
+        assert_ne!(
+            ret, buf,
+            "return must not alias the w_bytearray_data view: {ops:?}"
+        );
+    }
+
+    /// Leftover `to_vec` of a listslice dest used independently is still
+    /// `ll_copy`; `copied` and `sliced` stay distinct SSA values.
+    #[test]
+    fn transform_graph_to_vec_of_str_getslice_keeps_copy_when_slice_is_used() {
+        let mut graph = FunctionGraph::new("read_bytes");
+        let s = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "s".into(),
+                    ty: ValueType::Str,
+                    class_root: Some("BytesBlock".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let start = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "start".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let stop = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "stop".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let sliced = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["__getslice_range"]),
+                    args: crate::model::call_args(vec![s.clone(), start.clone(), stop.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let copied = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["alloc", "slice", "<Impl>", "to_vec"]),
+                    args: crate::model::call_args(vec![sliced.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let zero = graph
+            .push_op_var(graph.startblock, OpKind::ConstInt(0), true)
+            .unwrap();
+        let ff = graph
+            .push_op_var(graph.startblock, OpKind::ConstInt(0xff), true)
+            .unwrap();
+        let _ = graph.push_op_var(
+            graph.startblock,
+            OpKind::ArrayWrite {
+                base: sliced.clone(),
+                index: zero,
+                value: LinkArg::Value(ff),
+                item_ty: ValueType::Int,
+                array_type_id: Some("[u8]".into()),
+                array: None,
+                nolength: false,
+                gckind: crate::model::ArrayGcKind::Gc,
+            },
+            false,
+        );
+        graph.set_return(graph.startblock, Some(copied.clone()));
+
+        let mut cc = crate::call::CallControl::new();
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        assert!(
+            !leftover_list_or_to_vec(ops),
+            "to_vec of a used STR getslice must not stay a leftover marker: {ops:?}"
+        );
+        assert!(
+            ops_have_list_or_str_copy_helper(ops),
+            "to_vec of a used listslice must mint ll_copy: {ops:?}"
+        );
+        let ret = startblock_return_var(&transformed.graph);
+        assert_ne!(
+            ret, sliced,
+            "copied and sliced must stay distinct SSA values: {ops:?}"
         );
     }
 
@@ -32817,12 +33717,11 @@ mod tests {
         );
     }
 
-    /// `push_direct_ptradd` keeps a GC pointer as the operand and stamps
-    /// `CArrayPtr` on the result. `rewrite_op_direct_ptradd` must still
-    /// emit `cast_ptr_to_int` + `int_mul` + `int_add`, not a raw
-    /// `direct_call`.
+    /// `push_direct_ptradd` of a GC pointer is `rewrite_op_getsubstruct` /
+    /// `rewrite_op_cast_ptr_to_adr` raising. Do not emit `cast_ptr_to_int`
+    /// (`bhimpl_cast_ptr_to_int` is tagged-immediate identity).
     #[test]
-    fn direct_ptradd_of_gc_pointer_uses_result_array_type() {
+    fn direct_ptradd_of_gc_pointer_aborts_raw_addr() {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
         let item = LowLevelType::Signed;
         let array_ptr = crate::front::mir::lltype_for_direct_ptradd_pointer(None, &item);
@@ -32882,26 +33781,23 @@ mod tests {
                 &mut graph,
             );
         let RewriteResult::Replace(ops) = rewritten else {
-            panic!("gc-pointer direct_ptradd must rewrite");
+            panic!("gc-pointer direct_ptradd must abort");
         };
         assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::Call { .. } | OpKind::Abort { .. })),
-            "jitcode must not carry direct_call; ops={ops:?}"
-        );
-        assert!(
             ops.iter().any(|op| matches!(
                 &op.kind,
-                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int"
+                OpKind::Abort {
+                    kind: crate::model::UnknownKind::UnsupportedExpr { variant },
+                } if *variant == crate::model::UnsupportedExprKind::RawAddr
             )),
-            "ref pointer becomes an address integer; ops={ops:?}"
+            "expected RawAddr abort, ops={ops:?}"
         );
         assert!(
-            ops.iter().any(|op| matches!(
+            ops.iter().all(|op| !matches!(
                 &op.kind,
-                OpKind::BinOp { op, .. } if op == "int_add"
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" || op == "cast_int_to_ptr"
             )),
-            "rewrite_op_direct_ptradd emits int_add; ops={ops:?}"
+            "tagged-pointer casts are not, ops={ops:?}"
         );
     }
 
@@ -33043,7 +33939,7 @@ mod tests {
                 &mut graph,
             );
         let RewriteResult::Replace(ops) = rewritten else {
-            panic!("a used unsized direct_ptradd must abort, not Keep");
+            panic!("a used unsized GC direct_ptradd must abort, not Keep");
         };
         assert!(
             matches!(
@@ -33056,9 +33952,16 @@ mod tests {
             ),
             "ops={ops:?}"
         );
+        // `rewrite_op_getsubstruct` / `rewrite_op_cast_ptr_to_adr` raise
+        // for GC; Abort binds the result so later SSA uses stay defined.
         assert!(
-            ops.iter().any(|op| matches!(&op.kind, OpKind::Call { .. })),
-            "the original op stays defined for register allocation; ops={ops:?}"
+            ops.iter().any(|op| op.result.is_some()),
+            "Abort binds the result; ops={ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(op.kind, OpKind::Call { .. } | OpKind::CallResidual { .. })),
+            "GC getsubstruct raise drops the call; ops={ops:?}"
         );
     }
 
@@ -45266,6 +46169,232 @@ mod tests {
         }
     }
 
+    /// `parking_lot::Mutex` on a flavor-raw owner is a host word
+    /// (`history.getkind` of a raw `Ptr` is `'int'`). `rewrite_op_setfield`
+    /// restamps it as `setfield_raw_i`; tagged-pointer casts are not.
+    #[test]
+    fn raw_struct_field_write_of_ref_is_setfield_raw_i() {
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("raw_store_host");
+        let base = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let value = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        // The rtyper supplies the raw pointee's lowleveltype. Canonical
+        // GcRef means a real GC value, which setfield_raw_r must reject.
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        value.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new("parking_lot::Mutex", vec![])),
+        }))));
+        let op = SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base,
+                field: FieldDescriptor::new("__pos_0", Some("quasiimmut::QuasiImmutLock".into())),
+                value: LinkArg::Value(value.clone()),
+                ty: ValueType::Ref(Some("parking_lot::Mutex".into())),
+            },
+        };
+        let RewriteResult::Replace(ops) =
+            transformer.rewrite_operation(&op, "raw_store_host", &mut graph)
+        else {
+            panic!("raw FieldWrite of a host Ref must restamp as Int");
+        };
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldWrite {
+                    ty: ValueType::Int,
+                    ..
+                }
+            )),
+            "expected setfield of Int, ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::UnaryOp { op: name, .. } if name == "cast_ptr_to_int"
+            )),
+            "cast_ptr_to_int is tagged-immediate identity, ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::FieldWrite {
+                    ty: ValueType::Ref(_),
+                    ..
+                }
+            )),
+            "Ref FieldWrite must not survive, ops={ops:?}"
+        );
+    }
+
+    /// `parking_lot::Mutex` on a flavor-raw owner is a host word
+    /// (`history.getkind` of a raw `Ptr` is `'int'`). `rewrite_op_getfield`
+    /// restamps it as `getfield_raw_i`; tagged-pointer casts are not.
+    #[test]
+    fn raw_struct_field_read_of_ref_is_getfield_raw_i() {
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("raw_load_host");
+        let base = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let result = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let op = SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field: FieldDescriptor::new("__pos_0", Some("quasiimmut::QuasiImmutLock".into())),
+                ty: ValueType::Ref(Some("parking_lot::Mutex".into())),
+                pure: false,
+            },
+        };
+        let RewriteResult::Replace(ops) =
+            transformer.rewrite_operation(&op, "raw_load_host", &mut graph)
+        else {
+            panic!("raw FieldRead of a host Ref must restamp as Int");
+        };
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldRead {
+                    ty: ValueType::Int,
+                    ..
+                }
+            )),
+            "expected getfield of Int, ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::UnaryOp { op: name, .. } if name == "cast_int_to_ptr"
+            )),
+            "cast_int_to_ptr is tagged-immediate identity, ops={ops:?}"
+        );
+    }
+
+    /// `rewrite_op_getsubstruct` raises unless `gckind=raw`. Unknown is
+    /// not a proof of raw (`get_value_kind_var` reports `'r'`).
+    #[test]
+    fn mixed_add_of_unknown_ref_and_int_aborts_raw_addr() {
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("mixed_add_unknown");
+        let lhs = graph.alloc_value_var_with_type(ConcreteType::Unknown);
+        let rhs = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let op = SpaceOperation {
+            result: Some(result),
+            kind: OpKind::BinOp {
+                op: "add".into(),
+                lhs,
+                rhs,
+                result_ty: ValueType::Int,
+            },
+        };
+        let RewriteResult::Replace(ops) =
+            transformer.rewrite_operation(&op, "mixed_add_unknown", &mut graph)
+        else {
+            panic!("mixed add of Unknown must abort");
+        };
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Abort {
+                    kind: crate::model::UnknownKind::UnsupportedExpr { variant },
+                } if *variant == crate::model::UnsupportedExprKind::RawAddr
+            )),
+            "expected RawAddr abort, ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::UnaryOp { op: name, .. }
+                    if name == "cast_ptr_to_int" || name == "cast_int_to_ptr"
+            )),
+            "tagged-pointer casts are not, ops={ops:?}"
+        );
+    }
+
+    /// `try_alloc_bytes_block` stamps the STR header Signed (`as *mut u8`)
+    /// then adds the length; `promote_gc_field_bases` would restamp that
+    /// cell GcRef. `rewrite_op_getsubstruct` still raises.
+    #[test]
+    fn add_of_signed_gc_field_base_aborts_raw_addr() {
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("signed_gc_field_add");
+        let lhs = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let rhs = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.blocks[0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: lhs.clone(),
+                field: FieldDescriptor::new("hash", Some("rpy_string".into())),
+                value: crate::model::LinkArg::from(crate::flowspace::model::ConstValue::Int(0)),
+                ty: ValueType::Int,
+            },
+        });
+        let op = SpaceOperation {
+            result: Some(result),
+            kind: OpKind::BinOp {
+                op: "add".into(),
+                lhs,
+                rhs,
+                result_ty: ValueType::Int,
+            },
+        };
+        let RewriteResult::Replace(ops) =
+            transformer.rewrite_operation(&op, "signed_gc_field_add", &mut graph)
+        else {
+            panic!("add of a GC field base must abort");
+        };
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Abort {
+                    kind: crate::model::UnknownKind::UnsupportedExpr { variant },
+                } if *variant == crate::model::UnsupportedExprKind::RawAddr
+            )),
+            "expected RawAddr abort, ops={ops:?}"
+        );
+    }
+
+    /// `rewrite_op_getsubstruct` raises unless `gckind=raw`.
+    #[test]
+    fn mixed_add_of_gcref_and_int_aborts_raw_addr() {
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("mixed_add_gc");
+        let lhs = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let rhs = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let op = SpaceOperation {
+            result: Some(result),
+            kind: OpKind::BinOp {
+                op: "add".into(),
+                lhs,
+                rhs,
+                result_ty: ValueType::Int,
+            },
+        };
+        let RewriteResult::Replace(ops) =
+            transformer.rewrite_operation(&op, "mixed_add_gc", &mut graph)
+        else {
+            panic!("mixed add of a GC pointer must abort");
+        };
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Abort {
+                    kind: crate::model::UnknownKind::UnsupportedExpr { variant },
+                } if *variant == crate::model::UnsupportedExprKind::RawAddr
+            )),
+            "expected RawAddr abort, ops={ops:?}"
+        );
+    }
+
     #[test]
     fn niladic_struct_ctor_field_read_stays_for_getfield_gc() {
         let config = GraphTransformConfig::default();
@@ -45301,6 +46430,72 @@ mod tests {
                 panic!("Layout FieldRead must Keep or stay FieldRead")
             }
         }
+    }
+
+    #[test]
+    fn alloc_zeroed_lowers_to_raw_malloc_fixedsize_zero() {
+        use crate::call::CallControl;
+
+        const ZERO: i64 = 0x2222_0002;
+        let mut cc = CallControl::new();
+        cc.register_function_fnaddr(
+            crate::parse::CallPath::from_segments([
+                "majit_rlib",
+                "rffi",
+                "ll_raw_malloc_fixedsize_zero",
+            ]),
+            ZERO,
+        );
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        let mut graph = FunctionGraph::new("alloc_zeroed");
+        let layout = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let result_var = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let target = CallTarget::function_path(["alloc", "alloc", "alloc_zeroed"]);
+        let result_ty = ValueType::Int;
+        let op = SpaceOperation {
+            result: Some(result_var.clone()),
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![layout.clone()]),
+                result_ty: result_ty.clone(),
+            },
+        };
+        let RewriteResult::Replace(ops) = transformer.rewrite_op_direct_call(
+            &op,
+            &target,
+            std::slice::from_ref(&layout),
+            &result_ty,
+            "alloc_zeroed",
+            &mut graph,
+        ) else {
+            panic!("alloc_zeroed must lower to ll_raw_malloc_fixedsize_zero");
+        };
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldRead { base, field, .. }
+                    if base == &layout && field.name == "__pos_0"
+            )),
+            "alloc_zeroed must getfield layout.size, ops={ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(&op.kind, OpKind::RawLoad { .. })),
+            "alloc_zeroed must not raw_load a GC Layout, ops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::ConstFnAddr { value, .. } if *value == ZERO
+            )),
+            "expected ConstFnAddr of ll_raw_malloc_fixedsize_zero, ops={ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::CallResidual { .. })),
+            "expected CallResidual of ll_raw_malloc_fixedsize_zero, ops={ops:?}"
+        );
     }
 
     /// jtransform.py's generated `rewrite_op_uint_ne`: an unsigned compare
@@ -50479,6 +51674,54 @@ mod tests {
         );
     }
 
+    /// `history.getkind` of a raw-flavored pointee is Int, independently
+    /// of the STRUCT that contains it (`jtransform.py rewrite_op_setfield`).
+    #[test]
+    fn rewrite_op_setfield_raw_flavored_pointer_is_int() {
+        let mut cc = crate::call::CallControl::new();
+        cc.raw_alloc_flavor_structs.insert("RawHandle".into());
+        let mut graph = FunctionGraph::new("raw_handle_store");
+        let bb = graph.startblock;
+        let base = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let value = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        graph
+            .block_mut(bb)
+            .inputargs
+            .extend([base.clone(), value.clone()]);
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("handle", Some("RawStorage".into()))
+                    .with_owner_declared_gc(Some(false)),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(Some("RawHandle".into())),
+            },
+            false,
+        );
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = transformed
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        assert!(!ops.iter().any(|op| matches!(op.kind, OpKind::Abort { .. })));
+        assert!(
+            ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::FieldWrite {
+                    ty: ValueType::Int,
+                    ..
+                }
+            )),
+            "a proven raw pointer stays an integer field: {}",
+            transformed.graph.dump()
+        );
+    }
+
     /// A GC tuple that holds a Ref item (`rtuple.py` `GcStruct`) lowers
     /// to `setfield_gc_r`, even though `from_type_strings` used to stamp
     /// every positional layout Raw.
@@ -53763,110 +55006,6 @@ mod tests {
         assert_eq!(ops[0].result, None);
     }
 
-    /// `list.bytes_set_len(l, n)` lowers to `setfield_gc_i(bytes_items.len)`.
-    #[test]
-    fn handle_list_call_bytes_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.bytes_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
-                "list_bytes_set_len",
-            )
-            .expect("list.bytes_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.bytes_setitem(l, i, v)` lowers to `getfield_gc_r(bytes_items.block)`
-    /// feeding `setarrayitem_gc_r` of the erased bytes array.
-    #[test]
-    fn handle_list_call_bytes_setitem_lowers_to_block_plus_setarrayitem() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_setitem");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let value = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.bytes_setitem",
-                &op,
-                &[l.clone(), index.clone(), value.clone()],
-                &mut graph,
-                "list_bytes_setitem",
-            )
-            .expect("list.bytes_setitem must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead { base, field, .. } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.block");
-                ops[0].result.clone().expect("block result var")
-            }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayWrite {
-                base,
-                index: idx,
-                value: written,
-                item_ty,
-                array_type_id,
-                nolength,
-                array: _,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(idx, &index);
-                assert_eq!(written.as_variable(), Some(&value));
-                assert!(matches!(item_ty, ValueType::Ref(None)));
-                assert_eq!(
-                    array_type_id.as_deref(),
-                    Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
-                );
-                assert!(!nolength);
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayWrite, got {other:?}"),
-        }
-        assert_eq!(ops[1].result, None);
-    }
-
     /// `list.ascii_set_len(l, n)` lowers to `setfield_gc_i(ascii_items.len)`.
     #[test]
     fn handle_list_call_ascii_set_len_lowers_to_len_field_write() {
@@ -54115,6 +55254,110 @@ mod tests {
             other => panic!("expected ArrayLen, got {other:?}"),
         }
         assert_eq!(ops[1].result, Some(result));
+    }
+
+    /// `list.bytes_set_len(l, n)` lowers to `setfield_gc_i(bytes_items.len)`.
+    #[test]
+    fn handle_list_call_bytes_set_len_lowers_to_len_field_write() {
+        let config = GraphTransformConfig::default();
+        let mut graph = FunctionGraph::new("list_bytes_set_len");
+        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let op = SpaceOperation {
+            result: None,
+            kind: OpKind::ConstInt(0),
+        };
+        let mut transformer = Transformer::new(&config);
+        let rewrite = transformer
+            ._handle_list_call(
+                "list.bytes_set_len",
+                &op,
+                &[l.clone(), n.clone()],
+                &mut graph,
+                "list_bytes_set_len",
+            )
+            .expect("list.bytes_set_len must lower");
+        let RewriteResult::Replace(ops) = rewrite else {
+            panic!("expected Replace");
+        };
+        assert_eq!(ops.len(), 1);
+        match &ops[0].kind {
+            OpKind::FieldWrite {
+                base,
+                field,
+                value,
+                ty,
+            } => {
+                assert_eq!(base, &l);
+                assert_eq!(field.name, "bytes_items.len");
+                assert_eq!(value.as_variable(), Some(&n));
+                assert!(matches!(ty, ValueType::Int));
+            }
+            other => panic!("expected FieldWrite, got {other:?}"),
+        }
+        assert_eq!(ops[0].result, None);
+    }
+
+    /// `list.bytes_setitem(l, i, v)` lowers to `getfield_gc_r(bytes_items.block)`
+    /// feeding `setarrayitem_gc_r` of the erased bytes array.
+    #[test]
+    fn handle_list_call_bytes_setitem_lowers_to_block_plus_setarrayitem() {
+        let config = GraphTransformConfig::default();
+        let mut graph = FunctionGraph::new("list_bytes_setitem");
+        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let value = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let op = SpaceOperation {
+            result: None,
+            kind: OpKind::ConstInt(0),
+        };
+        let mut transformer = Transformer::new(&config);
+        let rewrite = transformer
+            ._handle_list_call(
+                "list.bytes_setitem",
+                &op,
+                &[l.clone(), index.clone(), value.clone()],
+                &mut graph,
+                "list_bytes_setitem",
+            )
+            .expect("list.bytes_setitem must lower");
+        let RewriteResult::Replace(ops) = rewrite else {
+            panic!("expected Replace");
+        };
+        assert_eq!(ops.len(), 2);
+        let block = match &ops[0].kind {
+            OpKind::FieldRead { base, field, .. } => {
+                assert_eq!(base, &l);
+                assert_eq!(field.name, "bytes_items.block");
+                ops[0].result.clone().expect("block result var")
+            }
+            other => panic!("expected FieldRead, got {other:?}"),
+        };
+        match &ops[1].kind {
+            OpKind::ArrayWrite {
+                base,
+                index: idx,
+                value: written,
+                item_ty,
+                array_type_id,
+                array: _,
+                nolength,
+                gckind,
+            } => {
+                assert_eq!(base, &block);
+                assert_eq!(idx, &index);
+                assert_eq!(written.as_variable(), Some(&value));
+                assert!(matches!(item_ty, ValueType::Ref(None)));
+                assert_eq!(
+                    array_type_id.as_deref(),
+                    Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
+                );
+                assert!(!nolength);
+                assert!(gckind.is_gc());
+            }
+            other => panic!("expected ArrayWrite, got {other:?}"),
+        }
+        assert_eq!(ops[1].result, None);
     }
 
     /// `list.bytes_capacity(l)` lowers to `getfield_gc_r(bytes_items.block)`

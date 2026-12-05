@@ -1068,7 +1068,7 @@
     {
       "file": "pyre/pyre-module/src/module/_ctypes/cdata.rs",
       "func": "pyre_module::module::_ctypes::cdata::simplecdata_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::_ctypes::cdata::simplecdata_type::<Impl>::call_once@625",
+      "func_key": "pyre_module::module::_ctypes::cdata::simplecdata_type::<Impl>::call_once@637",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -1077,13 +1077,13 @@
       "live": [
         "tp"
       ],
-      "line": 632,
+      "line": 644,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/cdata.rs",
       "func": "pyre_module::module::_ctypes::cdata::init_simplecdata_type::<Impl>::call",
-      "func_key": "pyre_module::module::_ctypes::cdata::init_simplecdata_type::<Impl>::call@668",
+      "func_key": "pyre_module::module::_ctypes::cdata::init_simplecdata_type::<Impl>::call@680",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "is_simple_subclass",
@@ -1092,7 +1092,7 @@
       "live": [
         "obj"
       ],
-      "line": 670,
+      "line": 682,
       "col": 15
     },
     {
@@ -1108,7 +1108,7 @@
         "cls",
         "obj"
       ],
-      "line": 732,
+      "line": 744,
       "col": 20
     },
     {
@@ -1124,7 +1124,7 @@
         "cls",
         "obj"
       ],
-      "line": 742,
+      "line": 754,
       "col": 8
     },
     {
@@ -1140,7 +1140,7 @@
         "cls",
         "value"
       ],
-      "line": 779,
+      "line": 791,
       "col": 16
     },
     {
@@ -1156,7 +1156,7 @@
         "cls",
         "value"
       ],
-      "line": 783,
+      "line": 795,
       "col": 8
     },
     {
@@ -1171,7 +1171,7 @@
       "live": [
         "cls"
       ],
-      "line": 1291,
+      "line": 1311,
       "col": 33
     },
     {
@@ -1187,7 +1187,7 @@
         "cls",
         "field"
       ],
-      "line": 1309,
+      "line": 1329,
       "col": 39
     },
     {
@@ -1203,7 +1203,7 @@
         "cls",
         "name_obj"
       ],
-      "line": 1312,
+      "line": 1332,
       "col": 45
     },
     {
@@ -1219,7 +1219,7 @@
         "cls",
         "field_type"
       ],
-      "line": 1322,
+      "line": 1342,
       "col": 36
     },
     {
@@ -1676,7 +1676,7 @@
     {
       "file": "pyre/pyre-module/src/module/_ctypes/interp_ctypes.rs",
       "func": "pyre_module::module::_ctypes::interp_ctypes::carg_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::_ctypes::interp_ctypes::carg_type::<Impl>::call_once@1118",
+      "func_key": "pyre_module::module::_ctypes::interp_ctypes::carg_type::<Impl>::call_once@1119",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -1685,7 +1685,7 @@
       "live": [
         "tp"
       ],
-      "line": 1136,
+      "line": 1137,
       "col": 17
     },
     {
@@ -1700,7 +1700,7 @@
       "live": [
         "obj"
       ],
-      "line": 1147,
+      "line": 1148,
       "col": 19
     },
     {
@@ -2916,13 +2916,28 @@
       "func_key": "pyre_module::module::_socket::interp_socket::socket_writebuf",
       "fn_ident": "socket_writebuf",
       "impl_self": null,
+      "segment": "w_bytearray_raw_address",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj"
+      ],
+      "line": 328,
+      "col": 28
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
+      "func": "pyre_module::module::_socket::interp_socket::socket_writebuf",
+      "func_key": "pyre_module::module::_socket::interp_socket::socket_writebuf",
+      "fn_ident": "socket_writebuf",
+      "impl_self": null,
       "segment": "memoryview_check_released",
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
         "obj"
       ],
-      "line": 342,
+      "line": 349,
       "col": 17
     },
     {
@@ -2937,7 +2952,7 @@
       "live": [
         "obj"
       ],
-      "line": 354,
+      "line": 361,
       "col": 21
     },
     {
@@ -2950,8 +2965,7 @@
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "obj",
-        "owner"
+        "obj"
       ],
       "line": 373,
       "col": 27
@@ -2966,7 +2980,7 @@
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "owner"
+        "obj"
       ],
       "line": 374,
       "col": 27
@@ -2974,7 +2988,7 @@
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::register_module::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::register_module::<Impl>::call@1488",
+      "func_key": "pyre_module::module::_socket::interp_socket::register_module::<Impl>::call@1504",
       "fn_ident": "call",
       "impl_self": "closure#13",
       "segment": "map_err",
@@ -2983,13 +2997,13 @@
       "live": [
         "w_proto"
       ],
-      "line": 1505,
+      "line": 1521,
       "col": 29
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2674",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "call",
@@ -2998,13 +3012,13 @@
       "live": [
         "host_obj"
       ],
-      "line": 2694,
+      "line": 2710,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2674",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "call",
@@ -3014,13 +3028,13 @@
         "host_obj",
         "port_obj"
       ],
-      "line": 2703,
+      "line": 2719,
       "col": 59
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2674",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "call",
@@ -3030,13 +3044,13 @@
         "host_obj",
         "port_obj"
       ],
-      "line": 2717,
+      "line": 2733,
       "col": 56
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2674",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "map_err",
@@ -3046,13 +3060,13 @@
         "host_obj",
         "port_obj"
       ],
-      "line": 2722,
+      "line": 2738,
       "col": 20
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::socket_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::_socket::interp_socket::socket_type::<Impl>::call_once@2799",
+      "func_key": "pyre_module::module::_socket::interp_socket::socket_type::<Impl>::call_once@2815",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -3061,7 +3075,7 @@
       "live": [
         "tp"
       ],
-      "line": 2805,
+      "line": 2821,
       "col": 17
     },
     {
@@ -3076,7 +3090,7 @@
       "live": [
         "w_timeout"
       ],
-      "line": 3550,
+      "line": 3566,
       "col": 23
     },
     {
@@ -3091,7 +3105,7 @@
       "live": [
         "cls"
       ],
-      "line": 5462,
+      "line": 5478,
       "col": 4
     },
     {
@@ -3154,6 +3168,21 @@
       ],
       "line": 1678,
       "col": 12
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
+      "func": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__",
+      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1677",
+      "fn_ident": "__new__",
+      "impl_self": "W_MemoryBIO",
+      "segment": "allocate_stable",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "cls"
+      ],
+      "line": 1679,
+      "col": 22
     },
     {
       "file": "pyre/pyre-module/src/module/array/mod.rs",
@@ -3877,6 +3906,21 @@
       ],
       "line": 943,
       "col": 12
+    },
+    {
+      "file": "pyre/pyre-module/src/module/zlib/mod.rs",
+      "func": "pyre_module::module::zlib::allocate_zdecompress",
+      "func_key": "pyre_module::module::zlib::allocate_zdecompress",
+      "fn_ident": "allocate_zdecompress",
+      "impl_self": null,
+      "segment": "allocate_stable",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "cls"
+      ],
+      "line": 957,
+      "col": 14
     }
   ]
 }
