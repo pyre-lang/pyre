@@ -2266,10 +2266,12 @@ fn helper_resume_from_a_pruned_goto_if_still_reaches_abort() {
 
 /// `w_list_pop_end_inner` no longer emits `abort/` — the Float arm inlines
 /// `w_float_new` as `inline_call_irf_r` after `ll_list_float_length`. A
-/// helper section seated at the strategy `switch` still reaches a
-/// remaining-body blocker (Object-arm `residual_call_*`), so capture must
-/// not number that pc (`blackhole.py` `convert_and_run_from_pyjitpl`;
-/// `numbered_helper_sections_blocker_free`).
+/// helper section seated at the strategy `switch` reaches no
+/// remaining-body blocker: the one `residual_call_*` left (the Bytes arm's
+/// `w_bytes_from_block` wrap) is bound to a host function pointer
+/// (`call.py` `getcalldescr` / `getfunctionptr`), not a symbolic address,
+/// so the blackhole can finish the section (`blackhole.py`
+/// `convert_and_run_from_pyjitpl`; `numbered_helper_sections_blocker_free`).
 #[test]
 fn helper_resume_from_list_pop_end_switch_reaches_abort() {
     let jc = crate::jitcode_runtime::list_pop_end_jitcode()
@@ -2293,7 +2295,7 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
     );
     assert!(
         ops.iter().any(|op| op.opname.starts_with("residual_call")),
-        "Object arm still residualizes; that remaining-body call is the switch blocker"
+        "the Bytes arm still wraps through a residual call"
     );
     assert!(
         !super::inline_call::helper_resume_can_reach_abort(index, switch.pc),
@@ -2301,8 +2303,8 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
         switch.pc
     );
     assert!(
-        super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
-        "numbering the strategy switch would seat the blackhole on a remaining-body blocker"
+        !super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
+        "the remaining residual is bound; the strategy switch pc is not a resume blocker"
     );
 }
 
@@ -5406,7 +5408,11 @@ impl majit_backend::Backend for CallTraceFieldLoadCpu {
     }
 }
 
-fn call_trace_generated_layout() -> (usize, String, char, Vec<String>) {
+// Loading a JitCode can materialize prebuilt constants and enter the runtime.
+// Hold the hook guard first so GIL -> hook-lock cannot invert install's order.
+fn call_trace_generated_layout(
+    _hook_guard: &WalkerQmutHookGuard,
+) -> (usize, String, char, Vec<String>) {
     let jitcode_index = crate::jitcode_runtime::call_trace_jitcode_index()
         .expect("generated `call_trace` jitcode must be in the build-time table");
     assert!(
@@ -5711,7 +5717,8 @@ fn assert_unarmed_call_trace_recorded(
 /// this walk, with no residual call.
 #[test]
 fn unarmed_inlined_callee_entry_walks_call_trace() {
-    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout(&hook_guard);
     assert_eq!(
         arg_classes, "rr",
         "call_trace ABI is (ec, frame); generated={generated:?}"
@@ -5835,7 +5842,9 @@ fn enter_inline_converted_call_trace_caller<'a>(
 /// is popped and `finish_inline_callee_return` writes no dest.
 #[test]
 fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
-    let (call_trace_idx, _arg_classes, _result_type, generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (call_trace_idx, _arg_classes, _result_type, generated) =
+        call_trace_generated_layout(&hook_guard);
     with_unarmed_call_trace_walk(|wc, callee_ec, callee_frame, ec, frame_ptr, session| {
         let (_caller_index, _inline) = enter_inline_converted_call_trace_caller(session, frame_ptr);
         wc.fbw_mode.inline_subwalk = true;
@@ -6173,7 +6182,9 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
 /// image (`blackhole.py convert_and_run_from_pyjitpl`) with no helper frame.
 #[test]
 fn callee_prologue_trace_too_long_aborts_at_call_entry() {
-    let (call_trace_idx, _arg_classes, _result_type, _generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (call_trace_idx, _arg_classes, _result_type, _generated) =
+        call_trace_generated_layout(&hook_guard);
     let call_trace_name = crate::jitcode_runtime::get_jitcode_by_index(call_trace_idx)
         .expect("call_trace jitcode must load")
         .name
@@ -9583,8 +9594,7 @@ fn alloc_records_the_alloc_and_writes_the_ref_dst() {
 }
 
 /// Backend stub for the allocation-rooting tests: `bh_new*` hands back one
-/// caller-owned block so the handler observes a real, dereferenceable
-/// pointer (`new_with_vtable` writes `w_class` into it).
+/// caller-owned block so the recorded ref names real storage.
 struct AllocTestCpu {
     block: i64,
 }
@@ -9660,8 +9670,7 @@ impl majit_backend::Backend for AllocTestCpu {
 /// shadow, so pin it here rather than relying on a side list of executed
 /// allocations, which would duplicate a root the op graph already owns.
 fn alloc_result_is_stamped_onto_its_recorded_op(opname: &str, expected_opcode: OpCode) {
-    // Real backing storage: `new_with_vtable` writes `w_class` into the
-    // returned block, so a synthetic address would be a wild store.
+    // Real backing storage: the recorded ref names this allocation.
     let block: Box<[usize; 32]> = Box::new([0; 32]);
     let cpu = AllocTestCpu {
         block: block.as_ref().as_ptr() as i64,
@@ -13860,10 +13869,11 @@ fn walker_pin_ec_w_tracefunc_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_call_trace_hook_reads_guards_null_hooks() {
+    let hook_guard = WalkerQmutHookGuard::install();
     // `executioncontext.py ExecutionContext.call_trace`:
     // `self.gettrace() is not None or self.profilefunc is not None`,
     // with `gettrace = jit.promote(self.w_tracefunc)`.
-    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout();
+    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout(&hook_guard);
     assert_eq!(
         arg_classes, "rr",
         "call_trace ABI is (ec, frame); generated={generated:?}"
@@ -15416,7 +15426,6 @@ fn float_binop_leaves_are_the_pypy_leaf() {
             !ops.iter().any(|op| op.starts_with("residual_call_irf")),
             "{path} must not residualize the payload; ops={ops:?}"
         );
-        eprintln!("{path} {} ops: {ops:?}", ops.len());
     }
 }
 
@@ -15642,7 +15651,10 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
         );
         eprintln!("{path} {} ops: {ops:?}", ops.len());
     }
-    // `space.newbool` is a singleton, not a boxed alloc.
+    // `space.newbool` is a singleton, not a boxed alloc: the result goes
+    // through the generated `w_bool_from` helper jitcode (one
+    // `inline_call_ir_r`, as in `float_cmp_leaves_are_the_pypy_leaf`), never
+    // `new_with_vtable`.
     let isclose = "pyre_interpreter::objspace::descroperation::_float_isclose";
     let jc = crate::jitcode_runtime::pathed_jitcode(isclose)
         .unwrap_or_else(|| panic!("{isclose} must be a discovered jitcode"));
@@ -15654,9 +15666,18 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
         "{isclose} must record the comparison; ops={ops:?}"
     );
     assert!(
-        !ops.iter()
-            .any(|op| *op == "new_with_vtable" || op.starts_with("residual_call")),
-        "{isclose} must neither box nor call out for its bool; ops={ops:?}"
+        !ops.iter().any(|op| *op == "new_with_vtable"),
+        "{isclose} must not box its bool; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .filter(|op| op.starts_with("inline_call"))
+            .all(|op| *op == "inline_call_ir_r"),
+        "{isclose} may inline_call only the newbool helper; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| op.starts_with("residual_call")),
+        "{isclose} must not residualize the comparison; ops={ops:?}"
     );
     eprintln!("{isclose} {} ops: {ops:?}", ops.len());
     // baseobjspace.py `newbool`: a branch on the value and one prebuilt

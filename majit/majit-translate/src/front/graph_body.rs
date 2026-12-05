@@ -264,6 +264,16 @@ impl GraphBodyProvider {
         program
     }
 
+    /// Drop each crate's artefact mmap. Declarations are already registered;
+    /// a later `LazyGraph` build re-reads that FunDecl body's JSON range from
+    /// the file. `translator.py` keeps the function object, not a copy of its
+    /// bytecode.
+    pub(crate) fn release_mapped_backings(&self) {
+        for krate in &self.crates {
+            krate.llbc.release_mapped_backings();
+        }
+    }
+
     /// `lower_prelinked_crate` restricted to leaf names. The production
     /// pipeline declares every admitted funcobj; a test that only reads
     /// one body should not lower the rest.

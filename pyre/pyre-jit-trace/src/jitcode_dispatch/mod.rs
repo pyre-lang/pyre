@@ -1636,6 +1636,18 @@ fn stamp_traceback_node_concrete<Sym: WalkSym>(
         .set_opref_concrete(node, Value::Ref(majit_ir::GcRef(head as usize)));
 }
 
+/// The inlined frame's pycode, or the jitcode's own pycode when the frame
+/// carries the null / `usize::MAX` sentinel of a non-standard virtualizable.
+fn resolve_inline_w_code(w_code: usize, jitcode_index: i32) -> usize {
+    if w_code == 0 || w_code == usize::MAX {
+        crate::state::code_for_jitcode_index(jitcode_index)
+            .map(|ptr| ptr as usize)
+            .unwrap_or(0)
+    } else {
+        w_code
+    }
+}
+
 fn record_inline_application_traceback<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     exc: OpRef,
@@ -1654,15 +1666,17 @@ fn record_inline_application_traceback<Sym: WalkSym>(
     // A non-standard virtualizable frame in a bridge sub-walk carries the
     // `GcRef(usize::MAX)` sentinel (or null) as `w_code` instead of a real
     // `PyCode` — a synthetic frame with no Python code to anchor a node on.
-    // The host adapter (`record_inline_traceback_for_recording`) dereferences
-    // `w_code` through `createframe_obj`, so a sentinel / garbage pointer would
-    // SIGSEGV.  Skip null / sentinel / non-code; the null + sentinel checks run
-    // before `is_code`, whose `py_type_check` would deref the raw sentinel
-    // (`CAN_BE_TAGGED` is off).
-    let w_code = ctx.inline_w_code();
+    // Resolve the jitcode's own pycode rather than skipping: that skip is
+    // what left inlined raises with an empty traceback. The host adapter
+    // (`record_inline_traceback_for_recording`) dereferences `w_code` through
+    // `createframe_obj`, so a remaining sentinel / garbage pointer would
+    // SIGSEGV. The null + sentinel checks run before `is_code`, whose
+    // `py_type_check` would deref the raw sentinel (`CAN_BE_TAGGED` is off).
+    let w_code = resolve_inline_w_code(ctx.inline_w_code(), consts.jitcode_index);
     if w_code == 0 || w_code == usize::MAX {
         return;
     }
+    let w_globals = ctx.inline_w_globals();
     if !unsafe { pyre_interpreter::pycode::is_code(w_code as pyre_object::PyObjectRef) } {
         return;
     }
@@ -1726,6 +1740,15 @@ fn record_inline_application_traceback<Sym: WalkSym>(
                     consts.jitcode_index,
                     opcode_position as i32,
                 )
+            } else {
+                let live = pyre_object::gc_roots::shadow_stack_get(slot);
+                majit_metainterp::record_inline_application_traceback_for_recording(
+                    live as usize as i64,
+                    w_code as i64,
+                    w_globals as i64,
+                    consts.jitcode_index,
+                    opcode_position as i32,
+                );
             }
         });
         note_forwarded_exc(ctx, exc_concrete, old, exc_ptr);
@@ -1740,19 +1763,31 @@ fn record_inline_application_traceback<Sym: WalkSym>(
         })
         .unwrap_or(OpRef::NONE);
     let frame_hook = majit_metainterp::record_application_traceback_hook_address();
-    if emit_runtime && !frame_hook.is_null() && !exc.is_none() {
-        assert!(
-            !frame.is_none(),
-            "an inlined MIFrame must carry its own red PyFrame"
-        );
-        let jitcode = ctx.trace_ctx.const_int(i64::from(consts.jitcode_index));
-        let opcode = ctx.trace_ctx.const_int(opcode_position as i64);
-        ctx.trace_ctx.call_void_typed_with_effect(
-            frame_hook,
-            &[exc, frame, jitcode, opcode],
-            &[Type::Ref, Type::Ref, Type::Int, Type::Int],
-            default_effect_info(),
-        );
+    if emit_runtime && !exc.is_none() {
+        if !frame.is_none() && !frame_hook.is_null() {
+            let jitcode = ctx.trace_ctx.const_int(i64::from(consts.jitcode_index));
+            let opcode = ctx.trace_ctx.const_int(opcode_position as i64);
+            ctx.trace_ctx.call_void_typed_with_effect(
+                frame_hook,
+                &[exc, frame, jitcode, opcode],
+                &[Type::Ref, Type::Ref, Type::Int, Type::Int],
+                default_effect_info(),
+            );
+        } else {
+            let inline_hook = majit_metainterp::record_inline_application_traceback_hook_address();
+            if !inline_hook.is_null() {
+                let w_code_op = ctx.trace_ctx.const_ref(w_code as i64);
+                let w_globals_op = ctx.trace_ctx.const_ref(w_globals as i64);
+                let jitcode = ctx.trace_ctx.const_int(i64::from(consts.jitcode_index));
+                let opcode = ctx.trace_ctx.const_int(opcode_position as i64);
+                ctx.trace_ctx.call_void_typed_with_effect(
+                    inline_hook,
+                    &[exc, w_code_op, w_globals_op, jitcode, opcode],
+                    &[Type::Ref, Type::Ref, Type::Ref, Type::Int, Type::Int],
+                    default_effect_info(),
+                );
+            }
+        }
     }
 }
 
@@ -1990,7 +2025,10 @@ fn traceback_node_site<Sym: WalkSym>(
         (session.recording_jitcode_index, w_code)
     } else {
         ctx.inline_callee_consts.map_or((-1, 0), |consts| {
-            (consts.jitcode_index, ctx.inline_w_code())
+            (
+                consts.jitcode_index,
+                resolve_inline_w_code(ctx.inline_w_code(), consts.jitcode_index),
+            )
         })
     };
     if w_code == 0 || w_code == usize::MAX {
@@ -7514,6 +7552,7 @@ fn write_ref_reg<Sym: WalkSym>(
     {
         *c_slot = sanitized;
     }
+    ctx.frame_state.borrow_mut().vstack_last_ref = value;
     Ok(())
 }
 
@@ -10844,6 +10883,231 @@ pub fn foriter_body_pc_at(frame: usize, resume_py_pc: usize) -> Option<usize> {
     let unit = foriter_unit_at(frame, resume_py_pc)?;
     let code = unsafe { &*frame_raw_code(frame)? };
     Some(crate::pyjitpl::semantic_fallthrough_pc(code, unit))
+}
+
+/// True when the code unit at `pc` is an inline-cache pad.
+pub fn py_unit_is_cache(frame: usize, pc: usize) -> bool {
+    let Some(raw_code) = frame_raw_code(frame) else {
+        return false;
+    };
+    matches!(
+        pyre_interpreter::decode_instruction_at(unsafe { &*raw_code }, pc),
+        Some((pyre_interpreter::Instruction::Cache, _))
+    )
+}
+
+/// Park a live frame that is sitting on a `CACHE` unit of a header `FOR_ITER`,
+/// on that `FOR_ITER`'s semantic fallthrough (`STORE_FAST` / `STORE_NAME`),
+/// or on the `LOAD_FAST` / `LOAD_FAST_BORROW` that reads the stored name,
+/// back at the `FOR_ITER`.
+///
+/// `close_loop_restart_pc` uses `loop_header_pc + 1` when the merge marker's
+/// Python pc equals the header. That +1 assumes the walk already advanced
+/// `valuestackdepth` through a super-instruction. A virtualized `FOR_ITER`
+/// leaves the GET_ITER index-or-NULL slot on TOS, so dispatch then no-ops
+/// `CACHE` onto the fallthrough store and writes that NULL.
+///
+/// A generator `FOR_ITER` has a one-unit `CACHE` pad. GuardNonnull of the
+/// dest is recorded after the store/load DebugMergePoints (`pyjitpl.py`
+/// `_establish_nullity` / `opimpl_goto_if_not_ptr_nonzero` resumepc is the
+/// goto, but the compiled loop's last DMP before that guard is already the
+/// load). CRN then parks on `LOAD_FAST_BORROW` with the GET_ITER
+/// index-or-NULL still on TOS. Dispatch would load the name the store
+/// either wrote as NULL or never wrote.
+///
+/// The success-path push of that dest sits above GET_ITER's two slots; pop
+/// it so the rewound `FOR_ITER` still peeks the iterator.
+///
+/// Residual (`rlib/jit.py` `dont_look_inside`): compiled-loop CRN park
+/// (`pyjitpl.py` `_establish_nullity`) is JIT-dispatch, and the helper
+/// lives outside the interpreter minting closure.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn rewind_foriter_cache_park(frame: &mut pyre_interpreter::pyframe::PyFrame) -> bool {
+    let next = frame.next_instr();
+    let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());
+    // `valuestackdepth` is absolute (`stack_base + extra`). GET_ITER
+    // leaves iterator + index-or-NULL (`extra >= 2`). `extra < 2` is
+    // either empty (`peek` would read a local) or a single leftover
+    // null, not that pair.
+    if next == 0 || extra < 2 || !frame.peek().is_null() {
+        return false;
+    }
+    let frame_addr = frame as *const pyre_interpreter::pyframe::PyFrame as usize;
+    let Some(raw_code) = frame_raw_code(frame_addr) else {
+        return false;
+    };
+    let code = unsafe { &*raw_code };
+    let Some(owner) = foriter_header_for_null_tos_park(code, next) else {
+        return false;
+    };
+    let fallthrough = crate::pyjitpl::semantic_fallthrough_pc(code, owner);
+    if next == fallthrough && extra > 2 {
+        let _ = frame.popvalue_maybe_none();
+    }
+    frame.set_last_instr_from_next_instr(owner);
+    true
+}
+
+/// `FOR_ITER` that owns a null-TOS park at `next`: the `CACHE` pad of that
+/// header, its `semantic_fallthrough_pc` (the store of the item), or the
+/// load of that stored name.
+fn foriter_header_for_null_tos_park(
+    code: &pyre_interpreter::CodeObject,
+    next: usize,
+) -> Option<usize> {
+    let owner = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, next - 1);
+    let owner_is_foriter = matches!(
+        pyre_interpreter::decode_instruction_at(code, owner).map(|pair| pair.0),
+        Some(pyre_interpreter::Instruction::ForIter { .. })
+    );
+    if owner_is_foriter {
+        let next_is_cache = matches!(
+            pyre_interpreter::decode_instruction_at(code, next).map(|pair| pair.0),
+            Some(pyre_interpreter::Instruction::Cache)
+        );
+        let next_is_fallthrough = crate::pyjitpl::semantic_fallthrough_pc(code, owner) == next;
+        if next_is_cache || next_is_fallthrough {
+            return Some(owner);
+        }
+    }
+    let mut pc = 0;
+    while pc < next {
+        if matches!(
+            pyre_interpreter::decode_instruction_at(code, pc).map(|pair| pair.0),
+            Some(pyre_interpreter::Instruction::ForIter { .. })
+        ) && crate::pyjitpl::semantic_fallthrough_pc(code, pc) == next
+        {
+            return Some(pc);
+        }
+        pc += 1;
+    }
+    foriter_header_for_load_after_store(code, next)
+}
+
+/// `resume_execute_frame` for a CRN that parked after `YIELD_VALUE`
+/// without pushing the sent value. `next()` sends `w_None`; GET_ITER's
+/// index-or-NULL is still TOS. Rewinding that park to `FOR_ITER` re-runs
+/// the iterator and can yield a RETURN's implicit None. Push the sent
+/// value so `POP_TOP` consumes it and the GET_ITER slot stays.
+///
+/// `YIELD_VALUE` has a one-unit CACHE pad. Compiled-loop CRN parks on
+/// that CACHE (`next` is not `RESUME`); `owning_instruction` walks it
+/// back to the yield. A specialised `RESUME_CHECK` is the same park.
+///
+/// Residual (`rlib/jit.py` `dont_look_inside`): same JIT-dispatch
+/// boundary as [`rewind_foriter_cache_park`].
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn push_resume_send_none_if_parked(frame: &mut pyre_interpreter::pyframe::PyFrame) -> bool {
+    let next = frame.next_instr();
+    let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());
+    if next == 0 || extra < 2 || !frame.peek().is_null() {
+        return false;
+    }
+    let frame_addr = frame as *const pyre_interpreter::pyframe::PyFrame as usize;
+    let Some(raw_code) = frame_raw_code(frame_addr) else {
+        return false;
+    };
+    let code = unsafe { &*raw_code };
+    if !resume_send_park_after_yield(code, next) {
+        return false;
+    }
+    frame.pushvalue(pyre_object::w_none());
+    true
+}
+
+/// GuardNonnull of a generator `FOR_ITER` dest can sit after the store and
+/// the load DebugMergePoints. CRN then parks on `LOAD_FAST` /
+/// `LOAD_FAST_BORROW` of the name that store wrote. The GET_ITER
+/// index-or-NULL is still TOS (the store already popped the dest).
+fn foriter_header_for_load_after_store(
+    code: &pyre_interpreter::CodeObject,
+    next: usize,
+) -> Option<usize> {
+    let next_is_load = matches!(
+        pyre_interpreter::decode_instruction_at(code, next).map(|pair| pair.0),
+        Some(
+            pyre_interpreter::Instruction::LoadFast { .. }
+                | pyre_interpreter::Instruction::LoadFastBorrow { .. }
+        )
+    );
+    if !next_is_load {
+        return None;
+    }
+    let store = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, next - 1);
+    let store_is_store = matches!(
+        pyre_interpreter::decode_instruction_at(code, store).map(|pair| pair.0),
+        Some(
+            pyre_interpreter::Instruction::StoreFast { .. }
+                | pyre_interpreter::Instruction::StoreName { .. }
+        )
+    );
+    if !store_is_store {
+        return None;
+    }
+    foriter_whose_store_is(code, store)
+}
+
+/// CRN after `YIELD_VALUE` with the sent value not yet pushed: the
+/// yield's CACHE pad, the following `RESUME` / `RESUME_CHECK`, or a
+/// CACHE of that resume. The FOR_ITER/STORE/LOAD chain is not required;
+/// `POP_TOP` of the sent `None` is what keeps GET_ITER's index-or-NULL.
+fn resume_send_park_after_yield(code: &pyre_interpreter::CodeObject, next: usize) -> bool {
+    let Some((instr, _)) = pyre_interpreter::decode_instruction_at(code, next) else {
+        return false;
+    };
+    if instruction_is_resume(&instr) {
+        return next > 0 && owning_is_yield_value(code, next - 1);
+    }
+    if !matches!(instr, pyre_interpreter::Instruction::Cache) || next == 0 {
+        return false;
+    }
+    let owner = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, next - 1);
+    if owning_is_yield_value(code, owner) {
+        return true;
+    }
+    matches!(
+        pyre_interpreter::decode_instruction_at(code, owner).map(|pair| pair.0),
+        Some(instr) if instruction_is_resume(&instr)
+    ) && owner > 0
+        && owning_is_yield_value(code, owner - 1)
+}
+
+fn instruction_is_resume(instr: &pyre_interpreter::Instruction) -> bool {
+    matches!(
+        instr,
+        pyre_interpreter::Instruction::Resume { .. }
+            | pyre_interpreter::Instruction::ResumeCheck
+            | pyre_interpreter::Instruction::ResumeCheckJit
+            | pyre_interpreter::Instruction::InstrumentedResume
+    )
+}
+
+fn owning_is_yield_value(code: &pyre_interpreter::CodeObject, pos: usize) -> bool {
+    let owner = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, pos);
+    matches!(
+        pyre_interpreter::decode_instruction_at(code, owner).map(|pair| pair.0),
+        Some(
+            pyre_interpreter::Instruction::YieldValue { .. }
+                | pyre_interpreter::Instruction::InstrumentedYieldValue
+        )
+    )
+}
+
+fn foriter_whose_store_is(code: &pyre_interpreter::CodeObject, store: usize) -> Option<usize> {
+    let mut pc = 0;
+    while pc < store {
+        if matches!(
+            pyre_interpreter::decode_instruction_at(code, pc).map(|pair| pair.0),
+            Some(pyre_interpreter::Instruction::ForIter { .. })
+        ) && crate::pyjitpl::semantic_fallthrough_pc(code, pc) == store
+        {
+            return Some(pc);
+        }
+        pc += 1;
+    }
+    None
 }
 
 /// Whether an in-flight FOR_ITER continuation belongs to `frame` at this
@@ -17356,6 +17620,12 @@ fn handle<Sym: WalkSym>(
             write_hint_bool(ctx, op.pc, dst, ctx.trace_ctx.is_likely_virtual(src))?;
             Ok((DispatchOutcome::Continue, op.next_pc))
         }
+        "int_isvirtual/r>i" => {
+            let src = read_ref_reg(code, op, 0, ctx)?;
+            let dst = code[op.pc + 2] as usize;
+            write_hint_bool(ctx, op.pc, dst, ctx.trace_ctx.is_likely_virtual(src))?;
+            Ok((DispatchOutcome::Continue, op.next_pc))
+        }
         "ref_isvirtual/r>i" => {
             let src = read_ref_reg(code, op, 0, ctx)?;
             let dst = code[op.pc + 2] as usize;
@@ -17430,21 +17700,9 @@ fn handle<Sym: WalkSym>(
                 }
                 _ => None,
             };
-            if let Some(ptr) =
-                alloc_pin
-                    .as_ref()
-                    .map(|pin| pin.get().0)
-                    .or_else(|| match concrete {
-                        Some(Value::Ref(r)) => Some(r.0),
-                        _ => None,
-                    })
-                && let Some(w_class) = descr.as_size_descr().and_then(|size| size.w_class_obj())
-            {
-                unsafe {
-                    (*(ptr as *mut pyre_object::PyObject)).w_class =
-                        w_class as pyre_object::PyObjectRef;
-                }
-            }
+            // `bh_new_with_vtable` writes both header words when the backend
+            // has a class-word offset, so this arm does not store `w_class`
+            // again.
             let concrete = alloc_pin
                 .as_ref()
                 .map(|pin| Value::Ref(pin.get()))

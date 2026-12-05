@@ -19617,6 +19617,22 @@ fn descend_generatorentry<Sym: WalkSym>(
     }
     ctx.trace_ctx.record_guard(OpCode::GuardNoException, &[]);
     walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+    // `_send_ex` after `_invoke_execute_frame`. CALL_ASSEMBLER dest is the
+    // portal result; a RETURN is `w_none` (a real object). `bh_send_ex_tail`
+    // collapses a finished frame to null so FOR_ITER's GuardNonnull is the
+    // loop exit. The 1-yield arm records the same check via
+    // `bind_generator_resume_foriter_item`; this several-yields token skipped
+    // it and stored the implicit None as an item.
+    let answer = ctx.trace_ctx.call_ref_typed_with_effect(
+        pyre_interpreter::residual_word_addr!(2, bh_send_ex_tail) as *const (),
+        &[ca_result, iter_op],
+        &[majit_ir::Type::Ref, majit_ir::Type::Ref],
+        majit_metainterp::default_effect_info(),
+    );
+    let tail = bh_send_ex_tail(concrete as pyre_object::PyObjectRef, iter_obj);
+    ctx.trace_ctx
+        .set_opref_concrete(answer, majit_ir::Value::Ref(majit_ir::GcRef(tail as usize)));
+    write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', answer)?;
     Ok(Some((DispatchOutcome::Continue, op.next_pc)))
 }
 
@@ -28738,7 +28754,7 @@ pub(crate) enum SubwalkFrameKind {
 /// child (`try_walker_inline_user_call`). A generator-resume portal uses
 /// the same stamps for the FOR_ITER that entered it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct PythonPortalSubwalkSite {
+pub(crate) struct PythonPortalSubwalkSite {
     entry_py_pc: EntryPyPc,
     outer_resume_marker_jit_pc: Option<usize>,
     outer_jitcode_index: u32,
@@ -28747,7 +28763,7 @@ struct PythonPortalSubwalkSite {
     outer_active_boxes: Vec<OpRef>,
 }
 
-fn python_portal_subwalk_site<Sym: WalkSym>(
+pub(crate) fn python_portal_subwalk_site<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     call_pc: usize,
     parent_inline_subwalk: bool,

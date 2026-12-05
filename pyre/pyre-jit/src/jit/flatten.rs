@@ -5656,26 +5656,22 @@ pub fn build_build_slice_fn_residual_call_ir_r_insn(
     )
 }
 
-/// Lower a BOOL-family pre-rtype HLOp `bool(operand) → result` to
-/// the equivalent post-rtype `residual_call_r_i(ConstInt(fn_idx),
-/// ListR([operand]), Descr) → reg` Insn.  `truth_fn` has signature
-/// `(ref) → int` (no Int `op_val` argument), so the lowered shape
-/// has no leading `ListI` — the inline `build_truth_fn_residual_call_r_i_insn`
-/// in codewriter.rs's `Instruction::PopJumpIfFalse` arm with
-/// `args_i = []`, `args_r = [cond_reg]` produces `kinds = "r"` +
-/// `reskind = 'i'` →
-/// `residual_call_r_i`.
+/// Lower a BOOL-family pre-rtype HLOp `bool(operand) → result` to the
+/// canonical `inline_call_r_i(JitCode, ListR([operand])) → Int` emitted
+/// by RPython's `jtransform.py handle_regular_call` for
+/// `opcode_ops::truth_value`.  Walking that body traces `is_true` the
+/// same way UNARY_NOT traces `not_`.  A build whose body
+/// [`fully_bound_callee_body`] declines keeps the MayForce residual
+/// `residual_call_r_i` (`bh_truth_fn`).
 ///
-/// `bool` is a single HLOp opname (no inplace siblings, unlike
-/// BINARY_OP / COMPARE_OP).  Returns `None` for non-`bool`
-/// opnames.
+/// `truth_fn` has signature `(ref) → int` (no Int `op_val` argument),
+/// so both the inline_call and the residual have no leading `ListI`.
+/// The dispatcher must emit `dst_reg` with `Kind::Int` regardless of
+/// the HLOp result Variable's recorded kind — `emit_frontend_bool`
+/// records the result as `Kind::Ref` (matching `op.bool(w_value)` at
+/// flowspace), but the post-rtype Insn carries an Int destination.
 ///
-/// BOOL family lowering — same per-family pattern as the BINARY_OP
-/// and COMPARE_OP retirements but a different residual_call shape.
-/// Production walker emits the lowered Insn via
-/// [`build_truth_fn_residual_call_r_i_insn`] at PopJumpIfFalse /
-/// PopJumpIfTrue; this helper reconstructs the same Insn from the
-/// `bool` HLOp for the post-walker dispatcher.
+/// Returns `None` for non-`bool` opnames.
 pub fn lower_bool_hlop_to_insn<F, LC>(
     op: &super::flow::SpaceOperation,
     ctx: &LoweringContext,
@@ -5697,12 +5693,12 @@ where
     // the HLOp result Variable's recorded kind.  `emit_frontend_bool`
     // currently records the result as `Kind::Ref` (matching the
     // upstream `op.bool(w_value)` HLOp result type at the flowspace
-    // level), but the post-rtype `residual_call_r_i` Insn carries an
-    // Int destination register — the byte-equivalence check vs the
-    // inline emit (`scratch_truth = fresh_var(Kind::Int, ...)`)
-    // requires forcing Int here.  Matches upstream
-    // `jtransform.py`-style rtype rewrite that retypes the bool
-    // result to `Bool`/`Int` before flatten_graph runs.
+    // level), but the post-rtype Insn carries an Int destination
+    // register — the byte-equivalence check vs the inline emit
+    // (`scratch_truth = fresh_var(Kind::Int, ...)`) requires forcing
+    // Int here.  Matches upstream `jtransform.py`-style rtype rewrite
+    // that retypes the bool result to `Bool`/`Int` before flatten_graph
+    // runs.
     let result_reg = match &op.result {
         Some(super::flow::FlowValue::Variable(var)) => {
             let r = get_register(*var);
@@ -5711,6 +5707,13 @@ where
         _ => return None,
     };
     let arg_operand = flatten_arg_with_lowering(&op.args[0], get_register, lower_constant);
+    if let Some(insn) = build_orthodox_inline_call_r_i(
+        inline_call_targets::TRUTH_VALUE,
+        arg_operand.clone(),
+        result_reg,
+    ) {
+        return Some(insn);
+    }
     Some(build_residual_call_r_i_insn_from_operands(
         ctx.truth_fn_idx,
         arg_operand,
@@ -6857,6 +6860,8 @@ pub(crate) mod inline_call_targets {
     pub const POS: &str = "pyre_interpreter::objspace::descroperation::pos";
     /// UNARY_NOT — `lower_unary_not_hlop_to_insn`.
     pub const NOT: &str = "pyre_interpreter::baseobjspace::not_";
+    /// BOOL / POP_JUMP_IF_* — `lower_bool_hlop_to_insn`.
+    pub const TRUTH_VALUE: &str = "pyre_interpreter::opcode_ops::truth_value";
     /// IS_OP — `lower_compare_op_hlop_to_insn`.
     pub const IS_OP: &str = "pyre_interpreter::runtime_ops::is_op";
     /// LIST_EXTEND — `lower_list_extend_hlop_to_insn`.
@@ -6949,6 +6954,24 @@ fn build_orthodox_inline_call_r_r(
     dst_reg: Register,
 ) -> Option<Insn> {
     build_orthodox_inline_call_r_r_n(canonical_path, vec![value], dst_reg)
+}
+
+/// `jtransform.py handle_regular_call` for a `(Ref) → Int` body:
+/// `inline_call_r_i(JitCode, ListR(refs)) → int_reg`.
+fn build_orthodox_inline_call_r_i(
+    canonical_path: &'static str,
+    value: Operand,
+    dst_reg: Register,
+) -> Option<Insn> {
+    let jitcode = fully_bound_callee_body(canonical_path)?;
+    Some(Insn::op_with_result(
+        "inline_call_r_i",
+        vec![
+            Operand::descr(DescrOperand::JitCode(jitcode)),
+            Operand::ListOfKind(ListOfKind::new(Kind::Ref, vec![value])),
+        ],
+        dst_reg,
+    ))
 }
 
 /// `jtransform.py handle_regular_call` for a `(Ref, …) → Ref` body:
@@ -9662,6 +9685,32 @@ mod tests {
         is_inline_ir_r_named(insn, "compare_value_from_tag") || is_residual_ir_r_fn(insn, 13)
     }
 
+    fn is_inline_r_i_named(insn: &Insn, name: &str) -> bool {
+        matches!(
+            insn,
+            Insn::Op { opname, args, .. }
+                if opname == "inline_call_r_i"
+                    && matches!(
+                        args.first(),
+                        Some(Operand::Descr(descr))
+                            if matches!(&**descr, DescrOperand::JitCode(jc) if jc.name() == name)
+                    )
+        )
+    }
+
+    fn is_residual_r_i_fn(insn: &Insn, fn_idx: i64) -> bool {
+        matches!(
+            insn,
+            Insn::Op { opname, args, .. }
+                if opname == "residual_call_r_i"
+                    && matches!(args.first(), Some(Operand::ConstInt(v)) if *v == fn_idx)
+        )
+    }
+
+    fn is_lowered_bool_op(insn: &Insn) -> bool {
+        is_inline_r_i_named(insn, "truth_value") || is_residual_r_i_fn(insn, 17)
+    }
+
     #[test]
     fn flatten_graph_with_lowering_lowers_retired_family_hlops() {
         // a graph carrying one HLOp from each of the four
@@ -9736,18 +9785,12 @@ mod tests {
             ssarepr.insns
         );
 
-        // BOOL `bool` → residual_call_r_i with fn_idx=17.
-        let bool_call = ssarepr.insns.iter().find(|insn| {
-            matches!(
-                insn,
-                Insn::Op { opname, args, .. }
-                    if opname == "residual_call_r_i"
-                        && matches!(args.first(), Some(Operand::ConstInt(17)))
-            )
-        });
+        // BOOL `bool` → inline_call_r_i when the body is bound,
+        // otherwise residual_call_r_i with fn_idx=17.
+        let bool_call = ssarepr.insns.iter().find(|insn| is_lowered_bool_op(insn));
         assert!(
             bool_call.is_some(),
-            "expected BOOL residual_call: {:?}",
+            "expected BOOL inline_call or residual_call: {:?}",
             ssarepr.insns
         );
 
@@ -10804,17 +10847,11 @@ mod tests {
 
     #[test]
     fn lower_bool_hlop_to_insn_emits_residual_call_r_i() {
-        // Lowering a `bool(operand) →
-        // result` HLOp must produce the same Insn shape that
-        // `build_truth_fn_residual_call_r_i_insn` produces inline at the
-        // PopJumpIfFalse / PopJumpIfTrue callsites
-        // (codewriter.rs's `Instruction::PopJumpIfFalse` /
-        // `Instruction::PopJumpIfTrue` arms): `residual_call_r_i`
-        // with args `[ConstInt(fn_idx), ListR([cond]), Descr]` and a
-        // Register(Int) result.  No `ListI` — `truth_fn` has no
-        // scalar Int arg, so `args_i` is empty in
-        // `build_truth_fn_residual_call_r_i_insn` and the `ListI` push branch
-        // doesn't fire.
+        // Dual-path: a fully-bound `opcode_ops::truth_value` body emits
+        // `inline_call_r_i`; otherwise the MayForce residual
+        // `build_truth_fn_residual_call_r_i_insn` shape
+        // (`residual_call_r_i` with `[ConstInt(fn_idx), ListR([cond]),
+        // Descr]` and a Register(Int) result, no `ListI`).
         let cond = Variable::new(VariableId(0), Kind::Ref);
         let result = Variable::new(VariableId(1), Kind::Int);
         let op = SpaceOperation::new("bool", vec![cond.into()], Some(result.into()), 5);
@@ -10834,8 +10871,31 @@ mod tests {
                 args,
                 result: Some(reg),
             } => {
-                assert_eq!(opname, "residual_call_r_i");
                 assert_eq!(reg, Register::new(Kind::Int, 1));
+                if bound_inline_call_target(super::inline_call_targets::TRUTH_VALUE) {
+                    assert_eq!(opname, "inline_call_r_i");
+                    assert!(
+                        matches!(&args[0], Operand::Descr(descr) if matches!(&**descr, DescrOperand::JitCode(_))),
+                        "truth_value inline target, got {:?}",
+                        args[0]
+                    );
+                    match &args[1] {
+                        Operand::ListOfKind(list) => {
+                            assert_eq!(list.kind, Kind::Ref);
+                            assert_eq!(list.content.len(), 1);
+                            assert!(matches!(
+                                &list.content[0],
+                                Operand::Register(Register {
+                                    kind: Kind::Ref,
+                                    index: 0
+                                })
+                            ));
+                        }
+                        other => panic!("expected ListOfKind(Ref, 1), got {other:?}"),
+                    }
+                    return;
+                }
+                assert_eq!(opname, "residual_call_r_i");
                 assert_eq!(args.len(), 3);
                 match &args[0] {
                     Operand::ConstInt(v) => assert_eq!(*v, 23),
@@ -10887,10 +10947,9 @@ mod tests {
 
     #[test]
     fn build_truth_fn_residual_call_r_i_insn_matches_lower_helper() {
-        // Byte-equivalence cross-check: the production helper
-        // (reg-index API) produces the same Insn as the probe-side
-        // helper (SpaceOperation API) when fed the corresponding
-        // `bool` HLOp.
+        // Dual-path: a fully-bound `truth_value` body emits
+        // `inline_call_r_i`; otherwise the residual constructor
+        // (reg-index API) matches the SpaceOperation lowering.
         let cond = Variable::new(VariableId(0), Kind::Ref);
         let result = Variable::new(VariableId(1), Kind::Int);
         let ctx = LoweringContext {
@@ -10903,6 +10962,17 @@ mod tests {
         let lowered = lower_bool_hlop_to_insn(&hlop, &ctx, &mut get_register, &mut lower_constant)
             .expect("BOOL HLOp must lower");
         let prod = build_truth_fn_residual_call_r_i_insn(31, 0, 1);
+        if bound_inline_call_target(super::inline_call_targets::TRUTH_VALUE) {
+            match &lowered {
+                Insn::Op { opname, .. } if opname == "inline_call_r_i" => {}
+                other => panic!("expected inline_call_r_i, got {other:?}"),
+            }
+            match &prod {
+                Insn::Op { opname, .. } if opname == "residual_call_r_i" => {}
+                other => panic!("residual constructor must stay residual, got {other:?}"),
+            }
+            return;
+        }
         assert_eq!(format!("{lowered:?}"), format!("{prod:?}"));
     }
 
@@ -14822,7 +14892,7 @@ mod tests {
                     assert!(
                         matches!(&args[0], Operand::Descr(descr)
                             if matches!(&**descr, DescrOperand::JitCode(jc)
-                                if jc.name() == "load_global_value")),
+                                if matches!(jc.name(), "load_global_value" | "load_global_value__AccessDirect_None"))),
                         "LOAD_GLOBAL_VALUE jitcode, got {:?}",
                         args[0]
                     );
@@ -14909,7 +14979,7 @@ mod tests {
                     assert!(
                         matches!(&args[0], Operand::Descr(descr)
                             if matches!(&**descr, DescrOperand::JitCode(jc)
-                                if jc.name() == "load_name_value")),
+                                if matches!(jc.name(), "load_name_value" | "load_name_value__AccessDirect_None"))),
                         "LOAD_NAME_VALUE jitcode, got {:?}",
                         args[0]
                     );
@@ -15117,6 +15187,7 @@ mod tests {
                 );
                 match &args[1] {
                     Operand::ListOfKind(list) => {
+                        assert_eq!(list.kind, Kind::Ref);
                         assert_eq!(list.content.len(), 3, "map_add is 3-Ref");
                     }
                     other => panic!("expected ListR, got {other:?}"),

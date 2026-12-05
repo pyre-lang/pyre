@@ -4087,10 +4087,10 @@ impl TraceCtx {
 
     /// RPython pyjitpl.py opimpl_conditional_call_ir_v: emit CondCallN.
     ///
-    /// Leftover `opimpl_cond_call_void` still classifies the callee through
-    /// `JitCallTarget.effect_info_slot` (`call.py getcalldescr` extraeffect
-    /// without a decoded `d` operand). Canonical `opimpl_conditional_call_ir_v`
-    /// records the pool descr via [`Self::cond_call_void_typed_with_descr`].
+    /// Slot-based classification through `JitCallTarget.effect_info_slot`
+    /// (`call.py getcalldescr` extraeffect without a decoded `d` operand).
+    /// Canonical `opimpl_conditional_call_ir_v` records the pool descr via
+    /// [`Self::cond_call_void_typed_with_descr`].
     pub fn cond_call_void_typed(
         &mut self,
         condition: OpRef,
@@ -4123,9 +4123,8 @@ impl TraceCtx {
 
     /// RPython pyjitpl.py opimpl_conditional_call_value_ir_i: emit CondCallValueI.
     ///
-    /// Leftover `BC_COND_CALL_VALUE_INT` still rebuilds the descr from a
-    /// target slot. Canonical `BC_CONDITIONAL_CALL_VALUE_IR_I` records the
-    /// pool descr via [`Self::cond_call_value_int_typed_with_descr`].
+    /// Slot-based descr rebuild. Canonical `BC_CONDITIONAL_CALL_VALUE_IR_I`
+    /// records the pool descr via [`Self::cond_call_value_int_typed_with_descr`].
     /// `resvalue` is the executor result (`execute_and_record_varargs`
     /// → `history.record(..., resvalue)` / `_make_op`).
     pub fn cond_call_value_int_typed(
@@ -4174,9 +4173,8 @@ impl TraceCtx {
     /// numeric value (`history.py` `ConstInt` vs `ConstPtr`
     /// pin distinct types at construction).
     ///
-    /// Leftover `BC_COND_CALL_VALUE_REF` still rebuilds the descr from a
-    /// target slot. Canonical `BC_CONDITIONAL_CALL_VALUE_IR_R` records the
-    /// pool descr via [`Self::cond_call_value_ref_typed_with_descr`].
+    /// Slot-based descr rebuild. Canonical `BC_CONDITIONAL_CALL_VALUE_IR_R`
+    /// records the pool descr via [`Self::cond_call_value_ref_typed_with_descr`].
     /// `resvalue` is the executor result (`execute_and_record_varargs`
     /// → `history.record(..., resvalue)` / `_make_op`).
     pub fn cond_call_value_ref_typed(

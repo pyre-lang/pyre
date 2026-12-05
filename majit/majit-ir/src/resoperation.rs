@@ -6472,6 +6472,20 @@ mod tests {
     }
 
     #[test]
+    fn cloned_wide_stamp_survives_drop_of_the_original() {
+        let arena = crate::compile_arena::CompileArena::new();
+        let op = Op::new(OpCode::IntAdd, &[]);
+        op.set_value(crate::value::Value::Float(3.25), &arena);
+        let cloned = op.clone();
+        let changed = op.copy_and_change(OpCode::IntAdd, None, None);
+        assert_eq!(cloned.get_value(), Some(crate::value::Value::Float(3.25)));
+        assert_eq!(changed.get_value(), Some(crate::value::Value::Float(3.25)));
+        drop(op);
+        assert_eq!(cloned.get_value(), Some(crate::value::Value::Float(3.25)));
+        assert_eq!(changed.get_value(), Some(crate::value::Value::Float(3.25)));
+    }
+
+    #[test]
     fn descr_peek_leaves_count_unchanged() {
         fn check(op: &Op, installed: &DescrRef) {
             let before = std::sync::Arc::strong_count(installed);

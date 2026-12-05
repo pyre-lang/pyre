@@ -352,6 +352,9 @@ impl RuntimeBhDescr {
                 CanonicalBhDescr::Call { calldescr } => {
                     crate::call_descr::call_descr_from_bh(calldescr)
                 }
+                CanonicalBhDescr::InteriorField { .. } => {
+                    crate::pyjitpl::dispatch::interiorfield_descr_ref_from_bh(canonical).1
+                }
                 _ => crate::pyjitpl::dispatch::field_descr_ref_from_bh(canonical).1,
             })),
             _ => None,
@@ -371,7 +374,9 @@ impl RuntimeBhDescr {
             Self::Descr(canonical)
                 if matches!(
                     canonical.as_ref(),
-                    CanonicalBhDescr::Field { .. } | CanonicalBhDescr::Call { .. }
+                    CanonicalBhDescr::Field { .. }
+                        | CanonicalBhDescr::Call { .. }
+                        | CanonicalBhDescr::InteriorField { .. }
                 ) =>
             {
                 Self::ResolvedDescr {
@@ -605,7 +610,7 @@ pub(crate) fn global_build_jitcodes() -> &'static [std::sync::Arc<JitCode>] {
 /// produced eagerly; pyre's runtime jitcodes are emitted on demand
 /// per-Python-frame and lack a global allocation index, so the pool
 /// is per-`JitCode` here as a sibling of the canonical `core`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct JitCodeExecState {
     /// Descriptor pool — indexed by the 2-byte `j`/`d` argcode operand.
     pub descrs: Vec<RuntimeBhDescr>,
@@ -631,6 +636,24 @@ pub struct JitCodeExecState {
     /// An ordinary inline JitCode leaves this false; `add_sub_jitcode`
     /// refuses a callee that latched it.
     pub reads_identity_slots: bool,
+    /// Post-regalloc Ref-bank color of the portal jitdriver's first red
+    /// (`frame`; `interp_jit.py` `reds = ['frame', 'ec']`). Unique-walk
+    /// analog of `PyJitCodeMetadata.portal_frame_reg`:
+    /// `record_inline_application_traceback` reads
+    /// `registers_r[portal_frame_reg]`. `u16::MAX` when the body has no
+    /// portal frame red (skeletons, helpers). 0 is a valid color.
+    pub portal_frame_reg: u16,
+}
+
+impl Default for JitCodeExecState {
+    fn default() -> Self {
+        Self {
+            descrs: Vec::new(),
+            jit_merge_point_offset: None,
+            reads_identity_slots: false,
+            portal_frame_reg: u16::MAX,
+        }
+    }
 }
 
 // Wrapper `JitCode` — runtime jitcode = canonical core + descr pool.
@@ -1326,6 +1349,32 @@ impl JitCode {
         }
         Ok(site)
     }
+
+    /// `pyjitpl.py MIFrame.make_result_of_lastop`: the dest register is
+    /// `ord(self.bytecode[self.pc-1])` and the bank is
+    /// `self.jitcode._resulttypes[self.pc]`.
+    ///
+    /// A caller suspended in a residual `CALL` (not `BC_INLINE_CALL`) still
+    /// records that pair. Resume uses it to wire the callee's return when
+    /// `inline_call_ending_at` cannot see an inline-call encoding.
+    pub fn result_slot_at_pc(&self, pc: usize) -> Option<(JitArgKind, usize)> {
+        let body = self.try_body()?;
+        let kind = body
+            .resulttypes
+            .as_ref()
+            .and_then(|types| types.get(&pc).copied())?;
+        let dest = *body.code.get(pc.checked_sub(1)?)?;
+        if dest == NO_RETURN_REG {
+            return None;
+        }
+        let kind = match kind {
+            'i' => JitArgKind::Int,
+            'r' => JitArgKind::Ref,
+            'f' => JitArgKind::Float,
+            _ => return None,
+        };
+        Some((kind, dest as usize))
+    }
 }
 
 /// Why [`JitCode::inline_resume_site_for`] declined a caller/callee pair.
@@ -1762,12 +1811,6 @@ mod tests {
         // Canonical RPython `conditional_call_*` / `record_known_result_*`
         // keys (`blackhole.py bhimpl_conditional_call_ir_v` + `:621-630`) are pinned at the
         // distinct bytes [`BC_CONDITIONAL_CALL_*`] / [`BC_RECORD_KNOWN_RESULT_*`].
-        // The pyre-only helper-side proc-macro adapter keys
-        // `cond_call_*_ext/P` / `record_known_result_*_ext/P` reuse the
-        // legacy [`BC_COND_CALL_*`] / [`BC_RECORD_KNOWN_RESULT_*`] bytes
-        // (`extension_insns()`).  The two byte ranges must stay
-        // disjoint so the canonical and adapter forms cannot collide on
-        // dispatch.
         assert_eq!(
             insns.get("conditional_call_ir_v/iiIRd").copied(),
             Some(ti::BC_CONDITIONAL_CALL_IR_V),
@@ -1787,18 +1830,6 @@ mod tests {
         assert_eq!(
             insns.get("record_known_result_r_ir_v/riIRd").copied(),
             Some(ti::BC_RECORD_KNOWN_RESULT_R_IR_V),
-        );
-        assert_ne!(
-            insns.get("conditional_call_ir_v/iiIRd").copied(),
-            Some(ti::BC_COND_CALL_VOID),
-            "canonical conditional_call_ir_v byte must NOT collide with \
-             helper-side BC_COND_CALL_VOID adapter byte",
-        );
-        assert_ne!(
-            insns.get("record_known_result_r_ir_v/riIRd").copied(),
-            Some(ti::BC_RECORD_KNOWN_RESULT_REF),
-            "canonical record_known_result_r_ir_v byte must NOT collide \
-             with helper-side BC_RECORD_KNOWN_RESULT_REF adapter byte",
         );
         // Canonical `inline_call_*/d{R,IR,IRF}>{i,r,v,f}` keys live in
         // `wellknown_bh_insns()` with their own distinct `BC_*` bytes
@@ -1926,6 +1957,7 @@ mod tests {
             ("inline_call_nested_ext/P", insns::BC_INLINE_CALL),
             // Ref-result variant of the borrow-checker abort signal.
             ("abort/>r", majit_jitcode::insns::BC_ABORT_RESULT_R),
+            ("abort/>i", majit_jitcode::insns::BC_ABORT_RESULT_I),
         ];
 
         for (key, expected_byte) in pairs {
