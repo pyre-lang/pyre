@@ -865,7 +865,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "llmemory.cast_adr_to_int",
         llmemory_cast_adr_to_int,
     );
-    analyzer_for(&mut reg, "llmemory.raw_memmove", llmemory_raw_memmove);
+    analyzer_for_no_result(&mut reg, "llmemory.raw_memmove", llmemory_raw_memmove);
     analyzer_for_no_result(&mut reg, "llmemory.raw_memcopy", llmemory_raw_memcopy);
     analyzer_for(
         &mut reg,
@@ -3496,37 +3496,39 @@ fn llmemory_cast_ptr_to_adr(
 }
 
 /// `llmemory.py` `RawMemmoveEntry.compute_result_annotation`.
+///
+/// Upstream asserts SomeAddress, SomeAddress, SomeInteger and returns
+/// nothing; `consider_op` binds Impossible so `rtype_raw_memmove` may
+/// `genop` with `resulttype=None`.
 fn llmemory_raw_memmove(
     _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
+) -> Result<(), AnnotatorError> {
     if !kwds.is_empty() || args_s.len() != 3 {
         return Err(AnnotatorError::new(
             "raw_memmove expects (source, dest, size)",
         ));
     }
-    if !matches!(
-        arg_at(args_s, 0, "llmemory.raw_memmove"),
-        SomeValue::Address(_)
-    ) {
-        return Err(AnnotatorError::new(
-            "raw_memmove: source is not SomeAddress",
-        ));
+    for i in 0..2 {
+        match arg_at(args_s, i, "llmemory.raw_memmove") {
+            SomeValue::Address(_) => {}
+            other => {
+                return Err(AnnotatorError::new(format!(
+                    "raw_memmove address slot is {other:?}"
+                )));
+            }
+        }
     }
-    if !matches!(
-        arg_at(args_s, 1, "llmemory.raw_memmove"),
-        SomeValue::Address(_)
-    ) {
-        return Err(AnnotatorError::new("raw_memmove: dest is not SomeAddress"));
+    match arg_at(args_s, 2, "llmemory.raw_memmove") {
+        SomeValue::Integer(_) => {}
+        other => {
+            return Err(AnnotatorError::new(format!(
+                "raw_memmove size slot is {other:?}"
+            )));
+        }
     }
-    if !matches!(
-        arg_at(args_s, 2, "llmemory.raw_memmove"),
-        SomeValue::Integer(_)
-    ) {
-        return Err(AnnotatorError::new("raw_memmove: size is not SomeInteger"));
-    }
-    Ok(s_none())
+    Ok(())
 }
 
 /// Upstream `ann_cast_adr_to_int(s, s_mode=None)` (`llmemory.py`).
@@ -10352,20 +10354,51 @@ mod tests {
     }
 
     #[test]
-    fn ann_raw_memmove_returns_s_none_for_two_addresses_and_int() {
+    fn ann_raw_memmove_of_address_is_no_result() {
         let s_addr = SomeValue::Address(SomeAddress::new());
         let s_int = SomeValue::Integer(SomeInteger::default());
-        let out = llmemory_raw_memmove(
+        llmemory_raw_memmove(
             &bk(),
-            &[Some(s_addr.clone()), Some(s_addr), Some(s_int)],
+            &[Some(s_addr.clone()), Some(s_addr), Some(s_int.clone())],
             &no_kwds(),
         )
-        .expect("RawMemmoveEntry.compute_result_annotation");
+        .expect("RawMemmoveEntry.compute_result_annotation falls off the end");
+        let out = super::call_builtin(
+            &bk(),
+            "llmemory.raw_memmove",
+            &[
+                Some(SomeValue::Address(SomeAddress::new())),
+                Some(SomeValue::Address(SomeAddress::new())),
+                Some(s_int),
+            ],
+            &no_kwds(),
+        )
+        .expect("dispatcher of RawMemmoveEntry.compute_result_annotation");
         assert!(
-            matches!(out, SomeValue::None_(_)),
-            "raw_memmove annotates s_None, got {out:?}"
+            out.is_none(),
+            "llmemory.py RawMemmoveEntry returns no value, got {out:?}"
         );
         assert!(is_registered("llmemory.raw_memmove"));
+    }
+
+    #[test]
+    fn ann_raw_memmove_rejects_some_ptr() {
+        use crate::annotator::model::SomePtr;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+
+        let LowLevelType::Ptr(ptr_ty) = (*CCHARP).clone() else {
+            panic!("CCHARP is a pointer");
+        };
+        let s_ptr = SomeValue::Ptr(SomePtr::new(*ptr_ty));
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let err = llmemory_raw_memmove(
+            &bk(),
+            &[Some(s_ptr.clone()), Some(s_ptr), Some(s_int)],
+            &no_kwds(),
+        )
+        .expect_err("RawMemmoveEntry asserts SomeAddress");
+        assert!(err.to_string().contains("address slot"), "got {err}");
     }
 
     #[test]

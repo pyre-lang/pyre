@@ -4334,7 +4334,8 @@ pub fn rtype_raw_memcopy(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) ->
 
 /// `llmemory.py` `RawMemmoveEntry.specialize_call` — same Address /
 /// Address / Signed operands as `rtype_raw_memcopy`, emitting
-/// `raw_memmove`.
+/// `raw_memmove` with `resulttype=None`. Pointer operands convert
+/// through `cast_ptr_to_adr`.
 pub fn rtype_raw_memmove(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
     use crate::translator::rtyper::rtyper::GenopResult;
 
@@ -7420,6 +7421,84 @@ mod tests {
         assert!(
             names.iter().any(|name| name == "raw_memcopy"),
             "raw_memcopy missing from {names:?}"
+        );
+    }
+
+    #[test]
+    fn rtype_raw_memmove_of_ccharp_emits_cast_ptr_to_adr() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::model::{SomeInteger, SomePtr, s_none};
+        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+        use crate::translator::rtyper::rmodel::PtrRepr;
+        use crate::translator::rtyper::rtyper::LowLevelOpList;
+        use std::cell::RefCell;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        let LowLevelType::Ptr(ptr_ty) = (*CCHARP).clone() else {
+            panic!("CCHARP is a pointer");
+        };
+        let r_ptr: Arc<dyn Repr> = Arc::new(PtrRepr::new(*ptr_ty.clone()));
+        let r_signed = rtyper
+            .getprimitiverepr(&LowLevelType::Signed)
+            .expect("Signed primitive repr");
+        let r_none = rtyper.getrepr(&s_none()).expect("s_None repr");
+        let src = Variable::named("src");
+        src.set_concretetype(Some((*CCHARP).clone()));
+        let dest = Variable::named("dest");
+        dest.set_concretetype(Some((*CCHARP).clone()));
+        let size = Variable::named("size");
+        size.set_concretetype(Some(LowLevelType::Signed));
+        let result = Variable::named("moved");
+        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(
+            rtyper.clone(),
+            SpaceOperation::new(
+                "simple_call".to_string(),
+                vec![
+                    Hlvalue::Variable(src),
+                    Hlvalue::Variable(dest),
+                    Hlvalue::Variable(size),
+                ],
+                Hlvalue::Variable(result),
+            ),
+            Vec::new(),
+            llops.clone(),
+        );
+        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+        hop.args_s.borrow_mut().extend([
+            SomeValue::Ptr(SomePtr::new(*ptr_ty.clone())),
+            SomeValue::Ptr(SomePtr::new(*ptr_ty)),
+            SomeValue::Integer(SomeInteger::new(false, false)),
+        ]);
+        hop.args_r
+            .borrow_mut()
+            .extend([Some(r_ptr.clone()), Some(r_ptr), Some(r_signed)]);
+        *hop.r_result.borrow_mut() = Some(r_none);
+        let out = rtype_raw_memmove(&hop, &HashMap::new())
+            .expect("llmemory.py RawMemmoveEntry.specialize_call of CCHARP");
+        assert!(
+            out.is_none(),
+            "rtype_raw_memmove has no resulttype, got {out:?}"
+        );
+        let names: Vec<String> = llops
+            .borrow()
+            .ops
+            .iter()
+            .map(|op| op.opname.clone())
+            .collect();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "cast_ptr_to_adr")
+                .count(),
+            2,
+            "PtrRepr→AddressRepr is cast_ptr_to_adr (raddress.py), got {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "raw_memmove"),
+            "raw_memmove missing from {names:?}"
         );
     }
 
