@@ -1926,12 +1926,30 @@ exception_setup_empty_extended_kind!(
     EXC_NAME_ERROR_TYPE
 );
 
-/// Slim `W_BaseException` empty instance. `ob_type` is the `EXCEPTION_TYPE`
-/// constant (`allocate_exception` for a fieldless `_new_exception` class).
+/// Slim `W_BaseException` empty instance. `ob_type` is `&EXCEPTION_TYPE`;
+/// `w_class` stays the argument.
+///
+/// Looked inside: the type word is this realbase constant, so
+/// `fuse_boxing_alloc` lowers to `new_with_vtable` plus one `setfield` per
+/// member (same as `exception_setup_empty_extended`). The literal is spelled
+/// out here because that pass reads the struct and its field stores off one
+/// graph. Field values match [`w_exception_base_defaults`], which other
+/// callers still use.
 #[inline(never)]
 pub fn w_base_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
-    crate::lltype::malloc_typed_managed(w_exception_base_defaults(kind, &EXCEPTION_TYPE, w_class))
-        as PyObjectRef
+    crate::lltype::malloc_typed_managed(W_BaseException {
+        ob_header: PyObject {
+            ob_type: &EXCEPTION_TYPE as *const PyType,
+            w_class,
+        },
+        kind,
+        args_w: PY_NULL,
+        w_cause: PY_NULL,
+        w_context: PY_NULL,
+        w_traceback: PY_NULL,
+        suppress_context: false,
+        w_dict: PY_NULL,
+    }) as PyObjectRef
 }
 
 /// Empty builtin exception for an un-normalized carrier
@@ -1941,12 +1959,24 @@ pub fn w_base_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyOb
 /// `new_with_vtable` + `setfield`. `error.py OperationError.normalize_exception`
 /// still instantiates `Class()` when the value is read.
 ///
+/// Canonical class identity is not realbase storage
+/// (`objspace.py` `StdObjSpace.allocate_instance`,
+/// `interp_exceptions.py` `_new_exception`). Every `_new_exception`
+/// class — fieldless `ValueError` / `TypeError` / `Exception` as well as
+/// `ModuleNotFoundError` / `FileNotFoundError` / `UnboundLocalError` —
+/// allocates the realbase's `_getusercls` layout plus `user_setup`.
+/// `allocate_exception` / `exc_instance_is_user_layout` make that
+/// choice; this empty shell shares it.
+///
 /// `#[inline(never)]` so rustc does not fold this match into
 /// `to_exc_object_unnormalized`; `look_inside_graph` then accepts the
 /// un-normalized raise as a call plus the taken-arm malloc (same split as
 /// `make_pyerror_deferred_t`).
 #[inline(never)]
 pub fn w_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
+    if exc_instance_is_user_layout(kind, w_class) {
+        return allocate_exception(kind, w_class, false, false, None);
+    }
     match kind {
         ExcKind::StopIteration => w_stop_iteration_setup_empty(w_class),
         ExcKind::AttributeError => w_attribute_error_setup_empty(w_class),
@@ -4097,7 +4127,6 @@ mod tests {
             assert_eq!(w_exception_get_kind(perm_exc), ExcKind::OSError);
         }
     }
-
     #[test]
     fn builtin_user_zero_division_allocator_matches_allocate_exception() {
         seed_subclass_ranges();
@@ -4203,6 +4232,64 @@ mod tests {
         unsafe {
             assert_eq!(rlist_len(roots.get(args_slot)), 1);
             assert_eq!(rlist_getitem(roots.get(args_slot), 0), roots.get(msg_slot));
+        }
+    }
+
+    /// Empty `(Class, None)` shells must pick the same physical type as
+    /// `allocate_instance` / `allocate_exception` for the registered class.
+    /// `exc_realbase_kind` maps every fieldless `_new_exception` class to
+    /// `BaseException`, so a slim `EXCEPTION_TYPE` malloc here is a
+    /// layout miss for `ValueError` as well as for `ModuleNotFoundError`.
+    #[test]
+    fn empty_shell_matches_allocator_physical_layout() {
+        seed_subclass_ranges();
+        let base_cls = install_realbase(ExcKind::BaseException, &EXCEPTION_TYPE);
+        let os_cls = install_realbase(ExcKind::OSError, &EXC_OS_ERROR_TYPE);
+        let import_cls = install_realbase(ExcKind::ImportError, &EXC_IMPORT_ERROR_TYPE);
+        let name_cls = install_realbase(ExcKind::NameError, &EXC_NAME_ERROR_TYPE);
+        let register = |kind: ExcKind| {
+            register_exc_class_for_kind(kind, crate::typeobject::w_type_alloc_builtin())
+        };
+        let cases = [
+            (ExcKind::BaseException, base_cls),
+            (ExcKind::OSError, os_cls),
+            (ExcKind::ImportError, import_cls),
+            (ExcKind::NameError, name_cls),
+            (ExcKind::ValueError, register(ExcKind::ValueError)),
+            (ExcKind::TypeError, register(ExcKind::TypeError)),
+            (ExcKind::Exception, register(ExcKind::Exception)),
+            (ExcKind::KeyError, register(ExcKind::KeyError)),
+            (
+                ExcKind::ModuleNotFoundError,
+                register(ExcKind::ModuleNotFoundError),
+            ),
+            (
+                ExcKind::FileNotFoundError,
+                register(ExcKind::FileNotFoundError),
+            ),
+            (
+                ExcKind::UnboundLocalError,
+                register(ExcKind::UnboundLocalError),
+            ),
+        ];
+        for (kind, cls) in cases {
+            let shell = w_exception_setup_empty(kind, cls);
+            let allocated = w_exception_new_empty_for_class(kind, cls);
+            unsafe {
+                assert!(
+                    std::ptr::eq((*shell).ob_type, (*allocated).ob_type),
+                    "{kind:?}: empty-shell ob_type {:p} != allocator {:p}",
+                    (*shell).ob_type,
+                    (*allocated).ob_type
+                );
+                assert_eq!(
+                    exc_typeptr_is_user_layout((*shell).ob_type),
+                    exc_instance_is_user_layout(kind, cls),
+                    "{kind:?}: user-layout flag must follow allocate_instance"
+                );
+                assert_eq!(w_exception_get_kind(shell), kind);
+                assert_eq!(w_exception_get_kind(allocated), kind);
+            }
         }
     }
 }

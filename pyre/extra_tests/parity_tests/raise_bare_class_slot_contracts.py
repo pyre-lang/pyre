@@ -46,6 +46,18 @@ def module_not_found():
     raise ModuleNotFoundError
 
 
+def file_not_found():
+    raise FileNotFoundError
+
+
+def unbound_local():
+    raise UnboundLocalError
+
+
+def missing_attribute(obj):
+    return obj.missing
+
+
 def value_error():
     raise ValueError
 
@@ -62,6 +74,27 @@ def import_pair():
     raise ImportError("import message", "second")
 
 
+def check_user_layout_and_missing_attr():
+    for cls, fn in (
+        (ModuleNotFoundError, module_not_found),
+        (FileNotFoundError, file_not_found),
+        (UnboundLocalError, unbound_local),
+    ):
+        exc = caught(fn, cls)
+        assert type(exc) is cls and exc.args == ()
+        exc.marker = "user-layout"
+        assert exc.marker == "user-layout"
+        assert exc.__dict__["marker"] == "user-layout"
+    probe = type("Probe", (), {})()
+    try:
+        missing_attribute(probe)
+    except AttributeError as attr_miss:
+        assert attr_miss.name == "missing" and attr_miss.obj is probe
+    else:
+        raise AssertionError("expected AttributeError")
+
+
+check_user_layout_and_missing_attr()
 for _ in range(3000):
     stop = caught(stop_iteration, StopIteration)
     assert stop.value is None and stop.args == ()
@@ -75,6 +108,7 @@ for _ in range(3000):
     assert (imp.name, imp.path, imp.msg, imp.args) == (None, None, None, ())
     missing = caught(module_not_found, ModuleNotFoundError)
     assert (missing.name, missing.path, missing.msg, missing.args) == (None, None, None, ())
+    check_user_layout_and_missing_attr()
     assert caught(value_error, ValueError).args == ()
     attr = caught(attribute_value, AttributeError)
     assert (attr.args, attr.name, attr.obj) == (("attr message",), None, None)

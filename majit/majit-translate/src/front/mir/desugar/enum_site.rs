@@ -3967,8 +3967,9 @@ impl<'a> Lowering<'a> {
 
     /// `FromResidual::from_residual` of remaining-pointer `Option<&mut V>`
     /// is `None` (`option.rs` `from_residual`). None is `lltype.nullptr`
-    /// of `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`) so the
-    /// return merge with the Some leftover is `SomeInteriorPtr`.
+    /// of `InteriorPtrRepr.lowleveltype`. `ann_cast_int_to_ptr` returns
+    /// `SomePtr` of that physical helper ABI; the dest is not restamped
+    /// as logical `InteriorPtr`.
     pub(in crate::front::mir) fn try_lower_remaining_pointer_option_from_residual(
         &mut self,
         mir_bb: usize,
@@ -4037,19 +4038,17 @@ impl<'a> Lowering<'a> {
         }
         // Remaining-pointer `Option<&mut V>` / `Option<&T>` whose Some
         // is an array leftover (`entries[i].value`): None is
-        // `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`
-        // (`ann_cast_int_to_ptr`). Dest is stamped `InteriorPtr` so
-        // both arms are `SomeInteriorPtr`. Instance leftover
+        // `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`.
+        // `ann_cast_int_to_ptr` returns `SomePtr` of that `{ptr, index}`
+        // header, the physical helper ABI. Instance leftover
         // (`&mut owner.value`) keeps classdef-less `null_mut`.
         if let Some(interior) = self.remaining_pointer_option_none_interior_ptr(option_ty) {
-            use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
             use crate::translator::rtyper::rmodel::{InteriorPtrRepr, Repr};
-            let ll = InteriorPtrRepr::new(interior.clone())
-                .lowleveltype()
-                .clone();
-            let v = emit_typed_nullptr(&mut self.graph, bb_id, ll);
-            v.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior))));
-            return v;
+            return emit_typed_nullptr(
+                &mut self.graph,
+                bb_id,
+                InteriorPtrRepr::new(interior).lowleveltype().clone(),
+            );
         }
         // `Option<*mut c_void>` / `*mut c_void` is `rffi.VOIDP`
         // (`rffi.py` `VOIDP`). None is `cast_int_to_ptr(VOIDP, 0)`

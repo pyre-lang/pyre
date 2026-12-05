@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::call::CallDescriptor;
 use crate::codewriter::support::{NormalizedArg, decode_builtin_call};
 use crate::model::{
-    CallFuncPtr, CallTarget, ExitSwitch, FieldDescriptor, FunctionGraph, IndirectFamilyKey,
-    LinkArg, OpKind, SpaceOperation, ValueType, VecFieldPart, remap_control_flow_metadata_var,
+    BlockId, CallFuncPtr, CallTarget, ExitSwitch, FieldDescriptor, FunctionGraph,
+    IndirectFamilyKey, Link, LinkArg, OpKind, SpaceOperation, ValueType, VecFieldPart,
+    remap_control_flow_metadata_var,
 };
 use majit_ir::descr::{EffectInfo, ExtraEffect, OopSpecIndex};
 
@@ -4516,13 +4517,21 @@ impl<'a> Transformer<'a> {
         // such blocks so later phases (e.g. reporting) can surface
         // unconditional raise sites — the note mirrors the upstream signal
         // without the pyre-specific Terminator::Abort variant.
-        let block = &graph.blocks[block_idx];
-        if block.exits.iter().any(|link| link.target == exceptblock) {
+        if graph.blocks[block_idx]
+            .exits
+            .iter()
+            .any(|link| link.target == exceptblock)
+        {
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
                 detail: "abort: raises to exceptblock".to_string(),
             });
         }
+        peel_residual_string_conversions(
+            graph,
+            BlockId(block_idx),
+            self.config.rust_string_str_helper.as_str(),
+        );
     }
 
     /// `jtransform.py:990-993` — the `fresh_virtualizable` arm of
@@ -17928,6 +17937,13 @@ impl<'a> Transformer<'a> {
         // `jit_ll_str_from_rust_string` takes `*const String`, copies
         // bytes, and does not drop — the same ownership as leftover
         // `str()` of a rust-heap `String`.
+        //
+        // The conversion ops are appended here so `rewrite_operation`
+        // still sees one residual. `optimize_block` then peels them onto
+        // the non-exception successor (`unsimplify.py` `insert_empty_block`
+        // along `exits[0]`): the native call stays the last raising op of
+        // this block, so `blackhole.py` `handle_exception_in_frame` still
+        // finds `catch_exception` adjacent after one `-live-`.
         if convert_rust_heap_string {
             if self.config.rust_string_str_helper.is_empty() {
                 return self.abort_unwired_ref_result(op.result.clone());
@@ -19885,6 +19901,166 @@ fn remap_op(
     >,
 ) -> SpaceOperation {
     remap_op_renamings(op, aliases, None)
+}
+
+/// `ConstFnAddr` of `jit_ll_str_from_rust_string` (or the configured
+/// helper) that follows a residual native call.
+fn is_residual_string_conversion_helper(kind: &OpKind, helper: &str) -> bool {
+    if helper.is_empty() {
+        return false;
+    }
+    match kind {
+        OpKind::ConstFnAddr { path, .. } => {
+            path == helper || path.rsplit("::").next() == Some(helper)
+        }
+        _ => false,
+    }
+}
+
+/// Index of the conversion `ConstFnAddr` in `native; live; helper; conversion; live`.
+/// Leftover `str()` of a rust-heap `String` has no native residual before
+/// the helper and is left in place.
+fn residual_string_conversion_helper_index(ops: &[SpaceOperation], helper: &str) -> Option<usize> {
+    for i in 0..ops.len() {
+        if !is_residual_string_conversion_helper(&ops[i].kind, helper) {
+            continue;
+        }
+        if i + 2 >= ops.len() {
+            continue;
+        }
+        if !matches!(ops[i + 1].kind, OpKind::CallResidual { .. }) {
+            continue;
+        }
+        if !matches!(ops[i + 2].kind, OpKind::Live { .. }) {
+            continue;
+        }
+        let preceded_by_residual = matches!(
+            ops.get(i.wrapping_sub(1)).map(|op| &op.kind),
+            Some(OpKind::CallResidual { .. })
+        ) || (matches!(
+            ops.get(i.wrapping_sub(1)).map(|op| &op.kind),
+            Some(OpKind::Live { .. })
+        ) && matches!(
+            ops.get(i.wrapping_sub(2)).map(|op| &op.kind),
+            Some(OpKind::CallResidual { .. })
+        ));
+        if preceded_by_residual {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// `flowspace/model.py checkgraph` `definevar(..., only_in_link)`:
+/// `last_exception` / `last_exc_value` are created when the link is
+/// entered (`unsimplify.py split_block` leaves them unmapped for that
+/// reason). Cloning a link onto another raising block must mint fresh
+/// identities; sharing them is "variable used in more than one block".
+fn mint_fresh_exception_extravars(link: &mut Link) {
+    fn refresh(link: &mut Link, extra: &mut Option<LinkArg>) {
+        let Some(LinkArg::Value(old)) = extra.clone() else {
+            return;
+        };
+        let fresh = old.copy();
+        for arg in &mut link.args {
+            if let LinkArg::Value(var) = arg {
+                if var.id() == old.id() {
+                    *var = fresh.clone();
+                }
+            }
+        }
+        *extra = Some(LinkArg::Value(fresh));
+    }
+    let mut last_exception = link.last_exception.clone();
+    refresh(link, &mut last_exception);
+    link.last_exception = last_exception;
+    let mut last_exc_value = link.last_exc_value.clone();
+    refresh(link, &mut last_exc_value);
+    link.last_exc_value = last_exc_value;
+}
+
+/// Copy exception exits onto `block_id` (`Block.exitswitch = c_last_exception`).
+/// Non-`last_exc*` args stay as given: the caller must pass links whose
+/// live variables are already in `block_id`'s SSA scope (prefix snapshot,
+/// or the remapped exits of a block that `split_block` just truncated).
+fn attach_exception_exits(graph: &mut FunctionGraph, block_id: BlockId, exception_exits: &[Link]) {
+    if exception_exits.is_empty() {
+        return;
+    }
+    let mut exits = graph.blocks[block_id.0].exits.clone();
+    for link in exception_exits {
+        let mut copied = link.clone();
+        copied.prevblock = Some(block_id);
+        mint_fresh_exception_extravars(&mut copied);
+        exits.push(copied);
+    }
+    graph.set_control_flow_metadata(block_id, Some(ExitSwitch::LastException), exits);
+}
+
+/// Peel each residual String conversion onto the non-exception successor.
+/// Native call keeps the original exception links; conversion `CanRaise`
+/// receives the same exits after `unsimplify.py` `split_block` has interned
+/// and renamed every non-`last_exc*` argument.
+fn peel_residual_string_conversions(graph: &mut FunctionGraph, start: BlockId, helper: &str) {
+    if helper.is_empty() {
+        return;
+    }
+    let mut current = start;
+    loop {
+        let ops = graph.blocks[current.0].operations.clone();
+        let Some(helper_idx) = residual_string_conversion_helper_index(&ops, helper) else {
+            return;
+        };
+        let conv_end = helper_idx + 3;
+        if conv_end > ops.len() || graph.blocks[current.0].exits.is_empty() {
+            return;
+        }
+        let was_canraise = graph.blocks[current.0].canraise();
+        let exception_exits = if was_canraise && graph.blocks[current.0].exits.len() > 1 {
+            graph.blocks[current.0].exits[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let suffix_len = ops.len() - conv_end;
+        // `unsimplify.py split_block`: move ops[helper_idx..] and remap every
+        // exit arg except last_exception / last_exc_value. Exception-only live
+        // variables become synthetic-link args and new-block inputargs.
+        let rest_id = crate::unsimplify::split_block(graph, current, helper_idx, None);
+        let prefix_ends_live = graph.blocks[current.0]
+            .operations
+            .last()
+            .is_some_and(|op| matches!(op.kind, OpKind::Live { .. }));
+        // `flatten.py` emits `catch_exception` only after a trailing
+        // `-live-`. A canraise native call that did not declare
+        // `can_raise` still keeps its exception links; append `-live-` so
+        // `blackhole.py` `handle_exception_in_frame` finds the catch.
+        if was_canraise && !prefix_ends_live {
+            graph.blocks[current.0].operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::live(),
+            });
+        }
+        if was_canraise {
+            attach_exception_exits(graph, current, &exception_exits);
+        }
+        let next = if suffix_len == 0 {
+            rest_id
+        } else {
+            let rest_exc =
+                if graph.blocks[rest_id.0].canraise() && graph.blocks[rest_id.0].exits.len() > 1 {
+                    graph.blocks[rest_id.0].exits[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+            let conv_len = 3; // helper ConstFnAddr, CallResidual, Live
+            let suffix_id = crate::unsimplify::split_block(graph, rest_id, conv_len, None);
+            if !rest_exc.is_empty() {
+                attach_exception_exits(graph, rest_id, &rest_exc);
+            }
+            suffix_id
+        };
+        current = next;
+    }
 }
 
 #[expect(
@@ -29502,6 +29678,386 @@ mod tests {
             matches!(&ops[2].kind, OpKind::UnaryOp { op: name, .. } if name == "str"),
             "the original op stays residual after the abort: {ops:?}",
         );
+    }
+
+    fn residual_call(
+        funcptr: CallFuncPtr,
+        args_r: Vec<crate::flowspace::model::Variable>,
+        result: Option<crate::flowspace::model::Variable>,
+    ) -> crate::model::SpaceOperation {
+        crate::model::SpaceOperation {
+            result,
+            kind: OpKind::CallResidual {
+                funcptr,
+                descriptor: crate::call::CallDescriptor::from_signature(
+                    &[majit_ir::value::Type::Ref],
+                    majit_ir::value::Type::Ref,
+                    EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
+                ),
+                args_i: vec![],
+                args_r,
+                args_f: vec![],
+                result_kind: 'r',
+                indirect_targets: None,
+            },
+        }
+    }
+
+    fn helper_fnaddr() -> OpKind {
+        OpKind::ConstFnAddr {
+            value: 0,
+            path: "jit_ll_str_from_rust_string".into(),
+            symbolic: true,
+        }
+    }
+
+    fn exception_live_vars(link: &crate::model::Link) -> Vec<crate::flowspace::model::Variable> {
+        link.args
+            .iter()
+            .filter_map(|arg| {
+                let var = arg.as_variable()?;
+                if Some(arg) == link.last_exception.as_ref()
+                    || Some(arg) == link.last_exc_value.as_ref()
+                {
+                    None
+                } else {
+                    Some(var.clone())
+                }
+            })
+            .collect()
+    }
+
+    fn assert_exception_args_defined_in_source(
+        graph: &FunctionGraph,
+        block: crate::model::BlockId,
+    ) {
+        let block_ref = graph.block(block);
+        for (i, link) in block_ref.exits.iter().enumerate() {
+            assert_eq!(
+                link.args.len(),
+                graph.block(link.target).inputargs.len(),
+                "link[{i}] arity must match target inputargs"
+            );
+            if link.last_exception.is_none() {
+                continue;
+            }
+            for var in exception_live_vars(link) {
+                assert!(
+                    graph.variable_defined_in_block(block, &var),
+                    "exception-live {var:?} must be defined in {block:?}; \
+                     inputargs={:?}",
+                    block_ref
+                        .inputargs
+                        .iter()
+                        .map(|v| v.id())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+
+    /// Native residual + conversion residual, canraise, handler keeps `keep`.
+    /// `keep_on_normal`: also pass `keep` on the non-exception successor.
+    /// `with_suffix`: one extra op after the conversion `-live-`.
+    fn residual_string_peel_graph(
+        keep_on_normal: bool,
+        with_suffix: bool,
+    ) -> (
+        FunctionGraph,
+        crate::flowspace::model::Variable,
+        crate::model::BlockId,
+    ) {
+        use crate::model::{ExitSwitch, Link, exception_exitcase};
+
+        let mut graph = FunctionGraph::new("peel_exc_keep");
+        let start = graph.startblock;
+        let keep = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&keep, ConcreteType::Signed);
+        graph.push_inputarg_var(start, keep.clone());
+
+        let native_tmp = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&native_tmp, ConcreteType::GcRef);
+        graph.blocks[start.0].operations.push(residual_call(
+            CallFuncPtr::Target(CallTarget::function_path(["native_string"])),
+            vec![],
+            Some(native_tmp.clone()),
+        ));
+
+        let helper_ptr = graph
+            .push_op_var(start, helper_fnaddr(), true)
+            .expect("ConstFnAddr result");
+        let conv_result = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&conv_result, ConcreteType::GcRef);
+        graph.blocks[start.0].operations.push(residual_call(
+            CallFuncPtr::Value(helper_ptr),
+            vec![native_tmp],
+            Some(conv_result.clone()),
+        ));
+        graph.push_op_var(start, OpKind::live(), false);
+
+        if with_suffix {
+            // Non-empty suffix that does not mention `keep` and does not
+            // produce the normal-exit value (`conv_result`). Forces a third
+            // block without changing which variables the conversion interned.
+            graph.push_op_var(start, OpKind::ConstInt(0), true);
+        }
+
+        let (handler, handler_args) = graph.create_block_with_arg_vars(3);
+        graph.set_return(handler, Some(handler_args[0].clone()));
+
+        let (last_exception_var, last_exc_value_var) =
+            (graph.alloc_value_var(), graph.alloc_value_var());
+        FunctionGraph::set_concretetype_of_inline(&last_exception_var, ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&last_exc_value_var, ConcreteType::GcRef);
+
+        if keep_on_normal {
+            let (cont, cont_args) = graph.create_block_with_arg_vars(2);
+            graph.set_return(cont, Some(cont_args[0].clone()));
+            let normal = Link::from_variables(&graph, vec![conv_result, keep.clone()], cont, None);
+            let exc = Link::from_variables(
+                &graph,
+                vec![
+                    keep.clone(),
+                    last_exception_var.clone(),
+                    last_exc_value_var.clone(),
+                ],
+                handler,
+                Some(exception_exitcase()),
+            )
+            .extravars(
+                Some(LinkArg::Value(last_exception_var)),
+                Some(LinkArg::Value(last_exc_value_var)),
+            );
+            graph.set_control_flow_metadata(
+                start,
+                Some(ExitSwitch::LastException),
+                vec![normal, exc],
+            );
+        } else {
+            let normal = Link::from_variables(&graph, vec![conv_result], graph.returnblock, None);
+            let exc = Link::from_variables(
+                &graph,
+                vec![
+                    keep.clone(),
+                    last_exception_var.clone(),
+                    last_exc_value_var.clone(),
+                ],
+                handler,
+                Some(exception_exitcase()),
+            )
+            .extravars(
+                Some(LinkArg::Value(last_exception_var)),
+                Some(LinkArg::Value(last_exc_value_var)),
+            );
+            graph.set_control_flow_metadata(
+                start,
+                Some(ExitSwitch::LastException),
+                vec![normal, exc],
+            );
+        }
+
+        (graph, keep, start)
+    }
+
+    fn peel_and_check(graph: &mut FunctionGraph, start: crate::model::BlockId) {
+        super::peel_residual_string_conversions(graph, start, "jit_ll_str_from_rust_string");
+        let mut last_exc_ids = std::collections::HashSet::new();
+        for bid in graph.iterblocks_order() {
+            if graph.block(bid).canraise() {
+                assert_exception_args_defined_in_source(graph, bid);
+            }
+            for link in &graph.block(bid).exits {
+                for extra in [&link.last_exception, &link.last_exc_value] {
+                    let Some(var) = extra.as_ref().and_then(crate::model::LinkArg::as_variable)
+                    else {
+                        continue;
+                    };
+                    assert!(
+                        last_exc_ids.insert(var.id()),
+                        "last_exception/last_exc_value {} used in more than one block",
+                        var.name()
+                    );
+                }
+            }
+        }
+    }
+
+    fn conv_block_of(graph: &FunctionGraph, start: crate::model::BlockId) -> crate::model::BlockId {
+        graph.block(start).exits[0].target
+    }
+
+    fn keep_copy_from_incoming(
+        graph: &FunctionGraph,
+        start: crate::model::BlockId,
+        keep: &crate::flowspace::model::Variable,
+    ) -> crate::flowspace::model::Variable {
+        let incoming = &graph.block(start).exits[0];
+        let pos = incoming
+            .args
+            .iter()
+            .position(|arg| arg.as_variable().is_some_and(|v| v.id() == keep.id()))
+            .expect("prefix→conv must pass original keep once interned");
+        let conv = conv_block_of(graph, start);
+        graph.block(conv).inputargs[pos].clone()
+    }
+
+    /// Handler retains a pre-call int that is not on the normal successor.
+    /// `unsimplify.py split_block` must intern it as a conversion inputarg
+    /// and rename the conversion exception link to that copy.
+    #[test]
+    fn peel_threads_exception_only_keep_into_conversion_block() {
+        let (mut graph, keep, start) = residual_string_peel_graph(false, false);
+        peel_and_check(&mut graph, start);
+
+        let prefix_exc = graph
+            .block(start)
+            .exits
+            .iter()
+            .find(|link| link.last_exception.is_some())
+            .expect("prefix keeps exception exits");
+        assert!(
+            exception_live_vars(prefix_exc)
+                .iter()
+                .any(|v| v.id() == keep.id()),
+            "native site still names original keep"
+        );
+
+        let keep_copy = keep_copy_from_incoming(&graph, start, &keep);
+        assert_ne!(
+            keep_copy.id(),
+            keep.id(),
+            "conversion input is Variable.copy()"
+        );
+
+        let conv = conv_block_of(&graph, start);
+        let conv_exc = graph
+            .block(conv)
+            .exits
+            .iter()
+            .find(|link| link.last_exception.is_some())
+            .expect("conversion copies exception exits");
+        let conv_live = exception_live_vars(conv_exc);
+        assert!(
+            conv_live.iter().any(|v| v.id() == keep_copy.id()),
+            "conversion exception link must use the new input copy, not prefix keep"
+        );
+        assert!(
+            conv_live.iter().all(|v| v.id() != keep.id()),
+            "conversion exception link must not keep the prefix Variable id"
+        );
+    }
+
+    /// `keep` is also on the normal successor, so insert_empty_block already
+    /// copies it. The conversion exception link must still be renamed to that
+    /// copy (`split_block` get_new_name), not left as the prefix id.
+    #[test]
+    fn peel_renames_keep_on_conversion_exception_link() {
+        let (mut graph, keep, start) = residual_string_peel_graph(true, false);
+        peel_and_check(&mut graph, start);
+        let keep_copy = keep_copy_from_incoming(&graph, start, &keep);
+        let conv = conv_block_of(&graph, start);
+        let conv_exc = graph
+            .block(conv)
+            .exits
+            .iter()
+            .find(|link| link.last_exception.is_some())
+            .expect("conversion copies exception exits");
+        assert!(
+            exception_live_vars(conv_exc)
+                .iter()
+                .any(|v| v.id() == keep_copy.id())
+        );
+        assert!(
+            exception_live_vars(conv_exc)
+                .iter()
+                .all(|v| v.id() != keep.id())
+        );
+    }
+
+    /// Each raising block mints its own last_exception / last_exc_value
+    /// (`checkgraph` `definevar(..., only_in_link)`). The conversion must
+    /// not reuse the prefix identities that `split_block` left unmapped.
+    #[test]
+    fn peel_mints_fresh_last_exc_on_each_raising_block() {
+        let (mut graph, _keep, start) = residual_string_peel_graph(false, true);
+        let prefix_exc = graph
+            .block(start)
+            .exits
+            .iter()
+            .find(|link| link.last_exception.is_some())
+            .expect("fixture exception exit");
+        let orig_last_exc = prefix_exc
+            .last_exception
+            .as_ref()
+            .and_then(crate::model::LinkArg::as_variable)
+            .expect("fixture last_exception")
+            .id();
+        let orig_last_val = prefix_exc
+            .last_exc_value
+            .as_ref()
+            .and_then(crate::model::LinkArg::as_variable)
+            .expect("fixture last_exc_value")
+            .id();
+        peel_and_check(&mut graph, start);
+
+        let conv = conv_block_of(&graph, start);
+        let suffix = graph.block(conv).exits[0].target;
+        let mut seen = std::collections::HashSet::new();
+        for bid in [start, conv, suffix] {
+            let exc = graph
+                .block(bid)
+                .exits
+                .iter()
+                .find(|link| link.last_exception.is_some())
+                .unwrap_or_else(|| panic!("{bid:?} must keep an exception exit"));
+            let last_exc = exc
+                .last_exception
+                .as_ref()
+                .and_then(crate::model::LinkArg::as_variable)
+                .expect("last_exception")
+                .id();
+            let last_val = exc
+                .last_exc_value
+                .as_ref()
+                .and_then(crate::model::LinkArg::as_variable)
+                .expect("last_exc_value")
+                .id();
+            assert!(seen.insert(last_exc), "last_exception identity reused");
+            assert!(seen.insert(last_val), "last_exc_value identity reused");
+            assert!(
+                last_exc != orig_last_exc || bid == suffix,
+                "only the last split-off block keeps the original last_exception"
+            );
+            assert!(
+                last_val != orig_last_val || bid == suffix,
+                "only the last split-off block keeps the original last_exc_value"
+            );
+        }
+    }
+
+    /// Suffix block after the conversion must also define the exception-only
+    /// keep (second split_block intern), not clone the prefix Variable id.
+    #[test]
+    fn peel_threads_exception_only_keep_through_suffix_block() {
+        let (mut graph, keep, start) = residual_string_peel_graph(false, true);
+        peel_and_check(&mut graph, start);
+        let conv = conv_block_of(&graph, start);
+        let suffix = graph.block(conv).exits[0].target;
+        assert_ne!(suffix, conv, "suffix is its own block");
+        let suffix_exc = graph
+            .block(suffix)
+            .exits
+            .iter()
+            .find(|link| link.last_exception.is_some())
+            .expect("suffix copies exception exits");
+        for var in exception_live_vars(suffix_exc) {
+            assert!(
+                graph.variable_defined_in_block(suffix, &var),
+                "suffix exception-live {var:?} must be a suffix inputarg, not prefix keep id {}",
+                keep.id()
+            );
+            assert_ne!(var.id(), keep.id());
+        }
     }
 
     /// `s1 + s2` over two `Ptr(STR)` operands, as one graph, for the two tests below.

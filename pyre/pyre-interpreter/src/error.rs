@@ -1195,7 +1195,13 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             && (*err).message.is_null()
             && (*err).fmt_valuefmt_len == 0
             && !(*err).w_type.is_null()
+            && (*err).w_name_context.is_null()
+            && (*err).w_obj_context.is_null()
         {
+            // `error.py` `enrich_attribute_error` defers `name` / `obj`
+            // onto the carrier; `OperationError.normalize_exception`
+            // applies them at materialization. An empty shell cached
+            // here would drop those fields.
             let w_type = (*err).w_type;
             let canonical = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
                 kind_to_exc_kind((*err).kind),
@@ -1288,23 +1294,15 @@ pub unsafe fn pyerror_from_exc_object(obj: *mut pyre_object::PyObject) -> *mut P
     }
 }
 
-/// Word-ABI trampoline for [`pyerror_to_exc_object`].
+/// Word-ABI trampoline for [`pyerror_from_exc_object`]. Twin of
+/// [`__majit_call_target_pyerror_to_exc_object`] (emitted by
+/// `#[majit_macros::getfunctionptr]` on [`pyerror_to_exc_object`];
+/// `from_exc_object` has no such attribute).
 ///
 /// `dont_look_inside` used to emit this (`rlib/jit.py dont_look_inside`
-/// plus `lltype.getfunctionptr`). The conversion is now looked inside for
-/// the un-normalized carrier (`error.py OperationError.setup` with
-/// `_w_value is None`); the residual ABI still needs a published fnaddr
-/// (`error_carrier_edges` `lower_carrier_raises`, blackhole
-/// `bhimpl_inline_call_*`). Same one-word shape as
-/// [`from_exc_object_method_jit_abi`].
-#[doc(hidden)]
-pub extern "C" fn __majit_call_target_pyerror_to_exc_object(__majit_arg_0: i64) -> i64 {
-    majit_ir::icf_identity!("error::__majit_call_target_pyerror_to_exc_object");
-    unsafe { pyerror_to_exc_object(__majit_arg_0 as *mut PyErrorObject) as i64 }
-}
-
-/// Word-ABI trampoline for [`pyerror_from_exc_object`]. Twin of
-/// [`__majit_call_target_pyerror_to_exc_object`].
+/// plus `lltype.getfunctionptr`). The conversion is looked inside
+/// (`error_carrier_edges` `land_from_exc_object`); the residual ABI still
+/// needs a published fnaddr (`bhimpl_inline_call_*`).
 #[doc(hidden)]
 pub extern "C" fn __majit_call_target_pyerror_from_exc_object(__majit_arg_0: i64) -> i64 {
     majit_ir::icf_identity!("error::__majit_call_target_pyerror_from_exc_object");
@@ -7143,6 +7141,16 @@ mod tests {
         );
         let carrier = PyError(std::ptr::NonNull::new(word as pyre_object::PyObjectRef).unwrap());
         assert_eq!(carrier.kind, PyErrorKind::ValueError);
+    }
+
+    #[test]
+    fn operation_error_match_stop_iteration_mro_jit_abi_takes_the_object_word() {
+        // `handler_inline_call_r_i` / `bh_call_i` pass the `PyErrorObject*`
+        // GC word.
+        let err = PyError::new(PyErrorKind::TypeError, "x");
+        let word = err.0.as_ptr() as i64;
+        let matched = crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi(word);
+        assert_eq!(matched, 0);
     }
 
     #[test]

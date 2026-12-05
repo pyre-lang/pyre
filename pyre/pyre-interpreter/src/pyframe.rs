@@ -5168,10 +5168,15 @@ impl PyFrame {
             if !src.is_null() {
                 let items = (*src).as_slice();
                 let dst = &mut *array;
-                for (i, &value) in items.iter().take(n).enumerate() {
+                // Indexed like `PyFrame.setfastscope` / `Function._flat_pycall`:
+                // `for i in range(bound): locals[i] = src[i]`. The bound is
+                // `min(n, len(items))`, the same prefix `.take(n)` copied.
+                let mut i = 0;
+                while i < n && i < items.len() {
                     // `setarrayitem_gc`: the dest may be an old-gen spill
                     // (`FrameLocalsArrayAllocation::OldGenGc`).
-                    dst.set_ref(i, value);
+                    dst.set_ref(i, items[i]);
+                    i += 1;
                 }
             }
             remember_frame_locals_array(array);

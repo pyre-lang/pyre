@@ -24540,14 +24540,55 @@ fn remaining_pointer_slot_intern_is_mut_raw_ptr_only() {
     );
 }
 
+/// `InteriorPtrRepr.lowleveltype` for an `Index` offset is `Ptr` of the
+/// `{ptr, index}` header (`Ptr._interior_ptr_type_with_index`).
+/// `ann_cast_int_to_ptr` annotates that physical helper ABI as `SomePtr`.
+fn none_dest_is_parent_index_ptr_header(
+    ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+) -> bool {
+    use crate::annotator::model::SomeValue;
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::llannotation::lltype_to_annotation;
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    let LowLevelType::Ptr(header) = ty else {
+        return false;
+    };
+    let PtrTarget::Struct(st) = &header.TO else {
+        return false;
+    };
+    if st._name != "Interior"
+        || st._names.len() != 2
+        || st._names[0] != "ptr"
+        || st._names[1] != "index"
+    {
+        return false;
+    }
+    if !matches!(
+        st._hints.get("interior_ptr_type"),
+        Some(ConstValue::Bool(true))
+    ) {
+        return false;
+    }
+    let Some(LowLevelType::Ptr(parent)) = st._flds.get("ptr") else {
+        return false;
+    };
+    let PtrTarget::Array(_) = &parent.TO else {
+        return false;
+    };
+    if !matches!(st._flds.get("index"), Some(LowLevelType::Signed)) {
+        return false;
+    }
+    matches!(lltype_to_annotation(ty.clone()), SomeValue::Ptr(_))
+}
+
 /// Array leftover of remaining-pointer `Option<&mut *mut Payload>`
 /// (`entries[i].value`): None is `lltype.nullptr` of
-/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
-/// `InteriorPtr` so both arms are `SomeInteriorPtr`. Instance leftover
-/// (`Owner.value`) stays classdef-less `null_mut`
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr` → `SomePtr` of
+/// the `{ptr, index}` header). The dest keeps that physical helper ABI.
+/// Instance leftover (`Owner.value`) stays classdef-less `null_mut`
 /// (`option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell`).
 #[test]
-fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
+fn option_remaining_pointer_array_leftover_none_is_ptr_header() {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
     let span = window_span();
@@ -24746,20 +24787,26 @@ fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
         cast_int_to_ptr >= 1,
         "array leftover None is lltype.nullptr of InteriorPtrRepr.lowleveltype; dump={dump}"
     );
-    let dest_interior = getter_graph
+    let none_dests: Vec<_> = getter_graph
         .blocks
         .iter()
         .flat_map(|block| block.operations.iter())
         .filter_map(|op| match &op.kind {
             OpKind::Call { target, .. } if target.to_string().contains("cast_int_to_ptr") => {
-                op.result.clone()
+                op.result.as_ref().and_then(|v| v.concretetype())
             }
             _ => None,
         })
-        .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
+        .collect();
     assert!(
-        dest_interior,
-        "None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+        none_dests.iter().any(none_dest_is_parent_index_ptr_header),
+        "None dest is Ptr of the {{ptr, index}} header (InteriorPtrRepr.lowleveltype, ann_cast_int_to_ptr → SomePtr); got {none_dests:?} dump={dump}"
+    );
+    assert!(
+        none_dests
+            .iter()
+            .all(|ty| !matches!(ty, LowLevelType::InteriorPtr(_))),
+        "None dest is not restamped logical InteriorPtr; got {none_dests:?} dump={dump}"
     );
 }
 
@@ -24769,11 +24816,10 @@ fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
 /// writes `FromResidual::from_residual` into local 0 (`option.rs`
 /// `from_residual`); the residual argument is a different field and
 /// must not hide the Some leftover. None is `lltype.nullptr` of
-/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
-/// `InteriorPtr`. The return merge of that stamp with the Some
-/// `getitem` is `RPythonAnnotator.mergeinputargs`.
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr` → `SomePtr` of
+/// the `{ptr, index}` header). The dest keeps that physical helper ABI.
 #[test]
-fn option_remaining_pointer_array_leftover_question_mark_none_is_interior_ptr() {
+fn option_remaining_pointer_array_leftover_question_mark_none_is_ptr_header() {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
     let span = window_span();
@@ -25111,20 +25157,26 @@ fn option_remaining_pointer_array_leftover_question_mark_none_is_interior_ptr() 
         cast_int_to_ptr >= 1,
         "lookup-? array leftover None is lltype.nullptr of InteriorPtrRepr.lowleveltype; dump={dump}"
     );
-    let dest_interior = getter_graph
+    let none_dests: Vec<_> = getter_graph
         .blocks
         .iter()
         .flat_map(|block| block.operations.iter())
         .filter_map(|op| match &op.kind {
             OpKind::Call { target, .. } if target.to_string().contains("cast_int_to_ptr") => {
-                op.result.clone()
+                op.result.as_ref().and_then(|v| v.concretetype())
             }
             _ => None,
         })
-        .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
+        .collect();
     assert!(
-        dest_interior,
-        "lookup-? None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+        none_dests.iter().any(none_dest_is_parent_index_ptr_header),
+        "lookup-? None dest is Ptr of the {{ptr, index}} header (InteriorPtrRepr.lowleveltype, ann_cast_int_to_ptr → SomePtr); got {none_dests:?} dump={dump}"
+    );
+    assert!(
+        none_dests
+            .iter()
+            .all(|ty| !matches!(ty, LowLevelType::InteriorPtr(_))),
+        "lookup-? None dest is not restamped logical InteriorPtr; got {none_dests:?} dump={dump}"
     );
 }
 
@@ -29711,6 +29763,112 @@ fn assert_wrap_residual_converts(
     );
 }
 
+/// Flattened `call; live; catch_exception` adjacency for both the native
+/// residual and the String conversion (`blackhole.py`
+/// `handle_exception_in_frame` skips one live and requires the catch).
+fn assert_wrap_residual_conversion_catch_adjacent(
+    program: &crate::front::semantic::SemanticProgram,
+    wrap_name: &str,
+    callee_name: &str,
+) {
+    use crate::call::CallControl;
+    use crate::codewriter::flatten::{FlatOp, flatten_graph};
+    use crate::codewriter::jtransform::{GraphTransformConfig, Transformer};
+    use crate::model::{ExitSwitch, LinkArg, OpKind, exception_exitcase};
+    use crate::parse::CallPath;
+
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let wrap_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == wrap_name)
+        .unwrap_or_else(|| panic!("expected {wrap_name}, functions={names:?}"));
+    let callee_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == callee_name)
+        .unwrap_or_else(|| panic!("expected {callee_name}, functions={names:?}"));
+    let call_segments = wrap_fn
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some(callee_name) => Some(segments.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wrap_name} must call {callee_name}"));
+    let mut cc = CallControl::new();
+    cc.register_function_graph(
+        CallPath::from_segments(call_segments.iter().map(String::as_str)),
+        callee_fn.graph().clone(),
+    );
+    let mut graph = wrap_fn.graph().clone();
+    for idx in 0..graph.blocks.len() {
+        let has_call = graph.blocks[idx]
+            .operations
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Call { .. }));
+        if !has_call || graph.blocks[idx].canraise() || graph.blocks[idx].exits.is_empty() {
+            continue;
+        }
+        let (exc_block, last_exception_var, last_exc_value_var) = graph.exceptblock_arg_vars();
+        let mut exits = graph.blocks[idx].exits.clone();
+        let exc_link = crate::model::Link::from_variables(
+            &graph,
+            vec![last_exception_var.clone(), last_exc_value_var.clone()],
+            exc_block,
+            Some(exception_exitcase()),
+        )
+        .extravars(
+            Some(LinkArg::Value(last_exception_var)),
+            Some(LinkArg::Value(last_exc_value_var)),
+        );
+        exits.push(exc_link);
+        graph.set_control_flow_metadata(
+            graph.blocks[idx].id,
+            Some(ExitSwitch::LastException),
+            exits,
+        );
+    }
+    let transformed = Transformer::new(&GraphTransformConfig::default())
+        .with_callcontrol(&mut cc)
+        .transform(&graph);
+    let mut transformed_graph = transformed.graph;
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed_graph);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed_graph);
+    let flat = flatten_graph(&transformed_graph, &mut regallocs);
+    let mut residual_calls = 0usize;
+    for (i, insn) in flat.insns.iter().enumerate() {
+        let is_residual = matches!(
+            insn,
+            FlatOp::Op(inner) if matches!(inner.kind, OpKind::CallResidual { .. })
+        );
+        if !is_residual {
+            continue;
+        }
+        residual_calls += 1;
+        assert!(
+            matches!(flat.insns.get(i + 1), Some(FlatOp::Live { .. })),
+            "CallResidual must be followed by live; insns={:?}",
+            flat.insns
+        );
+        assert!(
+            matches!(flat.insns.get(i + 2), Some(FlatOp::CatchException { .. })),
+            "live after CallResidual must be adjacent to catch_exception; insns={:?}",
+            flat.insns
+        );
+    }
+    assert!(
+        residual_calls >= 2,
+        "native residual and conversion residual both flatten; residual_calls={residual_calls}, insns={:?}",
+        flat.insns
+    );
+}
+
 fn fn_by_name<'a>(llbc: &'a Llbc, leaf: &str) -> &'a majit_charon_reader::ullbc::FunDecl {
     llbc.iter_fun_decls()
         .find(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some(leaf))
@@ -30077,6 +30235,7 @@ fn string_return_identity_residual_native_is_str() {
         "residual call is typed Ptr(STR): {call_tys:?}"
     );
     assert_wrap_residual_converts(&program, "residual_wrap", "direct");
+    assert_wrap_residual_conversion_catch_adjacent(&program, "residual_wrap", "direct");
 }
 
 /// `_elidable_function_` is opaque (`policy.py` `JitPolicy._reject_function`).

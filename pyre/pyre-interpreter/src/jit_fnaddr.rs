@@ -5794,6 +5794,22 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::operation_error_match_stop_iteration_mro",
         crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi,
     );
+    // `W_Zip.next_w` first/second StopIteration arms. Remaining-body of
+    // `zip_two_tuple_next` still `inline_call`s these after the kind
+    // `goto_if_not_int_eq`; a symbolic hash interprets the whole body
+    // and hits `zip_strict_{longer,shorter}` (`@dont_look_inside`).
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::zip_two_tuple_first_stopped",
+        "pyre_interpreter::zip_two_tuple_first_stopped",
+        crate::baseobjspace::zip_two_tuple_first_stopped_jit_abi,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::zip_two_tuple_second_stopped",
+        "pyre_interpreter::zip_two_tuple_second_stopped",
+        crate::baseobjspace::zip_two_tuple_second_stopped_jit_abi,
+    );
     cpa1!(
         &mut entries,
         "pyre_interpreter::error::PyError::key_error_with_key",
@@ -10949,6 +10965,28 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::operation_error_match_stop_iteration_mro"],
             match_mro
+        );
+        let first_stopped: extern "C" fn(i64, i64) -> i64 =
+            crate::baseobjspace::zip_two_tuple_first_stopped_jit_abi;
+        let first_stopped = first_stopped as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::zip_two_tuple_first_stopped"],
+            first_stopped
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::zip_two_tuple_first_stopped"],
+            first_stopped
+        );
+        let second_stopped: extern "C" fn(i64) -> i64 =
+            crate::baseobjspace::zip_two_tuple_second_stopped_jit_abi;
+        let second_stopped = second_stopped as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::zip_two_tuple_second_stopped"],
+            second_stopped
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::zip_two_tuple_second_stopped"],
+            second_stopped
         );
         assert_eq!(
             bindings["pyre_interpreter::PyError::from_exc_object"],
