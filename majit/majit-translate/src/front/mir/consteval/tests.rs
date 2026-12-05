@@ -4669,6 +4669,232 @@ fn twofield_oncelock_struct_is_not_the_newtype() {
     );
 }
 
+fn oncelock_usize_get_llbc() -> majit_charon_reader::Llbc {
+    oncelock_usize_get_llbc_with_layout(Some(oncelock_fn_value_layout()))
+}
+
+fn oncelock_usize_get_option_ref_dest() -> (serde_json::Value, Vec<serde_json::Value>) {
+    let usize_ref = serde_json::json!({"Ref": ["Erased", usize_scalar(), "Shared"]});
+    let dest = serde_json::json!({"Adt": {"id": 2, "generics": {
+        "regions": [],
+        "types": [usize_ref],
+        "const_generics": [],
+        "trait_refs": []
+    }}});
+    (dest, vec![option_enum(2)])
+}
+
+fn oncelock_usize_get_llbc_with_layout(
+    layout: Option<serde_json::Value>,
+) -> majit_charon_reader::Llbc {
+    oncelock_usize_get_llbc_with_layout_dest(layout, usize_scalar(), Vec::new())
+}
+
+fn oncelock_usize_get_llbc_with_layout_dest(
+    layout: Option<serde_json::Value>,
+    dest_ty: serde_json::Value,
+    extra_types: Vec<serde_json::Value>,
+) -> majit_charon_reader::Llbc {
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [usize_scalar()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let cell_ty = serde_json::json!({"Adt": {"id": 0, "generics": generics}});
+    let cell_ref = serde_json::json!({"Ref": ["Erased", cell_ty, "Shared"]});
+    let empty = empty_generics();
+    let funs = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["fixture", "read_cell"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [], "output": dest_ty.clone()},
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 0, "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": dest_ty.clone()},
+                    {"index": 1, "name": "cell", "span": span_json(), "ty": cell_ty}
+                ]},
+                "body": [
+                    {"statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 1}, "ty": cell_ty},
+                            {"Use": [{"Read": {
+                                "kind": {"Global": {"generics": empty.clone(), "id": 1}},
+                                "ty": cell_ty
+                            }}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": empty}},
+                            "args": [
+                                {"Read": {"kind": {"Local": 1}, "ty": cell_ref}}
+                            ]}, "dest": {"kind": {"Local": 0}, "ty": dest_ty.clone()},
+                        "target": 1,
+                        "on_unwind": 2
+                    }}}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "Return"}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "UnwindResume"}}
+                ]
+            }}
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(
+                &["std", "sync", "once_lock", "<Impl>", "get"],
+                "",
+                false
+            ),
+            "signature": {"is_unsafe": false, "inputs": [cell_ref], "output": dest_ty},
+            "body": "Opaque"
+        }),
+    ];
+    let globals = vec![
+        serde_json::Value::Null,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "CELL"], "", true),
+            "global_kind": "Static",
+            "ty": cell_ty
+        }),
+    ];
+    let mut types = vec![oncelock_fn_type_decl(
+        serde_json::json!({"Struct": [
+            {"name": "once", "ty": {"Tuple": []}, "attr_info": null},
+            {"name": "value", "ty": usize_scalar(), "attr_info": null}
+        ]}),
+        layout,
+    )];
+    types.extend(extra_types);
+    llbc_with_types_funs_globals("fixture", types, funs, globals)
+}
+
+fn assert_oncelock_usize_get_leaves_the_call(graph: &crate::model::FunctionGraph) {
+    assert_eq!(const_ref_addrs(graph), vec![0x1111]);
+    let loads: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| matches!(op.kind, OpKind::RawLoad { .. }))
+        .collect();
+    assert_eq!(
+        loads.len(),
+        0,
+        "OnceLock<usize>::get must stay a Call: {graph:?}"
+    );
+    assert!(
+        call_paths_in(graph)
+            .iter()
+            .any(|segments| segments.last().map(String::as_str) == Some("get")),
+        "OnceLock::get Call must stay: {graph:?}"
+    );
+}
+
+/// `usize` has no niche, so `OnceLock<usize>::get` must stay the Call
+/// even when Charon chose a `value` offset. Folding would load
+/// uninitialized storage / yield a non-null `Some` of an empty cell.
+#[test]
+fn oncelock_usize_get_stays_the_call() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_usize_get_llbc();
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("OnceLock<usize>::get residualizes");
+    assert_eq!(
+        nullary_calls_ending(&graph, "CELL"),
+        0,
+        "OnceLock<usize> Global must not residualize: {graph:?}"
+    );
+    assert_oncelock_usize_get_leaves_the_call(&graph);
+}
+
+/// Generic `OnceLock` leaves Charon `field_offsets` `chosen: null`.
+/// `OnceLock<usize>::get` stays the Call.
+#[test]
+fn oncelock_usize_get_without_chosen_field_offsets_leaves_the_call() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_usize_get_llbc_with_layout(None);
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("OnceLock<usize>::get residualizes when value offset is unchosen");
+    assert_oncelock_usize_get_leaves_the_call(&graph);
+}
+
+/// Std dest `Option<&usize>` also leaves `OnceLock<usize>::get` as the
+/// Call: `usize` has no niche, so the address of an empty cell is not
+/// `None`.
+#[test]
+fn oncelock_usize_get_option_ref_dest_leaves_the_call() {
+    super::register_foldable_const_lits(Vec::new());
+    let (dest, extra) = oncelock_usize_get_option_ref_dest();
+    let llbc =
+        oncelock_usize_get_llbc_with_layout_dest(Some(oncelock_fn_value_layout()), dest, extra);
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("OnceLock<usize>::get Option<&usize> dest residualizes");
+    assert_oncelock_usize_get_leaves_the_call(&graph);
+}
+
+/// Unchosen Charon `field_offsets` leave `OnceLock::get` as the Call
+/// (`Option<&usize>` dest: no raw_load and no payload-slot address).
+#[test]
+fn oncelock_usize_get_option_ref_dest_without_chosen_offsets_leaves_the_call() {
+    super::register_foldable_const_lits(Vec::new());
+    let (dest, extra) = oncelock_usize_get_option_ref_dest();
+    let llbc = oncelock_usize_get_llbc_with_layout_dest(None, dest, extra);
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect(
+            "OnceLock<usize>::get Option<&usize> dest residualizes when value offset is unchosen",
+        );
+    assert_oncelock_usize_get_leaves_the_call(&graph);
+}
+
+/// Production `app_hooks_ptr` `OnceLock<usize>::get` has no chosen
+/// Charon `value` offset (generic OnceLock). Layout missing leaves
+/// the Call so the miss names `OnceLock::get`.
+#[test]
+fn app_hooks_ptr_once_lock_get_leaves_the_call_without_chosen_layout() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-module.ullbc"
+    );
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+        return;
+    };
+    let refs = crate::HostStaticAddrs {
+        refs: &[("module::gc::hook::HOOKS_OBJECT", 0x1111)],
+        ..Default::default()
+    };
+    let graph = crate::test_support::lower_function_with_static_addrs(
+        llbc,
+        "pyre_module::module::gc::hook::app_hooks_ptr",
+        refs,
+    )
+    .expect("app_hooks_ptr lowers");
+    let addrs = const_ref_addrs(&graph);
+    assert!(
+        addrs.contains(&0x1111),
+        "cell ConstRefAddr stays at refs row: {graph:?}"
+    );
+    let loads: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| matches!(op.kind, OpKind::RawLoad { .. }))
+        .collect();
+    assert_eq!(
+        loads.len(),
+        0,
+        "must not fold without chosen offsets: {graph:?}"
+    );
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .any(|segments| segments.last().map(String::as_str) == Some("get")),
+        "OnceLock::get Call must stay: {graph:?}"
+    );
+}
+
 fn payload_struct_ty() -> serde_json::Value {
     serde_json::json!({"Adt": {"id": 1, "generics": empty_generics()}})
 }

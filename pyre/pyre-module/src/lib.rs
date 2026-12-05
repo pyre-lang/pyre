@@ -417,6 +417,7 @@ pub fn register() {
                 module::_pickle::walk_pickle_state_gc(fwd);
             },
             publish_fnaddrs: publish_optional_fnaddrs,
+            publish_static_ref_addrs: publish_optional_static_ref_addrs,
             mini_buffer_params: hook_mini_buffer_params,
             cffi_finalizer_kind: hook_cffi_finalizer_kind,
             cdata_is_function_pointer: hook_cdata_is_function_pointer,
@@ -543,6 +544,16 @@ fn module_raw_gc_types() -> Vec<pyre_interpreter::importing::ModuleRawGcType> {
     ))]
     module::_cffi_backend::raw_gc_types(&mut types);
     types
+}
+
+/// Prebuilt static cells that only this crate owns. Keys are the
+/// crate-stripped GlobalDecl path `static_addr_op` matches
+/// (`module::gc::hook::HOOKS_OBJECT`).
+fn publish_optional_static_ref_addrs(entries: &mut Vec<(&'static str, i64)>) {
+    let addr = module::gc::hook::hooks_object_static_addr() as i64;
+    if addr != 0 {
+        entries.push(("module::gc::hook::HOOKS_OBJECT", addr));
+    }
 }
 
 /// Residual-call targets that only this crate's modules provide.
