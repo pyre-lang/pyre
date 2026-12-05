@@ -9519,15 +9519,13 @@ impl<'a> Lowering<'a> {
                     });
             }
         }
-        // Capture `Iterator::find(it, f)` / `position(it, f)` at the
-        // construction site. Dest is `Option`, not `bool`. A miss —
-        // dest that is not Option, or env that is not a closure ADT —
-        // leaves the residual.
+        // Capture `Iterator::find(it, f)` at the construction site.
+        // Dest is `Option`, not `bool`. A miss — dest that is not
+        // Option, or env that is not a closure ADT — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
             && let Some(find_kind) =
                 crate::front::iter_adapter::is_iterator_find_or_position_target(target)
-            // Counted position sites below retain their exact Option layouts.
             && find_kind == crate::front::iter_adapter::IteratorFindKind::Find
             && let Some((option_owner, some_owner, dest_payload_ty)) =
                 self.resolve_option_consumer_owners(&call.dest.ty)

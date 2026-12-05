@@ -11797,6 +11797,15 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         };
         let residual_slice_iter_next =
             crate::front::iter_next::graph_has_residual_slice_iter_next(&lo.graph);
+        // `Iterator::skip(it, n)` on a slice/list iterator
+        // (`originates_from_iter_op` / `ll_listiter`) advances at the skip
+        // site, then `same_as(it)` so the later `next`-diamond still
+        // follows the constructor (`rlist.py` `ll_listnext`). A source
+        // that is not that constructor stays the residual call. Runs
+        // before extra simplify so skip+count / skip+collect continuation
+        // on `done` joins like `Map::collect` (`simplify.py join_blocks` /
+        // `reproduce_exit_args`).
+        let skip_rewritten = crate::front::iter_adapter::rewrite_iterator_skip_calls(&mut lo.graph);
         if !lo.result_exc_call_results.is_empty()
             || !lo.toint_call_results.is_empty()
             || !lo.toint_combinator_sites.is_empty()
@@ -11806,6 +11815,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             || result_exc_callee
             || !lo.next_call_results.is_empty()
             || residual_slice_iter_next
+            || skip_rewritten > 0
             || !lo.checked_arith_call_results.is_empty()
             || !lo.result_try_sites.is_empty()
             || !lo.disc_combinator_sites.is_empty()
@@ -12108,12 +12118,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 &next_vars,
             );
         }
-        // `Iterator::skip(it, n)` is `W_ISlice.__init__` (store iterable +
-        // count). `_ignore_items` / `next_w` consume on the first next,
-        // before the `next`-diamond so `originates_from_iter_op` follows
-        // the dest `same_as(it)` to the constructor (`rlist.py`
-        // `ll_listnext`). A dest that is never next'd is store-only.
-        crate::front::iter_adapter::rewrite_iterator_skip_calls(&mut lo.graph);
         let next_rewritten = if lo.next_call_results.is_empty() && !residual_slice_iter_next {
             0
         } else {
