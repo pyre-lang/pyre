@@ -4432,72 +4432,66 @@ pub fn translate_op(
             // `Box<[T]>` length is the metadata word. The result is that
             // count (`ll_length` / `rtype_len`), typed by `len` of the
             // field, not by `getattr` of the slice itself.
-            if field.vec_part == Some(crate::model::VecFieldPart::FatMeta)
-                || (field.vec_part == Some(crate::model::VecFieldPart::FatLen)
-                    && (field_spelling_is_dyn_fat(call_registry, field)
-                        || field_is_raw_owner_boxed_slice(call_registry, field)))
-            {
-                // Dyn metadata / raw-owner `Box<[T]>` length: `getitem` of
-                // the pair (`rtuple.py` `rtype_getitem`). A GC owner's
-                // slice FatLen stays `len(getattr)` below.
-                return Ok(getattr_then_getitem(
-                    base_hl,
-                    &field.name,
-                    fat_dyn_word_index(true),
-                    result,
-                ));
-            }
-            if field.owner_root.is_none()
-                && matches!(
-                    field.vec_part,
-                    Some(crate::model::VecFieldPart::FatData)
-                        | Some(crate::model::VecFieldPart::FatLen)
-                )
-            {
-                // Owner-less window word: the base is already the
-                // `SomeTuple` (`rtuple.py` `TupleRepr.getitem`). A GC
-                // owner's slice FatLen stays `len(getattr)` below; a raw
-                // owner's `Box<[T]>` takes the pair `getitem`.
-                let metadata = field.vec_part == Some(crate::model::VecFieldPart::FatLen);
-                return Ok(vec![FlowspaceOp::new(
+            //
+            // A shaped-tuple `__pos_N` is `getitem(t, N)` first
+            // (`rtuple.py` `TupleRepr.getitem_internal`). FatData /
+            // FatMeta of a fat-dyn *item* then take one word of that
+            // selected value (`rtuple.py` `rtype_getitem`); a slice or
+            // list item stays the `getitem` itself. A struct field is
+            // `getattr` then the same word `getitem`
+            // (`rclass.py` `InstanceRepr.getfield`).
+            let dyn_fat_or_raw_slice = field_spelling_is_dyn_fat(call_registry, field)
+                || field_is_raw_owner_boxed_slice(call_registry, field);
+            let extract_fat_word = match field.vec_part {
+                Some(crate::model::VecFieldPart::FatMeta) => Some(true),
+                Some(crate::model::VecFieldPart::FatLen)
+                    if dyn_fat_or_raw_slice || field.owner_root.is_none() =>
+                {
+                    Some(true)
+                }
+                Some(crate::model::VecFieldPart::FatData)
+                    if dyn_fat_or_raw_slice || field.owner_root.is_none() =>
+                {
+                    Some(false)
+                }
+                _ => None,
+            };
+            if let Some(metadata) = extract_fat_word {
+                let ownerless = field.owner_root.is_none()
+                    && matches!(
+                        field.vec_part,
+                        Some(crate::model::VecFieldPart::FatData)
+                            | Some(crate::model::VecFieldPart::FatLen)
+                    );
+                let mut ops = Vec::new();
+                let pair = if ownerless {
+                    base_hl
+                } else {
+                    let selected = Hlvalue::Variable(Variable::new());
+                    ops.extend(select_owner_field_ops(base_hl, field, selected.clone()));
+                    selected
+                };
+                ops.push(FlowspaceOp::new(
                     "getitem",
                     vec![
-                        base_hl,
+                        pair,
                         Hlvalue::Constant(Constant::new(ConstValue::Int(fat_dyn_word_index(
                             metadata,
                         )))),
                     ],
                     result,
-                )]);
+                ));
+                return Ok(ops);
             }
             if field.vec_part == Some(crate::model::VecFieldPart::FatLen) {
-                // A GC owner's slice FatLen is `len(getattr(owner, field))`
-                // (`ListRepr.rtype_len`). Dyn FatLen already returned above
-                // as `getitem` of `two_word_fat_struct` (`rtuple.py`
-                // `rtype_getitem`).
+                // A GC owner's slice FatLen is `len` of the selected
+                // field (`ListRepr.rtype_len`). Dyn FatLen already
+                // returned above as `getitem` of `two_word_fat_struct`
+                // (`rtuple.py` `rtype_getitem`).
                 let list = Hlvalue::Variable(Variable::new());
-                return Ok(vec![
-                    FlowspaceOp::new(
-                        "getattr",
-                        vec![
-                            base_hl,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
-                        ],
-                        list.clone(),
-                    ),
-                    FlowspaceOp::new("len", vec![list], result),
-                ]);
-            }
-            if field.vec_part == Some(crate::model::VecFieldPart::FatData)
-                && (field_spelling_is_dyn_fat(call_registry, field)
-                    || field_is_raw_owner_boxed_slice(call_registry, field))
-            {
-                return Ok(getattr_then_getitem(
-                    base_hl,
-                    &field.name,
-                    fat_dyn_word_index(false),
-                    result,
-                ));
+                let mut ops = select_owner_field_ops(base_hl, field, list.clone());
+                ops.push(FlowspaceOp::new("len", vec![list], result));
+                return Ok(ops);
             }
             if field.vec_part == Some(crate::model::VecFieldPart::Len) {
                 // Inline: the read's base is the parent struct, so the list
@@ -4512,41 +4506,11 @@ pub fn translate_op(
                 // word of the parent (`assembler` suffixes `.len`). getattr
                 // of the Vec field itself would annotate that field as
                 // RustVec and union with Integer at `ll_vec_alloc_and_set_*`.
-                if field
-                    .owner_root
-                    .as_deref()
-                    .is_some_and(majit_ir::descr::is_shaped_tuple_name)
-                    && let Some(index) = field
-                        .name
-                        .strip_prefix("__pos_")
-                        .and_then(|n| n.parse::<i64>().ok())
-                {
+                if shaped_tuple_item_index(field).is_some() || field.inline_vec {
                     let list = Hlvalue::Variable(Variable::new());
-                    return Ok(vec![
-                        FlowspaceOp::new(
-                            "getitem",
-                            vec![
-                                base_hl,
-                                Hlvalue::Constant(Constant::new(ConstValue::Int(index))),
-                            ],
-                            list.clone(),
-                        ),
-                        FlowspaceOp::new("len", vec![list], result),
-                    ]);
-                }
-                if field.inline_vec {
-                    let list = Hlvalue::Variable(Variable::new());
-                    return Ok(vec![
-                        FlowspaceOp::new(
-                            "getattr",
-                            vec![
-                                base_hl,
-                                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
-                            ],
-                            list.clone(),
-                        ),
-                        FlowspaceOp::new("len", vec![list], result),
-                    ]);
+                    let mut ops = select_owner_field_ops(base_hl, field, list.clone());
+                    ops.push(FlowspaceOp::new("len", vec![list], result));
+                    return Ok(ops);
                 }
                 if field.owner_root.as_deref() != Some("alloc::vec::Vec") {
                     let name = format!("{}.len", field.name);
@@ -4563,23 +4527,8 @@ pub fn translate_op(
             }
             // `t.N` of a Rust tuple is `getitem(t, N)` on the `SomeTuple`
             // that `newtuple` built (`rtuple.py` `rtype_getitem`).
-            if field
-                .owner_root
-                .as_deref()
-                .is_some_and(majit_ir::descr::is_shaped_tuple_name)
-                && let Some(index) = field
-                    .name
-                    .strip_prefix("__pos_")
-                    .and_then(|n| n.parse::<i64>().ok())
-            {
-                return Ok(vec![FlowspaceOp::new(
-                    "getitem",
-                    vec![
-                        base_hl,
-                        Hlvalue::Constant(Constant::new(ConstValue::Int(index))),
-                    ],
-                    result,
-                )]);
+            if shaped_tuple_item_index(field).is_some() {
+                return Ok(select_owner_field_ops(base_hl, field, result));
             }
             // `__discriminant` on a tagged Option/Result intern's the
             // FieldRead owner (`rclass.py` `getuniqueclassdef`) before
@@ -7563,9 +7512,10 @@ fn projected_owner_field_spelling(
     )
 }
 
-/// Field type spelling is a fat `&dyn Trait` (`spelling_is_dyn_fat_ptr`),
-/// looked up on the owner through the projected layout spelling — the
-/// type of the field, not its name.
+/// Field type spelling is a fat-dyn field value (`spelling_is_dyn_fat_field`):
+/// `&dyn Trait` / `Box<dyn Trait>` and a raw `*const dyn Trait` /
+/// `*mut dyn Trait`. Looked up on the owner through the projected layout
+/// spelling — the type of the field, not its name.
 fn field_spelling_is_dyn_fat(
     call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
     field: &crate::model::FieldDescriptor,
@@ -7573,7 +7523,7 @@ fn field_spelling_is_dyn_fat(
     let Some(ty) = projected_owner_field_spelling(call_registry, field) else {
         return false;
     };
-    crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&ty)
+    crate::fat_ptr_layout::spelling_is_dyn_fat_field(&ty)
         || majit_ir::descr::is_shared_u8_slice_spelling(&ty)
         || majit_ir::descr::is_option_of_u8_window_spelling(&ty)
 }
@@ -7604,31 +7554,50 @@ fn fat_dyn_word_index(metadata: bool) -> i64 {
     crate::fat_ptr_layout::probe().word_index(metadata)
 }
 
-fn getattr_then_getitem(
+/// Index of a shaped-tuple `__pos_N` field (`rtuple.py`
+/// `TupleRepr.getitem_internal`). `None` when the owner is not a
+/// shaped tuple or the name is not positional.
+fn shaped_tuple_item_index(field: &crate::model::FieldDescriptor) -> Option<i64> {
+    if !field
+        .owner_root
+        .as_deref()
+        .is_some_and(majit_ir::descr::is_shaped_tuple_name)
+    {
+        return None;
+    }
+    field
+        .name
+        .strip_prefix("__pos_")
+        .and_then(|n| n.parse::<i64>().ok())
+}
+
+/// Select one field of `base_hl`: `getitem(t, N)` for a shaped-tuple
+/// `__pos_N` (`rtuple.py` `rtype_getitem`), otherwise `getattr` of the
+/// field name (`rclass.py` `InstanceRepr.getfield`).
+fn select_owner_field_ops(
     base_hl: Hlvalue,
-    field_name: &str,
-    index: i64,
-    result: Hlvalue,
+    field: &crate::model::FieldDescriptor,
+    dest: Hlvalue,
 ) -> Vec<FlowspaceOp> {
-    let tuple = Hlvalue::Variable(Variable::new());
-    vec![
-        FlowspaceOp::new(
+    if let Some(index) = shaped_tuple_item_index(field) {
+        vec![FlowspaceOp::new(
+            "getitem",
+            vec![
+                base_hl,
+                Hlvalue::Constant(Constant::new(ConstValue::Int(index))),
+            ],
+            dest,
+        )]
+    } else {
+        vec![FlowspaceOp::new(
             "getattr",
             vec![
                 base_hl,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_name))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
             ],
-            tuple.clone(),
-        ),
-        FlowspaceOp::new(
-            "getitem",
-            vec![
-                tuple,
-                Hlvalue::Constant(Constant::new(ConstValue::Int(index))),
-            ],
-            result,
-        ),
-    ]
+            dest,
+        )]
+    }
 }
 
 fn unique_string_field(
@@ -8643,6 +8612,14 @@ mod tests {
             .fields
             .insert(owner.to_string(), vec![(field.to_string(), ty.to_string())]);
         bk.set_struct_fields(Rc::new(fields));
+        CallRegistry::new(bk)
+    }
+
+    /// Harvest of a fixture with no `TypeDecl` rows: `FieldRows::get`
+    /// still derives `Tuple<…>` `__pos_N` from `positional_shape_rows`.
+    fn call_registry_with_live_struct_fields() -> CallRegistry {
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(crate::front::StructFieldRegistry::default()));
         CallRegistry::new(bk)
     }
 
@@ -17721,6 +17698,205 @@ mod tests {
             translate_op(&meta_op, &value_map, &empty_call_registry()).expect("dyn-fat meta");
         let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
         assert_eq!(names, vec!["getattr", "getitem"]);
+    }
+
+    fn translate_field_read(
+        field: crate::model::FieldDescriptor,
+        ty: ValueType,
+        registry: &CallRegistry,
+    ) -> Vec<crate::flowspace::model::SpaceOperation> {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_fixture");
+        let vars = mint_vars(&mut graph, 3);
+        value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
+        value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
+        let op = SpaceOperation {
+            result: Some(vars[2].clone()),
+            kind: OpKind::FieldRead {
+                base: vars[1].clone(),
+                field,
+                ty,
+                pure: false,
+            },
+        };
+        translate_op(&op, &value_map, registry).expect("FieldRead must lower")
+    }
+
+    fn getitem_index(op: &crate::flowspace::model::SpaceOperation) -> i64 {
+        assert_eq!(op.opname, "getitem");
+        let Hlvalue::Constant(ref idx) = op.args[1] else {
+            panic!("getitem index constant, got {:?}", op.args[1]);
+        };
+        match &idx.value {
+            ConstValue::Int(n) => *n,
+            other => panic!("getitem index Int, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn translate_op_tuple_item_fat_dyn_parts_are_getitem_then_word() {
+        // `pair.1` of a shaped tuple is `getitem(t, 1)`
+        // (`rtuple.py` `TupleRepr.getitem_internal`). FatData / FatMeta
+        // of that item then take the data / metadata word of the same
+        // selected value (`rtuple.py` `rtype_getitem`). SomeTuple has
+        // no `__pos_1` attribute.
+        //
+        // Owner string is the one `dyn_fat_field_parts` puts on
+        // `dyn_trait_tuple_item_copy_passed_to_pair_abi_formal_reads_item_parts`
+        // (`Tuple` + `tyref_tuple_suffix`; unresolved `DynTrait` is
+        // `charon_dyn_trait_to_ast_string` `"dyn"`). The live empty
+        // registry is that fixture's harvest: no `TypeDecl` rows,
+        // `positional_shape_rows` still answers `__pos_1`.
+        let owner = "Tuple<u64,dyn>";
+        let field = |part: crate::model::VecFieldPart| {
+            crate::model::FieldDescriptor::new("__pos_1", Some(owner.into())).with_vec_part(part)
+        };
+        let registry = call_registry_with_live_struct_fields();
+        assert!(
+            field_spelling_is_dyn_fat(&registry, &field(crate::model::VecFieldPart::FatData)),
+            "item 1 is fat dyn so FatData extracts a word"
+        );
+        let data = translate_field_read(
+            field(crate::model::VecFieldPart::FatData),
+            ValueType::Ref(None),
+            &registry,
+        );
+        let meta = translate_field_read(
+            field(crate::model::VecFieldPart::FatMeta),
+            ValueType::Int,
+            &registry,
+        );
+        for (translated, metadata) in [(&data, false), (&meta, true)] {
+            let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["getitem", "getitem"],
+                "tuple item then fat word, metadata={metadata}: {translated:?}"
+            );
+            assert_eq!(getitem_index(&translated[0]), 1);
+            assert_eq!(getitem_index(&translated[1]), fat_dyn_word_index(metadata));
+            assert!(
+                translated
+                    .iter()
+                    .all(|op| getattr_attr_bytes(op) != Some(b"__pos_1".as_slice())),
+                "SomeTuple has no __pos_1 attribute: {translated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_op_tuple_item_slice_fat_data_is_getitem() {
+        // FatData of a shaped-tuple `&[i64]` item is the list itself
+        // (`rtuple.py` `rtype_getitem`), not word 0 of that list.
+        // `&[i64]` is not `field_spelling_is_dyn_fat` (`is_shared_u8_slice_spelling`
+        // is only `&[u8]`).
+        let owner = "Tuple<u64,&[i64]>";
+        let field = crate::model::FieldDescriptor::new("__pos_1", Some(owner.into()))
+            .with_vec_part(crate::model::VecFieldPart::FatData);
+        let registry = call_registry_with_live_struct_fields();
+        assert!(
+            !field_spelling_is_dyn_fat(&registry, &field),
+            "slice item is not a fat dyn value: {:?}",
+            projected_owner_field_spelling(&registry, &field)
+        );
+        let translated = translate_field_read(field, ValueType::Ref(None), &registry);
+        let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["getitem"],
+            "slice tuple item FatData is the list: {translated:?}"
+        );
+        assert_eq!(getitem_index(&translated[0]), 1);
+    }
+
+    #[test]
+    fn translate_op_tuple_item_slice_fat_len_is_getitem_then_len() {
+        // FatLen of a non-dyn tuple item is `len` of the selected list
+        // (`ListRepr.rtype_len`), after `getitem(t, N)`.
+        let owner = "Tuple<u64,&[i64]>";
+        let field = crate::model::FieldDescriptor::new("__pos_1", Some(owner.into()))
+            .with_vec_part(crate::model::VecFieldPart::FatLen);
+        let registry = call_registry_with_live_struct_fields();
+        assert!(
+            !field_spelling_is_dyn_fat(&registry, &field),
+            "slice item is not a fat dyn value: {:?}",
+            projected_owner_field_spelling(&registry, &field)
+        );
+        let translated = translate_field_read(field, ValueType::Int, &registry);
+        let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["getitem", "len"],
+            "slice tuple item FatLen: {translated:?}"
+        );
+        assert_eq!(getitem_index(&translated[0]), 1);
+    }
+
+    #[test]
+    fn translate_op_struct_field_fat_dyn_parts_are_getattr_then_word() {
+        // `Holder.slot: &dyn Trait` stays `getattr(holder, "slot")`
+        // then `getitem` of the data / metadata word
+        // (`rclass.py` `InstanceRepr.getfield`; `rtuple.py` `rtype_getitem`).
+        let registry = call_registry_with_struct_field("Holder", "slot", "&dyn Trait");
+        let field = |part: crate::model::VecFieldPart| {
+            crate::model::FieldDescriptor::new("slot", Some("Holder".into())).with_vec_part(part)
+        };
+        let data = translate_field_read(
+            field(crate::model::VecFieldPart::FatData),
+            ValueType::Ref(None),
+            &registry,
+        );
+        let meta = translate_field_read(
+            field(crate::model::VecFieldPart::FatMeta),
+            ValueType::Int,
+            &registry,
+        );
+        for (translated, metadata) in [(&data, false), (&meta, true)] {
+            let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["getattr", "getitem"],
+                "struct field then fat word, metadata={metadata}: {translated:?}"
+            );
+            assert_eq!(getattr_attr_bytes(&translated[0]), Some(b"slot".as_slice()));
+            assert_eq!(getitem_index(&translated[1]), fat_dyn_word_index(metadata));
+        }
+    }
+
+    #[test]
+    fn translate_op_raw_dyn_ptr_field_fat_parts_are_getattr_then_word() {
+        // A raw `*const dyn Trait` field is the same two-word pair as
+        // `&dyn Trait` (`llannotation.py` `lltype_to_annotation`;
+        // `rptr.py` `PtrRepr.rtype_getattr`). FatData / FatMeta take
+        // `getattr` then `getitem` of that pair.
+        let registry = call_registry_with_struct_field("Holder", "slot", "*const dyn Trait");
+        let field = |part: crate::model::VecFieldPart| {
+            crate::model::FieldDescriptor::new("slot", Some("Holder".into())).with_vec_part(part)
+        };
+        assert!(
+            field_spelling_is_dyn_fat(&registry, &field(crate::model::VecFieldPart::FatData)),
+            "raw dyn field is a fat-dyn field value"
+        );
+        let data = translate_field_read(
+            field(crate::model::VecFieldPart::FatData),
+            ValueType::Ref(None),
+            &registry,
+        );
+        let meta = translate_field_read(
+            field(crate::model::VecFieldPart::FatMeta),
+            ValueType::Int,
+            &registry,
+        );
+        for (translated, metadata) in [(&data, false), (&meta, true)] {
+            let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["getattr", "getitem"],
+                "raw dyn field then fat word, metadata={metadata}: {translated:?}"
+            );
+            assert_eq!(getattr_attr_bytes(&translated[0]), Some(b"slot".as_slice()));
+            assert_eq!(getitem_index(&translated[1]), fat_dyn_word_index(metadata));
+        }
     }
 
     fn getattr_attr_bytes(op: &crate::flowspace::model::SpaceOperation) -> Option<&[u8]> {
