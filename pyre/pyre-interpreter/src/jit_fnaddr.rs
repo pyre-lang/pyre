@@ -8084,6 +8084,35 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "kwargsdict::KWARGS_DICT_STRATEGY_REF",
             pyre_object::kwargsdict::kwargs_dict_strategy_ref() as *const _ as i64,
         ),
+        // ZST strategy implementations (`space.fromcache(StrategyCls)`).
+        // Same rows dict already publishes for EMPTY_DICT_STRATEGY etc.
+        // `W_SetObject.strategy` stores the holder below; methods are
+        // called on these unit-struct statics
+        // (`EmptySetStrategy.get_empty_storage` / `switch_empty_to`).
+        ref_addr!(
+            "setobject::OBJECT_SET_STRATEGY",
+            setobject::OBJECT_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::EMPTY_SET_STRATEGY",
+            setobject::EMPTY_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::INTEGER_SET_STRATEGY",
+            setobject::INTEGER_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::BYTES_SET_STRATEGY",
+            setobject::BYTES_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::ASCII_SET_STRATEGY",
+            setobject::ASCII_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::IDENTITY_SET_STRATEGY",
+            setobject::IDENTITY_SET_STRATEGY
+        ),
         // `W_SetObject.strategy` holds the holder the same way; `w_set_new`
         // stores `EmptySetStrategy`'s.
         (
@@ -10308,6 +10337,30 @@ mod tests {
         assert_eq!(
             bindings["setobject::IDENTITY_SET_STRATEGY_REF"],
             pyre_object::setobject::identity_set_strategy_ref() as *const _ as i64
+        );
+        assert_eq!(
+            bindings["setobject::EMPTY_SET_STRATEGY"],
+            &pyre_object::setobject::EMPTY_SET_STRATEGY as *const _ as i64
+        );
+        assert_eq!(
+            bindings["setobject::OBJECT_SET_STRATEGY"],
+            &pyre_object::setobject::OBJECT_SET_STRATEGY as *const _ as i64
+        );
+        assert_eq!(
+            bindings["setobject::INTEGER_SET_STRATEGY"],
+            &pyre_object::setobject::INTEGER_SET_STRATEGY as *const _ as i64
+        );
+        assert_eq!(
+            bindings["setobject::BYTES_SET_STRATEGY"],
+            &pyre_object::setobject::BYTES_SET_STRATEGY as *const _ as i64
+        );
+        assert_eq!(
+            bindings["setobject::ASCII_SET_STRATEGY"],
+            &pyre_object::setobject::ASCII_SET_STRATEGY as *const _ as i64
+        );
+        assert_eq!(
+            bindings["setobject::IDENTITY_SET_STRATEGY"],
+            &pyre_object::setobject::IDENTITY_SET_STRATEGY as *const _ as i64
         );
         assert_eq!(
             bindings["stack_check::PYRE_STACKTOOBIG"],
