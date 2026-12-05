@@ -1535,16 +1535,13 @@ fn fn_const_registered_host(bk: &Bookkeeper, path: &crate::parse::CallPath) -> O
                 || fn_const_name_matches(&fd.name, &path.segments)
                 || fn_const_name_matches(host.qualname(), &path.segments)
         } else {
-            // Same crate-strip as `CallRegistry::lookup`: normalise
-            // both the query and each recorded key so a crate-prefixed
-            // identity matches a stripped `funcobj_keys` row (and the
-            // reverse) through one function.
-            fd.funcobj_keys.iter().any(|k| {
-                crate::local_crates::call_registry_funcobj_spellings_eq(
-                    &path.segments,
-                    k.as_slice(),
-                )
-            })
+            // `CallRegistry::lookup` identity proof: recorded
+            // `funcobj_keys` row equals the function constant's
+            // FunDecl path. A stripped-spelling intersection would
+            // bind two hosts that share a suffix.
+            fd.funcobj_keys
+                .iter()
+                .any(|k| k.as_slice() == path.segments.as_slice())
         };
         if !matches {
             continue;
@@ -5956,6 +5953,84 @@ mod tests {
             }
             other => panic!("residual nested fn_const dest expected SomePBC, got {other:?}"),
         }
+    }
+
+    /// Harvest and owner/leaf of one FunDecl identity resolve to one
+    /// HostObject (`bookkeeper.py Bookkeeper.getdesc`).
+    #[test]
+    fn fn_const_registered_host_one_host_for_foreign_method_identity() {
+        use crate::flowspace::argument::Signature;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        use crate::translator::rtyper::cutover::register_foreign_opaque_method_externals;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let registry = CallRegistry::new(Rc::clone(&bk));
+        let identity =
+            crate::parse::CallPath::from_segments(["num_bigint", "bigint", "<Impl>", "add"]);
+        let harvest = vec![
+            "bigint".to_string(),
+            "BigInt".to_string(),
+            "add".to_string(),
+        ];
+        let owner_leaf = vec![
+            "num_bigint".to_string(),
+            "bigint".to_string(),
+            "BigInt".to_string(),
+            "add".to_string(),
+        ];
+        let signature = Signature::new(vec!["self".to_string(), "rhs".to_string()], None, None);
+        register_foreign_opaque_method_externals(
+            &registry,
+            &[
+                (harvest, signature.clone(), ValueType::Int, identity.clone()),
+                (owner_leaf, signature, ValueType::Int, identity.clone()),
+            ],
+        );
+        let host = fn_const_registered_host(&bk, &identity)
+            .expect("one FunDecl identity selects one HostObject");
+        let again = fn_const_registered_host(&bk, &identity).expect("repeat");
+        assert_eq!(host, again);
+    }
+
+    /// Two hosts share a crate-stripped suffix; the constant's exact
+    /// FunDecl identity selects the matching host (`CallRegistry::lookup`).
+    #[test]
+    fn fn_const_registered_host_exact_identity_beats_shared_stripped_suffix() {
+        use crate::flowspace::argument::Signature;
+        use crate::local_crates::with_local_crate_root;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+
+        let bk = Rc::new(Bookkeeper::new());
+        let registry = CallRegistry::new(Rc::clone(&bk));
+        let signature = Signature::new(vec!["x".to_string()], None, None);
+        let a = registry.get_or_register(
+            FunctionPathKey::from_segments(["host_a", "mod", "f"]),
+            signature.clone(),
+        );
+        let b = registry.get_or_register(
+            FunctionPathKey::from_segments(["host_b", "mod", "f"]),
+            signature,
+        );
+        with_local_crate_root("crate_a", || {
+            a.function_desc.borrow_mut().record_funcobj_key(
+                FunctionPathKey::from_segments(["crate_a", "mod", "f"]).shared_path(),
+            );
+        });
+        with_local_crate_root("crate_b", || {
+            b.function_desc.borrow_mut().record_funcobj_key(
+                FunctionPathKey::from_segments(["crate_b", "mod", "f"]).shared_path(),
+            );
+        });
+        let identity = crate::parse::CallPath::from_segments(["crate_a", "mod", "f"]);
+        // Lookup under `crate_a` so a stripped-suffix intersection
+        // (`call_registry_funcobj_spellings`) would also hit B's
+        // `mod::f` row. Exact FunDecl identity must still pick A.
+        with_local_crate_root("crate_a", || {
+            let host = fn_const_registered_host(&bk, &identity)
+                .expect("exact FunDecl identity selects the matching host");
+            assert_eq!(host, a.host_object);
+            assert_ne!(host, b.host_object);
+        });
     }
 
     fn builtin_code_fn_spelling() -> &'static str {

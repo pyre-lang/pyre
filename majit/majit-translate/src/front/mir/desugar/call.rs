@@ -4383,10 +4383,10 @@ impl<'a> Lowering<'a> {
                 // of the payload word as `Option<F>` with `F: Ptr(FuncType)`
                 // (`NicheIntNull::FnPtr`, `history.getkind` `'int'`). Null
                 // / uninitialized is `None`. The offset is the LLBC layout
-                // of the `value` field. The initializer does not run
-                // (`bookkeeper.immutablevalue` is the prebuilt address, not
-                // a baked payload). Layout missing from the artefact leaves
-                // the Call so the miss names `OnceLock::get`.
+                // of the `value` field, or `target_word_size` when that
+                // layout is unchosen (`oncelock_fn_payload_offset`). The
+                // initializer does not run (`bookkeeper.immutablevalue` is
+                // the prebuilt address, not a baked payload).
                 if args.len() == 1
                     && self.is_oncelock_fn_get(&reg, first_arg_ty.as_ref())
                     && let Some(offset) = first_arg_ty
@@ -4399,6 +4399,31 @@ impl<'a> Lowering<'a> {
                     let stamp = stamp_ty.as_ref().unwrap_or(&call.dest.ty);
                     let res =
                         self.emit_signed_word_fn_ptr_load(bb_id, args[0].clone(), offset, stamp);
+                    self.local_var[dest_local] = Some(LocalValue::One(res));
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // `OnceLock::get` on a `OnceLock<usize>` receiver. Std dest
+                // is `Option<&usize>`: None is null and Some is the address
+                // of the payload slot (`cell + offset`). A usize dest
+                // (fixture) is a signed word load of that slot. Offset is
+                // the LLBC `value` field, or `target_word_size` when that
+                // layout is unchosen (`oncelock_fn_payload_offset`). The
+                // initializer does not run (`bookkeeper.immutablevalue` is
+                // the prebuilt cell address, not a baked payload).
+                if args.len() == 1
+                    && self.is_oncelock_usize_get(&reg, first_arg_ty.as_ref())
+                    && let Some(offset) = first_arg_ty
+                        .as_ref()
+                        .and_then(|ty| oncelock_fn_payload_offset(ty, self.llbc))
+                {
+                    let res = if tyref_is_usize_scalar(&call.dest.ty, self.llbc) {
+                        self.emit_signed_word_load(bb_id, args[0].clone(), offset)
+                    } else {
+                        self.emit_oncelock_usize_payload_addr(bb_id, args[0].clone(), offset)
+                    };
                     self.local_var[dest_local] = Some(LocalValue::One(res));
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
@@ -6271,6 +6296,42 @@ impl<'a> Lowering<'a> {
                 {
                     args[1] = self.emit_ll_str_to_u8_list(bb_id, args[1].clone());
                 }
+                // `v.extend_from_slice(s)` of a window `&[u8]` onto a CHAR
+                // list is `list.extend` of another CHAR list (`rlist.py`
+                // `rtype_method_extend`). The window is CCHARP; extending
+                // that pointer would `getanyitem` a `SomePtr`
+                // (`unaryop.py` `list_method_extend` → `SomeIterator.next`).
+                // `ll_charpsize2uintlist` is the window→list copy
+                // `<[u8]>::to_vec` already uses.
+                let mut extend_window_to_list = false;
+                if args.len() == 2
+                    && segments.last().map(String::as_str) == Some("extend_from_slice")
+                    && first_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
+                {
+                    let src_is_window = second_arg_ty.as_ref().is_some_and(|ty| {
+                        tyref_is_u8_window(ty, self.llbc) || tyref_is_mut_u8_slice(ty, self.llbc)
+                    });
+                    if src_is_window {
+                        if let Some(src_len) = pair_lens
+                            .iter()
+                            .find(|(at, _)| *at == 1)
+                            .map(|(_, len)| len.clone())
+                            .or_else(|| self.window_len_companion(&args[1]))
+                        {
+                            args[1] =
+                                self.emit_ll_charpsize2uintlist(mir_bb, args[1].clone(), src_len);
+                            pair_lens.retain(|(at, _)| *at != 1);
+                            extend_window_to_list = true;
+                        }
+                    } else if second_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
+                    {
+                        extend_window_to_list = true;
+                    }
+                }
                 // `<[T]>::to_vec(slice)` copies the slice into an owned Vec —
                 // the RPython `list(slice)` builtin, whose `rtype_bltn_list`
                 // (`rlist.py`) `gendirectcall`s `ll_copy`. Retarget the
@@ -6288,7 +6349,7 @@ impl<'a> Lowering<'a> {
                 {
                     (vec!["list".to_string()], None)
                 } else if args.len() == 2
-                    && second_arg_is_string_byte_view
+                    && (second_arg_is_string_byte_view || extend_window_to_list)
                     && segments.last().map(String::as_str) == Some("extend_from_slice")
                 {
                     (
@@ -6456,6 +6517,12 @@ impl<'a> Lowering<'a> {
                         self.graph.set_goto(bb_id, target_bb, link_args);
                         return Ok(());
                     }
+                    // `u8` is not a pair item (`raw_ptr_one_word_item_kind`
+                    // is None). Inlined `copy_from_slice` of a window is
+                    // lowered in `views.rs` when the call is still
+                    // `slice::copy_from_slice`. A raw `*u8` / usize
+                    // `copy_nonoverlapping` (`copy_longdouble`, cffi
+                    // `raw_read_u8`) stays HOST_ENV.
                 }
                 // A `Vec` of one-word items is the raw header `RustVecRepr`
                 // lowers; its constructors, `push`, and `as_ptr` /
@@ -9298,6 +9365,8 @@ impl<'a> Lowering<'a> {
             && args.len() == 2
             && let Some(find_kind) =
                 crate::front::iter_adapter::is_iterator_find_or_position_target(target)
+            // Counted position sites below retain their exact Option layouts.
+            && find_kind == crate::front::iter_adapter::IteratorFindKind::Find
             && let Some((option_owner, some_owner, dest_payload_ty)) =
                 self.resolve_option_consumer_owners(&call.dest.ty)
             && let Some(recv_ty) = first_arg_ty.as_ref()
@@ -9351,6 +9420,73 @@ impl<'a> Lowering<'a> {
                         niche_null_cast: self.option_niche_null_cast(&call.dest.ty),
                         payload_narrow_root,
                     });
+            }
+        }
+        // Capture `Iterator::position(it, f)` at the construction site,
+        // where the closure env is a concrete ADT.  The default body is
+        // polymorphic (Charon does not monomorphise per iterator item);
+        // `mergeinputargs` would union the index `r_uint` with the item
+        // (`ProfilerEntry`).  A miss — dest not `Option<usize>`, or env
+        // that does not resolve to a closure ADT — leaves the residual.
+        if let OpKind::Call { target, args, .. } = &op_kind
+            && args.len() == 2
+            && crate::front::iter_adapter::is_iterator_position_target(target)
+            && let Some(pred_ty) = second_arg_ty.as_ref()
+            && let Some(env_def_id) = self
+                .tyref_adt_def_id(pred_ty)
+                .or_else(|| self.tyref_ref_adt_def_id(pred_ty))
+            && let Some(env_td) = self.llbc.type_by_id(env_def_id)
+            && type_decl_is_closure_env(env_td)
+        {
+            let dest_ty = if crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc) {
+                &call.dest.ty
+            } else {
+                dest_class_ty
+            };
+            if let Some((option_owner, some_owner, index_ty)) =
+                self.resolve_option_dest_owners(dest_ty)
+                && matches!(index_ty, ValueType::Int | ValueType::Unsigned)
+                && let Some(recv_ty) = first_arg_ty.as_ref()
+            {
+                let call_once_owner = closure_env_call_once_owner(env_td);
+                if !call_once_owner.is_empty() {
+                    let iter_ty = match self.tyref_peel_ref_to_pointee(recv_ty) {
+                        Some(ty) => ty,
+                        None => recv_ty.clone(),
+                    };
+                    let item_tyref = self
+                        .tyref_adt_type_arg(&iter_ty, 0)
+                        .unwrap_or_else(|| clone_tyref(&iter_ty));
+                    let payload_ty = tyref_to_value_type_with(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    );
+                    let payload_class_root = enum_payload_instance_class_root(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                    );
+                    let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
+                    self.iterator_position_sites.push(
+                        crate::front::iter_adapter::IteratorPositionSite {
+                            result_var: result_var.clone(),
+                            call_once_owner,
+                            payload_ty: payload_ty.clone(),
+                            payload_class_root,
+                            args_tuple_suffix,
+                            inner_item_ty: payload_ty,
+                            option_owner,
+                            some_owner,
+                            index_ty,
+                            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
+                            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
+                        },
+                    );
+                }
             }
         }
         // Transparent std wrappers (`Cell::{new,get}`, `Atomic*::new`,
@@ -11795,14 +11931,13 @@ impl Lowering<'_> {
         })
     }
 
-    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
-    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
-    fn emit_signed_word_fn_ptr_load(
+    /// Signed-word `raw_load` at `offset` (`OnceLock<usize>::get` payload
+    /// when dest is the `usize` scalar).
+    fn emit_signed_word_load(
         &mut self,
         bb_id: crate::model::BlockId,
         base: Variable,
         offset: i64,
-        stamp_ty: &TyRef,
     ) -> Variable {
         let offset_v = self
             .graph
@@ -11814,13 +11949,6 @@ impl Lowering<'_> {
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        stamp_fn_ptr(
-            &res,
-            stamp_ty,
-            self.llbc,
-            self.static_addrs.error_carrier,
-            self.struct_fields,
-        );
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::RawLoad {
@@ -11831,6 +11959,108 @@ impl Lowering<'_> {
                 is_item_signed: true,
             },
         });
+        res
+    }
+
+    /// Address of the `OnceLock<usize>` payload slot (`cell + offset`).
+    /// Std `OnceLock::get` dest is `Option<&usize>`: the word is a
+    /// nullable pointer to the slot, not the loaded integer.
+    fn emit_oncelock_usize_payload_addr(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        offset: i64,
+    ) -> Variable {
+        if let Some(addr) = self.const_ref_addr_of(&base) {
+            let payload = addr.wrapping_add(offset);
+            let res = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            res.set_concretetype(Some(
+                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address,
+            ));
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(res.clone()),
+                kind: OpKind::ConstRefAddr(payload),
+            });
+            return res;
+        }
+        let addr = push_cast_ptr_to_int(&mut self.graph, bb_id, base);
+        let offset_v = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(offset_v.clone()),
+            kind: OpKind::ConstInt(offset),
+        });
+        let sum = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(sum.clone()),
+            kind: OpKind::BinOp {
+                op: "add".to_string(),
+                lhs: addr,
+                rhs: offset_v,
+                result_ty: ValueType::Int,
+            },
+        });
+        let raw = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(raw.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::FunctionPath {
+                    segments: [
+                        "rpython",
+                        "rtyper",
+                        "lltypesystem",
+                        "lltype",
+                        "cast_int_to_ptr",
+                    ]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![sum]),
+                result_ty: ValueType::Ref(None),
+            },
+        });
+        raw
+    }
+
+    fn const_ref_addr_of(&self, var: &Variable) -> Option<i64> {
+        self.graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match (&op.kind, op.result.as_ref()) {
+                (OpKind::ConstRefAddr(addr), Some(dest)) if dest == var => Some(*addr),
+                _ => None,
+            })
+    }
+
+    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
+    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
+    fn emit_signed_word_fn_ptr_load(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        offset: i64,
+        stamp_ty: &TyRef,
+    ) -> Variable {
+        let res = self.emit_signed_word_load(bb_id, base, offset);
+        stamp_fn_ptr(
+            &res,
+            stamp_ty,
+            self.llbc,
+            self.static_addrs.error_carrier,
+            self.struct_fields,
+        );
         res
     }
 }

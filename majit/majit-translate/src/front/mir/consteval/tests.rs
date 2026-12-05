@@ -3767,6 +3767,312 @@ fn twofield_oncelock_struct_is_not_the_newtype() {
     );
 }
 
+fn oncelock_usize_get_llbc() -> majit_charon_reader::Llbc {
+    oncelock_usize_get_llbc_with_layout(Some(oncelock_fn_value_layout()))
+}
+
+fn oncelock_usize_get_option_ref_dest() -> (serde_json::Value, Vec<serde_json::Value>) {
+    let usize_ref = serde_json::json!({"Ref": ["Erased", usize_scalar(), "Shared"]});
+    let dest = serde_json::json!({"Adt": {"id": 2, "generics": {
+        "regions": [],
+        "types": [usize_ref],
+        "const_generics": [],
+        "trait_refs": []
+    }}});
+    (dest, vec![option_enum(2)])
+}
+
+fn oncelock_usize_get_llbc_with_layout(
+    layout: Option<serde_json::Value>,
+) -> majit_charon_reader::Llbc {
+    oncelock_usize_get_llbc_with_layout_dest(layout, usize_scalar(), Vec::new())
+}
+
+fn oncelock_usize_get_llbc_with_layout_dest(
+    layout: Option<serde_json::Value>,
+    dest_ty: serde_json::Value,
+    extra_types: Vec<serde_json::Value>,
+) -> majit_charon_reader::Llbc {
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [usize_scalar()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let cell_ty = serde_json::json!({"Adt": {"id": 0, "generics": generics}});
+    let cell_ref = serde_json::json!({"Ref": ["Erased", cell_ty, "Shared"]});
+    let empty = empty_generics();
+    let funs = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["fixture", "read_cell"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [], "output": dest_ty.clone()},
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 0, "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": dest_ty.clone()},
+                    {"index": 1, "name": "cell", "span": span_json(), "ty": cell_ty}
+                ]},
+                "body": [
+                    {"statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 1}, "ty": cell_ty},
+                            {"Use": [{"Read": {
+                                "kind": {"Global": {"generics": empty.clone(), "id": 1}},
+                                "ty": cell_ty
+                            }}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": empty}},
+                            "args": [
+                                {"Read": {"kind": {"Local": 1}, "ty": cell_ref}}
+                            ]}, "dest": {"kind": {"Local": 0}, "ty": dest_ty.clone()},
+                        "target": 1,
+                        "on_unwind": 2
+                    }}}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "Return"}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "UnwindResume"}}
+                ]
+            }}
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(
+                &["std", "sync", "once_lock", "<Impl>", "get"],
+                "",
+                false
+            ),
+            "signature": {"is_unsafe": false, "inputs": [cell_ref], "output": dest_ty},
+            "body": "Opaque"
+        }),
+    ];
+    let globals = vec![
+        serde_json::Value::Null,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "CELL"], "", true),
+            "global_kind": "Static",
+            "ty": cell_ty
+        }),
+    ];
+    let mut types = vec![oncelock_fn_type_decl(
+        serde_json::json!({"Struct": [
+            {"name": "once", "ty": {"Tuple": []}, "attr_info": null},
+            {"name": "value", "ty": usize_scalar(), "attr_info": null}
+        ]}),
+        layout,
+    )];
+    types.extend(extra_types);
+    llbc_with_types_funs_globals("fixture", types, funs, globals)
+}
+
+/// `ONCE.get()` on a refs-keyed `OnceLock<usize>` is a signed word
+/// `raw_load` of the LLBC `value` field (`bookkeeper.py immutablevalue`
+/// of the cell, then a field read). The Global must not become a
+/// FunctionPath and `get` must not residualize.
+#[test]
+fn oncelock_usize_get_lowers_to_signed_raw_load_of_payload_at_value_offset() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_usize_get_llbc();
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("OnceLock<usize>::get lowers");
+    assert_eq!(const_ref_addrs(&graph), vec![0x1111]);
+    assert_eq!(
+        nullary_calls_ending(&graph, "CELL"),
+        0,
+        "OnceLock<usize> Global must not residualize: {graph:?}"
+    );
+    let loads: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| matches!(op.kind, OpKind::RawLoad { .. }))
+        .collect();
+    assert_eq!(loads.len(), 1, "exactly one RawLoad: {graph:?}");
+    match &loads[0].kind {
+        OpKind::RawLoad {
+            offset,
+            item_ty,
+            itemsize,
+            is_item_signed,
+            ..
+        } => {
+            assert_eq!(*item_ty, crate::model::ValueType::Int);
+            assert_eq!(*itemsize, crate::layout::target_word_size());
+            assert!(*is_item_signed, "word payload load is signed kind 'i'");
+            let offset_consts: Vec<_> = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match (&op.kind, op.result.as_ref()) {
+                    (OpKind::ConstInt(n), Some(v)) if v.id() == offset.id() => Some(*n),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                offset_consts,
+                vec![8],
+                "value field offset from LLBC layout"
+            );
+        }
+        other => panic!("expected RawLoad, got {other:?}"),
+    }
+    assert_eq!(
+        nullary_calls_ending(&graph, "get"),
+        0,
+        "OnceLock<usize>::get must not residualize: {graph:?}"
+    );
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .all(|segments| !segments.iter().any(|s| s == "get")),
+        "get must be a payload raw_load: {graph:?}"
+    );
+}
+
+/// Unchosen Charon `field_offsets` still fold `OnceLock<usize>::get` to
+/// a signed word `raw_load` at `target_word_size`.
+#[test]
+fn oncelock_usize_get_without_chosen_field_offsets_uses_word_payload_offset() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_usize_get_llbc_with_layout(None);
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("OnceLock<usize>::get lowers without chosen offsets");
+    assert_eq!(const_ref_addrs(&graph), vec![0x1111]);
+    let loads: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| matches!(op.kind, OpKind::RawLoad { .. }))
+        .collect();
+    assert_eq!(loads.len(), 1, "exactly one RawLoad: {graph:?}");
+    match &loads[0].kind {
+        OpKind::RawLoad {
+            offset,
+            item_ty,
+            itemsize,
+            is_item_signed,
+            ..
+        } => {
+            assert_eq!(*item_ty, crate::model::ValueType::Int);
+            assert_eq!(*itemsize, crate::layout::target_word_size());
+            assert!(*is_item_signed, "word payload load is signed kind 'i'");
+            let offset_consts: Vec<_> = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match (&op.kind, op.result.as_ref()) {
+                    (OpKind::ConstInt(n), Some(v)) if v.id() == offset.id() => Some(*n),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                offset_consts,
+                vec![i64::try_from(crate::layout::target_word_size()).unwrap()],
+                "word-sized payload sits at target_word_size"
+            );
+        }
+        other => panic!("expected RawLoad, got {other:?}"),
+    }
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .all(|segments| !segments.iter().any(|s| s == "get")),
+        "OnceLock<usize>::get must not residualize: {graph:?}"
+    );
+}
+
+fn assert_oncelock_usize_get_payload_addr(graph: &crate::model::FunctionGraph, offset: i64) {
+    let addrs = const_ref_addrs(graph);
+    assert_eq!(
+        addrs,
+        vec![0x1111 + offset],
+        "payload slot ConstRefAddr at cell+{offset}: {graph:?}"
+    );
+    let loads: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| matches!(op.kind, OpKind::RawLoad { .. }))
+        .collect();
+    assert!(
+        loads.is_empty(),
+        "Option<&usize> dest is the slot address, not a load: {graph:?}"
+    );
+    assert!(
+        call_paths_in(graph)
+            .iter()
+            .all(|segments| !segments.iter().any(|s| s == "get")),
+        "OnceLock<usize>::get must not residualize: {graph:?}"
+    );
+}
+
+/// Std `OnceLock<usize>::get` dest is `Option<&usize>`: the payload
+/// slot address (`cell + value offset`), not a loaded integer.
+#[test]
+fn oncelock_usize_get_option_ref_dest_is_payload_slot_address() {
+    super::register_foldable_const_lits(Vec::new());
+    let (dest, extra) = oncelock_usize_get_option_ref_dest();
+    let llbc =
+        oncelock_usize_get_llbc_with_layout_dest(Some(oncelock_fn_value_layout()), dest, extra);
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("OnceLock<usize>::get Option<&usize> dest lowers");
+    assert_oncelock_usize_get_payload_addr(&graph, 8);
+}
+
+/// Unchosen Charon `field_offsets` still fold `Option<&usize>` dest
+/// to the payload slot at `target_word_size`.
+#[test]
+fn oncelock_usize_get_option_ref_dest_without_chosen_offsets_uses_word_payload_offset() {
+    super::register_foldable_const_lits(Vec::new());
+    let (dest, extra) = oncelock_usize_get_option_ref_dest();
+    let llbc = oncelock_usize_get_llbc_with_layout_dest(None, dest, extra);
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("OnceLock<usize>::get Option<&usize> dest lowers without chosen offsets");
+    let offset = i64::try_from(crate::layout::target_word_size()).unwrap();
+    assert_oncelock_usize_get_payload_addr(&graph, offset);
+}
+
+/// Production `app_hooks_ptr` dest of `OnceLock<usize>::get` is
+/// `Option<&usize>`: cell refs row plus the payload-slot address,
+/// no residual `OnceLock::get`.
+#[test]
+fn app_hooks_ptr_once_lock_get_is_payload_slot_address() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-module.ullbc"
+    );
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+        return;
+    };
+    let refs = crate::HostStaticAddrs {
+        refs: &[("module::gc::hook::HOOKS_OBJECT", 0x1111)],
+        ..Default::default()
+    };
+    let graph = crate::test_support::lower_function_with_static_addrs(
+        llbc,
+        "pyre_module::module::gc::hook::app_hooks_ptr",
+        refs,
+    )
+    .expect("app_hooks_ptr lowers");
+    let offset = i64::try_from(crate::layout::target_word_size()).unwrap();
+    let addrs = const_ref_addrs(&graph);
+    assert!(
+        addrs.contains(&(0x1111 + offset)),
+        "payload slot ConstRefAddr at cell+{offset}: {graph:?}"
+    );
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .all(|segments| segments.last().map(String::as_str) != Some("get")),
+        "OnceLock::get must be the payload slot address: {graph:?}"
+    );
+}
+
 fn payload_struct_ty() -> serde_json::Value {
     serde_json::json!({"Adt": {"id": 1, "generics": empty_generics()}})
 }
@@ -4405,30 +4711,53 @@ fn oncelock_fn_get_lowers_to_signed_raw_load_of_func_ptr_at_value_offset() {
 }
 
 /// Generic `OnceLock` leaves Charon `field_offsets` `chosen: null`.
-/// `OnceLock` is `repr(Rust)` with a platform-dependent layout, so the
-/// fold requires Charon's chosen `value` offset and leaves the Call.
+/// A word-sized `fn` payload still folds to a signed `raw_load` at
+/// `target_word_size`.
 #[test]
 fn oncelock_fn_get_value_offset_without_chosen_field_offsets() {
     super::register_foldable_const_lits(Vec::new());
     let llbc = oncelock_fn_get_llbc_with_layout(None);
     let graph = super::lower_function(&llbc, "call_get")
-        .expect("OnceLock::get residualizes when value offset is unchosen");
+        .expect("OnceLock::get lowers when value offset is unchosen");
     let loads: Vec<_> = graph
         .blocks
         .iter()
         .flat_map(|block| &block.operations)
         .filter(|op| matches!(op.kind, OpKind::RawLoad { .. }))
         .collect();
+    assert_eq!(loads.len(), 1, "exactly one RawLoad: {graph:?}");
+    match &loads[0].kind {
+        OpKind::RawLoad {
+            offset,
+            item_ty,
+            itemsize,
+            is_item_signed,
+            ..
+        } => {
+            assert_eq!(*item_ty, crate::model::ValueType::Int);
+            assert_eq!(*itemsize, crate::layout::target_word_size());
+            assert!(*is_item_signed, "fn-ptr load is signed kind 'i'");
+            let offset_consts: Vec<_> = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match (&op.kind, op.result.as_ref()) {
+                    (OpKind::ConstInt(n), Some(v)) if v.id() == offset.id() => Some(*n),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                offset_consts,
+                vec![i64::try_from(crate::layout::target_word_size()).unwrap()],
+                "word-sized payload sits at target_word_size"
+            );
+        }
+        other => panic!("expected RawLoad, got {other:?}"),
+    }
     assert_eq!(
-        loads.len(),
+        nullary_calls_ending(&graph, "get"),
         0,
-        "must not fold without chosen offsets: {graph:?}"
-    );
-    assert!(
-        call_paths_in(&graph)
-            .iter()
-            .any(|segments| segments.last().map(String::as_str) == Some("get")),
-        "OnceLock::get Call must stay: {graph:?}"
+        "OnceLock::get must not residualize: {graph:?}"
     );
 }
 

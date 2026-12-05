@@ -3819,6 +3819,27 @@ impl<'a> Lowering<'a> {
         recv_ty.is_some_and(|t| tyref_is_oncelock_fn(t, self.llbc))
     }
 
+    /// `OnceLock::get` on a `OnceLock<usize>` receiver. Leaf `get` only.
+    /// The receiver type is the call-site operand, so a generic FunDecl
+    /// whose signature still has a TypeVar still matches. Keyed on the
+    /// ADT and `usize` payload, never on the static's name.
+    pub(in crate::front::mir) fn is_oncelock_usize_get(
+        &self,
+        reg: &RegularCall,
+        recv_ty: Option<&TyRef>,
+    ) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return false;
+        };
+        if fd.item_meta.name_path_str().rsplit("::").next() != Some("get") {
+            return false;
+        }
+        recv_ty.is_some_and(|t| tyref_is_oncelock_usize(t, self.llbc))
+    }
+
     /// `core::sync::atomic::Atomic*::from_ptr(p)` is a layout-transparent
     /// pointer view.  Match the exact core associated function and require an
     /// atomic output wrapper so unrelated `from_ptr` constructors (notably
@@ -4830,6 +4851,23 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// CCHARP operand for `llmemory.raw_memcopy` of a window.
+    /// Already-`CCHARP` aliases (`lltype.py` `ann_cast_int_to_ptr` of a
+    /// CCHARP is CCHARP→Integer). An Integer / unstamped word is a fresh
+    /// `cast_int_to_ptr(CCHARP, int)` so a carried Integer local is not
+    /// this operand.
+    pub(in crate::front::mir) fn ccharp_memcopy_operand(
+        &mut self,
+        mir_bb: usize,
+        ptr: Variable,
+    ) -> Variable {
+        if self.var_already_ccharp(&ptr) {
+            return ptr;
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        emit_cast_int_to_ccharp(&mut self.graph, bb_id, ptr)
+    }
+
     /// Length word of a window data `var`, if this frame already holds it.
     pub(in crate::front::mir) fn window_len_companion(&self, var: &Variable) -> Option<Variable> {
         for (local, slot) in self.local_var.iter().enumerate() {
@@ -5613,15 +5651,17 @@ impl<'a> Lowering<'a> {
         if args.len() == 1 && self.list_view_local_of_var(&args[0]).is_some() {
             return self.emit_list_view_to_window(mir_bb, args[0].clone());
         }
+        let vec_or_slice_index = {
+            let leaf = name.rsplit("::").next().unwrap_or("");
+            matches!(
+                name,
+                "core::slice::index::<Impl>::index" | "core::slice::index::<Impl>::index_mut"
+            ) || ((leaf == "index" || leaf == "index_mut")
+                && (name.contains("vec::Vec") || name.contains("alloc::vec")))
+        };
         if args.len() == 2
             && first_ty.is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
-            && matches!(
-                name,
-                "alloc::vec::<Impl>::index"
-                    | "alloc::vec::<Impl>::index_mut"
-                    | "core::slice::index::<Impl>::index"
-                    | "core::slice::index::<Impl>::index_mut"
-            )
+            && vec_or_slice_index
         {
             let (ptr, len) = self.emit_list_to_window(mir_bb, args[0].clone(), first_ty)?;
             return self.window_subslice(mir_bb, ptr, len, &args[1], arg_is_range_full, true);
@@ -7775,9 +7815,7 @@ impl<'a> Lowering<'a> {
         let Ok((emitted, _)) = self.call_target_segments(mir_bb, reg, None) else {
             return false;
         };
-        emitted.as_slice() == ["slice", "iter", "Iter", "position"]
-            || (emitted.last().map(String::as_str) == Some("position")
-                && emitted.iter().any(|s| s == "Iter" || s == "iterator"))
+        crate::front::iter_adapter::slice_iter_method_identity(&emitted, "position")
     }
 
     /// Haystack STR of a `["core","slice","iter"]` iterator that was

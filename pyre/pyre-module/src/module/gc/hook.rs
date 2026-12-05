@@ -446,6 +446,13 @@ impl W_AppLevelHooks {
 
 static HOOKS_OBJECT: OnceLock<usize> = OnceLock::new();
 
+/// Host identity of the process-global app-level GC hooks cell.
+/// A translated `OnceLock::get` is a field load through this pointer, not a
+/// nullary Call on the static's path.
+pub fn hooks_object_static_addr() -> *const () {
+    &HOOKS_OBJECT as *const _ as *const ()
+}
+
 /// Root the `space.fromcache(W_AppLevelHooks)` singleton independently of
 /// the `gc` module dictionary.  Upstream ownership is the process-wide object
 /// space, so deleting/rebinding `gc.hooks` must not let the action owner (or

@@ -10504,6 +10504,11 @@ pub struct FunctionGraph {
     /// synthetic and test graphs, which fall back to `source_identity` /
     /// `owner_root`.
     pub funcobj_identity: Option<String>,
+    /// FunDecl identity `CallPath` (`registered_path_for_fun_decl` /
+    /// `identity_path_for_fun_decl`). GraphStore indexes this as an alias
+    /// at insert (`flowspace/objspace.py` `build_flow` / `FunctionGraph.func`).
+    /// `None` on synthetic graphs with no FunDecl.
+    pub func_identity_path: Option<crate::parse::CallPath>,
     /// Caller's LLBC-local `FunDecl.def_id` of the declaration this graph
     /// was lowered from. Unique within that artefact only; graph lookup
     /// uses the registered path, never this number. `None` for synthetic
@@ -10740,6 +10745,7 @@ pub fn copygraph(graph: &FunctionGraph) -> FunctionGraph {
         name: graph.name.clone(),
         source_identity: graph.source_identity.clone(),
         funcobj_identity: graph.funcobj_identity.clone(),
+        func_identity_path: graph.func_identity_path.clone(),
         fun_decl_id: graph.fun_decl_id,
         owner_root: graph.owner_root.clone(),
         startblock: graph.startblock,
@@ -10913,6 +10919,7 @@ impl FunctionGraph {
             owner_root: None,
             source_identity: None,
             funcobj_identity: None,
+            func_identity_path: None,
             fun_decl_id: None,
             hints: Vec::new(),
             access_directly: false,
@@ -11008,6 +11015,11 @@ impl FunctionGraph {
 
     pub fn with_funcobj_identity(mut self, identity: impl Into<String>) -> Self {
         self.funcobj_identity = Some(identity.into());
+        self
+    }
+
+    pub fn with_func_identity_path(mut self, path: crate::parse::CallPath) -> Self {
+        self.func_identity_path = Some(path);
         self
     }
 

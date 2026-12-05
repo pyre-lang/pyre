@@ -757,6 +757,11 @@ pub struct OptionalModuleHooks {
     /// hypot/atan2/…). `jit_trace_fnaddrs` appends these after the
     /// interpreter-owned table.
     pub publish_fnaddrs: fn(&mut Vec<(&'static str, i64)>),
+    /// Prebuilt static cell addresses whose `static` lives in `pyre-module`.
+    /// `jit_static_ref_addrs` appends these after the interpreter-owned
+    /// table; a core build never installs the hooks, so the rows are
+    /// absent there (`flowcontext.py` `FlowContext.find_global`).
+    pub publish_static_ref_addrs: fn(&mut Vec<(&'static str, i64)>),
     pub mini_buffer_params: fn(PyObjectRef) -> Option<(*mut u8, usize)>,
     /// `Some(calls_python)` when `obj` is a cdata flavor this path handles.
     pub cffi_finalizer_kind: fn(PyObjectRef) -> Option<bool>,

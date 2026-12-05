@@ -3175,8 +3175,11 @@ struct GraphSlot {
     /// of `StoreCore.path_to_key`: the store's alias list for the funcobj
     /// (`bookkeeper.py getdesc`, one desc per callable).
     paths: Vec<Rc<CallPath>>,
-    /// Declared identity path of this funcobj (`trait_impl_identity_path`
-    /// over its self type); the desc `cachedgraph` copies are named from
+    /// Declared identity path of this funcobj: the FunDecl
+    /// `registered_path_for_fun_decl` stamped on the graph at creation
+    /// (`flowspace/objspace.py` `build_flow` / `FunctionGraph.func`), or
+    /// `trait_impl_identity_path` when `share_trait_impl_funcobj_aliases`
+    /// recorded one first. The desc `cachedgraph` copies are named from
     /// (`bookkeeper.py Bookkeeper.getdesc`).
     identity: Option<Rc<CallPath>>,
     /// DISPLAY/harvest spelling of this GraphKey (`spec_segments` /
@@ -3666,6 +3669,7 @@ impl StoreCore {
             return;
         }
         let key = graph.graph_key();
+        let identity = graph.header().func_identity_path.clone();
         let mut attrs = FuncObjAttrs::from_decorator_hints(&transform.hints);
         {
             let mut graphs = self.graphs.borrow_mut();
@@ -3689,7 +3693,8 @@ impl StoreCore {
                 }
             }
         }
-        self.bind_path(path, key);
+        self.bind_path(path.clone(), key);
+        self.bind_stamped_identity(&path, identity.as_ref());
     }
 
     /// The slot of the funcobj `path` names.
@@ -3851,6 +3856,7 @@ impl StoreCore {
     pub(crate) fn insert(&mut self, path: CallPath, graph: impl Into<std::rc::Rc<FunctionGraph>>) {
         let graph = graph.into();
         let key = graph.graph_key();
+        let identity = graph.func_identity_path.clone();
         self.register_declared();
         if let Some(slot) = self.graphs.get_mut().get(&key).cloned() {
             self.slot_graph(&slot);
@@ -3882,6 +3888,9 @@ impl StoreCore {
                 if existing.fun_decl_id.is_none() {
                     existing.fun_decl_id = graph.fun_decl_id;
                 }
+                if existing.func_identity_path.is_none() {
+                    existing.func_identity_path = graph.func_identity_path.clone();
+                }
             }
             Some(None) | None => {
                 // A `hints` vec assigned before insert has not been projected
@@ -3894,7 +3903,8 @@ impl StoreCore {
                     .insert(key.clone(), std::rc::Rc::new(GraphSlot::built(graph)));
             }
         }
-        self.bind_path(path, key);
+        self.bind_path(path.clone(), key);
+        self.bind_stamped_identity(&path, identity.as_ref());
     }
 
     /// Register the funcobj `graph` under `path` without building its
@@ -3911,6 +3921,7 @@ impl StoreCore {
         func: Option<crate::model::FuncEffects>,
     ) {
         let key = graph.graph_key();
+        let identity = graph.header().func_identity_path.clone();
         let since = self.passes.len();
         self.register_declared();
         match self.slot_mut(&key) {
@@ -3940,7 +3951,8 @@ impl StoreCore {
                     // Same GraphKey is one funcobj (`bookkeeper.py
                     // Bookkeeper.getdesc`). Bind this spelling even when the
                     // occupying LazyGraph is a different unbuilt handle.
-                    self.bind_path(path, key);
+                    self.bind_path(path.clone(), key);
+                    self.bind_stamped_identity(&path, identity.as_ref());
                     return;
                 };
                 let mut built = FunctionGraph::clone(built);
@@ -3952,7 +3964,8 @@ impl StoreCore {
                 return;
             }
         }
-        self.bind_path(path, key);
+        self.bind_path(path.clone(), key);
+        self.bind_stamped_identity(&path, identity.as_ref());
     }
 
     /// Register a funcobj whose graph is built on first demand under `key`.
@@ -4485,8 +4498,9 @@ impl StoreCore {
         }
     }
 
-    /// Declared identity path of the funcobj `path` names, when
-    /// `share_trait_impl_funcobj_aliases` recorded one.
+    /// Declared identity path of the funcobj `path` names, when insert
+    /// stamped a FunDecl identity or `share_trait_impl_funcobj_aliases`
+    /// recorded one.
     pub(crate) fn funcobj_identity(&self, path: &CallPath) -> Option<CallPath> {
         let key = self.key_for(path)?;
         self.graphs
@@ -4495,6 +4509,60 @@ impl StoreCore {
             .identity
             .as_ref()
             .map(|p| CallPath::clone(p))
+    }
+
+    /// Index the FunDecl identity stamped on this graph
+    /// (`FunctionGraph.func` / `flowspace/objspace.py` `build_flow`).
+    /// Uses the already-bound `registered` spelling so this does not
+    /// re-enter `register_declared`. If `identity` is not already a
+    /// GraphStore spelling, register it as this graph's alias. A
+    /// different GraphKey already owning that path is another funcobj
+    /// (`Bookkeeper.getdesc`); identities stay injective.
+    fn bind_stamped_identity(&self, registered: &CallPath, identity: Option<&CallPath>) {
+        let Some(identity) = identity.filter(|path| !path.segments.is_empty()) else {
+            return;
+        };
+        let registered_key = {
+            let map = self.path_to_key.borrow();
+            match map.get(registered).cloned() {
+                Some(key) => key,
+                None => return,
+            }
+        };
+        let occupant = {
+            let map = self.path_to_key.borrow();
+            map.get(identity).cloned().or_else(|| {
+                let stripped = crate::local_crates::strip_alias_crate_prefix(&identity.segments)?;
+                if stripped.is_empty() {
+                    return None;
+                }
+                map.get(&identity.with_segments(stripped)).cloned()
+            })
+        };
+        match occupant {
+            Some(occupant) if occupant != registered_key => {}
+            Some(_) => {
+                if !self.path_to_key.borrow().contains_key(identity) {
+                    self.bind_path(identity.clone(), registered_key.clone());
+                }
+                self.record_slot_identity(&registered_key, identity.clone());
+            }
+            None => {
+                self.bind_path(identity.clone(), registered_key.clone());
+                self.record_slot_identity(&registered_key, identity.clone());
+            }
+        }
+    }
+
+    fn record_slot_identity(&self, key: &GraphKey, identity: CallPath) {
+        let mut graphs = self.graphs.borrow_mut();
+        let Some(slot) = graphs.get_mut(key) else {
+            return;
+        };
+        let slot = std::rc::Rc::make_mut(slot);
+        if slot.identity.is_none() {
+            slot.identity = Some(Rc::new(identity));
+        }
     }
 
     /// Record `identity` on the slot `existing` names. The first
@@ -5784,21 +5852,18 @@ pub struct CallControl {
     /// FunDecl identity plus display spellings. Consumed by
     /// `cutover::alias_fun_decl_identities_onto_registered_display`.
     pub fun_decl_identity_aliases: Vec<crate::translator::rtyper::cutover::FunDeclIdentityAlias>,
-    /// `(path-segments, Signature, result ValueType)` for every method on
-    /// a foreign **opaque** ADT owner (`malachite_bigint::bigint::BigInt`,
-    /// …).  `impl_method_owner` declines the `CallTarget::Method` hint for
-    /// an opaque owner so the call lowers as `CallTarget::FunctionPath`;
-    /// these entries declare each path external so the residual lookup
-    /// resolves instead of panicking `SomeInstance.getattr` on the
-    /// classdef-less receiver.  Populated by `lib.rs` from
-    /// `program.foreign_opaque_method_externals` via
-    /// `front::mir::collect_foreign_opaque_method_externals`; consumed by
-    /// `cutover::register_foreign_opaque_method_externals`.
-    pub foreign_opaque_method_externals: Vec<(
-        Vec<String>,
-        crate::flowspace::argument::Signature,
-        crate::model::ValueType,
-    )>,
+    /// Harvested foreign-opaque residual (`ForeignOpaqueMethodExternal`)
+    /// for every method on a foreign **opaque** ADT owner
+    /// (`malachite_bigint::bigint::BigInt`, …).  `impl_method_owner`
+    /// declines the `CallTarget::Method` hint for an opaque owner so the
+    /// call lowers as `CallTarget::FunctionPath`; these entries declare
+    /// each path external so the residual lookup resolves instead of
+    /// panicking `SomeInstance.getattr` on the classdef-less receiver.
+    /// Populated by `lib.rs` from `program.foreign_opaque_method_externals`
+    /// via `front::mir::collect_foreign_opaque_method_externals`; consumed
+    /// by `cutover::register_foreign_opaque_method_externals`.
+    pub foreign_opaque_method_externals:
+        Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal>,
     /// Ordered-load declines recorded by the MIR loop on
     /// [`crate::front::semantic::SemanticProgram::atomic_load_decls`].
     pub atomic_load_decls:
@@ -6973,6 +7038,7 @@ impl CallControl {
         header.func.jit_look_inside = Some(false);
         header.push_hint("dont_look_inside");
         header.funcobj_identity = Some(identity.display_name());
+        header.func_identity_path = Some(identity.clone());
         let lazy = crate::model::LazyGraph::external(header);
         graphs.insert_lazy(header_path.clone(), lazy, GraphTransform::default(), None);
         if identity != header_path {
@@ -21526,6 +21592,41 @@ mod tests {
             store.key_for(&first),
             store.key_for(&second),
             "both spellings share one GraphKey"
+        );
+    }
+
+    /// A FunDecl-lowered header registered under harvest indexes its
+    /// stamped identity so `key_for(identity)` hits that GraphKey
+    /// (`flowspace/objspace.py` `build_flow` / `FunctionGraph.func`).
+    #[test]
+    fn insert_lazy_indexes_stamped_fun_decl_identity() {
+        let harvest = CallPath::from_segments(["W_Deque", "appendleft"]);
+        let identity = CallPath::from_segments([
+            "pyre_interpreter",
+            "collections",
+            "deque",
+            "W_Deque",
+            "appendleft",
+        ]);
+        let mut header = FunctionGraph::new("appendleft");
+        header.funcobj_identity = Some("collections::deque::W_Deque::appendleft".into());
+        header.func_identity_path = Some(identity.clone());
+        let mut store = GraphStore::new();
+        store.insert_lazy(
+            harvest.clone(),
+            crate::model::LazyGraph::deferred(header, || None),
+            GraphTransform::default(),
+            None,
+        );
+        assert_eq!(
+            store.key_for(&identity),
+            store.key_for(&harvest),
+            "stamped FunDecl identity must name the harvest graph"
+        );
+        assert_eq!(
+            store.funcobj_identity(&harvest).as_ref(),
+            Some(&identity),
+            "slot identity is the stamped FunDecl path"
         );
     }
 

@@ -8862,4 +8862,29 @@ mod tests {
             assert_eq!(host.qualname(), "lltype.direct_ptradd");
         }
     }
+
+    #[test]
+    fn host_env_raw_memcopy_is_the_llmemory_module_path() {
+        let host = [
+            "rpython",
+            "rtyper",
+            "lltypesystem",
+            "llmemory",
+            "raw_memcopy",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let short = ["llmemory", "raw_memcopy"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let resolved = host_env_callable(&host)
+            .expect("rpython::rtyper::lltypesystem::llmemory::raw_memcopy resolves in HOST_ENV");
+        assert_eq!(resolved.qualname(), "llmemory.raw_memcopy");
+        assert!(
+            host_env_callable(&short).is_none(),
+            "llmemory::raw_memcopy must miss HOST_ENV so Layer-3b cannot bind misc::raw_memcopy"
+        );
+    }
 }
