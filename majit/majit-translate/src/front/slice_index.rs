@@ -2543,7 +2543,19 @@ mod tests {
     fn rewrite_lifts_rangefrom_array_index_mut_to_getslice() {
         let mut g = FunctionGraph::new("test_array_index_mut");
         let a = g.startblock;
-        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let slice = g
+            .push_op_var(
+                a,
+                OpKind::Input {
+                    name: "slice".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        g.push_inputarg_var(a, slice.clone());
         let k = g.push_op_var(a, OpKind::ConstInt(8), true).unwrap();
         let range = g
             .push_op_var(
@@ -2568,6 +2580,7 @@ mod tests {
                         segments: vec!["array".into(), "<Impl>".into(), "index_mut".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![slice.clone(), range.clone()]),
@@ -2593,7 +2606,7 @@ mod tests {
             .blocks
             .iter()
             .flat_map(|blk| &blk.operations)
-            .any(|op| is_slice_range_index_call(&op.kind));
+            .any(|op| is_slice_rangefrom_index_call(&op.kind));
         assert!(!has_index, "residual slice::index call removed");
         let has_ctor = g.blocks.iter().flat_map(|blk| &blk.operations).any(|op| {
             matches!(

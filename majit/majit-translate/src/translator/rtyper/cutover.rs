@@ -51,7 +51,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::annotator::model::SomeObjectTrait;
-use crate::codewriter::type_state::{ConcreteType, valuetype_to_concrete, valuetype_to_concrete_for_legacy};
+use crate::codewriter::type_state::{
+    ConcreteType, valuetype_to_concrete, valuetype_to_concrete_for_legacy,
+};
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{
     AlwaysInline, Block, BlockKey, BlockRef, BlockRefExt, ConstValue, Constant, GraphFunc,
