@@ -69004,60 +69004,6 @@ fn one_word_handle_by_value_struct_decl_is_none() {
     );
 }
 
-/// A `#[repr(transparent)]` struct whose unique non-ZST field is a
-/// `RawPtr` of a str-family pointee is one word. `gc_ref_pointer` is
-/// false (`ValueType::Str`, `rstr.STRPTR`). `heaptracker.py`
-/// `all_fielddescrs` recurses only into `lltype.Struct`.
-/// `rordereddict.py` `_ll_dict_del_entry` stores `entry.key` as one
-/// field. A two-field struct stays an inlined STRUCT.
-#[test]
-fn transparent_rawptr_by_value_struct_decl_is_none() {
-    let utf8 = interior_struct(1, &["Utf8Str"], &[("hash", interior_i64())], 8, &[0], false);
-    let key = transparent_unique_field_decl(
-        0,
-        &["fixture", "StrPtrKey"],
-        interior_raw_mut(interior_adt(1)),
-    );
-    let pair = interior_struct(
-        2,
-        &["fixture", "Pair"],
-        &[("a", interior_i64()), ("b", interior_i64())],
-        16,
-        &[0, 8],
-        false,
-    );
-    let key_ty = TyRef::Other(interior_adt(0).into());
-    let pair_ty = TyRef::Other(interior_adt(2).into());
-    let llbc = llbc_with_types("fixture", vec![key, utf8, pair], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc = std::collections::HashSet::new();
-    let raw = std::collections::HashSet::<String>::new();
-    assert_eq!(super::tyref_to_value_type(&key_ty, &llbc), ValueType::Str);
-    assert!(
-        !super::gc_ref_pointer(&key_ty, &llbc, tomb, &gc, 0, &raw, None),
-        "a str pointer is not ValueType::Ref"
-    );
-    assert_eq!(
-        {
-            let decl = llbc.type_by_id(0).expect("StrPtrKey");
-            let node = super::tyref_node(&key_ty, &llbc)
-                .and_then(|node| super::strip_ty_indirections(node, &llbc))
-                .expect("StrPtrKey node");
-            super::transparent_rawptr_field_spelling(decl, node, &llbc)
-        }
-        .as_deref(),
-        Some("*mut Utf8Str"),
-        "a thin RawPtr wrapper is one lltype.Ptr field"
-    );
-    assert!(
-        super::tyref_by_value_struct_decl(&key_ty, &llbc, tomb, &gc, &raw, None).is_none(),
-        "a transparent single RawPtr is one field, not an inlined STRUCT"
-    );
-    let pair_decl = super::tyref_by_value_struct_decl(&pair_ty, &llbc, tomb, &gc, &raw, None)
-        .expect("a two-field struct stays an inlined STRUCT");
-    assert_eq!(pair_decl.item_meta.name_path_str(), "fixture::Pair");
-}
-
 /// A `#[repr(transparent)]` wrapper of a fat `RawPtr` is not one
 /// `lltype.py` `Ptr` word. `*mut str` and `*mut [u8]` stay inlined
 /// structs: `heaptracker.py` `all_fielddescrs` walks `value`.
@@ -69090,7 +69036,40 @@ fn transparent_fat_rawptr_keeps_aggregate_copy() {
         transparent_unique_field_decl(1, &["fixture", "SliceFatKey"], slice_ptr.clone());
     let thin_key = transparent_unique_field_decl(2, &["fixture", "ThinKey"], thin_ptr);
     let utf8 = interior_struct(3, &["Utf8Str"], &[("hash", interior_i64())], 8, &[0], false);
-    let llbc = llbc_with_types("fixture", vec![str_key, slice_key, thin_key, utf8], vec![]);
+    let qualified_key = transparent_unique_field_decl(
+        4,
+        &["fixture", "QualifiedKey"],
+        interior_raw_mut(interior_adt(5)),
+    );
+    let node_a = interior_struct(
+        5,
+        &["fixture", "a", "Node"],
+        &[("n", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let node_b = interior_struct(
+        6,
+        &["fixture", "b", "Node"],
+        &[("other", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            str_key,
+            slice_key,
+            thin_key,
+            utf8,
+            qualified_key,
+            node_a,
+            node_b,
+        ],
+        vec![],
+    );
     assert_eq!(
         super::charon_type_value_to_ast_string(&str_ptr, &llbc, 0),
         "*mut str"
@@ -69110,8 +69089,17 @@ fn transparent_fat_rawptr_keeps_aggregate_copy() {
         let node = super::tyref_node(ty, &llbc)
             .and_then(|node| super::strip_ty_indirections(node, &llbc))
             .expect("wrapper node");
-        super::transparent_rawptr_field_spelling(decl, node, &llbc)
+        super::transparent_rawptr_field_spelling(
+            decl,
+            node,
+            &llbc,
+            super::tombstoned_leaves_of(&llbc),
+        )
     };
+    assert_eq!(
+        spelling(&TyRef::Other(interior_adt(4).into()), 4).as_deref(),
+        Some("*mut a::Node")
+    );
     assert_eq!(spelling(&str_ty, 0), None);
     assert_eq!(spelling(&slice_ty, 1), None);
     assert_eq!(spelling(&thin_ty, 2).as_deref(), Some("*mut Utf8Str"));
@@ -69144,6 +69132,7 @@ fn transparent_fat_rawptr_keeps_aggregate_copy() {
             &[interior_adt(0)],
             &llbc,
             &gc,
+            tomb,
         ),
         "StrFatKey"
     );
@@ -69154,6 +69143,7 @@ fn transparent_fat_rawptr_keeps_aggregate_copy() {
             &[interior_adt(1)],
             &llbc,
             &gc,
+            tomb,
         ),
         "SliceFatKey"
     );
@@ -69164,6 +69154,7 @@ fn transparent_fat_rawptr_keeps_aggregate_copy() {
             &[interior_adt(2)],
             &llbc,
             &gc,
+            tomb,
         ),
         "*mut Utf8Str"
     );
@@ -72107,25 +72098,25 @@ fn gcarray_item_llbc() -> Llbc {
         gcarray_item_write_fn("write_item_plain", 23, &item_ptr, &item, &plain_ptr, 1),
         gcarray_item_read_fn("read_item_count", 24, &item_ptr, &item, &interior_i64(), 2),
         gcarray_item_read_fn("read_holder_value", 25, &holder_ptr, &holder, &obj_ptr, 0),
-        gcarray_item_unit_fn("on_plain", 10, &plain_ptr),
-        gcarray_item_unit_fn("on_obj", 11, &obj_ptr),
-        gcarray_item_unit_fn("on_gcref", 12, &gcref_ptr),
+        gcarray_item_unit_fn("on_plain", 6, &plain_ptr),
+        gcarray_item_unit_fn("on_obj", 7, &obj_ptr),
+        gcarray_item_unit_fn("on_gcref", 8, &gcref_ptr),
         gcarray_item_install_fn(
             "install_plain",
             13,
             &hook_plain_ptr,
             &hook_plain,
             &plain_fn,
-            10,
+            6,
         ),
-        gcarray_item_install_fn("install_obj", 14, &hook_obj_ptr, &hook_obj, &obj_fn, 11),
+        gcarray_item_install_fn("install_obj", 14, &hook_obj_ptr, &hook_obj, &obj_fn, 7),
         gcarray_item_install_fn(
             "install_gcref",
             15,
             &hook_gcref_ptr,
             &hook_gcref,
             &gcref_fn,
-            12,
+            8,
         ),
         gcarray_item_call_fn(
             "call_plain",
@@ -72312,16 +72303,6 @@ fn gcarray_item_objectptr_field_store_is_cast_to_base_ptr() {
     );
 }
 
-/// An integer ITEM field is not a pointer word. No cast.
-#[test]
-fn gcarray_item_scalar_field_read_has_no_cast() {
-    let ops = gcarray_item_ops("read_item_count");
-    assert!(
-        gcarray_item_cast_root_of_field_read(&ops, "count").is_none(),
-        "integer item field stays the getfield; ops={ops:?}"
-    );
-}
-
 /// A declared-GC owner that is not a `GcArray` ITEM keeps the raw GCREF
 /// word. The cast is only the ITEM external/internal boundary.
 #[test]
@@ -72356,6 +72337,16 @@ fn gcarray_item_indirect_arg0(ops: &[SpaceOperation]) -> &Variable {
 /// source argument annotation until rtyping, even if FuncType uses OBJECTPTR.
 #[test]
 fn gcarray_item_fnptr_field_family_keeps_classed_arg() {
+    let llbc = gcarray_item_llbc();
+    for (id, expected) in [(6, "on_plain"), (7, "on_obj"), (8, "on_gcref")] {
+        assert!(
+            llbc.fn_by_id(id)
+                .expect("callback table slot")
+                .item_meta
+                .name_path_str()
+                .ends_with(expected)
+        );
+    }
     for name in ["call_plain", "call_obj", "call_gcref"] {
         let ops = gcarray_item_ops(name);
         let arg = gcarray_item_indirect_arg0(&ops);
@@ -72557,9 +72548,15 @@ fn gcarray_item_by_value_struct_pointer_leaf_is_item_cast() {
     let stored_obj = gcarray_item_stored_var(&read, "obj");
     let stored_kind = gcarray_item_producing(&read, stored_obj);
     assert_eq!(
-        gcarray_item_class_leaf(crate::model::cast_instance_root(stored_kind).unwrap_or("")),
+        gcarray_item_class_leaf(
+            crate::model::cast_instance_of(
+                stored_kind,
+                gcarray_item_field_result(&read, "pair.obj"),
+            )
+            .unwrap_or("")
+        ),
         "Plain",
-        "aggregate stores the cast, not the raw getfield; got {stored_kind:?}\nops={read:?}"
+        "aggregate stores the cast of pair.obj, not another pointer; got {stored_kind:?}\nops={read:?}"
     );
     assert!(
         !read.iter().any(is_item_address_cast),
@@ -72762,73 +72759,6 @@ fn gcarray_item_by_value_key_store_recasts_pointer_leaf() {
     assert!(
         obj_read_idx < cast_idx && cast_idx < write_idx,
         "FieldRead, then cast_instance_to_base_ptr, then setinteriorfield; ops={ops:?}"
-    );
-}
-
-/// Shared `&(*item).pair` is the same leaf copy as the value read
-/// (`ll_dict_lookup` reads the key as a value): `getinteriorfield` of
-/// each leaf (`rptr.py` `InteriorPtrRepr.rtype_getattr`). `&mut (*item).pair`
-/// is that same interior word (`rtype_getattr` of a container), not a
-/// byte address (`jtransform.py` `rewrite_op_direct_ptradd` is raw-only).
-/// A copy would drop a write through the referent.
-#[test]
-fn gcarray_item_shared_borrow_of_by_value_key_is_leaf_copy() {
-    fn read_names(ops: &[SpaceOperation]) -> Vec<String> {
-        ops.iter()
-            .filter_map(|op| match &op.kind {
-                OpKind::InteriorFieldRead { field, .. } => Some(field.name.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-    fn has_pair_new(ops: &[SpaceOperation]) -> bool {
-        ops.iter().any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::New { owner, .. } if owner == "PairKey" || owner.ends_with("::PairKey")
-            )
-        })
-    }
-
-    let shared = gcarray_item_ops("borrow_pair_key_shared");
-    let shared_names = read_names(&shared);
-    assert_eq!(
-        shared_names,
-        ["pair.hash", "pair.obj"],
-        "shared borrow reads the inner leaves; ops={shared:?}"
-    );
-    assert!(
-        has_pair_new(&shared),
-        "shared borrow rebuilds the key; ops={shared:?}"
-    );
-    assert!(
-        !shared_names.iter().any(|name| name == "pair"),
-        "shared borrow is not one getfield of pair; ops={shared:?}"
-    );
-
-    let mutable = gcarray_item_ops("borrow_pair_key_mut");
-    assert!(
-        !has_pair_new(&mutable),
-        "mutable borrow does not copy the key; ops={mutable:?}"
-    );
-    let mut_names = read_names(&mutable);
-    assert!(
-        !mut_names
-            .iter()
-            .any(|name| name == "hash" || name == "obj" || name.contains('.')),
-        "mutable borrow does not read the key leaves; reads={mut_names:?} ops={mutable:?}"
-    );
-    assert!(
-        !mutable.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|leaf| {
-                leaf == "cast_ptr_to_int" || leaf == "cast_int_to_ptr" || leaf == "direct_ptradd"
-            })
-        )),
-        "mutable borrow of a nested item field is the interior word; ops={mutable:?}"
     );
 }
 

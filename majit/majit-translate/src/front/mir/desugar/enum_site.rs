@@ -2247,7 +2247,10 @@ impl<'a> Lowering<'a> {
                     result_ty: ValueType::Int,
                 },
             });
-            if is_some {
+            if is_some && self.is_cell_local(dest_local) {
+                let value = emit_eq_false(&mut self.graph, bb_id, v_is);
+                self.close_niche_option_predicate_goto(mir_bb, bb_id, dest_local, target, value)?;
+            } else if is_some {
                 // `cmp_is_not` / `not_` / `guessbool`: the `is_` is the
                 // exitswitch. The True exit (word is None) carries
                 // `Const(false)`; the False exit carries `Const(true)`.
@@ -2267,14 +2270,15 @@ impl<'a> Lowering<'a> {
     /// (`lltype.py` `SomePtr.bool`). `is_(SomePtr, ConstNone)` folds
     /// because `SomePtr.can_be_none` is False.
     fn option_payload_is_gcref(&self, option_ty: &TyRef) -> bool {
-        crate::front::result_exc::tyref_option_payload(option_ty, self.llbc).is_some_and(
-            |payload| {
-                tyref_is_gcref_spelling(&payload, self.llbc)
-                    || crate::annotator::bookkeeper::is_gcref_type_spelling(&tyref_to_ast_string(
-                        &payload, self.llbc,
-                    ))
-            },
-        )
+        tyref_option_remaining_pointer_slot(option_ty, self.llbc)
+            || crate::front::result_exc::tyref_option_payload(option_ty, self.llbc).is_some_and(
+                |payload| {
+                    tyref_is_gcref_spelling(&payload, self.llbc)
+                        || crate::annotator::bookkeeper::is_gcref_type_spelling(
+                            &tyref_to_ast_string(&payload, self.llbc),
+                        )
+                },
+            )
     }
 
     /// Instance-pointer niche `Option::is_some` / `is_none`: the same
@@ -2293,12 +2297,20 @@ impl<'a> Lowering<'a> {
         if !self.tyref_is_niche_option_ptr(option_ty) {
             return Ok(false);
         }
+        let gcref = self.option_payload_is_gcref(option_ty);
+        let null_cast = self.option_niche_null_cast(option_ty);
+        if !gcref
+            && (self.option_niche_int_null(option_ty).is_some()
+                || !crate::model::niche_is_none_uses_const_none(null_cast.as_ref()))
+        {
+            return Ok(false);
+        }
         let recv = self.resolve_operand(mir_bb, call.args[0].clone())?;
         let bb_id = self.emit_bb(mir_bb);
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        if self.option_payload_is_gcref(option_ty) {
+        if gcref {
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: Some(res.clone()),
                 kind: OpKind::UnaryOp {
@@ -2333,12 +2345,6 @@ impl<'a> Lowering<'a> {
             }
             return Ok(true);
         }
-        let null_cast = self.option_niche_null_cast(option_ty);
-        if self.option_niche_int_null(option_ty).is_some()
-            || !crate::model::niche_is_none_uses_const_none(null_cast.as_ref())
-        {
-            return Ok(false);
-        }
         if is_some {
             self.graph
                 .push_niche_is_some(bb_id, recv, None, null_cast.as_ref(), res.clone());
@@ -2367,7 +2373,11 @@ impl<'a> Lowering<'a> {
         target: usize,
         value: Variable,
     ) -> Result<(), LowerError> {
-        self.local_var[dest_local] = Some(LocalValue::One(value));
+        if self.is_cell_local(dest_local) {
+            self.emit_cell_store(mir_bb, dest_local, value)?;
+        } else {
+            self.local_var[dest_local] = Some(LocalValue::One(value));
+        }
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
         self.graph.set_goto(bb_id, target_bb, link_args);

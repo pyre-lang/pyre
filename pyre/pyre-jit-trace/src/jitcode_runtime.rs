@@ -3716,6 +3716,13 @@ pub fn reachable_starts_from_catch(
             );
             if !ends_block {
                 work.push(op.next_pc);
+            } else if matches!(op.opname, "raise" | "reraise")
+                && let Some(catch_pc) = landing_catch_pc(code, op.next_pc)
+            {
+                // `blackhole.py handle_exception_in_frame` skips one live
+                // before reading the landing catch, even though raise ends
+                // the normal execution block.
+                work.push(catch_pc);
             }
         }
         let mut added = false;
@@ -4078,6 +4085,15 @@ pub(crate) fn blackhole_decoded_op_cannot_raise(
 ) -> bool {
     if blackhole_op_is_call(op.opname) {
         extraeffect_cannot_raise(call_op_extraeffect(code, op, jitcode))
+    } else if op.opname == "switch" {
+        // `bhimpl_switch`'s missing-key path falls through. A descriptor
+        // miss remains conservative, just like the reachability scan.
+        decoded_op_descr_index(code, op).is_some_and(|index| {
+            jitcode.map_or_else(
+                || switch_resume_arm_targets(code, op).is_some(),
+                |jc| switch_arm_targets(jc, index as usize).is_some(),
+            )
+        })
     } else {
         blackhole_op_cannot_raise(op.opname)
     }
@@ -6335,6 +6351,9 @@ mod tests {
     fn reachable_starts_from_follows_every_catch_label() {
         let code = catch_scan_fixture();
         assert_eq!(reachable_starts_from(&code, 11), Some(vec![11, 14, 18, 22]),);
+        // A raising switch arm reaches its landing handler despite ending
+        // the normal block. The handler must not disappear from admission.
+        assert_eq!(reachable_starts_from(&code, 0), Some(vec![0, 5, 9, 22]));
     }
 
     #[test]

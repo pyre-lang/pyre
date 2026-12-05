@@ -28162,25 +28162,37 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
 /// `pin_roots_jit_abi` to publish.
 #[test]
 fn wrapper_gateway_array_executes_new_array_clear() {
-    let real_collector =
-        majit_gc::gc_allocator_installed() || majit_gc::gc_owns_object_hook_installed();
-    let _guard = (!real_collector).then(pyre_object::gc_hook::hook_test_guard);
-    let _clear = (!real_collector).then(|| {
-        pyre_object::gc_hook::register_gc_alloc_collecting_hook(gateway_array_alloc);
-        pyre_object::gc_hook::register_gc_owns_object_hook(gateway_array_alloc_is_owned);
-        ClearGatewayArrayHooks
-    });
+    const CHILD: &str = "PYRE_GATEWAY_ARRAY_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "jitcode_dispatch::tests::wrapper_gateway_array_executes_new_array_clear",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("gateway-array child");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "gateway-array child failed: {:?}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    assert!(!majit_gc::gc_allocator_installed());
+    assert!(!majit_gc::gc_owns_object_hook_installed());
+    let _guard = pyre_object::gc_hook::hook_test_guard();
+    pyre_object::gc_hook::register_gc_alloc_collecting_hook(gateway_array_alloc);
+    pyre_object::gc_hook::register_gc_owns_object_hook(gateway_array_alloc_is_owned);
+    let _clear = ClearGatewayArrayHooks;
     let live = 0x1800usize;
     let block = gateway_args_block(
         "gateway_array_live_item",
         ConcreteValue::Ref(live as pyre_object::PyObjectRef),
     );
-    if real_collector && block.is_none() {
-        // This thread has a collector but no pyre allocation hook, so
-        // `alloc_cleared_ref_items_block_gc` declines. The fake-hook arm
-        // is the regression; a product run has both.
-        return;
-    }
     let block = block.expect("opimpl_new_array_clear stamps the gateway array");
     let items = pyre_object::gc_roots::gcarray_ref_items(
         block as *const pyre_object::object_array::GcTypedArray,

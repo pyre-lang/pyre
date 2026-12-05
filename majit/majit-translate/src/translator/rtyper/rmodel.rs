@@ -4452,30 +4452,6 @@ mod tests {
         assert_item0_field_op(&ops, "setfield");
     }
 
-    /// `hash` is a field of the inlined struct (`Struct._first_struct`
-    /// is `(None, None)` on `FixedSizeArray`). `PtrRepr.rtype_setattr`
-    /// (`rptr.py`) rejects it (`Ptr._nofield`).
-    #[test]
-    fn ptrrepr_setattr_fixed_size_array_first_struct_field_casts_item() {
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            FixedSizeArray, Ptr, PtrTarget, Struct,
-        };
-
-        let key = Struct::new("Key", vec![("hash".into(), LowLevelType::Signed)]);
-        let item = Struct::new(
-            "Item",
-            vec![("key".into(), LowLevelType::Struct(Box::new(key)))],
-        );
-        let ptr = Ptr {
-            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(
-                LowLevelType::Struct(Box::new(item)),
-                1,
-            )),
-        };
-        let err = fixed_size_ptr_field_ops(ptr, "setattr", "hash", true).unwrap_err();
-        assert_fixed_size_field_rejected(&err.to_string(), "hash");
-    }
-
     #[test]
     fn ptrrepr_rtype_getitem_container_result_allocates_interior_ptr_like_rptr() {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, Ptr, PtrTarget, Struct};

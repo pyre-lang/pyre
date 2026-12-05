@@ -1106,7 +1106,6 @@ impl StructFieldRegistry {
         }
         let spellings: Vec<String> = {
             let Some(rows) = self.lookup_fields(template) else {
-                visited.remove(template);
                 return false;
             };
             rows.iter().map(|row| row.ty.clone()).collect()
@@ -1114,7 +1113,6 @@ impl StructFieldRegistry {
         let holds = spellings
             .iter()
             .any(|spelling| self.row_spelling_holds_split_entry_family(spelling, visited));
-        visited.remove(template);
         holds
     }
 
@@ -1157,7 +1155,8 @@ impl StructFieldRegistry {
         // The arguments above name this struct's type variables, the
         // registry-side analog of `adt_node_type_subst` mentioning a
         // type variable. Arrays and slices were declined above.
-        self.template_holds_split_entry_family_along(&path, visited)
+        self.resolved_owner_key(head)
+            .is_some_and(|key| self.template_holds_split_entry_family_along(&key, visited))
     }
 
     /// Qualified path of `head`'s one registered class identity.

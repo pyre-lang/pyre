@@ -3312,9 +3312,7 @@ impl<'a> Lowering<'a> {
                         // (`rptr.py` `InteriorPtrRepr.rtype_setattr`).
                         // A by-value local of the same struct has no item
                         // pointer and keeps the leaf copy.
-                        if self.ty_scan_is_item(&field_base_ty)
-                            && let Some(slot) = write_field_inner.as_ref()
-                        {
+                        if let Some(slot) = write_field_inner.as_ref() {
                             // Path from the ITEM down to the struct being
                             // copied (`rtype_setattr`). `container_alias_access`
                             // already includes the word's `Field` offsets.
@@ -3336,7 +3334,9 @@ impl<'a> Lowering<'a> {
                                 );
                                 return Ok(());
                             }
-                            if let Some(words) = self.item_interior_words(mir_bb, slot)? {
+                            if self.ty_scan_is_item(&field_base_ty)
+                                && let Some(words) = self.item_interior_words(mir_bb, slot)?
+                            {
                                 let word = slot_fields
                                     .as_ref()
                                     .and_then(|(local, _, _)| self.bound_local_var(*local));
@@ -10485,9 +10485,15 @@ impl<'a> Lowering<'a> {
         let Some(var) = self.bound_local_var(local) else {
             return Ok(None);
         };
-        let Some(names) = interior_field_offset_names(&var) else {
+        let names = interior_field_offset_names(&var).unwrap_or_default();
+        if names.is_empty() && extra.is_empty() {
             return Ok(None);
-        };
+        }
+        // An index-only Interior still needs the field projections that
+        // remain on the MIR base (`(*item).sub.n`).
+        if annotated_interior(&var).is_none() {
+            return Ok(None);
+        }
         let mut parts = names;
         parts.extend(extra);
         parts.push(leaf.to_string());
@@ -17841,7 +17847,7 @@ pub(crate) fn lltype_for_direct_ptradd_pointer(
     use crate::translator::rtyper::lltypesystem::rffi::{CArrayPtr, CCHARP};
     if let Some(existing) = existing.as_ref()
         && let LowLevelType::Ptr(ptr) = existing
-        && matches!(ptr.TO, PtrTarget::FixedSizeArray(_))
+        && matches!(&ptr.TO, PtrTarget::FixedSizeArray(array) if array.OF == *item)
     {
         return existing.clone();
     }

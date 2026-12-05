@@ -12584,7 +12584,7 @@ impl<'a> Transformer<'a> {
             // (`rewrite_op_cast_pointer` → `rewrite_op_same_as`).
             if is_cast_instance_to_base_ptr_path(segments)
                 && args.len() == 1
-                && operand_is_void_none(graph, &args[0])
+                && self.operand_is_none_constant(graph, &resolve_alias(&args[0], &self.aliases))
             {
                 return RewriteResult::Replace(vec![SpaceOperation {
                     result: op.result.clone(),
@@ -33190,7 +33190,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        ptr.set_concretetype(Some(ptr_ty));
+        ptr.set_concretetype(Some(ptr_ty.clone()));
         let shift = graph
             .push_op_var(
                 graph.startblock,
@@ -33238,7 +33238,7 @@ mod tests {
             .rewrite_op_direct_call(
                 &op,
                 &target,
-                &[ptr, shift],
+                &[ptr.clone(), shift.clone()],
                 &ValueType::Int,
                 "direct_ptradd_fixed_size",
                 &mut graph,
@@ -33246,9 +33246,20 @@ mod tests {
         let RewriteResult::Replace(ops) = rewritten else {
             panic!("FixedSizeArray direct_ptradd must scale by the registered size");
         };
-        assert!(
-            ops.iter().any(|op| matches!(op.kind, OpKind::ConstInt(12))),
-            "ops={ops:?}"
+        let scale = ops
+            .iter()
+            .find(|op| matches!(op.kind, OpKind::ConstInt(12)))
+            .expect("registered stride");
+        let product = ops.iter().find(|op| matches!(&op.kind,
+            OpKind::BinOp { op, lhs, rhs, .. } if op == "int_mul" && lhs == &shift && Some(rhs) == scale.result.as_ref()
+        )).expect("scale the supplied index");
+        let add = ops.iter().find(|op| matches!(&op.kind,
+            OpKind::BinOp { op, rhs, .. } if op == "int_add" && Some(rhs) == product.result.as_ref()
+        )).expect("add the scaled index");
+        assert_eq!(add.result, op.result);
+        assert_eq!(
+            op.result.as_ref().and_then(|v| v.concretetype()),
+            Some(ptr_ty)
         );
     }
 
@@ -40222,37 +40233,41 @@ mod tests {
         let mut graph = FunctionGraph::new("cast_instance_to_base_ptr_none");
         let entry = graph.startblock;
         let none = graph.push_op_var(entry, OpKind::ConstNone, true).unwrap();
-        let result_var = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let target = CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "annlowlevel",
-            "cast_instance_to_base_ptr",
-        ]);
-        let result_ty = ValueType::Ref(None);
-        let op = SpaceOperation {
-            result: Some(result_var.clone()),
-            kind: OpKind::Call {
-                target: target.clone(),
-                args: crate::model::call_args(vec![none.clone()]),
-                result_ty: result_ty.clone(),
-            },
-        };
-        let rewritten = transformer.rewrite_op_direct_call(
-            &op,
-            &target,
-            std::slice::from_ref(&none),
-            &result_ty,
-            "cast_instance_to_base_ptr_none",
-            &mut graph,
-        );
-        match rewritten {
-            RewriteResult::Replace(ops) => {
-                assert_eq!(ops.len(), 1);
-                assert!(matches!(ops[0].kind, OpKind::ConstRefNull));
-                assert_eq!(ops[0].result.as_ref(), Some(&result_var));
+        let alias = graph.alloc_value_var();
+        transformer.aliases.insert(alias.clone(), none.clone());
+        for arg in [none, alias] {
+            let result_var = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let target = CallTarget::function_path([
+                "rpython",
+                "rtyper",
+                "annlowlevel",
+                "cast_instance_to_base_ptr",
+            ]);
+            let result_ty = ValueType::Ref(None);
+            let op = SpaceOperation {
+                result: Some(result_var.clone()),
+                kind: OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(vec![arg.clone()]),
+                    result_ty: result_ty.clone(),
+                },
+            };
+            let rewritten = transformer.rewrite_op_direct_call(
+                &op,
+                &target,
+                std::slice::from_ref(&arg),
+                &result_ty,
+                "cast_instance_to_base_ptr_none",
+                &mut graph,
+            );
+            match rewritten {
+                RewriteResult::Replace(ops) => {
+                    assert_eq!(ops.len(), 1);
+                    assert!(matches!(ops[0].kind, OpKind::ConstRefNull));
+                    assert_eq!(ops[0].result.as_ref(), Some(&result_var));
+                }
+                _ => panic!("expected nullptr constant"),
             }
-            _ => panic!("expected nullptr constant"),
         }
     }
 

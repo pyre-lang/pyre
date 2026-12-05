@@ -8166,6 +8166,11 @@ pub(in crate::front::mir) fn collect_struct_field_dest_from_place(
     };
     if let Some(dest) = struct_field_deref_local(inner, elem) {
         dests.insert(dest);
+    } else if projection_elem_is_index(elem)
+        && let PlaceKind::Projection(base, field) = &inner.kind
+        && let Some(dest) = struct_field_deref_local(base, field)
+    {
+        dests.insert(dest);
     }
 }
 

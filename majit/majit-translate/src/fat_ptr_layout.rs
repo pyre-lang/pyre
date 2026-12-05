@@ -147,7 +147,20 @@ fn is_unsized_pointee(inner: &str) -> bool {
     inner
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
-        .is_some_and(|body| !body.contains(';'))
+        // A semicolon inside the element (`[[u16; 4]]`) does not
+        // make the outer pointee sized. Only `[T; N]` is sized.
+        .is_some_and(|body| {
+            let mut depth = 0usize;
+            for ch in body.chars() {
+                match ch {
+                    '[' | '(' | '<' => depth += 1,
+                    ']' | ')' | '>' => depth = depth.saturating_sub(1),
+                    ';' if depth == 0 => return false,
+                    _ => {}
+                }
+            }
+            true
+        })
 }
 
 fn top_level_comma(s: &str) -> bool {
@@ -223,6 +236,8 @@ mod tests {
     #[test]
     fn unsized_raw_pointers_are_fat() {
         assert!(super::spelling_is_fat_ptr("*const [u8]"));
+        assert!(super::spelling_is_fat_ptr("*const [[u16; 4]]"));
+        assert!(!super::spelling_is_fat_ptr("*const [u16; 4]"));
         assert!(super::spelling_is_fat_ptr("&[String]"));
         assert!(super::spelling_is_fat_ptr("Box<[u8]>"));
         assert!(super::spelling_is_fat_ptr("&dyn"));

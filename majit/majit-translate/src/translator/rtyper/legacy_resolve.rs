@@ -456,7 +456,7 @@ fn unbound_variable_site(graph: &FunctionGraph, var: &Variable) -> String {
             if op.result.as_ref() == Some(var) {
                 let rendered = format!("{:?}", op.kind);
                 let rendered = if rendered.len() > 400 {
-                    format!("{}…", &rendered[..400])
+                    format!("{}…", &rendered[..rendered.floor_char_boundary(400)])
                 } else {
                     rendered
                 };

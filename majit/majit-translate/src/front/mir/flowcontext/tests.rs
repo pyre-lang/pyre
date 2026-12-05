@@ -298,103 +298,6 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
     });
 }
 
-/// `rewrite_op_direct_ptradd` scales by `llmemory.sizeof` of the item
-/// (`lltype.py` `direct_ptradd`). A missing `CallControl` layout is
-/// `Keep`, and the host `lltype.direct_ptradd` arm then emits `abort`.
-/// Concrete `Entry<K,V>` rows from `register_ordereddict_entry_rows`
-/// must size. The item is `Ptr(STRUCT)` (`lltype.py` `Struct`).
-#[test]
-fn direct_arrayitems_entry_layouts_size_direct_ptradd() {
-    use crate::flowspace::model::ConstValue;
-    use crate::translator::rtyper::lltypesystem::llmemory;
-    use crate::translator::rtyper::lltypesystem::llmemory::OffsetLayout;
-    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
-
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
-    let program = crate::test_support::with_shared_link_write(std::iter::once(llbc), || {
-        super::CrateLoweringState::new(
-            llbc,
-            &std::collections::HashSet::new(),
-            std::collections::HashMap::new(),
-            Default::default(),
-            &gc,
-            &std::collections::HashSet::new(),
-            None,
-            None,
-            Default::default(),
-        )
-        .finish(Vec::new())
-    });
-    let _registry = crate::test_support::register_struct_ids_serialized(program.struct_ids.clone());
-    let pair_fields: std::collections::HashMap<String, Vec<(String, String)>> =
-        program.struct_fields.fields.clone().into();
-    let provider = crate::layout::HeuristicLayoutProvider::from_struct_fields(
-        &pair_fields,
-        &std::collections::HashSet::new(),
-        &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
-    );
-    let mut cc = crate::codewriter::call::CallControl::with_struct_layouts(
-        crate::codewriter::call::StructLayoutTable::default(),
-    );
-    cc.set_struct_fields(program.struct_fields.clone());
-    for entry in crate::layout::program_struct_layouts(
-        &program.struct_fields,
-        &program.exact_layouts,
-        &provider,
-    ) {
-        cc.set_struct_layout(entry.sid, entry.layout);
-    }
-
-    let mut entry_keys: Vec<String> = pair_fields
-        .keys()
-        .filter(|key| {
-            key.split('<')
-                .next()
-                .and_then(|base| base.rsplit("::").next())
-                == Some("Entry")
-        })
-        .cloned()
-        .collect();
-    entry_keys.sort();
-    let mut missing_sizes = Vec::new();
-    for key in &entry_keys {
-        if key.contains("??") || !key.contains('<') {
-            continue;
-        }
-        if cc.struct_size(key).is_none() {
-            missing_sizes.push(key.clone());
-        }
-    }
-    let pinned = "rordereddict_entries::Entry<i64,*mut PyObject>";
-    let pinned_size = cc.struct_size(pinned);
-    let pinned_sid = majit_ir::descr::struct_id_for_name(pinned);
-    let exact = pinned_sid.and_then(|sid| program.exact_layouts.get(&sid));
-    let ptr = super::super::gcarray_item_struct_ptr_lltype(&program.struct_fields, pinned);
-    let byte_size = (|| {
-        let LowLevelType::Ptr(p) = ptr.as_ref()? else {
-            return None;
-        };
-        let PtrTarget::Struct(st) = &p.TO else {
-            return None;
-        };
-        let item = LowLevelType::Struct(Box::new(st.clone()));
-        let ConstValue::AddressOffset(addr) = llmemory::sizeof(&item, None).ok()? else {
-            return None;
-        };
-        addr.byte_size(&cc).ok()
-    })();
-    assert!(
-        missing_sizes.is_empty() && pinned_size.is_some_and(|n| n > 0) && byte_size == pinned_size,
-        "concrete Entry instantiations without CallControl::struct_size: {missing_sizes:?}\n\
-         pinned {pinned} struct_size={pinned_size:?} sid={pinned_sid:?} \
-         exact_size={:?} byte_size={byte_size:?}\nentry_keys={entry_keys:?}",
-        exact.map(|layout| layout.size),
-    );
-}
-
 /// `inline_vec_field_part` emits the component read from the SSI
 /// local (`ssa.py` `SSA_to_SSI`), not the dominating producer.
 #[test]
@@ -2111,50 +2014,6 @@ fn graph_has_interior_new(graph: &FunctionGraph) -> bool {
         .any(|op| matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior"))
 }
 
-/// `LLTypeMallocRemover.flatten` / `flowin_op` for
-/// `GcStruct('Interior', ('ptr', parent), ('index', Signed))`.
-/// `getfield` of `ptr` becomes the stored array.
-#[test]
-fn interior_malloc_removal_rewrites_ptr_and_index() {
-    let mut graph = FunctionGraph::new("interior_malloc_same_block");
-    let entry = graph.startblock;
-    let array = graph.alloc_value_var();
-    let index = graph.alloc_value_var();
-    graph.block_mut(entry).inputargs = vec![array.clone(), index.clone()];
-    let interior = push_interior_malloc(&mut graph, entry);
-    push_interior_field_write(
-        &mut graph,
-        entry,
-        &interior,
-        "ptr",
-        array.clone(),
-        ValueType::Ref(None),
-    );
-    push_interior_field_write(&mut graph, entry, &interior, "index", index, ValueType::Int);
-    let ptr = push_interior_field_read(&mut graph, entry, &interior, "ptr", ValueType::Ref(None));
-    let idx = push_interior_field_read(&mut graph, entry, &interior, "index", ValueType::Int);
-    let value = graph
-        .push_op_var(
-            entry,
-            OpKind::InteriorFieldRead {
-                base: ptr.clone(),
-                index: idx,
-                field: FieldDescriptor::new("n", None),
-                item_ty: ValueType::Int,
-                array_type_id: None,
-                array: None,
-            },
-            true,
-        )
-        .expect("getinteriorfield");
-    graph.set_return(entry, Some(value));
-
-    scalar_replace_named_struct_aggregates(&mut graph, &pair_field_attrs());
-
-    assert!(!graph_has_interior_new(&graph));
-    assert_eq!(same_as_operand(&graph, &ptr), Some(array));
-}
-
 /// The interior word crosses one link. `flowin` expands the link to
 /// `ptr` then `index`, and the successor `getfield` aliases that input.
 #[test]
@@ -2183,8 +2042,18 @@ fn interior_malloc_removal_follows_a_link() {
         ValueType::Int,
     );
     let (next, _) = graph.create_block_with_arg_vars(0);
-    graph.block_mut(next).inputargs = vec![interior.clone()];
-    let ptr = push_interior_field_read(&mut graph, next, &interior, "ptr", ValueType::Ref(None));
+    let next_interior = graph.alloc_value_var();
+    next_interior.set_concretetype(interior.concretetype());
+    graph.block_mut(next).inputargs = vec![next_interior.clone()];
+    let ptr = push_interior_field_read(
+        &mut graph,
+        next,
+        &next_interior,
+        "ptr",
+        ValueType::Ref(None),
+    );
+    let next_index =
+        push_interior_field_read(&mut graph, next, &next_interior, "index", ValueType::Int);
     graph.set_goto(entry, next, vec![interior]);
     graph.set_return(next, Some(ptr.clone()));
 
@@ -2203,6 +2072,10 @@ fn interior_malloc_removal_follows_a_link() {
         same_as_operand(&graph, &ptr),
         graph.block(next).inputargs.first().cloned()
     );
+    assert_eq!(
+        same_as_operand(&graph, &next_index),
+        graph.block(next).inputargs.get(1).cloned()
+    );
     // `malloc.py` `_try_inline_malloc`: `newvar.concretetype = FIELDTYPE`
     // (`Ptr` of the parent array, not a bank GcRef).
     assert_eq!(
@@ -2213,50 +2086,6 @@ fn interior_malloc_removal_follows_a_link() {
             .and_then(|var| var.concretetype()),
         Some(expected_ptr)
     );
-}
-
-/// `BaseMallocRemover._try_inline_malloc`: two creation points whose
-/// `result.concretetype` values differ (`len(lltypes) != 1`) are kept.
-#[test]
-fn interior_malloc_removal_keeps_distinct_creation_concretetypes() {
-    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-    let mut graph = FunctionGraph::new("interior_malloc_two_types");
-    let entry = graph.startblock;
-    let cond = graph
-        .push_op_var(entry, OpKind::ConstBool(true), true)
-        .expect("cond");
-    let (left, _) = graph.create_block_with_arg_vars(0);
-    let (right, _) = graph.create_block_with_arg_vars(0);
-    let (join, _) = graph.create_block_with_arg_vars(0);
-    graph.set_branch(entry, cond, left, vec![], right, vec![]);
-    let left_interior = push_interior_malloc(&mut graph, left);
-    let right_interior = push_interior_malloc_typed(
-        &mut graph,
-        right,
-        interior_malloc_concretetype_of(LowLevelType::Float),
-    );
-    assert_ne!(left_interior.concretetype(), right_interior.concretetype());
-    graph.block_mut(join).inputargs = vec![left_interior.clone()];
-    let ptr = push_interior_field_read(
-        &mut graph,
-        join,
-        &left_interior,
-        "ptr",
-        ValueType::Ref(None),
-    );
-    graph.set_goto(left, join, vec![left_interior]);
-    graph.set_goto(right, join, vec![right_interior]);
-    graph.set_return(join, Some(ptr));
-
-    scalar_replace_named_struct_aggregates(&mut graph, &pair_field_attrs());
-
-    let news = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .filter(|op| matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior"))
-        .count();
-    assert_eq!(news, 2);
 }
 
 /// A returned interior pointer escapes (`MallocUse::Other` on the

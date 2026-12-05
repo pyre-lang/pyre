@@ -1780,8 +1780,8 @@ fn descent_decline(
 /// to `pc` is not counted. Callees named by `inline_call_*` past `pc` count
 /// with their whole-body summary. An inline callee with a callable `fnaddr`
 /// contributes no body blockers: the blackhole calls it natively
-/// (`bhimpl_inline_call_*`). Repeated `(jitcode, pc, entry_array_len)`
-/// inputs read [`PyJitCodePayload::helper_resume_blocker`].
+/// (`bhimpl_inline_call_*`). The facts are specific to this resume and
+/// entry argument array, and are recomputed at the admission boundary.
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
     pc: usize,
@@ -1850,9 +1850,10 @@ pub(crate) fn helper_resume_reaches_blocker(
         // is a blocker even when entry facts excluded its arm.
         blocked || abort_reachable_from(jitcode.code.as_slice(), pc)
     };
-    // `scan` holds `payload`. The memo lives on the same allocation through
-    // `pjc`, so the closure is not borrowing the receiver it is passed to.
-    pjc.helper_resume_blocker(pc, entry_array_len, scan)
+    if pc >= payload.jitcode.code.len() {
+        return true;
+    }
+    scan()
 }
 
 /// Whether a blackhole seated at `pc` can reach an `abort` opcode in this

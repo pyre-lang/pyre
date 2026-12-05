@@ -377,8 +377,7 @@ pub(crate) struct InlineBodyFacts {
 /// `codeless_level_may_stop_blackhole` / `level_may_raise` read these on
 /// every abort. The facts depend only on the jitcode, the start pc, and
 /// the in-flight flag (`blackhole.py` `run`, `handle_exception_in_frame`,
-/// `_resume_mainloop`). Cached on [`PyJitCodePayload`] per pc like
-/// [`PyJitCodePayload::helper_resume_blockers`].
+/// `_resume_mainloop`). Cached on [`PyJitCodePayload`] per pc.
 #[derive(Clone, Copy)]
 pub(crate) struct BlackholeResumeFacts {
     /// [`crate::jitcode_runtime::blackhole_resume_reachable_starts`]
@@ -529,19 +528,6 @@ impl LoopScanIndex {
     }
 }
 
-/// Per-pc answers of [`crate::jitcode_dispatch::helper_resume_reaches_blocker`].
-///
-/// The fact-free entry is one `OnceCell` per instruction byte. An entry that
-/// knows the gateway argument-array length is a different color of the same
-/// scan, keyed by `(pc, len)` in `by_pc_and_len`. The `RefCell` is touched
-/// only from the trace thread that owns `METAINTERP_SD`, the same window as
-/// the surrounding `OnceCell`s, and a borrow is never held across the scan
-/// that fills a slot.
-pub(crate) struct HelperResumeBlockerMemo {
-    by_pc: Box<[std::cell::OnceCell<bool>]>,
-    by_pc_and_len: std::cell::RefCell<Vec<(usize, usize, bool)>>,
-}
-
 /// Compiled JitCode plus pyre-only metadata.
 pub struct PyJitCodePayload {
     pub jitcode: std::sync::Arc<RuntimeJitCode>,
@@ -585,11 +571,6 @@ pub struct PyJitCodePayload {
     /// op start; a jit pc that is not an op boundary bypasses the table.
     /// Dropped with the body by `replace_with`.
     pub(crate) op_marker_facts: std::sync::OnceLock<Box<[OpMarkerFacts]>>,
-    /// Lazily-built per-pc answers of
-    /// [`crate::jitcode_dispatch::helper_resume_reaches_blocker`], dropped
-    /// with the body by `replace_with`. The length-carrying entry shares
-    /// this cell; it is not a second table.
-    pub(crate) helper_resume_blockers: std::cell::OnceCell<HelperResumeBlockerMemo>,
     /// Lazily-built per-pc answers of [`Self::blackhole_resume_facts`],
     /// dropped with the body by `replace_with`.
     pub(crate) blackhole_resume_scans: std::cell::OnceCell<Box<[BlackholeResumePcScan]>>,
@@ -748,54 +729,6 @@ impl PyJitCodePayload {
         }
     }
 
-    /// [`crate::jitcode_dispatch::helper_resume_reaches_blocker`] for this
-    /// `(pc, entry_array_len)`, computed once.
-    ///
-    /// `entry_array_len` is part of the key: a gateway's answer depends on
-    /// the argument count (`blackhole.py` `_resume_mainloop` runs the helper
-    /// from the resumed pc under those entry facts). Out-of-range `pc` is
-    /// not a real instruction start and stays uncached. The `RefCell` borrow
-    /// ends before `compute`, which re-enters this payload's other scans.
-    pub(crate) fn helper_resume_blocker(
-        &self,
-        pc: usize,
-        entry_array_len: Option<usize>,
-        compute: impl FnOnce() -> bool,
-    ) -> bool {
-        if pc >= self.jitcode.code.len() {
-            return true;
-        }
-        let memo = self
-            .helper_resume_blockers
-            .get_or_init(|| HelperResumeBlockerMemo {
-                by_pc: (0..self.jitcode.code.len())
-                    .map(|_| std::cell::OnceCell::new())
-                    .collect(),
-                by_pc_and_len: std::cell::RefCell::new(Vec::new()),
-            });
-        let Some(len) = entry_array_len else {
-            return *memo.by_pc[pc].get_or_init(compute);
-        };
-        if let Some((_, _, value)) = memo
-            .by_pc_and_len
-            .borrow()
-            .iter()
-            .find(|(seen_pc, seen_len, _)| *seen_pc == pc && *seen_len == len)
-        {
-            return *value;
-        }
-        let value = compute();
-        let mut slots = memo.by_pc_and_len.borrow_mut();
-        if let Some((_, _, existing)) = slots
-            .iter()
-            .find(|(seen_pc, seen_len, _)| *seen_pc == pc && *seen_len == len)
-        {
-            return *existing;
-        }
-        slots.push((pc, len, value));
-        value
-    }
-
     /// [`Self::const_r_box_indexes`], sized to `constants_r` on first use.
     pub(crate) fn const_r_box_indexes(&self) -> &[std::sync::atomic::AtomicU32] {
         self.const_r_box_indexes.get_or_init(|| {
@@ -845,9 +778,9 @@ pub struct PyJitCode {
 // publication path, which runs under pyre's single-threaded JIT setup before
 // the populated object is handed to runtime readers. Runtime-visible index
 // stamping uses atomics on the inner `RuntimeJitCode`. The lazily-built
-// `sub_descr_pool` / `helper_resume_blockers` / `blackhole_resume_scans`
-// `OnceCell`s, the `decoded_ops` / `op_marker_facts` `OnceLock`s, and the
-// `RefCell` inside `helper_resume_blockers`, are initialized only from the
+// `sub_descr_pool` / `blackhole_resume_scans`
+// `OnceCell`s and the `decoded_ops` / `op_marker_facts` `OnceLock`s
+// are initialized only from the
 // trace-side walker, which runs on the single thread owning the
 // thread-local `METAINTERP_SD` store.
 unsafe impl Sync for PyJitCode {}
@@ -1012,7 +945,6 @@ impl PyJitCode {
             loop_scan: std::cell::OnceCell::new(),
             decoded_ops: std::sync::OnceLock::new(),
             op_marker_facts: std::sync::OnceLock::new(),
-            helper_resume_blockers: std::cell::OnceCell::new(),
             blackhole_resume_scans: std::cell::OnceCell::new(),
             loop_body_abort_permanent: std::cell::OnceCell::new(),
             loop_body_referenced_roots: std::cell::OnceCell::new(),
@@ -1069,7 +1001,6 @@ impl PyJitCode {
             loop_scan,
             decoded_ops,
             op_marker_facts,
-            helper_resume_blockers,
             blackhole_resume_scans,
             loop_body_abort_permanent,
             loop_body_referenced_roots,
@@ -1097,7 +1028,6 @@ impl PyJitCode {
             current.loop_scan = loop_scan;
             current.decoded_ops = decoded_ops;
             current.op_marker_facts = op_marker_facts;
-            current.helper_resume_blockers = helper_resume_blockers;
             current.blackhole_resume_scans = blackhole_resume_scans;
             current.loop_body_abort_permanent = loop_body_abort_permanent;
             current.loop_body_referenced_roots = loop_body_referenced_roots;

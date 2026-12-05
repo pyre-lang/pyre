@@ -1601,8 +1601,9 @@ fn entry_substituted_field_type(
     subst: &[serde_json::Value],
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    tombstoned: &std::collections::HashSet<String>,
 ) -> String {
-    if let Some(spelling) = entry_typevar_transparent_rawptr_spelling(ty, subst, llbc) {
+    if let Some(spelling) = entry_typevar_transparent_rawptr_spelling(ty, subst, llbc, tombstoned) {
         return spelling;
     }
     substitute_field_type(
@@ -1623,6 +1624,7 @@ fn entry_typevar_transparent_rawptr_spelling(
     ty: &TyRef,
     subst: &[serde_json::Value],
     llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
     let node = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
     let (prefixes, inner) = pointer_wrapper_spelling_prefixes(node, llbc);
@@ -1631,7 +1633,7 @@ fn entry_typevar_transparent_rawptr_spelling(
     let arg = strip_ty_indirections(arg, llbc)?;
     let arg = type_node_peel_aliases(arg, llbc)?;
     let decl = llbc.type_by_id(adt_node_def_id(arg)?)?;
-    let mut spelling = transparent_rawptr_field_spelling(decl, arg, llbc)?;
+    let mut spelling = transparent_rawptr_field_spelling(decl, arg, llbc, tombstoned)?;
     for prefix in prefixes.iter().rev() {
         spelling = format!("{prefix}{spelling}");
     }
@@ -3149,8 +3151,14 @@ fn register_ordereddict_entry_rows(
         let mut concrete = true;
         for (index, field) in fields.iter().enumerate() {
             let fname = field_decl_name(index, field);
-            let concrete_ty =
-                entry_substituted_field_type(&field.ty, &args, &subst, llbc, gc_struct_ids);
+            let concrete_ty = entry_substituted_field_type(
+                &field.ty,
+                &args,
+                &subst,
+                llbc,
+                gc_struct_ids,
+                tombstoned,
+            );
             if concrete_ty.contains("??") {
                 concrete = false;
                 break;
@@ -10197,6 +10205,7 @@ pub struct LowerContext<'a> {
     /// seeds plus each declaration path). Same registry copy as
     /// [`Self::class_identity`].
     registry_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId>,
+    registry_raw_word_owners: std::collections::HashSet<String>,
     /// Harvested `_alloc_flavor_ = raw` structs. `get_type_flag` banks a
     /// pointer to one as an unsigned int word (`descr.py get_type_flag`).
     raw_alloc_flavor_structs: std::collections::HashSet<String>,
@@ -10263,6 +10272,7 @@ impl<'a> LowerContext<'a> {
         let specialize_memo = specialize_memo_from_hints(&func_hints);
         let class_identity = struct_fields.class_identity.clone();
         let registry_gc_struct_ids = struct_fields.gc_struct_ids.clone();
+        let registry_raw_word_owners = struct_fields.raw_word_owners.clone();
         Self {
             llbc,
             struct_field_attrs,
@@ -10275,6 +10285,7 @@ impl<'a> LowerContext<'a> {
             gc_struct_ids,
             class_identity,
             registry_gc_struct_ids,
+            registry_raw_word_owners,
             raw_alloc_flavor_structs,
             immutable_fields,
             gc_root_effects: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -10371,6 +10382,7 @@ fn lowering_struct_field_registry(
         struct_field_registry_from_rows(&context.struct_fields, &context.foreign_callables);
     registry.class_identity = context.class_identity.clone();
     registry.gc_struct_ids = context.registry_gc_struct_ids.clone();
+    registry.raw_word_owners = context.registry_raw_word_owners.clone();
     registry
 }
 

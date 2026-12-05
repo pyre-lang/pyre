@@ -13516,6 +13516,7 @@ mod tests {
             let out = std::process::Command::new(exe)
                 .args(["--exact", TEST_NAME, "--nocapture"])
                 .env(CHILD, "1")
+                .env_remove("PYPY_GC_NURSERY_DEBUG")
                 .output()
                 .expect("spawn saved-vable child");
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -13599,9 +13600,18 @@ mod tests {
             promoted, obj.0,
             "rooted nursery object must leave the nursery"
         );
+        // The first capture is the separate owner that promoted this object.
+        // Capturing the stale address now must normalize it immediately.
+        let forwarded_capture = SavedVablePtr::from_optional(Some(obj.0 as *const u8));
+        assert!(forwarded_capture.root.is_some());
+        assert_eq!(forwarded_capture.current(), Some(promoted as *const u8));
         unsafe {
             let hdr = majit_gc::header::header_of(obj.0);
-            if (*hdr).is_forwarded() {
+            assert!(
+                (*hdr).is_forwarded(),
+                "fixture must retain a forwarding stub"
+            );
+            {
                 assert_eq!(
                     majit_gc::header::GcHeader::forwarding_address(hdr),
                     promoted
