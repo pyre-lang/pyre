@@ -491,20 +491,48 @@ pub(in crate::front::mir) struct PackedFrameState {
     pub(in crate::front::mir) reprs_complete: bool,
 }
 
+/// True when every packed `locals_w` cell is `Variable` at the same slot
+/// with the same id as `entries`. Unpack then leaves `locals_w` empty and
+/// `FrameState::locals_w_view` rebuilds it from `entries`.
+fn locals_w_matches_entries(
+    entries: &[(u32, crate::flowspace::model::Variable)],
+    locals_w: &[(u32, crate::flowspace::model::Hlvalue)],
+) -> bool {
+    if entries.len() != locals_w.len() {
+        return false;
+    }
+    entries
+        .iter()
+        .zip(locals_w.iter())
+        .all(|((ei, ev), (li, lh))| {
+            *ei == *li
+                && matches!(
+                    lh,
+                    crate::flowspace::model::Hlvalue::Variable(v) if v.id() == ev.id()
+                )
+        })
+}
+
 impl PackedFrameState {
     fn pack_parts(mut fs: FrameState, interiors: InteriorColumn, reprs_complete: bool) -> Self {
         let entries_len = fs.entries.len();
-        let locals_w_len = fs.locals_w.len();
-        let entries = std::mem::take(&mut fs.entries)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, v)| v.map(|v| (i as u32, v)))
-            .collect();
-        let locals_w = std::mem::take(&mut fs.locals_w)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, v)| v.map(|v| (i as u32, v)))
-            .collect();
+        let mut locals_w_len = fs.locals_w.len();
+        let entries: Vec<(u32, crate::flowspace::model::Variable)> =
+            std::mem::take(&mut fs.entries)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.map(|v| (i as u32, v)))
+                .collect();
+        let mut locals_w: Vec<(u32, crate::flowspace::model::Hlvalue)> =
+            std::mem::take(&mut fs.locals_w)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.map(|v| (i as u32, v)))
+                .collect();
+        if locals_w_matches_entries(&entries, &locals_w) {
+            locals_w.clear();
+            locals_w_len = 0;
+        }
         Self {
             rest: fs,
             entries_len,

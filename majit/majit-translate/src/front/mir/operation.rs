@@ -9257,7 +9257,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return None;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return None,
             }

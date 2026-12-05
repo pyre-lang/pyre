@@ -853,6 +853,22 @@ jobs:
           echo "::endgroup::"
         done
 
+    - name: Upload generated JIT cache (Linux only)
+      # CodSpeed already waits for cargo-test-linux. Hand it the prepass
+      # outputs as well as the LLBC from prepare, so its release build can
+      # reuse this job's translation. The content key checks the compiler,
+      # target, module set, translator sources and LLBC; profile and backend
+      # intentionally do not affect it. A mismatch still runs the prepass.
+      # Keep this run-scoped: PR copies must not evict dependency caches.
+      if: runner.os == 'Linux'
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}
+        path: target/pyre-jit-trace-cache
+        retention-days: 1
+        if-no-files-found: warn
+
     - name: Cancel the run (cargo test failed)
       # A red `cargo test` ends the whole run: the tree does not pass its unit
       # tests, so the hours the other jobs would still spend measure a tree
@@ -1103,6 +1119,16 @@ jobs:
           # where the cause is still visible.
           test -s "target/llbc/${crate}.ullbc.readfiles"
         done
+    - name: Download generated JIT cache
+      # An optional acceleration, not a build input: the prepass validates
+      # its own content key and regenerates on a miss. If the upload or
+      # download was unavailable, the normal build below remains sufficient.
+      if: ${{ steps.environment.outputs.match != 'false' }}
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}
+        path: target/pyre-jit-trace-cache
     - name: Build pyre-dynasm
       if: ${{ steps.environment.outputs.match != 'false' }}
       # Through check.py rather than a bare cargo line so the feature set the

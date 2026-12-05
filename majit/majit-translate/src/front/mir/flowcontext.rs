@@ -139,6 +139,57 @@ pub(in crate::front::mir) struct ExceptionDiscInfo {
     pub(in crate::front::mir) parent_of: Vec<(String, Option<String>)>,
 }
 
+/// Fresh block-input id → the predecessor Variable `FrameState.copy` minted
+/// it from. Indexed by `id - base`, where `base` is the first Variable id
+/// this `Lowering` can mint. `u64::MAX` is "no entry". A dst below `base`
+/// is stored in `below_base` and searched linearly.
+pub(in crate::front::mir) struct InputCopiedFrom {
+    base: u64,
+    dense: Vec<u64>,
+    below_base: Vec<(u64, u64)>,
+}
+
+impl InputCopiedFrom {
+    fn new(base: u64) -> Self {
+        Self {
+            base,
+            dense: Vec::new(),
+            below_base: Vec::new(),
+        }
+    }
+
+    pub(in crate::front::mir) fn get(&self, id: u64) -> Option<u64> {
+        if id < self.base {
+            return self
+                .below_base
+                .iter()
+                .find(|(dst, _)| *dst == id)
+                .map(|(_, src)| *src);
+        }
+        let idx = (id - self.base) as usize;
+        match self.dense.get(idx).copied() {
+            Some(src) if src != u64::MAX => Some(src),
+            _ => None,
+        }
+    }
+
+    pub(in crate::front::mir) fn insert(&mut self, dst: u64, src: u64) {
+        if dst < self.base {
+            if let Some(slot) = self.below_base.iter_mut().find(|(d, _)| *d == dst) {
+                slot.1 = src;
+            } else {
+                self.below_base.push((dst, src));
+            }
+            return;
+        }
+        let idx = (dst - self.base) as usize;
+        if idx >= self.dense.len() {
+            self.dense.resize(idx + 1, u64::MAX);
+        }
+        self.dense[idx] = src;
+    }
+}
+
 pub(in crate::front::mir) struct Lowering<'a> {
     pub(in crate::front::mir) graph: FunctionGraph,
     pub(in crate::front::mir) llbc: &'a Llbc,
@@ -293,7 +344,7 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Fresh block-input id → the predecessor Variable `FrameState.copy`
     /// minted it from. The target body is lowered before pass 2 writes
     /// those pairs as link args, so a use in the target reads the map.
-    pub(in crate::front::mir) input_copied_from: std::collections::HashMap<u64, u64>,
+    pub(in crate::front::mir) input_copied_from: InputCopiedFrom,
     /// Header addresses of a `Vec<PyObjectRef>`. A whole-list mutable
     /// view (`deref_mut`, `as_mut_slice`, `index_mut(RangeFull)`) aliases
     /// `&mut vec` / `&mut vec[..]` to this word. A block input copied from
@@ -1703,6 +1754,7 @@ impl<'a> Lowering<'a> {
         value_type_by_id: Option<&'a std::cell::RefCell<Vec<Option<ValueType>>>>,
         struct_fields: Option<&'a crate::front::semantic::StructFieldRegistry>,
     ) -> Result<Self, LowerError> {
+        let copied_from_base = crate::flowspace::model::next_var_id();
         let gc_mut_ref_params = gc_mut_ref_param_locals(
             &body.locals,
             llbc,
@@ -2464,7 +2516,7 @@ impl<'a> Lowering<'a> {
             block_predecessors: std::cell::OnceCell::new(),
             block_live_in,
             block_entry_local_var,
-            input_copied_from: std::collections::HashMap::new(),
+            input_copied_from: InputCopiedFrom::new(copied_from_base),
             object_vec_headers: std::collections::HashSet::new(),
             block_entry_positional_aggregate_locals,
             block_positional_seen: empty_block_local_sets(nrows),
@@ -2966,7 +3018,7 @@ impl<'a> Lowering<'a> {
             if self.object_vec_headers.contains(&id) {
                 return true;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return false,
             }
@@ -3509,6 +3561,10 @@ impl<'a> Lowering<'a> {
                 self.graph.block_mut(bb_id).exits[idx].args = outputargs;
             }
         }
+
+        // Pass 1 hydrate / latch stamping are done; finish's prune can drop
+        // unused block-input Variables once these rows no longer hold them.
+        self.block_entry_local_var.clear();
 
         // Final adapter-rejection guard.  The real-path `flowspace_adapter`
         // rejects a graph if any non-dead block has a `Link.args` operand
@@ -5294,7 +5350,7 @@ impl<'a> Lowering<'a> {
             if let Some(info) = self.exception_disc_vars.get(&current) {
                 return Some(info.clone());
             }
-            let Some(prev) = self.input_copied_from.get(&current).copied() else {
+            let Some(prev) = self.input_copied_from.get(current) else {
                 break;
             };
             current = prev;
@@ -6146,7 +6202,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return false;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return false,
             }
@@ -6169,7 +6225,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return false;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return false,
             }
