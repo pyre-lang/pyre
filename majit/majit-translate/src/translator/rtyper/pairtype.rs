@@ -1595,6 +1595,37 @@ mod tests {
     }
 
     #[test]
+    fn convert_from_to_void_to_non_void_is_not_implemented() {
+        // rmodel.py `VoidRepr` registers only `pairtype(Repr, VoidRepr)`.
+        // Converting from Impossible to another repr is not a pair:
+        // `rnone.py` `pairtype(NoneRepr, Repr)` is a different rule.
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::rmodel::impossible_repr;
+        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
+        use std::rc::Rc;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+
+        let r_from = impossible_repr();
+        let r_to = signed_repr();
+        let dummy_v = Hlvalue::Constant(Constant::with_concretetype(
+            ConstValue::None,
+            LowLevelType::Void,
+        ));
+        let result = pair_convert_from_to(r_from.as_ref(), r_to.as_ref(), &dummy_v, &mut llops)
+            .expect("pair_convert_from_to should not error");
+        assert!(
+            result.is_none(),
+            "no (VoidRepr, IntegerRepr) convert handler — MRO exhausts to None"
+        );
+        assert!(llops.ops.is_empty());
+    }
+
+    #[test]
     fn convert_from_to_same_repr_falls_through_to_caller_identity() {
         // Pairtype dispatch returns `Ok(None)` when no MRO entry
         // registers the combination — e.g. (FloatRepr, FloatRepr) has

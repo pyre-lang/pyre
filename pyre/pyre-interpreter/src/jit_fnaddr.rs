@@ -8039,7 +8039,11 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         // These are the concrete prebuilt GC instances corresponding to
         // PyPy's `space.fromcache(StrategyClass)` results (`w_none` shape:
         // OnceLock accessor, `malloc_typed_immortal`). The registered
-        // address is the GC object, not the lock.
+        // address is the GC object, not the lock. ClassDictStrategy's
+        // row is the PREBUILT space's fromcache holder
+        // (`typeobject.py W_TypeObject.getdict`, `classdict.py
+        // ClassDictStrategy`); `Cache.getorbuild` specialize:memo folds
+        // `space.fromcache(X)` for that space to this constant.
         (
             "dictmultiobject::OBJECT_DICT_STRATEGY_REF",
             pyre_object::dictmultiobject::object_dict_strategy_ref() as *const _ as i64,
@@ -8242,6 +8246,23 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             &majit_rlib::rbigint::HOLDER as *const _ as i64,
         ),
     ];
+    // PREBUILT `space.fromcache(K)` instances (`cache.py Cache.getorbuild`
+    // `specialize:memo`, `bookkeeper.py Bookkeeper.immutablevalue`).
+    // Names are the crate-stripped key type paths; holder rows stay.
+    let space = crate::baseobjspace::object_space();
+    // FrozenDesc getattr may make an interior prebuilt field a constant.
+    // RPython retains the prebuilt graph in one process; our serialized
+    // JitCodes must relocate each such address, including SpaceAttr slots.
+    v.push((
+        "baseobjspace::OBJECT_SPACE::fromcache",
+        space.fromcache_cache_addr(),
+    ));
+    v.extend(space.immortal_ptr_fields());
+    for cls in crate::baseobjspace::SpaceCacheClass::ALL {
+        let inst = space.fromcache(cls);
+        v.push((cls.jit_ref_name(), inst.live_addr()));
+        v.extend(inst.immortal_ptr_fields());
+    }
     v.extend(jit_static_fnptrcell_addrs());
     v.extend(pyre_class_typeidcell_addrs());
     v
@@ -10304,6 +10325,30 @@ mod tests {
         assert_eq!(
             bindings["rbigint::HOLDER"],
             &majit_rlib::rbigint::HOLDER as *const _ as i64
+        );
+    }
+
+    #[test]
+    fn jit_static_ref_addrs_covers_fromcache_instances() {
+        let bindings: HashMap<&'static str, i64> = jit_static_ref_addrs().into_iter().collect();
+        for (name, addr) in crate::baseobjspace::object_space().immortal_ptr_fields() {
+            assert_eq!(bindings.get(name).copied(), Some(addr), "{name}");
+        }
+        for cls in crate::baseobjspace::SpaceCacheClass::ALL {
+            let inst = crate::baseobjspace::object_space().fromcache(cls);
+            assert_eq!(
+                bindings.get(cls.jit_ref_name()).copied(),
+                Some(inst.live_addr()),
+                "{}",
+                cls.jit_ref_name()
+            );
+            for (name, addr) in inst.immortal_ptr_fields() {
+                assert_eq!(bindings.get(name).copied(), Some(addr), "{name}");
+            }
+        }
+        assert_eq!(
+            bindings["objspace::std::classdict::CLASS_DICT_STRATEGY_REF"],
+            crate::objspace::std::classdict::class_dict_strategy_ref() as *const _ as i64
         );
     }
 

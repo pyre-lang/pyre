@@ -48153,55 +48153,855 @@ fn bool_singleton_accessor_lowers_to_prebuilt_constants() {
 }
 
 /// `space.fromcache(ClassDictStrategy)` holder (`classdict.py`). The
-/// accessor is the same OnceLock+immortal malloc as `w_none`; the refs
-/// row is the GC object, so `get_or_init` is `Bookkeeper.immutablevalue`.
+/// PREBUILT fromcache instance owns the immortal holder; there is no
+/// process-wide OnceLock static. The refs row is that holder, captured
+/// through `class_dict_strategy_ref` (`baseobjspace.py ObjSpace.fromcache`,
+/// `cache.py Cache.getorbuild` specialize:memo).
+///
+/// Lowering with production-shaped refs plus the driver memo host_call
+/// must fold to `ConstRefAddr` of the PREBUILT instance or of its holder
+/// (`rclass.py InstanceRepr.convert_const_exact`).
 #[test]
-#[ignore = "requires the extracted pyre-interpreter LLBC"]
-fn class_dict_strategy_ref_get_or_init_folds_to_prebuilt() {
-    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-    let addr = 0x1234_5678i64;
-    let refs = [("objspace::std::classdict::CLASS_DICT_STRATEGY_REF", addr)];
-    let graph = crate::test_support::lower_function_with_static_addrs(
+fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
+    use crate::annotator::model::SomeObjectTrait;
+    use crate::flowspace::model::{
+        ConstValue, HostCall, HostGetAttrError, HostObject, NativeInstanceDict,
+    };
+    use crate::parse::CallPath;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::cutover::{
+        DualGateOutcome, apply_rtyper_const_results, dual_gate_check_with_registry,
+        populate_call_registry_from_call_graphs, specialize_test_lock,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    const HOLDER: i64 = 0x1234_5678;
+    const INSTANCE: i64 = 0x1234_9abc;
+    const HEADER: i64 = INSTANCE - 16;
+    const SPACE: i64 = 0x1000_0000;
+    const CACHE: i64 = 0x1000_1000;
+    let refs = [
+        ("objspace::std::classdict::CLASS_DICT_STRATEGY_REF", HOLDER),
+        ("objspace::std::classdict::ClassDictStrategy", INSTANCE),
+        ("baseobjspace::OBJECT_SPACE", SPACE),
+    ];
+
+    struct LiveRef {
+        addr: i64,
+        fields: HashMap<String, ConstValue>,
+    }
+    impl NativeInstanceDict for LiveRef {
+        fn get(&self, name: &str) -> Result<ConstValue, HostGetAttrError> {
+            self.fields
+                .get(name)
+                .cloned()
+                .ok_or(HostGetAttrError::Missing)
+        }
+        fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
+            Ok(self.fields.keys().cloned().collect())
+        }
+        fn live_addr(&self) -> Option<i64> {
+            Some(self.addr)
+        }
+    }
+
+    let prebuilt = [SPACE, CACHE, INSTANCE, HOLDER, HEADER];
+    // Production `specialize_memo_host_call` matches
+    // `SpaceCacheClass::from_discriminant` / `jit_ref_name` / `type_leaf`
+    // and returns `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))`:
+    // Owned `result::Result::Ok` / Owned
+    // `baseobjspace::SpaceCacheInstance::ClassDictStrategy` around a
+    // Native `sync::ArcInner` at the header (`specialize.py` `memo`
+    // rebinds classes via `bookkeeper.py` `getuniqueclassdef`).
+    // `fromcache` yields `SpaceCacheInstance::ClassDictStrategy(Arc<ClassDictStrategy>)`;
+    // `class_dict_strategy_from_space` returns that `Arc`; `strategy_ref`
+    // reads `holder` through `<Arc<T> as Deref>::deref`.
+    const CLASS_DICT_JIT_REF: &str = "objspace::std::classdict::ClassDictStrategy";
+    const CLASS_DICT_LEAF: &str = "ClassDictStrategy";
+    let intern = std::sync::Mutex::new(HashMap::<i64, HostObject>::new());
+    let memo_host_call = HostCall(Arc::new(move |args: &[ConstValue]| {
+        let has_prebuilt = args.iter().any(|arg| match arg {
+            ConstValue::HostObject(h) => h.live_ref_addr().is_some_and(|a| prebuilt.contains(&a)),
+            ConstValue::LLPtr(p) => matches!(
+                p._obj0_value(),
+                Ok(Some(
+                    crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(n)
+                )) if prebuilt.contains(&n)
+            ),
+            ConstValue::Int(n) => prebuilt.contains(n),
+            _ => false,
+        });
+        if !has_prebuilt {
+            return Err("specialize:memo host_call: no PREBUILT receiver".into());
+        }
+        let key_is_class_dict = args.iter().any(|arg| match arg {
+            ConstValue::Int(n) => *n == 0,
+            ConstValue::HostObject(h) => {
+                h.qualname() == CLASS_DICT_JIT_REF || h.simple_name() == CLASS_DICT_LEAF
+            }
+            _ => false,
+        });
+        if !key_is_class_dict {
+            return Err("specialize:memo host_call: no fromcache key".into());
+        }
+        let leaf = {
+            let mut intern = intern.lock().expect("memo intern");
+            if let Some(existing) = intern.get(&HEADER).cloned() {
+                existing
+            } else {
+                let holder_class = HostObject::new_class(
+                    "objspace::std::classdict::ClassDictStrategy::holder",
+                    Vec::new(),
+                );
+                let holder = HostObject::new_native_instance(
+                    holder_class,
+                    Arc::new(LiveRef {
+                        addr: HOLDER,
+                        fields: HashMap::new(),
+                    }),
+                );
+                let mut fields = HashMap::new();
+                fields.insert("holder".to_string(), ConstValue::HostObject(holder));
+                let class = HostObject::new_class("sync::ArcInner", Vec::new());
+                let host = HostObject::new_native_instance(
+                    class,
+                    Arc::new(LiveRef {
+                        addr: HEADER,
+                        fields,
+                    }),
+                );
+                intern.entry(HEADER).or_insert(host).clone()
+            }
+        };
+        let variant_cls = HostObject::new_class(
+            "baseobjspace::SpaceCacheInstance::ClassDictStrategy",
+            Vec::new(),
+        );
+        let variant = HostObject::new_instance(variant_cls, Vec::new());
+        variant
+            .instance_set("__pos_0", ConstValue::HostObject(leaf))
+            .map_err(|e| format!("specialize:memo host_call variant __pos_0: {e:?}"))?;
+        let ok_cls = HostObject::new_class("result::Result::Ok", Vec::new());
+        let ok = HostObject::new_instance(ok_cls, Vec::new());
+        ok.instance_set("__pos_0", ConstValue::HostObject(variant))
+            .map_err(|e| format!("specialize:memo host_call Result::Ok __pos_0: {e:?}"))?;
+        Ok(ConstValue::HostObject(ok))
+    }));
+
+    let ptr_fields = [
+        (SPACE, "fromcache", CACHE),
+        (CACHE, "base", CACHE),
+        (INSTANCE, "holder", HOLDER),
+        (HEADER, "holder", HOLDER),
+    ];
+    let static_addrs = crate::HostStaticAddrs {
+        refs: &refs,
+        memo_host_call: Some(&memo_host_call),
+        ptr_fields: &ptr_fields,
+        ..Default::default()
+    };
+    let mut graph = crate::test_support::lower_function_with_static_addrs(
         llbc,
         "pyre_interpreter::objspace::std::classdict::class_dict_strategy_ref",
-        crate::HostStaticAddrs {
-            refs: &refs,
-            ..Default::default()
-        },
+        static_addrs,
     )
     .expect("lower class_dict_strategy_ref");
-    let residual: Vec<Vec<String>> = graph
-        .blocks
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
+    ) else {
+        return;
+    };
+    let harvested = crate::front::llbc_hints::harvest_hints_from_llbcs(&[llbc, rlib]);
+    let memo_paths: Vec<String> = harvested
         .iter()
-        .flat_map(|block| &block.operations)
+        .filter(|(_, hints)| hints.iter().any(|hint| hint == "specialize:memo"))
+        .map(|(path, _)| path.clone())
+        .collect();
+
+    fn call_targets(graph: &FunctionGraph) -> Vec<(String, Option<u64>)> {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target:
+                        CallTarget::FunctionPath {
+                            segments,
+                            fun_decl_id,
+                            ..
+                        },
+                    ..
+                } => Some((segments.join("::"), *fun_decl_id)),
+                OpKind::Call {
+                    target:
+                        CallTarget::Method {
+                            resolved_path: Some(path),
+                            fun_decl_id,
+                            ..
+                        },
+                    ..
+                } => Some((path.segments.join("::"), *fun_decl_id)),
+                _ => None,
+            })
+            .collect()
+    }
+    fn fundecl_name_matches(fd: &majit_charon_reader::FunDecl, name: &str) -> bool {
+        let path = fd.item_meta.name_path();
+        path == name || name.ends_with(&path) || path.ends_with(name)
+    }
+    fn try_lower(
+        interpreter: &majit_charon_reader::Llbc,
+        rlib: &majit_charon_reader::Llbc,
+        name: &str,
+        fun_decl_id: Option<u64>,
+        static_addrs: crate::HostStaticAddrs<'_>,
+    ) -> Option<FunctionGraph> {
+        if let Some(id) = fun_decl_id {
+            for llbc in [interpreter, rlib] {
+                let Some(fd) = llbc.fn_by_id(id) else {
+                    continue;
+                };
+                if !fundecl_name_matches(fd, name) {
+                    continue;
+                }
+                if let Ok(graph) =
+                    crate::test_support::lower_fun_decl_id_with_static_addrs(llbc, id, static_addrs)
+                {
+                    return Some(graph);
+                }
+            }
+        }
+        crate::test_support::lower_function_with_static_addrs(interpreter, name, static_addrs)
+            .ok()
+            .or_else(|| {
+                crate::test_support::lower_function_with_static_addrs(rlib, name, static_addrs).ok()
+            })
+    }
+    fn path_leaf(path: &str) -> &str {
+        let leaf = path.rsplit("::").next().unwrap_or("");
+        leaf.split("::<").next().unwrap_or(leaf)
+    }
+    fn is_alloc_sync_impl(path: &str) -> bool {
+        // CallTarget: `sync::Arc::<impl Deref<...>>::deref`.
+        // FunDecl `name_path`: `alloc::sync::<Impl>::deref`.
+        path.contains("sync::Arc") || path.contains("alloc::sync::<Impl>")
+    }
+    fn is_arc_deref(path: &str) -> bool {
+        // `<Arc<T> as Deref>::deref` (`core::ops::deref::Deref`).
+        // CallTarget: `sync::Arc::<impl Deref<...>>::deref`.
+        // FunDecl `name_path`: `alloc::sync::<Impl>::deref`.
+        let leaf = crate::front::clause_spec::unspecialized_leaf(path_leaf(path));
+        leaf == "deref" && is_alloc_sync_impl(path)
+    }
+    fn spec_requests_for_arc_deref(
+        llbc: &majit_charon_reader::Llbc,
+        fd: &majit_charon_reader::FunDecl,
+    ) -> Vec<crate::front::clause_spec::SpecRequest> {
+        // Same `SpecRequest` `enqueue_spec` builds from a concrete
+        // call (`description.py` `FunctionDesc.cachedgraph`).
+        use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, TermKind};
+        let Some(body) = fd.unstructured() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for bb in body.body() {
+            let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+                continue;
+            };
+            let CallFunc::Regular(reg) = &call.func else {
+                continue;
+            };
+            let (fn_id, generics) = match &reg.kind {
+                CallKind::Fun(FunId::Regular { id }) => {
+                    (*id, serde_json::Value::clone(&reg.generics))
+                }
+                CallKind::Trait(payload) => {
+                    match crate::front::clause_spec::trait_impl_method(payload, llbc) {
+                        Some((id, g)) => (id, g),
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let Some(callee) = llbc.fn_by_id(fn_id) else {
+                continue;
+            };
+            let path = callee.item_meta.name_path();
+            if !is_arc_deref(&path) {
+                continue;
+            }
+            let callee = if crate::front::clause_spec::decl_has_unstructured_body(callee) {
+                callee
+            } else {
+                match llbc.fun_decls_named(&path).find(|cand| {
+                    cand.item_meta.is_local
+                        && crate::front::clause_spec::decl_has_unstructured_body(cand)
+                }) {
+                    Some(body_fd) => body_fd,
+                    None => continue,
+                }
+            };
+            let Some(trait_refs) =
+                crate::front::clause_spec::concrete_trait_refs_or_empty(&generics, llbc)
+            else {
+                continue;
+            };
+            let Some((types, const_generics)) =
+                crate::front::clause_spec::concrete_type_args(&generics, llbc)
+            else {
+                continue;
+            };
+            let leaf = path.rsplit("::").next().unwrap_or("fn").to_string();
+            let leaf = crate::front::clause_spec::spec_leaf(&leaf, callee.def_id, &generics, llbc);
+            out.push(crate::front::clause_spec::SpecRequest {
+                fn_id: callee.def_id,
+                leaf,
+                trait_refs,
+                types,
+                const_generics,
+            });
+        }
+        out
+    }
+    fn skip_lower(path: &str) -> bool {
+        // Production registers `deref__spec_ClassDictStrategy_Global_*`
+        // (`description.py` `FunctionDesc.cachedgraph`); the generic
+        // `Arc::inner` / `NonNull::as_ref` bodies stay out of this
+        // closure.
+        if is_arc_deref(path) {
+            return true;
+        }
+        path.is_empty()
+            || path.contains("__cast_instance_intrinsic")
+            || path.starts_with("core::")
+            || path.starts_with("std::")
+            || path.starts_with("alloc::")
+    }
+    fn follow_callee(path: &str) -> bool {
+        [
+            "baseobjspace",
+            "classdict",
+            "cache::",
+            "getorbuild",
+            "fromcache",
+            "object_space",
+            "strategy_ref",
+            "SpaceCache",
+        ]
+        .iter()
+        .any(|needle| path.contains(needle))
+    }
+    fn strip_instantiation(path: &str) -> String {
+        let mut segs: Vec<&str> = path.split("::").collect();
+        if let Some(leaf) = segs.last_mut()
+            && let Some(idx) = leaf.find("::<")
+        {
+            *leaf = &leaf[..idx];
+        }
+        segs.join("::")
+    }
+    fn path_is_memo(
+        path: &str,
+        memo_paths: &[String],
+        interpreter: &majit_charon_reader::Llbc,
+        rlib: &majit_charon_reader::Llbc,
+        fun_decl_id: Option<u64>,
+    ) -> bool {
+        // Harvested memo paths are already crate-stripped
+        // (`llbc_hints`). `strip_crate_prefix` of `cache::<Impl>::getorbuild`
+        // would peel `cache` and leave `<Impl>::getorbuild`, which then
+        // matches every inherent `getorbuild`. Compare the instantiated
+        // path and one crate-prefix peel against the harvested key, and
+        // the owner-qualified `{owner}::{leaf}` harvest spelling.
+        let path_g = strip_instantiation(path);
+        let path_stripped = strip_instantiation(&crate::front::mir::strip_crate_prefix(path));
+        if memo_paths.iter().any(|memo| {
+            let memo_g = strip_instantiation(memo);
+            path_g == memo_g || path_stripped == memo_g
+        }) {
+            return true;
+        }
+        if let Some((owner, leaf)) = impl_owner_for(interpreter, rlib, path, fun_decl_id) {
+            let owner_key = format!("{owner}::{leaf}");
+            return memo_paths
+                .iter()
+                .any(|memo| strip_instantiation(memo) == owner_key);
+        }
+        false
+    }
+    fn impl_owner_for(
+        interpreter: &majit_charon_reader::Llbc,
+        rlib: &majit_charon_reader::Llbc,
+        path: &str,
+        fun_decl_id: Option<u64>,
+    ) -> Option<(String, String)> {
+        if let Some(id) = fun_decl_id {
+            for artefact in [interpreter, rlib] {
+                if let Some(fd) = artefact.fn_by_id(id) {
+                    if let Some(pair) = super::impl_method_owner_for_fundecl(artefact, fd) {
+                        return Some(pair);
+                    }
+                }
+            }
+        }
+        for artefact in [interpreter, rlib] {
+            if let Some(fd) = crate::front::llbc_hints::fun_decl_for_name(artefact, path) {
+                if let Some(pair) = super::impl_method_owner_for_fundecl(artefact, fd) {
+                    return Some(pair);
+                }
+            }
+        }
+        None
+    }
+    fn memo_host_graph(
+        name: &str,
+        interpreter: &majit_charon_reader::Llbc,
+        rlib: &majit_charon_reader::Llbc,
+    ) -> FunctionGraph {
+        // `description.py` `FunctionDesc.signature` is the code object's
+        // formals; `MemoDesc.pycall` / `specialize.py` `memo` never flow
+        // the original body. Stamp startblock inputargs from the FunDecl
+        // harvest resolves, not `FunctionGraph::new`'s empty block.
+        let n_args = [rlib, interpreter]
+            .into_iter()
+            .find_map(|artefact| {
+                crate::front::llbc_hints::fun_decl_for_name(artefact, name)
+                    .map(|fd| fd.signature.inputs.len())
+            })
+            .unwrap_or(0);
+        let mut stub = FunctionGraph::new(name.rsplit("::").next().unwrap_or(name).to_string());
+        stub.source_identity = Some(name.to_string());
+        stub.hints.push("specialize:memo".into());
+        stub.block_mut(stub.startblock).inputargs = (0..n_args)
+            .map(|_| crate::flowspace::model::Variable::new())
+            .collect();
+        stub
+    }
+    fn insert_graph_aliases(
+        graphs: &mut crate::codewriter::call::GraphStore,
+        path: &str,
+        graph: FunctionGraph,
+        interpreter: &majit_charon_reader::Llbc,
+        rlib: &majit_charon_reader::Llbc,
+        fun_decl_id: Option<u64>,
+    ) {
+        graphs.insert(CallPath::from_segments(path.split("::")), graph.clone());
+        for prefix in ["pyre_interpreter::", "majit_rlib::", "pyre_object::"] {
+            if let Some(stripped) = path.strip_prefix(prefix) {
+                graphs.insert(CallPath::from_segments(stripped.split("::")), graph.clone());
+            } else if !path.starts_with("core::") && !path.starts_with("std::") {
+                let mut segs = vec![prefix.trim_end_matches("::").to_string()];
+                segs.extend(path.split("::").map(str::to_string));
+                graphs.insert(CallPath::from_segments(segs), graph.clone());
+            }
+        }
+        // Production keys inherent methods as `[owner, leaf]`
+        // (`CallPath::for_impl_method`). Charon's `<Impl>` token collides
+        // every inherent impl in a module (`InternalSpaceCache::getorbuild`
+        // vs `SpaceCache::getorbuild` vs `Cache::getorbuild`).
+        if let Some((owner, leaf)) = impl_owner_for(interpreter, rlib, path, fun_decl_id) {
+            let key = CallPath::for_impl_method(&owner, &leaf);
+            let incoming_memo = graph.hints.iter().any(|hint| hint == "specialize:memo");
+            let keep_existing_memo = graphs.get(&key).is_some_and(|existing| {
+                existing.hints.iter().any(|hint| hint == "specialize:memo") && !incoming_memo
+            });
+            if !keep_existing_memo {
+                graphs.insert(key, graph.clone());
+            }
+        }
+        // Thin `Arc<T>` annotates as `ArcInner` (`tyref_class_root`
+        // peels the handle). `getattr(v1, "deref")` reads that
+        // classdef; seed the spec copy onto it
+        // (`seed_struct_root_method_members`).
+        let leaf = crate::front::clause_spec::unspecialized_leaf(path_leaf(path));
+        if leaf == "deref" {
+            graphs.insert(CallPath::for_impl_method("ArcInner", leaf), graph.clone());
+            graphs.insert(
+                CallPath::for_impl_method("alloc::sync::ArcInner", leaf),
+                graph.clone(),
+            );
+            graphs.insert(
+                CallPath::for_impl_method("sync::ArcInner", leaf),
+                graph.clone(),
+            );
+        }
+    }
+
+    let mut graphs = crate::codewriter::call::GraphStore::default();
+    // Production `FunctionDesc.cachedgraph` names
+    // `deref__spec_ClassDictStrategy_Global_*`. Isolated
+    // `lower_function_with_static_addrs` passes `spec: None`;
+    // `CrateLowering::lower_spec` is the copy whose substituted body
+    // FieldReads `ArcInner.data`.
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let function_filter: std::collections::HashSet<String> =
+        ["class_dict_strategy_ref", "class_dict_strategy_from_space"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    let state = super::CrateLoweringState::new(
+        llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped.clone(),
+        &gc,
+        &std::collections::HashSet::new(),
+        None,
+        Some(&function_filter),
+        crate::codewriter::call::StructLayoutTable::default(),
+    );
+    let jitdriver_receiver_roots =
+        crate::codewriter::jtransform::default_jitdriver_receiver_roots();
+    let lowering = super::CrateLowering::new(llbc, static_addrs, &jitdriver_receiver_roots, &state);
+    let mut spec_reqs = Vec::new();
+    for name in [
+        "pyre_interpreter::objspace::std::classdict::class_dict_strategy_ref",
+        "pyre_interpreter::objspace::std::classdict::class_dict_strategy_from_space",
+    ] {
+        if let Some(fd) = crate::front::llbc_hints::fun_decl_for_name(llbc, name) {
+            spec_reqs.extend(spec_requests_for_arc_deref(llbc, fd));
+        }
+    }
+    assert!(
+        !spec_reqs.is_empty(),
+        "class_dict_strategy_ref must Call <Arc<T> as Deref>::deref; callees: {:?}",
+        call_targets(&graph)
+    );
+    let mut spec_fns = Vec::new();
+    for req in spec_reqs {
+        if let Some(func) = lowering.lower_spec(req) {
+            spec_fns.push(func);
+        }
+        while let Some(nested) = lowering.pop_spec() {
+            if let Some(func) = lowering.lower_spec(nested) {
+                spec_fns.push(func);
+            }
+        }
+    }
+    assert!(
+        spec_fns
+            .iter()
+            .any(|func| { crate::front::clause_spec::unspecialized_leaf(&func.name) == "deref" }),
+        "CrateLowering::lower_spec must produce deref__spec_ClassDictStrategy_*; \
+         names={:?}; skipped={:?}",
+        spec_fns.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        skipped.borrow()
+    );
+    for func in &spec_fns {
+        let path = if !func.harvest_segments.is_empty() {
+            func.harvest_segments.join("::")
+        } else if !func.call_segments.is_empty() {
+            func.call_segments.join("::")
+        } else {
+            func.name.clone()
+        };
+        insert_graph_aliases(
+            &mut graphs,
+            &path,
+            func.graph().clone(),
+            llbc,
+            rlib,
+            func.fun_decl_id,
+        );
+        if path.rsplit("::").next() != Some(func.name.as_str()) {
+            insert_graph_aliases(
+                &mut graphs,
+                &func.name,
+                func.graph().clone(),
+                llbc,
+                rlib,
+                func.fun_decl_id,
+            );
+        }
+    }
+    for (name, id) in call_targets(&graph) {
+        if !is_arc_deref(&name) {
+            continue;
+        }
+        let Some(func) = spec_fns
+            .iter()
+            .find(|func| crate::front::clause_spec::unspecialized_leaf(&func.name) == "deref")
+        else {
+            continue;
+        };
+        insert_graph_aliases(&mut graphs, &name, func.graph().clone(), llbc, rlib, id);
+    }
+    let mut pending: Vec<(String, Option<u64>)> = call_targets(&graph);
+    pending.extend(memo_paths.iter().cloned().map(|path| (path, None)));
+    for artefact in [llbc, rlib] {
+        for fd in artefact.iter_local_fns() {
+            let path = fd.item_meta.name_path();
+            let leaf = path.rsplit("::").next().unwrap_or("");
+            if !matches!(
+                leaf,
+                "getorbuild"
+                    | "fromcache"
+                    | "strategy_ref"
+                    | "object_space"
+                    | "class_dict_strategy_from_space"
+                    | "class_dict_strategy_ref"
+            ) {
+                continue;
+            }
+            if leaf != "getorbuild" && !follow_callee(&path) {
+                continue;
+            }
+            pending.push((path.to_string(), Some(fd.def_id)));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some((name, fun_decl_id)) = pending.pop() {
+        let seen_key = fun_decl_id
+            .map(|id| format!("id:{id}:{name}"))
+            .unwrap_or_else(|| name.clone());
+        if !seen.insert(seen_key) || skip_lower(&name) {
+            continue;
+        }
+        let Some(mut callee) = try_lower(llbc, rlib, &name, fun_decl_id, static_addrs) else {
+            if path_is_memo(&name, &memo_paths, llbc, rlib, fun_decl_id) {
+                let key = CallPath::from_segments(name.split("::"));
+                if graphs.get(&key).is_none() {
+                    let stub = memo_host_graph(&name, llbc, rlib);
+                    insert_graph_aliases(&mut graphs, &name, stub, llbc, rlib, fun_decl_id);
+                }
+            }
+            continue;
+        };
+        if path_is_memo(&name, &memo_paths, llbc, rlib, fun_decl_id)
+            || callee.hints.iter().any(|hint| hint == "specialize:memo")
+            || callee
+                .source_identity
+                .as_deref()
+                .is_some_and(|id| path_is_memo(id, &memo_paths, llbc, rlib, fun_decl_id))
+        {
+            if !callee.hints.iter().any(|hint| hint == "specialize:memo") {
+                callee.hints.push("specialize:memo".into());
+            }
+        }
+        pending.extend(
+            call_targets(&callee)
+                .into_iter()
+                .filter(|(path, _)| follow_callee(path)),
+        );
+        insert_graph_aliases(&mut graphs, &name, callee, llbc, rlib, fun_decl_id);
+    }
+    for path in &memo_paths {
+        let key = CallPath::from_segments(path.split("::"));
+        if graphs.get(&key).is_some() {
+            continue;
+        }
+        let stub = memo_host_graph(path, llbc, rlib);
+        insert_graph_aliases(&mut graphs, path, stub, llbc, rlib, None);
+    }
+
+    let is_rlib_cache_getorbuild = |key: &str| {
+        key.contains("cache::<Impl>::getorbuild") || key.contains("cache::Cache::getorbuild")
+    };
+    let wrongly_memo: Vec<String> = graphs
+        .iter_declared()
+        .into_iter()
+        .filter(|(path, g)| {
+            g.hints.iter().any(|hint| hint == "specialize:memo")
+                && path.segments.iter().any(|seg| seg.contains("getorbuild"))
+                && !is_rlib_cache_getorbuild(&path.canonical_key())
+        })
+        .map(|(path, _)| path.canonical_key())
+        .collect();
+    assert!(
+        wrongly_memo.is_empty(),
+        "only Cache::getorbuild is specialize:memo, got {wrongly_memo:?}; memo paths {memo_paths:?}"
+    );
+    assert!(
+        graphs.iter_declared().into_iter().any(|(path, g)| {
+            is_rlib_cache_getorbuild(&path.canonical_key())
+                && g.hints.iter().any(|hint| hint == "specialize:memo")
+        }),
+        "Cache::getorbuild must carry specialize:memo; memo paths {memo_paths:?}"
+    );
+    assert!(
+        graphs.iter_declared().into_iter().any(|(path, _)| {
+            let key = path.canonical_key();
+            let leaf = path.segments.last().map(String::as_str).unwrap_or("");
+            let unspecialized = crate::front::clause_spec::unspecialized_leaf(leaf);
+            unspecialized == "deref"
+                && (is_arc_deref(&key)
+                    || leaf.contains("ClassDictStrategy")
+                    || path
+                        .segments
+                        .iter()
+                        .any(|seg| seg.contains("ArcInner") || seg.contains("Arc")))
+        }),
+        "Arc Deref::deref spec copy must be in the closure so getattr(ArcInner, deref) \
+         resolves to that graph; keys: {:?}",
+        graphs
+            .iter_declared()
+            .into_iter()
+            .map(|(path, _)| path.canonical_key())
+            .collect::<Vec<_>>()
+    );
+
+    let _lock = specialize_test_lock();
+    let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+    let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+    let field_ctx = crate::front::mir::LowerContext::new(llbc);
+    // Production `CrateLoweringState::new` (no function filter) walks
+    // `ObjSpace.fromcache` and `register_ref_enum_instantiation_rows`
+    // of that crate's instantiations. `LowerContext::new` does not;
+    // leftover MixLevel of `InternalSpaceCache.getorbuild` getattr's
+    // the memo `getorbuild` Result dest.
+    let mut struct_fields = field_ctx.struct_field_registry();
+    let tombstones = super::tombstoned_leaves_of(llbc);
+    let ref_enum_insts = super::collect_ref_enum_instantiations(llbc, &gc, None, None, tombstones);
+    let mut struct_ids = std::collections::HashMap::new();
+    super::register_ref_enum_instantiation_rows(
+        llbc,
+        &ref_enum_insts,
+        field_ctx.enum_variant_by_discriminant(),
+        &mut struct_fields,
+        &mut struct_ids,
+        &gc,
+        super::lltype::llbc_exception_class_hints(llbc),
+        tombstones,
+    );
+    let struct_fields = std::rc::Rc::new(struct_fields);
+    ann.bookkeeper.set_struct_fields(struct_fields.clone());
+    ann.bookkeeper
+        .set_freeze_classes(crate::front::mir::harvest_freeze_classes_from_llbcs(&[
+            llbc, rlib,
+        ]));
+    let enum_map = std::rc::Rc::new(field_ctx.enum_variant_by_discriminant().clone());
+    ann.bookkeeper
+        .set_enum_variant_by_discriminant(enum_map.clone());
+    registry.set_struct_fields(struct_fields);
+    registry.set_enum_variant_by_discriminant(enum_map);
+    registry.set_memo_host_call(
+        graphs
+            .iter_declared()
+            .into_iter()
+            .filter(|(_, graph)| graph.hints.iter().any(|hint| hint == "specialize:memo"))
+            .map(|(path, _)| {
+                crate::translator::rtyper::call_registry::FunctionPathKey::from_segments(
+                    path.segments.clone(),
+                )
+            })
+            .collect(),
+        Some(memo_host_call.clone()),
+    );
+    // Live `fromcache` / `base` / `holder` pointers (`FrozenDesc` `getattr`).
+    ann.bookkeeper
+        .note_prebuilt_ptr_field(SPACE, "fromcache", CACHE);
+    ann.bookkeeper.note_prebuilt_ptr_field(CACHE, "base", CACHE);
+    ann.bookkeeper
+        .note_prebuilt_ptr_field(INSTANCE, "holder", HOLDER);
+    ann.bookkeeper
+        .note_prebuilt_ptr_field(HEADER, "holder", HOLDER);
+    populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+        .expect("populate CallRegistry");
+    let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
+    let DualGateOutcome::Match {
+        const_results,
+        real_value_to_var,
+        ..
+    } = outcome
+    else {
+        let DualGateOutcome::Skip(reason) = outcome else {
+            unreachable!("dual-gate Match or Skip");
+        };
+        panic!(
+            "class_dict_strategy_ref dual-gate Skip ({reason}); memo paths: {memo_paths:?}; \
+             callees: {:?}",
+            call_targets(&graph),
+        );
+    };
+    apply_rtyper_const_results(&mut graph, &const_results, Some(&graphs), Some(&registry));
+
+    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+    // `rpbc.py` `FunctionReprBase.call` keeps a non-memo wrapper Call
+    // (`rtyper_const_replaces_call`). The memo fold is `hop.s_result`
+    // constant; `rclass.py` `InstanceRepr.convert_const_exact` of that
+    // live addr is ConstRefAddr. Overlay the memo Call dest when this
+    // graph names `Cache.getorbuild`; otherwise the constant lives on
+    // the caller's annotated dest / interned descs.
+    fn const_live_addr(cv: &ConstValue) -> Option<i64> {
+        match cv {
+            ConstValue::HostObject(h) => h.live_ref_addr(),
+            ConstValue::LLPtr(p) => match p._obj0_value() {
+                Ok(Some(crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(n))) => {
+                    Some(n)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let mut folded: Vec<i64> = Vec::new();
+    if ops().any(|op| {
+        matches!(&op.kind, OpKind::ConstRefAddr(value) if *value == HOLDER || *value == INSTANCE || *value == HEADER)
+    }) {
+        folded.extend([HOLDER, INSTANCE, HEADER]);
+    }
+    for c in const_results.values() {
+        if let Some(addr) = const_live_addr(&c.value) {
+            folded.push(addr);
+        }
+    }
+    for typed in real_value_to_var.values() {
+        let ann = typed.annotation.borrow();
+        let Some(s) = ann.as_ref() else {
+            continue;
+        };
+        if !s.is_constant() {
+            continue;
+        }
+        if let Some(addr) = s.const_().and_then(const_live_addr) {
+            folded.push(addr);
+        }
+    }
+    folded.extend(ann.bookkeeper.interned_prebuilt_live_addrs());
+    assert!(
+        folded
+            .iter()
+            .any(|addr| *addr == HOLDER || *addr == INSTANCE || *addr == HEADER),
+        "specialize:memo must intern ConstRefAddr of the PREBUILT instance or holder; \
+         folded={folded:?}; interned={:?}; ops: {:?}",
+        ann.bookkeeper.interned_prebuilt_live_addrs(),
+        ops().map(|op| format!("{:?}", op.kind)).collect::<Vec<_>>()
+    );
+    let residual: Vec<Vec<String>> = ops()
         .filter_map(|op| match &op.kind {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } if segments.iter().any(|s| s == "get_or_init") => Some(segments.clone()),
+            } if segments.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "getorbuild" | "fromcache" | "get_or_init" | "LOCK"
+                ) || s.contains("getorbuild")
+                    || s.contains("OnceLock")
+            }) =>
+            {
+                Some(segments.clone())
+            }
             _ => None,
         })
         .collect();
     assert!(
         residual.is_empty(),
-        "get_or_init survived lowering: {residual:?}"
+        "getorbuild/fromcache/LOCK survived lowering: {residual:?}"
     );
     assert!(
-        graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| matches!(&op.kind, OpKind::ConstRefAddr(value) if *value == addr)),
-        "refs row must fold to ConstRefAddr"
-    );
-    assert!(
-        !graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| matches!(&op.kind,
-                OpKind::Call { result_ty: ValueType::Ref(Some(owner)), .. }
-                    if owner.contains("OnceLock"))),
+        !ops().any(|op| matches!(&op.kind,
+            OpKind::Call { result_ty: ValueType::Ref(Some(owner)), .. }
+                if owner.contains("OnceLock"))),
         "OnceLock cell is not a class instance"
     );
 }
@@ -50197,22 +50997,34 @@ fn desugar_mix_result_question_mark_lowers_to_result_switch() {
         residual_from_residual, 0,
         "desugar_mix: residual from_residual after Result `?` lowering"
     );
-    let result_disc = graph
+    let result_switch = graph
         .blocks
         .iter()
-        .flat_map(|block| &block.operations)
-        .filter(|op| {
-            matches!(
+        .find(|block| {
+            block.operations.iter().any(|op| matches!(
                 &op.kind,
                 OpKind::FieldRead { field, .. }
                     if field.name == "__discriminant"
                         && field.owner_root.as_deref().is_some_and(|owner| owner.contains("Result"))
-            )
+            ))
         })
-        .count();
+        .expect("desugar_mix: expected a Result discriminant switch");
     assert!(
-        result_disc >= 1,
-        "desugar_mix: expected a Result discriminant switch"
+        matches!(
+            &result_switch.exitswitch,
+            Some(crate::model::ExitSwitch::Value(_))
+        ),
+        "desugar_mix: Result discriminant must close the switch block"
+    );
+    let mut arm_targets: Vec<_> = result_switch.exits.iter().map(|link| link.target).collect();
+    arm_targets.sort_unstable_by_key(|target| target.0);
+    arm_targets.dedup();
+    // Charon's match targets remain distinct flow blocks. This is the
+    // frontend counterpart of RPython `RPythonAnnotator.flowin`: a blocked
+    // operation stops its arm instead of continuing into another arm's ops.
+    assert!(
+        arm_targets.len() >= 2 && arm_targets.iter().all(|target| *target != result_switch.id),
+        "desugar_mix: Result arms must be separate successor blocks; switch={result_switch:#?}"
     );
 }
 
@@ -51493,6 +52305,150 @@ fn copy_struct_slice_get_field_is_bounds_and_interior_read() {
                 if field.name == "__discriminant" || field.name == "__pos_0"
         )),
         "fused get must not materialise a tagged Option; ops={ops:?}"
+    );
+}
+
+/// `Vec<*mut T>::get(i).copied()` after deref is slice `get` then
+/// `Option::copied`. The copied dest is `Option<*mut T>`; Some.0 is the
+/// pointer word. A `*mut T` item must not be classified as a borrow of `T`.
+#[test]
+fn raw_ptr_vec_get_copied_lowers_the_item_word() {
+    let usize_ty = interior_usize();
+    let node_ty = interior_adt(0);
+    let ptr_ty = interior_raw_mut(node_ty);
+    let vec_ty = interior_vec_of(&ptr_ty);
+    let vec_ref = interior_shared(vec_ty);
+    let slice_ty = copy_pair_slice_ty(&ptr_ty);
+    let opt_ref_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "generics": {
+                "regions": [],
+                "types": [copy_pair_ref(&ptr_ty)],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ptr_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "generics": {
+                "regions": [],
+                "types": [ptr_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let slice_place = interior_place(3, &slice_ty);
+    let opt_ref_place = interior_place(4, &opt_ref_ty);
+    let opt_ptr_place = interior_place(5, &opt_ptr_ty);
+    let ret_place = interior_place(0, &ptr_ty);
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [opt_ptr_place.clone(), {"Field": [1, 0]}]},
+        "ty": ptr_ty
+    });
+    let caller = interior_caller(
+        "raw_ptr_vec_get_copied",
+        2,
+        vec![vec_ref.clone(), usize_ty.clone()],
+        ptr_ty.clone(),
+        vec![
+            interior_local(0, None, &ptr_ty),
+            interior_local(1, Some("vec"), &vec_ref),
+            interior_local(2, Some("index"), &usize_ty),
+            interior_local(3, Some("slice"), &slice_ty),
+            interior_local(4, Some("opt_ref"), &opt_ref_ty),
+            interior_local(5, Some("opt_ptr"), &opt_ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &vec_ref))],
+                    slice_place,
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                slice_get_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(3, &slice_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    opt_ref_place,
+                    4,
+                    3,
+                    &ptr_ty,
+                    &usize_ty,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    3,
+                    vec![interior_copy(interior_place(4, &opt_ref_ty))],
+                    opt_ptr_place,
+                    6,
+                    5,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(ret_place, interior_use(payload_field))],
+                interior_return(),
+            ),
+        ],
+    );
+    let deref = interior_opaque(
+        1,
+        &["alloc", "vec", "<Impl>", "deref"],
+        vec![vec_ref],
+        slice_ty.clone(),
+    );
+    let get = interior_opaque(
+        2,
+        &["core", "slice", "<Impl>", "get"],
+        vec![slice_ty, usize_ty],
+        opt_ref_ty.clone(),
+    );
+    let copied = interior_opaque(
+        3,
+        &["core", "option", "<Impl>", "copied"],
+        vec![opt_ref_ty],
+        opt_ptr_ty,
+    );
+    let node = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "Node"], true),
+        "kind": {"Struct": []}
+    });
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![node, interior_vec_decl(), option_enum(2)],
+        vec![caller, deref, get, copied],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "raw_ptr_vec_get_copied")
+        .unwrap_or_else(|err| panic!("Vec<*mut T>::get(i).copied() must lower: {err:?}"));
+    let ops = graph_ops(&graph);
+    let dump = format!("{ops:?}");
+    assert!(
+        !dump.contains("read as one value"),
+        "raw-ptr get().copied() must not read the Option as one value; ops={ops:?}"
+    );
+    let leaves = call_leafs(&ops);
+    assert!(
+        !leaves
+            .iter()
+            .any(|leaf| *leaf == "get" || *leaf == "copied"),
+        "get().copied() must not residualize; ops={ops:?}"
     );
 }
 
@@ -75549,5 +76505,77 @@ fn opaque_fnptr_call_still_erases_classed_argument() {
             .any(|op| op.result.as_ref() == Some(arg) && gcarray_item_is_base_ptr(&op.kind)),
         "the opaque call still consumes OBJECTPTR: {}",
         graph.dump()
+    );
+}
+
+/// `Arg::<T>::get(self, arg: OpArg) -> T` (`instruction.rs`). Identified
+/// by the `get` leaf plus `inputs[1]` being `oparg::OpArg` — the same
+/// structural test as `oparg_arg_get_alias`. `try_get` shares those
+/// inputs and is not this method.
+#[test]
+fn fun_decl_is_oparg_arg_get_matches_arg_get_not_try_get() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let gets: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| super::fun_decl_is_oparg_arg_get(&llbc, fd))
+        .map(|fd| fd.item_meta.name_path_str())
+        .collect();
+    assert!(
+        gets.iter()
+            .any(|p| p.contains("bytecode::instruction") && p.ends_with("::get")),
+        "Arg::get FunDecl is identified; got {gets:?}"
+    );
+    assert!(
+        gets.iter().all(|p| p.rsplit("::").next() == Some("get")),
+        "try_get is not Arg::get; got {gets:?}"
+    );
+}
+
+/// Lowered `Arg::get` has no residual `try_get` / `unwrap` Call: the
+/// body is the identity of the operand, matching `oparg_arg_get_alias`.
+#[test]
+fn oparg_arg_get_lowers_without_try_get_unwrap() {
+    use crate::model::{CallTarget, OpKind};
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| super::fun_decl_is_oparg_arg_get(&llbc, fd))
+        .expect("Arg::get FunDecl");
+    let ctx = crate::front::mir::LowerContext::new(llbc);
+    let graph = crate::front::mir::lower_fun_decl_with_static_addrs(
+        &ctx,
+        fd,
+        crate::HostStaticAddrs::default(),
+    )
+    .expect("lower Arg::get identity");
+    let residual: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if matches!(
+                segments.last().map(String::as_str),
+                Some("try_get" | "unwrap" | "try_from" | "map_err")
+            ) =>
+            {
+                Some(segments.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residual.is_empty(),
+        "Arg::get identity must not residualize try_get/unwrap: {residual:?}"
     );
 }

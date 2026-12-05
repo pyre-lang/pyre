@@ -48,6 +48,9 @@ pub const MAX_STR_DIGITS_THRESHOLD: i32 = 640;
 /// atomic.  The atomic is the free-threaded stand-in for assigning the
 /// field (`set_int_max_str_digits` writes `state.w_int_max_str_digits`).
 pub struct SysState {
+    /// State.__init__ `self.space`.
+    #[expect(dead_code, reason = "State.__init__ self.space")]
+    space: crate::baseobjspace::SpaceHandle,
     int_max_str_digits: AtomicI32,
     lazy_imports_mode: AtomicI32,
     lazy_imports_filter: AtomicUsize,
@@ -56,8 +59,9 @@ pub struct SysState {
 }
 
 impl SysState {
-    pub const fn new() -> Self {
+    pub const fn new(space: crate::baseobjspace::SpaceHandle) -> Self {
         Self {
+            space,
             int_max_str_digits: AtomicI32::new(DEFAULT_MAX_STR_DIGITS),
             lazy_imports_mode: AtomicI32::new(0),
             lazy_imports_filter: AtomicUsize::new(0),
@@ -83,7 +87,7 @@ fn walk_atomic_ptr(slot: &AtomicUsize, forward: &mut dyn FnMut(&mut PyObjectRef)
 
 impl Default for SysState {
     fn default() -> Self {
-        Self::new()
+        Self::new(crate::baseobjspace::SpaceHandle::ProcessWide)
     }
 }
 

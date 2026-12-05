@@ -3348,6 +3348,40 @@ impl InstanceRepr {
         self: &Arc<Self>,
         host_obj: &HostObject,
     ) -> Result<Constant, TyperError> {
+        // Live refs-registered immortal (`bookkeeper.py
+        // Bookkeeper.immutablevalue`). RPython `convert_const_exact`
+        // returns `create_instance()` whose type is `self.lowleveltype`
+        // (the instance struct ptr). Skip the translation-time malloc
+        // copy and emit an `_ptr` `IntCast` of the live address with
+        // that same type (`lltype.py` `_ptr._cast_to` of an `int` obj
+        // rebuilds `_ptr(PTRTYPE, n, solid=True)`). A GCREF-typed
+        // IntCast here makes `rtype_getattr` of a constant payload
+        // (`hop.r_result` is this InstanceRepr) fail the rtyper.py
+        // type-consistency check. `Ptr(GcStruct)` is still `'ref'`
+        // (`history.py getkind`), so `opkind_from_rtyper_constant`
+        // folds the IntCast to `ConstRefAddr`.
+        if let Some(addr) = host_obj.live_ref_addr() {
+            if let Some(cached) = self.iprebuiltinstances.borrow().get(host_obj).cloned() {
+                return Ok(Constant::with_concretetype(
+                    ConstValue::LLPtr(Box::new(cached)),
+                    self.lowleveltype.clone(),
+                ));
+            }
+            Repr::setup(self.as_ref() as &dyn Repr)?;
+            let LowLevelType::Ptr(ptr_t) = self.lowleveltype.clone() else {
+                return Err(TyperError::message(
+                    "InstanceRepr.convert_const_exact: live_addr repr is not a Ptr",
+                ));
+            };
+            let p = _ptr::new_with_solid(*ptr_t, Ok(Some(lltype::_ptr_obj::IntCast(addr))), true);
+            self.iprebuiltinstances
+                .borrow_mut()
+                .insert(host_obj.clone(), p.clone());
+            return Ok(Constant::with_concretetype(
+                ConstValue::LLPtr(Box::new(p)),
+                self.lowleveltype.clone(),
+            ));
+        }
         // upstream `try: return self.iprebuiltinstances[value]`.
         if let Some(cached) = self.iprebuiltinstances.borrow().get(host_obj).cloned() {
             return Ok(Constant::with_concretetype(
@@ -4446,28 +4480,30 @@ impl Repr for InstanceRepr {
                 .to_string()
         };
 
+        // Ptr bound method on a pointer-carrying instance: the
+        // annotator answers `getattr(p, "is_null")` / `"deref"` with a
+        // `SomeBuiltinMethod` the way `SomePtr.getattr` would
+        // (unaryop.rs `ptr_method_is_null` / `ptr_method_as_ref`;
+        // receivers that upstream keeps as `SomePtr` are carried as
+        // `SomeInstance` by pyre's pointer erasure). Mirror
+        // `PtrRepr.rtype_getattr`'s ADT-method pass-through (rptr.py
+        // `if isinstance(hop.s_result, SomeLLADTMeth): return
+        // hop.inputarg(hop.r_result, arg=0)`): the bound method is
+        // represented as its receiver (`BuiltinMethodRepr.lowleveltype
+        // == self_repr.lowleveltype`, rbuiltin.py). `inputargs(self)`
+        // would `convert_const` the live-addr constant while
+        // `hop.r_result` is already the instance struct ptr; the
+        // producing op rtyped the receiver, so forward that value.
+        // `BuiltinMethodRepr.rtype_simple_call` then dispatches
+        // through `rtype_method`.
+        if matches!(s_result_clone.as_ref(), Some(SomeValue::BuiltinMethod(_))) {
+            return Ok(Some(hop.args_v.borrow()[0].clone()));
+        }
+
         // upstream: `vinst, vattr = hop.inputargs(self, Void)` (rclass.py).
         let void = LowLevelType::Void;
         let vlist = hop.inputargs(vec![ConvertedTo::Repr(self), ConvertedTo::from(&void)])?;
         let vinst = vlist[0].clone();
-
-        // Ptr bound method on a pointer-carrying instance: the
-        // annotator answers `getattr(p, "is_null")` with a
-        // `SomeBuiltinMethod` the way `SomePtr.getattr` would
-        // (unaryop.rs `ptr_method_is_null`; receivers that upstream
-        // keeps as `SomePtr` are carried as `SomeInstance` by pyre's
-        // pointer erasure). Mirror `PtrRepr.rtype_getattr`'s
-        // ADT-method pass-through (rptr.py `if isinstance(
-        // hop.s_result, SomeLLADTMeth): return hop.inputarg(
-        // hop.r_result, arg=0)`): the bound method is represented as
-        // its receiver (`BuiltinMethodRepr.lowleveltype ==
-        // self_repr.lowleveltype`, rbuiltin.py), so getattr
-        // forwards the receiver value unchanged and
-        // `BuiltinMethodRepr.rtype_simple_call` dispatches the call
-        // back through `rtype_method` below.
-        if matches!(s_result_clone.as_ref(), Some(SomeValue::BuiltinMethod(_))) {
-            return Ok(Some(vinst));
-        }
 
         // upstream rclass.py:843-846:
         //     if attr == '__class__' and hop.r_result.lowleveltype is Void:
@@ -4806,11 +4842,20 @@ impl Repr for InstanceRepr {
             let vlist = hop.inputargs(vec![ConvertedTo::Repr(self)])?;
             return Ok(hop.genop("ptr_iszero", vlist, GenopResult::LLType(LowLevelType::Bool)));
         }
-        // `Option<RawStruct>::as_ref` / `<*mut T>::as_ref` on a
-        // pointer-carrying instance: the receiver is already the
+        // `Option<RawStruct>::as_ref` / `<*mut T>::as_ref` / `Deref::deref`
+        // on a pointer-carrying instance: the receiver is already the
         // nullable pointer word (`ptr_method_as_ref`). Identity.
-        if method_name == "as_ref" || method_name == "as_mut" {
-            return hop.inputarg(self, 0).map(Some);
+        // `inputarg(self)` would `convert_const` the live-addr constant
+        // while `hop.r_result` is already the instance struct ptr;
+        // `rtype_simple_call` already rebound arg0 to the producing
+        // op's rtyped receiver (rbuiltin.py
+        // `BuiltinMethodRepr.rtype_simple_call`).
+        if method_name == "as_ref"
+            || method_name == "as_mut"
+            || method_name == "deref"
+            || method_name == "deref_mut"
+        {
+            return Ok(Some(hop.args_v.borrow()[0].clone()));
         }
         if method_name == "to_exc_object" {
             let is_pyerror = self.classdef.as_ref().is_some_and(|classdef| {
@@ -7625,6 +7670,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn convert_const_exact_live_addr_is_intcast_not_struct() {
+        // `rclass.py InstanceRepr.convert_const_exact` of a live
+        // refs-registered immortal is an `_ptr` IntCast of that address
+        // whose type is `self.lowleveltype` (the instance struct ptr
+        // `create_instance` would return), never a translation-time
+        // malloc copy.
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::flowspace::model::{HostGetAttrError, HostObject, NativeInstanceDict};
+        struct LiveRef {
+            addr: i64,
+        }
+        impl NativeInstanceDict for LiveRef {
+            fn get(&self, _name: &str) -> Result<ConstValue, HostGetAttrError> {
+                Err(HostGetAttrError::Missing)
+            }
+            fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
+                Ok(Vec::new())
+            }
+            fn live_addr(&self) -> Option<i64> {
+                Some(self.addr)
+            }
+        }
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("init exceptiondata");
+        let class = HostObject::new_class("LiveCls", vec![]);
+        let entry = ann.bookkeeper.getdesc(&class).unwrap();
+        let DescEntry::Class(rc) = &entry else {
+            unreachable!()
+        };
+        let cd = crate::annotator::classdesc::ClassDesc::getuniqueclassdef(rc).unwrap();
+        let inst = getinstancerepr(&rtyper, Some(&cd), Flavor::Gc).expect("getinstancerepr");
+        let addr = 0x1234_5678i64;
+        let prebuilt = HostObject::new_native_instance(class, Arc::new(LiveRef { addr }));
+        let value = ConstValue::HostObject(prebuilt.clone());
+        let c1 = (inst.as_ref() as &dyn Repr)
+            .convert_const(&value)
+            .expect("convert_const(live)#1");
+        let c2 = (inst.as_ref() as &dyn Repr)
+            .convert_const(&value)
+            .expect("convert_const(live)#2");
+        assert_eq!(c1.concretetype.as_ref(), Some(inst.lowleveltype()));
+        let (ConstValue::LLPtr(p1), ConstValue::LLPtr(p2)) = (&c1.value, &c2.value) else {
+            panic!(
+                "convert_const must produce LLPtr, got {:?} / {:?}",
+                c1.value, c2.value
+            );
+        };
+        assert_eq!(
+            p1._obj0_value().expect("obj0"),
+            Some(lltype::_ptr_obj::IntCast(addr))
+        );
+        assert_eq!(
+            p1._hashable_identity(),
+            p2._hashable_identity(),
+            "iprebuiltinstances cache must return the same live ptr"
+        );
+        assert!(
+            !matches!(p1._obj0_value(), Ok(Some(lltype::_ptr_obj::Struct(_)))),
+            "live convert_const must not malloc a Struct copy"
+        );
+        assert_eq!(inst.iprebuiltinstances.borrow().len(), 1);
+    }
+
+    #[test]
     fn prebuilt_data_defers_nested_initialization_and_reads_descriptors() {
         use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
@@ -9697,6 +9810,62 @@ pub(crate) mod tests {
             Hlvalue::Constant(constant) => constant.concretetype.clone(),
         };
         assert_eq!(ctype, Some(LowLevelType::Signed));
+    }
+
+    /// `rclass.py` `pairtype(InstanceRepr, InstanceRepr).convert_from_to`
+    /// only `cast_pointer`s along inheritance. A Record V to
+    /// `Result::Ok` is NotImplemented.
+    #[test]
+    fn record_v_converts_to_result_ok_via_cast_pointer() {
+        use crate::front::mir::tests::interior_i64;
+        let (ann, rtyper, _classdef, record_repr, _layout, _registry) = record_repr_fixture(
+            "fixture::MemoRecordV",
+            vec![("value", interior_i64())],
+            vec![],
+            Flavor::Gc,
+        );
+        let ok_host = ann
+            .bookkeeper
+            .intern_class_by_qualname("result::Result::Ok");
+        let ok_cd = ann
+            .bookkeeper
+            .getuniqueclassdef(&ok_host)
+            .expect("Result::Ok classdef");
+        let ok_repr = getinstancerepr(&rtyper, Some(&ok_cd), Flavor::Gc).expect("Result::Ok repr");
+        let v = Variable::new();
+        v.set_concretetype(Some(record_repr.lowleveltype().clone()));
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        let err = llops
+            .convertvar(Hlvalue::Variable(v), record_repr.as_ref(), ok_repr.as_ref())
+            .expect_err("RecordRepr V to Result::Ok is NotImplemented");
+        assert!(
+            err.to_string().contains("don't know how to convert from"),
+            "got {err}"
+        );
+        assert!(
+            llops
+                .ops
+                .last()
+                .is_none_or(|op| op.opname.as_str() != "cast_pointer"),
+            "Record V to Result::Ok must not emit cast_pointer"
+        );
+
+        let other = ClassDef::new_standalone("fixture::Unrelated", None);
+        let other_repr = getinstancerepr(&rtyper, Some(&other), Flavor::Gc).expect("unrelated");
+        let v2 = Variable::new();
+        v2.set_concretetype(Some(record_repr.lowleveltype().clone()));
+        let mut llops2 = LowLevelOpList::new(rtyper, None);
+        let err = llops2
+            .convertvar(
+                Hlvalue::Variable(v2),
+                record_repr.as_ref(),
+                other_repr.as_ref(),
+            )
+            .expect_err("unrelated InstanceRepr has no Record conversion");
+        assert!(
+            err.to_string().contains("don't know how to convert from"),
+            "got {err}"
+        );
     }
 
     #[test]

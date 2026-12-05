@@ -714,8 +714,13 @@ pub(crate) fn autoflusher_add(w_iobase: PyObjectRef) -> PyObjectRef {
     pyre_object::gc_roots::shadow_stack_get(target_root)
 }
 
+/// `moduledef.py Module.shutdown` — at shutdown, flush all open streams.
+pub fn shutdown(_w_mod: PyObjectRef) {
+    flush_all_streams();
+}
+
 /// `interp_iobase.py AutoFlusher.flush_all`, run from
-/// `moduledef.py:37-40 Module.shutdown` — "at shutdown, flush all open streams.
+/// `moduledef.py Module.shutdown` — "at shutdown, flush all open streams.
 /// Ignore I/O errors."
 pub fn flush_all_streams() {
     loop {

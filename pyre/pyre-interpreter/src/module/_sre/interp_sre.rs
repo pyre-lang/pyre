@@ -6,14 +6,14 @@
 //! typed fields, `pyre_object::interp_sre`).
 
 use crate::{
-    Signature, make_builtin_function, make_builtin_function_passthrough1,
-    make_builtin_function_with_arity, make_builtin_function_with_signature,
-    make_module_builtin_function_with_arity, make_module_builtin_function_with_arity_and_sig,
+    make_builtin_function, make_builtin_function_passthrough1, make_builtin_function_with_arity,
+    make_builtin_function_with_signature, make_module_builtin_function_with_arity,
+    make_module_builtin_function_with_arity_and_sig, Signature,
 };
 use pyre_object::interp_sre::{
-    W_SRE_Match, W_SRE_Pattern, W_SRE_Scanner, W_SRE_Template, is_sre_match, is_sre_pattern,
-    is_sre_scanner, is_sre_template, w_sre_match_get_span, w_sre_match_new, w_sre_pattern_new,
-    w_sre_scanner_new, w_sre_template_new,
+    is_sre_match, is_sre_pattern, is_sre_scanner, is_sre_template, w_sre_match_get_span,
+    w_sre_match_new, w_sre_pattern_new, w_sre_scanner_new, w_sre_template_new, W_SRE_Match,
+    W_SRE_Pattern, W_SRE_Scanner, W_SRE_Template,
 };
 use pyre_object::*;
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
@@ -1669,7 +1669,11 @@ fn make_match(
     // `_last_index` (interp_sre.py); -1 plays None.
     let lastindex = {
         let li = state.marks.last_index();
-        if li >= 0 { li as i64 } else { -1 }
+        if li >= 0 {
+            li as i64
+        } else {
+            -1
+        }
     };
     let spans = flatten_spans(pat, state);
     w_sre_match_new(pat, string, w_buffer, pos, endpos, lastindex, &spans)
@@ -2607,6 +2611,19 @@ impl AppReCache {
         self.w_re.walk(forward);
         self.w_compile_template.walk(forward);
     }
+
+    /// Live `ObjSpace` address intern lists for
+    /// `InstanceSource.all_instance_attributes`.
+    pub fn space_addr(&self) -> i64 {
+        let space = self.space.get();
+        std::ptr::from_ref(&*space) as i64
+    }
+
+    /// `w_re` SpaceAttr slot intern lists for
+    /// `InstanceSource.all_instance_attributes`.
+    pub fn w_re_slot_addr(&self) -> i64 {
+        std::ptr::from_ref(&self.w_re) as i64
+    }
 }
 
 /// `space.fromcache(AppReCache).get_compile_template()`.
@@ -2648,13 +2665,11 @@ fn compile_template_object(
     let w_template = RootedObject::pin(w_template);
     let pat = RootedObject::pin(pat);
     let w_compile = get_compile_template()?;
-    let w_result = match crate::call::call_function_impl_result(
-        w_compile,
-        &[pat.get(), w_template.get()],
-    ) {
-        Ok(w_result) => Ok(w_result),
-        Err(err) => compile_template_retry(pat.get(), w_template.get(), err),
-    }?;
+    let w_result =
+        match crate::call::call_function_impl_result(w_compile, &[pat.get(), w_template.get()]) {
+            Ok(w_result) => Ok(w_result),
+            Err(err) => compile_template_retry(pat.get(), w_template.get(), err),
+        }?;
     require_sre_template(w_result)
 }
 
@@ -3445,7 +3460,8 @@ fn sre_scanner_clinic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::baseobjspace::{ObjSpace, RetainedSpaceCache, SpaceCacheClass, SpaceCacheInstance};
+    use crate::baseobjspace::{ObjSpace, SpaceCacheClass, SpaceCacheInstance};
+    use std::sync::Arc;
 
     #[test]
     fn fromcache_returns_one_app_re_cache_per_space() {
@@ -3457,10 +3473,12 @@ mod tests {
         let SpaceCacheInstance::AppReCache(again) = a.fromcache(SpaceCacheClass::AppReCache) else {
             panic!("expected AppReCache");
         };
-        assert!(RetainedSpaceCache::ptr_eq(&first, &again));
+        assert!(Arc::ptr_eq(&first, &again));
         let SpaceCacheInstance::AppReCache(other) = b.fromcache(SpaceCacheClass::AppReCache) else {
             panic!("expected AppReCache");
         };
-        assert!(!RetainedSpaceCache::ptr_eq(&first, &other));
+        assert!(!Arc::ptr_eq(&first, &other));
+        a.finish();
+        b.finish();
     }
 }

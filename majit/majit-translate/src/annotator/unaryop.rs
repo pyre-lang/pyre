@@ -2408,16 +2408,18 @@ fn init_somestring_overrides(
         },
     );
     // unaryop.py — getslice: check_negative_slice + basestringclass(no_nul).
+    // `class SomeChar(SomeString)` (`model.py`) inherits this handler
+    // through MRO (`SomeValueTag::Char` → `String`); `self.basestringclass`
+    // returns SomeString for both.
     register(
         reg,
         OpKind::GetSlice,
         SomeValueTag::String,
         Specialization {
             apply: pure(|ann, hl| {
-                let s_self = match ann.annotation(&hl.args[0]) {
-                    Some(SomeValue::String(s)) => s,
-                    _ => panic!("string.getslice: arg 0 not SomeString"),
-                };
+                let s_self = ann
+                    .annotation(&hl.args[0])
+                    .expect("string.getslice: self unbound");
                 let s_start = ann
                     .annotation(&hl.args[1])
                     .expect("string.getslice: start unbound");
@@ -2425,7 +2427,7 @@ fn init_somestring_overrides(
                     .annotation(&hl.args[2])
                     .expect("string.getslice: stop unbound");
                 check_negative_slice(&s_start, &s_stop, "slicing");
-                SomeValue::String(SomeString::new(false, s_self.inner.no_nul))
+                basestring_of(&s_self, stringish_no_nul(&s_self))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2508,16 +2510,17 @@ fn init_someunicodestring_overrides(
         },
     );
     // unaryop.py — getslice on SomeUnicodeString (basestringclass=SomeUnicodeString).
+    // `SomeUnicodeCodePoint(SomeUnicodeString)` (`model.py`) inherits this
+    // handler through MRO (`UnicodeCodePoint` → `UnicodeString`).
     register(
         reg,
         OpKind::GetSlice,
         SomeValueTag::UnicodeString,
         Specialization {
             apply: pure(|ann, hl| {
-                let s_self = match ann.annotation(&hl.args[0]) {
-                    Some(SomeValue::UnicodeString(s)) => s,
-                    _ => panic!("unicode.getslice: arg 0 not SomeUnicodeString"),
-                };
+                let s_self = ann
+                    .annotation(&hl.args[0])
+                    .expect("unicode.getslice: self unbound");
                 let s_start = ann
                     .annotation(&hl.args[1])
                     .expect("unicode.getslice: start unbound");
@@ -2525,7 +2528,7 @@ fn init_someunicodestring_overrides(
                     .annotation(&hl.args[2])
                     .expect("unicode.getslice: stop unbound");
                 check_negative_slice(&s_start, &s_stop, "slicing");
-                SomeValue::UnicodeString(SomeUnicodeString::new(false, s_self.inner.no_nul))
+                basestring_of(&s_self, stringish_no_nul(&s_self))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -4103,32 +4106,64 @@ fn init_someiterator_overrides(
     );
 }
 
-/// RPython `SomeIterator.next(self)` (unaryop.py). Extracted
-/// into a free function so `list_method_extend` (unaryop.py)
+/// RPython `SomeIterator.next(self)` (`unaryop.py`). Extracted
+/// into a free function so `list_method_extend` (`unaryop.py`)
 /// can call `s_iterable.iter().next()` directly without going through
 /// the HLOperation dispatch framework — upstream also calls it as a
 /// plain method invocation on a SomeIterator value.
 fn someiterator_next(ann: &RPythonAnnotator, it: &SomeIterator) -> SomeValue {
-    let position = ann.bookkeeper.current_position_key();
-    // upstream: `if s_None.contains(self.s_container): return s_ImpossibleValue`.
+    someiterator_next_at(it, ann.bookkeeper.current_position_key())
+}
+
+/// RPython `SomeIterator.next` (`unaryop.py`). Shared by
+/// [`someiterator_next`] and builtin.py `s_iterable.iter().next()`
+/// (`builtin_list` / `builtin_zip` / `builtin_min` / `builtin_max`).
+///
+/// When `s_container` is itself a `SomeIterator`, the item is that
+/// inner iterator's `next()` so the inner variant is honored. The
+/// outer variant then applies to that item: `enumerate` wraps
+/// `(nonneg int, inner_item)`; no variant or `("reversed",)` is the
+/// inner item; any other outer variant over an iterator container is
+/// an `AnnotatorError`.
+pub(crate) fn someiterator_next_at(
+    it: &SomeIterator,
+    position: Option<super::bookkeeper::PositionKey>,
+) -> SomeValue {
+    // `SomeIterator.next`: `if s_None.contains(self.s_container): return s_ImpossibleValue`.
     if matches!(&*it.s_container, SomeValue::None_(_)) {
         return s_impossible_value();
     }
-    // upstream: `if self.variant and self.variant[0] == "enumerate": ...`.
+    if let SomeValue::Iterator(inner) = &*it.s_container {
+        let inner_item = someiterator_next_at(inner, position);
+        if it.variant.first().map(String::as_str) == Some("enumerate") {
+            return SomeValue::Tuple(SomeTuple::new(vec![
+                SomeValue::Integer(SomeInteger::new(true, false)),
+                inner_item,
+            ]));
+        }
+        if it.variant.is_empty() || (it.variant.len() == 1 && it.variant[0] == "reversed") {
+            return inner_item;
+        }
+        std::panic::panic_any(AnnotatorError::new(format!(
+            "SomeIterator.next: unsupported variant {:?} over an iterator container",
+            it.variant
+        )));
+    }
+    // `SomeIterator.next`: `if self.variant and self.variant[0] == "enumerate"`.
     if it.variant.first().map(String::as_str) == Some("enumerate") {
-        let s_item = container_getanyitem(&it.s_container, None, position.clone());
+        let s_item = container_getanyitem(&it.s_container, None, position);
         return SomeValue::Tuple(SomeTuple::new(vec![
             SomeValue::Integer(SomeInteger::new(true, false)),
             s_item,
         ]));
     }
     // `Utf8StringIterator.next` (`rutf8.py`) returns a nonneg int code
-    // point.  Must run before `container_getanyitem`, which would give
+    // point. Must run before `container_getanyitem`, which would give
     // SomeChar for a SomeString container.
     if it.variant.first().map(String::as_str) == Some("utf8") {
         return SomeValue::Integer(SomeInteger::new(true, false));
     }
-    // upstream: `if variant == ("reversed",): variant = ()`.
+    // `SomeIterator.next`: `if variant == ("reversed",): variant = ()`.
     let variant: Option<&str> = if it.variant.len() == 1 && it.variant[0] == "reversed" {
         None
     } else {
@@ -4808,6 +4843,17 @@ fn init_someinstance_overrides(
                 if attr == "__class__" {
                     return super::classdesc::ClassDef::read_attr__class__(classdef);
                 }
+                // Constant enum variant: the tag is the harvested
+                // discriminant. `unaryop.py` `SomeInstance.getattr`
+                // returns `classdef.s_getattr(attr)` — the field TYPE.
+                if inst.is_constant() {
+                    if attr == "__discriminant"
+                        && !ann.bookkeeper.classdef_is_exception_class(classdef)
+                        && let Some(tag) = ann.bookkeeper.discriminant_of_variant_classdef(classdef)
+                    {
+                        return s_const_int(tag);
+                    }
+                }
                 // unaryop.py:840 — `getbookkeeper().record_getattr(
                 //                       self.classdef.classdesc, attr)`.
                 let classdesc = classdef.borrow().classdesc.clone();
@@ -4975,6 +5021,11 @@ fn init_someinstance_overrides(
                     });
                     attrdef.s_value.clone()
                 };
+                // Recast onto intern's kind only (`unaryop.py`
+                // `SomeInstance.setattr`): the assigned SomePtr carries
+                // no nullness or constant, so the recast is the general
+                // value of that kind.
+                let s_obj = super::bookkeeper::recast_setattr_to_intern_kind(&s_value, s_obj);
                 let already_contains = s_value.contains(&s_obj);
                 if !already_contains {
                     // unaryop.py — `clsdef.generalize_attr(attr, s_obj)`.
@@ -5756,6 +5807,59 @@ mod tests {
         assert!(
             matches!(cls, SomeValue::Ptr(_)),
             "overlay payload is GCREF SomePtr, got {cls:?}"
+        );
+    }
+
+    #[test]
+    fn consider_getattr_dictentry_value_gcref_stays_low_level() {
+        // Overlay of `*mut PyObject` is GCREF (`field_row_lltype`).
+        // `SomePtr.getattr` returns `ll_to_annotation` of the field type,
+        // so `value` stays the low-level annotation of GCREF.
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GCREF, GcKind, LowLevelType, Ptr, SomePtr, Struct,
+        };
+
+        let ann = mk_ann();
+        ann.install_tls_bookkeeper();
+        let pyobj = "pyobject::PyObject";
+        let entry = "rordereddict_entries::Entry<StrKey,*mut pyobject::PyObject>";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(pyobj.to_string(), vec![("header".into(), "i64".into())]);
+        reg.note_declared_gc_name(pyobj);
+        reg.fields.insert(
+            "rordereddict_entries::Entry".to_string(),
+            vec![
+                ("key".to_string(), "??TypeVar#0".to_string()),
+                ("value".to_string(), "??TypeVar#1".to_string()),
+            ],
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(reg));
+
+        let item = Struct::registry_fields(
+            entry,
+            vec![
+                ("key".into(), LowLevelType::Signed),
+                ("value".into(), (*GCREF).clone()),
+            ],
+            GcKind::Raw,
+        );
+        let ptr_ty = Ptr::from_container_type(LowLevelType::Struct(Box::new(item)))
+            .expect("DICTENTRY struct yields Ptr");
+        let mut v = Variable::named("entry");
+        ann.setbinding(&mut v, SomeValue::Ptr(SomePtr::new(ptr_ty)));
+        let hl = HLOperation::new(
+            OpKind::GetAttr,
+            vec![
+                Hlvalue::Variable(v.clone()),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str("value"))),
+            ],
+        );
+        let s = hl.consider(&ann).expect("DICTENTRY.value getattr").unwrap();
+        assert_eq!(
+            s,
+            crate::translator::rtyper::llannotation::lltype_to_annotation((*GCREF).clone())
         );
     }
 
@@ -6832,6 +6936,39 @@ mod tests {
     }
 
     #[test]
+    fn consider_somechar_getslice_returns_somestring() {
+        // unaryop.py SomeString.getslice uses `self.basestringclass`.
+        // `class SomeChar(SomeString)` (`model.py`) inherits the handler
+        // (`SomeValueTag::mro` Char → String).
+        let ann = mk_ann();
+        let mut v_self = Variable::named("ch");
+        let mut v_start = Variable::named("start");
+        let mut v_stop = Variable::named("stop");
+        ann.setbinding(
+            &mut v_self,
+            SomeValue::Char(super::super::model::SomeChar::new(true)),
+        );
+        ann.setbinding(
+            &mut v_start,
+            SomeValue::Integer(SomeInteger::new(true, true)),
+        );
+        ann.setbinding(&mut v_stop, s_none());
+        let hl = HLOperation::new(
+            OpKind::GetSlice,
+            vec![
+                Hlvalue::Variable(v_self),
+                Hlvalue::Variable(v_start),
+                Hlvalue::Variable(v_stop),
+            ],
+        );
+        let r = hl.consider(&ann).unwrap().unwrap();
+        match r {
+            SomeValue::String(s) => assert!(s.inner.no_nul),
+            other => panic!("expected SomeString from SomeChar.getslice, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn consider_somechar_len_is_const_1() {
         // unaryop.py — SomeChar.len() → immutablevalue(1).
         let (hl, ann) = hl1(
@@ -6892,7 +7029,7 @@ mod tests {
 
     #[test]
     fn consider_someiterator_next_enumerate_returns_tuple_int_item() {
-        // upstream unaryop.py:822-824 — enumerate variant yields
+        // `SomeIterator.next` (`unaryop.py`) — enumerate variant yields
         // SomeTuple((SomeInteger(nonneg=True), getanyitem(container))).
         let ann = mk_ann();
         let it = SomeIterator::new(
@@ -6911,6 +7048,102 @@ mod tests {
         assert_eq!(t.items.len(), 2);
         assert!(matches!(t.items[0], SomeValue::Integer(_)));
         assert!(matches!(t.items[1], SomeValue::Integer(_)));
+    }
+
+    #[test]
+    fn consider_someiterator_next_enumerate_of_nested_iterator_wraps_inner_item() {
+        // `SomeIterator.next` (`unaryop.py`): an enumerate iterator whose
+        // container is itself an iterator yields `(nonneg int, inner.next())`.
+        let ann = mk_ann();
+        let inner = SomeIterator::new(
+            SomeValue::Tuple(SomeTuple::new(vec![SomeValue::Integer(
+                SomeInteger::default(),
+            )])),
+            vec![],
+        );
+        let it = SomeIterator::new(SomeValue::Iterator(inner), vec!["enumerate".to_string()]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        assert!(matches!(t.items[1], SomeValue::Integer(_)));
+    }
+
+    #[test]
+    fn consider_someiterator_next_plain_over_enumerate_of_list_returns_tuple() {
+        // A plain iterator over an enumerate iterator over a list of ints
+        // yields the inner enumerate item: Tuple(int, int).
+        let ann = mk_ann();
+        let s_list = SomeValue::List(mk_list_of(SomeValue::Integer(SomeInteger::default())));
+        let inner = SomeIterator::new(s_list, vec!["enumerate".to_string()]);
+        let it = SomeIterator::new(SomeValue::Iterator(inner), vec![]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        assert!(matches!(t.items[1], SomeValue::Integer(_)));
+    }
+
+    #[test]
+    fn consider_someiterator_next_enumerate_of_utf8_returns_tuple_int_nonneg() {
+        // enumerate over a utf8 iterator yields Tuple(int, nonneg int).
+        use super::super::model::SomeString;
+        let ann = mk_ann();
+        let utf8 = SomeIterator::new(
+            SomeValue::String(SomeString::new(false, true)),
+            vec!["utf8".to_string()],
+        );
+        let it = SomeIterator::new(SomeValue::Iterator(utf8), vec!["enumerate".to_string()]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        match &t.items[1] {
+            SomeValue::Integer(i) => assert!(i.nonneg, "utf8 next is a nonneg code point"),
+            other => panic!("expected SomeInteger, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consider_someiterator_next_plain_over_dict_items_returns_key_value_tuple() {
+        // A plain iterator over a dict items iterator yields the key/value tuple.
+        let ann = mk_ann();
+        let dictdef = super::super::dictdef::DictDef::new(
+            Some(Rc::clone(&ann.bookkeeper)),
+            SomeValue::Integer(SomeInteger::default()),
+            SomeValue::String(SomeString::new(false, false)),
+            false,
+            false,
+            false,
+        );
+        let s_dict = super::super::model::SomeDict::new(dictdef);
+        let inner = SomeIterator::new(SomeValue::Dict(s_dict), vec!["items".to_string()]);
+        let it = SomeIterator::new(SomeValue::Iterator(inner), vec![]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        assert!(matches!(t.items[1], SomeValue::String(_)));
     }
 
     #[test]
@@ -7677,6 +7910,71 @@ mod tests {
         assert!(
             matches!(result, SomeValue::Integer(_)),
             "repr(transparent) integer __pos_0 is the word, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn getattr_pos0_recasts_payload_to_field_classdef() {
+        // `unaryop.py` `SomeInstance.getattr` returns
+        // `classdef.s_getattr(attr)` — the field TYPE.
+        use super::super::model::SomeInstance;
+        use crate::front::StructFieldRegistry;
+        use std::collections::HashMap;
+
+        let ann = mk_ann();
+        let bk = &ann.bookkeeper;
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2Holder".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            "Q2Holder::Inner".to_string(),
+            vec![("__pos_0".to_string(), "Q2Wrapper".to_string())],
+        );
+        reg.fields.insert(
+            "Q2Wrapper".to_string(),
+            vec![("keep_alive".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let mut variants = HashMap::new();
+        variants.insert(0i64, "Inner".to_string());
+        let mut enums = HashMap::new();
+        enums.insert("Q2Holder".to_string(), variants);
+        bk.set_enum_variant_by_discriminant(Rc::new(enums));
+
+        let wrapper_cd = bk
+            .getuniqueclassdef_for_struct_root("Q2Wrapper")
+            .expect("wrapper classdef");
+        let variant_cd = bk
+            .getuniqueclassdef_for_enum_variant("Q2Holder", "Inner")
+            .expect("variant classdef");
+        let inst = SomeInstance::new(Some(variant_cd), false, std::collections::BTreeMap::new());
+        let mut v = Variable::named("holder");
+        ann.setbinding(&mut v, SomeValue::Instance(inst));
+        let hl = HLOperation::new(
+            OpKind::GetAttr,
+            vec![
+                Hlvalue::Variable(v),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str("__pos_0"))),
+            ],
+        );
+        let result = hl
+            .consider(&ann)
+            .expect("variant __pos_0 getattr must succeed")
+            .unwrap();
+        let SomeValue::Instance(got) = &result else {
+            panic!("__pos_0 must be SomeInstance, got {result:?}");
+        };
+        let got_cd = got.classdef.as_ref().expect("field classdef");
+        assert!(
+            Rc::ptr_eq(got_cd, &wrapper_cd),
+            "__pos_0 classdef must be the field TYPE, got {}",
+            got_cd.borrow().name
+        );
+        assert!(
+            !result.is_constant(),
+            "unaryop.py getattr returns the field TYPE, got {result:?}"
         );
     }
 

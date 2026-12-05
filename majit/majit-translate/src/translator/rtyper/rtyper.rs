@@ -1333,6 +1333,10 @@ impl RPythonTyper {
         hop: &HighLevelOp,
         varmapping: &mut HashMap<Variable, Hlvalue>,
     ) -> Result<(), TyperError> {
+        // RPython `RPythonTyper.translate_hl_to_ll` dispatches every
+        // operation before interpreting a `None` result as no return value.
+        // Impossible is also the annotation of a successful void operation,
+        // so dispatch must retain its stores and exception bookkeeping.
         let resultvar = hop.dispatch()?;
 
         // rtyper.py:437-441 exception-catch audit.
@@ -3112,13 +3116,26 @@ impl HighLevelOp {
     pub fn setup(&self) -> Result<(), TyperError> {
         let rtyper = &self.rtyper;
         *self.args_v.borrow_mut() = self.spaceop.args.clone();
+        // `rtyper.py` `binding` raises KeyError; `specialize_block`
+        // wraps that as `gottypererror` with the spaceop. A panic here
+        // skips that wrapper (`dual_gate` catch_unwind sees only the
+        // Variable). Route the same KeyError text through `TyperError`
+        // so the failing op is in the Skip reason.
+        let bind = |a: &Hlvalue| -> Result<SomeValue, TyperError> {
+            let ann = rtyper
+                .annotator
+                .upgrade()
+                .expect("RPythonTyper.annotator weak reference dropped");
+            ann.annotation(a)
+                .ok_or_else(|| TyperError::message(format!("KeyError: no binding for arg {a:?}")))
+        };
         let args_s: Vec<SomeValue> = self
             .spaceop
             .args
             .iter()
-            .map(|a| rtyper.binding(a))
-            .collect();
-        *self.s_result.borrow_mut() = Some(rtyper.binding(&self.spaceop.result));
+            .map(bind)
+            .collect::<Result<Vec<_>, _>>()?;
+        *self.s_result.borrow_mut() = Some(bind(&self.spaceop.result)?);
         let mut args_r: Vec<Option<Arc<dyn Repr>>> = Vec::with_capacity(args_s.len());
         for s_a in &args_s {
             args_r.push(Some(rtyper.getrepr(s_a)?));
@@ -8705,6 +8722,63 @@ mod tests {
         assert!(
             err.to_string().contains("annotator doesn't agree"),
             "error message did not mention annotator disagreement: {err}",
+        );
+    }
+
+    #[test]
+    fn translate_hl_to_ll_impossible_getattr_reaches_dispatch() {
+        // RPython `RPythonTyper.translate_hl_to_ll` dispatches first even
+        // when the result annotation is Impossible. An empty getattr has no
+        // rtype binding, so reaching dispatch is observable as an error.
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper.initialize_exceptiondata().unwrap();
+        let result_var = Variable::new();
+        result_var
+            .annotation
+            .replace(Some(Rc::new(SomeValue::Impossible)));
+        let spaceop =
+            SpaceOperation::new("getattr".to_string(), vec![], Hlvalue::Variable(result_var));
+        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        *hop.s_result.borrow_mut() = Some(SomeValue::Impossible);
+        let err = rtyper
+            .translate_hl_to_ll(&hop, &mut HashMap::new())
+            .expect_err("empty getattr must dispatch");
+        assert!(
+            err.to_string().contains("getattr"),
+            "error message did not mention opname: {err}"
+        );
+    }
+
+    #[test]
+    fn translate_hl_to_ll_impossible_simple_call_reaches_dispatch() {
+        // rtyper.py always dispatches `simple_call`. An empty hop has
+        // no rtype_simple_call binding, so dispatch errors — the
+        // getattr-style skip would have returned Ok(Void) instead.
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper.initialize_exceptiondata().unwrap();
+        let result_var = Variable::new();
+        result_var
+            .annotation
+            .replace(Some(Rc::new(SomeValue::Impossible)));
+        let spaceop = SpaceOperation::new(
+            "simple_call".to_string(),
+            vec![],
+            Hlvalue::Variable(result_var),
+        );
+        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        *hop.s_result.borrow_mut() = Some(SomeValue::Impossible);
+        *hop.r_result.borrow_mut() =
+            Some(crate::translator::rtyper::rmodel::impossible_repr() as std::sync::Arc<dyn Repr>);
+        let err = rtyper
+            .translate_hl_to_ll(&hop, &mut HashMap::new())
+            .expect_err("empty simple_call must dispatch");
+        assert!(
+            !err.to_string().contains("annotator doesn't agree"),
+            "dispatch must run before translate_no_return_value: {err}"
         );
         assert!(
             err.to_string().contains("simple_call"),

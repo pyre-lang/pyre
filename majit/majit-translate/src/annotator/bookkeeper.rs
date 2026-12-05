@@ -29,8 +29,8 @@ use indexmap::{IndexMap, IndexSet};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::argument::{ArgumentsForTranslation, simple_args};
 use super::classdesc::{ClassDef, ClassDesc};
@@ -49,7 +49,10 @@ use super::policy::AnnotatorPolicy;
 use crate::flowspace::argument::CallShape;
 use crate::flowspace::argument::Signature;
 use crate::flowspace::bytecode::cpython_code_signature;
-use crate::flowspace::model::{BlockRef, ConstValue, Constant, GraphKey, GraphRef, HostObject};
+use crate::flowspace::model::{
+    BlockRef, ConstValue, Constant, GraphKey, GraphRef, HostGetAttrError, HostObject,
+    NativeInstanceDict,
+};
 use crate::model::IndirectFamilyKey;
 use crate::tool::algo::unionfind::UnionFind;
 
@@ -577,6 +580,25 @@ pub struct Bookkeeper {
     /// `classdesc.py ClassDesc.__init__` reads `cls.__dict__['_immutable_fields_']`;
     /// intern stamps that list onto matching hosts.
     immutable_fields_structs: RefCell<HashMap<String, Vec<(String, crate::model::ImmutableRank)>>>,
+    /// Classes whose inherent `_freeze_` is a harvested translation-time
+    /// bool (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+    freeze_classes: RefCell<HashMap<String, bool>>,
+    /// Prebuilt instances interned by live address and ClassDef identity
+    /// (`bookkeeper.py` `descs` keyed by `Constant(pyobj)`). Different
+    /// ClassDefs at one address have distinct entries, as Rust inline
+    /// substructures do (`lltype.py` `parentlink`). The parent is inserted
+    /// before nested fields so a self-typed pointer terminates
+    /// (`description.py` `FrozenDesc`).
+    interned_prebuilts:
+        RefCell<IndexMap<(i64, super::description::ClassDefKey), InternedPrebuiltEntry>>,
+    /// Lifetime-stable owner token for native getattr callbacks. Unlike an Rc
+    /// address it cannot be reused while a native source still retains it.
+    prebuilt_owner: Arc<()>,
+    /// Live pointer of a freeze field, keyed by parent address and
+    /// field name (`description.py` `FrozenDesc` `getattr(pyobj, attr)`).
+    /// Intern walks only these real child addresses; a missing note
+    /// leaves the field to `s_read_attribute` on demand.
+    prebuilt_ptr_fields: RefCell<IndexMap<(i64, String), i64>>,
     /// Hierarchies minted from `_exception_class_<Enum>`. A `Vec`: a
     /// program declares a handful, and lookup walks it. Lives on the
     /// bookkeeper next to `exception_carrier`.
@@ -1227,6 +1249,200 @@ pub(crate) fn projected_field_layout_spelling(
 
 /// A template row spells a parameter as `??TypeVar#N` (declaration index)
 /// or, for one argument, as a bare name such as `T`.
+/// Harvest `positional_field_type` prefixes `&` on a `ValueType::Ref`
+/// payload (`TupleRepr` stores an instance as one GC pointer). Intern of
+/// that spelling skips the named-struct peel (`&ObjectKey`) and answers
+/// SomePtr, which then unions `Ptr ∪ Instance` at constructor setattr
+/// (`unaryop.py` `SomeInstance.setattr`). Strip that one prefix; a window
+/// `&[u8]` and a fat `&dyn Trait` stay the harvest spelling.
+fn constructor_payload_spelling(ty: &str) -> &str {
+    let t = ty.trim();
+    let Some(inner) = t.strip_prefix('&') else {
+        return t;
+    };
+    let inner = inner.trim().trim_start_matches("mut ").trim();
+    if inner.starts_with('[') || inner.starts_with("dyn ") || inner == "dyn" {
+        t
+    } else {
+        inner
+    }
+}
+
+/// Item spellings of a constructor tuple payload, after stripping the
+/// harvest `&` prefix `positional_field_type` may have added.
+fn tuple_payload_item_spellings(ty: &str) -> Option<Vec<&str>> {
+    let t = constructor_payload_spelling(ty);
+    let inner = t.strip_prefix('(')?.strip_suffix(')')?;
+    let parts = split_generic_args(inner);
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn constructor_tuple_item_is_object_key(s: &SomeValue) -> bool {
+    somevalue_is_object_key_instance(s) || somevalue_is_object_key_ptr(s)
+}
+
+/// Classed `ObjectKey` intern (`rclass.py` `getinstancerepr`) of a
+/// constructor-tuple item. `RDict::get_slot` getattr of the same key
+/// off a GcArray entry is SomePtr; the two cannot union
+/// (`llannotation.py` `pairtype(SomePtr, SomeObject).union`).
+fn somevalue_is_object_key_instance(s: &SomeValue) -> bool {
+    let SomeValue::Instance(inst) = s else {
+        return false;
+    };
+    let Some(cd) = inst.classdef.as_ref() else {
+        return false;
+    };
+    let name = &cd.borrow().name;
+    let leaf = name.rsplit("::").next().unwrap_or(name);
+    leaf == "ObjectKey"
+}
+
+/// `raw_struct_ptr_annotation` intern of `ObjectKey` (`lltype.py`
+/// `Struct._name` leaf). Same two-kind pair as
+/// [`somevalue_is_object_key_instance`]: getattr of a GcArray-item key
+/// is this SomePtr, instantiate setattr is the classed Instance.
+fn somevalue_is_object_key_ptr(s: &SomeValue) -> bool {
+    let SomeValue::Ptr(ptr) = s else {
+        return false;
+    };
+    let crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(st) = &ptr.ll_ptrtype.TO
+    else {
+        return false;
+    };
+    let name = &st._name;
+    let leaf = name.rsplit("::").next().unwrap_or(name);
+    leaf == "ObjectKey"
+}
+
+/// Classed `PyObject` intern. `w_dict_lookup` setattr of
+/// `Result<Option<*mut PyObject>>::Ok.__pos_0` writes SomePtr
+/// (`llmemory.GCREF`); `unaryop.py` `SomeInstance.setattr` recasts
+/// that word onto this Instance.
+fn somevalue_is_w_root_instance(s: &SomeValue) -> bool {
+    let SomeValue::Instance(inst) = s else {
+        return false;
+    };
+    let Some(cd) = inst.classdef.as_ref() else {
+        return false;
+    };
+    let name = &cd.borrow().name;
+    let leaf = name.rsplit("::").next().unwrap_or(name);
+    leaf == "PyObject"
+}
+
+/// `llmemory.py` `GCREF` intern (`lltype.Ptr(GcOpaqueType('GCREF'))`).
+pub(crate) fn somevalue_is_gcref_ptr(s: &SomeValue) -> bool {
+    let SomeValue::Ptr(ptr) = s else {
+        return false;
+    };
+    match &ptr.ll_ptrtype.TO {
+        crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Opaque(op) => {
+            let tag = op.tag.as_str();
+            tag == "GCREF" || tag.ends_with("::GCREF") || tag.ends_with("GCREFOpaque")
+        }
+        crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(st) => {
+            let leaf = st._name.rsplit("::").next().unwrap_or(&st._name);
+            leaf == "GCREF" || leaf == "GCREFOpaque"
+        }
+        _ => false,
+    }
+}
+
+/// Convert `s_obj` onto intern's annotation kind without copying intern's
+/// value. A leftover FieldRead dest Ref of a classed raw struct is
+/// SomeInstance (`getattr_matches_legacy_kind`); `SomePtr.getattr` of the
+/// same field is SomePtr. When the kinds differ, return the most general
+/// annotation of intern's kind and class (`can_be_None=true`, no
+/// `const_box`) so `unaryop.py` `SomeInstance.setattr` sees a same-kind
+/// pair and `s_value.contains(s_obj)` can still generalize.
+pub(crate) fn recast_setattr_to_intern_kind(intern: &SomeValue, s_obj: SomeValue) -> SomeValue {
+    match intern {
+        SomeValue::Instance(inst) if setattr_ptr_matches_intern_instance(intern, &s_obj) => {
+            SomeValue::Instance(super::model::SomeInstance::new(
+                inst.classdef.clone(),
+                true,
+                std::collections::BTreeMap::new(),
+            ))
+        }
+        SomeValue::Ptr(ptr) if setattr_instance_matches_intern_ptr(intern, &s_obj) => {
+            SomeValue::Ptr(super::model::SomePtr::new(ptr.ll_ptrtype.clone()))
+        }
+        SomeValue::String(_)
+            if somevalue_is_char_array_ptr(&s_obj) || somevalue_is_gcref_ptr(&s_obj) =>
+        {
+            SomeValue::String(SomeString::new(true, false))
+        }
+        SomeValue::Ptr(ptr)
+            if matches!(s_obj, SomeValue::String(_))
+                && (somevalue_is_char_array_ptr(intern) || somevalue_is_gcref_ptr(intern)) =>
+        {
+            SomeValue::Ptr(super::model::SomePtr::new(ptr.ll_ptrtype.clone()))
+        }
+        SomeValue::Tuple(t_intern) => match &s_obj {
+            SomeValue::Tuple(t_obj) if t_intern.items.len() == t_obj.items.len() => {
+                let items = t_intern
+                    .items
+                    .iter()
+                    .zip(t_obj.items.iter())
+                    .map(|(intern_item, obj_item)| {
+                        recast_setattr_to_intern_kind(intern_item, obj_item.clone())
+                    })
+                    .collect();
+                SomeValue::Tuple(SomeTuple::new(items))
+            }
+            _ => s_obj,
+        },
+        _ => s_obj,
+    }
+}
+
+fn setattr_ptr_matches_intern_instance(intern: &SomeValue, s_obj: &SomeValue) -> bool {
+    if somevalue_is_w_root_instance(intern) {
+        return somevalue_is_gcref_ptr(s_obj);
+    }
+    if somevalue_is_owner_root_guard_instance(intern) {
+        return somevalue_is_gcref_ptr(s_obj);
+    }
+    somevalue_is_object_key_instance(intern) && somevalue_is_object_key_ptr(s_obj)
+}
+
+fn somevalue_is_owner_root_guard_instance(s: &SomeValue) -> bool {
+    let SomeValue::Instance(inst) = s else {
+        return false;
+    };
+    let Some(cd) = inst.classdef.as_ref() else {
+        return false;
+    };
+    is_owner_root_guard_spelling(&cd.borrow().name)
+}
+
+/// `rstr.py` `STR.chars` / `rffi.py` `CCHARP`: `Ptr(Array of Char)`.
+/// setattr of that word onto intern SomeString (or the reverse) is the
+/// same payload (`unaryop.py` `SomeInstance.setattr`).
+fn somevalue_is_char_array_ptr(s: &SomeValue) -> bool {
+    let SomeValue::Ptr(ptr) = s else {
+        return false;
+    };
+    let of = match &ptr.ll_ptrtype.TO {
+        crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(a) => &a.OF,
+        crate::translator::rtyper::lltypesystem::lltype::PtrTarget::FixedSizeArray(a) => &a.OF,
+        _ => return false,
+    };
+    matches!(
+        of,
+        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Char
+            | crate::translator::rtyper::lltypesystem::lltype::LowLevelType::UniChar
+    )
+}
+
+fn setattr_instance_matches_intern_ptr(intern: &SomeValue, s_obj: &SomeValue) -> bool {
+    if somevalue_is_gcref_ptr(intern) {
+        return somevalue_is_w_root_instance(s_obj)
+            || somevalue_is_owner_root_guard_instance(s_obj);
+    }
+    somevalue_is_object_key_ptr(intern) && somevalue_is_object_key_instance(s_obj)
+}
+
 fn instantiate_field_spelling(
     registry: &crate::front::StructFieldRegistry,
     owner: &str,
@@ -1653,7 +1869,7 @@ fn is_string_spelling(spelling: &str) -> bool {
 
 /// One pointer word: `&T` / `&mut T` / `*const T` / `*mut T` / `Box<T>` /
 /// `NonNull<T>`, plus `Option` of one of those (the null niche).
-fn peel_one_pointer(spelling: &str) -> Option<String> {
+pub(crate) fn peel_one_pointer(spelling: &str) -> Option<String> {
     let t = spelling.trim();
     if crate::fat_ptr_layout::spelling_is_fat_ptr(t) {
         return None;
@@ -1690,6 +1906,17 @@ fn peel_one_pointer(spelling: &str) -> Option<String> {
         return peel_one_pointer(&inner);
     }
     None
+}
+
+/// Class-root of a `Ref` spelling plus whether it is the Option null
+/// niche (`llannotation.py` `lltype_to_annotation` of `Ptr`; `model.py`
+/// `SomeObject.noneify`). `Box<T>` / `&T` / `Option<Box<T>>` annotate
+/// as `T`; only the `Option<…>` spelling is `can_be_None`.
+pub(crate) fn peel_ref_instance_root(spelling: &str) -> (String, bool) {
+    let t = spelling.trim();
+    let can_be_none = angle_wrapper_inner(t, &["Option"]).is_some();
+    let peeled = peel_one_pointer(t).unwrap_or_else(|| t.to_string());
+    (peeled, can_be_none)
 }
 
 /// Payload of `Option<P>` that is itself one pointer word (`&T` /
@@ -1966,6 +2193,265 @@ fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
     )
 }
 
+struct InternedPrebuilt {
+    addr: i64,
+    owner: String,
+    bookkeeper_owner: Arc<()>,
+    thread: std::thread::ThreadId,
+    layout: Vec<PrebuiltField>,
+    /// Filled after the parent is in `interned_prebuilts` so a
+    /// self-typed field can point at the same `HostObject`
+    /// (`description.py` `FrozenDesc._read_attribute`).
+    fields: Mutex<IndexMap<String, ConstValue>>,
+}
+
+struct PrebuiltField {
+    name: String,
+    ty: String,
+    offset: usize,
+    pointer: bool,
+    atomic: bool,
+}
+
+fn prebuilt_scalar_size(ty: &str) -> Option<usize> {
+    Some(match ty {
+        "bool" | "i8" | "u8" => 1,
+        "i16" | "u16" => 2,
+        "i32" | "u32" | "f32" => 4,
+        "i64" | "u64" | "f64" => 8,
+        "i128" | "u128" => 16,
+        "isize" | "usize" => std::mem::size_of::<usize>(),
+        _ => return None,
+    })
+}
+
+#[derive(Clone)]
+struct InternedPrebuiltEntry {
+    classdef: Rc<RefCell<ClassDef>>,
+    host: HostObject,
+    source: Arc<InternedPrebuilt>,
+}
+
+impl NativeInstanceDict for InternedPrebuilt {
+    fn get(&self, name: &str) -> Result<ConstValue, HostGetAttrError> {
+        if let Some(value) = self
+            .fields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+        {
+            return Ok(value);
+        }
+        let field = self
+            .layout
+            .iter()
+            .find(|field| field.name == name)
+            .ok_or(HostGetAttrError::Missing)?;
+        if self.thread != std::thread::current().id() {
+            return Err(HostGetAttrError::Unsupported);
+        }
+        let address = (self.addr as usize)
+            .checked_add(field.offset)
+            .ok_or(HostGetAttrError::Unsupported)?;
+        // `InstanceSource.s_get_value` reads getattr on the annotator thread.
+        // Keep only layout data and an owner token here (Send + Sync); resolve
+        // nested imports through that thread's active bookkeeper, never an
+        // Rc captured in the native provider. FrozenDesc supplies the context.
+        // The caller interns live, translation-rooted prebuilts; snapshot rows
+        // are bounded by their layout and use host-sized, unaligned reads.
+        let value = if field.pointer {
+            // SAFETY: the source is a live prebuilt and this row was checked
+            // to occupy one host pointer word within its declared layout.
+            let child = if field.atomic {
+                if !address.is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicPtr<()>>())
+                {
+                    return Err(HostGetAttrError::Unsupported);
+                }
+                // SAFETY: atomic field identity is retained in FieldRow and
+                // the captured layout has a suitably aligned pointer word.
+                unsafe { &*(address as *const std::sync::atomic::AtomicPtr<()>) }
+                    .load(std::sync::atomic::Ordering::Relaxed) as usize
+            } else {
+                (unsafe { (address as *const *const ()).read_unaligned() }) as usize
+            };
+            if child == 0 {
+                ConstValue::None
+            } else {
+                let bk = getbookkeeper()
+                    .filter(|bk| Arc::ptr_eq(&bk.prebuilt_owner, &self.bookkeeper_owner))
+                    .ok_or(HostGetAttrError::Unsupported)?;
+                ConstValue::HostObject(
+                    bk.intern_prebuilt_field(child as i64, &self.owner, name)
+                        .map_err(|_| HostGetAttrError::Unsupported)?
+                        .ok_or(HostGetAttrError::Missing)?,
+                )
+            }
+        } else {
+            macro_rules! read {
+                ($ty:ty) => {{
+                    // SAFETY: the row's byte size matches this host scalar,
+                    // lies within the live object, and need not be aligned.
+                    unsafe { (address as *const $ty).read_unaligned() }
+                }};
+            }
+            macro_rules! integer {
+                ($ty:ty, $atomic:ident) => {{
+                    if field.atomic {
+                        if !address
+                            .is_multiple_of(std::mem::align_of::<std::sync::atomic::$atomic>())
+                        {
+                            return Err(HostGetAttrError::Unsupported);
+                        }
+                        // SAFETY: FieldRow identifies atomic storage, the
+                        // byte width matches, and alignment was checked.
+                        unsafe { &*(address as *const std::sync::atomic::$atomic) }
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    } else {
+                        read!($ty)
+                    }
+                }};
+            }
+            match field.ty.as_str() {
+                "i8" => ConstValue::Int(integer!(i8, AtomicI8) as i64),
+                "i16" => ConstValue::Int(integer!(i16, AtomicI16) as i64),
+                "i32" => ConstValue::Int(integer!(i32, AtomicI32) as i64),
+                "i64" => ConstValue::Int(integer!(i64, AtomicI64)),
+                "isize" => ConstValue::Int(integer!(isize, AtomicIsize) as i64),
+                "u8" => ConstValue::UInt(integer!(u8, AtomicU8) as u64),
+                "u16" => ConstValue::UInt(integer!(u16, AtomicU16) as u64),
+                "u32" => ConstValue::UInt(integer!(u32, AtomicU32) as u64),
+                "u64" => ConstValue::UInt(integer!(u64, AtomicU64)),
+                "usize" => ConstValue::UInt(integer!(usize, AtomicUsize) as u64),
+                "i128" => ConstValue::Int128(read!(i128)),
+                "u128" => ConstValue::UInt128(read!(u128)),
+                "f32" => ConstValue::SingleFloat(integer!(u32, AtomicU32)),
+                "f64" => ConstValue::Float(integer!(u64, AtomicU64)),
+                "bool" => match integer!(u8, AtomicU8) {
+                    0 => ConstValue::Bool(false),
+                    1 => ConstValue::Bool(true),
+                    _ => return Err(HostGetAttrError::Unsupported),
+                },
+                _ => return Err(HostGetAttrError::Unsupported),
+            }
+        };
+        Ok(self
+            .fields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(name.to_string())
+            .or_insert(value)
+            .clone())
+    }
+    fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
+        Ok(self
+            .fields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect())
+    }
+    fn live_addr(&self) -> Option<i64> {
+        Some(self.addr)
+    }
+}
+
+fn peel_pointer_and_generics(ty: &str) -> &str {
+    let mut t = ty.trim();
+    loop {
+        let next = t
+            .strip_prefix('&')
+            .or_else(|| t.strip_prefix("*mut "))
+            .or_else(|| t.strip_prefix("*const "))
+            .map(str::trim);
+        match next {
+            Some(n) if n != t => t = n,
+            _ => break,
+        }
+    }
+    t.split('<').next().unwrap_or(t).trim()
+}
+
+fn freeze_spelling_matches(map: &HashMap<String, bool>, spelling: &str) -> Option<bool> {
+    if let Some(&value) = map.get(spelling) {
+        return Some(value);
+    }
+    let peeled = peel_pointer_and_generics(spelling);
+    if peeled != spelling {
+        if let Some(&value) = map.get(peeled) {
+            return Some(value);
+        }
+    }
+    let identity = majit_ir::descr::canonical_struct_name(peeled);
+    if identity != peeled {
+        if let Some(&value) = map.get(&identity) {
+            return Some(value);
+        }
+    }
+    let stripped = crate::front::mir::strip_crate_prefix(peeled);
+    if stripped != peeled && stripped.contains("::") {
+        if let Some(&value) = map.get(&stripped) {
+            return Some(value);
+        }
+        let stripped_identity = majit_ir::descr::canonical_struct_name(&stripped);
+        if stripped_identity != stripped {
+            if let Some(&value) = map.get(&stripped_identity) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn somevalue_live_addr(s: &SomeValue) -> Option<i64> {
+    const_value_live_addr(s.const_()?)
+}
+
+fn pbc_freeze_instance_class(pbc: &SomePBC) -> Option<String> {
+    if pbc.descriptions.len() != 1 {
+        return None;
+    }
+    let desc = pbc.descriptions.values().next()?;
+    let frozen = desc.as_frozen()?;
+    let pyobj = frozen.borrow().base.pyobj.clone()?;
+    pyobj
+        .instance_class()
+        .map(|cls| cls.qualname().to_string())
+        .or_else(|| Some(pyobj.qualname().to_string()))
+}
+
+/// rustc encoding of `Result` / `Option` when the harvested
+/// `enum_variant_by_discriminant` table has no row (core/std ADTs).
+fn rust_std_enum_variant_tag(parent: &str, leaf: &str) -> Option<i64> {
+    let parent = majit_ir::descr::strip_generic_args(parent);
+    let parent_leaf = parent.rsplit("::").next().unwrap_or(parent.as_ref());
+    match (parent_leaf, leaf) {
+        ("Result", "Ok") => Some(0),
+        ("Result", "Err") => Some(1),
+        ("Option", "None") => Some(0),
+        ("Option", "Some") => Some(1),
+        _ => None,
+    }
+}
+
+fn const_value_live_addr(v: &ConstValue) -> Option<i64> {
+    match v {
+        ConstValue::HostObject(h) => h.live_ref_addr(),
+        ConstValue::LLPtr(p) => match p._obj0_value() {
+            Ok(Some(crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(n))) => {
+                Some(n)
+            }
+            _ => None,
+        },
+        ConstValue::LLAddress(
+            crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n),
+        ) => Some(*n),
+        ConstValue::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
 /// Resolve harvested `_immutable_fields_` for an intern key.
 ///
 /// Exact key wins when other spellings resolve to different lists. Remaining
@@ -2013,6 +2499,17 @@ fn lookup_immutable_fields_identity<'a>(
         return Some(entries.as_slice());
     }
     None
+}
+
+/// Pointer-free `c_void` / `core::ffi::c_void` leaf (`rffi.py` VOIDP
+/// pointee). A VOIDPP spelling still ends with `::c_void` after one
+/// `*mut` peel.
+fn is_c_void_leaf_spelling(ty: &str) -> bool {
+    let t = ty.trim();
+    if t.contains('*') {
+        return false;
+    }
+    t == "c_void" || t.ends_with("::c_void")
 }
 
 impl Bookkeeper {
@@ -2065,6 +2562,10 @@ impl Bookkeeper {
             struct_roots_projected: RefCell::new(std::collections::BTreeSet::new()),
             raw_alloc_flavor_structs: RefCell::new(HashSet::new()),
             immutable_fields_structs: RefCell::new(HashMap::new()),
+            freeze_classes: RefCell::new(HashMap::new()),
+            interned_prebuilts: RefCell::new(IndexMap::new()),
+            prebuilt_owner: Arc::new(()),
+            prebuilt_ptr_fields: RefCell::new(IndexMap::new()),
             exception_class_hierarchies: RefCell::new(Vec::new()),
             profilefunc_family: RefCell::new(Vec::new()),
             profilefunc_paths: RefCell::new(Vec::new()),
@@ -2180,6 +2681,558 @@ impl Bookkeeper {
             .map(|(field, rank)| ConstValue::byte_str(format!("{field}{}", rank.suffix())))
             .collect();
         host.class_set("_immutable_fields_", ConstValue::List(Arc::new(items)));
+    }
+
+    /// Thread harvested `_freeze_` classes and stamp already interned hosts
+    /// (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+    pub fn set_freeze_classes(&self, names: HashMap<String, bool>) {
+        *self.freeze_classes.borrow_mut() = names;
+        let hosts: Vec<(String, HostObject)> = self
+            .struct_root_classes
+            .borrow()
+            .iter()
+            .map(|(k, h)| (k.clone(), h.clone()))
+            .collect();
+        for (key, host) in hosts {
+            self.stamp_freeze_method(&host, &key);
+        }
+    }
+
+    fn harvested_freeze_value(&self, spelling: &str) -> Option<bool> {
+        freeze_spelling_matches(&self.freeze_classes.borrow(), spelling)
+    }
+
+    fn stamp_freeze_method(&self, host: &HostObject, key: &str) {
+        let Some(value) = self.harvested_freeze_value(key) else {
+            return;
+        };
+        // A later FunDecl registration can overwrite the NativeCallable
+        // with the user `_freeze_` graph (`UserFunction`). That body
+        // cannot run host-side (`HostCallError::RequiresFlowEvaluator`);
+        // replace it so `bookkeeper.py` `immutablevalue` `x._freeze_()`
+        // stays host-executable with the harvested constant.
+        if let Some(ConstValue::HostObject(existing)) = host.class_get("_freeze_")
+            && existing.is_host_executable()
+        {
+            return;
+        }
+        host.class_set(
+            "_freeze_",
+            ConstValue::HostObject(HostObject::new_native_callable(
+                format!("{key}._freeze_"),
+                Arc::new(move |_| Ok(ConstValue::Bool(value))),
+            )),
+        );
+    }
+
+    fn host_is_harvested_freeze(&self, obj: &HostObject) -> bool {
+        let class = obj.instance_class().unwrap_or(obj);
+        self.harvested_freeze_value(class.qualname()).is_some()
+    }
+
+    fn restamp_harvested_freeze(&self, obj: &HostObject) {
+        let class = obj.instance_class().cloned().unwrap_or_else(|| obj.clone());
+        self.stamp_freeze_method(&class, class.qualname());
+    }
+
+    /// RPython `hasattr(x, '_freeze_'); assert x._freeze_() is True`
+    /// (bookkeeper.py).
+    ///
+    /// Returns `Ok(true)` when `_freeze_` is present and returns `True`;
+    /// `Ok(false)` when `_freeze_` is absent (caller falls through to the
+    /// instance / fallback branch); `Err` when `_freeze_` is present but
+    /// the invocation fails or returns something other than `True`
+    /// (mirrors the Python `assert x._freeze_() is True` AssertionError).
+    ///
+    /// Upstream RPython runs the `_freeze_` body through real Python. The
+    /// Rust port routes through [`HostObject::call_host`], which handles
+    /// `NativeCallable` directly and returns
+    /// [`crate::flowspace::model::HostCallError::RequiresFlowEvaluator`]
+    /// for a `UserFunction` body. Harvested freeze classes
+    /// (`harvest_freeze_classes_from_llbcs`) recorded the translation-time
+    /// bool constant of the inherent `_freeze_`; restamp installs that
+    /// value so `immutablevalue` observes it host-side.
+    fn call_freeze_method(&self, obj: &HostObject) -> Result<bool, AnnotatorError> {
+        let method = match lookup_zero_arg_method(obj, "_freeze_")? {
+            Some(m) => m,
+            None => return Ok(false),
+        };
+        match method.call_host(&[]) {
+            Ok(ConstValue::Bool(true)) => Ok(true),
+            Ok(other) => Err(AnnotatorError::new(format!(
+                "_freeze_() must return True, got {other:?}"
+            ))),
+            Err(crate::flowspace::model::HostCallError::RequiresFlowEvaluator(q)) => {
+                if self.host_is_harvested_freeze(obj) {
+                    self.restamp_harvested_freeze(obj);
+                    let restamped = match lookup_zero_arg_method(obj, "_freeze_")? {
+                        Some(m) => m,
+                        None => {
+                            return Err(AnnotatorError::new(format!(
+                                "_freeze_() on {q:?} requires the host-graph evaluator \
+                                 (user function body cannot be executed host-side yet)"
+                            )));
+                        }
+                    };
+                    return match restamped.call_host(&[]) {
+                        Ok(ConstValue::Bool(true)) => Ok(true),
+                        Ok(other) => Err(AnnotatorError::new(format!(
+                            "_freeze_() must return True, got {other:?}"
+                        ))),
+                        Err(crate::flowspace::model::HostCallError::RequiresFlowEvaluator(q)) => {
+                            Err(AnnotatorError::new(format!(
+                                "_freeze_() on {q:?} requires the host-graph evaluator \
+                                 (user function body cannot be executed host-side yet)"
+                            )))
+                        }
+                        Err(other) => Err(AnnotatorError::new(format!(
+                            "_freeze_() call failed: {other}"
+                        ))),
+                    };
+                }
+                Err(AnnotatorError::new(format!(
+                    "_freeze_() on {q:?} requires the host-graph evaluator \
+                     (user function body cannot be executed host-side yet)"
+                )))
+            }
+            Err(other) => Err(AnnotatorError::new(format!(
+                "_freeze_() call failed: {other}"
+            ))),
+        }
+    }
+
+    pub(crate) fn classdef_is_freeze(&self, classdef: &Rc<RefCell<ClassDef>>) -> bool {
+        let cd = classdef.borrow();
+        match self.harvested_freeze_value(&cd.name) {
+            Some(true) => return true,
+            Some(false) => return false,
+            None => {}
+        }
+        // `hasattr(x, '_freeze_')` is not freeze. A UserFunction
+        // `_freeze_` on the class host is the raise-guard
+        // (`executioncontext.py` `ExecutionContext._freeze_`). FrozenDesc
+        // is a host-executable `_freeze_` that returns True
+        // (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True` /
+        // `rpbc.py` `getFrozenPBCRepr`).
+        match cd.classdesc.borrow().pyobj.class_get("_freeze_") {
+            Some(ConstValue::HostObject(h)) => h.is_host_executable(),
+            _ => false,
+        }
+    }
+
+    /// True when `dest` and `src` name one freeze class under intern
+    /// spelling (`bookkeeper.py` `getdesc` identity). Crate-prefixed
+    /// `majit_rlib::cache::Cache` and crate-stripped `cache::Cache` are
+    /// the same class; `cache::Cache` and `typeobject::TypeCache` are not.
+    fn same_freeze_class(&self, dest: &str, src: &str) -> bool {
+        let dest_key = self.intern_class_key(dest);
+        let src_key = self.intern_class_key(src);
+        if dest_key == src_key {
+            return true;
+        }
+        let dest_peeled = peel_pointer_and_generics(&dest_key);
+        let src_peeled = peel_pointer_and_generics(&src_key);
+        if dest_peeled == src_peeled {
+            return true;
+        }
+        let dest_stripped = crate::front::mir::strip_crate_prefix(dest_peeled);
+        let src_stripped = crate::front::mir::strip_crate_prefix(src_peeled);
+        dest_peeled == src_stripped
+            || src_peeled == dest_stripped
+            || (dest_stripped == src_stripped && dest_stripped.contains("::"))
+    }
+
+    /// Intern a ConstRefAddr / live prebuilt of a `_freeze_` class as
+    /// SomePBC (`bookkeeper.py` `immutablevalue`). Nested freeze fields
+    /// intern from the child's live pointer (`description.py`
+    /// `FrozenDesc` `getattr(pyobj, attr)`).
+    ///
+    /// An operand that is already a freeze PBC of this class is identity
+    /// (`rclass.py` `InstanceRepr.convert_from_to` same classdef). A PBC
+    /// of a different freeze class is not interned as `classdef`.
+    pub(crate) fn try_intern_freeze_cast(
+        self: &Rc<Self>,
+        classdef: &Rc<RefCell<ClassDef>>,
+        operand: &SomeValue,
+    ) -> Result<Option<SomeValue>, AnnotatorError> {
+        if !self.classdef_is_freeze(classdef) {
+            return Ok(None);
+        }
+        if let SomeValue::PBC(pbc) = operand {
+            let dest_name = classdef.borrow().name.clone();
+            if let Some(src_name) = pbc_freeze_instance_class(pbc)
+                && self.same_freeze_class(&dest_name, &src_name)
+            {
+                return Ok(Some(operand.clone()));
+            }
+            return Ok(None);
+        }
+        let Some(addr) = somevalue_live_addr(operand) else {
+            return Ok(None);
+        };
+        if addr == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.intern_prebuilt_instance(addr, classdef)?))
+    }
+
+    pub(crate) fn intern_prebuilt_instance(
+        self: &Rc<Self>,
+        addr: i64,
+        classdef: &Rc<RefCell<ClassDef>>,
+    ) -> Result<SomeValue, AnnotatorError> {
+        let host = self.intern_prebuilt_host(addr, classdef)?;
+        self.immutablevalue(&ConstValue::HostObject(host))
+    }
+
+    /// Intern the live object stored in `owner.field` using the field's
+    /// declared class (`classdesc.py` `InstanceSource.s_get_value` calls
+    /// `immutablevalue(getattr(obj, name))`). Unknown field types have no
+    /// class object to pass to `getuniqueclassdef`, so they remain absent.
+    pub fn intern_prebuilt_field(
+        self: &Rc<Self>,
+        addr: i64,
+        owner: &str,
+        field: &str,
+    ) -> Result<Option<HostObject>, AnnotatorError> {
+        let owner_key = self.intern_class_key(owner);
+        let field_row = {
+            let guard = self.struct_fields.borrow();
+            let Some(registry) = guard.as_ref() else {
+                return Ok(None);
+            };
+            registry
+                .field_rows(owner)
+                .or_else(|| registry.field_rows(&owner_key))
+                .and_then(|rows| rows.iter().find(|row| row.name == field))
+                .cloned()
+        };
+        let Some(field_row) = field_row else {
+            return Ok(None);
+        };
+        // Use the same annotation as `project_struct_rows`: a positional
+        // payload retains its instantiated type and constructor class. In
+        // particular a thin Arc word denotes its refcount header, not T
+        // (`lltype.py` `cast_pointer` requires the matching pointee layout).
+        let annotation = if field_row.is_positional || field_row.name.starts_with("__pos_") {
+            self.by_value_payload_annotation(&field_row.ty)
+        } else {
+            self.project_struct_field_type(&field_row.ty)
+        };
+        if let SomeValue::Instance(instance) = annotation
+            && let Some(classdef) = instance.classdef
+        {
+            return self.intern_prebuilt_host(addr, &classdef).map(Some);
+        }
+        let field_ty = field_row.ty;
+        let root = peel_pointer_and_generics(&field_ty);
+        if root.is_empty() {
+            return Ok(None);
+        }
+        let Some(classdef) = self.classdef_for_known_struct_root(root) else {
+            return Ok(None);
+        };
+        self.intern_prebuilt_host(addr, &classdef).map(Some)
+    }
+
+    /// Project one real pointer field onto an already interned live parent.
+    /// The child class comes only from `FieldRow.ty`; an unknown declared
+    /// type leaves the field absent for the on-demand read path.
+    pub fn intern_prebuilt_ptr_field(
+        self: &Rc<Self>,
+        parent: &HostObject,
+        owner: &str,
+        field: &str,
+        child_addr: i64,
+    ) -> Result<bool, AnnotatorError> {
+        let Some(child) = self.intern_prebuilt_field(child_addr, owner, field)? else {
+            return Ok(false);
+        };
+        let source = self
+            .interned_prebuilts
+            .borrow()
+            .values()
+            .find(|entry| entry.host == *parent)
+            .map(|entry| Arc::clone(&entry.source))
+            .ok_or_else(|| {
+                AnnotatorError::new(format!("prebuilt parent {parent:?} is not interned"))
+            })?;
+        source
+            .fields
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(field.to_string(), ConstValue::HostObject(child));
+        Ok(true)
+    }
+
+    /// Record the live pointer of a freeze field
+    /// (`description.py` `FrozenDesc` `getattr(pyobj, attr)`).
+    pub(crate) fn note_prebuilt_ptr_field(&self, parent_addr: i64, field: &str, child_addr: i64) {
+        self.prebuilt_ptr_fields
+            .borrow_mut()
+            .insert((parent_addr, field.to_string()), child_addr);
+    }
+
+    fn live_ptr_field(&self, parent_addr: i64, field: &str) -> Option<i64> {
+        self.prebuilt_ptr_fields
+            .borrow()
+            .get(&(parent_addr, field.to_string()))
+            .copied()
+            .filter(|&addr| addr != 0)
+    }
+
+    fn intern_prebuilt_host(
+        self: &Rc<Self>,
+        addr: i64,
+        classdef: &Rc<RefCell<ClassDef>>,
+    ) -> Result<HostObject, AnnotatorError> {
+        let class_name = classdef.borrow().name.clone();
+        let intern_key = self.intern_class_key(&class_name);
+        let cache_key = (
+            addr,
+            super::description::ClassDefKey::from_classdef(classdef),
+        );
+        if let Some(existing) = self.interned_prebuilts.borrow().get(&cache_key) {
+            return Ok(existing.host.clone());
+        }
+        let class_obj = classdef.borrow().classdesc.borrow().pyobj.clone();
+        // Insert the parent before visiting children so a self-typed
+        // pointer terminates (`bookkeeper.py` `descs` keyed by
+        // `Constant(pyobj)`). `FrozenDesc._read_attribute` is
+        // `getattr(pyobj, attr)` (`description.py`): intern a nested
+        // field only from its live pointer. A missing note leaves the
+        // field to `s_read_attribute` on demand.
+        let prebuilt = Arc::new(InternedPrebuilt {
+            addr,
+            owner: class_name.clone(),
+            bookkeeper_owner: Arc::clone(&self.prebuilt_owner),
+            thread: std::thread::current().id(),
+            layout: self.prebuilt_field_layout(&class_name, &intern_key),
+            fields: Mutex::new(IndexMap::new()),
+        });
+        let host = HostObject::new_native_instance(class_obj, prebuilt.clone());
+        self.interned_prebuilts.borrow_mut().insert(
+            cache_key,
+            InternedPrebuiltEntry {
+                classdef: Rc::clone(classdef),
+                host: host.clone(),
+                source: prebuilt.clone(),
+            },
+        );
+        if !self.classdef_is_freeze(classdef) {
+            return Ok(host);
+        }
+        let field_rows: Vec<(String, String)> = {
+            let guard = self.struct_fields.borrow();
+            let Some(reg) = guard.as_ref() else {
+                return Ok(host);
+            };
+            reg.field_rows(&class_name)
+                .or_else(|| reg.field_rows(&intern_key))
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| (row.name.clone(), row.ty.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for (name, ty) in field_rows {
+            // A fn-pointer / vtable slot is not a nested instance
+            // (`history.getkind` of `Ptr(FuncType)` is `'int'`). Intern
+            // as HostObject would make FrozenDesc.s_read_attribute a
+            // Ref instance and ClassDef.s_getattr Integer ∪ PBC fail.
+            // A fat `&dyn Trait` is two words (`imp.len` Signed);
+            // intern of one live address as a classed instance is the
+            // data word, not the field.
+            if !self.freeze_nested_field_is_instance_ptr(&class_name, &intern_key, &name, &ty) {
+                continue;
+            }
+            let Some(child_addr) = self.live_ptr_field(addr, &name) else {
+                continue;
+            };
+            // Field rows keep the layout spelling (`&Cache<K,V>`, `*mut T`).
+            // `getuniqueclassdef_for_struct_root` keys ClassDef identity on
+            // the class object (`bookkeeper.py` `getdesc`); a pointer prefix
+            // would mint a different class than the freeze harvest named.
+            // Freeze nested fields become SomePBC at `immutablevalue`; a
+            // non-freeze nested field (`SpaceAttr`, `SysState`) hits the
+            // early return above and intern as SomeInstance.
+            let peeled = peel_pointer_and_generics(&ty);
+            if peeled.is_empty() {
+                continue;
+            }
+            let Ok(nested_cd) = self.getuniqueclassdef_for_struct_root(peeled) else {
+                continue;
+            };
+            let Ok(nested) = self.intern_prebuilt_host(child_addr, &nested_cd) else {
+                continue;
+            };
+            prebuilt
+                .fields
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name, ConstValue::HostObject(nested));
+        }
+        Ok(host)
+    }
+
+    fn prebuilt_field_layout(&self, owner: &str, intern_key: &str) -> Vec<PrebuiltField> {
+        let Some(layouts) = self.struct_layouts.borrow().clone() else {
+            return Vec::new();
+        };
+        let Some((_, layout)) =
+            layout_for_owner(&layouts, owner).or_else(|| layout_for_owner(&layouts, intern_key))
+        else {
+            return Vec::new();
+        };
+        let registry = self.struct_fields.borrow();
+        let Some(rows) = registry
+            .as_ref()
+            .and_then(|reg| reg.field_rows(owner).or_else(|| reg.field_rows(intern_key)))
+        else {
+            return Vec::new();
+        };
+        rows.iter()
+            .filter_map(|row| {
+                if !self.freeze_nested_field_is_instance_ptr(owner, intern_key, &row.name, &row.ty)
+                {
+                    return None;
+                }
+                let field = layout.fields.iter().find(|field| field.name == row.name)?;
+                if field.offset.checked_add(field.size)? > layout.size {
+                    return None;
+                }
+                let ty = row.ty.trim();
+                let pointer = crate::front::typestr::peel_pointer_prefix(ty).is_some()
+                    || row.is_rustc_pointer_niche
+                    || crate::front::mir::is_rustc_pointer_niche_spelling(ty);
+                let size = if pointer {
+                    std::mem::size_of::<usize>()
+                } else {
+                    prebuilt_scalar_size(ty)?
+                };
+                if field.size != size || (row.is_atomic && size > 8) {
+                    return None;
+                }
+                Some(PrebuiltField {
+                    name: row.name.clone(),
+                    ty: ty.to_string(),
+                    offset: field.offset,
+                    pointer,
+                    atomic: row.is_atomic,
+                })
+            })
+            .collect()
+    }
+
+    /// Nested freeze intern is `getattr(pyobj, attr)` of a live instance
+    /// pointer (`description.py` `FrozenDesc`). A fn-pointer / vtable
+    /// slot and a fat `&dyn Trait` field are not that.
+    fn freeze_nested_field_is_instance_ptr(
+        &self,
+        owner: &str,
+        intern_key: &str,
+        name: &str,
+        ty: &str,
+    ) -> bool {
+        if self.is_fnptr_family_field(owner, name) || self.is_fnptr_family_field(intern_key, name) {
+            return false;
+        }
+        if fn_ptr_somevalue_for_spelling_in(ty, Some(self)).is_some() {
+            return false;
+        }
+        if crate::fat_ptr_layout::spelling_is_fat_ptr(ty) {
+            return false;
+        }
+        true
+    }
+
+    /// `signature.py` `annotation` rejects SomeInstance for a frozen class;
+    /// `bookkeeper.py` `immutablevalue` represents each prebuilt by its FrozenDesc.
+    /// A leftover frozen-class input is the union of those prebuilts, including
+    /// subclasses, rather than an invented generic instance or chosen address.
+    pub(crate) fn interned_prebuilt_union(
+        self: &Rc<Self>,
+        classdef: &Rc<RefCell<ClassDef>>,
+    ) -> Result<Option<SomeValue>, AnnotatorError> {
+        if !self.classdef_is_freeze(classdef) {
+            return Ok(None);
+        }
+        self.discover_prebuilt_fields();
+        let hosts: Vec<HostObject> = self
+            .interned_prebuilts
+            .borrow()
+            .values()
+            .filter(|entry| entry.classdef.borrow().issubclass(classdef))
+            .map(|entry| entry.host.clone())
+            .collect();
+        let values = hosts
+            .into_iter()
+            .map(|host| self.immutablevalue(&ConstValue::HostObject(host)))
+            .collect::<Result<Vec<_>, _>>()?;
+        super::model::unionof(values.iter())
+            .map(Some)
+            .map_err(|err| AnnotatorError::new(err.to_string()))
+    }
+
+    /// Follow only fields of typed live roots and the objects they reach.
+    /// Untyped pointer notes cannot establish their parent's class or layout.
+    /// `InstanceSource.s_get_value` supplies the same live getattr reader.
+    fn discover_prebuilt_fields(self: &Rc<Self>) {
+        let _position = self.at_position(None);
+        let mut visited = HashSet::new();
+        loop {
+            let pending: Vec<_> = self
+                .interned_prebuilts
+                .borrow()
+                .iter()
+                .filter(|(key, _)| !visited.contains(*key))
+                .map(|(key, entry)| (*key, Arc::clone(&entry.source)))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for (key, source) in pending {
+                visited.insert(key);
+                let mut names: Vec<String> = source
+                    .layout
+                    .iter()
+                    .filter(|field| field.pointer)
+                    .map(|field| field.name.clone())
+                    .collect();
+                // Explicit live pointer notes are cached by intern_prebuilt_host
+                // only after checking this particular owner's declared rows.
+                names.extend(
+                    source
+                        .fields
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .iter()
+                        .filter(|(_, value)| matches!(value, ConstValue::HostObject(_)))
+                        .map(|(name, _)| name.clone()),
+                );
+                names.sort();
+                names.dedup();
+                for name in names {
+                    let _ = source.get(&name);
+                }
+            }
+        }
+    }
+
+    /// Live addresses in `interned_prebuilts` (`bookkeeper.py` `descs`
+    /// keyed by `Constant(pyobj)`).
+    #[cfg(test)]
+    pub(crate) fn interned_prebuilt_live_addrs(&self) -> Vec<i64> {
+        let mut addrs: Vec<i64> = self
+            .interned_prebuilts
+            .borrow()
+            .keys()
+            .map(|(addr, _)| *addr)
+            .collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        addrs
     }
 
     /// Install the closed `ProfileFunc` family (`setllprofile` /
@@ -2510,6 +3563,78 @@ impl Bookkeeper {
         let s_value = self.project_struct_field_type(ty);
         if self.payload_ptr_promotes_to_instance(ty, &s_value) {
             self.struct_instance_annotation(ty).unwrap_or(s_value)
+        } else {
+            s_value
+        }
+    }
+
+    /// Constructor payload of a fieldless enum is the enum ClassDef.
+    ///
+    /// Named-field intern of the same type stays Signed
+    /// (`project_struct_field_type`). Unit-variant instantiate
+    /// (`intern_enum_variant_host` / `rclass.py`
+    /// `InstanceRepr.convert_const`) is Instance of the variant
+    /// subclass; intern of `__pos_0` must be Instance of the enum
+    /// base so `ClassDef.generalize_attr` unions.
+    fn fieldless_enum_constructor_payload_annotation(
+        self: &Rc<Self>,
+        ty: &str,
+    ) -> Option<SomeValue> {
+        let stripped = constructor_payload_spelling(ty);
+        let named = majit_ir::descr::strip_generic_args(stripped);
+        let is_fieldless = self.struct_fields.borrow().as_ref().is_some_and(|reg| {
+            (reg.is_enum_base(named.as_ref()) && !reg.enum_base_has_payload(named.as_ref()))
+                || (reg.is_enum_base(stripped) && !reg.enum_base_has_payload(stripped))
+        });
+        if !is_fieldless {
+            return None;
+        }
+        self.struct_instance_annotation(stripped)
+    }
+
+    /// Intern of a constructor tuple whose items are classed structs.
+    ///
+    /// `project_struct_field_type` of `ObjectKey` / `IdentityKey` is
+    /// SomePtr (`raw_struct_ptr_annotation` / `&IdentityKey` peel miss)
+    /// while getattr of that field is the classed Instance
+    /// (`unaryop.py` `SomeInstance.setattr`). Rewrite a Ptr item whose
+    /// by-value intern is Instance so `SomeTuple.union` is item-wise
+    /// Instance ∪ Instance. A raw-word item stays Ptr.
+    fn rewrite_constructor_tuple_ptr_items(
+        self: &Rc<Self>,
+        s_value: SomeValue,
+        payload_ty: &str,
+    ) -> SomeValue {
+        let SomeValue::Tuple(t) = &s_value else {
+            return s_value;
+        };
+        let Some(item_tys) = tuple_payload_item_spellings(payload_ty) else {
+            return s_value;
+        };
+        if item_tys.len() != t.items.len() {
+            return s_value;
+        }
+        let mut items = t.items.clone();
+        let mut changed = false;
+        for (item, item_ty) in items.iter_mut().zip(item_tys.iter()) {
+            if !matches!(item, SomeValue::Ptr(_)) {
+                continue;
+            }
+            // ObjectKey intern stays SomePtr so pass-2 can drop the
+            // Tuple (`constructor_tuple_item_is_object_key`). Rewriting
+            // it to Instance would fill a classed item that getattr of
+            // the GcArray key (SomePtr) cannot union with.
+            if somevalue_is_object_key_ptr(item) {
+                continue;
+            }
+            let rewritten = self.by_value_payload_annotation(item_ty);
+            if matches!(rewritten, SomeValue::Instance(_)) {
+                *item = rewritten;
+                changed = true;
+            }
+        }
+        if changed {
+            SomeValue::Tuple(super::model::SomeTuple::new(items))
         } else {
             s_value
         }
@@ -2848,6 +3973,52 @@ impl Bookkeeper {
         stripped.dedup();
         *self.enum_variant_stripped_keys.borrow_mut() = stripped;
         *self.enum_variant_by_discriminant.borrow_mut() = Some(map);
+    }
+
+    /// Discriminant tag of a variant ClassDef (`Result::Ok` → 0).
+    /// Looks up the harvested `enum_variant_by_discriminant` table, then
+    /// the rustc encoding of `Result` / `Option`.
+    pub fn discriminant_of_variant_classdef(
+        &self,
+        classdef: &Rc<RefCell<ClassDef>>,
+    ) -> Option<i64> {
+        let name = classdef.borrow().name.clone();
+        self.discriminant_of_variant_name(&name)
+    }
+
+    pub fn discriminant_of_variant_name(&self, name: &str) -> Option<i64> {
+        let (parent, leaf) = name.rsplit_once("::")?;
+        let leaf = leaf.split('<').next().unwrap_or(leaf);
+        if let Some(tag) = self.lookup_variant_tag(parent, leaf) {
+            return Some(tag);
+        }
+        rust_std_enum_variant_tag(parent, leaf)
+    }
+
+    fn lookup_variant_tag(&self, parent: &str, leaf: &str) -> Option<i64> {
+        let lookup_root = majit_ir::descr::strip_instantiation_suffix(parent);
+        let guard = self.enum_variant_by_discriminant.borrow();
+        let map = guard.as_ref()?;
+        let mut cursor = lookup_root;
+        loop {
+            if let Some(by_discr) = map.get(cursor) {
+                return by_discr
+                    .iter()
+                    .find_map(|(tag, variant)| (variant.as_str() == leaf).then_some(*tag));
+            }
+            if let Some(pl) = cursor.rsplit("::").next()
+                && pl != cursor
+                && let Some(by_discr) = map.get(pl)
+            {
+                return by_discr
+                    .iter()
+                    .find_map(|(tag, variant)| (variant.as_str() == leaf).then_some(*tag));
+            }
+            let Some((next, _)) = cursor.rsplit_once("::") else {
+                return None;
+            };
+            cursor = next;
+        }
     }
 
     /// True when `ty` is a harvested enum whose TypeDecl has zero
@@ -3661,6 +4832,30 @@ impl Bookkeeper {
         projected
     }
 
+    /// List identity of a declared-GC `GcArray` wrapper that has no
+    /// ClassDef (`lltype.py` `GcArray` /
+    /// `struct_root_refuses_classdef_new`). Upstream stores that
+    /// identity on `ClassDef.about_attribute` of the items field;
+    /// harvest CAST dest and body intern share this ListDef
+    /// (`listdef.py` `same_as`, `signature.py` `s_sig.contains`).
+    fn stable_gcarray_wrapper_list(
+        self: &Rc<Self>,
+        gcarray_root: &str,
+        items_ty: &str,
+    ) -> SomeValue {
+        let key = (None, format!("::gcarray_items::{gcarray_root}"));
+        if let Some(existing) = self.projected_roots.borrow().get(&key) {
+            return existing.clone();
+        }
+        let projected = self.project_struct_field_type(items_ty);
+        if matches!(&projected, SomeValue::List(_)) {
+            self.projected_roots
+                .borrow_mut()
+                .insert(key, projected.clone());
+        }
+        projected
+    }
+
     /// `RDict<K, V>` / `RDict<K, V, S>` at an insert/get cast
     /// (`rordereddict.py` `OrderedDictRepr`). The hasher is not a
     /// lattice type. `is_r_dict` stays false: a custom eq/hash dict
@@ -3801,7 +4996,7 @@ impl Bookkeeper {
             if self_obj.is_instance() {
                 call_cleanup_method(self_obj)?;
             }
-            if self_obj.is_instance() && call_freeze_method(self_obj)? {
+            if self_obj.is_instance() && self.call_freeze_method(self_obj)? {
                 let frozendesc = self.getdesc(self_obj)?.as_frozen().ok_or_else(|| {
                     AnnotatorError::new(
                         "Bookkeeper.getdesc(bound method): frozen self did not produce FrozenDesc",
@@ -5059,7 +6254,14 @@ impl Bookkeeper {
                     // (`Option<(K, V)>::Some`) substitutes from the
                     // owner's type args (`instantiate_field_spelling`).
                     if row.ty.contains("??TypeVar") {
-                        row.ty = instantiate_field_spelling(reg, n, &row.ty);
+                        let subst = instantiate_field_spelling(reg, n, &row.ty);
+                        // Template `??TypeVar` is the payload type parameter.
+                        // `register_ref_enum_instantiation_rows` publishes the
+                        // exact key through `positional_field_type` (`&T` for
+                        // a Ref instance). Substitute then wrap the same way
+                        // so intern of the template fallback cannot fill
+                        // SomePtr of `ObjectKey` while setattr writes Instance.
+                        row.ty = crate::front::mir::positional_field_type(&subst);
                     }
                 }
             }
@@ -5085,14 +6287,15 @@ impl Bookkeeper {
                 let Some(attr) = classdef_mut.attrs.get_mut(field_name) else {
                     continue;
                 };
-                let is_untyped_force_shell = matches!(
-                    &attr.s_value,
-                    SomeValue::Instance(inst)
-                        if inst.classdef.is_none()
-                            && !inst.can_be_none
-                            && inst.flags.is_empty()
-                            && inst.base.const_box.is_none()
-                );
+                let is_untyped_force_shell = attr.holds_force_shell()
+                    && matches!(
+                        &attr.s_value,
+                        SomeValue::Instance(inst)
+                            if inst.classdef.is_none()
+                                && !inst.can_be_none
+                                && inst.flags.is_empty()
+                                && inst.base.const_box.is_none()
+                    );
                 if is_untyped_force_shell {
                     attr.s_value = SomeValue::Impossible;
                 }
@@ -5102,11 +6305,14 @@ impl Bookkeeper {
             if row.name == "__class__" {
                 continue;
             }
-            // A variant payload (`FieldDecl::name == None`) is written by
-            // `robjmodel_instantiate` + setattr. Intern that cell through
-            // `by_value_payload_annotation` so dest of
-            // `__cast_instance_intrinsic` and instantiate of a
-            // `raw_word_owner` onto the same type cannot drift.
+            // A variant payload (`FieldDecl::name == None`) or a harvest
+            // that minted `__pos_N` as a named row is written by
+            // `robjmodel_instantiate` + setattr. `positional_field_type`
+            // prefixes `&` on a Ref payload; intern of that spelling
+            // skips the named-struct peel and answers SomePtr. Strip
+            // the prefix and intern through `by_value_payload_annotation`
+            // so dest of `__cast_instance_intrinsic` and instantiate of
+            // a `raw_word_owner` cannot drift.
             // A payload whose rows include a raw pointer (PosixMap.ptr:
             // `*mut u8`) stays SomePtr so `getfield_raw` matches the
             // named-field projection. Named raw fields (`mapped`,
@@ -5121,12 +6327,42 @@ impl Bookkeeper {
             // raw owner write SomePtr (`push_roots` RootScope). Promoting
             // that slot to Instance made setattr refuse Ptr ∪ Instance.
             let owner_leaf = n.rsplit("::").next().unwrap_or(n);
-            let s_value =
-                if row.is_positional && !majit_charon_reader::ullbc::is_closure_leaf(owner_leaf) {
-                    self.by_value_payload_annotation(&row.ty)
+            let constructor_payload = !majit_charon_reader::ullbc::is_closure_leaf(owner_leaf)
+                && (row.is_positional || row.name.starts_with("__pos_"));
+            // Intern-drop spelling checks strip the harvest `&`. Intern of
+            // a constructor payload (positional or harvested `__pos_N`)
+            // is `by_value_payload_annotation` so dest of instantiate
+            // setattr is the same kind as the live source
+            // (`unaryop.py` `SomeInstance.setattr` /
+            // `classdesc.py` `ClassDef.generalize_attr`). A named
+            // non-constructor field stays `project_struct_field_type`.
+            let payload_ty = if constructor_payload {
+                constructor_payload_spelling(&row.ty)
+            } else {
+                row.ty.as_str()
+            };
+            let s_value = if constructor_payload {
+                let s = self.by_value_payload_annotation(&row.ty);
+                let s = self.rewrite_constructor_tuple_ptr_items(s, payload_ty);
+                // Named-field intern of a fieldless enum is Signed
+                // (`project_struct_field_type` /
+                // `fieldless_enum_projects_to_signed_integer`): the
+                // stored word is the discriminant. Constructor payload
+                // intern is the variant ClassDef (`rclass.py`
+                // `getinstancerepr` / intern of unit-variant
+                // `InstanceRepr.convert_const`). `unaryop.py`
+                // `SomeInstance.setattr` of Overflow onto FORCE
+                // Integer of `Result::Err.__pos_0` otherwise unions
+                // Instance ∪ Integer.
+                if matches!(s, SomeValue::Integer(_)) {
+                    self.fieldless_enum_constructor_payload_annotation(payload_ty)
+                        .unwrap_or(s)
                 } else {
-                    self.project_struct_field_type(&row.ty)
-                };
+                    s
+                }
+            } else {
+                self.project_struct_field_type(&row.ty)
+            };
             // A raw owner's `Box<[T]>` is the raw two-word pair, not a list
             // (`raw_owner_boxed_slice_annotation`).
             let raw_owner_boxed_slice = !row.is_positional && self.is_raw_alloc_flavor(n);
@@ -5142,6 +6378,32 @@ impl Bookkeeper {
             // (`assembler` suffixes `.len`); getattr of that name must
             // annotate without unioning Integer onto the Vec field itself.
             let field_is_vec = matches!(&s_value, SomeValue::RustVec(_) | SomeValue::List(_));
+            // Intern SomePtr of a positional `ObjectKey` cannot union
+            // with constructor setattr of the classed Instance
+            // (`llannotation.py` `pairtype(SomePtr, SomeObject).union`).
+            // Leave lattice bottom so `ClassDef.generalize_attr`
+            // installs the live source. A harvested `raw_word_owner`
+            // (PosixMap) is not ObjectKey and still fills.
+            let drop_positional_ptr_intern =
+                constructor_payload && somevalue_is_object_key_ptr(&s_value);
+            // `Option::map` of ObjectKey setattr writes SomePtr
+            // (`raw_struct_ptr_annotation`) onto intern Instance of
+            // the classed key. Leave lattice bottom.
+            let drop_positional_object_key_instance =
+                constructor_payload && somevalue_is_object_key_instance(&s_value);
+            // `RDict::get_slot` / `LiveIter::entry_at` getattr of a
+            // GcArray-item `key` is SomePtr. Intern of a leaf
+            // `ObjectKey` tuple item is the classed Instance or that
+            // SomePtr. Filling that Tuple unions `Ptr ∪ Instance` at
+            // setattr. Leave lattice bottom. A GCREF / String item is
+            // not ObjectKey and still fills; a TypeVar tuple of
+            // Impossible items still fills.
+            let drop_positional_tuple_intern = constructor_payload
+                && matches!(
+                    &s_value,
+                    SomeValue::Tuple(t)
+                        if t.items.iter().any(constructor_tuple_item_is_object_key)
+                );
             let mut classdef_mut = classdef.borrow_mut();
             {
                 let attr = classdef_mut
@@ -5158,94 +6420,120 @@ impl Bookkeeper {
                 // information than this registry projection (typed
                 // lists, dicts, strings, classed instances), so
                 // replace it the same way the `Impossible` placeholder
-                // is filled — but ONLY that exact shell; any other
-                // value was produced by real annotation flow and stays
-                // (RPython grows class attrs monotonically).
-                let is_untyped_force_shell = matches!(
-                    &attr.s_value,
-                    SomeValue::Instance(inst)
-                        if inst.classdef.is_none()
-                            && !inst.can_be_none
-                            && inst.flags.is_empty()
-                            && inst.base.const_box.is_none()
-                );
+                // is filled — but ONLY the recorded FORCE shell; any
+                // other value was produced by real annotation flow and
+                // stays (RPython grows class attrs monotonically via
+                // `ClassDef.generalize_attr`).
+                let holds_force = attr.holds_force_shell();
+                let is_untyped_force_shell = holds_force
+                    && matches!(
+                        &attr.s_value,
+                        SomeValue::Instance(inst)
+                            if inst.classdef.is_none()
+                                && !inst.can_be_none
+                                && inst.flags.is_empty()
+                                && inst.base.const_box.is_none()
+                    );
                 // `tyref_to_attr_value_type` banks a raw-storage pointer
                 // (`*mut T` / `ty_is_raw_address`) and `Ptr(FuncType)` as
                 // Int, so FORCE shells `SomeInteger`. Intern is SomePtr
                 // (`raw_struct_ptr_annotation` / `history.getkind` of
-                // `Ptr`). Replace ONLY that exact FORCE shell: leaving it
-                // unions `Integer ∪ Ptr(T)` at setattr of a capture of
-                // the same field. A scalar Int field intern is Integer
-                // and stays. A `fn` / `Option<fn>` field projects
-                // `Impossible` (no declared field seed; setattr unions), so
-                // the Int FORCE shell of a function-pointer spelling is
-                // replaced too.
-                let is_ptr_integer_force_shell = (matches!(&s_value, SomeValue::Ptr(_))
-                    || fn_ptr_somevalue_for_spelling_in(&row.ty, Some(self)).is_some())
-                    && crate::codewriter::annotation_state::valuetype_to_someshell(
-                        &crate::model::ValueType::Int,
-                    )
-                    .is_some_and(|shell| shell == attr.s_value);
+                // `Ptr`). Replace only the recorded FORCE Integer, not
+                // an Integer `generalize_attr` already installed.
+                let is_ptr_integer_force_shell = holds_force
+                    && matches!(&attr.s_value, SomeValue::Integer(_))
+                    && (matches!(&s_value, SomeValue::Ptr(_))
+                        || fn_ptr_somevalue_for_spelling_in(&row.ty, Some(self)).is_some());
                 // `ProfileFunc` / `Option<ProfileFunc>` may still FORCE as
                 // the Int-bank shell (`Ptr(FuncType)` getkind) or the
                 // untyped instance shell. Replace with the PBC projection.
-                let is_profilefunc_force_shell = self.is_profilefunc_type_spelling(&row.ty)
-                    && (is_untyped_force_shell
-                        || crate::codewriter::annotation_state::valuetype_to_someshell(
-                            &crate::model::ValueType::Int,
-                        )
-                        .is_some_and(|shell| shell == attr.s_value));
+                let is_profilefunc_force_shell = holds_force
+                    && self.is_profilefunc_type_spelling(&row.ty)
+                    && (is_untyped_force_shell || matches!(&attr.s_value, SomeValue::Integer(_)));
                 // `tyref_to_attr_value_type` banks `&[u8]` as Int, so FORCE
                 // shells a window field as the Int-bank shell. The layout
                 // spelling is still `{data: CCHARP, len: Signed}`
                 // (`rffi.get_nonmovingbuffer`), and `project_struct_field_type`
                 // answers `dyn_fat_window_annotation`. Replace ONLY that
-                // exact FORCE shell on a window spelling.
-                let is_window_integer_force_shell =
-                    (majit_ir::descr::is_shared_u8_slice_spelling(&row.ty)
-                        || majit_ir::descr::is_option_of_u8_window_spelling(&row.ty))
-                        && crate::codewriter::annotation_state::valuetype_to_someshell(
-                            &crate::model::ValueType::Int,
-                        )
-                        .is_some_and(|shell| shell == attr.s_value);
+                // recorded FORCE shell on a window spelling.
+                let is_window_integer_force_shell = holds_force
+                    && matches!(&attr.s_value, SomeValue::Integer(_))
+                    && (majit_ir::descr::is_shared_u8_slice_spelling(&row.ty)
+                        || majit_ir::descr::is_option_of_u8_window_spelling(&row.ty));
                 // `tyref_to_attr_value_type` banks a raw owner's `Box<[T]>`
                 // data word as Int, so FORCE may shell the field as the
-                // Int-bank shell. Replace ONLY that exact shell with the pair.
-                let is_raw_boxed_slice_integer_force_shell =
-                    matches!(&s_value, SomeValue::Tuple(_))
-                        && substituted_pair
-                        && crate::codewriter::annotation_state::valuetype_to_someshell(
-                            &crate::model::ValueType::Int,
-                        )
-                        .is_some_and(|shell| shell == attr.s_value);
+                // Int-bank shell. Replace ONLY that recorded shell with the pair.
+                let is_raw_boxed_slice_integer_force_shell = holds_force
+                    && matches!(&attr.s_value, SomeValue::Integer(_))
+                    && matches!(&s_value, SomeValue::Tuple(_))
+                    && substituted_pair;
+                // `tyref_to_attr_value_type` banks `[T; N]` / `Vec<T>` as
+                // Int, so FORCE shells the field SomeInteger. Intern is
+                // SomeList (`rlist.py` `ListRepr` / `bookkeeper.py`
+                // `getlistdef`). Replace ONLY that recorded FORCE so a
+                // `FixedObjectArray` wrapper (`about_attribute` of `_items`)
+                // shares one ListDef instead of minting a fresh one per
+                // `project_struct_field_type` fallback
+                // (`listdef.py` listitem identity).
+                let is_list_integer_force_shell = holds_force
+                    && matches!(&attr.s_value, SomeValue::Integer(_))
+                    && matches!(&s_value, SomeValue::List(_));
+                // `tyref_to_attr_value_type` banks a classed GC payload
+                // as Int, so FORCE shells SomeInteger. Intern is the
+                // classed Instance (`rclass.py` `getinstancerepr`).
+                // Replace ONLY that recorded FORCE; a classdef-less
+                // Instance is the F1/F3 raw-handle shell and stays.
+                // Intern Integer is not replaced (`s_int` ∪ `s_uint`).
+                let is_classed_instance_integer_force_shell = holds_force
+                    && matches!(&attr.s_value, SomeValue::Integer(_))
+                    && matches!(
+                        &s_value,
+                        SomeValue::Instance(inst) if inst.classdef.is_some()
+                    );
                 // A transparent scalar is the inner word. Intern of the
                 // wrapper leaf (`&Wrapper`) is `Instance` of that wrapper
                 // while a borrowed wrapper local is the inner word. Replace
                 // that Instance the same way the fn-integer FORCE shell is
                 // replaced, so setattr of the inner word does not union
                 // Integer ∪ Instance.
-                let is_transparent_scalar_instance_shell =
-                    self.transparent_scalar_annotation(&row.ty).is_some()
-                        && matches!(&attr.s_value, SomeValue::Instance(_))
-                        && matches!(s_value, SomeValue::Integer(_));
+                let is_transparent_scalar_instance_shell = holds_force
+                    && self.transparent_scalar_annotation(&row.ty).is_some()
+                    && matches!(&attr.s_value, SomeValue::Instance(_))
+                    && matches!(s_value, SomeValue::Integer(_));
                 // A harvested FnPtr-field family does not intern a field
                 // type (`project_struct_field_type`). The attribute starts
                 // as `s_ImpossibleValue` (`classdesc.py Attribute.__init__`);
                 // `ClassDef.add_source_for_attribute` unions sources onto it.
-                // Drop only the FORCE Int-bank / untyped `SomePtr(FuncType)`
-                // shell of a `fn` spelling — not a real annotation.
+                // Drop only the recorded FORCE Int-bank / untyped
+                // `SomePtr(FuncType)` shell of a `fn` spelling — not a
+                // real annotation.
                 if self.is_fnptr_family_field(n, &row.name) {
-                    let is_int_force_shell =
-                        crate::codewriter::annotation_state::valuetype_to_someshell(
-                            &crate::model::ValueType::Int,
-                        )
-                        .is_some_and(|shell| shell == attr.s_value);
-                    if is_int_force_shell || is_fnptr_type_intern(&attr.s_value) {
+                    if matches!(attr.s_value, SomeValue::Impossible)
+                        || (holds_force && matches!(attr.s_value, SomeValue::Integer(_)))
+                        || is_fnptr_type_intern(&attr.s_value)
+                    {
+                        attr.s_value = SomeValue::Impossible;
+                    }
+                } else if drop_positional_ptr_intern
+                    || drop_positional_tuple_intern
+                    || drop_positional_object_key_instance
+                {
+                    // Reset only lattice bottom, a FORCE shell, or the intern
+                    // this projection itself wrote over that shell.
+                    // `classdesc.py` `Attribute.merge` accumulates via
+                    // `unionof` and never resets an established attribute.
+                    if matches!(attr.s_value, SomeValue::Impossible)
+                        || (holds_force && matches!(&attr.s_value, SomeValue::Integer(_)))
+                        || is_untyped_force_shell
+                        || (holds_force && attr.s_value == s_value)
+                    {
                         attr.s_value = SomeValue::Impossible;
                     }
                 } else if matches!(attr.s_value, SomeValue::Impossible)
                     || (is_untyped_force_shell && !matches!(s_value, SomeValue::Impossible))
                     || is_ptr_integer_force_shell
+                    || is_list_integer_force_shell
+                    || is_classed_instance_integer_force_shell
                     || is_profilefunc_force_shell
                     || is_window_integer_force_shell
                     || is_raw_boxed_slice_integer_force_shell
@@ -5663,6 +6951,7 @@ impl Bookkeeper {
             crate::virtualizable_decl::stamp_host_virtualizable(&host, &key);
             self.stamp_raw_alloc_flavor(&host, &key);
             self.stamp_immutable_fields(&host, &key);
+            self.stamp_freeze_method(&host, &key);
             self.insert_struct_root_class(key, host.clone());
             base_host = Some(host);
         }
@@ -5711,6 +7000,7 @@ impl Bookkeeper {
         crate::virtualizable_decl::stamp_host_virtualizable(&host, &key);
         self.stamp_raw_alloc_flavor(&host, &key);
         self.stamp_immutable_fields(&host, &key);
+        self.stamp_freeze_method(&host, &key);
         self.insert_struct_root_class(key, host.clone());
         host
     }
@@ -5854,6 +7144,7 @@ impl Bookkeeper {
         crate::virtualizable_decl::stamp_host_virtualizable(host, &key);
         self.stamp_raw_alloc_flavor(host, &key);
         self.stamp_immutable_fields(host, &key);
+        self.stamp_freeze_method(host, &key);
         self.insert_struct_root_class(key, host.clone());
         host.clone()
     }
@@ -6348,6 +7639,12 @@ impl Bookkeeper {
         // Instance here made `getitem` of that tuple feed `SomeInstance`
         // into `raw_load`, and `pairtype.rs` has no InstanceRepr→Signed
         // convert.
+        // `rffi.py` `CArrayPtr`: a one-level bool / GCREF cell pointer is
+        // annotated as the same `Ptr(CArray(T))` used by function-pointer
+        // arguments and results.
+        if let Some(cell) = fn_ptr_cell_pointer_lltype(t) {
+            return crate::translator::rtyper::llannotation::lltype_to_annotation(cell);
+        }
         // `rffi.py` `CCHARP`: a raw `*u8` / `CCHARP` field is
         // `lltype_to_annotation(CCHARP)`, same seed `derive_subject_inputcells`
         // uses for a CCHARP Input.
@@ -6356,11 +7653,46 @@ impl Bookkeeper {
                 crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone(),
             );
         }
+        // `rffi.py` `VOIDP` / `VOIDPP`. A raw `*mut c_void` field
+        // (`type HKEY = *mut c_void`) is `lltype_to_annotation(VOIDP)`,
+        // not a classdef-less Instance of Impossible. Intern SomePtr
+        // replaces the Int-kind FORCE Integer
+        // (`is_ptr_integer_force_shell`); leftover getattr of that
+        // Integer otherwise overlays the VOIDP dest.
+        if t == "VOIDPP" || t.ends_with("::VOIDPP") {
+            return crate::translator::rtyper::llannotation::lltype_to_annotation(
+                crate::translator::rtyper::lltypesystem::rffi::VOIDPP.clone(),
+            );
+        }
+        if t == "VOIDP" || t.ends_with("::VOIDP") {
+            return crate::translator::rtyper::llannotation::lltype_to_annotation(
+                crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone(),
+            );
+        }
         if let Some(pointee) = t
             .strip_prefix("*const ")
             .or_else(|| t.strip_prefix("*mut "))
         {
             let pointee = pointee.trim();
+            // `*mut core::ffi::c_void` ends with `::c_void`; a VOIDPP
+            // spelling `*mut *mut core::ffi::c_void` does too after one
+            // peel. Only a pointer-free leaf is VOIDP (`rffi.py`).
+            if is_c_void_leaf_spelling(pointee) {
+                return crate::translator::rtyper::llannotation::lltype_to_annotation(
+                    crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone(),
+                );
+            }
+            if let Some(inner) = pointee
+                .strip_prefix("*const ")
+                .or_else(|| pointee.strip_prefix("*mut "))
+            {
+                let inner = inner.trim();
+                if is_c_void_leaf_spelling(inner) {
+                    return crate::translator::rtyper::llannotation::lltype_to_annotation(
+                        crate::translator::rtyper::lltypesystem::rffi::VOIDPP.clone(),
+                    );
+                }
+            }
             if matches!(
                 pointee,
                 "bool"
@@ -6433,6 +7765,21 @@ impl Bookkeeper {
         // tuple Blocks (`binaryop.py` `tuple_integer_getitem` on Impossible).
         if is_gcref_type_spelling(stripped) {
             return gcref_ptr_annotation();
+        }
+        // `OwnerRootGuard` is one Ref word (`shadowstack.py` `push_roots`
+        // / `pop_roots`). Intern SomePtr cannot noneify (`llannotation.py`
+        // `SomePtr` has no `noneify`); setattr of `None` onto
+        // `Option<OwnerRootGuard>` then raises `_ptr ∪ NoneType`. Intern
+        // the guard as a nullable instance so `SomeInstance.noneify`
+        // (`model.py`) holds the None arm.
+        if is_owner_root_guard_spelling(stripped) {
+            let host = self.intern_class_by_qualname(stripped);
+            let classdef = self.getuniqueclassdef(&host).ok();
+            return SomeValue::Instance(super::model::SomeInstance::new(
+                classdef,
+                true,
+                std::collections::BTreeMap::new(),
+            ));
         }
         match stripped {
             // `lltype_to_annotation(scalar_lltype(spelling))`. `i64` is
@@ -6783,7 +8130,7 @@ impl Bookkeeper {
                 {
                     return s_items;
                 }
-                return self.project_struct_field_type(&items_ty);
+                return self.stable_gcarray_wrapper_list(gcarray_root, &items_ty);
             }
         }
         // Named generic structs in Charon's registry are stored under their
@@ -7788,6 +9135,7 @@ impl Bookkeeper {
         obj: &HostObject,
         raw: &ConstValue,
     ) -> Result<SomeValue, AnnotatorError> {
+        let _position = self.at_position(None);
         // `bookkeeper.py immutablevalue`: `tp is dict or tp is r_dict or
         // tp is OrderedDict or tp is r_ordereddict` sits immediately
         // before the weakref arm. The host-instance half of that
@@ -7962,7 +9310,7 @@ impl Bookkeeper {
         // a `_freeze_` member routes to the frozen-PBC path regardless
         // of its kind (Instance / Module / Opaque all surface their
         // attribute dict the same way).
-        if call_freeze_method(obj)? {
+        if self.call_freeze_method(obj)? {
             let entry = self.getdesc(obj)?;
             let mut pbc = SomePBC::new(vec![entry], false);
             pbc.base.const_box = Some(Constant::new(raw.clone()));
@@ -8396,6 +9744,15 @@ fn instantiation_args_all_concrete(spelling: &str) -> bool {
         && args
             .iter()
             .all(|arg| crate::front::mir::type_arg_is_concrete(arg))
+}
+
+/// `majit_gc::shadow_stack::OwnerRootGuard` — one Ref word
+/// (`shadowstack.py` `push_roots`). Compared by declared path, not by a
+/// leaf suffix that would match a different crate's type of the same name.
+pub(crate) fn is_owner_root_guard_spelling(stripped: &str) -> bool {
+    let stripped = peel_ref_and_ptr_prefixes(stripped);
+    const DECLARED: &str = "majit_gc::shadow_stack::OwnerRootGuard";
+    stripped == "OwnerRootGuard" || spelling_is_declared_path(stripped, DECLARED)
 }
 
 /// `lltype.GCREF` (`llmemory.py` `GCREF = Ptr(GcOpaqueType('GCREF'))`)
@@ -9713,47 +11070,6 @@ fn split_generic_args(input: &str) -> Vec<&str> {
     out
 }
 
-/// RPython `hasattr(x, '_freeze_'); assert x._freeze_() is True`
-/// (bookkeeper.py:332-333).
-///
-/// Returns `Ok(true)` when `_freeze_` is present and returns `True`;
-/// `Ok(false)` when `_freeze_` is absent (caller falls through to the
-/// instance / fallback branch); `Err` when `_freeze_` is present but
-/// the invocation fails or returns something other than `True`
-/// (mirrors the Python `assert x._freeze_() is True` AssertionError).
-///
-/// Upstream RPython runs the `_freeze_` body through real Python. The
-/// Rust port routes through [`HostObject::call_host`], which handles
-/// `NativeCallable` (test fixtures / bootstrap builtins register
-/// these) directly and returns
-/// [`HostCallError::RequiresFlowEvaluator`] for a `UserFunction`
-/// body. The latter surfaces as an explicit
-/// "host-graph evaluator not yet landed" `AnnotatorError`
-/// rather than a generic call failure — this keeps the boundary
-/// between host-executable and flowspace-required callables
-/// discoverable at the callsite.
-fn call_freeze_method(obj: &HostObject) -> Result<bool, AnnotatorError> {
-    let method = match lookup_zero_arg_method(obj, "_freeze_")? {
-        Some(m) => m,
-        None => return Ok(false),
-    };
-    let result = method.call_host(&[]).map_err(|err| {
-        AnnotatorError::new(match err {
-            crate::flowspace::model::HostCallError::RequiresFlowEvaluator(q) => format!(
-                "_freeze_() on {q:?} requires the host-graph evaluator \
-                 (user function body cannot be executed host-side yet)"
-            ),
-            other => format!("_freeze_() call failed: {other}"),
-        })
-    })?;
-    match result {
-        ConstValue::Bool(true) => Ok(true),
-        other => Err(AnnotatorError::new(format!(
-            "_freeze_() must return True, got {other:?}"
-        ))),
-    }
-}
-
 /// RPython `if hasattr(x, '_cleanup_'): x._cleanup_()` (bookkeeper.py:341-342).
 ///
 /// Fires the cleanup method for side-effects and ignores the return
@@ -10363,6 +11679,816 @@ mod tests {
             desc.borrow().immutable_fields.contains("name?"),
             "ClassDesc.immutable_fields={:?}",
             desc.borrow().immutable_fields
+        );
+    }
+
+    #[test]
+    fn set_freeze_classes_stamps_interned_and_later_hosts() {
+        use crate::annotator::model::SomeObjectTrait;
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let interned = bk.intern_class_by_qualname("Q2FreezeHost");
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeHost".to_string(), true),
+            ("Q2FreezeHostLater".to_string(), true),
+        ]));
+        assert!(interned.class_has("_freeze_"));
+        let later = bk.intern_class_by_qualname("Q2FreezeHostLater");
+        assert!(later.class_has("_freeze_"));
+        let other = bk.intern_class_by_qualname("Q2NotFrozen");
+        assert!(!other.class_has("_freeze_"));
+
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2FreezeHost".to_string(),
+            vec![
+                ("child".to_string(), "Q2FreezeHostLater".to_string()),
+                ("base".to_string(), "&Q2FreezeHostLater".to_string()),
+            ],
+        );
+        reg.fields.insert(
+            "Q2FreezeHostLater".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        bk.note_prebuilt_ptr_field(0x1000, "child", 0x1100);
+        bk.note_prebuilt_ptr_field(0x1000, "base", 0x1200);
+
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        let s = bk
+            .intern_prebuilt_instance(0x1000, &classdef)
+            .expect("intern");
+        let SomeValue::PBC(pbc) = &s else {
+            panic!("intern_prebuilt_instance must be SomePBC, got {s:?}");
+        };
+        assert!(s.is_constant());
+        let s_child = bk
+            .immutablevalue(&ConstValue::byte_str("child"))
+            .expect("attr name");
+        let child = bk.pbc_getattr(pbc, &s_child).expect("child getattr");
+        assert!(
+            child.is_constant() && matches!(child, SomeValue::PBC(_)),
+            "nested freeze field must intern as constant SomePBC, got {child:?}"
+        );
+        let s_base = bk
+            .immutablevalue(&ConstValue::byte_str("base"))
+            .expect("attr name");
+        let base = bk.pbc_getattr(pbc, &s_base).expect("base getattr");
+        assert!(
+            base.is_constant() && matches!(base, SomeValue::PBC(_)),
+            "pointer-spelled freeze field must intern as constant SomePBC, got {base:?}"
+        );
+        let dest = bk.getuniqueclassdef(&interned).expect("dest classdef");
+        let folded = bk.try_intern_freeze_cast(&dest, &s).expect("identity cast");
+        assert!(
+            matches!(folded, Some(SomeValue::PBC(_))),
+            "freeze PBC recast to its class is identity, got {folded:?}"
+        );
+        let unique = bk
+            .interned_prebuilt_union(&classdef)
+            .expect("unique interned");
+        assert!(
+            matches!(unique, Some(SomeValue::PBC(_))),
+            "one interned freeze prebuilt is unique, got {unique:?}"
+        );
+        let later_cd = bk.getuniqueclassdef(&later).expect("later classdef");
+        let recast = bk
+            .try_intern_freeze_cast(&later_cd, &s)
+            .expect("other freeze dest");
+        assert!(
+            recast.is_none(),
+            "freeze PBC must not intern as a different freeze class, got {recast:?}"
+        );
+        bk.intern_prebuilt_instance(0x2000, &classdef)
+            .expect("second intern");
+        let unique_two = bk.interned_prebuilt_union(&classdef).expect("two interned");
+        assert!(
+            matches!(unique_two, Some(SomeValue::PBC(ref pbc)) if pbc.descriptions.len() == 2 && !pbc.is_constant()),
+            "two interned freeze addresses form a union, got {unique_two:?}"
+        );
+    }
+
+    #[test]
+    fn intern_prebuilt_reads_live_layout_fields_on_demand() {
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        #[repr(C)]
+        struct Child {
+            value: i64,
+        }
+        #[repr(C)]
+        struct Parent {
+            value: i64,
+            small: i16,
+            unsigned: u64,
+            enabled: bool,
+            single: f32,
+            double: f64,
+            null: *const Child,
+            child: *const Child,
+        }
+        let child = Box::new(Child { value: -91 });
+        let parent = Box::new(Parent {
+            value: -123456789,
+            small: -32000,
+            unsigned: u64::MAX,
+            enabled: true,
+            single: 1.25,
+            double: -2.5,
+            null: std::ptr::null(),
+            child: &*child,
+        });
+        let owner = "Q2LivePrebuiltParent";
+        let leaf = "Q2LivePrebuiltChild";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let leaf_id = majit_ir::descr::StructId::from_canonical(leaf);
+        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from([
+            (owner.to_string(), Some(owner_id)),
+            (leaf.to_string(), Some(leaf_id)),
+        ]));
+        let bk = bk();
+        let mut registry = StructFieldRegistry::default();
+        registry.fields.insert(
+            owner.to_string(),
+            vec![
+                ("value".into(), "i64".into()),
+                ("small".into(), "i16".into()),
+                ("unsigned".into(), "u64".into()),
+                ("enabled".into(), "bool".into()),
+                ("single".into(), "f32".into()),
+                ("double".into(), "f64".into()),
+                ("null".into(), format!("*const {leaf}")),
+                ("child".into(), format!("*const {leaf}")),
+            ],
+        );
+        registry
+            .fields
+            .insert(leaf.to_string(), vec![("value".into(), "i64".into())]);
+        bk.set_struct_fields(Rc::new(registry));
+        bk.set_freeze_classes(HashMap::from([
+            (owner.to_string(), true),
+            (leaf.to_string(), true),
+        ]));
+        macro_rules! field {
+            ($struct:ty, $name:ident, $ty:ty) => {
+                crate::call::StructFieldLayout {
+                    name: stringify!($name).into(),
+                    offset: std::mem::offset_of!($struct, $name),
+                    size: std::mem::size_of::<$ty>(),
+                    flag: majit_ir::descr::ArrayFlag::Signed,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                }
+            };
+        }
+        fn layout<T>(fields: Vec<crate::call::StructFieldLayout>) -> crate::call::StructLayout {
+            crate::call::StructLayout {
+                size: std::mem::size_of::<T>(),
+                align: std::mem::align_of::<T>(),
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields,
+                host: None,
+                ll_struct: RefCell::new(None),
+                ll_struct_by_args: RefCell::new(HashMap::new()),
+            }
+        }
+        let mut control = crate::call::CallControl::new();
+        control.set_struct_layout(
+            owner_id,
+            layout::<Parent>(vec![
+                field!(Parent, value, i64),
+                field!(Parent, small, i16),
+                field!(Parent, unsigned, u64),
+                field!(Parent, enabled, bool),
+                field!(Parent, single, f32),
+                field!(Parent, double, f64),
+                field!(Parent, null, *const Child),
+                field!(Parent, child, *const Child),
+            ]),
+        );
+        control.set_struct_layout(leaf_id, layout::<Child>(vec![field!(Child, value, i64)]));
+        bk.set_struct_layouts(control.struct_layouts_handle());
+        let classdef = bk
+            .getuniqueclassdef_for_struct_root(owner)
+            .expect("parent ClassDef");
+        let host = bk
+            .intern_prebuilt_host(&*parent as *const Parent as i64, &classdef)
+            .expect("live parent");
+        let frozen = bk.getdesc(&host).unwrap().as_frozen().unwrap();
+        for (name, expected) in [
+            ("value", ConstValue::Int(parent.value)),
+            ("small", ConstValue::Int(parent.small as i64)),
+            ("unsigned", ConstValue::UInt(parent.unsigned)),
+            ("enabled", ConstValue::Bool(true)),
+            ("single", ConstValue::SingleFloat(parent.single.to_bits())),
+            ("double", ConstValue::Float(parent.double.to_bits())),
+            ("null", ConstValue::None),
+        ] {
+            let annotation = frozen
+                .borrow()
+                .s_read_attribute(name)
+                .expect("live attribute");
+            assert_eq!(annotation.const_(), Some(&expected), "{name}");
+        }
+        let value = frozen.borrow().read_attribute("child").expect("child");
+        let ConstValue::HostObject(nested) = value else {
+            panic!("child must be a host")
+        };
+        let leaf_cd = bk.getuniqueclassdef_for_struct_root(leaf).unwrap();
+        let canonical = bk
+            .intern_prebuilt_host(&*child as *const Child as i64, &leaf_cd)
+            .unwrap();
+        assert_eq!(nested, canonical, "nested import preserves Arc identity");
+        assert_eq!(
+            host.instance_get("child").unwrap(),
+            ConstValue::HostObject(canonical)
+        );
+        let leaf_desc = bk.getdesc(&nested).unwrap().as_frozen().unwrap();
+        assert_eq!(
+            leaf_desc
+                .borrow()
+                .s_read_attribute("value")
+                .unwrap()
+                .const_(),
+            Some(&ConstValue::Int(-91))
+        );
+        assert_eq!(host.instance_get("absent"), Err(HostGetAttrError::Missing));
+    }
+
+    #[test]
+    fn intern_prebuilt_memo_payload_uses_declared_header_class() {
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(
+            crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+        ) else {
+            return;
+        };
+        let context = crate::front::mir::LowerContext::new(llbc);
+        let registry = context.struct_field_registry();
+        let owner = "baseobjspace::SpaceCacheInstance::ClassDictStrategy";
+        let row = registry
+            .field_rows(owner)
+            .and_then(|rows| rows.iter().find(|row| row.name == "__pos_0"))
+            .expect("declared payload row")
+            .clone();
+        let bk = bk();
+        bk.set_struct_fields(Rc::new(registry));
+        let annotation = bk.by_value_payload_annotation(&row.ty);
+        let SomeValue::Instance(instance) = annotation else {
+            panic!(
+                "declared payload {:?} has no Instance class: {annotation:?}",
+                row.ty
+            );
+        };
+        let classdef = instance.classdef.expect("header ClassDef");
+        let payload = bk
+            .intern_prebuilt_field(0x2000, owner, "__pos_0")
+            .expect("payload intern")
+            .expect("payload host");
+        let expected = bk
+            .intern_prebuilt_host(0x2000, &classdef)
+            .expect("header intern");
+        assert_eq!(
+            payload, expected,
+            "memo payload and declared header class share Arc identity"
+        );
+    }
+
+    #[test]
+    fn intern_prebuilt_address_has_one_host_and_desc_identity() {
+        use crate::front::StructFieldRegistry;
+
+        let bk = bk();
+        let class = bk.intern_class_by_qualname("Q2AddressIdentity");
+        bk.set_freeze_classes(HashMap::from([("Q2AddressIdentity".to_string(), true)]));
+        let mut registry = StructFieldRegistry::default();
+        registry.fields.insert(
+            "Q2AddressIdentity".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        bk.set_struct_fields(Rc::new(registry));
+        let classdef = bk.getuniqueclassdef(&class).expect("classdef");
+
+        let direct = bk
+            .intern_prebuilt_host(0x1000, &classdef)
+            .expect("direct host intern");
+        let through_instance = bk
+            .intern_prebuilt_instance(0x1000, &classdef)
+            .expect("instance intern");
+        let ConstValue::HostObject(instance_host) =
+            through_instance.const_().expect("constant prebuilt")
+        else {
+            panic!("prebuilt constant must be a HostObject");
+        };
+        assert_eq!(
+            direct.identity_id(),
+            instance_host.identity_id(),
+            "HostObject equality is Arc::ptr_eq"
+        );
+
+        let direct_desc = bk.getdesc(&direct).expect("direct desc");
+        let instance_desc = bk.getdesc(instance_host).expect("instance desc");
+        assert_eq!(direct_desc, instance_desc, "one live object has one desc");
+    }
+
+    #[test]
+    fn intern_prebuilt_address_distinguishes_classdefs() {
+        let bk = bk();
+        let left = bk.intern_class_by_qualname("Q2AddressLeft");
+        let right = bk.intern_class_by_qualname("Q2AddressRight");
+        let left_cd = bk.getuniqueclassdef(&left).expect("left classdef");
+        let right_cd = bk.getuniqueclassdef(&right).expect("right classdef");
+
+        let left_host = bk
+            .intern_prebuilt_host(0x1000, &left_cd)
+            .expect("first class");
+        let right_host = bk
+            .intern_prebuilt_host(0x1000, &right_cd)
+            .expect("second class at the same address");
+        assert_ne!(left_host, right_host);
+        assert_eq!(
+            bk.intern_prebuilt_host(0x1000, &left_cd).unwrap(),
+            left_host
+        );
+        assert_eq!(
+            bk.intern_prebuilt_host(0x1000, &right_cd).unwrap(),
+            right_host
+        );
+        assert_eq!(bk.interned_prebuilt_live_addrs(), vec![0x1000]);
+        assert_eq!(bk.interned_prebuilts.borrow().len(), 2);
+    }
+
+    #[test]
+    fn intern_prebuilt_non_freeze_field_is_someinstance() {
+        // `FrozenDesc.s_read_attribute` is `getattr(pyobj, attr)` then
+        // `immutablevalue` (`description.py`). A non-freeze nested field
+        // (`SpaceAttr`, `SysState`) has no `_freeze_`, so it is
+        // SomeInstance, not Impossible.
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let interned = bk.intern_class_by_qualname("Q2FreezeHostAttr");
+        let attr_cls = bk.intern_class_by_qualname("Q2SpaceAttr");
+        bk.set_freeze_classes(HashMap::from([("Q2FreezeHostAttr".to_string(), true)]));
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2FreezeHostAttr".to_string(),
+            vec![("attr".to_string(), "Q2SpaceAttr".to_string())],
+        );
+        reg.fields
+            .insert("Q2SpaceAttr".to_string(), Vec::<(String, String)>::new());
+        bk.set_struct_fields(Rc::new(reg));
+        bk.note_prebuilt_ptr_field(0x3000, "attr", 0x3100);
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        let s = bk
+            .intern_prebuilt_instance(0x3000, &classdef)
+            .expect("intern");
+        let SomeValue::PBC(pbc) = &s else {
+            panic!("intern_prebuilt_instance must be SomePBC, got {s:?}");
+        };
+        let s_attr = bk
+            .immutablevalue(&ConstValue::byte_str("attr"))
+            .expect("attr name");
+        let attr = bk.pbc_getattr(pbc, &s_attr).expect("attr getattr");
+        assert!(
+            matches!(attr, SomeValue::Instance(_)),
+            "non-freeze nested field must intern as SomeInstance, got {attr:?}"
+        );
+        let _ = attr_cls;
+    }
+
+    #[test]
+    fn intern_prebuilt_nested_fields_use_live_addrs() {
+        // `FrozenDesc._read_attribute` is `getattr(pyobj, attr)`
+        // (`description.py`). Two same-typed fields intern at distinct
+        // live addresses; a self-typed pointer hits the parent already
+        // in `descs` and terminates.
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let interned = bk.intern_class_by_qualname("Q2FreezeNest");
+        let leaf = bk.intern_class_by_qualname("Q2FreezeLeaf");
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeNest".to_string(), true),
+            ("Q2FreezeLeaf".to_string(), true),
+        ]));
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2FreezeNest".to_string(),
+            vec![
+                ("a".to_string(), "Q2FreezeLeaf".to_string()),
+                ("b".to_string(), "Q2FreezeLeaf".to_string()),
+                ("inner".to_string(), "Q2FreezeNest".to_string()),
+            ],
+        );
+        reg.fields
+            .insert("Q2FreezeLeaf".to_string(), Vec::<(String, String)>::new());
+        bk.set_struct_fields(Rc::new(reg));
+        bk.note_prebuilt_ptr_field(0x1000, "a", 0x1100);
+        bk.note_prebuilt_ptr_field(0x1000, "b", 0x1200);
+        bk.note_prebuilt_ptr_field(0x1000, "inner", 0x1000);
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        let s = bk
+            .intern_prebuilt_instance(0x1000, &classdef)
+            .expect("intern");
+        let SomeValue::PBC(pbc) = &s else {
+            panic!("intern_prebuilt_instance must be SomePBC, got {s:?}");
+        };
+        let parent = pbc
+            .descriptions
+            .values()
+            .next()
+            .and_then(DescEntry::pyobj)
+            .expect("parent pyobj");
+        let s_a = bk
+            .immutablevalue(&ConstValue::byte_str("a"))
+            .expect("attr a");
+        let a = bk.pbc_getattr(pbc, &s_a).expect("getattr a");
+        let s_b = bk
+            .immutablevalue(&ConstValue::byte_str("b"))
+            .expect("attr b");
+        let b = bk.pbc_getattr(pbc, &s_b).expect("getattr b");
+        let SomeValue::PBC(a_pbc) = &a else {
+            panic!("field a must intern as SomePBC, got {a:?}");
+        };
+        let SomeValue::PBC(b_pbc) = &b else {
+            panic!("field b must intern as SomePBC, got {b:?}");
+        };
+        let a_host = a_pbc
+            .descriptions
+            .values()
+            .next()
+            .and_then(DescEntry::pyobj)
+            .expect("a pyobj");
+        let b_host = b_pbc
+            .descriptions
+            .values()
+            .next()
+            .and_then(DescEntry::pyobj)
+            .expect("b pyobj");
+        assert_ne!(
+            a_host, b_host,
+            "same-typed freeze fields intern as distinct HostObjects"
+        );
+        assert_eq!(a_host.live_ref_addr(), Some(0x1100));
+        assert_eq!(b_host.live_ref_addr(), Some(0x1200));
+        let s_inner = bk
+            .immutablevalue(&ConstValue::byte_str("inner"))
+            .expect("attr inner");
+        let inner = bk.pbc_getattr(pbc, &s_inner).expect("getattr inner");
+        let SomeValue::PBC(inner_pbc) = &inner else {
+            panic!("self-typed field must intern as SomePBC, got {inner:?}");
+        };
+        let inner_host = inner_pbc
+            .descriptions
+            .values()
+            .next()
+            .and_then(DescEntry::pyobj)
+            .expect("inner pyobj");
+        assert_eq!(
+            inner_host, parent,
+            "self-typed field is the parent HostObject"
+        );
+        let _ = leaf;
+    }
+
+    #[test]
+    fn intern_prebuilt_skips_fnptr_field() {
+        // `FrozenDesc._read_attribute` is `getattr(pyobj, attr)`
+        // (`description.py`). A harvested FnPtr-field family is
+        // `SomePBC` of the member functions (`ClassRepr.getclsfield`),
+        // not a nested instance interned at the function address.
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let interned = bk.intern_class_by_qualname("Q2FreezeFnHost");
+        let nested = bk.intern_class_by_qualname("Q2FreezeFnCache");
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeFnHost".to_string(), true),
+            ("Q2FreezeFnCache".to_string(), true),
+        ]));
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2FreezeFnHost".to_string(),
+            vec![
+                ("fromcache".to_string(), "Q2FreezeFnCache".to_string()),
+                ("getclass".to_string(), "fn(*mut u8) -> *mut u8".to_string()),
+            ],
+        );
+        reg.fields.insert(
+            "Q2FreezeFnCache".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        bk.register_fnptr_family_field("Q2FreezeFnHost", "getclass", Vec::new());
+        bk.note_prebuilt_ptr_field(0x6000, "fromcache", 0x6100);
+        bk.note_prebuilt_ptr_field(0x6000, "getclass", 0x6200);
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        let s = bk
+            .intern_prebuilt_instance(0x6000, &classdef)
+            .expect("intern");
+        let SomeValue::PBC(pbc) = &s else {
+            panic!("intern_prebuilt_instance must be SomePBC, got {s:?}");
+        };
+        let s_fn = bk
+            .immutablevalue(&ConstValue::byte_str("getclass"))
+            .expect("attr getclass");
+        let getclass = bk.pbc_getattr(pbc, &s_fn).expect("getattr getclass");
+        assert!(
+            matches!(getclass, SomeValue::Impossible),
+            "fn-pointer field must not intern as a nested instance, got {getclass:?}"
+        );
+        let s_cache = bk
+            .immutablevalue(&ConstValue::byte_str("fromcache"))
+            .expect("attr fromcache");
+        let cache = bk.pbc_getattr(pbc, &s_cache).expect("getattr fromcache");
+        assert!(
+            matches!(cache, SomeValue::PBC(_)),
+            "freeze nested field still interns, got {cache:?}"
+        );
+        let _ = nested;
+    }
+
+    #[test]
+    fn interned_prebuilt_union_walks_typed_roots_not_field_names() {
+        use crate::annotator::model::SomeObjectTrait;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        #[repr(C)]
+        struct Child {
+            link: *const Child,
+        }
+        #[repr(C)]
+        struct Root {
+            edge: *const Child,
+        }
+        #[repr(C)]
+        struct Other {
+            value: i64,
+        }
+        #[repr(C)]
+        struct Unrelated {
+            link: *const Other,
+        }
+        let mut child = Box::new(Child {
+            link: std::ptr::null(),
+        });
+        child.link = &*child;
+        let root = Box::new(Root { edge: &*child });
+        let other = Box::new(Other { value: 17 });
+        let unrelated = Box::new(Unrelated { link: &*other });
+        let bk = bk();
+        let mut registry = StructFieldRegistry::default();
+        registry.fields.insert(
+            "WalkChild".into(),
+            vec![("link".into(), "*const WalkChild".into())],
+        );
+        registry.fields.insert(
+            "WalkRoot".into(),
+            vec![("edge".into(), "*const WalkChild".into())],
+        );
+        registry
+            .fields
+            .insert("WalkOther".into(), vec![("value".into(), "i64".into())]);
+        registry.fields.insert(
+            "WalkUnrelated".into(),
+            vec![("link".into(), "*const WalkOther".into())],
+        );
+        bk.set_struct_fields(Rc::new(registry));
+        bk.set_freeze_classes(HashMap::from([
+            ("WalkChild".into(), true),
+            ("WalkRoot".into(), true),
+            ("WalkOther".into(), true),
+            ("WalkUnrelated".into(), true),
+        ]));
+        let child_id = majit_ir::descr::StructId::from_canonical("WalkChild");
+        let root_id = majit_ir::descr::StructId::from_canonical("WalkRoot");
+        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from([
+            ("WalkChild".to_string(), Some(child_id)),
+            ("WalkRoot".to_string(), Some(root_id)),
+        ]));
+        fn pointer_layout<T>(name: &str, offset: usize) -> crate::call::StructLayout {
+            crate::call::StructLayout {
+                size: std::mem::size_of::<T>(),
+                align: std::mem::align_of::<T>(),
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![crate::call::StructFieldLayout {
+                    name: name.into(),
+                    offset,
+                    size: std::mem::size_of::<usize>(),
+                    flag: majit_ir::descr::ArrayFlag::Signed,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: RefCell::new(None),
+                ll_struct_by_args: RefCell::new(HashMap::new()),
+            }
+        }
+        let mut control = crate::call::CallControl::new();
+        control.set_struct_layout(
+            child_id,
+            pointer_layout::<Child>("link", std::mem::offset_of!(Child, link)),
+        );
+        control.set_struct_layout(
+            root_id,
+            pointer_layout::<Root>("edge", std::mem::offset_of!(Root, edge)),
+        );
+        bk.set_struct_layouts(control.struct_layouts_handle());
+        let child_cd = bk.getuniqueclassdef_for_struct_root("WalkChild").unwrap();
+        let unrelated_cd = bk
+            .getuniqueclassdef_for_struct_root("WalkUnrelated")
+            .unwrap();
+        let unrelated_addr = &*unrelated as *const Unrelated as i64;
+        // This real owner's `link` is WalkOther, despite WalkChild also having
+        // a field named `link`. Neither address is evidence of a WalkChild.
+        bk.note_prebuilt_ptr_field(unrelated_addr, "link", &*other as *const Other as i64);
+        bk.intern_prebuilt_host(unrelated_addr, &unrelated_cd)
+            .unwrap();
+        assert!(matches!(
+            bk.interned_prebuilt_union(&child_cd).unwrap(),
+            Some(SomeValue::Impossible)
+        ));
+
+        let root_cd = bk.getuniqueclassdef_for_struct_root("WalkRoot").unwrap();
+        bk.intern_prebuilt_host(&*root as *const Root as i64, &root_cd)
+            .unwrap();
+        // No pointer note for edge: discovery must use the real layout reader.
+        let Some(SomeValue::PBC(pbc)) = bk.interned_prebuilt_union(&child_cd).unwrap() else {
+            panic!("typed root must discover the child");
+        };
+        assert_eq!(pbc.descriptions.len(), 1);
+        assert!(pbc.is_constant());
+        let host = pbc.descriptions.values().next().unwrap().pyobj().unwrap();
+        assert_eq!(host.live_ref_addr(), Some(&*child as *const Child as i64));
+        assert_eq!(
+            host,
+            bk.intern_prebuilt_host(&*child as *const Child as i64, &child_cd)
+                .unwrap()
+        );
+        assert_eq!(
+            bk.interned_prebuilt_union(&child_cd).unwrap(),
+            Some(SomeValue::PBC(pbc))
+        );
+    }
+
+    #[test]
+    fn interned_prebuilt_union_includes_subclasses() {
+        use crate::annotator::model::SomeObjectTrait;
+        let bk = bk();
+        let base = HostObject::new_class("FrozenUnionBase", vec![]);
+        let sub = HostObject::new_class("FrozenUnionSub", vec![base.clone()]);
+        bk.set_freeze_classes(HashMap::from([
+            ("FrozenUnionBase".into(), true),
+            ("FrozenUnionSub".into(), true),
+        ]));
+        bk.stamp_freeze_method(&base, "FrozenUnionBase");
+        bk.stamp_freeze_method(&sub, "FrozenUnionSub");
+        let base_cd = bk.getuniqueclassdef(&base).unwrap();
+        let sub_cd = bk.getuniqueclassdef(&sub).unwrap();
+        assert!(sub_cd.borrow().issubclass(&base_cd));
+        let base_value = bk.intern_prebuilt_instance(0x1000, &base_cd).unwrap();
+        assert_eq!(
+            bk.interned_prebuilt_union(&base_cd).unwrap(),
+            Some(base_value)
+        );
+        bk.intern_prebuilt_instance(0x2000, &sub_cd).unwrap();
+        let Some(SomeValue::PBC(pbc)) = bk.interned_prebuilt_union(&base_cd).unwrap() else {
+            panic!("base and subclass must form a PBC");
+        };
+        assert_eq!(pbc.descriptions.len(), 2);
+        assert!(!pbc.is_constant());
+        assert!(
+            pbc.descriptions
+                .values()
+                .all(|desc| matches!(desc, DescEntry::Frozen(_)))
+        );
+    }
+
+    #[test]
+    fn harvested_freeze_user_function_is_host_true() {
+        let bk = bk();
+        let class = bk.intern_class_by_qualname("Q2FreezeUserFn");
+        bk.set_freeze_classes(HashMap::from([("Q2FreezeUserFn".to_string(), true)]));
+        let globals = Constant::new(ConstValue::Dict(std::sync::Arc::new(
+            indexmap::IndexMap::new(),
+        )));
+        let gf = GraphFunc::new("pyre_interpreter::baseobjspace::<Impl>::_freeze_", globals);
+        class.class_set(
+            "_freeze_",
+            ConstValue::HostObject(HostObject::new_user_function(gf)),
+        );
+        let inst = HostObject::new_instance(class.clone(), Vec::new());
+        assert!(
+            bk.call_freeze_method(&inst).expect("harvested freeze"),
+            "UserFunction _freeze_ on a harvested freeze class is True"
+        );
+        let existing = class.class_get("_freeze_").expect("restamped");
+        let ConstValue::HostObject(method) = existing else {
+            panic!("_freeze_ must restamp as HostObject, got {existing:?}");
+        };
+        assert!(
+            method.is_host_executable(),
+            "restamp must replace UserFunction with NativeCallable"
+        );
+    }
+
+    #[test]
+    fn harvested_freeze_of_one_cache_owner_does_not_freeze_another() {
+        // `bookkeeper.py` `immutablevalue` tests the object's `_freeze_`,
+        // not a class-name suffix. Harvesting `a::Cache` is not identity
+        // of `b::Cache`.
+        let bk = bk();
+        bk.set_freeze_classes(HashMap::from([("a::Cache".to_string(), true)]));
+        let a = bk.intern_class_by_qualname("a::Cache");
+        let b = bk.intern_class_by_qualname("b::Cache");
+        assert!(a.class_has("_freeze_"));
+        assert!(!b.class_has("_freeze_"));
+        let a_cd = bk.getuniqueclassdef(&a).expect("a classdef");
+        let b_cd = bk.getuniqueclassdef(&b).expect("b classdef");
+        assert!(bk.classdef_is_freeze(&a_cd));
+        assert!(!bk.classdef_is_freeze(&b_cd));
+        let a_inst = HostObject::new_instance(a.clone(), Vec::new());
+        assert!(
+            matches!(
+                bk.immutablevalue(&ConstValue::HostObject(a_inst))
+                    .expect("harvested true"),
+                SomeValue::PBC(_)
+            ),
+            "harvested true owner is FrozenDesc"
+        );
+        let b_inst = HostObject::new_instance(b.clone(), Vec::new());
+        assert!(
+            matches!(
+                bk.immutablevalue(&ConstValue::HostObject(b_inst))
+                    .expect("unrelated same-leaf"),
+                SomeValue::Instance(_)
+            ),
+            "same leaf under a different owner is not FrozenDesc"
+        );
+    }
+
+    #[test]
+    fn harvested_freeze_false_makes_immutablevalue_error() {
+        // `bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`.
+        let bk = bk();
+        bk.set_freeze_classes(HashMap::from([("Q2HarvestedFalse".to_string(), false)]));
+        let class = bk.intern_class_by_qualname("Q2HarvestedFalse");
+        let inst = HostObject::new_instance(class.clone(), Vec::new());
+        let err = bk
+            .immutablevalue(&ConstValue::HostObject(inst))
+            .expect_err("harvested false must fail the True assert");
+        assert!(
+            err.msg
+                .unwrap_or_default()
+                .contains("_freeze_() must return True")
+        );
+    }
+
+    #[test]
+    fn userfunction_freeze_without_harvest_is_not_freeze_class() {
+        // `executioncontext.py` `ExecutionContext._freeze_` raises.
+        // `hasattr` of a UserFunction `_freeze_` is not FrozenDesc
+        // (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+        let bk = bk();
+        let class = bk.intern_class_by_qualname("Q2LiveCtx");
+        let globals = Constant::new(ConstValue::Dict(std::sync::Arc::new(
+            indexmap::IndexMap::new(),
+        )));
+        let gf = GraphFunc::new("Q2LiveCtx._freeze_", globals);
+        class.class_set(
+            "_freeze_",
+            ConstValue::HostObject(HostObject::new_user_function(gf)),
+        );
+        let classdef = bk.getuniqueclassdef(&class).expect("classdef");
+        assert!(
+            !bk.classdef_is_freeze(&classdef),
+            "raise-guard _freeze_ must not classify the class as freeze"
+        );
+    }
+
+    #[test]
+    fn discriminant_of_result_option_uses_rustc_encoding() {
+        let bk = bk();
+        assert_eq!(
+            bk.discriminant_of_variant_name("core::result::Result<i32, E>::Ok"),
+            Some(0)
+        );
+        assert_eq!(
+            bk.discriminant_of_variant_name("core::result::Result<i32, E>::Err"),
+            Some(1)
+        );
+        assert_eq!(
+            bk.discriminant_of_variant_name("core::option::Option<i32>::None"),
+            Some(0)
+        );
+        assert_eq!(
+            bk.discriminant_of_variant_name("core::option::Option<i32>::Some"),
+            Some(1)
+        );
+        assert_eq!(
+            bk.discriminant_of_variant_name("baseobjspace::SpaceCacheInstance::ClassDictStrategy"),
+            None
         );
     }
 
@@ -13374,6 +15500,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn owner_root_guard_projects_nullable_instance_so_none_unions() {
+        // `shadowstack.py` `push_roots`: the guard is one Ref word.
+        // Intern SomePtr cannot noneify (`llannotation.py` SomePtr).
+        use crate::annotator::model::SomeValue;
+        let bk = bk();
+        let s = bk.project_struct_field_type("majit_gc::shadow_stack::OwnerRootGuard");
+        match &s {
+            SomeValue::Instance(inst) => assert!(inst.can_be_none),
+            other => panic!("OwnerRootGuard intern is nullable Instance, got {other:?}"),
+        }
+        let option = bk.project_struct_field_type(
+            "core::option::Option<majit_gc::shadow_stack::OwnerRootGuard>",
+        );
+        match option {
+            SomeValue::Instance(inst) => assert!(inst.can_be_none),
+            other => panic!("Option<OwnerRootGuard> noneifies, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recast_setattr_gcref_onto_intern_owner_root_guard() {
+        use crate::annotator::classdesc::ClassDef;
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+        let bk = bk();
+        let intern = bk.project_struct_field_type("majit_gc::shadow_stack::OwnerRootGuard");
+        let s_ptr = crate::translator::rtyper::llannotation::lltype_to_annotation(GCREF.clone());
+        let s_recast = recast_setattr_to_intern_kind(&intern, s_ptr);
+        assert!(
+            matches!(&s_recast, SomeValue::Instance(_)),
+            "setattr GCREF recasts onto intern OwnerRootGuard Instance, got {s_recast:?}"
+        );
+        let host = bk.intern_class_by_qualname("majit_gc::shadow_stack::OwnerRootGuard");
+        let cd = bk
+            .getuniqueclassdef(&host)
+            .expect("OwnerRootGuard ClassDef");
+        ClassDef::generalize_attr(&cd, "owner_root", Some(s_recast))
+            .expect("setattr GCREF onto intern OwnerRootGuard must generalize");
+    }
+
+    #[test]
+    fn recast_setattr_gcref_onto_intern_string() {
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+        let intern = SomeValue::String(crate::annotator::model::SomeString::new(false, false));
+        let s_ptr = crate::translator::rtyper::llannotation::lltype_to_annotation(GCREF.clone());
+        let s_recast = recast_setattr_to_intern_kind(&intern, s_ptr.clone());
+        assert!(
+            matches!(&s_recast, SomeValue::String(_)),
+            "setattr GCREF recasts onto intern String, got {s_recast:?}"
+        );
+        let s_rev = recast_setattr_to_intern_kind(&s_ptr, intern);
+        assert!(
+            matches!(&s_rev, SomeValue::Ptr(_)),
+            "setattr String recasts onto intern GCREF Ptr, got {s_rev:?}"
+        );
+    }
+
+    #[test]
+    fn recast_setattr_gcref_onto_intern_constant_string_is_general() {
+        use crate::annotator::model::SomeObjectTrait;
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+        let intern = bk()
+            .immutablevalue(&ConstValue::byte_str("hello"))
+            .expect("constant SomeString");
+        assert!(intern.is_constant());
+        let s_ptr = crate::translator::rtyper::llannotation::lltype_to_annotation(GCREF.clone());
+        let s_recast = recast_setattr_to_intern_kind(&intern, s_ptr);
+        assert!(
+            !s_recast.is_constant(),
+            "recast of GCREF onto constant intern String is not constant, got {s_recast:?}"
+        );
+        assert!(
+            s_recast.can_be_none(),
+            "recast of GCREF onto intern String is can_be_None, got {s_recast:?}"
+        );
+        assert!(
+            !intern.contains(&s_recast),
+            "intern constant String does not contain the general recast, so setattr generalizes"
+        );
+    }
+
+    #[test]
+    fn mut_bool_slot_projects_cell_pointer_annotation() {
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rffi::CArrayPtr;
+
+        let bk = bk();
+        let expected = lltype_to_annotation(CArrayPtr(LowLevelType::Bool));
+        for spelling in ["*mut bool", "*const bool", "&mut bool"] {
+            assert_eq!(
+                bk.project_struct_field_type(spelling),
+                expected,
+                "{spelling} slot is CArrayPtr(Bool)"
+            );
+        }
+        assert_eq!(
+            bk.project_struct_field_type("&bool"),
+            crate::annotator::model::s_bool()
+        );
+    }
+
     fn assert_struct_item_gcarray_ptr(s: &SomeValue, spelling: &str) {
         use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
         let SomeValue::Ptr(ptr) = s else {
@@ -15038,6 +17266,44 @@ mod tests {
                 assert!(inst.can_be_none, "a stored raw pointer can be null");
             }
             other => panic!("expected classdef-less instance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_struct_field_type_raw_ptr_to_c_void_is_voidp() {
+        // `rffi.py` `VOIDP` / `VOIDPP`. `*mut c_void` /
+        // `type HKEY = *mut c_void` is `lltype_to_annotation(VOIDP)`,
+        // not a classdef-less Instance of Impossible.
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
+        use crate::translator::rtyper::lltypesystem::rffi::{VOIDP, VOIDPP};
+        let bk = bk();
+        let want_voidp = lltype_to_annotation((*VOIDP).clone());
+        assert!(
+            matches!(want_voidp, SomeValue::Ptr(_)),
+            "VOIDP annotates SomePtr"
+        );
+        for spelling in [
+            "*mut c_void",
+            "*const c_void",
+            "*mut core::ffi::c_void",
+            "*const core::ffi::c_void",
+            "*mut std::ffi::c_void",
+            "VOIDP",
+        ] {
+            assert_eq!(
+                bk.project_struct_field_type(spelling),
+                want_voidp,
+                "{spelling}"
+            );
+        }
+        let want_voidpp = lltype_to_annotation((*VOIDPP).clone());
+        for spelling in ["*mut *mut c_void", "*mut *mut core::ffi::c_void", "VOIDPP"] {
+            assert_eq!(
+                bk.project_struct_field_type(spelling),
+                want_voidpp,
+                "{spelling}"
+            );
         }
     }
 
@@ -21012,7 +23278,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_dead_weakref_returns_none_classdef() {
-        // upstream bookkeeper.py:300-302 — `x1 = x(); if x1 is None:
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — `x1 = x(); if x1 is None:
         // result = SomeWeakRef(None)`.
         use crate::flowspace::model::HostObject;
         let bk = bk();
@@ -21048,7 +23314,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_module_without_freeze_raises() {
-        // upstream bookkeeper.py:349 — a raw Module hits the final
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — a raw Module hits the final
         // `raise AnnotatorError("Don't know how to represent %r")`
         // fallthrough because `module.__class__.__module__ ==
         // '__builtin__'` and it lacks `_freeze_`.
@@ -21067,7 +23333,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_module_with_freeze_routes_to_some_pbc() {
-        // upstream bookkeeper.py:332-338 — any host with `_freeze_`
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — any host with `_freeze_`
         // routes through SomePBC([getdesc(x)]). Upstream first checks
         // `hasattr(x, '_freeze_')` then asserts `x._freeze_() is True`,
         // so the Rust port registers `_freeze_` as a NativeCallable
@@ -21091,7 +23357,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_user_class_instance_routes_to_some_instance() {
-        // upstream bookkeeper.py:339-345 — user-class instance
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — user-class instance
         // (non-`_freeze_`, non-builtin class) routes to
         // `SomeInstance(getuniqueclassdef(x.__class__))` with the
         // instance recorded via `classdef.see_instance(x)`.
@@ -21752,7 +24018,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_runs_cleanup_on_instance() {
-        // upstream bookkeeper.py:341-342:
+        // upstream bookkeeper.py Bookkeeper.immutablevalue:
         //     if hasattr(x, '_cleanup_'): x._cleanup_()
         // The Rust port invokes `_cleanup_` for side effects. We verify
         // the call happens via an AtomicBool (HostCallableFn requires
@@ -21909,7 +24175,7 @@ mod tests {
 
     #[test]
     fn getlistdef_caches_under_none_position() {
-        // upstream bookkeeper.py:180 indexes `self.listdefs[self.
+        // upstream bookkeeper.py Bookkeeper.getlistdef indexes `self.listdefs[self.
         // position_key]` — when position_key is `None`, both calls
         // land on the same dict entry. Rust port mirrors this by
         // using `Option<PositionKey>` as the cache key; two `getlist
@@ -23183,6 +25449,697 @@ mod tests {
     }
 
     #[test]
+    fn struct_root_pass2_drops_force_shell_of_classed_ptr_payload() {
+        // `ObjectKey` intern is SomePtr; constructor setattr writes
+        // SomeInstance (`unaryop.py SomeInstance.setattr`). Both positional
+        // rows and named rows with the harvested `&` prefix must leave
+        // lattice bottom so that constructor setattr can generalize it.
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let inner = "dictkey::ObjectKey";
+        let some = "Option<dictkey::ObjectKey>::Some";
+        for (case, payload_field) in [
+            (
+                "positional",
+                crate::front::semantic::FieldRow::positional("__pos_0", inner),
+            ),
+            (
+                "named reference",
+                crate::front::semantic::FieldRow::named("__pos_0", format!("&{inner}")),
+            ),
+        ] {
+            let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+            let _ids = crate::test_support::register_struct_ids_serialized(
+                std::collections::HashMap::from([(inner.to_string(), Some(inner_id))]),
+            );
+            let bk = bk();
+            crate::annotator::classdesc::register_struct_fields(
+                some,
+                &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+            );
+            let mut reg = StructFieldRegistry::default();
+            reg.fields.insert(
+                inner.to_string(),
+                vec![
+                    ("hash".into(), "i64".into()),
+                    ("obj".into(), "*mut pyobject::PyObject".into()),
+                ],
+            );
+            reg.fields.insert(some.to_string(), vec![payload_field]);
+            bk.set_struct_fields(Rc::new(reg));
+            let mut cc = crate::call::CallControl::new();
+            cc.set_struct_layout(
+                inner_id,
+                crate::call::StructLayout {
+                    size: 16,
+                    align: 8,
+                    gckind: GcKind::Raw,
+                    repr_transparent: false,
+                    fields: vec![
+                        crate::call::StructFieldLayout {
+                            name: "hash".into(),
+                            offset: 0,
+                            size: 8,
+                            flag: majit_ir::descr::ArrayFlag::Signed,
+                            field_type: majit_ir::value::Type::Int,
+                            rank: None,
+                        },
+                        crate::call::StructFieldLayout {
+                            name: "obj".into(),
+                            offset: 8,
+                            size: 8,
+                            flag: majit_ir::descr::ArrayFlag::Pointer,
+                            field_type: majit_ir::value::Type::Int,
+                            rank: None,
+                        },
+                    ],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+                },
+            );
+            bk.set_struct_layouts(cc.struct_layouts_handle());
+            assert!(
+                matches!(bk.project_struct_field_type(inner), SomeValue::Ptr(_)),
+                "empty raw_word_owners still intern a Raw layout as SomePtr"
+            );
+            assert!(
+                bk.instantiate_annotation(inner).is_none(),
+                "non-raw_word_owner instantiate is Instance"
+            );
+            let some_cd = bk
+                .getuniqueclassdef_for_struct_root(some)
+                .expect("Option::Some registers");
+            let payload = some_cd
+                .borrow()
+                .attrs
+                .get("__pos_0")
+                .expect("payload attr projected")
+                .s_value
+                .clone();
+            assert!(
+                matches!(payload, SomeValue::Impossible),
+                "{case}: intern Ptr of a classed payload stays lattice bottom, got {payload:?}"
+            );
+            let host = bk.intern_class_by_qualname(inner);
+            let inner_cd = bk.getuniqueclassdef(&host).expect("ObjectKey classdef");
+            let s_inst = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+                Some(inner_cd),
+                false,
+                std::collections::BTreeMap::new(),
+            ));
+            ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_inst))
+                .expect("setattr Instance must generalize onto lattice bottom");
+        }
+    }
+
+    #[test]
+    fn struct_root_pass2_keeps_established_annotation_on_positional_object_key() {
+        // `drop_positional_ptr_intern` must not reset a real annotation
+        // to lattice bottom. `classdesc.py` `Attribute.merge` accumulates
+        // via `unionof` and never resets.
+        use crate::annotator::classdesc::Attribute;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let inner = "dictkey::ObjectKey";
+        let some = "Option<dictkey::ObjectKey>::Some";
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (inner.to_string(), Some(inner_id)),
+            ]));
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            some,
+            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            inner.to_string(),
+            vec![
+                ("hash".into(), "i64".into()),
+                ("obj".into(), "*mut pyobject::PyObject".into()),
+            ],
+        );
+        reg.fields.insert(
+            some.to_string(),
+            vec![crate::front::semantic::FieldRow::positional(
+                "__pos_0", inner,
+            )],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            inner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "hash".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "obj".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+        let other_host = bk.intern_class_by_qualname("OtherClass");
+        let other_cd = bk
+            .getuniqueclassdef(&other_host)
+            .expect("OtherClass classdef");
+        let some_host = bk.intern_class_by_qualname(some);
+        let some_cd = bk
+            .getuniqueclassdef(&some_host)
+            .expect("Option::Some classdef before projection");
+        {
+            let mut attr = Attribute::new("__pos_0");
+            attr.s_value = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+                Some(other_cd),
+                true,
+                std::collections::BTreeMap::new(),
+            ));
+            assert!(
+                !attr.holds_force_shell(),
+                "established annotation is not a FORCE shell"
+            );
+            some_cd.borrow_mut().attrs.insert("__pos_0".into(), attr);
+        }
+        let some_cd = bk
+            .getuniqueclassdef_for_struct_root(some)
+            .expect("Option::Some registers");
+        let payload = some_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("payload attr projected")
+            .s_value
+            .clone();
+        assert!(
+            !matches!(payload, SomeValue::Impossible),
+            "established annotation must survive drop_positional reset, got {payload:?}"
+        );
+    }
+
+    #[test]
+    fn struct_root_pass2_drops_ref_wrapped_classed_ptr_even_if_raw_word_owner() {
+        // Production `intern_enum_variant_host` projects
+        // `Option<ObjectKey>::Some` through the interned variant key.
+        // `register_ref_enum_instantiation_rows` harvests `&ObjectKey`
+        // (`positional_field_type`). ObjectKey intern is SomePtr
+        // (`raw_struct_ptr_annotation`); leftover getattr of the key is
+        // Instance (`getattr_matches_legacy_kind` skips intern Ptr vs
+        // FieldRead dest Ref). Filling intern Ptr over FORCE then fails
+        // `pairtype(SomePtr, SomeObject).union` at setattr. A harvested
+        // `&` wrap is that Ref dest; drop intern even when the payload
+        // is also in `raw_word_owners` (instantiate SomePtr of PosixMap
+        // is the unwrapped word and still fills).
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let inner = "dictmultiobject::ObjectKey";
+        let option_root = "option::Option";
+        let some = "option::Option<dictmultiobject::ObjectKey>::Some";
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (inner.to_string(), Some(inner_id)),
+            ]));
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            some,
+            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            inner.to_string(),
+            vec![
+                ("hash".into(), "i64".into()),
+                ("obj".into(), "*mut pyobject::PyObject".into()),
+            ],
+        );
+        reg.fields.insert(
+            option_root.to_string(),
+            vec![("__discriminant".into(), "i64".into())],
+        );
+        reg.fields.insert(
+            "option::Option::Some".to_string(),
+            vec![crate::front::semantic::FieldRow::positional(
+                "__pos_0",
+                "??TypeVar",
+            )],
+        );
+        reg.fields.insert(
+            some.to_string(),
+            vec![crate::front::semantic::FieldRow::named(
+                "__pos_0",
+                format!("&{inner}"),
+            )],
+        );
+        reg.raw_word_owners.insert(inner.to_string());
+        harvest_class_identity(
+            &mut reg,
+            option_root,
+            &[option_root, "Option"],
+            crate::front::semantic::LayoutKind::Record,
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            inner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "hash".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "obj".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+        assert!(
+            bk.instantiate_annotation(inner).is_some(),
+            "raw_word_owner instantiate is SomePtr"
+        );
+        let some_cd = bk
+            .getuniqueclassdef_for_enum_variant(
+                "option::Option<dictmultiobject::ObjectKey>",
+                "Some",
+            )
+            .expect("Option::Some variant registers");
+        let payload = some_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("payload attr projected")
+            .s_value
+            .clone();
+        assert!(
+            matches!(payload, SomeValue::Impossible),
+            "harvest `&ObjectKey` intern Ptr stays lattice bottom even when instantiate is SomePtr, got {payload:?}"
+        );
+        let host = bk.intern_class_by_qualname(inner);
+        let inner_cd = bk.getuniqueclassdef(&host).expect("ObjectKey classdef");
+        let s_inst = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+            Some(inner_cd),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_inst))
+            .expect("setattr Instance must generalize onto lattice bottom");
+    }
+
+    #[test]
+    fn struct_root_pass2_drops_positional_tuple_of_classed_ptr() {
+        // `RDict::get_slot` builds `Option<(K, V)>::Some` by newtuple of
+        // getattr `key`/`value` then setattr `__pos_0`. Intern of that
+        // payload as `SomeTuple([Ptr(ObjectKey), …])` unions
+        // `Ptr ∪ Instance` per item (`llannotation.py`
+        // `pairtype(SomePtr, SomeObject).union`). Leave lattice bottom
+        // so `ClassDef.generalize_attr` installs the constructor Tuple.
+        use crate::annotator::model::SomeTuple;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let inner = "dictkey::ObjectKey";
+        let some = "option::Option<(dictkey::ObjectKey,*mut pyobject::PyObject)>::Some";
+        let tuple_ty = "(dictkey::ObjectKey,*mut pyobject::PyObject)";
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (inner.to_string(), Some(inner_id)),
+            ]));
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            some,
+            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            inner.to_string(),
+            vec![
+                ("hash".into(), "i64".into()),
+                ("obj".into(), "*mut pyobject::PyObject".into()),
+            ],
+        );
+        // Production harvest wraps the tuple with `positional_field_type`
+        // (`&(K, V)`) and may mint `__pos_0` as a named row.
+        reg.fields.insert(
+            some.to_string(),
+            vec![crate::front::semantic::FieldRow::named(
+                "__pos_0",
+                format!("&{tuple_ty}"),
+            )],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            inner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "hash".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "obj".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+        let intern_tuple = bk.project_struct_field_type(tuple_ty);
+        let SomeValue::Tuple(t) = &intern_tuple else {
+            panic!("pair payload intern is SomeTuple, got {intern_tuple:?}");
+        };
+        assert!(
+            matches!(t.items[0], SomeValue::Ptr(_)),
+            "ObjectKey item intern is SomePtr, got {:?}",
+            t.items[0]
+        );
+        let some_cd = bk
+            .getuniqueclassdef_for_struct_root(some)
+            .expect("Option<(K,V)>::Some registers");
+        let payload = some_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("payload attr projected")
+            .s_value
+            .clone();
+        assert!(
+            matches!(payload, SomeValue::Impossible),
+            "positional Tuple intern of a classed Ptr item stays lattice bottom, got {payload:?}"
+        );
+        let host = bk.intern_class_by_qualname(inner);
+        let inner_cd = bk.getuniqueclassdef(&host).expect("ObjectKey classdef");
+        let s_key = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+            Some(inner_cd),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let s_val = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+            None,
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        let s_tuple = SomeValue::Tuple(SomeTuple::new(vec![s_key, s_val]));
+        ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_tuple))
+            .expect("setattr Tuple of Instance items must generalize onto lattice bottom");
+    }
+
+    #[test]
+    fn struct_root_pass2_drops_leaf_tuple_of_classed_instance_item() {
+        // Production harvest dual-publishes the `ObjectKey` leaf. Intern
+        // of that leaf is the classed Instance; getattr of the qualified
+        // field is SomePtr. Drop intern Tuple of an ObjectKey Instance
+        // so setattr of getattr Ptr is the first source.
+        use crate::annotator::model::SomeTuple;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let inner = "dictmultiobject::ObjectKey";
+        let some = "Option<(ObjectKey,*mut PyObject)>::Some";
+        let tuple_ty = "(ObjectKey,*mut PyObject)";
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (inner.to_string(), Some(inner_id)),
+            ]));
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            some,
+            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+        );
+        let mut reg = StructFieldRegistry::default();
+        let object_key_rows = vec![
+            ("hash".into(), "i64".into()),
+            ("obj".into(), "*mut pyobject::PyObject".into()),
+        ];
+        reg.fields
+            .insert(inner.to_string(), object_key_rows.clone());
+        reg.fields.insert("ObjectKey".to_string(), object_key_rows);
+        reg.fields.insert(
+            some.to_string(),
+            vec![crate::front::semantic::FieldRow::positional(
+                "__pos_0",
+                format!("&{tuple_ty}"),
+            )],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            inner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "hash".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "obj".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+        let intern_tuple = bk.project_struct_field_type(tuple_ty);
+        let SomeValue::Tuple(t) = &intern_tuple else {
+            panic!("pair payload intern is SomeTuple, got {intern_tuple:?}");
+        };
+        assert!(
+            !t.items.iter().any(|item| matches!(item, SomeValue::Ptr(_))),
+            "leaf ObjectKey item is not SomePtr, got {:?}",
+            t.items
+        );
+        assert!(
+            t.items
+                .iter()
+                .any(|item| matches!(item, SomeValue::Instance(_))),
+            "raw-ptr item is Instance, got {:?}",
+            t.items
+        );
+        let some_cd = bk
+            .getuniqueclassdef_for_struct_root(some)
+            .expect("Option<(K,V)>::Some registers");
+        let payload = some_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("payload attr projected")
+            .s_value
+            .clone();
+        assert!(
+            matches!(payload, SomeValue::Impossible),
+            "intern Tuple of a leaf classed Instance item stays lattice bottom, got {payload:?}"
+        );
+        let s_key = SomeValue::Ptr(match bk.project_struct_field_type(inner) {
+            SomeValue::Ptr(p) => p,
+            other => panic!("qualified ObjectKey intern is SomePtr, got {other:?}"),
+        });
+        let s_val = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+            None,
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        let s_tuple = SomeValue::Tuple(SomeTuple::new(vec![s_key, s_val]));
+        ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_tuple))
+            .expect("setattr Tuple of getattr Ptr must generalize onto lattice bottom");
+    }
+
+    #[test]
+    fn struct_root_pass2_result_ok_option_mut_w_root_interns_instance() {
+        // `w_dict_lookup` instantiate of
+        // `Result<Option<*mut PyObject>, DictKeyError>::Ok` setattr of
+        // SomePtr (`llmemory.GCREF`) onto intern Instance(PyObject)
+        // (`nullable_raw_ptr_annotation` of `*mut PyObject`). Intern
+        // stays the classed Instance; `unaryop.py` `SomeInstance.setattr`
+        // recasts the GCREF word onto that Instance.
+        use crate::annotator::classdesc::ClassDef;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+
+        let pyobj = "pyobject::PyObject";
+        let ok = "result::Result<Option<*mut pyobject::PyObject>,DictKeyError>::Ok";
+        let payload_ty = "Option<*mut pyobject::PyObject>";
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            ok,
+            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(pyobj.to_string(), vec![("header".into(), "i64".into())]);
+        reg.fields.insert(
+            ok.to_string(),
+            vec![crate::front::semantic::FieldRow::positional(
+                "__pos_0", payload_ty,
+            )],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        let intern_opt = bk.by_value_payload_annotation(payload_ty);
+        assert!(
+            somevalue_is_w_root_instance(&intern_opt),
+            "Option<*mut PyObject> intern is Instance(PyObject), got {intern_opt:?}"
+        );
+
+        let ok_a = "result::Result<Option<*mut pyobject::PyObject>,DictKeyError>::Ok";
+        let ok_b = "result::Result<pyobject::PyObject,DictKeyError>::Ok";
+        assert_ne!(
+            bk.intern_class_key(ok_a),
+            bk.intern_class_key(ok_b),
+            "Result::Ok instantiations stay distinct class objects"
+        );
+
+        let ok_cd = bk
+            .getuniqueclassdef_for_struct_root(ok)
+            .expect("Result::Ok registers");
+        let payload = ok_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("payload attr projected")
+            .s_value
+            .clone();
+        assert!(
+            somevalue_is_w_root_instance(&payload),
+            "Result::Ok.__pos_0 of Option<*mut PyObject> intern is Instance(PyObject), got {payload:?}"
+        );
+        let s_inst = recast_setattr_to_intern_kind(
+            &payload,
+            crate::translator::rtyper::llannotation::lltype_to_annotation(GCREF.clone()),
+        );
+        ClassDef::generalize_attr(&ok_cd, "__pos_0", Some(s_inst))
+            .expect("setattr GCREF recast onto intern Instance must generalize");
+    }
+
+    #[test]
+    fn recast_setattr_tuple_gcref_item_onto_intern_w_root_instance() {
+        // `RDict::get_slot` newtuple(getattr key, getattr value) setattr
+        // onto intern Tuple of (String, Instance). Item-wise
+        // `SomeTuple.union` is GCREF ∪ Instance without recast.
+        use crate::annotator::classdesc::ClassDef;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+
+        let pyobj = "pyobject::PyObject";
+        let pair_ty = "(StrKey,*mut pyobject::PyObject)";
+        let some = "option::Option<(StrKey,*mut pyobject::PyObject)>::Some";
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            some,
+            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(pyobj.to_string(), vec![("header".into(), "i64".into())]);
+        reg.fields.insert(
+            some.to_string(),
+            vec![crate::front::semantic::FieldRow::positional(
+                "__pos_0", pair_ty,
+            )],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        let some_cd = bk
+            .getuniqueclassdef_for_struct_root(some)
+            .expect("Option<(K,V)>::Some registers");
+        let payload = some_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("payload attr projected")
+            .s_value
+            .clone();
+        let SomeValue::Tuple(t) = &payload else {
+            panic!("pair payload intern is SomeTuple, got {payload:?}");
+        };
+        assert!(
+            t.items
+                .iter()
+                .any(|item| somevalue_is_w_root_instance(item)),
+            "value item intern is Instance(PyObject), got {:?}",
+            t.items
+        );
+        let s_key = SomeValue::String(crate::annotator::model::SomeString::new(false, false));
+        let s_val = crate::translator::rtyper::llannotation::lltype_to_annotation(GCREF.clone());
+        let s_tuple = SomeValue::Tuple(SomeTuple::new(vec![s_key, s_val]));
+        let s_recast = recast_setattr_to_intern_kind(&payload, s_tuple);
+        ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_recast))
+            .expect("setattr Tuple of GCREF value recast onto intern Instance must generalize");
+    }
+
+    #[test]
     fn struct_root_pass2_replaces_integer_force_shell_of_window_field() {
         use crate::front::StructFieldRegistry;
         let bk = bk();
@@ -23210,6 +26167,140 @@ mod tests {
             "window field must project to dyn_fat_window_annotation, got {:?}",
             buf.s_value
         );
+    }
+
+    #[test]
+    fn struct_root_pass2_replaces_integer_force_shell_of_list_field() {
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        // `tyref_to_attr_value_type` banks `[T; N]` as Int, so FORCE
+        // shells the field SomeInteger. Pass-2 must replace that with
+        // the intern SomeList (`rlist.py` `ListRepr`).
+        crate::annotator::classdesc::register_struct_fields(
+            "ListHolder",
+            &[("items".to_string(), crate::model::ValueType::Int)],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "ListHolder".to_string(),
+            vec![("items".to_string(), "[PyObjectRef; 0]".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let cd = bk
+            .getuniqueclassdef_for_struct_root("ListHolder")
+            .expect("ListHolder registers");
+        let g = cd.borrow();
+        let items = g.attrs.get("items").expect("items attr present");
+        assert!(
+            matches!(items.s_value, SomeValue::List(_)),
+            "list field FORCE Integer must project to SomeList, got {:?}",
+            items.s_value
+        );
+    }
+
+    #[test]
+    fn struct_root_pass2_replaces_integer_force_shell_of_classed_instance_field() {
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        // `tyref_to_attr_value_type` banks a classed GC payload as Int.
+        // Pass-2 must replace that FORCE Integer with intern SomeInstance
+        // (`rclass.py` `getinstancerepr` / `classdesc.py`
+        // `ClassDef.generalize_attr`).
+        crate::annotator::classdesc::register_struct_fields(
+            "InstanceHolder",
+            &[("__pos_0".to_string(), crate::model::ValueType::Int)],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "InstanceHolder".to_string(),
+            vec![("__pos_0".to_string(), "payload::Cell".to_string())],
+        );
+        reg.fields.insert(
+            "payload::Cell".to_string(),
+            vec![("word".to_string(), "i32".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let cd = bk
+            .getuniqueclassdef_for_struct_root("InstanceHolder")
+            .expect("InstanceHolder registers");
+        let g = cd.borrow();
+        let pos0 = g.attrs.get("__pos_0").expect("__pos_0 attr present");
+        assert!(
+            matches!(&pos0.s_value, SomeValue::Instance(inst) if inst.classdef.is_some()),
+            "classed payload FORCE Integer must project to SomeInstance, got {:?}",
+            pos0.s_value
+        );
+    }
+
+    #[test]
+    fn struct_root_pass2_interns_fieldless_enum_constructor_payload_as_instance() {
+        // Named-field intern of a fieldless enum stays Signed
+        // (`fieldless_enum_projects_to_signed_integer`). Constructor
+        // payload intern of `Result::Err.__pos_0` of `RBigIntError` is
+        // Instance of the enum class so setattr of unit-variant
+        // Overflow unions (`unaryop.py` `SomeInstance.setattr` /
+        // `classdesc.py` `ClassDef.generalize_attr`).
+        use crate::annotator::classdesc::ClassDef;
+        use crate::annotator::model::SomeInstance;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::FieldRow;
+
+        let err = "majit_rlib::rbigint::RBigIntError";
+        let overflow = "majit_rlib::rbigint::RBigIntError::Overflow";
+        let result_err = "result::Result<i64,majit_rlib::rbigint::RBigIntError>::Err";
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            result_err,
+            &[("__pos_0".to_string(), crate::model::ValueType::Int)],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            err.to_string(),
+            vec![("__discriminant".to_string(), "u8".to_string())],
+        );
+        reg.fields.insert(
+            overflow.to_string(),
+            Vec::<crate::front::semantic::FieldRow>::new(),
+        );
+        reg.fields.insert(
+            result_err.to_string(),
+            vec![FieldRow::positional("__pos_0", err)],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        match bk.project_struct_field_type(err) {
+            SomeValue::Integer(i) => assert!(
+                !i.unsigned,
+                "named-field intern of fieldless enum stays Signed"
+            ),
+            other => panic!("named-field intern of fieldless enum is Signed, got {other:?}"),
+        }
+
+        let err_cd = bk
+            .getuniqueclassdef_for_struct_root(result_err)
+            .expect("Result::Err registers");
+        let payload = err_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("__pos_0 attr present")
+            .s_value
+            .clone();
+        assert!(
+            matches!(&payload, SomeValue::Instance(inst) if inst.classdef.is_some()),
+            "constructor payload of fieldless enum intern is SomeInstance, got {payload:?}"
+        );
+        let overflow_host = bk.intern_enum_variant_host(err, "Overflow");
+        let overflow_cd = bk
+            .getuniqueclassdef(&overflow_host)
+            .expect("Overflow classdef");
+        let s_overflow = SomeValue::Instance(SomeInstance::new(
+            Some(overflow_cd),
+            false,
+            Default::default(),
+        ));
+        ClassDef::generalize_attr(&err_cd, "__pos_0", Some(s_overflow))
+            .expect("setattr of Overflow onto intern Instance of RBigIntError");
     }
 
     #[test]

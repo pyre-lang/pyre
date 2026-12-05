@@ -14,6 +14,7 @@ use indexmap::IndexSet;
 use indexmap::map::Entry;
 
 use super::bookkeeper::{Bookkeeper, PositionKey};
+use super::classdesc::ClassDef;
 use super::description::{
     DescKey, FunctionDesc, GraphBuilder, GraphCacheKey, SourceGraph, SpecializeResult,
 };
@@ -1528,6 +1529,10 @@ fn new_memo_family(
         let plain: Vec<ConstValue> = args.iter().map(|k| k.0.clone()).collect();
         match compute_one_result(&plain) {
             Ok(value) => {
+                // `specialize.py` `memo` / `MemoTable.compute_one_result`:
+                // `value = func(*args)` then `MemoTable(funcdesc, args, value)`.
+                // Class rebind runs after the family's `borrow_mut`
+                // (`memo` below), where `getuniqueclassdef` may run.
                 let memotable = Rc::new(RefCell::new(MemoTable::new(
                     name.clone(),
                     defaults.clone(),
@@ -1588,6 +1593,185 @@ pub fn memotable_for_args(
             .clone()
     };
     Ok(memotable)
+}
+
+/// Rebind host-minted instance classes in a `specialize:memo` result onto
+/// the annotator's interned ClassDefs (`specialize.py` `memo` /
+/// `MemoTable`; `bookkeeper.py` `immutablevalue` / `getuniqueclassdef`).
+/// Native leaves intern through `intern_prebuilt_instance` so
+/// `rclass.py` `InstanceRepr.convert_const` / `convert_const_exact` see
+/// the live header address.
+fn rebind_memo_table(
+    bk: &Rc<Bookkeeper>,
+    memotable: &Rc<RefCell<MemoTable>>,
+) -> Result<(), AnnotatorError> {
+    let entries: Vec<(Vec<MemoKey>, ConstValue)> = memotable
+        .borrow()
+        .table
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut rebound = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        rebound.push((k, rebind_memo_host_objects(bk, v)?));
+    }
+    let mut table = memotable.borrow_mut();
+    for (k, v) in rebound {
+        table.table.insert(k, v);
+    }
+    Ok(())
+}
+
+fn rebind_memo_host_objects(
+    bk: &Rc<Bookkeeper>,
+    value: ConstValue,
+) -> Result<ConstValue, AnnotatorError> {
+    rebind_memo_const(bk, value, None)
+}
+
+fn rebind_memo_const(
+    bk: &Rc<Bookkeeper>,
+    value: ConstValue,
+    parent_field: Option<&SomeValue>,
+) -> Result<ConstValue, AnnotatorError> {
+    let ConstValue::HostObject(host) = &value else {
+        return Ok(value);
+    };
+    if !host.is_instance() {
+        return Ok(value);
+    }
+    if host.live_ref_addr().is_some() {
+        return rebind_memo_native_leaf(bk, host, parent_field);
+    }
+    // Native dict (`NativeInstanceDict`) is the live rustc object
+    // (`bookkeeper.py` `immutablevalue` of `getattr(pyobj, attr)`).
+    // Only Owned instances are translation-time copies whose class
+    // HostObject is rebound.
+    if host.is_native_instance() {
+        return Ok(value);
+    }
+    let class = host
+        .instance_class()
+        .cloned()
+        .ok_or_else(|| AnnotatorError::new("memo rebind: Owned instance has no __class__"))?;
+    let interned_class = intern_class_for_qualname(bk, class.qualname());
+    let classdef = memo_classdef(bk, class.qualname(), &interned_class)?;
+    let args = host
+        .instance_args()
+        .map(|args| args.to_vec())
+        .unwrap_or_default();
+    let rebuilt = if interned_class == class {
+        host.clone()
+    } else {
+        HostObject::new_instance(interned_class, args)
+    };
+    let keys = host
+        .instance_dict_keys()
+        .map_err(|e| AnnotatorError::new(format!("memo rebind instance_dict_keys: {e:?}")))?;
+    let flags = std::collections::BTreeMap::new();
+    for key in keys {
+        let child = host
+            .instance_get(&key)
+            .map_err(|e| AnnotatorError::new(format!("memo rebind instance_get {key:?}: {e:?}")))?;
+        let field_ann = ClassDef::s_getattr(&classdef, &key, &flags).ok();
+        let rebound = rebind_memo_const(bk, child, field_ann.as_ref())?;
+        rebuilt
+            .instance_set(key, rebound)
+            .map_err(|e| AnnotatorError::new(format!("memo rebind instance_set: {e:?}")))?;
+    }
+    Ok(ConstValue::HostObject(rebuilt))
+}
+
+fn rebind_memo_native_leaf(
+    bk: &Rc<Bookkeeper>,
+    host: &HostObject,
+    parent_field: Option<&SomeValue>,
+) -> Result<ConstValue, AnnotatorError> {
+    let Some(addr) = host.live_ref_addr() else {
+        return Ok(ConstValue::HostObject(host.clone()));
+    };
+    if addr == 0 {
+        return Ok(ConstValue::HostObject(host.clone()));
+    }
+    // Harvested `__pos_0` of a tuple variant is an Instance classdef
+    // (`bookkeeper.py` `immutablevalue` of `getattr(pyobj, attr)`). A
+    // non-Instance field leaves the Native leaf as `host_call` built it.
+    let Some(SomeValue::Instance(field_inst)) = parent_field else {
+        return Ok(ConstValue::HostObject(host.clone()));
+    };
+    let Some(field_cd) = field_inst.classdef.as_ref() else {
+        return Ok(ConstValue::HostObject(host.clone()));
+    };
+    let interned = bk.intern_prebuilt_instance(addr, field_cd)?;
+    interned
+        .const_()
+        .cloned()
+        .ok_or_else(|| AnnotatorError::new("memo intern_prebuilt_instance produced a non-constant"))
+}
+
+fn intern_class_for_qualname(bk: &Rc<Bookkeeper>, qualname: &str) -> HostObject {
+    if let Some((parent, variant)) = split_enum_variant_qualname(qualname)
+        && parent_is_enum(bk, parent)
+    {
+        return bk.intern_enum_variant_host(parent, variant);
+    }
+    bk.intern_class_by_qualname(qualname)
+}
+
+fn memo_classdef(
+    bk: &Rc<Bookkeeper>,
+    qualname: &str,
+    interned_class: &HostObject,
+) -> Result<Rc<RefCell<ClassDef>>, AnnotatorError> {
+    if let Some((parent, variant)) = split_enum_variant_qualname(qualname)
+        && parent_is_enum(bk, parent)
+        && let Ok(cd) = bk.getuniqueclassdef_for_enum_variant(parent, variant)
+    {
+        return Ok(cd);
+    }
+    bk.getuniqueclassdef(interned_class)
+}
+
+fn split_enum_variant_qualname(qualname: &str) -> Option<(&str, &str)> {
+    let (parent, variant) = qualname.rsplit_once("::")?;
+    let variant = variant.split('<').next().unwrap_or(variant);
+    if variant.is_empty() {
+        None
+    } else {
+        Some((parent, variant))
+    }
+}
+
+fn parent_is_enum(bk: &Bookkeeper, parent: &str) -> bool {
+    let parent_leaf =
+        majit_ir::descr::strip_generic_args(parent.rsplit("::").next().unwrap_or(parent));
+    if matches!(parent_leaf.as_ref(), "Result" | "Option") {
+        return true;
+    }
+    if let Some(reg) = bk.struct_fields.borrow().as_ref() {
+        if reg.is_enum_base(parent)
+            || reg.is_enum_base(parent_leaf.as_ref())
+            || reg.enum_base_registry_key(parent).is_some()
+        {
+            return true;
+        }
+        let stripped = crate::front::mir::strip_crate_prefix(parent);
+        if stripped != parent
+            && (reg.is_enum_base(&stripped) || reg.enum_base_registry_key(&stripped).is_some())
+        {
+            return true;
+        }
+    }
+    if let Some(map) = bk.enum_variant_by_discriminant.borrow().as_ref() {
+        if map.contains_key(parent) || map.contains_key(parent_leaf.as_ref()) {
+            return true;
+        }
+        let stripped = crate::front::mir::strip_crate_prefix(parent);
+        if stripped != parent && map.contains_key(&stripped) {
+            return true;
+        }
+    }
+    false
 }
 
 /// RPython `memo(funcdesc, args_s)` (specialize.py).
@@ -1660,13 +1844,20 @@ pub fn memo(
                 // upstream `compute_one_result`: `value = func(*args);
                 // memotable = MemoTable(funcdesc, args, value);
                 // memotable.register_finish(); return memotable`.
+                let memo_bk = bk_weak.clone();
                 v.insert(Rc::new(RefCell::new(new_memo_family(
                     name.clone(),
                     defaults.clone(),
                     bk_weak.clone(),
                     true,
                     "host call",
-                    move |args| (host_call.0)(args),
+                    move |args| {
+                        let bk = memo_bk.upgrade().ok_or_else(|| {
+                            "memo host call: annotation bookkeeper was dropped".to_string()
+                        })?;
+                        let _position = bk.at_position(None);
+                        (host_call.0)(args)
+                    },
                 ))))
                 .clone()
             }
@@ -1703,6 +1894,14 @@ pub fn memo(
             .clone()
     };
 
+    // `specialize.py` `memo`: after `memotables.find`/`union`,
+    // `unionof(*[bookkeeper.immutablevalue(v) for v in memotable.table.values()])`.
+    // `HostCall` has no Bookkeeper, so interned ClassDefs are rebound
+    // onto table values here — after the family's `borrow_mut`, so
+    // `getuniqueclassdef` / `getuniqueclassdef_for_enum_variant` may run
+    // (`bookkeeper.py` `immutablevalue` / `getuniqueclassdef`).
+    rebind_memo_table(&bookkeeper, &memotable)?;
+
     let m = memotable.borrow();
     // upstream: `if memotable.graph is not None: return memotable.graph`.
     if let Some(graph) = m.graph.clone() {
@@ -1722,6 +1921,7 @@ pub fn memo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annotator::description::DescEntry;
     use crate::annotator::model::{SomeBool, SomeInteger, SomeValue};
     use crate::flowspace::model::{ConstValue, Constant};
 
@@ -1779,6 +1979,22 @@ mod tests {
         // upstream: `else: raise AnnotatorError("memo call: argument
         // must be a class or a frozen PBC, got %r")`.
         let s = SomeValue::Integer(SomeInteger::default());
+        let err = all_values(&s).unwrap_err();
+        assert!(err.to_string().contains("must be a class or a frozen PBC"));
+    }
+
+    #[test]
+    fn all_values_someinstance_errors() {
+        // Isolated `ObjSpace::new()` is a non-constant SomeInstance;
+        // `all_values` refuses it the same way as any non-PBC argument.
+        use crate::annotator::classdesc::ClassDef;
+        use crate::annotator::model::SomeInstance;
+        let cdef = Some(ClassDef::new_standalone("isolated.ObjSpace", None));
+        let s = SomeValue::Instance(SomeInstance::new(
+            cdef,
+            false,
+            std::collections::BTreeMap::new(),
+        ));
         let err = all_values(&s).unwrap_err();
         assert!(err.to_string().contains("must be a class or a frozen PBC"));
     }
@@ -2349,6 +2565,245 @@ mod tests {
         assert_ne!(
             MemoKey(ConstValue::Long(two_200.clone())),
             MemoKey(ConstValue::Long(two_200 + 1))
+        );
+    }
+
+    /// `specialize.py` `memo` / `MemoTable` evaluate `func(*args)` then
+    /// `bookkeeper.py` `immutablevalue` / `getuniqueclassdef`. A host-minted
+    /// `Result::Ok` nest is rebound onto interned variant classdefs; the
+    /// Native leaf intern's at the ArcInner header
+    /// (`rclass.py` `InstanceRepr.convert_const` / `convert_const_exact`).
+    #[test]
+    fn memo_rebinds_host_minted_result_ok_onto_interned_classdefs() {
+        use crate::flowspace::model::HostCall;
+        use crate::front::StructFieldRegistry;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        const HEADER: i64 = 0x2000;
+
+        let (_ann, bk) = ann_bk();
+        let mut reg = StructFieldRegistry::default();
+        for root in ["Result", "result::Result"] {
+            reg.fields.insert(
+                root.to_string(),
+                vec![("__discriminant".to_string(), "i64".to_string())],
+            );
+            reg.fields.insert(
+                format!("{root}::Ok"),
+                vec![(
+                    "__pos_0".to_string(),
+                    "SpaceCacheInstance::ClassDictStrategy".to_string(),
+                )],
+            );
+        }
+        for root in ["SpaceCacheInstance", "baseobjspace::SpaceCacheInstance"] {
+            reg.fields.insert(
+                root.to_string(),
+                vec![("__discriminant".to_string(), "i64".to_string())],
+            );
+            reg.fields.insert(
+                format!("{root}::ClassDictStrategy"),
+                vec![("__pos_0".to_string(), "Q2ArcInner".to_string())],
+            );
+        }
+        reg.fields.insert(
+            "Q2ArcInner".to_string(),
+            vec![
+                ("strong".to_string(), "usize".to_string()),
+                ("weak".to_string(), "usize".to_string()),
+                ("data".to_string(), "i64".to_string()),
+            ],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let mut result_vars = HashMap::new();
+        result_vars.insert(0i64, "Ok".to_string());
+        let mut space_vars = HashMap::new();
+        space_vars.insert(0i64, "ClassDictStrategy".to_string());
+        let mut enums = HashMap::new();
+        enums.insert("Result".to_string(), result_vars.clone());
+        enums.insert("result::Result".to_string(), result_vars);
+        enums.insert("SpaceCacheInstance".to_string(), space_vars.clone());
+        enums.insert("baseobjspace::SpaceCacheInstance".to_string(), space_vars);
+        bk.set_enum_variant_by_discriminant(Rc::new(enums));
+
+        // Intern class HostObjects only. ClassDefs are not materialised
+        // before `memo` — `getuniqueclassdef_for_enum_variant` would
+        // `_init_classdef`; rebind must do that itself.
+        let interned_ok_cls = bk.intern_enum_variant_host("Result", "Ok");
+        let interned_variant_cls =
+            bk.intern_enum_variant_host("SpaceCacheInstance", "ClassDictStrategy");
+        fn classdef_inited(bk: &Bookkeeper, class: &HostObject) -> bool {
+            match bk.descs.borrow().get(class) {
+                Some(DescEntry::Class(cd)) => cd
+                    .borrow()
+                    .classdef
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_some(),
+                _ => false,
+            }
+        }
+        assert!(
+            !classdef_inited(&bk, &interned_ok_cls),
+            "precondition: Result::Ok ClassDef must not exist before memo"
+        );
+        assert!(
+            !classdef_inited(&bk, &interned_variant_cls),
+            "precondition: SpaceCacheInstance variant ClassDef must not exist before memo"
+        );
+        let ok_qual = interned_ok_cls.qualname().to_string();
+        let variant_qual = interned_variant_cls.qualname().to_string();
+        let inner_cd = bk
+            .getuniqueclassdef_for_struct_root("Q2ArcInner")
+            .expect("Q2ArcInner classdef");
+        let callback_leaf = bk
+            .intern_prebuilt_instance(HEADER, &inner_cd)
+            .expect("memo callback leaf")
+            .const_()
+            .and_then(|value| match value {
+                ConstValue::HostObject(host) => Some(host.clone()),
+                _ => None,
+            })
+            .expect("memo callback leaf HostObject");
+        let expected_leaf = callback_leaf.clone();
+
+        let minted_ok = HostObject::new_class(ok_qual, Vec::new());
+        let minted_variant = HostObject::new_class(variant_qual, Vec::new());
+        assert_ne!(minted_ok, interned_ok_cls);
+        assert_ne!(minted_variant, interned_variant_cls);
+
+        let variant = HostObject::new_instance(minted_variant, Vec::new());
+        variant
+            .instance_set("__pos_0", ConstValue::HostObject(callback_leaf))
+            .expect("variant __pos_0");
+        let ok = HostObject::new_instance(minted_ok, Vec::new());
+        ok.instance_set("__pos_0", ConstValue::HostObject(variant))
+            .expect("Result::Ok __pos_0");
+
+        let mut func = GraphFunc::new(
+            "memo_getorbuild",
+            Constant::new(ConstValue::Dict(Default::default())),
+        );
+        func.host_call = Some(HostCall(Arc::new(move |_args: &[ConstValue]| {
+            Ok(ConstValue::HostObject(ok.clone()))
+        })));
+        let host = HostObject::new_user_function(func);
+        let fd = FunctionDesc::new(
+            bk.clone(),
+            Some(host),
+            "memo_getorbuild",
+            Signature::new(vec!["x".to_string()], None, None),
+            None,
+            None,
+        );
+        let mut s_true = SomeBool::new();
+        s_true.base.const_box = Some(Constant::new(ConstValue::Bool(true)));
+        let result = memo(&fd, &[Some(SomeValue::Bool(s_true))]).expect("memo");
+        let SpecializeResult::Annotation(s) = result else {
+            panic!("memo must return an annotation until MemoTable.finish");
+        };
+        let SomeValue::Instance(inst) = s.as_ref() else {
+            panic!("expected SomeInstance, got {s:?}");
+        };
+        let ok_cd = bk
+            .getuniqueclassdef_for_enum_variant("Result", "Ok")
+            .expect("Result::Ok after memo");
+        let interned_ok_cls = {
+            let cd = ok_cd.borrow();
+            cd.classdesc.borrow().pyobj.clone()
+        };
+        let interned_variant_cls = {
+            let variant_cd = bk
+                .getuniqueclassdef_for_enum_variant("SpaceCacheInstance", "ClassDictStrategy")
+                .or_else(|_| {
+                    bk.getuniqueclassdef_for_enum_variant(
+                        "baseobjspace::SpaceCacheInstance",
+                        "ClassDictStrategy",
+                    )
+                })
+                .expect("SpaceCacheInstance::ClassDictStrategy after memo");
+            let cd = variant_cd.borrow();
+            cd.classdesc.borrow().pyobj.clone()
+        };
+        let interned_inner_cls = {
+            let inner_cd = bk
+                .getuniqueclassdef_for_struct_root("Q2ArcInner")
+                .expect("Q2ArcInner after memo");
+            let cd = inner_cd.borrow();
+            cd.classdesc.borrow().pyobj.clone()
+        };
+        let got_ok_cd = inst.classdef.as_ref().expect("Result::Ok classdef");
+        assert!(
+            Rc::ptr_eq(got_ok_cd, &ok_cd),
+            "outer classdef must be interned Result::Ok, got {}",
+            got_ok_cd.borrow().name
+        );
+        let ConstValue::HostObject(ok_host) = s.const_().expect("const Result::Ok") else {
+            panic!("const must be HostObject");
+        };
+        let ConstValue::HostObject(variant_host) =
+            ok_host.instance_get("__pos_0").expect("Result::Ok.__pos_0")
+        else {
+            panic!("__pos_0 must be HostObject");
+        };
+        let variant_cls = variant_host.instance_class().expect("variant class");
+        assert!(
+            variant_cls == &interned_variant_cls,
+            "variant class must be interned, got {}",
+            variant_cls.qualname()
+        );
+        let ConstValue::HostObject(leaf_host) = variant_host
+            .instance_get("__pos_0")
+            .expect("variant.__pos_0")
+        else {
+            panic!("variant __pos_0 must be HostObject");
+        };
+        assert_eq!(leaf_host.live_ref_addr(), Some(HEADER));
+        assert_eq!(
+            leaf_host.identity_id(),
+            expected_leaf.identity_id(),
+            "memo rebind must preserve the callback's Arc identity"
+        );
+        let immutable_leaf = bk
+            .immutablevalue(&ConstValue::HostObject(expected_leaf.clone()))
+            .expect("immutablevalue callback leaf");
+        let ConstValue::HostObject(immutable_host) =
+            immutable_leaf.const_().expect("immutable leaf constant")
+        else {
+            panic!("immutable leaf must remain a HostObject");
+        };
+        assert_eq!(
+            leaf_host.identity_id(),
+            immutable_host.identity_id(),
+            "memo callback and later immutablevalue must be Arc::ptr_eq"
+        );
+        let leaf_cls = leaf_host.instance_class().expect("leaf class");
+        assert!(
+            leaf_cls == &interned_inner_cls,
+            "leaf class must be interned ArcInner, got {}",
+            leaf_cls.qualname()
+        );
+
+        fn assert_no_minted(host: &HostObject, interned: &[&HostObject]) {
+            if let Some(cls) = host.instance_class() {
+                assert!(
+                    interned.iter().any(|i| *i == cls),
+                    "new_class-minted class survived: {}",
+                    cls.qualname()
+                );
+            }
+            if let Ok(keys) = host.instance_dict_keys() {
+                for key in keys {
+                    if let Ok(ConstValue::HostObject(child)) = host.instance_get(&key) {
+                        assert_no_minted(&child, interned);
+                    }
+                }
+            }
+        }
+        assert_no_minted(
+            ok_host,
+            &[&interned_ok_cls, &interned_variant_cls, &interned_inner_cls],
         );
     }
 }

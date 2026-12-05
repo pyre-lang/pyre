@@ -5,9 +5,10 @@
 //! not duplicate the object. Ordered maps preserve the host dict's insertion
 //! order without imposing a dense integer key space on class/PBC keys.
 //!
-//! The upstream `getorbuild._annspecialcase_ = "specialize:memo"` still needs
-//! source-callable registration in the translator. This module implements the
-//! host cache, not that registration or target prebuilt-object serialization.
+//! `Cache.getorbuild._annspecialcase_ = "specialize:memo"` (`cache.py`).
+//! `#[specialize_memo]` is that marker; the translator harvests it onto
+//! `GraphFunc.annspecialcase` and the driver supplies `GraphFunc.host_call`.
+//! `Cache._freeze_` admits a prebuilt cache as a PBC.
 
 use std::hash::Hash;
 
@@ -83,6 +84,26 @@ impl<K, V> Cache<K, V> {
             visit(value);
         }
     }
+
+    /// Empty `content`.
+    ///
+    /// `rpython/rlib/cache.py` `Cache` has no `clear`. This method is the
+    /// Rust-ownership teardown that `finish` uses for an isolated space,
+    /// where RPython relies on the GC to collect the cycle.
+    pub fn clear(&self) {
+        let _lock = if let Some(guard) = LOCK.try_lock() {
+            guard
+        } else {
+            let blocked = majit_gc::gc_sync::before_external_block();
+            let guard = LOCK.lock();
+            drop(blocked);
+            guard
+        };
+        let mut guard = self.state.lock();
+        if let Some(state) = guard.as_mut() {
+            state.content.clear();
+        }
+    }
 }
 
 // Cache.getorbuild's inner finally, including Rust panic unwinding.
@@ -106,6 +127,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
 
     /// `Cache.getorbuild`: publish before `_ready`, but clear `_building`
     /// whether `_build` succeeds, fails, or unwinds.
+    #[majit_macros::specialize_memo]
     pub fn getorbuild<B: CacheBuilder<K, V>>(
         &self,
         key: K,
@@ -227,6 +249,19 @@ mod tests {
             &owner.cache.getorbuild(3, &owner).unwrap()
         ));
         assert_eq!(owner.counter.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn clear_empties_content_and_getorbuild_rebuilds() {
+        let owner = MyCache::default();
+        let one = owner.cache.getorbuild(1, &owner).unwrap();
+        assert_eq!(*one, 7);
+        assert_eq!(owner.counter.load(Ordering::Relaxed), 1);
+        owner.cache.clear();
+        let rebuilt = owner.cache.getorbuild(1, &owner).unwrap();
+        assert_eq!(*rebuilt, 7);
+        assert_eq!(owner.counter.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&one, &rebuilt));
     }
 
     #[test]

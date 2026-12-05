@@ -2456,6 +2456,7 @@ impl FunctionDesc {
             SpecializeResult::Annotation(s) => *s,
         };
         // upstream: `s_result = unionof(s_result, s_previous_result)`.
+        // `description.py` `MemoDesc.pycall` keeps `s_result`.
         super::model::unionof([&s_result, s_previous_result])
             .map_err(|e| AnnotatorError::new(format!("MemoDesc.pycall unionof: {}", e)))
     }
@@ -3244,6 +3245,7 @@ impl FrozenDesc {
         &self,
         attr: &str,
     ) -> Result<ConstValue, crate::flowspace::model::HostGetAttrError> {
+        let _position = self.base.bookkeeper.at_position(None);
         (self._read_attribute)(attr)
     }
 
@@ -5364,6 +5366,97 @@ mod tests {
             !s.is_constant(),
             "two distinct results must not be constant"
         );
+    }
+
+    /// `description.py` `MemoDesc.pycall` keeps `s_result`. A memo
+    /// whose declared return is a plain instance stays a plain instance.
+    #[test]
+    fn pycall_memo_plain_instance_is_not_result_wrapped() {
+        use crate::flowspace::model::HostCall;
+        use std::sync::Arc;
+
+        let (_ann, bk) = ann_bk();
+        let class = bk.intern_class_by_qualname("Q2MemoInst");
+        let inst = HostObject::new_instance(class, Vec::new());
+        let mut func = compiled_graph_func("def f(x):\n    return 0\n", Vec::new());
+        func.annspecialcase = Some("specialize:memo".to_string());
+        func.host_call = Some(HostCall(Arc::new(move |_args: &[ConstValue]| {
+            Ok(ConstValue::HostObject(inst.clone()))
+        })));
+        let host = HostObject::new_user_function(func);
+        let entry = bk.getdesc(&host).expect("getdesc");
+        let mut s_true = super::super::model::SomeBool::new();
+        s_true.base.const_box = Some(Constant::new(ConstValue::Bool(true)));
+        let args = ArgumentsForTranslation::new(vec![Some(SomeValue::Bool(s_true))], None, None);
+        let s = entry
+            .as_func_entry()
+            .and_then(|fe| fe.as_memo())
+            .expect("memo")
+            .borrow()
+            .pycall(None, &args, &SomeValue::Impossible, None)
+            .expect("memo pycall");
+        match &s {
+            SomeValue::Instance(inst) => {
+                let name = inst.classdef.as_ref().map(|cd| cd.borrow().name.clone());
+                assert!(
+                    name.as_deref() == Some("Q2MemoInst"),
+                    "plain-instance memo must keep s_result, got {name:?}"
+                );
+            }
+            other => panic!("expected SomeInstance, got {other:?}"),
+        }
+    }
+
+    /// `build_calltable_row` asserts `isinstance(graph, FunctionGraph)`
+    /// (`description.py`). `memo()` returns an annotation until
+    /// `MemoTable.finish` (`specialize.py`) synthesises the dispatch
+    /// graph; `AnnotatorPolicy.no_more_blocks_to_annotate` is what
+    /// drains `pending_specializations`.
+    #[test]
+    fn consider_call_site_of_memo_needs_pending_specialization_finish() {
+        use crate::flowspace::model::HostCall;
+        use std::sync::Arc;
+
+        let (ann, bk) = ann_bk();
+        let mut func = compiled_graph_func("def f(x):\n    return 0\n", Vec::new());
+        func.annspecialcase = Some("specialize:memo".to_string());
+        func.host_call = Some(HostCall(Arc::new(|args: &[ConstValue]| {
+            match args.first() {
+                Some(ConstValue::Bool(true)) => Ok(ConstValue::Int(10)),
+                other => Err(format!("unexpected memo arg: {other:?}")),
+            }
+        })));
+        let host = HostObject::new_user_function(func);
+        let entry = bk.getdesc(&host).expect("getdesc");
+        let fd = entry.as_function().expect("function");
+        let mut s_true = super::super::model::SomeBool::new();
+        s_true.base.const_box = Some(Constant::new(ConstValue::Bool(true)));
+        let args = ArgumentsForTranslation::new(vec![Some(SomeValue::Bool(s_true))], None, None);
+        entry
+            .as_func_entry()
+            .and_then(|fe| fe.as_memo())
+            .expect("memo")
+            .borrow()
+            .pycall(None, &args, &SomeValue::Impossible, None)
+            .expect("memo pycall");
+        assert!(
+            !ann.bookkeeper.pending_specializations.borrow().is_empty(),
+            "MemoTable.register_finish must queue finish"
+        );
+        let err =
+            FunctionDesc::consider_call_site(&[fd.clone()], &args, &SomeValue::Impossible, None)
+                .expect_err("get_graph must reject the annotation until finish");
+        assert!(
+            err.to_string()
+                .contains("annotation where a FunctionGraph was expected"),
+            "got {err}"
+        );
+        ann.policy
+            .borrow()
+            .no_more_blocks_to_annotate(&ann)
+            .expect("MemoTable.finish");
+        FunctionDesc::consider_call_site(&[fd], &args, &SomeValue::Impossible, None)
+            .expect("finish synthesises the dispatch graph for get_graph");
     }
 
     /// A plain function and a memo desc are the one [`DescEntry::Func`]

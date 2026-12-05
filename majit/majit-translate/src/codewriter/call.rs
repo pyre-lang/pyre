@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::annotator::model::SomeObjectTrait;
 use crate::codewriter::jtransform::{GraphTransformConfig, VirtualizableFieldDescriptor};
 use crate::flowspace::argument::Signature;
-use crate::flowspace::model::ConstValue;
+use crate::flowspace::model::{ConstValue, HostCall};
 use crate::jitcode::{BhCallDescr, CallResultErasedKey};
 use crate::model::{
     CallTarget, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn, FunctionGraph,
@@ -4045,6 +4045,20 @@ impl StoreCore {
         Self::slot_header(&slot).map(std::rc::Rc::new)
     }
 
+    /// `func._annspecialcase_ == "specialize:memo"` (`specialize.py memo`).
+    /// Walk GraphStore aliases (`share_trait_impl_funcobj_aliases`) so a
+    /// spelled `cache::Cache::getorbuild` hits the same `MemoDesc`. Never
+    /// `get()` — `MemoDesc.pycall` leaves `funcobj.graph is None`.
+    pub(crate) fn path_has_specialize_memo_hint(&self, path: &CallPath) -> bool {
+        self.alias_paths(path).into_iter().any(|alias| {
+            self.get_built(&alias)
+                .is_some_and(|g| g.has_specialize_memo_hint())
+                || self
+                    .funcobj_header(&alias)
+                    .is_some_and(|g| g.has_specialize_memo_hint())
+        })
+    }
+
     /// The funcobj `path` names, as its attributes read it, without building its graph:
     /// `call.py` reads `_elidable_function_`, `oopspec` and `_jit_look_inside_` off the funcobj.
     /// The built graph when the build already ran; the declared header (`slot_header`) of a
@@ -5679,6 +5693,11 @@ pub struct CallControl {
     /// `rank` on `StructFieldLayout`).  Rank encoding follows
     /// `rpython/rtyper/rclass.py _parse_field_list`.
     pub immutable_fields_by_struct: HashMap<String, Vec<(String, crate::model::ImmutableRank)>>,
+    /// Classes whose inherent `_freeze_` is a harvested translation-time
+    /// bool (`bookkeeper.py` `immutablevalue`). Threaded onto the dual-gate
+    /// bookkeeper so interned classdescs receive NativeCallable
+    /// `_freeze_` returning that harvested value.
+    pub freeze_classes: HashMap<String, bool>,
     /// Structs whose `_alloc_flavor_<Struct>` marker is `"raw"`.
     /// Threaded onto the dual-gate bookkeeper so interned classdescs
     /// receive `class_set("_alloc_flavor_", "raw")` (`rclass.py
@@ -5756,6 +5775,15 @@ pub struct CallControl {
     /// unit-variant prebuilt constants against the intern store that
     /// minted them.
     bookkeeper: std::cell::RefCell<Option<std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>>>,
+    /// Driver `specialize:memo` evaluator (`specialize.py memo` `func(*args)`).
+    /// Copied onto `CallRegistry` so a memo funcobj without its own
+    /// `GraphFunc.host_call` still evaluates at annotation time.
+    memo_host_call: Option<HostCall>,
+    memo_host_call_keys: Vec<CallPath>,
+    /// Live freeze nested pointers (`description.py` `FrozenDesc`
+    /// `getattr(pyobj, attr)`). Copied onto the dual-gate bookkeeper
+    /// before leftover MixLevel intern.
+    prebuilt_ptr_fields: Vec<(i64, String, i64)>,
 }
 
 /// Heuristic struct layout — NOT equivalent to RPython's `symbolic.get_field_token()`.
@@ -6826,6 +6854,7 @@ impl CallControl {
             array_header_size: crate::layout::target_word_size(),
             struct_layouts: Default::default(),
             immutable_fields_by_struct: HashMap::new(),
+            freeze_classes: HashMap::new(),
             raw_alloc_flavor_structs: HashSet::new(),
             exception_class_hints: Vec::new(),
             field0_parents: HashSet::new(),
@@ -6835,6 +6864,9 @@ impl CallControl {
             foreign_opaque_method_externals: Vec::new(),
             atomic_load_decls: Vec::new(),
             bookkeeper: std::cell::RefCell::new(None),
+            memo_host_call: None,
+            memo_host_call_keys: Vec::new(),
+            prebuilt_ptr_fields: Vec::new(),
         };
         cc.stamp_ll_math_llexternal_canraise();
         cc
@@ -9517,6 +9549,9 @@ impl CallControl {
     /// goes through this so a `_jit_look_inside_ = False` trampoline stays
     /// residual the way BFS would have left it.
     pub fn add_candidate_graph_if_look_inside(&mut self, path: CallPath) {
+        if self.function_graphs.path_has_specialize_memo_hint(&path) {
+            return;
+        }
         let path = self.function_graphs.canonical_path(&path);
         let Some(graph) = self.function_graphs.get(&path) else {
             return;
@@ -12065,6 +12100,14 @@ impl CallControl {
         // `direct_call` targets as two paths.
         self.annotate_access_directly(&todo);
         while let Some(path) = todo.pop() {
+            // Seeded helper / wrapper spelling of a `specialize:memo`
+            // funcobj: drop it from the candidate set rather than
+            // `get()`-lifting the original body (`MemoDesc.pycall`).
+            if self.function_graphs.path_has_specialize_memo_hint(&path) {
+                self.candidate_graphs.remove(&path);
+                crate::decline::record(BFS_GATE, "callee-specialize-memo", format_args!("{path}"));
+                continue;
+            }
             let graph = match self.function_graphs.get(&path) {
                 Some(g) => g.clone(),
                 None => {
@@ -12097,6 +12140,20 @@ impl CallControl {
                         // jitcode appeared" into "this named path had no
                         // registered graph at BFS time".
                         if self.candidate_graphs.contains(&callee_path) {
+                            continue;
+                        }
+                        // `MemoDesc.pycall` never recursivecall's the original
+                        // body (`specialize.py memo`). `GraphStore::get` would
+                        // still lift that LLBC body; read the header only.
+                        if self
+                            .function_graphs
+                            .path_has_specialize_memo_hint(&callee_path)
+                        {
+                            crate::decline::record(
+                                BFS_GATE,
+                                "callee-specialize-memo",
+                                format_args!("{callee_path} in {path}"),
+                            );
                             continue;
                         }
                         let graph_ref = match self.function_graphs.get(&callee_path) {
@@ -12749,6 +12806,34 @@ fn value_type_from_param_concretetype(
     }
 }
 
+/// `call.py CallControl.getcalldescr` reads the actual FUNC.ARGS.
+/// A committed Void or supplied singleton FrozenPBC can erase a slot;
+/// known prebuilt instances elsewhere do not describe this argument.
+fn leftover_func_arg_ty(
+    declared: crate::model::ValueType,
+    var: &crate::flowspace::model::Variable,
+) -> crate::model::ValueType {
+    if crate::model::FunctionGraph::concretetype_of(var) == crate::model::ConcreteType::Void {
+        return crate::model::ValueType::Void;
+    }
+    if let Some(annotation) = var.annotation.borrow().as_deref()
+        && let crate::annotator::model::SomeValue::PBC(pbc) = annotation
+    {
+        return if pbc.descriptions.len() == 1
+            && !pbc.can_be_none
+            && pbc
+                .descriptions
+                .values()
+                .all(|desc| matches!(desc, crate::annotator::description::DescEntry::Frozen(_)))
+        {
+            crate::model::ValueType::Void
+        } else {
+            declared
+        };
+    }
+    declared
+}
+
 /// RPython `CallControl.getcalldescr` parity: recover the graph's complete
 /// declared `FUNC.ARGS` sequence before the caller filters `Void`. Parameters
 /// live on `Block.inputargs`, populated by `front::mir`'s parameter
@@ -12757,6 +12842,9 @@ fn value_type_from_param_concretetype(
 /// its defining operation. A slot with no `OpKind::Input` uses
 /// `v.concretetype` (`getkind`); that cell is `Unknown` only before
 /// `setconcretetype`, and consumers still refuse that sentinel.
+/// Leftover rtyped Void of a single FrozenPBC wins over declared Input.ty
+/// (`getFrozenPBCRepr`). A supplied per-argument PBC annotation can also
+/// establish Void before the concrete result has been committed.
 ///
 /// TODO: when `inputargs` is empty we fall back to
 /// scanning leading `OpKind::Input` ops in the startblock.  Unit tests
@@ -12771,18 +12859,22 @@ fn graph_arg_types(graph: &FunctionGraph) -> Vec<crate::model::ValueType> {
             .inputargs
             .iter()
             .map(|arg| {
-                start
-                    .operations
-                    .iter()
-                    .find_map(|op| match &op.kind {
-                        crate::model::OpKind::Input { ty, .. }
-                            if op.result.as_ref() == Some(arg) =>
-                        {
-                            Some(ty.clone())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| value_type_from_param_concretetype(arg))
+                let matching = start.operations.iter().find(|op| {
+                    matches!(
+                        &op.kind,
+                        crate::model::OpKind::Input { .. } if op.result.as_ref() == Some(arg)
+                    )
+                });
+                match matching {
+                    Some(op) => {
+                        let declared = match &op.kind {
+                            crate::model::OpKind::Input { ty, .. } => ty.clone(),
+                            _ => unreachable!(),
+                        };
+                        leftover_func_arg_ty(declared, arg)
+                    }
+                    None => leftover_func_arg_ty(value_type_from_param_concretetype(arg), arg),
+                }
             })
             .collect();
     }
@@ -12791,7 +12883,13 @@ fn graph_arg_types(graph: &FunctionGraph) -> Vec<crate::model::ValueType> {
         .iter()
         .take_while(|op| matches!(op.kind, crate::model::OpKind::Input { .. }))
         .filter_map(|op| match &op.kind {
-            crate::model::OpKind::Input { ty, .. } => Some(ty.clone()),
+            crate::model::OpKind::Input { ty, .. } => {
+                let declared = ty.clone();
+                Some(match op.result.as_ref() {
+                    Some(var) => leftover_func_arg_ty(declared, var),
+                    None => declared,
+                })
+            }
             _ => None,
         })
         .collect()
@@ -13305,6 +13403,14 @@ impl CallControl {
         target: &CallTarget,
     ) -> Option<(CallPath, std::rc::Rc<FunctionGraph>)> {
         let path = self.direct_callee_graph_path(target, None)?;
+        // `MemoDesc.pycall`: `funcobj.graph is None` (`specialize.py memo`).
+        // `GraphStore::get` would lift the Mutex/HashMap body; `getcalldescr`
+        // would then check generic `[Ref, Ref, Ref]` against specialized
+        // `[Ref, Int]` (`call.py` `NON_VOID_ARGS != FUNC.ARGS`). Residual
+        // (`guess_call_kind`) does not look up a graph.
+        if self.function_graphs.path_has_specialize_memo_hint(&path) {
+            return None;
+        }
         let graph = self.function_graphs.get(&path)?;
         Some((path, graph))
     }
@@ -14385,6 +14491,37 @@ impl CallControl {
         };
         self.mark_call_aroundstate_target(path, identity, save_err);
         true
+    }
+
+    /// Stamp `specialize:memo` onto the funcobj `path` names so
+    /// `source_graph_func` copies it onto `GraphFunc.annspecialcase`.
+    /// Annotator policy (`func._annspecialcase_`), not a JIT `DecoratorAttr`.
+    pub fn mark_specialize_memo(&mut self, path: &CallPath) {
+        self.stamp_graph_hint(path, "specialize:memo");
+    }
+
+    /// Driver `specialize:memo` evaluator (`GraphFunc.host_call`).
+    pub fn set_memo_host_call(&mut self, keys: Vec<CallPath>, hook: Option<HostCall>) {
+        self.memo_host_call_keys = keys;
+        self.memo_host_call = hook;
+    }
+
+    /// Driver `specialize:memo` evaluator, if the prepass registered one.
+    pub(crate) fn memo_host_call(&self) -> Option<&HostCall> {
+        self.memo_host_call.as_ref()
+    }
+
+    pub(crate) fn memo_host_call_keys(&self) -> &[CallPath] {
+        &self.memo_host_call_keys
+    }
+
+    /// Live freeze nested pointers (`FrozenDesc` `getattr(pyobj, attr)`).
+    pub fn set_prebuilt_ptr_fields(&mut self, fields: Vec<(i64, String, i64)>) {
+        self.prebuilt_ptr_fields = fields;
+    }
+
+    pub(crate) fn prebuilt_ptr_fields(&self) -> &[(i64, String, i64)] {
+        &self.prebuilt_ptr_fields
     }
 
     /// Write the `func` attributes the decorators behind `hints` set onto the
@@ -29452,6 +29589,136 @@ mod tests {
             ]))),
             CallKind::Regular
         );
+    }
+
+    #[test]
+    fn getcalldescr_drops_leftover_rtyped_void_mixlevel_self() {
+        // leftover unique intern FrozenPBC (`rpbc.py` `getFrozenPBCRepr`)
+        // leftover rtypes Void. Declared Input.ty stays the MIR pointer
+        // bank. `call.py` `getcalldescr` FUNC.ARGS drops that slot.
+        let mut graph = FunctionGraph::new("force_all_frames");
+        let entry = graph.startblock;
+        let self_var = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, self_var.clone());
+        graph.push_op_with_result_var(
+            entry,
+            OpKind::Input {
+                name: "self".into(),
+                ty: ValueType::Ref(Some("*mut Q2ExecCtx".into())),
+                class_root: Some("*mut Q2ExecCtx".into()),
+                param: None,
+            },
+            self_var.clone(),
+        );
+        let flag = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, flag.clone());
+        graph.push_op_with_result_var(
+            entry,
+            OpKind::Input {
+                name: "is_being_profiled".into(),
+                ty: ValueType::Int,
+                class_root: None,
+                param: None,
+            },
+            flag.clone(),
+        );
+        crate::model::FunctionGraph::set_concretetype_of_inline(
+            &self_var,
+            crate::model::ConcreteType::Void,
+        );
+        crate::model::FunctionGraph::set_concretetype_of_inline(
+            &flag,
+            crate::model::ConcreteType::Signed,
+        );
+        let types = graph_non_void_arg_types(&graph, &HashSet::new());
+        assert_eq!(types, vec![Type::Int]);
+    }
+
+    #[test]
+    fn getcalldescr_keeps_runtime_self_with_one_frozen_prebuilt() {
+        // A class-wide singleton is not a value supplied to this call.
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use std::rc::Rc;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let interned = bk.intern_class_by_qualname("Q2ExecCtx");
+        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2ExecCtx".to_string(),
+            vec![("topframeref".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        let supplied = bk
+            .intern_prebuilt_instance(0x4000, &classdef)
+            .expect("unique intern of freeze class");
+
+        let mut graph = FunctionGraph::new("force_all_frames");
+        let entry = graph.startblock;
+        let self_var = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, self_var.clone());
+        graph.push_op_with_result_var(
+            entry,
+            OpKind::Input {
+                name: "self".into(),
+                ty: ValueType::Ref(Some("Q2ExecCtx".into())),
+                class_root: Some("Q2ExecCtx".into()),
+                param: None,
+            },
+            self_var.clone(),
+        );
+        let flag = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, flag.clone());
+        graph.push_op_with_result_var(
+            entry,
+            OpKind::Input {
+                name: "is_being_profiled".into(),
+                ty: ValueType::Int,
+                class_root: None,
+                param: None,
+            },
+            flag.clone(),
+        );
+        let types = graph_non_void_arg_types(&graph, &HashSet::new());
+        assert_eq!(types, vec![Type::Ref, Type::Int]);
+        crate::model::FunctionGraph::set_concretetype_of_inline(
+            &self_var,
+            crate::model::ConcreteType::GcRef,
+        );
+        assert_eq!(
+            graph_non_void_arg_types(&graph, &HashSet::new()),
+            vec![Type::Ref, Type::Int]
+        );
+        *self_var.annotation.borrow_mut() = Some(Rc::new(supplied));
+        assert_eq!(
+            graph_non_void_arg_types(&graph, &HashSet::new()),
+            vec![Type::Int]
+        );
+    }
+
+    #[test]
+    fn leftover_func_arg_ty_requires_single_frozen_pbc() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use std::rc::Rc;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenArgUnion");
+        bk.set_freeze_classes(HashMap::from([("FrozenArgUnion".into(), true)]));
+        let cd = bk.getuniqueclassdef(&class).unwrap();
+        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
+        let declared = ValueType::Ref(Some("FrozenArgUnion".into()));
+        let var = crate::flowspace::model::Variable::new();
+        assert_eq!(leftover_func_arg_ty(declared.clone(), &var), declared);
+        let second = bk.intern_prebuilt_instance(0x2000, &cd).unwrap();
+        let multiple = crate::annotator::model::unionof([&single, &second]).unwrap();
+        assert_eq!(leftover_func_arg_ty(declared.clone(), &var), declared);
+        *var.annotation.borrow_mut() = Some(Rc::new(multiple));
+        assert_eq!(leftover_func_arg_ty(declared.clone(), &var), declared);
+        // An actual single-descriptor annotation still wins over the class union.
+        *var.annotation.borrow_mut() = Some(Rc::new(single));
+        assert_eq!(leftover_func_arg_ty(declared, &var), ValueType::Void);
     }
 
     #[test]

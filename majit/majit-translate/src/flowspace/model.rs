@@ -293,6 +293,13 @@ pub type HostCallableFn = Arc<dyn Fn(&[ConstValue]) -> Result<ConstValue, String
 pub trait NativeInstanceDict: Send + Sync {
     fn get(&self, name: &str) -> Result<ConstValue, HostGetAttrError>;
     fn keys(&self) -> Result<Vec<String>, HostGetAttrError>;
+    /// Live GC address of a refs-registered immortal
+    /// (`rclass.py InstanceRepr.convert_const_exact`,
+    /// `bookkeeper.py Bookkeeper.immutablevalue`). Default None: the
+    /// instance is a translation-time copy.
+    fn live_addr(&self) -> Option<i64> {
+        None
+    }
 }
 
 enum HostInstanceDict {
@@ -372,6 +379,30 @@ impl HostObject {
 
     pub fn is_instance(&self) -> bool {
         matches!(self.inner.kind, HostObjectKind::Instance { .. })
+    }
+
+    /// Refs-row address of a live immortal (`rclass.py
+    /// InstanceRepr.convert_const_exact`). None when the carrier is a
+    /// translation-time copy.
+    pub fn live_ref_addr(&self) -> Option<i64> {
+        match &self.inner.kind {
+            HostObjectKind::Instance {
+                instance_dict: HostInstanceDict::Native(dict),
+                ..
+            } => dict.live_addr(),
+            _ => None,
+        }
+    }
+
+    /// True iff this is an Instance whose dict is `HostInstanceDict::Native`.
+    pub fn is_native_instance(&self) -> bool {
+        matches!(
+            &self.inner.kind,
+            HostObjectKind::Instance {
+                instance_dict: HostInstanceDict::Native(_),
+                ..
+            }
+        )
     }
 
     pub fn is_user_function(&self) -> bool {
@@ -2973,6 +3004,92 @@ impl HostEnv {
             crate::runtime_names::modules::OBJECT_LLTYPE.into(),
             lltype_module,
         );
+        // Residual `is_possibly_shadowing` / `sys_exc_info_code`
+        // (`importing.py` `_PyModule_IsPossiblyShadowing`, `function.py`
+        // `space._code_of_sys_exc_info`). `dont_look_inside`; Layer-3b
+        // joins `segments[..-1]` with `.` (`host_env_callable`).
+        let importing = HostObject::new_module("pyre_interpreter.importing");
+        importing.module_set(
+            "is_possibly_shadowing",
+            HostObject::new_builtin_callable("is_possibly_shadowing"),
+        );
+        let importing_stripped = HostObject::new_module("importing");
+        importing_stripped.module_set(
+            "is_possibly_shadowing",
+            importing
+                .module_get("is_possibly_shadowing")
+                .expect("is_possibly_shadowing bound above"),
+        );
+        let function_mod = HostObject::new_module("pyre_interpreter.function");
+        function_mod.module_set(
+            "sys_exc_info_code",
+            HostObject::new_builtin_callable("sys_exc_info_code"),
+        );
+        function_mod.module_set(
+            "sys_exc_info_direct_fn",
+            HostObject::new_builtin_callable("sys_exc_info_direct_fn"),
+        );
+        let function_stripped = HostObject::new_module("function");
+        function_stripped.module_set(
+            "sys_exc_info_code",
+            function_mod
+                .module_get("sys_exc_info_code")
+                .expect("sys_exc_info_code bound above"),
+        );
+        function_stripped.module_set(
+            "sys_exc_info_direct_fn",
+            function_mod
+                .module_get("sys_exc_info_direct_fn")
+                .expect("sys_exc_info_direct_fn bound above"),
+        );
+        let nestedscope = HostObject::new_module("pyre_object.nestedscope");
+        nestedscope.module_set(
+            "dummy_family",
+            HostObject::new_builtin_callable("dummy_family"),
+        );
+        let nestedscope_stripped = HostObject::new_module("nestedscope");
+        nestedscope_stripped.module_set(
+            "dummy_family",
+            nestedscope
+                .module_get("dummy_family")
+                .expect("dummy_family bound above"),
+        );
+        let pycode = HostObject::new_module("pyre_interpreter.pycode");
+        pycode.module_set(
+            "register_w_globals_stamped_code",
+            HostObject::new_builtin_callable("register_w_globals_stamped_code"),
+        );
+        let pycode_stripped = HostObject::new_module("pycode");
+        pycode_stripped.module_set(
+            "register_w_globals_stamped_code",
+            pycode
+                .module_get("register_w_globals_stamped_code")
+                .expect("register_w_globals_stamped_code bound above"),
+        );
+        mods.insert("pyre_interpreter.importing".into(), importing);
+        mods.insert("importing".into(), importing_stripped);
+        mods.insert("pyre_interpreter.function".into(), function_mod);
+        mods.insert("function".into(), function_stripped);
+        mods.insert("pyre_object.nestedscope".into(), nestedscope);
+        mods.insert("nestedscope".into(), nestedscope_stripped);
+        mods.insert("pyre_interpreter.pycode".into(), pycode);
+        mods.insert("pycode".into(), pycode_stripped);
+        // Residual `PyError::pin` (`error.py` / `shadowstack.py`
+        // `push_roots`). `dont_look_inside`; Layer-3b joins
+        // `segments[..-1]` with `.` (`host_env_callable`).
+        let error_pin = HostObject::new_builtin_callable("error.pin");
+        let error_impl = HostObject::new_module("pyre_interpreter.error.<Impl>");
+        error_impl.module_set("pin", error_pin.clone());
+        let error_impl_stripped = HostObject::new_module("error.<Impl>");
+        error_impl_stripped.module_set("pin", error_pin.clone());
+        let error_mod = HostObject::new_module("pyre_interpreter.error");
+        error_mod.module_set("pin", error_pin.clone());
+        let error_stripped = HostObject::new_module("error");
+        error_stripped.module_set("pin", error_pin);
+        mods.insert("pyre_interpreter.error.<Impl>".into(), error_impl);
+        mods.insert("error.<Impl>".into(), error_impl_stripped);
+        mods.insert("pyre_interpreter.error".into(), error_mod);
+        mods.insert("error".into(), error_stripped);
         mods.insert(crate::runtime_names::modules::GC.into(), gc_module);
         mods.insert(
             crate::runtime_names::modules::GC_HEADER.into(),
@@ -5663,6 +5780,11 @@ pub struct GraphFunc {
     /// `getattr(ll_eq_function, 'no_direct_compare', False)`. `false`
     /// mirrors the attribute-absent default.
     pub no_direct_compare: bool,
+    /// Declared rustc return is a non-carrier `Result<T, E>`
+    /// (`FunctionGraph.return_is_result`). `MemoDesc.pycall` wraps a
+    /// constant instance as `Result::Ok` only when this is set
+    /// (`description.py` `MemoDesc` keeps `s_result`).
+    pub return_is_result: bool,
 }
 
 impl GraphFunc {
@@ -5702,6 +5824,7 @@ impl GraphFunc {
             module: None,
             not_rpython: false,
             no_direct_compare: false,
+            return_is_result: false,
         }
     }
 
@@ -8631,6 +8754,88 @@ mod tests {
 
         let block_repr = format!("{:?}", blk.borrow());
         assert!(block_repr.contains("with 1 exits"), "got: {block_repr}");
+    }
+
+    #[test]
+    fn host_env_resolves_is_possibly_shadowing_and_sys_exc_info_code() {
+        for segments in [
+            vec!["pyre_interpreter", "importing", "is_possibly_shadowing"],
+            vec!["importing", "is_possibly_shadowing"],
+        ] {
+            let segs = segments
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>();
+            let host = host_env_callable(&segs)
+                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
+            assert_eq!(host.qualname(), "is_possibly_shadowing");
+        }
+        for segments in [
+            vec!["pyre_interpreter", "function", "sys_exc_info_code"],
+            vec!["function", "sys_exc_info_code"],
+        ] {
+            let segs = segments
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>();
+            let host = host_env_callable(&segs)
+                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
+            assert_eq!(host.qualname(), "sys_exc_info_code");
+        }
+        for segments in [
+            vec!["pyre_interpreter", "function", "sys_exc_info_direct_fn"],
+            vec!["function", "sys_exc_info_direct_fn"],
+        ] {
+            let segs = segments
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>();
+            let host = host_env_callable(&segs)
+                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
+            assert_eq!(host.qualname(), "sys_exc_info_direct_fn");
+        }
+        for segments in [
+            vec!["pyre_object", "nestedscope", "dummy_family"],
+            vec!["nestedscope", "dummy_family"],
+        ] {
+            let segs = segments
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>();
+            let host = host_env_callable(&segs)
+                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
+            assert_eq!(host.qualname(), "dummy_family");
+        }
+        for segments in [
+            vec![
+                "pyre_interpreter",
+                "pycode",
+                "register_w_globals_stamped_code",
+            ],
+            vec!["pycode", "register_w_globals_stamped_code"],
+        ] {
+            let segs = segments
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>();
+            let host = host_env_callable(&segs)
+                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
+            assert_eq!(host.qualname(), "register_w_globals_stamped_code");
+        }
+        for segments in [
+            vec!["pyre_interpreter", "error", "<Impl>", "pin"],
+            vec!["error", "<Impl>", "pin"],
+            vec!["pyre_interpreter", "error", "pin"],
+            vec!["error", "pin"],
+        ] {
+            let segs = segments
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>();
+            let host = host_env_callable(&segs)
+                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
+            assert_eq!(host.qualname(), "error.pin");
+        }
     }
 
     #[test]

@@ -38,7 +38,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v27";
+const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v29";
 /// Retained cache entries, per version. An entry measures ~36 MB -- 32 MB of
 /// it is `jit_metadata.json` -- so eight covers the configurations one checkout
 /// switches between (native/wasm × with/without `pyre-module`, across a few
@@ -259,6 +259,107 @@ fn forward_engine_env_aliases() {
             unsafe { std::env::set_var(engine_name, value) };
         }
     }
+}
+
+/// Offset of `data` in std `alloc::sync::ArcInner<T>`.
+/// `ArcInner` is `#[repr(C)] { strong: AtomicUsize, weak: AtomicUsize, data: T }`.
+fn arc_inner_data_offset<T>() -> i64 {
+    let header = 2 * std::mem::size_of::<usize>();
+    let align = std::mem::align_of::<T>();
+    (header.div_ceil(align) * align) as i64
+}
+
+/// Thin Arc word: `Arc::as_ptr` is `&T` (`data`); the header is that
+/// address minus [`arc_inner_data_offset`]. `rclass.py`
+/// `InstanceRepr.convert_const` / `convert_const_exact` IntCast the live leaf.
+fn arc_inner_header_addr<T>(arc: &std::sync::Arc<T>) -> i64 {
+    std::sync::Arc::as_ptr(arc) as i64 - arc_inner_data_offset::<T>()
+}
+
+fn space_cache_header_addr(inst: &pyre_interpreter::SpaceCacheInstance) -> i64 {
+    match inst {
+        pyre_interpreter::SpaceCacheInstance::ClassDictStrategy(arc) => arc_inner_header_addr(arc),
+        pyre_interpreter::SpaceCacheInstance::SysState(arc) => arc_inner_header_addr(arc),
+        pyre_interpreter::SpaceCacheInstance::AppReCache(arc) => arc_inner_header_addr(arc),
+    }
+}
+
+fn space_cache_variant_qualname(key: pyre_interpreter::SpaceCacheClass) -> &'static str {
+    match key {
+        pyre_interpreter::SpaceCacheClass::ClassDictStrategy => {
+            "baseobjspace::SpaceCacheInstance::ClassDictStrategy"
+        }
+        pyre_interpreter::SpaceCacheClass::SysState => "baseobjspace::SpaceCacheInstance::SysState",
+        pyre_interpreter::SpaceCacheClass::AppReCache => {
+            "baseobjspace::SpaceCacheInstance::AppReCache"
+        }
+    }
+}
+
+/// Driver `specialize:memo` evaluator (`specialize.py memo` `func(*args)`).
+/// Decodes the receiver cache PBC and its positional constant
+/// `SpaceCacheClass` key and returns the rustc value
+/// `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))` as nested HostObjects
+/// (`description.py` `MemoDesc.pycall`). The live leaf is interned by the
+/// active bookkeeper using the enum field's declared type; the two Owned
+/// levels carry qualname-only classes and `specialize.py` `memo` rebinds them
+/// through `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
+/// PREBUILT live address and are refused.
+fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
+    use majit_translate::flowspace::model::{ConstValue, HostCall, HostObject};
+    use pyre_interpreter::SpaceCacheClass;
+    use std::sync::Arc;
+
+    let space = pyre_interpreter::object_space();
+    // `specialize.py` `memo` executes func(*args). Retain the actual owner
+    // alongside its cache identity: an unknown receiver has no owner to call.
+    // Isolated spaces are not registered by this build-time importer.
+    let owners = [(space.fromcache_cache_addr(), space)];
+    HostCall(Arc::new(move |args: &[ConstValue]| {
+        let receiver = args.first().and_then(|arg| match arg {
+            ConstValue::HostObject(host) => host.live_ref_addr(),
+            _ => None,
+        });
+        let space = owners
+            .iter()
+            .find_map(|(addr, owner)| (Some(*addr) == receiver).then_some(*owner))
+            .ok_or_else(|| "specialize:memo host_call: unsupported cache receiver".to_string())?;
+        let key = args.get(1).and_then(|arg| match arg {
+            ConstValue::Int(n) => SpaceCacheClass::from_discriminant(*n),
+            _ => None,
+        });
+        let Some(key) = key else {
+            return Err("specialize:memo host_call: no fromcache key".to_string());
+        };
+        let inst = space.fromcache(key);
+        let header = space_cache_header_addr(&inst);
+        let bk = majit_translate::annotator::bookkeeper::getbookkeeper()
+            .ok_or_else(|| "specialize:memo host_call: no active bookkeeper".to_string())?;
+        let leaf = bk
+            .intern_prebuilt_field(header, space_cache_variant_qualname(key), "__pos_0")
+            .map_err(|err| format!("specialize:memo host_call: {err}"))?
+            .ok_or_else(|| {
+                format!(
+                    "specialize:memo host_call: no ClassDef for {}.__pos_0",
+                    space_cache_variant_qualname(key)
+                )
+            })?;
+        for (name, field_addr) in inst.immortal_ptr_fields() {
+            let name = name.rsplit("::").next().expect("prebuilt field symbol");
+            bk.intern_prebuilt_ptr_field(&leaf, key.jit_ref_name(), name, field_addr)
+                .map_err(|err| format!("specialize:memo host_call: {err}"))?;
+        }
+        let variant_cls = HostObject::new_class(space_cache_variant_qualname(key), Vec::new());
+        let variant = HostObject::new_instance(variant_cls, Vec::new());
+        variant
+            .instance_set("__pos_0", ConstValue::HostObject(leaf))
+            .map_err(|e| format!("specialize:memo host_call variant __pos_0: {e:?}"))?;
+        let ok_cls = HostObject::new_class("result::Result::Ok", Vec::new());
+        let ok = HostObject::new_instance(ok_cls, Vec::new());
+        ok.instance_set("__pos_0", ConstValue::HostObject(variant))
+            .map_err(|e| format!("specialize:memo host_call Result::Ok __pos_0: {e:?}"))?;
+        Ok(ConstValue::HostObject(ok))
+    }))
 }
 
 /// Entry of the real build: the translation prepass over the LLBC set.
@@ -1653,6 +1754,35 @@ fn real_main() {
     let static_pytype_by_struct = pyre_interpreter::pyre_class_pytype_by_struct_addrs();
     let static_ref_addrs = pyre_interpreter::jit_static_ref_addrs();
     let static_int_values = pyre_interpreter::jit_static_int_values();
+    let memo_host_call = specialize_memo_host_call();
+    // This driver evaluator implements exactly Cache.getorbuild. The
+    // frontend records its method-owner key and its FunDecl impl key as
+    // aliases of that funcobj; the translator receives both identities.
+    let memo_host_call_keys = vec![
+        majit_translate::CallPath::from_segments(["cache", "Cache", "getorbuild"]),
+        majit_translate::CallPath::from_segments(["cache", "<Impl>", "getorbuild"]),
+    ];
+    let space = pyre_interpreter::object_space();
+    let cache_addr = space.fromcache_cache_addr();
+    let mut ptr_fields: Vec<(i64, &'static str, i64)> = vec![
+        (space as *const _ as i64, "fromcache", cache_addr),
+        // `InternalSpaceCache.getorbuild` reads `self.base`
+        // (`FrozenDesc` `getattr`). The intern identity of that
+        // wrapper is the inner `Cache` address the memo host_call
+        // matches (`cache.py` `Cache`).
+        (cache_addr, "base", cache_addr),
+    ];
+    for (name, addr) in space.immortal_ptr_fields() {
+        let name = name.rsplit("::").next().expect("prebuilt field symbol");
+        ptr_fields.push((space as *const _ as i64, name, addr));
+    }
+    for cls in pyre_interpreter::SpaceCacheClass::ALL {
+        let inst = space.fromcache(cls);
+        for (name, addr) in inst.immortal_ptr_fields() {
+            let name = name.rsplit("::").next().expect("prebuilt field symbol");
+            ptr_fields.push((inst.live_addr(), name, addr));
+        }
+    }
     let static_addrs = majit_translate::HostStaticAddrs {
         pytypes: &static_pytype_addrs,
         pytypes_by_struct: &static_pytype_by_struct,
@@ -1663,6 +1793,9 @@ fn real_main() {
         // assignment the lowering already reaches, so it declares no store
         // boundary.
         scalar_field_stores: &[],
+        memo_host_call: Some(&memo_host_call),
+        memo_host_call_keys: &memo_host_call_keys,
+        ptr_fields: &ptr_fields,
     };
     // Per-source crate-stripped module paths — the analyzer-side
     // metadata (`front::mir`) records

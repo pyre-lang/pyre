@@ -1582,14 +1582,20 @@ impl RPythonAnnotator {
         format!("graph={} block={}{}", pk.graph_id, pk.block_id, opid)
     }
 
-    /// RPython `complete(self)` (annrpython.py).
+    /// The `complete()` drain loop (annrpython.py) without the
+    /// return-var / blocked-graph tail: `complete_pending_blocks` then
+    /// `policy.no_more_blocks_to_annotate` until no pending remain.
     ///
-    /// Drains every pending-block generation until fixpoint, then
-    /// validates that every tracked graph has an annotated return
-    /// variable. Blocked blocks / failed blocks return an
-    /// `AnnotatorError`, matching upstream's `raise`.
-    pub fn complete(&self) -> Result<(), crate::annotator::model::AnnotatorError> {
-        use super::model::SomeObjectTrait;
+    /// `MemoTable.register_finish` queues `MemoTable.finish` onto
+    /// `bookkeeper.pending_specializations`; only
+    /// `AnnotatorPolicy.no_more_blocks_to_annotate` drains it. Dual-gate's
+    /// per-subject driver previously skipped that drain, so
+    /// `compute_at_fixpoint` → `consider_call_site` →
+    /// `build_calltable_row` hit `FunctionDesc.get_graph` while `memo()`
+    /// still returned an annotation (`SpecializeResult::expect_graph`).
+    pub fn complete_pending_blocks_and_specializations(
+        &self,
+    ) -> Result<(), crate::annotator::model::AnnotatorError> {
         loop {
             self.complete_pending_blocks()?;
             // upstream: `self.policy.no_more_blocks_to_annotate(self)`.
@@ -1599,6 +1605,18 @@ impl RPythonAnnotator {
                 break;
             }
         }
+        Ok(())
+    }
+
+    /// RPython `complete(self)` (annrpython.py).
+    ///
+    /// Drains every pending-block generation until fixpoint, then
+    /// validates that every tracked graph has an annotated return
+    /// variable. Blocked blocks / failed blocks return an
+    /// `AnnotatorError`, matching upstream's `raise`.
+    pub fn complete(&self) -> Result<(), crate::annotator::model::AnnotatorError> {
+        use super::model::SomeObjectTrait;
+        self.complete_pending_blocks_and_specializations()?;
 
         // Collect the set of graphs whose return annotation must be
         // forced after the fixpoint loop.
@@ -3968,6 +3986,52 @@ mod tests {
             !ann.blocked_blocks
                 .borrow()
                 .contains_key(&BlockKey::of(&startblock))
+        );
+    }
+
+    #[test]
+    fn flowin_impossible_argument_stops_before_later_operations() {
+        // RPython `RPythonAnnotator.flowin` propagates BlockedInference
+        // from a non-call operation. It must not bind Impossible and keep
+        // annotating later operations in the same block.
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph = mk_graph("blocked_before_later_op", 2);
+        let startblock = graph.borrow().startblock.clone();
+        let later_result = Variable::named("later");
+        {
+            let mut blk = startblock.borrow_mut();
+            let impossible = blk.inputargs[0].clone();
+            let live = blk.inputargs[1].clone();
+            if let Hlvalue::Variable(v) = &mut blk.inputargs[0] {
+                ann.setbinding(v, SomeValue::Impossible);
+            }
+            if let Hlvalue::Variable(v) = &mut blk.inputargs[1] {
+                ann.setbinding(v, SomeValue::Integer(SomeInteger::default()));
+            }
+            blk.operations
+                .push(super::super::super::flowspace::model::SpaceOperation::new(
+                    "pos",
+                    vec![impossible],
+                    Hlvalue::Variable(Variable::named("blocked")),
+                ));
+            blk.operations
+                .push(super::super::super::flowspace::model::SpaceOperation::new(
+                    "pos",
+                    vec![live],
+                    Hlvalue::Variable(later_result.clone()),
+                ));
+        }
+
+        ann.processblock(&graph, &startblock).unwrap();
+        assert!(
+            later_result.annotation.borrow().is_none(),
+            "operation after BlockedInference must not be annotated"
+        );
+        assert!(
+            ann.blocked_blocks
+                .borrow()
+                .contains_key(&BlockKey::of(&startblock)),
+            "blocked block must be retried rather than marked complete"
         );
     }
 
