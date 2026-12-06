@@ -10844,6 +10844,193 @@ mod pbc_repr_tests {
         );
     }
 
+    /// `FunctionReprBase.call` (`rpbc.py`) emits `direct_call` of the
+    /// calltable row graph. After `MemoTable.finish` that row is the
+    /// synthesised `memo_*` helper (`specialize.py` `make_subhelper` /
+    /// `annotator.addpendinggraph`), not the original memo funcobj
+    /// (`MemoDesc.pycall` leaves `funcobj.graph is None`).
+    ///
+    /// A non-constant key is the union of table keys, so
+    /// `rtyper_const_replaces_call` does not fold the hop. The call
+    /// target is still the synthesised graph. `call.py` `graphs_from`
+    /// / `find_all_graphs` follow that helper; the original memo path
+    /// stays excluded (`path_has_specialize_memo_hint`).
+    #[test]
+    fn nonconstant_memo_call_targets_synthesised_dispatch_graph() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::description::FunctionDesc;
+        use crate::annotator::model::{SomeBool, SomeValue};
+        use crate::call::CallControl;
+        use crate::flowspace::model::{
+            ConstValue, Constant as FlowConstant, GraphFunc, Hlvalue, HostCall, HostObject,
+            SpaceOperation, Variable,
+        };
+        use crate::model::CallTarget;
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::rmodel::impossible_repr;
+        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use std::cell::RefCell as StdRef;
+        use std::sync::Arc;
+
+        let (ann, rtyper) = make_rtyper();
+        let mut func = GraphFunc::new("f", FlowConstant::new(ConstValue::Dict(Default::default())));
+        func.annspecialcase = Some("specialize:memo".to_string());
+        func.host_call = Some(HostCall(Arc::new(|args: &[ConstValue]| {
+            match args.first() {
+                Some(ConstValue::Bool(true)) => Ok(ConstValue::Int(10)),
+                Some(ConstValue::Bool(false)) => Ok(ConstValue::Int(20)),
+                other => Err(format!("unexpected memo arg: {other:?}")),
+            }
+        })));
+        let host = HostObject::new_user_function(func);
+        let entry = ann.bookkeeper.getdesc(&host).expect("getdesc");
+        let fd = entry.as_function().expect("function");
+        let args =
+            ArgumentsForTranslation::new(vec![Some(SomeValue::Bool(SomeBool::new()))], None, None);
+        entry
+            .as_func_entry()
+            .and_then(|fe| fe.as_memo())
+            .expect("memo")
+            .borrow()
+            .pycall(None, &args, &SomeValue::Impossible, None)
+            .expect("memo pycall");
+        ann.complete_pending_blocks_and_specializations()
+            .expect("MemoTable.finish + annotate synthesised graph");
+        let synth = fd
+            .borrow()
+            .get_graph(&args, None)
+            .expect("finish synthesises the dispatch graph");
+        {
+            let name = synth.graph.borrow().name.clone();
+            assert!(
+                name.starts_with("memo_"),
+                "synthesised helper is memo_{{name}}_{{firstarg}}, got {name}"
+            );
+        }
+        {
+            let graph_borrow = synth.graph.borrow();
+            for arg in graph_borrow.startblock.borrow_mut().inputargs.iter_mut() {
+                if let Hlvalue::Variable(v) = arg {
+                    v.set_concretetype(Some(LowLevelType::Signed));
+                    v.annotation.replace(Some(Rc::new(SomeValue::Impossible)));
+                }
+            }
+            for arg in graph_borrow.returnblock.borrow_mut().inputargs.iter_mut() {
+                if let Hlvalue::Variable(v) = arg {
+                    v.set_concretetype(Some(LowLevelType::Void));
+                    v.annotation.replace(Some(Rc::new(SomeValue::Impossible)));
+                }
+            }
+        }
+        FunctionDesc::consider_call_site(
+            std::slice::from_ref(&fd),
+            &args,
+            &SomeValue::Impossible,
+            None,
+        )
+        .expect("calltable row is the synthesised graph");
+
+        let s_pbc = SomePBC::new(vec![entry], false);
+        let r: std::sync::Arc<FunctionRepr> = FunctionRepr::new(&rtyper, s_pbc.clone()).unwrap();
+        let r_dyn: std::sync::Arc<dyn Repr> = r.clone();
+
+        let receiver = Variable::new();
+        receiver.set_concretetype(Some(LowLevelType::Void));
+        let receiver_h = Hlvalue::Variable(receiver);
+        let arg_var = Variable::new();
+        arg_var.set_concretetype(Some(LowLevelType::Void));
+        let arg_h = Hlvalue::Variable(arg_var);
+        let result_var = Variable::new();
+        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_h = Hlvalue::Variable(result_var);
+        let spaceop = SpaceOperation::new(
+            "simple_call",
+            vec![receiver_h.clone(), arg_h.clone()],
+            result_h,
+        );
+        let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        *hop.args_v.borrow_mut() = vec![receiver_h, arg_h];
+        *hop.args_s.borrow_mut() = vec![SomeValue::PBC(s_pbc), SomeValue::Bool(SomeBool::new())];
+        *hop.args_r.borrow_mut() = vec![
+            Some(r_dyn),
+            Some(impossible_repr() as std::sync::Arc<dyn Repr>),
+        ];
+        *hop.r_result.borrow_mut() = Some(impossible_repr() as std::sync::Arc<dyn Repr>);
+
+        let result = r.rtype_simple_call(&hop).unwrap();
+        assert!(
+            result.is_none(),
+            "Void return + impossible_repr r_result must short-circuit to None"
+        );
+        let llops = hop.llops.borrow();
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert!(
+            opnames.contains(&"direct_call"),
+            "nonconstant memo must emit direct_call of the synthesised graph, got: {opnames:?}"
+        );
+        assert!(
+            !opnames.contains(&"indirect_call"),
+            "single-desc FunctionRepr must not emit indirect_call, got: {opnames:?}"
+        );
+        let direct = llops
+            .ops
+            .iter()
+            .find(|op| op.opname == "direct_call")
+            .expect("direct_call");
+        assert!(
+            const_points_at_graph(&direct.args[0], &synth),
+            "direct_call funcptr must be the synthesised memo_* graph"
+        );
+
+        let synth_name = synth.graph.borrow().name.clone();
+        let mut cc = CallControl::new();
+        let original = CallPath::from_segments(["f"]);
+        let mut orig_graph = crate::model::FunctionGraph::new("f");
+        orig_graph.push_hint("specialize:memo");
+        cc.register_function_graph(original.clone(), orig_graph);
+        let synth_path = CallPath::from_segments([synth_name.as_str()]);
+        cc.register_function_graph(
+            synth_path.clone(),
+            crate::model::FunctionGraph::new(synth_name.as_str()),
+        );
+        let portal = CallPath::from_segments(["portal"]);
+        let mut portal_graph = crate::model::FunctionGraph::new("portal");
+        portal_graph
+            .block_mut(portal_graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::function_path([synth_name.as_str()]),
+                    args: vec![],
+                    result_ty: ValueType::Void,
+                },
+            });
+        cc.register_function_graph(portal.clone(), portal_graph);
+        cc.mark_portal(portal);
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+        assert!(
+            cc.is_candidate(&synth_path),
+            "find_all_graphs must include the synthesised memo helper"
+        );
+        assert!(
+            !cc.is_candidate(&original),
+            "original memo funcobj stays excluded (funcobj.graph is None)"
+        );
+        assert!(
+            cc.target_to_path_and_graph(&CallTarget::function_path(["f"]))
+                .is_none(),
+            "original memo path: graphs_from reads funcobj.graph is None"
+        );
+        assert!(
+            cc.target_to_path_and_graph(&CallTarget::function_path([synth_name.as_str()]))
+                .is_some(),
+            "synthesised helper is a normal graph"
+        );
+    }
+
     #[test]
     fn functions_pbc_repr_simple_call_emits_indirect_call_op() {
         // rpbc.py (`FunctionReprBase.call`) +
