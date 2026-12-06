@@ -71502,6 +71502,439 @@ fn call_result_reborrow_copy_deref_store_emits_store_through_ptr() {
     );
 }
 
+fn remaining_ptr_payload_raw() -> serde_json::Value {
+    interior_raw_mut(interior_adt(0))
+}
+
+fn remaining_ptr_slot_ty() -> serde_json::Value {
+    interior_mut_ref(remaining_ptr_payload_raw())
+}
+
+fn remaining_ptr_owner_ty() -> serde_json::Value {
+    interior_adt(1)
+}
+
+fn remaining_ptr_owner_mut() -> serde_json::Value {
+    mut_ref(&remaining_ptr_owner_ty())
+}
+
+fn remaining_ptr_owner_decl() -> serde_json::Value {
+    interior_struct(
+        1,
+        &["fixture", "Owner"],
+        &[("slot", remaining_ptr_payload_raw())],
+        8,
+        &[0],
+        false,
+    )
+}
+
+fn remaining_ptr_payload_decl() -> serde_json::Value {
+    interior_struct(0, &["fixture", "Payload"], &[], 0, &[], false)
+}
+
+fn remaining_ptr_option_ty(option_id: u64) -> serde_json::Value {
+    option_adt_node(option_id, remaining_ptr_slot_ty())
+}
+
+fn remaining_ptr_option_some(option_id: u64, operand: serde_json::Value) -> serde_json::Value {
+    let payload = remaining_ptr_slot_ty();
+    serde_json::json!({
+        "Aggregate": [
+            {"Adt": [
+                {"id": option_id, "generics": {
+                    "regions": [],
+                    "types": [payload],
+                    "const_generics": [],
+                    "trait_refs": []
+                }, "builtin": null},
+                1,
+                null
+            ]},
+            [operand]
+        ]
+    })
+}
+
+fn remaining_ptr_llbc(funs: Vec<serde_json::Value>, extra_types: Vec<serde_json::Value>) -> Llbc {
+    let mut types = vec![remaining_ptr_payload_decl(), remaining_ptr_owner_decl()];
+    types.extend(extra_types);
+    llbc_with_types_traits(
+        "fixture",
+        types,
+        funs,
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(0), gctype_impl_row(1)],
+    )
+}
+
+fn call_result_var(ops: &[&SpaceOperation]) -> Variable {
+    ops.iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call { .. } => op.result.clone(),
+            _ => None,
+        })
+        .expect("call result")
+}
+
+fn store_through_ptrs(ops: &[&SpaceOperation]) -> Vec<Variable> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::StoreThroughPtr { ptr, .. } => Some(ptr.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Helper takes two remaining-pointer slots and returns the second
+/// (`rpbc.py` `FunctionsPBCRepr` / `rtyper.py` `convertvar`). Dest is
+/// the `direct_call` result Variable, not arg0's FieldInterior.
+#[test]
+fn remaining_pointer_helper_returning_second_slot_stores_through_call_result() {
+    let slot_ty = remaining_ptr_slot_ty();
+    let owner_mut = remaining_ptr_owner_mut();
+    let owner_ty = remaining_ptr_owner_ty();
+    let payload_raw = remaining_ptr_payload_raw();
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let helper = interior_fun(
+        0,
+        "pick_second",
+        2,
+        vec![slot_ty.clone(), slot_ty.clone()],
+        slot_ty.clone(),
+        vec![
+            interior_local(0, None, &slot_ty),
+            interior_local(1, Some("a"), &slot_ty),
+            interior_local(2, Some("b"), &slot_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &slot_ty),
+                interior_use(interior_place(2, &slot_ty)),
+            )],
+            interior_return(),
+        )],
+    );
+    let caller = interior_fun(
+        1,
+        "store_second",
+        3,
+        vec![owner_mut.clone(), owner_mut.clone(), payload_raw.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("oa"), &owner_mut),
+            interior_local(2, Some("ob"), &owner_mut),
+            interior_local(3, Some("v"), &payload_raw),
+            interior_local(4, Some("a"), &slot_ty),
+            interior_local(5, Some("b"), &slot_ty),
+            interior_local(6, Some("p"), &slot_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    assign_mut_field_borrow(
+                        interior_place(4, &slot_ty),
+                        interior_field(1, &owner_mut, &owner_ty, &payload_raw, 0),
+                    ),
+                    assign_mut_field_borrow(
+                        interior_place(5, &slot_ty),
+                        interior_field(2, &owner_mut, &owner_ty, &payload_raw, 0),
+                    ),
+                    interior_assign(
+                        interior_place(0, &unit),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                ],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(4, &slot_ty)),
+                        interior_copy(interior_place(5, &slot_ty)),
+                    ],
+                    interior_place(6, &slot_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_deref(6, &slot_ty, &payload_raw),
+                    interior_use(interior_place(3, &payload_raw)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = remaining_ptr_llbc(vec![helper, caller], vec![]);
+    let graph = lower_interior(&llbc, "store_second");
+    let ops = graph_ops(&graph);
+    let call_res = call_result_var(&ops);
+    let stores = store_through_ptrs(&ops);
+    assert_eq!(
+        stores.len(),
+        1,
+        "store through the call result; ops={ops:?}"
+    );
+    let ptr = &stores[0];
+    let ptr_is_call = ptr == &call_res
+        || graph
+            .blocks
+            .iter()
+            .any(|block| block.inputargs.iter().any(|v| v == ptr));
+    assert!(
+        ptr_is_call,
+        "StoreThroughPtr ptr is the call result Variable; ptr={ptr:?} call={call_res:?} ops={ops:?}"
+    );
+}
+
+/// Conditional leftover returns `&mut a.slot` / `&mut b.slot` do not
+/// share one parent (`rptr.py` `InteriorPtrRepr`). Caller reconstructs
+/// from the returned InteriorPtr value.
+#[test]
+fn remaining_pointer_option_conditional_a_or_b_leftover_does_not_pick_a() {
+    let slot_ty = remaining_ptr_slot_ty();
+    let owner_mut = remaining_ptr_owner_mut();
+    let owner_ty = remaining_ptr_owner_ty();
+    let payload_raw = remaining_ptr_payload_raw();
+    let option_ty = remaining_ptr_option_ty(2);
+    let bool_ty = interior_bool();
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let helper = interior_fun(
+        0,
+        "pick_slot",
+        3,
+        vec![bool_ty.clone(), owner_mut.clone(), owner_mut.clone()],
+        option_ty.clone(),
+        vec![
+            interior_local(0, None, &option_ty),
+            interior_local(1, Some("cond"), &bool_ty),
+            interior_local(2, Some("a"), &owner_mut),
+            interior_local(3, Some("b"), &owner_mut),
+            interior_local(4, Some("slot_a"), &slot_ty),
+            interior_local(5, Some("slot_b"), &slot_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(1, &bool_ty)), 1, 2),
+            ),
+            interior_bb(
+                vec![
+                    assign_mut_field_borrow(
+                        interior_place(4, &slot_ty),
+                        interior_field(2, &owner_mut, &owner_ty, &payload_raw, 0),
+                    ),
+                    interior_assign(
+                        interior_place(0, &option_ty),
+                        remaining_ptr_option_some(2, interior_copy(interior_place(4, &slot_ty))),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![
+                    assign_mut_field_borrow(
+                        interior_place(5, &slot_ty),
+                        interior_field(3, &owner_mut, &owner_ty, &payload_raw, 0),
+                    ),
+                    interior_assign(
+                        interior_place(0, &option_ty),
+                        remaining_ptr_option_some(2, interior_copy(interior_place(5, &slot_ty))),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let caller = interior_fun(
+        1,
+        "store_picked",
+        4,
+        vec![
+            bool_ty.clone(),
+            owner_mut.clone(),
+            owner_mut.clone(),
+            payload_raw.clone(),
+        ],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("cond"), &bool_ty),
+            interior_local(2, Some("a"), &owner_mut),
+            interior_local(3, Some("b"), &owner_mut),
+            interior_local(4, Some("v"), &payload_raw),
+            interior_local(5, Some("opt"), &option_ty),
+            interior_local(6, Some("p"), &slot_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &bool_ty)),
+                        interior_copy(interior_place(2, &owner_mut)),
+                        interior_copy(interior_place(3, &owner_mut)),
+                    ],
+                    interior_place(5, &option_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(6, &slot_ty),
+                        interior_use(interior_local_field(5, &option_ty, &slot_ty, 0)),
+                    ),
+                    interior_assign(
+                        interior_deref(6, &slot_ty, &payload_raw),
+                        interior_use(interior_place(4, &payload_raw)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = remaining_ptr_llbc(vec![helper, caller], vec![option_enum(2)]);
+    let graph = lower_interior(&llbc, "store_picked");
+    let ops = graph_ops(&graph);
+    let stores = store_through_ptrs(&ops);
+    assert_eq!(
+        stores.len(),
+        1,
+        "store through the returned leftover; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().all(|op| !matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "slot"
+        )),
+        "must not setattr a for both branches; ops={ops:?}"
+    );
+}
+
+/// Tuple `(local_slot_ref, holder.slot_ref)` store through `.1`
+/// (`rtuple.py` `TupleRepr.getitem_internal`) uses the requested
+/// component, not the unique leftover local.
+#[test]
+fn remaining_pointer_tuple_store_through_projected_second_component() {
+    let slot_ty = remaining_ptr_slot_ty();
+    let owner_mut = remaining_ptr_owner_mut();
+    let owner_ty = remaining_ptr_owner_ty();
+    let payload_raw = remaining_ptr_payload_raw();
+    let holder_ty = interior_adt(2);
+    let holder_mut = mut_ref(&holder_ty);
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [slot_ty.clone(), slot_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let holder_decl = interior_struct(
+        2,
+        &["fixture", "Holder"],
+        &[("slot_ref", slot_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let tuple_field_1 = serde_json::json!({
+        "kind": {
+            "Projection": [
+                interior_place(5, &tuple_ty),
+                {"Field": [null, 1]}
+            ]
+        },
+        "ty": slot_ty
+    });
+    let holder_slot_ref = interior_field(2, &holder_mut, &holder_ty, &slot_ty, 0);
+    let caller = interior_fun(
+        0,
+        "store_tuple_second",
+        3,
+        vec![owner_mut.clone(), holder_mut.clone(), payload_raw.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("owner"), &owner_mut),
+            interior_local(2, Some("holder"), &holder_mut),
+            interior_local(3, Some("v"), &payload_raw),
+            interior_local(4, Some("local_slot_ref"), &slot_ty),
+            interior_local(5, Some("pair"), &tuple_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_mut_field_borrow(
+                    interior_place(4, &slot_ty),
+                    interior_field(1, &owner_mut, &owner_ty, &payload_raw, 0),
+                ),
+                interior_assign(
+                    interior_place(5, &tuple_ty),
+                    serde_json::json!({
+                        "Aggregate": ["Tuple", [
+                            {"Read": interior_place(4, &slot_ty)},
+                            {"Read": holder_slot_ref}
+                        ]]
+                    }),
+                ),
+                interior_assign(
+                    serde_json::json!({
+                        "kind": {"Projection": [tuple_field_1, "Deref"]},
+                        "ty": payload_raw
+                    }),
+                    interior_use(interior_place(3, &payload_raw)),
+                ),
+                interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = remaining_ptr_llbc(vec![caller], vec![holder_decl]);
+    let graph = lower_interior(&llbc, "store_tuple_second");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().all(|op| !matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "slot"
+        )),
+        "must not setattr the first leftover; ops={ops:?}"
+    );
+    let writes_second = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "slot_ref"
+        )
+    });
+    let stores = store_through_ptrs(&ops);
+    assert!(
+        writes_second || stores.len() == 1,
+        "store through tuple.1; ops={ops:?}"
+    );
+}
+
 /// Look-inside `fn get_slot_mut(o: &mut Obj) -> &mut i64 { &mut o.f }`.
 /// Harvest `return_binding` is FieldInterior f (`InteriorPtrRepr` `RETURN_VALUE`).
 fn mut_i64_field_slot_helper() -> serde_json::Value {

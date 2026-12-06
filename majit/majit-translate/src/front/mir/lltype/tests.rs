@@ -24756,6 +24756,214 @@ fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
     );
 }
 
+/// A local `None` of remaining-pointer Option takes its nullptr from
+/// the Some leftover it joins (`annrpython.py` merge / `unionof` /
+/// `lltype.py` `ann_nullptr`), not from the enclosing function's return
+/// leftover. A same-type local with no Some leftover stays classdef-less.
+#[test]
+fn remaining_pointer_unrelated_local_option_none_does_not_steal_return_interior() {
+    let span = window_span();
+    let payload_adt = adt_node(0);
+    let entry_adt = adt_node(1);
+    let payload_raw = serde_json::json!({"RawPtr": [payload_adt.clone(), "Mut"]});
+    let mut_payload = serde_json::json!({"Ref": ["Erased", payload_raw.clone(), "Mut"]});
+    let option_ty = option_adt_node(2, mut_payload.clone());
+    let entry_mut = serde_json::json!({"Ref": ["Erased", entry_adt.clone(), "Mut"]});
+    let flag_ty = interior_i64();
+    let (_unwind, ret) = window_unwind_and_return_blocks();
+    let layout = |size: u64| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"transparent": false}
+            }
+        }])
+    };
+    let mut payload_decl = type_decl_struct(0, &["fixture", "Payload"], vec![]);
+    payload_decl["layout"] = layout(0);
+    payload_decl["item_meta"]["is_local"] = serde_json::json!(true);
+    let mut entry_decl = type_decl_struct(
+        1,
+        &["Entry"],
+        vec![serde_json::json!({
+            "name": "value",
+            "ty": payload_raw.clone(),
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })],
+    );
+    entry_decl["layout"] = layout(8);
+    entry_decl["item_meta"]["is_local"] = serde_json::json!(true);
+
+    let option_place = window_place(serde_json::json!({"Local": 0}), &option_ty);
+    let other_place = window_place(serde_json::json!({"Local": 4}), &option_ty);
+    let flag_place = window_place(serde_json::json!({"Local": 1}), &flag_ty);
+    let field_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                window_place(serde_json::json!({"Local": 2}), &entry_mut),
+                "Deref"
+            ]}, "ty": entry_adt},
+            {"Field": [null, 0]}
+        ]},
+        "ty": payload_raw
+    });
+    let field_ref_place = window_place(serde_json::json!({"Local": 3}), &mut_payload);
+    let none_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_payload.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            0,
+            null
+        ]},
+        []
+    ]});
+    let other_none = none_aggregate.clone();
+    let some_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_payload.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            1,
+            null
+        ]},
+        [{"Read": field_ref_place.clone()}]
+    ]});
+    let get_slot = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "get_slot"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [flag_ty.clone(), entry_mut.clone()],
+            "output": option_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &option_ty),
+                window_local(1, &flag_ty),
+                window_local(2, &entry_mut),
+                window_local(3, &mut_payload),
+                window_local(4, &option_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": flag_place.clone()},
+                        "targets": {"SwitchInt": [
+                            null,
+                            [
+                                [{"Scalar": {"Signed": ["I64", "0"]}}, 1],
+                                [{"Scalar": {"Signed": ["I64", "1"]}}, 2]
+                            ],
+                            2
+                        ]}
+                    }}}
+                },
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [other_place, other_none]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [option_place.clone(), none_aggregate]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+                },
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                field_ref_place,
+                                {"Ref": {
+                                    "place": field_place,
+                                    "kind": "Mut",
+                                    "ptr_metadata": null
+                                }}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [option_place, some_aggregate]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [payload_decl, entry_decl, option_enum(2)],
+            "fun_decls": [get_slot],
+            "global_decls": [],
+            "trait_decls": handle_trait_decls(),
+            "trait_impls": [gctype_impl_for_adt(0)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .unwrap_or_else(|e| panic!("semantic program: {e:?}"));
+    let stamped = program
+        .functions
+        .iter()
+        .find(|f| f.name == "get_slot")
+        .expect("get_slot is present");
+    let getter_graph = stamped.graph().clone();
+    let dump = getter_graph.dump();
+    let null_muts = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target, .. } if target.to_string() == "core::ptr::null_mut"
+            )
+        })
+        .count();
+    let cast_int_to_ptr = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. } if {
+                let s = target.to_string();
+                s.contains("cast_int_to_ptr")
+            })
+        })
+        .count();
+    assert!(
+        cast_int_to_ptr >= 1,
+        "return leftover None is lltype.nullptr of InteriorPtrRepr.lowleveltype; dump={dump}"
+    );
+    assert!(
+        null_muts >= 1,
+        "same-type local Option None with no Some leftover is classdef-less null_mut; cast_int_to_ptr={cast_int_to_ptr} dump={dump}"
+    );
+}
+
 /// `RDict::get_mut` is generic `Option<&mut V>` in the callee body (`V`
 /// is a TypeVar, not a RawPtr spelling). The Some arm is
 /// `&mut entries[i].value` reborrowed with `TwoPhaseMut`. lookup-`?`

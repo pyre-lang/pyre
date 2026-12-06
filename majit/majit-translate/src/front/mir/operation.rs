@@ -6818,7 +6818,7 @@ impl<'a> Lowering<'a> {
                         Ok((Some(OpKind::ConstNone), res))
                     }
                     AggregateShape::NicheNull => {
-                        let nullc = self.push_niche_null_ptr(mir_bb, dest_ty);
+                        let nullc = self.push_niche_null_ptr(mir_bb, dest_ty, dest_local);
                         Ok((None, nullc))
                     }
                     AggregateShape::Operand { index, transparent } => {
@@ -7501,6 +7501,7 @@ impl<'a> Lowering<'a> {
                 // `eq(..., False)`.
                 if self.tyref_is_niche_option_ptr(&place.ty) {
                     let option_ty = clone_tyref(&place.ty);
+                    let option_local = place_root_local(&place);
                     let mut base = self.resolve_place(mir_bb, place)?;
                     // GCREF payload: Discriminant is `ptr_nonzero`
                     // (`lltype.py` `SomePtr.bool`). `is_(SomePtr, ConstNone)`
@@ -7547,7 +7548,7 @@ impl<'a> Lowering<'a> {
                         self.niche_disc_vars.insert(res.id());
                         return Ok((None, res));
                     }
-                    let nullc = self.push_niche_null_ptr(mir_bb, &option_ty);
+                    let nullc = self.push_niche_null_ptr(mir_bb, &option_ty, option_local);
                     // Preserve PyPy's identity test: first compute
                     // `base is None`, then negate that bool for the Rust
                     // discriminant (`Some` = 1). `ne` would dispatch to value
@@ -12399,8 +12400,8 @@ impl<'a> Lowering<'a> {
 
     /// `*(tuple.1) = v` leftover of a remaining-pointer field
     /// (`InteriorPtrRepr.rtype_setattr`). The tuple dest stays `One`;
-    /// store through the remaining-pointer operand or the unique field
-    /// place (`leftover_field_place_of_local`).
+    /// store through component `idx` (`rtuple.py`
+    /// `TupleRepr.getitem_internal`).
     fn leftover_remaining_pointer_store_at_use(
         &mut self,
         mir_bb: usize,
@@ -12412,15 +12413,35 @@ impl<'a> Lowering<'a> {
         if !tyref_remaining_mut_pointer_slot(inner_ty, self.llbc) {
             return Ok(false);
         }
-        if let Some((_, idx)) = field_elem.field_payload().and_then(indexed_field_parts)
-            && let Some(src) = self.tuple_src_operand(owner, idx)
+        let Some((_, idx)) = field_elem.field_payload().and_then(indexed_field_parts) else {
+            return Ok(false);
+        };
+        if let Some(src) = self.tuple_src_operand(owner, idx)
             && self.field_interior_store_at_use(mir_bb, src, value.clone())?
         {
             return Ok(true);
         }
-        let Some(place) = leftover_field_place_of_local(self.body, self.llbc, owner) else {
+        let Some(place) = self.tuple_src_operand_place(owner, idx) else {
             return Ok(false);
         };
+        if tyref_remaining_mut_pointer_slot(&place.ty, self.llbc) {
+            let ptr = self.resolve_place(mir_bb, clone_place(&place))?;
+            let stored = value.as_variable().cloned().ok_or_else(|| {
+                LowerError::Schema(format!(
+                    "bb{mir_bb}: remaining-pointer leftover store of a constant"
+                ))
+            })?;
+            let bb_id = self.emit_bb(mir_bb);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::StoreThroughPtr {
+                    ptr,
+                    value: stored,
+                    raw: None,
+                },
+            });
+            return Ok(true);
+        }
         let Some(repr) = self.field_interior_repr_from_place(&place) else {
             return Ok(false);
         };
@@ -12945,7 +12966,7 @@ impl<'a> Lowering<'a> {
                 let addr = self.item_addr_var(mir_bb, i as usize)?;
                 let value_ty = self.with_item_class_root(self.value_type_of(&place_ty), &place_ty);
                 let helper_ty = Self::pair_helper_item_ty(majit_ir::rvec::VecItemKind::Ref);
-                let null = self.push_niche_null_ptr(mir_bb, &place_ty);
+                let null = self.push_niche_null_ptr(mir_bb, &place_ty, Some(i as usize));
                 let null = self.retype_word(mir_bb, null, &value_ty, &helper_ty);
                 let item = self.emit_path_call(
                     mir_bb,

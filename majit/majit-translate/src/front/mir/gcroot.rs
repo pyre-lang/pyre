@@ -594,7 +594,7 @@ impl<'a> Lowering<'a> {
                 }
                 let option_ty = clone_tyref(&place.ty);
                 let old = self.read_mem_slot(mir_bb, &MemSlot::Place(clone_place(&place)))?;
-                let null = self.push_niche_null_ptr(mir_bb, &option_ty);
+                let null = self.push_niche_null_ptr(mir_bb, &option_ty, place_root_local(&place));
                 self.write_mem_slot(mir_bb, MemSlot::Place(place), null)?;
                 self.local_var[dest_local] = Some(LocalValue::One(old));
             }
@@ -3494,13 +3494,6 @@ pub(in crate::front::mir) fn leftover_field_place_from_rvalue(
     }
 }
 
-fn leftover_field_index(place: &Place) -> Option<usize> {
-    let PlaceKind::Projection(_, elem) = &place.kind else {
-        return None;
-    };
-    indexed_field_parts(elem.field_payload()?).map(|(_, idx)| idx)
-}
-
 pub(in crate::front::mir) fn leftover_field_place_of_local(
     body: &Unstructured,
     llbc: &Llbc,
@@ -3554,15 +3547,49 @@ pub(in crate::front::mir) fn leftover_field_place_of_local(
     None
 }
 
+/// Some leftover Field places assigned to remaining-pointer Option
+/// `local` (`rptr.py` `InteriorPtrRepr`). A None assign does not hide
+/// the Some leftover (`leftover_field_place_from_rvalue` of variant 0).
+/// A `FromResidual::from_residual` Call dest (`option.rs` `from_residual`)
+/// is not a leftover assign.
+pub(in crate::front::mir) fn leftover_field_places_of_local(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+) -> Vec<Place> {
+    let forward = forward_reachable_mask(llbc, body);
+    let mut found = Vec::new();
+    for (i, bb) in body.body().iter().enumerate() {
+        if !forward.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        for st in &bb.statements {
+            let Ok(StmtKind::Assign(place, rv)) = st.stmt_kind_ref() else {
+                continue;
+            };
+            if !matches!(place.kind, PlaceKind::Local(l) if l as usize == local) {
+                continue;
+            }
+            if let Some(leftover) = leftover_field_place_from_rvalue(body, llbc, rv) {
+                found.push(leftover);
+            }
+        }
+    }
+    found
+}
+
 /// Unique field place a remaining-pointer `Option<&mut *mut T>` or
 /// `Option<(&K, &mut V)>` leftover return is built from
-/// (`rptr.py` `InteriorPtrRepr`). A None-return assign of local 0 does
-/// not hide the Some leftover. A `FromResidual::from_residual` Call
-/// whose dest is local 0 (`option.rs` `from_residual`, the `?` of an
-/// earlier Option) is not a Some: its residual argument is a different
-/// field (`ControlFlow` / `Result` payload) and must not join this
-/// search. That None is `lltype.nullptr` of the leftover ll type at the
-/// call (`ann_cast_int_to_ptr`).
+/// (`rptr.py` `InteriorPtrRepr`). Parent and offsets live on the
+/// returned pointer value; one leftover place is kept only when every
+/// return block names that same place (base local and projections).
+/// A None-return assign of local 0 does not hide the Some leftover.
+/// A `FromResidual::from_residual` Call whose dest is local 0
+/// (`option.rs` `from_residual`, the `?` of an earlier Option) is not a
+/// Some: its residual argument is a different field (`ControlFlow` /
+/// `Result` payload) and must not join this search. That None is
+/// `lltype.nullptr` of the leftover ll type at the call
+/// (`ann_cast_int_to_ptr`).
 pub(in crate::front::mir) fn remaining_pointer_return_field_place(
     body: &Unstructured,
     llbc: &Llbc,
@@ -3592,7 +3619,7 @@ pub(in crate::front::mir) fn remaining_pointer_return_field_place(
                 continue;
             };
             if let Some(prev) = &found {
-                if leftover_field_index(prev) != leftover_field_index(&leftover) {
+                if !places_alias(prev, &leftover) {
                     return None;
                 }
             } else {

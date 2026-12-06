@@ -4334,21 +4334,41 @@ impl<'a> Lowering<'a> {
 
     /// Operand `idx` of a unique tuple aggregate, walking Use copies and
     /// `Option::Some` unwrap (leftover `.1` of `Option<(&K, &mut V)>`).
+    /// `rtuple.py` `TupleRepr.getitem_internal` of that index.
     pub(in crate::front::mir) fn tuple_src_operand(
+        &self,
+        local: usize,
+        idx: usize,
+    ) -> Option<usize> {
+        match self.tuple_src_operand_place(local, idx)?.kind {
+            PlaceKind::Local(i) => Some(i as usize),
+            _ => None,
+        }
+    }
+
+    /// Place of tuple component `idx` (`rtuple.py`
+    /// `TupleRepr.getitem_internal`), including a projected operand.
+    pub(in crate::front::mir) fn tuple_src_operand_place(
         &self,
         mut local: usize,
         idx: usize,
-    ) -> Option<usize> {
+    ) -> Option<Place> {
         for _ in 0..8 {
             let rv = unique_assign_rvalue_in_body(self.body, self.llbc, local)?;
             match rv {
                 Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(&kind) => {
-                    return operand_local(operands.get(idx));
+                    return operand_place(operands.get(idx)?).map(clone_place);
                 }
                 Rvalue::Aggregate(kind, operands)
                     if adt_aggregate_variant_index(&kind) == Some(1) && operands.len() == 1 =>
                 {
-                    local = operand_local(operands.first())?;
+                    match operands.first()? {
+                        Operand::Copy(p) | Operand::Move(p) => match p.kind {
+                            PlaceKind::Local(i) => local = i as usize,
+                            _ => return None,
+                        },
+                        Operand::Const(_) => return None,
+                    }
                 }
                 Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => match src.kind {
                     PlaceKind::Local(i) => local = i as usize,
