@@ -956,8 +956,10 @@ pub struct BuiltinCode {
     pub fastfunc_4: Option<BuiltinFastFn4>,
     pub docstring: Option<&'static str>,
     /// eval.py:16-23 — `fast_natural_arity`. For builtins with fixed
-    /// positional arity 0-4, this equals the arity directly. Builtins
-    /// with optional/variadic args use HOPELESS (0x400).
+    /// positional arity 0-4, this equals the arity directly (`BuiltinCodeN`).
+    /// Variadic / keyword-only / posonly / more-than-4 signatures use
+    /// HOPELESS (0x400). Defaults do not disqualify
+    /// (`BuiltinCode.__init__` `make_fastfunc`).
     pub fast_natural_arity: u16,
     /// gateway.py `BuiltinCode.sig` — the argument `Signature`
     /// (named params, `*args`/`**kwargs`, kw-only tail) used to bind
@@ -1190,10 +1192,12 @@ pub fn with_module(module: &'static str, func: PyObjectRef) -> PyObjectRef {
 /// signature is leaked to `'static` so the raw pointer stored on the
 /// object has no Drop obligation, matching the `func`/`name` convention.
 /// `BuiltinCode.__init__`'s speed hack: a signature of at most four
-/// positional arguments with no `*args`, `**kwargs` or keyword-only
-/// arguments also records that count as `fast_natural_arity`
+/// positional arguments with no `*args`, `**kwargs`, keyword-only, or
+/// positional-only marker (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`)
+/// also records that count as `fast_natural_arity`
 /// (`BuiltinCode0`..`BuiltinCode4`), so an exact positional call takes
-/// `fastcall_N`.  Any other call still binds through the signature.
+/// `fastcall_N`.  Defaults do not disqualify.  Any other call still binds
+/// through the signature.
 pub fn builtin_code_new_with_signature(
     name: &'static str,
     func: BuiltinCodeFn,
@@ -1203,6 +1207,7 @@ pub fn builtin_code_new_with_signature(
     let arity = if signature.has_vararg()
         || signature.has_kwarg()
         || signature.num_kwonlyargnames() > 0
+        || signature.num_posonlyargnames() > 0
         || signature.num_argnames() > 4
     {
         HOPELESS
@@ -2191,9 +2196,7 @@ pub fn make_builtin_function_with_text_signature(
 
 /// `make_builtin_function_with_text_signature` that also records an argument
 /// `Signature` (`Some` routes through the keyword-binding constructor; `None`
-/// falls back to the positional-only one).  Used by the `#[pyre_methods]`
-/// all-required instance-method arm, which wants both the generated
-/// `__text_signature__` for introspection and by-name keyword binding.
+/// falls back to the positional-only one).
 pub fn make_builtin_function_with_text_signature_and_sig(
     name: &'static str,
     func: BuiltinCodeFn,

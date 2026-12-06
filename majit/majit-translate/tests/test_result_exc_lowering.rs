@@ -1204,11 +1204,10 @@ fn gateway_wrapper_refusals_all_residualize() {
     // materialisation in the wrapper per call site.
     // A qualifying 0..=4 builtin unpacks in `__fastfunc_*` and leaves
     // `__majit_wrap_*` as a trampoline with no refusals. These two keep
-    // the slice body: `Random.seed` has a defaulted argument, `deque.maxlen`
-    // is a getter (properties never qualify). `_random` lives in
-    // `pyre-module`.
+    // the slice body: `TextIOWrapper.reconfigure` is `#[kwonly]`,
+    // `deque.maxlen` is a getter (properties never qualify).
     for (llbc, name) in [
-        (optional_module(), "__majit_wrap_seed"),
+        (interp(), "__majit_wrap_reconfigure"),
         (interp(), "__majit_wrap_maxlen"),
         (interp(), "__fastfunc_getvalue"),
     ] {

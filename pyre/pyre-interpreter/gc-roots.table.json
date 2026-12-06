@@ -2976,7 +2976,7 @@
       "live": [
         "obj"
       ],
-      "line": 15037,
+      "line": 15033,
       "col": 21
     },
     {
@@ -2991,7 +2991,7 @@
       "live": [
         "obj"
       ],
-      "line": 15073,
+      "line": 15069,
       "col": 21
     },
     {
@@ -3006,7 +3006,7 @@
       "live": [
         "obj"
       ],
-      "line": 15116,
+      "line": 15112,
       "col": 23
     },
     {
@@ -3021,7 +3021,7 @@
       "live": [
         "w_name"
       ],
-      "line": 15144,
+      "line": 15140,
       "col": 17
     },
     {
@@ -3036,7 +3036,7 @@
       "live": [
         "w_self"
       ],
-      "line": 15587,
+      "line": 15583,
       "col": 15
     },
     {
@@ -3052,7 +3052,7 @@
         "obj_or_type",
         "start_type"
       ],
-      "line": 15818,
+      "line": 15814,
       "col": 15
     },
     {
@@ -3067,7 +3067,7 @@
       "live": [
         "w_globals"
       ],
-      "line": 20952,
+      "line": 20948,
       "col": 64
     },
     {
@@ -3082,7 +3082,7 @@
       "live": [
         "obj"
       ],
-      "line": 21925,
+      "line": 21921,
       "col": 21
     },
     {
@@ -3097,7 +3097,7 @@
       "live": [
         "obj"
       ],
-      "line": 22194,
+      "line": 22190,
       "col": 8
     },
     {
@@ -3112,7 +3112,7 @@
       "live": [
         "obj"
       ],
-      "line": 22312,
+      "line": 22308,
       "col": 20
     },
     {
@@ -3127,7 +3127,7 @@
       "live": [
         "obj"
       ],
-      "line": 22341,
+      "line": 22337,
       "col": 34
     },
     {
@@ -3142,7 +3142,7 @@
       "live": [
         "obj"
       ],
-      "line": 22400,
+      "line": 22396,
       "col": 34
     },
     {
@@ -3157,7 +3157,7 @@
       "live": [
         "obj"
       ],
-      "line": 22819,
+      "line": 22815,
       "col": 4
     },
     {
@@ -3172,7 +3172,7 @@
       "live": [
         "obj"
       ],
-      "line": 22824,
+      "line": 22820,
       "col": 4
     },
     {
@@ -3187,7 +3187,7 @@
       "live": [
         "obj"
       ],
-      "line": 23242,
+      "line": 23238,
       "col": 15
     },
     {
@@ -3202,7 +3202,7 @@
       "live": [
         "obj"
       ],
-      "line": 23333,
+      "line": 23329,
       "col": 34
     },
     {
@@ -3217,7 +3217,7 @@
       "live": [
         "obj"
       ],
-      "line": 26031,
+      "line": 26027,
       "col": 19
     },
     {
@@ -3232,7 +3232,7 @@
       "live": [
         "obj"
       ],
-      "line": 26513,
+      "line": 26509,
       "col": 12
     },
     {
@@ -3247,7 +3247,7 @@
       "live": [
         "obj"
       ],
-      "line": 26514,
+      "line": 26510,
       "col": 16
     },
     {
@@ -3262,7 +3262,7 @@
       "live": [
         "obj"
       ],
-      "line": 26525,
+      "line": 26521,
       "col": 22
     },
     {
@@ -3277,7 +3277,7 @@
       "live": [
         "obj"
       ],
-      "line": 27586,
+      "line": 27582,
       "col": 12
     },
     {
@@ -3292,13 +3292,13 @@
       "live": [
         "obj"
       ],
-      "line": 27587,
+      "line": 27583,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut",
-      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28379",
+      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28375",
       "fn_ident": "call_mut",
       "impl_self": "closure#5",
       "segment": "w_int_new",
@@ -3307,7 +3307,7 @@
       "live": [
         "buffer_type"
       ],
-      "line": 28425,
+      "line": 28421,
       "col": 48
     },
     {
@@ -3322,7 +3322,7 @@
       "live": [
         "value"
       ],
-      "line": 30071,
+      "line": 30067,
       "col": 8
     },
     {
@@ -3754,7 +3754,7 @@
       "live": [
         "cause"
       ],
-      "line": 1835,
+      "line": 1837,
       "col": 17
     },
     {
@@ -3769,7 +3769,7 @@
       "live": [
         "exc_type"
       ],
-      "line": 1968,
+      "line": 1970,
       "col": 38
     },
     {
@@ -3784,7 +3784,7 @@
       "live": [
         "exc_type"
       ],
-      "line": 1969,
+      "line": 1971,
       "col": 24
     },
     {
@@ -3799,7 +3799,7 @@
       "live": [
         "exc_type"
       ],
-      "line": 1984,
+      "line": 1986,
       "col": 4
     },
     {
@@ -3815,13 +3815,13 @@
         "base_group",
         "exc_type"
       ],
-      "line": 1990,
+      "line": 1992,
       "col": 38
     },
     {
       "file": "pyre/pyre-interpreter/src/eval.rs",
       "func": "pyre_interpreter::eval::delete_name_w::<Impl>::call_once",
-      "func_key": "pyre_interpreter::eval::delete_name_w::<Impl>::call_once@3576",
+      "func_key": "pyre_interpreter::eval::delete_name_w::<Impl>::call_once@3578",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "new",
@@ -3830,7 +3830,7 @@
       "live": [
         "w_name"
       ],
-      "line": 3588,
+      "line": 3590,
       "col": 34
     },
     {
@@ -4482,7 +4482,7 @@
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
       "func": "pyre_interpreter::module::_codecs::forget_codec::<Impl>::call_once",
-      "func_key": "pyre_interpreter::module::_codecs::forget_codec::<Impl>::call_once@1200",
+      "func_key": "pyre_interpreter::module::_codecs::forget_codec::<Impl>::call_once@1216",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "w_str_new_managed",
@@ -4491,7 +4491,7 @@
       "live": [
         "w_cache"
       ],
-      "line": 1202,
+      "line": 1218,
       "col": 20
     },
     {
@@ -4506,7 +4506,7 @@
       "live": [
         "w_obj"
       ],
-      "line": 1772,
+      "line": 1788,
       "col": 13
     },
     {
@@ -4521,7 +4521,7 @@
       "live": [
         "w_obj"
       ],
-      "line": 1806,
+      "line": 1822,
       "col": 13
     },
     {
@@ -4537,14 +4537,14 @@
         "errors",
         "w_obj"
       ],
-      "line": 1861,
+      "line": 1877,
       "col": 30
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::ascii_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::ascii_encode",
-      "fn_ident": "ascii_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_ascii_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_ascii_encode",
+      "fn_ident": "__fastfunc_ascii_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4552,29 +4552,30 @@
       "live": [
         "obj"
       ],
-      "line": 2082,
+      "line": 2098,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::latin_1_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::latin_1_encode",
-      "fn_ident": "latin_1_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_ascii_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_ascii_decode",
+      "fn_ident": "__fastfunc_ascii_decode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "obj"
+        "obj",
+        "w3"
       ],
-      "line": 2095,
+      "line": 2104,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_8_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_8_encode",
-      "fn_ident": "utf_8_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_latin_1_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_latin_1_encode",
+      "fn_ident": "__fastfunc_latin_1_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4582,29 +4583,30 @@
       "live": [
         "obj"
       ],
-      "line": 2108,
+      "line": 2111,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_16_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_16_encode",
-      "fn_ident": "utf_16_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_latin_1_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_latin_1_decode",
+      "fn_ident": "__fastfunc_latin_1_decode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "obj"
+        "obj",
+        "w3"
       ],
-      "line": 2121,
+      "line": 2117,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_16_be_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_16_be_encode",
-      "fn_ident": "utf_16_be_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_8_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_8_encode",
+      "fn_ident": "__fastfunc_utf_8_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4612,29 +4614,30 @@
       "live": [
         "obj"
       ],
-      "line": 2142,
+      "line": 2124,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_16_le_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_16_le_encode",
-      "fn_ident": "utf_16_le_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_8_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_8_decode",
+      "fn_ident": "__fastfunc_utf_8_decode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "obj"
+        "obj",
+        "w3"
       ],
-      "line": 2163,
+      "line": 2130,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_32_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_32_encode",
-      "fn_ident": "utf_32_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_encode",
+      "fn_ident": "__fastfunc_utf_16_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4642,29 +4645,30 @@
       "live": [
         "obj"
       ],
-      "line": 2184,
+      "line": 2137,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_32_be_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_32_be_encode",
-      "fn_ident": "utf_32_be_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_decode",
+      "fn_ident": "__fastfunc_utf_16_decode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "obj"
+        "obj",
+        "w3"
       ],
-      "line": 2205,
+      "line": 2143,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_32_le_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_32_le_encode",
-      "fn_ident": "utf_32_le_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_be_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_be_encode",
+      "fn_ident": "__fastfunc_utf_16_be_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4672,29 +4676,30 @@
       "live": [
         "obj"
       ],
-      "line": 2226,
+      "line": 2158,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::raw_unicode_escape_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::raw_unicode_escape_encode",
-      "fn_ident": "raw_unicode_escape_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_be_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_be_decode",
+      "fn_ident": "__fastfunc_utf_16_be_decode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "obj"
+        "obj",
+        "w3"
       ],
-      "line": 2247,
+      "line": 2164,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::utf_7_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::utf_7_encode",
-      "fn_ident": "utf_7_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_le_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_le_encode",
+      "fn_ident": "__fastfunc_utf_16_le_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4702,29 +4707,30 @@
       "live": [
         "obj"
       ],
-      "line": 2269,
+      "line": 2179,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::unicode_escape_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::unicode_escape_encode",
-      "fn_ident": "unicode_escape_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_le_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_16_le_decode",
+      "fn_ident": "__fastfunc_utf_16_le_decode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
       "segment_calls": 1,
       "live": [
-        "obj"
+        "obj",
+        "w3"
       ],
-      "line": 2286,
+      "line": 2185,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::escape_decode",
-      "func_key": "pyre_interpreter::module::_codecs::init::escape_decode",
-      "fn_ident": "escape_decode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_encode",
+      "fn_ident": "__fastfunc_utf_32_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4732,14 +4738,30 @@
       "live": [
         "obj"
       ],
-      "line": 2303,
+      "line": 2200,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
-      "func": "pyre_interpreter::module::_codecs::init::escape_encode",
-      "func_key": "pyre_interpreter::module::_codecs::init::escape_encode",
-      "fn_ident": "escape_encode",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_decode",
+      "fn_ident": "__fastfunc_utf_32_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2206,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_be_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_be_encode",
+      "fn_ident": "__fastfunc_utf_32_be_encode",
       "impl_self": null,
       "segment": "w_str_new",
       "ordinal": 0,
@@ -4747,7 +4769,241 @@
       "live": [
         "obj"
       ],
-      "line": 2309,
+      "line": 2221,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_be_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_be_decode",
+      "fn_ident": "__fastfunc_utf_32_be_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2227,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_le_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_le_encode",
+      "fn_ident": "__fastfunc_utf_32_le_encode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj"
+      ],
+      "line": 2242,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_le_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_32_le_decode",
+      "fn_ident": "__fastfunc_utf_32_le_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2248,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_raw_unicode_escape_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_raw_unicode_escape_encode",
+      "fn_ident": "__fastfunc_raw_unicode_escape_encode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj"
+      ],
+      "line": 2263,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_raw_unicode_escape_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_raw_unicode_escape_decode",
+      "fn_ident": "__fastfunc_raw_unicode_escape_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2274,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_7_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_7_encode",
+      "fn_ident": "__fastfunc_utf_7_encode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj"
+      ],
+      "line": 2285,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_7_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_utf_7_decode",
+      "fn_ident": "__fastfunc_utf_7_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2291,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_unicode_escape_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_unicode_escape_encode",
+      "fn_ident": "__fastfunc_unicode_escape_encode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj"
+      ],
+      "line": 2302,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_unicode_escape_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_unicode_escape_decode",
+      "fn_ident": "__fastfunc_unicode_escape_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2308,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_escape_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_escape_decode",
+      "fn_ident": "__fastfunc_escape_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj"
+      ],
+      "line": 2319,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_escape_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_escape_encode",
+      "fn_ident": "__fastfunc_escape_encode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj"
+      ],
+      "line": 2325,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_charmap_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_charmap_encode",
+      "fn_ident": "__fastfunc_charmap_encode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2331,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_charmap_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_charmap_decode",
+      "fn_ident": "__fastfunc_charmap_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2338,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_encode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_encode",
+      "fn_ident": "__fastfunc_encode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2345,
+      "col": 22
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_codecs/mod.rs",
+      "func": "pyre_interpreter::module::_codecs::init::__fastfunc_decode",
+      "func_key": "pyre_interpreter::module::_codecs::init::__fastfunc_decode",
+      "fn_ident": "__fastfunc_decode",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "obj",
+        "w3"
+      ],
+      "line": 2352,
       "col": 22
     },
     {
@@ -4783,6 +5039,22 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_io/buffered_random.rs",
+      "func": "pyre_interpreter::module::_io::buffered_random::__fastfunc_seek",
+      "func_key": "pyre_interpreter::module::_io::buffered_random::__fastfunc_seek",
+      "fn_ident": "__fastfunc_seek",
+      "impl_self": null,
+      "segment": "w_int_new",
+      "ordinal": 1,
+      "segment_calls": 2,
+      "live": [
+        "w1",
+        "w_pos"
+      ],
+      "line": 1107,
+      "col": 18
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_io/buffered_random.rs",
       "func": "pyre_interpreter::module::_io::buffered_random::<Impl>::_dealloc_warn",
       "func_key": "pyre_interpreter::module::_io::buffered_random::<Impl>::_dealloc_warn@1275",
       "fn_ident": "_dealloc_warn",
@@ -4813,6 +5085,22 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_io/buffered_writer.rs",
+      "func": "pyre_interpreter::module::_io::buffered_writer::__fastfunc_seek",
+      "func_key": "pyre_interpreter::module::_io::buffered_writer::__fastfunc_seek",
+      "fn_ident": "__fastfunc_seek",
+      "impl_self": null,
+      "segment": "w_int_new",
+      "ordinal": 1,
+      "segment_calls": 2,
+      "live": [
+        "w1",
+        "w_pos"
+      ],
+      "line": 581,
+      "col": 18
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_io/buffered_writer.rs",
       "func": "pyre_interpreter::module::_io::buffered_writer::<Impl>::_dealloc_warn",
       "func_key": "pyre_interpreter::module::_io::buffered_writer::<Impl>::_dealloc_warn@732",
       "fn_ident": "_dealloc_warn",
@@ -4825,6 +5113,22 @@
       ],
       "line": 733,
       "col": 8
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_io/interp_bufferedio.rs",
+      "func": "pyre_interpreter::module::_io::interp_bufferedio::__fastfunc_seek",
+      "func_key": "pyre_interpreter::module::_io::interp_bufferedio::__fastfunc_seek",
+      "fn_ident": "__fastfunc_seek",
+      "impl_self": null,
+      "segment": "w_int_new",
+      "ordinal": 1,
+      "segment_calls": 2,
+      "live": [
+        "w1",
+        "w_pos"
+      ],
+      "line": 969,
+      "col": 18
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_io/interp_bufferedio.rs",
@@ -4963,6 +5267,22 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_io/interp_stringio.rs",
+      "func": "pyre_interpreter::module::_io::interp_stringio::__fastfunc___init__",
+      "func_key": "pyre_interpreter::module::_io::interp_stringio::__fastfunc___init__",
+      "fn_ident": "__fastfunc___init__",
+      "impl_self": null,
+      "segment": "w_str_new",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w1",
+        "w_initvalue"
+      ],
+      "line": 291,
+      "col": 18
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_io/interp_stringio.rs",
       "func": "pyre_interpreter::module::_io::interp_stringio::<Impl>::read",
       "func_key": "pyre_interpreter::module::_io::interp_stringio::<Impl>::read@341",
       "fn_ident": "read",
@@ -4990,6 +5310,22 @@
       ],
       "line": 373,
       "col": 8
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/_io/interp_stringio.rs",
+      "func": "pyre_interpreter::module::_io::interp_stringio::__fastfunc_seek",
+      "func_key": "pyre_interpreter::module::_io::interp_stringio::__fastfunc_seek",
+      "fn_ident": "__fastfunc_seek",
+      "impl_self": null,
+      "segment": "w_int_new",
+      "ordinal": 1,
+      "segment_calls": 2,
+      "live": [
+        "w1",
+        "w_pos"
+      ],
+      "line": 427,
+      "col": 18
     },
     {
       "file": "pyre/pyre-interpreter/src/module/_io/interp_stringio.rs",
@@ -5070,7 +5406,7 @@
     {
       "file": "pyre/pyre-interpreter/src/module/_io/interp_textio.rs",
       "func": "pyre_interpreter::module::_io::interp_textio::<Impl>::_dealloc_warn",
-      "func_key": "pyre_interpreter::module::_io::interp_textio::<Impl>::_dealloc_warn@1801",
+      "func_key": "pyre_interpreter::module::_io::interp_textio::<Impl>::_dealloc_warn@1806",
       "fn_ident": "_dealloc_warn",
       "impl_self": "W_TextIOWrapper",
       "segment": "check_attached",
@@ -5079,7 +5415,7 @@
       "live": [
         "w_source"
       ],
-      "line": 1802,
+      "line": 1807,
       "col": 8
     },
     {
@@ -6897,7 +7233,7 @@
         "w_type",
         "w_value"
       ],
-      "line": 376,
+      "line": 387,
       "col": 12
     },
     {
@@ -6913,7 +7249,7 @@
         "w_type",
         "w_value"
       ],
-      "line": 378,
+      "line": 389,
       "col": 12
     },
     {
@@ -8251,7 +8587,7 @@
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::fset_f_trace",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::fset_f_trace@6094",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::fset_f_trace@6095",
       "fn_ident": "fset_f_trace",
       "impl_self": "PyFrame",
       "segment": "getorcreate_debug_data",
@@ -8260,7 +8596,7 @@
       "live": [
         "w_trace"
       ],
-      "line": 6099,
+      "line": 6100,
       "col": 20
     },
     {
@@ -8351,7 +8687,7 @@
       "live": [
         "w_res"
       ],
-      "line": 5361,
+      "line": 5378,
       "col": 29
     },
     {
@@ -8366,7 +8702,7 @@
       "live": [
         "w_replace"
       ],
-      "line": 5362,
+      "line": 5379,
       "col": 28
     },
     {
@@ -8381,7 +8717,7 @@
       "live": [
         "obj"
       ],
-      "line": 6578,
+      "line": 6595,
       "col": 11
     },
     {
@@ -8396,7 +8732,7 @@
       "live": [
         "self_"
       ],
-      "line": 7620,
+      "line": 7637,
       "col": 4
     },
     {
@@ -8411,7 +8747,7 @@
       "live": [
         "dict_type"
       ],
-      "line": 7671,
+      "line": 7688,
       "col": 17
     },
     {
@@ -9793,7 +10129,7 @@
       "live": [
         "value"
       ],
-      "line": 30633,
+      "line": 30651,
       "col": 23
     },
     {
@@ -9808,7 +10144,7 @@
       "live": [
         "receiver"
       ],
-      "line": 36094,
+      "line": 36112,
       "col": 17
     },
     {
@@ -9823,7 +10159,7 @@
       "live": [
         "obj"
       ],
-      "line": 36724,
+      "line": 36742,
       "col": 27
     },
     {
@@ -9838,7 +10174,7 @@
       "live": [
         "obj"
       ],
-      "line": 36725,
+      "line": 36743,
       "col": 29
     },
     {
@@ -9855,7 +10191,7 @@
         "w_start",
         "w_step"
       ],
-      "line": 36774,
+      "line": 36792,
       "col": 4
     },
     {
@@ -9872,7 +10208,7 @@
         "w_start",
         "w_step"
       ],
-      "line": 36775,
+      "line": 36793,
       "col": 4
     },
     {
@@ -9890,7 +10226,7 @@
         "w_start",
         "w_step"
       ],
-      "line": 36778,
+      "line": 36796,
       "col": 4
     },
     {
@@ -9905,7 +10241,7 @@
       "live": [
         "w_step"
       ],
-      "line": 36792,
+      "line": 36810,
       "col": 39
     },
     {
@@ -9922,7 +10258,7 @@
         "exact",
         "w_obj"
       ],
-      "line": 36965,
+      "line": 36983,
       "col": 4
     },
     {
@@ -9937,7 +10273,7 @@
       "live": [
         "exact"
       ],
-      "line": 37174,
+      "line": 37192,
       "col": 45
     },
     {
@@ -9952,7 +10288,7 @@
       "live": [
         "exact"
       ],
-      "line": 37185,
+      "line": 37203,
       "col": 8
     },
     {
@@ -9970,7 +10306,7 @@
         "iterator",
         "predicate"
       ],
-      "line": 37197,
+      "line": 37215,
       "col": 4
     },
     {
@@ -9985,7 +10321,7 @@
       "live": [
         "exact"
       ],
-      "line": 37211,
+      "line": 37229,
       "col": 45
     },
     {
@@ -10000,7 +10336,7 @@
       "live": [
         "exact"
       ],
-      "line": 37222,
+      "line": 37240,
       "col": 8
     },
     {
@@ -10018,7 +10354,7 @@
         "iterator",
         "predicate"
       ],
-      "line": 37234,
+      "line": 37252,
       "col": 4
     },
     {
@@ -10033,7 +10369,7 @@
       "live": [
         "exact"
       ],
-      "line": 37248,
+      "line": 37266,
       "col": 41
     },
     {
@@ -10048,7 +10384,7 @@
       "live": [
         "exact"
       ],
-      "line": 37259,
+      "line": 37277,
       "col": 8
     },
     {
@@ -10063,7 +10399,7 @@
       "live": [
         "exact"
       ],
-      "line": 37374,
+      "line": 37392,
       "col": 35
     },
     {
@@ -10078,7 +10414,7 @@
       "live": [
         "exact"
       ],
-      "line": 37384,
+      "line": 37402,
       "col": 35
     }
   ]
