@@ -4711,9 +4711,11 @@ impl StoreCore {
 
     /// Alias proposals of one trait-impl funcobj, each tagged with that
     /// funcobj's GraphKey (`bookkeeper.py Bookkeeper.getdesc`). Empty when
-    /// the identity (or a same-funcobj alias) is not in the store, and
-    /// empty of extra aliases when a colliding inherent occupies the
-    /// same (owner, name).
+    /// the identity (or a same-funcobj alias) is not in the store. With a
+    /// colliding inherent, the only extra proposal is the trait-root
+    /// spelling `[trait_root, leaf]`, which the inherent does not share;
+    /// it joins the ambiguity census so two impls of one trait leave it
+    /// unbound (`bookkeeper.py Bookkeeper.getdesc`).
     pub(crate) fn collect_trait_impl_alias_proposals(
         &self,
         self_ty_root: Option<&str>,
@@ -4753,11 +4755,22 @@ impl StoreCore {
         // `identity_path` is the harvest DISPLAY spelling already bound
         // as this funcobj (`spec_segments`). Propose only extra aliases.
         // Ambiguous extra aliases stay unbound (`Bookkeeper.getdesc`).
-        aliases
+        let mut proposals: Vec<(CallPath, GraphKey)> = aliases
             .into_iter()
             .filter(|path| *path != identity_path && !is_access_directly_path(path))
             .map(|path| (path, key.clone()))
-            .collect()
+            .collect();
+        // `[trait_root, leaf]` does not name the inherent. Propose it so
+        // two impls of one trait leave it unbound (`Bookkeeper.getdesc`).
+        if has_colliding_inherent {
+            if let Some(trait_root) = trait_root.filter(|root| !root.is_empty()) {
+                let path = CallPath::from_segments([trait_root, name]);
+                if !is_access_directly_path(&path) {
+                    proposals.push((path, key));
+                }
+            }
+        }
+        proposals
     }
 
     /// Bind a spelling only when every proposal names one GraphKey and the
@@ -4805,9 +4818,10 @@ impl StoreCore {
 /// Charon's `name_path()` is `{module}::<Impl>::{leaf}`; `for_impl_method`
 /// splits the ADT owner. Unique-impl `[trait_root, leaf]` is the
 /// `CallKind::Trait` direct path. With an inherent collision of the
-/// same (owner, name), every alias is non-injective — Charon's `<Impl>`
-/// token included — so this list is empty; only
-/// `trait_impl_identity_path` names the trait-impl funcobj
+/// same (owner, name), owner and `<Impl>` spellings stay suppressed so
+/// this list is empty; the only extra proposal is the trait-root spelling
+/// `[trait_root, leaf]`, which the inherent does not share; it joins the
+/// ambiguity census so two impls of one trait leave it unbound
 /// (`bookkeeper.py Bookkeeper.getdesc`).
 ///
 /// A leading `crate::` / local crate root is not a stored spelling:
@@ -21471,6 +21485,7 @@ mod tests {
 
     /// A colliding inherent's Charon `<Impl>` token is not an alias
     /// proposal of the trait impl (`bookkeeper.py Bookkeeper.getdesc`).
+    /// The only extra proposal is the trait-root spelling.
     #[test]
     fn collect_trait_impl_alias_proposals_skips_charon_impl_token_when_colliding() {
         let identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(
@@ -21480,6 +21495,7 @@ mod tests {
         ));
         let charon = CallPath::from_segments(["eval", "<Impl>", "anchor"]);
         let inherent = CallPath::for_impl_method("eval::PyFrame", "anchor");
+        let trait_root = CallPath::from_segments(["SharedOpcodeHandler", "anchor"]);
         let mut trait_graph = FunctionGraph::new("anchor");
         trait_graph.source_identity = Some("trait-anchor".into());
         let mut inherent_graph = FunctionGraph::new("anchor");
@@ -21488,6 +21504,7 @@ mod tests {
         store.insert(identity.clone(), trait_graph);
         store.insert(inherent.clone(), inherent_graph.clone());
         store.insert(charon.clone(), inherent_graph);
+        let identity_key = store.key_for(&identity).expect("trait-impl key");
         let proposals = store.collect_trait_impl_alias_proposals(
             Some("eval::PyFrame"),
             "eval::<Impl>",
@@ -21500,9 +21517,162 @@ mod tests {
             proposals.iter().all(|(path, _)| *path != charon),
             "Charon <Impl> token must not be proposed: {proposals:?}"
         );
+        assert_eq!(
+            proposals,
+            vec![(trait_root, identity_key)],
+            "colliding inherent proposes only the trait-root spelling: {proposals:?}"
+        );
+    }
+
+    /// Two impls of one trait: A collides with an inherent, B does not.
+    /// `[trait_root, leaf]` does not name the inherent, so both propose
+    /// it and the spelling stays unbound (`bookkeeper.py Bookkeeper.getdesc`).
+    #[test]
+    fn colliding_trait_impl_keeps_trait_root_spelling_ambiguous() {
+        let a_identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(
+            "A",
+            "Trait for A",
+            "m",
+        ));
+        let b_identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(
+            "B",
+            "Trait for B",
+            "m",
+        ));
+        let inherent = CallPath::for_impl_method("A", "m");
+        let inherent_unsplit = CallPath::from_segments(["A", "m"]);
+        let trait_root = CallPath::from_segments(["Trait", "m"]);
+        let mut a_trait_graph = FunctionGraph::new("m");
+        a_trait_graph.source_identity = Some("trait-A-m".into());
+        let mut b_trait_graph = FunctionGraph::new("m");
+        b_trait_graph.source_identity = Some("trait-B-m".into());
+        let mut inherent_graph = FunctionGraph::new("m");
+        inherent_graph.source_identity = Some("inherent-A-m".into());
+        let mut store = GraphStore::new();
+        store.insert(a_identity.clone(), a_trait_graph);
+        store.insert(b_identity.clone(), b_trait_graph);
+        store.insert(inherent.clone(), inherent_graph);
+        let inherent_key = store.key_for(&inherent).expect("inherent key");
+        let a_key = store.key_for(&a_identity).expect("A trait-impl key");
+        let b_key = store.key_for(&b_identity).expect("B trait-impl key");
+        store.share_trait_impl_funcobj_aliases(
+            Some("A"),
+            "a::<Impl>",
+            "Trait for A",
+            "m",
+            true,
+            Some("Trait"),
+        );
+        store.share_trait_impl_funcobj_aliases(
+            Some("B"),
+            "b::<Impl>",
+            "Trait for B",
+            "m",
+            false,
+            Some("Trait"),
+        );
+        let mut proposals = Vec::new();
+        proposals.extend(store.collect_trait_impl_alias_proposals(
+            Some("A"),
+            "a::<Impl>",
+            "Trait for A",
+            "m",
+            true,
+            Some("Trait"),
+        ));
+        proposals.extend(store.collect_trait_impl_alias_proposals(
+            Some("B"),
+            "b::<Impl>",
+            "Trait for B",
+            "m",
+            false,
+            Some("Trait"),
+        ));
+        store.bind_unique_alias_proposals(proposals);
         assert!(
-            proposals.is_empty(),
-            "colliding inherent leaves only the identity path: {proposals:?}"
+            store.key_for(&trait_root).is_none(),
+            "ambiguous Trait::m must stay unbound"
+        );
+        assert_eq!(
+            store.key_for(&inherent),
+            Some(inherent_key.clone()),
+            "for_impl_method(A, m) must keep the inherent GraphKey"
+        );
+        assert_eq!(
+            store.key_for(&inherent_unsplit),
+            Some(inherent_key),
+            "[A, m] must keep the inherent GraphKey"
+        );
+        assert_eq!(
+            store.key_for(&a_identity),
+            Some(a_key),
+            "A's identity path must keep A's trait-impl GraphKey"
+        );
+        assert_eq!(
+            store.key_for(&b_identity),
+            Some(b_key),
+            "B's identity path must keep B's trait-impl GraphKey"
+        );
+    }
+
+    /// A single colliding trait impl uniquely owns `[trait_root, leaf]`;
+    /// the inherent still occupies the owner spellings
+    /// (`bookkeeper.py Bookkeeper.getdesc`).
+    #[test]
+    fn colliding_single_trait_impl_binds_trait_root_spelling() {
+        let a_identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(
+            "A",
+            "Trait for A",
+            "m",
+        ));
+        let inherent = CallPath::for_impl_method("A", "m");
+        let inherent_unsplit = CallPath::from_segments(["A", "m"]);
+        let trait_root = CallPath::from_segments(["Trait", "m"]);
+        let mut a_trait_graph = FunctionGraph::new("m");
+        a_trait_graph.source_identity = Some("trait-A-m".into());
+        let mut inherent_graph = FunctionGraph::new("m");
+        inherent_graph.source_identity = Some("inherent-A-m".into());
+        let mut store = GraphStore::new();
+        store.insert(a_identity.clone(), a_trait_graph);
+        store.insert(inherent.clone(), inherent_graph);
+        let inherent_key = store.key_for(&inherent).expect("inherent key");
+        let a_key = store.key_for(&a_identity).expect("A trait-impl key");
+        store.share_trait_impl_funcobj_aliases(
+            Some("A"),
+            "a::<Impl>",
+            "Trait for A",
+            "m",
+            true,
+            Some("Trait"),
+        );
+        let proposals = store.collect_trait_impl_alias_proposals(
+            Some("A"),
+            "a::<Impl>",
+            "Trait for A",
+            "m",
+            true,
+            Some("Trait"),
+        );
+        store.bind_unique_alias_proposals(proposals);
+        assert_eq!(
+            store.key_for(&trait_root),
+            Some(a_key.clone()),
+            "unique Trait::m must bind A's trait-impl GraphKey"
+        );
+        assert_eq!(
+            store.key_for(&inherent),
+            Some(inherent_key.clone()),
+            "for_impl_method(A, m) must keep the inherent GraphKey"
+        );
+        assert_eq!(
+            store.key_for(&inherent_unsplit),
+            Some(inherent_key),
+            "[A, m] must keep the inherent GraphKey"
+        );
+        assert_eq!(
+            store.key_for(&a_identity),
+            Some(a_key),
+            "A's identity path must keep A's trait-impl GraphKey"
         );
     }
 

@@ -75821,6 +75821,232 @@ fn gcarray_item_by_value_same_named_nested_field_is_full_path() {
     );
 }
 
+/// `lltype.py` `Struct._first_struct` is the declared first field at ABI
+/// offset 0. A later by-value field that `repr(Rust)` places at offset 0
+/// is composition: the nested leaf is `{field}.{leaf}` on the container.
+///
+/// rustpython-sre_engine `State { start, marks: Marks, .. }` can put
+/// `marks` (declared index 1) at offset 0; `Marks.marks` must not keep
+/// the inner name `"marks"` on `State`.
+#[test]
+fn later_by_value_field_at_abi_offset_zero_is_dotted_path() {
+    let usize_ty = interior_usize();
+    let marks_ty = interior_adt(0);
+    let state_ty = interior_adt(1);
+    let state_ref = serde_json::json!({"Ref": [null, state_ty.clone(), "Mut"]});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let marks = interior_struct(
+        0,
+        &["fixture", "Marks"],
+        &[("marks", usize_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let state = interior_struct(
+        1,
+        &["fixture", "State"],
+        &[("start", usize_ty), ("marks", marks_ty.clone())],
+        16,
+        &[8, 0],
+        false,
+    );
+    let caller = interior_caller(
+        "store_marks",
+        2,
+        vec![state_ref.clone(), marks_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("state"), &state_ref),
+            interior_local(2, Some("marks"), &marks_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_field(1, &state_ref, &state_ty, &marks_ty, 1),
+                serde_json::json!({
+                    "Use": [{"Move": interior_place(2, &marks_ty)}, "No"]
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![marks, state], vec![caller]);
+    let tomb = no_tombstoned_leaves();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let state_td = llbc.type_by_id(1).expect("State decl");
+    let leaves = super::collect_by_value_struct_leaves(
+        state_td,
+        &TyRef::Other(state_ty.clone().into()),
+        &llbc,
+        tomb,
+        &gc,
+        &raw,
+        None,
+    );
+    let collected: Vec<(&str, Option<&str>)> = leaves
+        .iter()
+        .map(|leaf| (leaf.field.name.as_str(), leaf.field.owner_root.as_deref()))
+        .collect();
+    assert_eq!(
+        collected.len(),
+        2,
+        "start and Marks.marks; leaves={collected:?}"
+    );
+    assert_eq!(
+        collected[0].0, "start",
+        "declared field 0 is the scalar; leaves={collected:?}"
+    );
+    assert!(
+        collected[0].1.is_some_and(|owner| owner.ends_with("State")),
+        "start owner is the container; leaves={collected:?}"
+    );
+    assert_eq!(
+        collected[1].0, "marks.marks",
+        "later field at ABI offset 0 is dotted; leaves={collected:?}"
+    );
+    assert!(
+        collected[1].1.is_some_and(|owner| owner.ends_with("State")),
+        "dotted leaf owner is the container; leaves={collected:?}"
+    );
+
+    let graph = lower_interior(&llbc, "store_marks");
+    let writes: Vec<(String, Option<String>)> = graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => {
+                Some((field.name.clone(), field.owner_root.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = writes.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["marks.marks"],
+        "store of declared-index-1 field at offset 0 dots the leaf; writes={writes:?}"
+    );
+    for (name, owner) in &writes {
+        assert!(
+            owner
+                .as_deref()
+                .is_some_and(|owner| owner.ends_with("State")),
+            "{name} owner must be the container, got {owner:?}"
+        );
+    }
+}
+
+/// Declared field 0 at ABI offset 0 is `_first_struct`
+/// (`lltype.py` `Struct._first_struct`): inner leaf names and the inner
+/// owner stay on the outer object.
+#[test]
+fn declared_first_struct_at_offset_zero_keeps_inner_leaf_names() {
+    let usize_ty = interior_usize();
+    let key_ty = interior_adt(0);
+    let item_ty = interior_adt(1);
+    let item_ref = serde_json::json!({"Ref": [null, item_ty.clone(), "Mut"]});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let key = interior_struct(
+        0,
+        &["fixture", "Key"],
+        &[("key", usize_ty.clone()), ("hash", usize_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let item = interior_struct(
+        1,
+        &["fixture", "Item"],
+        &[("key", key_ty.clone()), ("hash", usize_ty)],
+        24,
+        &[0, 16],
+        false,
+    );
+    let caller = interior_caller(
+        "store_key",
+        2,
+        vec![item_ref.clone(), key_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("item"), &item_ref),
+            interior_local(2, Some("key"), &key_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_field(1, &item_ref, &item_ty, &key_ty, 0),
+                serde_json::json!({
+                    "Use": [{"Move": interior_place(2, &key_ty)}, "No"]
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![key, item], vec![caller]);
+    let tomb = no_tombstoned_leaves();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let item_td = llbc.type_by_id(1).expect("Item decl");
+    let leaves = super::collect_by_value_struct_leaves(
+        item_td,
+        &TyRef::Other(item_ty.clone().into()),
+        &llbc,
+        tomb,
+        &gc,
+        &raw,
+        None,
+    );
+    let collected: Vec<(&str, Option<&str>)> = leaves
+        .iter()
+        .map(|leaf| (leaf.field.name.as_str(), leaf.field.owner_root.as_deref()))
+        .collect();
+    assert_eq!(
+        collected.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["key", "hash", "hash"],
+        "field 0 at offset 0 keeps inner names; leaves={collected:?}"
+    );
+    assert!(
+        collected[0].1.is_some_and(|owner| owner.ends_with("Key")),
+        "inner key leaf owner is Key; leaves={collected:?}"
+    );
+    assert!(
+        collected[1].1.is_some_and(|owner| owner.ends_with("Key")),
+        "inner hash leaf owner is Key; leaves={collected:?}"
+    );
+    assert!(
+        collected[2].1.is_some_and(|owner| owner.ends_with("Item")),
+        "Item.hash stays on the container; leaves={collected:?}"
+    );
+
+    let graph = lower_interior(&llbc, "store_key");
+    let writes: Vec<(String, Option<String>)> = graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => {
+                Some((field.name.clone(), field.owner_root.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = writes.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["key", "hash"],
+        "store of declared field 0 at offset 0 keeps inner names; writes={writes:?}"
+    );
+    for (name, owner) in &writes {
+        assert!(
+            owner.as_deref().is_some_and(|owner| owner.ends_with("Key")),
+            "{name} owner must be the inner struct, got {owner:?}"
+        );
+    }
+}
+
 /// By-value store into an ITEM key recasts the pointer leaf before
 /// `setinteriorfield` of `pair.obj` (`rdict.py` `recast_key`,
 /// `llops.convertvar`; `jtransform.py` `rewrite_op_setinteriorfield`).

@@ -2937,11 +2937,14 @@ impl<'a> Lowering<'a> {
     /// Copy `src` into `dest` one inner leaf at a time.
     ///
     /// `src` is the inlined struct value; `dest` is the outer object.
-    /// Reads use the inner struct's relative leaf descriptors. An offset-0
-    /// hop keeps that inner descr on the write (`heaptracker.all_fielddescrs`
-    /// / `Transformer.zero_contents`: the outer object is an inner object at
-    /// that address). A nonzero hop writes `{field}.{leaf}` on the container
-    /// (`nest_inline_leaf`); `nested_struct_leaf` sums enclosing offsets.
+    /// Reads use the inner struct's relative leaf descriptors. A
+    /// `_first_struct` hop (`lltype.py` `Struct._first_struct`: declared
+    /// field 0 at ABI offset 0) keeps that inner descr on the write
+    /// (`heaptracker.all_fielddescrs` / `Transformer.zero_contents`: the
+    /// outer object is an inner object at that address). A later nested
+    /// field, a field 0 that moved off offset 0, or an unknown offset
+    /// writes `{field}.{leaf}` on the container (`nest_inline_leaf`);
+    /// `nested_struct_leaf` sums enclosing offsets.
     /// A pointer leaf of a `GcArray` ITEM is recast before that write
     /// (`rdict.py` `recast_key` / `recast_value`; `annlowlevel.py`
     /// `cast_instance_to_gcref`, `cast_instance_to_base_ptr`, `LLStrEntry`).
@@ -3108,11 +3111,16 @@ impl<'a> Lowering<'a> {
     /// the address integer of a raw `Struct` (`history.getkind`); its
     /// leaves are `getfield_raw`, and that address is not put on the ref
     /// bank. Any other container is `getfield` on the sub-struct pointer
-    /// (`PtrRepr.rtype_getattr`). A known offset keeps the inner leaf
-    /// descriptor (`heaptracker.all_fielddescrs`); offset 0 marks the
-    /// read as a deref of that pointer. An unknown offset spells
-    /// `{field}.{leaf}` on the container (`nest_inline_leaf`). A pointer
-    /// leaf is `cast_gcref_to_instance` or `cast_base_ptr_to_instance`
+    /// (`PtrRepr.rtype_getattr`). A `_first_struct` hop (`lltype.py`
+    /// `Struct._first_struct`: declared field 0 at ABI offset 0;
+    /// `host_index == Some((0, 0))` as in
+    /// `gc_instance_first_struct_parent_root`) keeps the inner leaf
+    /// descriptor (`heaptracker.all_fielddescrs`) and marks the read as a
+    /// deref of that pointer. A known nonzero offset still reads inner
+    /// names off the substruct pointer. A later field at ABI offset 0, or
+    /// an unknown offset, spells `{field}.{leaf}` on the container
+    /// (`nest_inline_leaf`). A pointer leaf is `cast_gcref_to_instance`
+    /// or `cast_base_ptr_to_instance`
     /// (`annlowlevel.py`), tried on the leaf's struct and then on the
     /// container (`rordereddict.py` `DICTENTRY` holds the key by value).
     /// A nonzero offset of a non-item is `cast_ptr_to_int` plus the byte
@@ -3218,10 +3226,16 @@ impl<'a> Lowering<'a> {
             )
         };
         let from_substruct = offset.is_some();
+        // `lltype.py` `Struct._first_struct`: declared field 0 at ABI
+        // offset 0. `gc_instance_first_struct_parent_root` uses
+        // `host_index == Some((0, 0))` for that field. A later field at
+        // offset 0 is composition.
+        let is_first_struct = container_field.host_index == Some((0, 0)) && offset == Some(0);
+        let keep_inner = signed_address || is_first_struct || matches!(offset, Some(n) if n != 0);
         let mut parts = Vec::with_capacity(leaves.len());
         let mut spans = Vec::with_capacity(leaves.len());
         for leaf in &leaves {
-            let descr = if from_substruct {
+            let descr = if keep_inner {
                 let mut field = leaf.field.clone();
                 if offset == Some(0) {
                     field = field.with_base_is_deref(true);

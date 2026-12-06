@@ -4946,8 +4946,9 @@ pub enum InlineFieldShape {
     Unknown,
 }
 
-/// Whether an inlined-struct field sits at offset 0 in its owner, plus the
-/// leaves `collect_by_value_struct_leaves` returns.
+/// Whether an inlined-struct field is `_first_struct` in its owner
+/// (`lltype.py` `Struct._first_struct`: declared field 0 at ABI offset 0),
+/// plus the leaves `collect_by_value_struct_leaves` returns.
 ///
 /// `offset_zero` is `None` when the Charon layout is unavailable.
 pub struct InlineStructExpansion {
@@ -4958,8 +4959,9 @@ pub struct InlineStructExpansion {
 /// A leaf of an inlined by-value struct `td`, relative to `td`.
 #[derive(Clone, Debug)]
 pub struct InlineLeaf {
-    /// After peeling the leading offset-0 hops: owner = deepest struct reached through them,
-    /// name = the remaining path (dotted when a nonzero hop remains).
+    /// After peeling the leading `_first_struct` hops (`lltype.py`
+    /// `Struct._first_struct`): owner = deepest struct reached through them,
+    /// name = the remaining path (dotted when a non-parent hop remains).
     pub field: FieldDescriptor,
     /// The peeled hops from `td` down to `field`'s owner, each followed by '.'; "" when none.
     pub super_path: String,
@@ -4967,9 +4969,11 @@ pub struct InlineLeaf {
 }
 
 /// `leaf` seen from the struct that holds `td` in `container_field`.
-/// At offset 0 the hop joins the `super` chain and `leaf.field` stays the descriptor
-/// (`heaptracker.all_fielddescrs` / `Transformer.zero_contents`: the inner struct's descr on the
-/// outer object). Otherwise the whole path is spelled on the container:
+/// A `_first_struct` hop (`lltype.py` `Struct._first_struct`: declared
+/// field 0 at ABI offset 0) joins the `super` chain and `leaf.field`
+/// stays the descriptor (`heaptracker.all_fielddescrs` /
+/// `Transformer.zero_contents`: the inner struct's descr on the outer
+/// object). Otherwise the whole path is spelled on the container:
 /// `{container.name}.{super_path}{leaf.name}`, owner/owner_id from `container_field`.
 pub(crate) fn nest_inline_leaf(
     container_field: &FieldDescriptor,

@@ -2546,17 +2546,21 @@ impl<'a> Lowering<'a> {
                 }
                 PlaceKind::Projection(nested_base, ProjectionElem::Tagged(v)) => {
                     let nested_payload = v.as_object().and_then(|m| m.get("Field"))?;
-                    let (owner, nested_name, nested_ty, owner_id, _) =
+                    let (owner, nested_name, nested_ty, owner_id, host_index) =
                         self.resolve_adt_field(&nested_base.ty, nested_payload)?;
                     if is_flattened_storage_leaf(&owner, &nested_name, &leaf_name) {
                         return Some((owner, format!("{nested_name}.{leaf_name}"), owner_id));
                     }
                     // `heaptracker.py all_fielddescrs` recurses into an
                     // inlined `lltype.Struct`; `lltype.Struct._note_inlined_into`
-                    // gives the nested field the outer `_gckind`. A first-field
-                    // header (`ob_header` at offset 0) keeps the nested
-                    // `FieldRead` whose base is the outer object. A non-first
-                    // inlined struct must not intern `obj+offset` as a GCREF
+                    // gives the nested field the outer `_gckind`. A
+                    // `_first_struct` header (`lltype.py` `Struct._first_struct`:
+                    // declared field 0 at ABI offset 0; `host_index ==
+                    // Some((0, 0))` as in `gc_instance_first_struct_parent_root`)
+                    // keeps the nested `FieldRead` whose base is the outer
+                    // object. A later field, even at ABI offset 0, is
+                    // composition. A non-first inlined struct must not intern
+                    // `obj+offset` as a GCREF
                     // (`jtransform.py rewrite_op_getsubstruct`).
                     //
                     // The nested *field's* declared type is the gate. A Deref
@@ -2587,7 +2591,9 @@ impl<'a> Lowering<'a> {
                     }
                     let nested_off =
                         self.struct_field_offset_from_payload(&nested_base.ty, nested_payload)?;
-                    if nested_off == 0 {
+                    // `lltype.py` `Struct._first_struct`: declared field 0 at
+                    // ABI offset 0. A later field at offset 0 still flattens.
+                    if host_index == Some((0, 0)) && nested_off == 0 {
                         return None;
                     }
                     return Some((owner, format!("{nested_name}.{leaf_name}"), owner_id));
@@ -3290,7 +3296,6 @@ impl<'a> Lowering<'a> {
                         })?;
                         let field_offset =
                             self.struct_field_offset_from_payload(&field_base_ty, field_payload);
-                        let at_offset_zero = field_offset == Some(0);
                         let container_field = match self
                             .resolve_adt_field(&field_base_ty, field_payload)
                         {
@@ -3312,6 +3317,11 @@ impl<'a> Lowering<'a> {
                                     .with_base_is_deref(base_is_deref)
                             }
                         };
+                        // `lltype.py` `Struct._first_struct`: declared field 0
+                        // at ABI offset 0. `gc_instance_first_struct_parent_root`
+                        // uses `host_index == Some((0, 0))` for that field.
+                        let is_first_struct =
+                            container_field.host_index == Some((0, 0)) && field_offset == Some(0);
                         // Scanned item: leaves are `setinteriorfield`, not
                         // `setfield` of a byte address
                         // (`rptr.py` `InteriorPtrRepr.rtype_setattr`).
@@ -3372,7 +3382,7 @@ impl<'a> Lowering<'a> {
                             nested,
                             dest_ty,
                             &container_field,
-                            at_offset_zero,
+                            is_first_struct,
                             field_offset.is_some(),
                         );
                         return Ok(());

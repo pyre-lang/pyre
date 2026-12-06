@@ -177,7 +177,6 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::delegate_to_nongen
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::delete
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::delitem
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::delitem_slot
-two-phase-annotate-skipped	pyre_interpreter::baseobjspace::dict_iter_descr_next
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::enumerate_descr_next
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::eq_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::exception_attr_delete
@@ -379,6 +378,7 @@ two-phase-annotate-skipped	pyre_interpreter::display::unicode_err_int_slot
 two-phase-annotate-skipped	pyre_interpreter::display::unicode_err_str_slot
 two-phase-annotate-skipped	pyre_interpreter::display::unicode_translate_error_str
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::_exception_getclass_from_call
+two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::copy_application_traceback_to_w
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::message_text
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::message_wtf8
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::new
@@ -1139,7 +1139,6 @@ two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::try_numer
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::try_subclass_binop_override
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::xor
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::xor_impl
-two-phase-annotate-skipped	pyre_interpreter::objspace::std::classdict::<Impl>::nth_key
 two-phase-annotate-skipped	pyre_interpreter::objspace::std::iterobject::w_bytearray_iter_new
 two-phase-annotate-skipped	pyre_interpreter::objspace::std::iterobject::w_bytes_iter_new
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::_dict_merge_loop
@@ -1715,8 +1714,6 @@ two-phase-annotate-skipped	pyre_module::module::unicodedata::interp_ucd::__majit
 two-phase-annotate-skipped	pyre_module::module::unicodedata::interp_ucd::grapheme_iter_class::__majit_wrap___next__
 two-phase-annotate-skipped	pyre_module::module::unicodedata::interp_ucd::segment_class::__majit_wrap___str__
 two-phase-annotate-skipped	pyre_object::dictmultiobject::w_dict_lookup_checked
-two-phase-annotate-skipped	pyre_object::dictmultiobject::w_dict_next_item
-two-phase-annotate-skipped	pyre_object::dictmultiobject::w_dict_prev_item
 two-phase-annotate-skipped	pyre_object::dictmultiobject::w_module_dict_lookup_inner_checked
 two-phase-annotate-skipped	pyre_object::listobject::temporarily_as_objects
 two-phase-annotate-skipped	pyre_object::listobject::w_list_items_copy_as_vec_mode
@@ -1738,6 +1735,7 @@ two-phase-divergence	pyre_interpreter::gateway::builtin_code_new
 two-phase-divergence	pyre_interpreter::gateway::builtin_code_new_with_doc
 two-phase-divergence	pyre_interpreter::gateway::make_builtin_function
 two-phase-divergence	pyre_interpreter::objspace::std::classdict::<Impl>::next_slot
+two-phase-divergence	pyre_interpreter::objspace::std::classdict::<Impl>::nth_key
 two-phase-divergence	pyre_interpreter::objspace::std::classdict::<Impl>::nth_value
 two-phase-divergence	pyre_interpreter::objspace::std::classdict::<Impl>::prev_slot
 two-phase-divergence	pyre_module::module::_ssl::context_methods::<Impl>::set_default_verify_paths::<Impl>::call
@@ -1750,6 +1748,8 @@ two-phase-divergence	pyre_object::dictmultiobject::w_dict_delitem_wtf8_no_proxy
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_getitem_str_hashed
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_len
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_lookup
+two-phase-divergence	pyre_object::dictmultiobject::w_dict_next_item
+two-phase-divergence	pyre_object::dictmultiobject::w_dict_prev_item
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_store
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_store_checked_inner
 two-phase-divergence	pyre_object::setobject::w_set_key_at

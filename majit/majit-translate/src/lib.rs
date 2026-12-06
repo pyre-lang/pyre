@@ -4230,7 +4230,11 @@ fn analyze_pipeline_from_module_paths(
     // declared graphs, so `describe_declared_funcobj` reuses via
     // `existing_graphstore_entry` only when GraphStore aliases them.
     // A colliding inherent of the same (owner, name) is a different
-    // pyobj — skip every alias spelling; only the identity path stays.
+    // pyobj — skip owner and `<Impl>` spellings; only the identity path
+    // stays on share. The only extra proposal is the trait-root spelling
+    // `[trait_root, leaf]`, which the inherent does not share; it joins
+    // the ambiguity census so two impls of one trait leave it unbound
+    // (`bookkeeper.py Bookkeeper.getdesc`).
     for func in &program.functions {
         let Some(identity) = func.trait_impl_identity.as_deref() else {
             continue;

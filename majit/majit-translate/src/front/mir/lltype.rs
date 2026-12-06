@@ -8783,6 +8783,16 @@ pub(in crate::front::mir) fn type_decl_struct_field_offset(
         .and_then(|layout| layout.struct_field_offset(field_idx))
 }
 
+/// `lltype.py` `Struct._first_struct`: the declared first field when it is a
+/// Struct of the same gckind. RPython layouts are declaration-ordered, so
+/// field 0 is also offset 0 and `cast_pointer` parent/child addresses
+/// coincide. A later field that `repr(Rust)` places at offset 0 is
+/// composition, not a parent. Field 0 that moved off offset 0 is also not a
+/// parent.
+pub(in crate::front::mir) fn is_first_struct_field(field_idx: usize, offset: Option<u64>) -> bool {
+    field_idx == 0 && offset == Some(0)
+}
+
 /// Leaves of by-value struct `td`, relative to `td`.
 ///
 /// `instantiated` is the use-site type of `td` (generic arguments
@@ -8799,15 +8809,17 @@ pub(in crate::front::mir) fn type_decl_struct_field_offset(
 /// `celldict.py` `erase({})`). An ordinary nested struct still goes
 /// through `nest_inline_leaf`.
 ///
-/// A leaf peels the leading offset-0 hops of its containment path: owner is
-/// the deepest struct reached through hops that are all at offset 0, and
-/// name is the rest of the path (dotted only if a nonzero hop remains).
+/// A leaf peels the leading `_first_struct` hops of its containment path
+/// (`lltype.py` `Struct._first_struct`: declared field 0 at ABI offset 0):
+/// owner is the deepest struct reached through those hops, and name is the
+/// rest of the path (dotted only if a non-parent hop remains).
 /// A direct scalar, pointer, or pair field `f` of `td` is owned by `td`
 /// with an empty `super_path`. A leaf of a nested by-value field `m` is
-/// composed with `nest_inline_leaf`: at offset 0 the hop joins the `super`
+/// composed with `nest_inline_leaf`: a `_first_struct` hop joins the `super`
 /// chain and the inner descr stays (`heaptracker.all_fielddescrs` /
 /// `Transformer.zero_contents` use the inner struct's descr on the outer
-/// object); a nonzero hop, or an unknown Charon offset, spells the remaining
+/// object); a later nested field (whatever its ABI offset), a field 0 that
+/// moved off offset 0, or an unknown Charon offset, spells the remaining
 /// path on `td`. Pair-field (`pair_len_field_name`) leaves of a nested
 /// struct go through the same composition.
 pub(in crate::front::mir) fn collect_by_value_struct_leaves(
@@ -8877,12 +8889,15 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
                 leaves.extend(nested_leaves);
                 continue;
             }
-            let at_offset_zero = type_decl_struct_field_offset(td, llbc, i) == Some(0);
+            // `lltype.py` `Struct._first_struct`: declared index 0 and ABI
+            // offset 0. A later field at offset 0 is composition.
+            let is_first_struct =
+                is_first_struct_field(i, type_decl_struct_field_offset(td, llbc, i));
             let container_field = FieldDescriptor::new(name, Some(owner_root.clone()))
                 .with_owner_id(Some(owner_id))
                 .with_base_is_deref(false);
             for leaf in nested_leaves {
-                leaves.push(nest_inline_leaf(&container_field, at_offset_zero, &leaf));
+                leaves.push(nest_inline_leaf(&container_field, is_first_struct, &leaf));
             }
             continue;
         }
@@ -8908,12 +8923,13 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
 /// Leaves of `owner.field` when that field is an inlined by-value struct.
 ///
 /// `NotInline` keeps the existing one-word copy. `Inline` is whether `field`
-/// sits at offset 0 in `owner`, plus declaration-order leaves relative to the
-/// inner owner (`collect_by_value_struct_leaves` on the nested decl).
-/// Missing owner, field, or type information is `Unknown`, not absence.
-/// `typeptr`-like header words are ordinary leaves: this is a copy of an
-/// existing value, not an allocation. A deeper by-value sub-struct's
-/// leaves peel leading offset-0 hops (`nest_inline_leaf`).
+/// is `_first_struct` in `owner` (`lltype.py` `Struct._first_struct`:
+/// declared index 0 and ABI offset 0), plus declaration-order leaves
+/// relative to the inner owner (`collect_by_value_struct_leaves` on the
+/// nested decl). Missing owner, field, or type information is `Unknown`,
+/// not absence. `typeptr`-like header words are ordinary leaves: this is a
+/// copy of an existing value, not an allocation. A deeper by-value
+/// sub-struct's leaves peel leading `_first_struct` hops (`nest_inline_leaf`).
 pub(in crate::front::mir) fn inline_struct_field_leaves(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
@@ -8994,11 +9010,10 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
         ByValueStructShape::NotInline => crate::model::InlineFieldShape::NotInline,
         ByValueStructShape::Unknown => crate::model::InlineFieldShape::Unknown,
         ByValueStructShape::Struct(nested) => {
-            let offset_zero = match type_decl_struct_field_offset(td, llbc, field_idx) {
-                Some(0) => Some(true),
-                Some(_) => Some(false),
-                None => None,
-            };
+            let offset = type_decl_struct_field_offset(td, llbc, field_idx);
+            // `lltype.py` `Struct._first_struct`: declared index 0 and ABI
+            // offset 0. A later field at offset 0 is not a parent.
+            let offset_zero = offset.map(|off| is_first_struct_field(field_idx, Some(off)));
             crate::model::InlineFieldShape::Inline(crate::model::InlineStructExpansion {
                 offset_zero,
                 leaves: collect_by_value_struct_leaves(
