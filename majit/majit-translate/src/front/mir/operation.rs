@@ -14289,22 +14289,12 @@ impl<'a> Lowering<'a> {
                     return Ok(res);
                 }
                 // An Identity refs row is the object's own address
-                // (a memo receiver). Row kind decides the meaning;
-                // a newtype over OnceLock with an Identity row does
-                // not alias a payload.
-                if self.static_ref_kind_of(&segments) == Some(crate::StaticRefKind::Identity)
-                    && let Some(op @ OpKind::ConstRefAddr(_)) = self.static_addr_op(&segments)
-                {
-                    let bb_id = self.emit_bb(mir_bb);
-                    let res = self
-                        .graph
-                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(res.clone()),
-                        kind: op,
-                    });
-                    return Ok(res);
-                }
+                // (the cell/static itself, never a payload). It does
+                // not return early: the constant takes the same typed
+                // path any place of this type uses (raw-allocation
+                // Address / class-root instance wrap). The OnceLock /
+                // FnPtrCell payload lane below is gated off Identity
+                // (`bookkeeper.py Bookkeeper.immutablevalue`).
                 // A `FnPtrCell<F>` static (`global_hook!`) or a
                 // `OnceLock<T>` static (`oncelock_fn_static!`,
                 // `define_prebuilt_dict_strategy_ref`) is a prebuilt
@@ -14312,7 +14302,7 @@ impl<'a> Lowering<'a> {
                 // The refs row is the initialized payload, not the
                 // container (`cache.py Cache.getorbuild` specialize:memo,
                 // `baseobjspace.py fromcache`). Payload kind only:
-                // Identity rows took the lane above.
+                // Identity rows skip this lane and keep the cell.
                 //
                 // A STRUCT payload is the prebuilt instance of `T`
                 // (`immutablevalue` →

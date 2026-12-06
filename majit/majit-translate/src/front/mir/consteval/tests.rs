@@ -4134,6 +4134,90 @@ fn identity_refs_row_is_not_a_get_or_init_payload() {
     );
 }
 
+/// An Identity raw static used outside a fold is the raw-allocation
+/// Address / int-kinded instance, never a GCREF ConstRefAddr.
+#[test]
+fn identity_raw_static_keeps_address_flavor() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = raw_flavor_struct_global_llbc();
+    let harvested =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+    assert!(
+        harvested.iter().any(|s| s.contains("RawFlavorStruct")),
+        "harvested flavor set: {harvested:?}"
+    );
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_identity())
+        .expect("Identity raw-flavor Struct Global lowers");
+    assert_eq!(const_ref_addrs(&graph), vec![0xA0]);
+    let cell = const_ref_addr_dest(&graph);
+    assert_eq!(
+        crate::model::FunctionGraph::concretetype_of(&cell),
+        crate::model::ConcreteType::Signed,
+        "Identity raw static address is int-kinded, got {:?}",
+        crate::model::FunctionGraph::concretetype_of(&cell)
+    );
+    assert!(
+        matches!(
+            cell.concretetype(),
+            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address)
+        ),
+        "Identity raw static is Address, not GCREF, got {:?}",
+        cell.concretetype()
+    );
+    let casts: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } if segments.last().map(String::as_str) == Some("__cast_instance_intrinsic") => {
+                Some((
+                    op.result
+                        .as_ref()
+                        .map(crate::model::FunctionGraph::concretetype_of),
+                    result_ty.clone(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        casts,
+        vec![(
+            Some(crate::model::ConcreteType::Signed),
+            crate::model::ValueType::Int
+        )],
+        "Identity raw STRUCT wraps as an int-kinded instance: {graph:?}"
+    );
+}
+
+/// An Identity GC prebuilt used outside a fold keeps its instance class.
+#[test]
+fn identity_gc_prebuilt_keeps_instance_class() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_twofield_global_llbc();
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_identity())
+        .expect("Identity two-field Global lowers");
+    assert_eq!(const_ref_addrs(&graph), vec![0xA0]);
+    let cell = const_ref_addr_dest(&graph);
+    assert!(
+        !matches!(
+            cell.concretetype(),
+            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address)
+        ),
+        "Identity GC prebuilt is not Address, got {:?}",
+        cell.concretetype()
+    );
+    assert_eq!(
+        cast_instance_roots(&graph),
+        vec!["TwoField".to_string()],
+        "Identity GC prebuilt keeps its instance wrap: {graph:?}"
+    );
+}
+
 fn i64_scalar() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
 }
@@ -4270,6 +4354,278 @@ fn memo_int_and_bool_keys_fold_to_own_results() {
     assert!(
         const_ref_addrs(&graph_bool).contains(&0x6666),
         "Bool(true) folds to its result: {graph_bool:?}"
+    );
+}
+
+fn u64_scalar() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}})
+}
+
+fn wide_int_memo() -> crate::HostStaticAddrs<'static> {
+    crate::HostStaticAddrs {
+        refs: &[("fixture::CELL", 0xA0)],
+        ref_kinds: &[("fixture::CELL", crate::StaticRefKind::Identity)],
+        memo: &[
+            (
+                "get",
+                "fixture::CELL",
+                &[crate::MemoArg::Int(u64::MAX as i128)],
+                0x7777,
+                "c3:get|fixture::CELL(i18446744073709551615)",
+            ),
+            (
+                "get",
+                "fixture::CELL",
+                &[crate::MemoArg::Int(-1)],
+                0x8888,
+                "c3:get|fixture::CELL(i-1)",
+            ),
+        ],
+        ..Default::default()
+    }
+}
+
+/// `u64::MAX` and `-1` are different memo keys: they do not wrap onto
+/// each other, and each folds to its own row.
+#[test]
+fn memo_u64_max_and_minus_one_are_different_keys() {
+    super::register_foldable_const_lits(Vec::new());
+    let addrs = wide_int_memo();
+    let umax_ty = u64_scalar();
+    let graph_umax = super::lower_function_with_static_addrs(
+        &oncelock_newtype_memo_accessor_llbc_typed_key(
+            umax_ty.clone(),
+            serde_json::json!({
+                "Const": [
+                    {"Integer": {"Unsigned": ["U64", "18446744073709551615"]}},
+                    umax_ty
+                ]
+            }),
+        ),
+        "read_cell",
+        addrs,
+    )
+    .expect("u64::MAX key lowers");
+    assert!(
+        const_ref_addrs(&graph_umax).contains(&0x7777),
+        "u64::MAX folds to its own row: {graph_umax:?}"
+    );
+    assert!(
+        !const_ref_addrs(&graph_umax).contains(&0x8888),
+        "u64::MAX must not select the -1 row: {graph_umax:?}"
+    );
+    let neg_ty = i64_scalar();
+    let graph_neg = super::lower_function_with_static_addrs(
+        &oncelock_newtype_memo_accessor_llbc_typed_key(
+            neg_ty.clone(),
+            serde_json::json!({"Const": [{"Integer": {"Signed": ["I64", "-1"]}}, neg_ty]}),
+        ),
+        "read_cell",
+        addrs,
+    )
+    .expect("-1 key lowers");
+    assert!(
+        const_ref_addrs(&graph_neg).contains(&0x8888),
+        "-1 folds to its own row: {graph_neg:?}"
+    );
+    assert!(
+        !const_ref_addrs(&graph_neg).contains(&0x7777),
+        "-1 must not select the u64::MAX row: {graph_neg:?}"
+    );
+}
+
+fn oncelock_newtype_memo_accessor_multi_assigned_dest_llbc() -> majit_charon_reader::Llbc {
+    let output = usize_ref_ty();
+    let types = oncelock_newtype_types();
+    let cell_ty = holder_adt();
+    let cell_ref = serde_json::json!({"Ref": ["Erased", cell_ty, "Shared"]});
+    let key_ty = str_ref_ty();
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let empty = empty_generics();
+    let cell_assign = serde_json::json!({
+        "span": span_json(),
+        "kind": {"Assign": [
+            {"kind": {"Local": 2}, "ty": cell_ty},
+            {"Use": [{"Read": {
+                "kind": {"Global": {"generics": empty.clone(), "id": 1}},
+                "ty": cell_ty
+            }}, "No"]}
+        ]}
+    });
+    let funs = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["fixture", "read_cell"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [i64_ty], "output": output},
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 1, "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": output},
+                    {"index": 1, "name": "flag", "span": span_json(), "ty": i64_ty},
+                    {"index": 2, "name": "cell", "span": span_json(), "ty": cell_ty}
+                ]},
+                "body": [
+                    {"statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Switch": {
+                        "discr": {"Read": {"kind": {"Local": 1}, "ty": i64_ty}},
+                        "targets": {"SwitchInt": [
+                            null,
+                            [[{"Scalar": {"Signed": ["I64", "0"]}}, 1]],
+                            2
+                        ]}
+                    }}}},
+                    {"statements": [cell_assign.clone()],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": empty}},
+                            "args": [
+                                {"Read": {"kind": {"Local": 2}, "ty": cell_ref}},
+                                {"Const": [{"Str": "utf-8"}, key_ty]}
+                            ]}, "dest": {"kind": {"Local": 0}, "ty": output},
+                        "target": 3,
+                        "on_unwind": 4
+                    }}}},
+                    {"statements": [cell_assign],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": empty}},
+                            "args": [
+                                {"Read": {"kind": {"Local": 2}, "ty": cell_ref}},
+                                {"Const": [{"Str": "latin-1"}, key_ty]}
+                            ]}, "dest": {"kind": {"Local": 0}, "ty": output},
+                        "target": 3,
+                        "on_unwind": 4
+                    }}}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "Return"}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "UnwindResume"}}
+                ]
+            }}
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "get"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [cell_ref, key_ty], "output": output},
+            "body": "Opaque"
+        }),
+    ];
+    let globals = vec![
+        serde_json::Value::Null,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "CELL"], "", true),
+            "global_kind": "Static",
+            "ty": cell_ty
+        }),
+        serde_json::json!({
+            "def_id": 2,
+            "item_meta": item_meta_json(&["fixture", "_annspecialcase_memo_get"], "", true),
+            "global_kind": "NamedConst",
+            "ty": {"Tuple": []}
+        }),
+    ];
+    llbc_with_types_funs_globals("fixture", types, funs, globals)
+}
+
+/// A memo call whose dest local is assigned in two blocks folds; it
+/// never lifts the callee body.
+#[test]
+fn memo_call_multi_assigned_dest_folds_and_does_not_lift() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_newtype_memo_accessor_multi_assigned_dest_llbc();
+    let body = llbc
+        .local_fn("read_cell")
+        .and_then(|fd| fd.unstructured_shared())
+        .expect("read_cell body");
+    let multi = super::super::desugar::compute_multi_assigned_locals(&llbc, body.as_ref());
+    assert!(
+        multi.contains(&0),
+        "dest local 0 is assigned in two blocks: {multi:?}"
+    );
+    let graph =
+        super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_memo_two_rows())
+            .expect("multi-assigned dest memo calls lower");
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .all(|segments| !segments.iter().any(|s| s == "get")),
+        "memo accessor must fold, not lift get: {graph:?}"
+    );
+    let addrs = const_ref_addrs(&graph);
+    assert!(
+        addrs.contains(&0x1111) && addrs.contains(&0x2222),
+        "both memo rows fold to their results: {graph:?}"
+    );
+}
+
+/// Native-prepass measurement: memo-hinted callee + multi-assigned dest.
+#[test]
+fn memo_hinted_multi_assigned_dest_sites_in_interpreter_ullbc() {
+    use crate::front::llbc_hints::{fun_decl_has_harvested_hint, harvest_hints_from_llbcs};
+    use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, PlaceKind, TermKind};
+
+    let paths = [
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+        crate::runtime_names::artifacts::OBJECT_ULLBC,
+        crate::runtime_names::artifacts::MODULE_ULLBC,
+        crate::runtime_names::artifacts::JIT_ULLBC,
+    ];
+    let mut sites: Vec<(String, String, String, usize, u64)> = Vec::new();
+    for path in paths {
+        if !std::path::Path::new(path).exists() {
+            continue;
+        }
+        let llbc = crate::test_support::load_ullbc(path);
+        let hints = harvest_hints_from_llbcs(std::slice::from_ref(llbc));
+        let memo: std::collections::HashSet<String> = hints
+            .into_iter()
+            .filter(|(_, hs)| hs.iter().any(|h| h == "specialize:memo"))
+            .map(|(k, _)| k)
+            .collect();
+        for fd in llbc.iter_fun_decls() {
+            let Some(body) = fd.unstructured_shared() else {
+                continue;
+            };
+            let multi = super::super::desugar::compute_multi_assigned_locals(llbc, body.as_ref());
+            if multi.is_empty() {
+                continue;
+            }
+            for (bb_idx, bb) in body.body().iter().enumerate() {
+                let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+                    continue;
+                };
+                let CallFunc::Regular(reg) = &call.func else {
+                    continue;
+                };
+                let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+                    continue;
+                };
+                let Some(callee) = llbc.fn_by_id(*id) else {
+                    continue;
+                };
+                if !fun_decl_has_harvested_hint(llbc, callee, &memo) {
+                    continue;
+                }
+                let PlaceKind::Local(dest) = call.dest.kind else {
+                    continue;
+                };
+                if multi.contains(&(dest as usize)) {
+                    sites.push((
+                        path.rsplit('/').next().unwrap_or(path).to_string(),
+                        fd.item_meta.name_path(),
+                        callee.item_meta.name_path(),
+                        bb_idx,
+                        dest,
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        sites.is_empty(),
+        "memo-hinted callee + multi-assigned dest sites: {sites:#?}"
     );
 }
 

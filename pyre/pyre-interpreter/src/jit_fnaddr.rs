@@ -8586,7 +8586,7 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoArg {
     Str(&'static str),
-    Int(i64),
+    Int(i128),
     Bool(bool),
 }
 
@@ -10867,6 +10867,11 @@ mod tests {
         let other = encode_memo_row_name("other", "key", &[MemoArg::Str("1")]);
         assert_eq!(other, "c5:other|key(s1:1)");
         assert_ne!(str_one, other);
+        let umax = encode_memo_row_name("callee", "key", &[MemoArg::Int(u64::MAX as i128)]);
+        let minus_one = encode_memo_row_name("callee", "key", &[MemoArg::Int(-1)]);
+        assert_eq!(umax, "c6:callee|key(i18446744073709551615)");
+        assert_eq!(minus_one, "c6:callee|key(i-1)");
+        assert_ne!(umax, minus_one);
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 use pyre_object::PyObjectRef;
 
+/// Host `PrebuiltText` is a Rust `OnceLock` cell, never a GC object.
+/// `rclass.py getgcflavor` reads `_alloc_flavor_` so an Identity refs
+/// row of the cell is a raw address (`llmemory.Address`).
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _alloc_flavor_PrebuiltText: &str = "raw";
+
 /// A `space.newtext(...)` applied to an interpreter-level string literal.
 ///
 /// RPython builds the string for a literal once, at translation time, and
