@@ -24535,9 +24535,9 @@ fn remaining_pointer_slot_intern_is_mut_raw_ptr_only() {
 
 /// Array leftover of remaining-pointer `Option<&mut *mut Payload>`
 /// (`entries[i].value`): None is `lltype.nullptr` of
-/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
-/// `InteriorPtr` so both arms are `SomeInteriorPtr`. Instance leftover
-/// (`Owner.value`) stays classdef-less `null_mut`
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). Dest is that
+/// already-lowered Ptr (`history.py` `getkind` rejects `InteriorPtr`).
+/// Instance leftover (`Owner.value`) stays classdef-less `null_mut`
 /// (`option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell`).
 #[test]
 fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
@@ -24751,8 +24751,8 @@ fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
         })
         .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
     assert!(
-        dest_interior,
-        "None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+        !dest_interior,
+        "None dest is InteriorPtrRepr.lowleveltype Ptr, not InteriorPtr; dump={dump}"
     );
 }
 
@@ -24762,9 +24762,9 @@ fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
 /// writes `FromResidual::from_residual` into local 0 (`option.rs`
 /// `from_residual`); the residual argument is a different field and
 /// must not hide the Some leftover. None is `lltype.nullptr` of
-/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
-/// `InteriorPtr`. The return merge of that stamp with the Some
-/// `getitem` is `RPythonAnnotator.mergeinputargs`.
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). The return
+/// merge of that Ptr with the Some leftover is
+/// `RPythonAnnotator.mergeinputargs`.
 #[test]
 fn option_remaining_pointer_array_leftover_question_mark_none_is_interior_ptr() {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
@@ -25116,8 +25116,8 @@ fn option_remaining_pointer_array_leftover_question_mark_none_is_interior_ptr() 
         })
         .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
     assert!(
-        dest_interior,
-        "lookup-? None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+        !dest_interior,
+        "lookup-? None dest is InteriorPtrRepr.lowleveltype Ptr, not InteriorPtr; dump={dump}"
     );
 }
 

@@ -1808,15 +1808,6 @@ fn someptr_from_cast_int_to_ptr(
     result_ty: &ValueType,
 ) -> SomeValue {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-    // Remaining-pointer Option None is `lltype.nullptr` of
-    // `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). Dest is
-    // stamped `InteriorPtr` so both arms are `SomeInteriorPtr`
-    // (`lltype_to_annotation`). `PtrT.const` stays a `Ptr`.
-    if let Some(ct) = result.concretetype()
-        && matches!(ct, LowLevelType::InteriorPtr(_))
-    {
-        return crate::translator::rtyper::llannotation::lltype_to_annotation(ct);
-    }
     if let Some(LinkArg::Const(c)) = args.first()
         && let ConstValue::LowLevelType(ll) = &c.value
         && let LowLevelType::Ptr(ptr_ty) = ll.as_ref()
@@ -3100,39 +3091,6 @@ mod tests {
         assert!(
             matches!(joined, SomeValue::String(_)),
             "str-family Ref ∪ String::new() must stay SomeString, got {joined:?}"
-        );
-    }
-
-    #[test]
-    fn cast_int_to_ptr_dest_interior_ptr_is_some_interior_ptr() {
-        // Remaining-pointer Option None is `lltype.nullptr` of
-        // `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). Dest
-        // stamped `InteriorPtr` overlays `SomePtr(PtrT.const)` with
-        // `lltype_to_annotation` so both arms are `SomeInteriorPtr`.
-        use crate::annotator::model::SomeValue;
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            Array, InteriorOffset, InteriorPtr, LowLevelType, Struct,
-        };
-
-        let interior = InteriorPtr {
-            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(
-                LowLevelType::Struct(Box::new(Struct::new(
-                    "Entry",
-                    vec![("value".into(), LowLevelType::Signed)],
-                ))),
-            )))),
-            TO: Box::new(LowLevelType::Signed),
-            offsets: vec![
-                InteriorOffset::Index(0),
-                InteriorOffset::Field("value".into()),
-            ],
-        };
-        let result = Variable::named("none");
-        result.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior))));
-        let s = someptr_from_cast_int_to_ptr(&result, &[], &ValueType::Int);
-        assert!(
-            matches!(s, SomeValue::InteriorPtr(_)),
-            "dest InteriorPtr overlays SomePtr, got {s:?}"
         );
     }
 

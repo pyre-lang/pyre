@@ -271,9 +271,6 @@ fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
         return;
     };
     let ty = match carrier {
-        LowLevelType::InteriorPtr(interior) => interior
-            .repr_lowleveltype()
-            .expect("lowered interior reference must have an InteriorPtrRepr lowleveltype"),
         LowLevelType::Ptr(ref ptr)
             if matches!(&ptr.TO, PtrTarget::Struct(st)
                 if st._hints.get("interior_ptr_type") == Some(&ConstValue::Bool(true))) =>
@@ -8799,16 +8796,13 @@ mod tests {
             };
             let carrier = interior.repr_lowleveltype().unwrap();
             let null = Variable::new();
-            null.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior.clone()))));
+            null.set_concretetype(Some(carrier.clone()));
             let null_twin = seed_variable(&null);
             let s_null = lltype_to_annotation(null_twin.concretetype().unwrap());
             let s_allocated = lltype_to_annotation(carrier.clone());
             assert_eq!(unionof([&s_null, &s_allocated]).unwrap(), s_allocated);
             assert_eq!(null_twin.concretetype(), Some(carrier.clone()));
-            assert!(matches!(
-                null.concretetype(),
-                Some(LowLevelType::InteriorPtr(_))
-            ));
+            assert_eq!(null.concretetype(), Some(carrier.clone()));
 
             let allocated = Variable::new();
             allocated.set_concretetype(Some(carrier.clone()));
@@ -8840,9 +8834,15 @@ mod tests {
             TO: Box::new(LowLevelType::Signed),
             offsets: vec![InteriorOffset::Field("value".into())],
         };
+        // Field-only `InteriorPtrRepr.lowleveltype` is parentptrtype
+        // (`rptr.py` `InteriorPtrRepr.__init__`). The adapter copies
+        // that already-lowered `Ptr(PARENTTYPE)` when the source
+        // carries `SomeInteriorPtr` (`ll_to_annotation` of `_interior_ptr`).
         let expected = field.repr_lowleveltype().unwrap();
         let source = Variable::new();
-        source.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(field))));
+        source.set_concretetype(Some(expected.clone()));
+        *source.annotation.borrow_mut() =
+            Some(Rc::new(SomeValue::InteriorPtr(SomeInteriorPtr::new(field))));
         assert_eq!(seed_variable(&source).concretetype(), Some(expected));
     }
 
