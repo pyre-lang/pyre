@@ -313,7 +313,13 @@ pub(crate) fn transform_dead_code_after_annotate(
         let cutoff_needed = remaining.is_empty()
             || (canraise && remaining.first().is_some_and(|l| l.exitcase.is_some()));
         let block_id = graph.blocks[idx].id;
+        let n_remaining = remaining.len();
         graph.recloseblock(block_id, remaining);
+        // Every surviving link was followed. The bits are per exit
+        // index, so re-key them to the new exit vector; upstream's
+        // `links_followed` holds the links themselves, which keeps a
+        // second `transform_dead_code` from cutting a survivor.
+        followed.followed[idx] = vec![true; n_remaining];
         if cutoff_needed {
             cutoff_alwaysraising_block_legacy(graph, idx, followed, bookkeeper);
         }
@@ -357,11 +363,15 @@ fn cutoff_alwaysraising_block_legacy(
         "cutoff_alwaysraising_block: no failing op in {}",
         graph.name
     );
+    // Upstream's annotation-stage ops always have a result variable
+    // (Void included). Here a side-effect op may have none; the
+    // annotation loop binds nothing for it and never stops at it, so
+    // it cannot be the failing op and is part of the prefix.
     assert!(
         graph.blocks[idx].operations[..n].iter().all(|op| {
             op.result
                 .as_ref()
-                .is_some_and(|v| v.annotation.borrow().is_some())
+                .is_none_or(|v| v.annotation.borrow().is_some())
         }),
         "cutoff_alwaysraising_block: annotated operations form a prefix"
     );
@@ -5239,6 +5249,39 @@ mod tests {
             ValueType::Void,
             "unit ConstNone stays Void (NoneRepr)"
         );
+    }
+
+    #[test]
+    fn transform_dead_code_twice_keeps_the_surviving_link() {
+        // `transform.py transform_dead_code` keys `links_followed` by
+        // link, so a second run leaves the survivor alone even though
+        // pruning moved it from exit 1 to exit 0.
+        use crate::model::{ExitCase, ExitSwitch, Link};
+
+        let mut graph = FunctionGraph::new("tdc_twice_constant_true_switch");
+        let entry = graph.startblock;
+        let false_arm = graph.create_block();
+        let true_arm = graph.create_block();
+        let flag = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .unwrap();
+        graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(flag));
+        let false_link =
+            Link::from_variables(&graph, vec![], false_arm, Some(ExitCase::Bool(false)))
+                .with_llexitcase_from_exitcase();
+        let true_link = Link::from_variables(&graph, vec![], true_arm, Some(ExitCase::Bool(true)))
+            .with_llexitcase_from_exitcase();
+        graph.closeblock(entry, vec![false_link, true_link]);
+        graph.set_return(false_arm, None);
+        graph.set_return(true_arm, None);
+
+        let mut followed = annotate(&graph);
+        let bk = Rc::new(Bookkeeper::new());
+        transform_dead_code_after_annotate(&mut graph, &mut followed, &bk);
+        transform_dead_code_after_annotate(&mut graph, &mut followed, &bk);
+        let exits = &graph.block(entry).exits;
+        assert_eq!(exits.len(), 1, "exits after two runs: {exits:?}");
+        assert_eq!(exits[0].target, true_arm);
     }
 
     #[test]
