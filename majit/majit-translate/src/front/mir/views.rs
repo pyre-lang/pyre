@@ -4511,7 +4511,12 @@ impl<'a> Lowering<'a> {
         args: &[Variable],
         pair_lens: &[(usize, Variable)],
     ) -> Result<CallTarget, LowerError> {
-        let (segments, method_hint) = self.call_target_segments(mir_bb, reg, None)?;
+        let (segments, method_hint) = self.call_target_segments(
+            mir_bb,
+            reg,
+            None,
+            &crate::front::repr_binding::BindingKey::all_one(),
+        )?;
         let fun_decl_id = regular_call_fun_decl_id(&reg.kind);
         let receiver_is_pair = fun_decl_id
             .and_then(|id| self.llbc.fn_by_id(id))

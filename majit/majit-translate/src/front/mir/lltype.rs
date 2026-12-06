@@ -16070,6 +16070,21 @@ pub(in crate::front::mir) fn output_type_is_ref(ty: &TyRef, llbc: &Llbc) -> bool
     false
 }
 
+/// Declared return has no reference or pointer, so `binding(getreturnvar())`
+/// is `One` by type (`SomeInteger` is never `SomeInteriorPtr`). The callee
+/// graph need not be lowered on demand for the dest.
+pub(in crate::front::mir) fn tyref_return_is_one_by_type(ty: &TyRef, llbc: &Llbc) -> bool {
+    !output_type_is_ref(ty, llbc)
+        && !tyref_is_raw_pointer(ty, llbc)
+        && !tyref_remaining_mut_pointer_slot(ty, llbc)
+        && !tyref_option_remaining_pointer_slot(ty, llbc)
+        && !tyref_option_mut_ref(ty, llbc)
+        && !tyref_tuple_unique_remaining_pointer(ty, llbc)
+        && !tyref_tuple_unique_mut_ref(ty, llbc)
+        && !tyref_option_tuple_unique_remaining_pointer(ty, llbc)
+        && !tyref_option_tuple_unique_mut_ref(ty, llbc)
+}
+
 /// True when `ty`'s top-level constructor — after the dedup /
 /// hash-cons / reference indirections [`strip_ty_wrappers`] follows —
 /// is a raw pointer (`*mut` / `*const`) onto `PyObject` (the

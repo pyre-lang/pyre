@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
+use crate::front::repr_binding::BindingKey;
 use majit_charon_reader::ullbc::{Signature, TyRef, TypeDecl, TypeDeclKind, duplicate_return};
 use majit_charon_reader::{FunDecl, Llbc, Unstructured};
 use serde::Deserialize;
@@ -33,6 +34,9 @@ pub(crate) struct SpecRequest {
     pub types: Vec<Value>,
     /// `generics.const_generics` of the call.
     pub const_generics: Vec<Value>,
+    /// Startblock Repr instantiation (`bindinputargs` / `bindingrepr`).
+    /// All-`One` is today's harvest graph.
+    pub bindings: BindingKey,
 }
 
 /// Instantiations reached from concrete call sites. The set is the
@@ -41,11 +45,11 @@ pub(crate) struct SpecRequest {
 pub(crate) struct SpecQueue {
     pending: VecDeque<SpecRequest>,
     /// Per-function instantiation cache (`FunctionDesc.cachedgraph`).
-    /// Keyed by `(fn_id, leaf)`: one FunctionDesc owns one `_cache`, so
-    /// two functions never share a slot. A second request for the same
-    /// pair is the same instantiation; a different `fn_id` with the same
-    /// leaf is another desc and is enqueued.
-    seen: HashMap<(u64, String), SpecRequest>,
+    /// Keyed by `(fn_id, leaf, BindingKey)`: one FunctionDesc owns one
+    /// `_cache`, so two functions never share a slot. A second request
+    /// for the same triple is the same instantiation; a different
+    /// `fn_id` with the same leaf is another desc and is enqueued.
+    seen: HashMap<(u64, String, BindingKey), SpecRequest>,
 }
 
 impl SpecQueue {
@@ -61,7 +65,7 @@ impl SpecQueue {
         // inside one desc. The leaf is that key's name; `fn_id` is the
         // desc. Same pair is the same instantiation even when JSON spells
         // a type through a different dedup id.
-        let key = (req.fn_id, req.leaf.clone());
+        let key = (req.fn_id, req.leaf.clone(), req.bindings.clone());
         if self.seen.contains_key(&key) {
             return false;
         }
@@ -3310,6 +3314,7 @@ mod tests {
             trait_refs: Vec::new(),
             types: Vec::new(),
             const_generics: Vec::new(),
+            bindings: BindingKey::all_one(),
         }
     }
 

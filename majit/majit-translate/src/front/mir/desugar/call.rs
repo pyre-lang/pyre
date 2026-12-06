@@ -693,6 +693,42 @@ impl<'a> Lowering<'a> {
                 Operand::Const(_) => None,
             })
             .collect();
+        let call_bindings = self.binding_key_of_call_args(&arg_locals);
+        let look_inside_fd_id: Option<u64> = match &call.func {
+            CallFunc::Regular(RegularCall {
+                kind: CallKind::Fun(FunId::Regular { id }),
+                ..
+            }) => self.llbc.fn_by_id(*id).and_then(|fd| {
+                (!fun_decl_is_residual(self.llbc, fd, self.dont_look_inside)).then_some(*id)
+            }),
+            _ => None,
+        };
+        // Look-inside dest is `binding(getreturnvar())` (`recursivecall`)
+        // for every BindingKey, all-One included. A generic FunDecl's
+        // BindingKey copy stays the spec body (`decl_is_generic`).
+        let dest_from_return_eligible = look_inside_fd_id.is_some_and(|fd_id| {
+            self.llbc
+                .fn_by_id(fd_id)
+                .is_some_and(|fd| !crate::front::clause_spec::decl_is_generic(fd))
+        });
+        // A failed callee graph is no graph (`ensure_cached_graph`
+        // `None`). `find_all_graphs` residualizes `func.graph.is_none()`,
+        // so dest uses the residual dest path below.
+        let callee_return_binding =
+            if dest_from_return_eligible && let Some(fd_id) = look_inside_fd_id {
+                let need_callee_graph = call_bindings.has_field_interior()
+                    || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
+                let fd = self.llbc.fn_by_id(fd_id).ok_or_else(|| {
+                    LowerError::Schema(format!("bb{mir_bb}: look-inside FunDecl {fd_id} missing"))
+                })?;
+                if need_callee_graph {
+                    self.ensure_cached_graph(fd, &call_bindings)?
+                } else {
+                    Some(crate::model::GraphReturnBinding::One)
+                }
+            } else {
+                None
+            };
         self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Kept beside `arg_locals`. A projection (`pair.0`) and a literal
         // have no bare local; `spill_address_source` reads the operand.
@@ -1017,15 +1053,22 @@ impl<'a> Lowering<'a> {
         });
 
         let class = call.func.classify();
-        let remaining_pointer_overlay = match &call.func {
-            CallFunc::Regular(reg) => self.remaining_pointer_call_dest_interior(
-                mir_bb,
-                dest_local,
-                &call.dest.ty,
-                reg,
-                &arg_locals,
-            ),
-            _ => None,
+        // Overlay is leftover for residual / generic dests, and for a
+        // look-inside FunDecl whose graph failed (`callee_return_binding`
+        // `None`). A harvested return stamps dest itself.
+        let remaining_pointer_overlay = if callee_return_binding.is_some() {
+            None
+        } else {
+            match &call.func {
+                CallFunc::Regular(reg) => self.remaining_pointer_call_dest_interior(
+                    mir_bb,
+                    dest_local,
+                    &call.dest.ty,
+                    reg,
+                    &arg_locals,
+                ),
+                _ => None,
+            }
         };
         // A STR view is one word, so `pair_lens` is empty. Rewrite to
         // `same_as` after Result-scope / combinator capture so identity
@@ -6290,7 +6333,7 @@ impl<'a> Lowering<'a> {
                 // `unaryop.rs` (lib test
                 // `generic_handler_graphs_keep_symbolic_fnaddr_surface`).
                 let (segments, method_hint) =
-                    self.call_target_segments(mir_bb, &reg, first_arg_ty.as_ref())?;
+                    self.call_target_segments(mir_bb, &reg, first_arg_ty.as_ref(), &call_bindings)?;
                 let original_segments = segments.clone();
                 let original_method_hint = method_hint.clone();
                 // `extend_from_slice` of a `STR` onto `Vec<u8>` is the same
@@ -8847,7 +8890,7 @@ impl<'a> Lowering<'a> {
         // every `StringRepr` value; `_handle_stroruni_call` reads that
         // cell (`jtransform.py` `SoU = args[0].concretetype`).
         stamp_rstr_str_ptr_from_pointee(&result_var, &call.dest.ty, self.llbc);
-        // A call returning `&mut T` for a primitive `T` of a lowerable
+        // A call returning `&mut T` for a primitive `T` of a residual
         // callee, or `&T` / `&mut T` of a host/opaque callee, yields the
         // address. `*dest` is then `LoadThroughPtr` / `rewrite_op_raw_load`
         // and `history.getkind` of the loaded bool / int is `int`. A
@@ -8857,14 +8900,15 @@ impl<'a> Lowering<'a> {
         // The destination local stays bound to the previous value until
         // after copy-in, so `p = f(&mut p)` still reads that value.
         //
-        // Kind is decided here, once: the dest-local primitive case of
-        // `call_result_through_ptr_word`. Exclusive `&mut T` of a
-        // lowerable callee is exposed interior (`InteriorPtrRepr` /
-        // `_interior_ptr_type_with_index`). A shared `&T` of a lowerable
-        // callee is the field word (`None`: not a ScalarAddress). A
-        // host/opaque result (`&T` or `&mut T`) is a raw address
-        // (`cast_ptr_to_adr`). Uses read the kind off the binding.
-        let dest_scalar_kind = if matches!(op_kind, OpKind::Call { .. })
+        // Look-inside dest is `return_binding`. `dest_scalar_address_kind`
+        // remains for residual / opaque dests, a skipped harvest graph,
+        // and for the field-chain `call_result_through_ptr_word` case.
+        // Exclusive `&mut T` of a residual is Raw (`cast_ptr_to_adr`).
+        // A shared `&T` of a residual is the field word (`None`). Uses
+        // read the kind off the binding.
+        let dest_scalar_kind = if callee_return_binding.is_some() {
+            None
+        } else if matches!(op_kind, OpKind::Call { .. })
             && !tyref_is_raw_pointer(&call.dest.ty, self.llbc)
             && tyref_scalar_pointee_value_type(&call.dest.ty, self.llbc).is_some()
         {
@@ -10192,17 +10236,68 @@ impl<'a> Lowering<'a> {
             &call.dest.ty,
         )?;
         let dest_is_cell = self.is_cell_local(dest_local);
+        // Look-inside dest is `binding(getreturnvar())` (`recursivecall`)
+        // for every BindingKey, all-One included. A declared return with
+        // no reference or pointer is `One` by type (`SomeInteger` is
+        // never `SomeInteriorPtr`); FieldInterior args still lower the
+        // BindingKey copy for the parent ABI. A generic FunDecl's
+        // BindingKey copy is the spec body (`specialize_argtype` plus
+        // `spec_leaf`); lowering the unsubstituted template here makes
+        // `stamp_declared` see a harvest leaf and a parentptrtype formal
+        // against the spec header (`getcalldescr`). No graph uses the
+        // residual dest path (`dest_scalar_kind` / overlay).
+        let dest_from_return = if matches!(&op_kind, OpKind::Call { .. })
+            && let Some(return_binding) = &callee_return_binding
+        {
+            if call_bindings.has_field_interior()
+                && let OpKind::Call { args, target, .. } = &mut op_kind
+            {
+                self.rewrite_look_inside_field_interior_args(mir_bb, args, &arg_locals)?;
+                match target {
+                    CallTarget::FunctionPath { segments, .. } => {
+                        crate::front::repr_binding::apply_binding_leaf_postfix(
+                            segments,
+                            &call_bindings,
+                        );
+                    }
+                    CallTarget::Method { name, .. } => {
+                        name.push_str(&crate::front::repr_binding::binding_leaf_postfix(
+                            &call_bindings,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Some(self.dest_from_return_binding(result_var.clone(), return_binding)?)
+        } else {
+            None
+        };
+        // FieldInterior dest is parentptrtype (`InteriorPtrRepr`
+        // `lowleveltype`). `getcalldescr` kind `'r'` on both sides.
+        if let Some(LocalValue::FieldInterior(_, repr)) = &dest_from_return {
+            if let OpKind::Call { result_ty, .. } = &mut op_kind {
+                *result_ty = ValueType::Ref(Some(repr.dict_key.owner_fallback.clone()));
+            }
+            crate::model::FunctionGraph::set_concretetype_of_inline(
+                &result_var,
+                crate::model::ConcreteType::GcRef,
+            );
+        }
         if !dest_is_cell {
-            self.local_var[dest_local] = Some(match (slice_next, dest_scalar_kind) {
-                (Some(LocalValue::SliceIter { items, .. }), _) => LocalValue::SliceIter {
-                    items,
-                    index: result_var.clone(),
-                },
-                (_, Some(kind)) => LocalValue::ScalarAddress(result_var.clone(), kind),
-                _ => LocalValue::One(result_var.clone()),
-            });
-            if let Some((parent, repr)) = remaining_pointer_overlay {
-                self.local_var[dest_local] = Some(LocalValue::FieldInterior(parent, repr));
+            if let Some(dest) = dest_from_return {
+                self.local_var[dest_local] = Some(dest);
+            } else {
+                self.local_var[dest_local] = Some(match (slice_next, dest_scalar_kind) {
+                    (Some(LocalValue::SliceIter { items, .. }), _) => LocalValue::SliceIter {
+                        items,
+                        index: result_var.clone(),
+                    },
+                    (_, Some(kind)) => LocalValue::ScalarAddress(result_var.clone(), kind),
+                    _ => LocalValue::One(result_var.clone()),
+                });
+                if let Some((parent, repr)) = remaining_pointer_overlay {
+                    self.local_var[dest_local] = Some(LocalValue::FieldInterior(parent, repr));
+                }
             }
         }
         // A callee whose output is a window or fat dyn uses the two-word
@@ -10558,8 +10653,9 @@ impl<'a> Lowering<'a> {
         &self,
         fd: &FunDecl,
         reg: &RegularCall,
+        bindings: &crate::front::repr_binding::BindingKey,
     ) -> Option<Vec<String>> {
-        self.enqueue_spec(fd, &reg.generics)
+        self.enqueue_spec(fd, &reg.generics, bindings.clone())
     }
 
     /// Residual call path for a generic `dont_look_inside` helper.
@@ -10682,6 +10778,7 @@ impl<'a> Lowering<'a> {
                 trait_refs,
                 types,
                 const_generics,
+                bindings: crate::front::repr_binding::BindingKey::all_one(),
             });
     }
 
@@ -10716,7 +10813,11 @@ impl<'a> Lowering<'a> {
         // `collect_foreign_opaque_method_externals` registers
         // (`Default::default` on an opaque `Self`).
         if !crate::front::clause_spec::decl_has_unstructured_body(fd) {
-            if let Some(segments) = self.enqueue_spec(fd, &generics) {
+            if let Some(segments) = self.enqueue_spec(
+                fd,
+                &generics,
+                crate::front::repr_binding::BindingKey::all_one(),
+            ) {
                 return Some((segments, None));
             }
             if fun_decl_is_convert_from_impl(self.llbc, fd) {
@@ -10729,7 +10830,11 @@ impl<'a> Lowering<'a> {
         let path = fd.item_meta.name_path_str();
         let leaf = path.rsplit("::").next().unwrap_or("fn");
         if self.spec_body
-            && let Some(segments) = self.enqueue_spec(fd, &generics)
+            && let Some(segments) = self.enqueue_spec(
+                fd,
+                &generics,
+                crate::front::repr_binding::BindingKey::all_one(),
+            )
         {
             return Some((segments, None));
         }
@@ -10769,9 +10874,21 @@ impl<'a> Lowering<'a> {
         &self,
         fd: &FunDecl,
         generics: &serde_json::Value,
+        bindings: crate::front::repr_binding::BindingKey,
     ) -> Option<Vec<String>> {
         let spec = self.spec?;
-        if !crate::front::clause_spec::decl_is_generic(fd) {
+        // `specialize_argtype`: a FieldInterior BindingKey is its own
+        // `FunctionDesc.cachedgraph` even when the FunDecl is not generic.
+        // ScalarAddress-only stays on the harvest leaf. A generic keeps
+        // the type-key spec (`spec_leaf`); combining FieldInterior onto
+        // that header without parentptrtype formals fails
+        // `stamp_declared` / `getcalldescr`.
+        let bindings = if crate::front::clause_spec::decl_is_generic(fd) {
+            crate::front::repr_binding::BindingKey::all_one()
+        } else {
+            bindings
+        };
+        if !crate::front::clause_spec::decl_is_generic(fd) && !bindings.has_field_interior() {
             return None;
         }
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
@@ -10811,7 +10928,7 @@ impl<'a> Lowering<'a> {
             && !fun_decl_is_reflexive_from(self.llbc, fd)
             && !fun_decl_to_string_is_string_str(self.llbc, fd, generics)
         {
-            return self.enqueue_cross_crate_spec(fd, generics, &path);
+            return self.enqueue_cross_crate_spec(fd, generics, &path, bindings);
         }
         // `FunctionDesc.cachedgraph`: each concrete instantiation is
         // its own graph, including a look-inside generic whose body
@@ -10821,8 +10938,15 @@ impl<'a> Lowering<'a> {
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
         let (types, const_generics) =
             crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
-        let leaf = path.rsplit("::").next().unwrap_or("fn").to_string();
-        let leaf = crate::front::clause_spec::spec_leaf(&leaf, fd.def_id, generics, self.llbc);
+        let harvest = path.rsplit("::").next().unwrap_or("fn").to_string();
+        // Non-generic BindingKey copies keep the harvest leaf
+        // (`specialize_argtype` analog). `spec_leaf` still suffixes
+        // `__spec_{hash}` with empty type args.
+        let leaf = if crate::front::clause_spec::decl_is_generic(fd) {
+            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, generics, self.llbc)
+        } else {
+            harvest
+        };
         spec.borrow_mut()
             .enqueue(crate::front::clause_spec::SpecRequest {
                 fn_id: fd.def_id,
@@ -10830,6 +10954,7 @@ impl<'a> Lowering<'a> {
                 trait_refs,
                 types,
                 const_generics,
+                bindings,
             });
         Some(spec_segments(self.llbc, fd, &leaf))
     }
@@ -10842,6 +10967,7 @@ impl<'a> Lowering<'a> {
         _fd: &FunDecl,
         generics: &serde_json::Value,
         path: &str,
+        bindings: crate::front::repr_binding::BindingKey,
     ) -> Option<Vec<String>> {
         let cross = self.cross_crate?;
         let trait_refs =
@@ -10901,6 +11027,7 @@ impl<'a> Lowering<'a> {
                     trait_refs,
                     types,
                     const_generics,
+                    bindings: bindings.clone(),
                 });
             result = Some(segments);
         });
@@ -11011,6 +11138,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         reg: &RegularCall,
         first_arg_ty: Option<&TyRef>,
+        bindings: &crate::front::repr_binding::BindingKey,
     ) -> Result<(Vec<String>, Option<(String, String, Option<String>)>), LowerError> {
         match &reg.kind {
             CallKind::Fun(FunId::Regular { id }) => self
@@ -11036,7 +11164,7 @@ impl<'a> Lowering<'a> {
                     {
                         return (segments, None);
                     }
-                    if let Some(segments) = self.specialized_fun_segments(fd, reg) {
+                    if let Some(segments) = self.specialized_fun_segments(fd, reg, bindings) {
                         return (segments, None);
                     }
                     if let Some(segments) = self.residual_generic_fun_segments(fd, &reg.generics) {
@@ -11116,7 +11244,7 @@ impl<'a> Lowering<'a> {
                     {
                         let combined =
                             merge_impl_and_method_generics(&impl_generics, &reg.generics);
-                        if let Some(spec) = self.enqueue_spec(fd, &combined) {
+                        if let Some(spec) = self.enqueue_spec(fd, &combined, bindings.clone()) {
                             return Ok((spec, None));
                         }
                     }

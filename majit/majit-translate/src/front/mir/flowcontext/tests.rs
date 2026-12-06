@@ -239,6 +239,8 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
             None,
             None,
             &context.func_hints,
+            crate::front::repr_binding::BindingKey::all_one(),
+            None,
         )
         .unwrap_or_else(|err| panic!("lower substituted {name_path}: {err:?}"));
 

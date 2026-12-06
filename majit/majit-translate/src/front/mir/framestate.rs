@@ -4,32 +4,9 @@ use std::rc::Rc;
 
 use super::*;
 
-/// Compact `InteriorPtrRepr` dict key (`interior_ptr_repr_dict_key` /
-/// `pairtype(InteriorPtrRepr, InteriorPtrRepr).convert_from_to`).
-/// Field-only identity is the concrete layout (`resolve_adt_field`
-/// `owner_id`), the field, and the field's concrete type
-/// (`InteriorPtrRepr.__init__`: `_ptrtype`, `parentptrtype`,
-/// `resulttype`, offsets). Class root + name alone is not enough:
-/// workspace generic instantiations can share a root.
-#[derive(Clone, Debug, Eq)]
-pub(in crate::front::mir) struct FieldInteriorDictKey {
-    pub(in crate::front::mir) owner_id: Option<majit_ir::descr::StructId>,
-    pub(in crate::front::mir) owner_fallback: String,
-    pub(in crate::front::mir) field_name: String,
-    pub(in crate::front::mir) field_ty: String,
-}
-
-impl PartialEq for FieldInteriorDictKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.field_name == other.field_name
-            && self.field_ty == other.field_ty
-            && match (self.owner_id, other.owner_id) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => self.owner_fallback == other.owner_fallback,
-                _ => false,
-            }
-    }
-}
+pub(in crate::front::mir) use crate::front::repr_binding::{
+    BindingKey, FieldInteriorDictKey, ParamBinding, ScalarAddressKind,
+};
 
 /// Field-only `InteriorPtrRepr` on a MIR binding (`rptr.py
 /// InteriorPtrRepr.__init__`): the variable is the parent GC pointer
@@ -47,23 +24,6 @@ pub(in crate::front::mir) struct FieldInteriorRepr {
 /// Sparse Repr column: missing = Unseen; otherwise the slot's Repr
 /// (`InteriorPtrRepr` / a raw scalar address / a seen non-interior).
 type InteriorColumn = Vec<(u32, SlotRepr)>;
-
-/// How a call-returned `&T` / `&mut T` of a primitive is represented.
-/// Decided at the Call dest (`dest_scalar_address_kind`, the dest-local
-/// primitive case of `call_result_through_ptr_word`); copies and
-/// `q = &mut *p` inherit it (`InteriorPtrRepr.convert_from_to` returns
-/// `v`). `q = &*p` of a ScalarAddress is the pointee
-/// (`InteriorPtrRepr.rtype_getattr`): a lowerable shared `&T` argument
-/// is the value word. A lowerable shared `&T` Call dest is not a
-/// ScalarAddress: the dest is `One` (the field word itself).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::front::mir) enum ScalarAddressKind {
-    /// Host/opaque callee (`&T` or `&mut T`): raw address (`cast_ptr_to_adr`).
-    Raw,
-    /// Exclusive `&mut T` of a callee the flow space lowers: exposed
-    /// interior (`InteriorPtrRepr` / `_interior_ptr_type_with_index`).
-    Interior,
-}
 
 /// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,
 /// or a `cast_ptr_to_adr` / exposed-interior address riding the same
