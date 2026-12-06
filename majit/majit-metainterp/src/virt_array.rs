@@ -290,6 +290,14 @@ impl<T: Copy + 'static> VirtArray<T> {
             // `obj - GcHeader::SIZE`. Do not stamp `UNSET_GC_TYPE_ID`:
             // `GcHeader::new` panics on wasm32 where that value does not
             // fit `TYPE_ID_MASK`.
+            //
+            // `gctypelayout` assigns every typeid before the first malloc, so
+            // declaration (`register_virt_array_field`, run by `JitDriver::new`)
+            // must precede any allocation that a collector-owned tid has to
+            // cover. A block allocated earlier keeps tid 0; the examples and
+            // tests that allocate before `JitDriver::new` install no collector
+            // tid callback, so no descr they trace carries a collector tid and
+            // `ArrayPtrInfo::make_guards` emits no GUARD_GC_TYPE for them.
             let cache_key =
                 majit_ir::descr::array_identity_hash(std::any::type_name::<VirtArray<T>>());
             if let Some(tid) = majit_ir::descr::gc_cache()
@@ -455,11 +463,16 @@ fn intern_virt_array_descr<B: VirtArrayBacking>(item_type: Type, item_size: usiz
     } else {
         majit_ir::descr::ArrayFlag::from_rust_item::<B::Item>()
     };
-    let concrete_type = if flag == majit_ir::descr::ArrayFlag::Float {
-        'f'
-    } else {
-        '\x00'
-    };
+    // `descr.py get_array_descr`: `concrete_type = 'f'` when
+    // `ARRAY_INSIDE.OF is lltype.SingleFloat or lltype.Float`. SingleFloat's
+    // flag stays FLAG_UNSIGNED (`get_type_flag`).
+    let item_id = std::any::TypeId::of::<B::Item>();
+    let concrete_type =
+        if item_id == std::any::TypeId::of::<f64>() || item_id == std::any::TypeId::of::<f32>() {
+            'f'
+        } else {
+            '\x00'
+        };
     let mut gc = majit_ir::descr::gc_cache().lock();
     gc.get_array_descr(
         majit_ir::descr::LLType::Array(cache_key),
@@ -820,6 +833,25 @@ mod tests {
             )
         };
         assert!(std::sync::Arc::ptr_eq(&signed, &signed_again));
+    }
+
+    /// `descr.py get_array_descr` sets `concrete_type = 'f'` for SingleFloat
+    /// even though `get_type_flag` returns FLAG_UNSIGNED.
+    #[test]
+    fn a_singlefloat_virt_array_keeps_concrete_type_f() {
+        let descr = intern_virt_array_descr::<VirtArray<f32>>(Type::Int, 4);
+        let simple = descr
+            .as_any()
+            .and_then(|any| any.downcast_ref::<majit_ir::descr::SimpleArrayDescr>())
+            .expect("SimpleArrayDescr");
+        assert_eq!(
+            simple.concrete_type, 'f',
+            "get_array_descr concrete_type is 'f' for SingleFloat"
+        );
+        assert!(
+            !descr.as_array_descr().unwrap().is_item_signed(),
+            "get_type_flag of SingleFloat is FLAG_UNSIGNED"
+        );
     }
 
     /// Allocating a pointer-element array before `register_virt_array_field`

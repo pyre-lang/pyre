@@ -6777,15 +6777,17 @@ impl ArrayFlag {
 
     /// `descr.py get_type_flag(TYPE)` from the element's Rust type.
     ///
-    /// Signed when `rffi.cast(TYPE, -1) == -1` (i8/i16/i32/i64/isize).
-    /// `lltype.Float` is f64 → FLAG_FLOAT. Bool, unsigned integers,
-    /// SingleFloat, and raw non-GC pointers are FLAG_UNSIGNED.
+    /// Signed when `rffi.cast(TYPE, -1) == -1` (i8/i16/i32/i64/i128/isize).
+    /// `SignedLongLongLong` is i128. `lltype.Float` is f64 → FLAG_FLOAT.
+    /// Bool, unsigned integers, SingleFloat, and raw non-GC pointers are
+    /// FLAG_UNSIGNED.
     pub fn from_rust_item<T: 'static>() -> Self {
         let id = TypeId::of::<T>();
         if id == TypeId::of::<i8>()
             || id == TypeId::of::<i16>()
             || id == TypeId::of::<i32>()
             || id == TypeId::of::<i64>()
+            || id == TypeId::of::<i128>()
             || id == TypeId::of::<isize>()
         {
             ArrayFlag::Signed
@@ -13994,10 +13996,12 @@ mod tests {
         assert_eq!(ArrayFlag::from_rust_item::<i16>(), ArrayFlag::Signed);
         assert_eq!(ArrayFlag::from_rust_item::<i32>(), ArrayFlag::Signed);
         assert_eq!(ArrayFlag::from_rust_item::<i64>(), ArrayFlag::Signed);
+        assert_eq!(ArrayFlag::from_rust_item::<i128>(), ArrayFlag::Signed);
         assert_eq!(ArrayFlag::from_rust_item::<isize>(), ArrayFlag::Signed);
         assert_eq!(ArrayFlag::from_rust_item::<f64>(), ArrayFlag::Float);
         assert_eq!(ArrayFlag::from_rust_item::<u8>(), ArrayFlag::Unsigned);
         assert_eq!(ArrayFlag::from_rust_item::<u64>(), ArrayFlag::Unsigned);
+        assert_eq!(ArrayFlag::from_rust_item::<u128>(), ArrayFlag::Unsigned);
         assert_eq!(ArrayFlag::from_rust_item::<usize>(), ArrayFlag::Unsigned);
         assert_eq!(ArrayFlag::from_rust_item::<bool>(), ArrayFlag::Unsigned);
         assert_eq!(ArrayFlag::from_rust_item::<f32>(), ArrayFlag::Unsigned);
