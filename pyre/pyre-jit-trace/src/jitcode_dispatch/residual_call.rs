@@ -1278,30 +1278,37 @@ fn capture_root_vable_stack_image<Sym: WalkSym>(
         };
     }
     let resume_py_pc = {
-        let session = ctx.session.borrow();
-        let parent = need!(
-            need!(session.first_inline(), "empty framestack")
-                .parents
-                .first(),
-            "innermost frame has no parent"
-        );
+        let (jitcode_index, call_jitcode_pc, resume_pc, resume_coord) = {
+            let session = ctx.session.borrow();
+            let parent = need!(
+                need!(session.first_inline(), "empty framestack")
+                    .parents
+                    .first(),
+                "innermost frame has no parent"
+            );
+            (
+                parent.jitcode_index,
+                parent.call_jitcode_pc,
+                parent.resume_pc,
+                parent.resume_coord,
+            )
+        };
+        // Session borrow ends before resolve_resume_coord_py_pc: that callee can
+        // reach a collection, and walk_session_roots borrows the session mutably.
         // `resume_pc` is `MIFrame.pc` (`setup_resume_at_op`, the pc half of
         // `read_jitcode_pos_pc`). `call_jitcode_pc` stays the Rewind arm: a
         // bridge root leaves it unset. A live inline still resolves
         // `CallFallthrough` through that arm.
-        if parent.call_jitcode_pc.is_none()
-            && let Some(resume_pc) = parent.resume_pc
+        if call_jitcode_pc.is_none()
+            && let Some(resume_pc) = resume_pc
         {
             need!(
-                resolve_resume_coord_py_pc(
-                    parent.jitcode_index,
-                    ParentResumeCoord::Backxlat(resume_pc),
-                ),
+                resolve_resume_coord_py_pc(jitcode_index, ParentResumeCoord::Backxlat(resume_pc),),
                 "parent resume py_pc unresolved"
             ) as usize
         } else {
             need!(
-                resolve_parent_resume_py_pc(parent),
+                resolve_resume_coord_py_pc(jitcode_index, resume_coord),
                 "parent resume py_pc unresolved"
             ) as usize
         }
@@ -3075,20 +3082,22 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
     super::resume_snapshot::refresh_framestack_parent_blackholes(
         &mut ctx.session.borrow_mut().framestack,
     );
-    {
+    let parents = {
         let session = ctx.session.borrow();
         // `capture_resumedata` numbers each framestack `MIFrame` once.
         // Flattening every `InlineFrame.parents` lists a parked helper twice
         // (`framestack_resume_parent_frames`).
-        let parents = super::resume_snapshot::framestack_resume_parent_frames(&session.framestack);
-        for (index, parent) in parents.iter().enumerate() {
-            let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
-                latchdbg!("origin={origin} enclosing index={index}");
-                return None;
-            };
-            framestack.push(handoff.miframe);
-            banks.push(handoff.banks);
-        }
+        super::resume_snapshot::framestack_resume_parent_frames(&session.framestack)
+    };
+    // Session borrow ends before build_parent_miframe: that callee can reach a
+    // collection, and walk_session_roots borrows the session mutably.
+    for (index, parent) in parents.iter().enumerate() {
+        let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
+            latchdbg!("origin={origin} enclosing index={index}");
+            return None;
+        };
+        framestack.push(handoff.miframe);
+        banks.push(handoff.banks);
     }
     let enclosing = framestack.frames.len();
     if let Some(caller) = caller {
@@ -3277,19 +3286,21 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
     };
     let mut framestack = majit_metainterp::MIFrameStack::empty();
     let mut banks = Vec::new();
-    {
+    let parents = {
         let session = ctx.session.borrow();
         // Same numbering as `build_multi_frame_miframe`: one `MIFrame` per
         // live `WalkFrameState`, not one per stored parent list.
-        let parents = super::resume_snapshot::framestack_resume_parent_frames(&session.framestack);
-        for (index, parent) in parents.iter().enumerate() {
-            let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
-                latchdbg!("origin={origin} enclosing index={index}");
-                return false;
-            };
-            framestack.push(handoff.miframe);
-            banks.push(handoff.banks);
-        }
+        super::resume_snapshot::framestack_resume_parent_frames(&session.framestack)
+    };
+    // Session borrow ends before build_parent_miframe: that callee can reach a
+    // collection, and walk_session_roots borrows the session mutably.
+    for (index, parent) in parents.iter().enumerate() {
+        let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
+            latchdbg!("origin={origin} enclosing index={index}");
+            return false;
+        };
+        framestack.push(handoff.miframe);
+        banks.push(handoff.banks);
     }
     let enclosing = framestack.frames.len();
     let Ok(mut caller) = super::compute_inline_caller_frame(ctx, call_pc) else {
