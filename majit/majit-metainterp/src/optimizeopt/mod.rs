@@ -4209,7 +4209,10 @@ impl OptContext {
         // object-native rather than positional.
         let resolved = preamble_op.op.get_box_replacement(false);
         let result_type = preamble_op.preamble_op.result_type();
-        let is_constant = resolved.const_value().is_some();
+        // unroll.py UnrollOptimizer.force_op_from_preamble:
+        // `if not preamble_op.op.is_constant()` — the original box, not
+        // its replacement.
+        let is_constant = preamble_op.op.is_constant();
         // unroll.py OptUnroll.force_op_from_preamble: use_box(op, preamble_op.preamble_op, self).
         // RPython passes the preamble_op directly — no lookup miss possible.
         // majit prefers the produced_short_boxes lookup (Phase-2 remapped pos)
@@ -4294,19 +4297,24 @@ impl OptContext {
         // (`op_typed`); priority 0 of `opref_type`
         // resolves it from the variant tag without a side-table seed.
         let _ = result_type;
-        // unroll.py OptUnroll.force_op_from_preamble: potential_extra_ops[op] = preamble_op
+        // unroll.py UnrollOptimizer.force_op_from_preamble:
+        //   if not preamble_op.op.is_constant():
+        //       if preamble_op.invented_name:
+        //           op = get_box_replacement(op)
+        //       potential_extra_ops[op] = preamble_op
         if !is_constant {
-            // unroll.py OptUnroll.force_op_from_preamble keys by `preamble_op.op`,
-            // which is short_op.res: the exact Box returned to and held by the
-            // body. The replay result is deliberately a different Box.
-            let key = resolved.clone();
+            let key = if preamble_op.invented_name {
+                preamble_op.op.get_box_replacement(false)
+            } else {
+                preamble_op.op.clone()
+            };
             if crate::optimizeopt::majit_log_enabled() {
                 eprintln!(
                     "[jit] potential_extra_ops.insert key={key:?} resolved={resolved:?} invented={}",
                     preamble_op.invented_name
                 );
             }
-            // unroll.py OptUnroll.force_op_from_preamble dict-assign semantics —
+            // unroll.py UnrollOptimizer.force_op_from_preamble dict-assign —
             // overwrite if the key already exists, otherwise append.
             self.potential_extra_ops.insert(key, preamble_op.clone());
         }
@@ -4324,16 +4332,17 @@ impl OptContext {
         preamble_op.op.clone()
     }
 
-    /// shortpreamble.py `use_box`: collect guards from the forwarded
-    /// info of preamble_op's args and result (`info = arg.get_forwarded()`).
-    /// RPython returns whatever is stored — PtrInfo *or* IntBound — and calls
-    /// `info.make_guards(...)` uniformly. None declines reconstruction when a
+    /// shortpreamble.py `AbstractShortPreambleBuilder.use_box`: collect
+    /// `info.make_guards` for each `preamble_op` arg and for the result
+    /// (`info = arg.get_forwarded()`). Returns one guard list per
+    /// `args_slice` entry so the builder can emit `op` then that arg's
+    /// guards before the next arg. None declines reconstruction when a
     /// required pointer-layout guard cannot name its runtime tid.
     fn collect_use_box_guards(
         &mut self,
         preamble_op: &majit_ir::OpRc,
-    ) -> Option<(Vec<majit_ir::OpRc>, Vec<majit_ir::OpRc>)> {
-        // shortpreamble.py `use_box` three branches per arg:
+    ) -> Option<(Vec<Vec<majit_ir::OpRc>>, Vec<majit_ir::OpRc>)> {
+        // AbstractShortPreambleBuilder.use_box three branches per arg:
         //   * Const → skip (`isinstance(arg, Const)`).
         //   * AbstractInputArg with forwarded info → emit guards, do NOT
         //     clear (info lives across iterations on input args).
@@ -4386,11 +4395,17 @@ impl OptContext {
         };
         struct ArgEntry {
             arg: Operand,
-            info: ForwardedInfo,
+            info: Option<ForwardedInfo>,
         }
-        let mut arg_entries: Vec<ArgEntry> = Vec::new();
+        // One snapshot per args_slice entry so use_box can interleave
+        // each arg's op with that arg's guards (AbstractShortPreambleBuilder.use_box).
+        let mut arg_entries: Vec<ArgEntry> = Vec::with_capacity(preamble_op.num_args());
         for arg_operand in preamble_op.args_slice().iter() {
             if arg_operand.is_constant() || arg_operand.is_none() {
+                arg_entries.push(ArgEntry {
+                    arg: arg_operand.clone(),
+                    info: None,
+                });
                 continue;
             }
             // shortpreamble.py `isinstance(arg, AbstractInputArg)` — the
@@ -4405,14 +4420,15 @@ impl OptContext {
                     majit_ir::forwarding::Forwarded::None
                 )
             });
-            if (is_input || has_replay_marker)
-                && let Some(info) = snapshot_forwarded(arg_operand)
-            {
-                arg_entries.push(ArgEntry {
-                    arg: arg_operand.clone(),
-                    info,
-                });
-            }
+            let info = if is_input || has_replay_marker {
+                snapshot_forwarded(arg_operand)
+            } else {
+                None
+            };
+            arg_entries.push(ArgEntry {
+                arg: arg_operand.clone(),
+                info,
+            });
             // shortpreamble.py `elif arg.get_forwarded() is None: pass`
             // is the no-info branch; `snapshot_forwarded` returning None
             // is the equivalent.
@@ -4420,7 +4436,7 @@ impl OptContext {
         let result_box = Operand::from_bound_op(preamble_op);
         let result_info = snapshot_forwarded(&result_box).map(|info| (result_box.clone(), info));
 
-        let mut arg_guards = Vec::new();
+        let mut arg_guards: Vec<Vec<majit_ir::OpRc>> = Vec::with_capacity(arg_entries.len());
         // info.py FloatConstInfo.make_guards / ConstPtrInfo path —
         // single-value info classes emit a GUARD_VALUE that pins `op` to
         // the recorded constant.
@@ -4438,18 +4454,22 @@ impl OptContext {
             guards.push(rc);
         };
         for entry in &arg_entries {
-            match &entry.info {
-                ForwardedInfo::Empty => {}
-                ForwardedInfo::Ptr(p) => {
-                    if !p.make_guards(&entry.arg, &mut arg_guards, self) {
-                        return None;
+            let mut guards = Vec::new();
+            if let Some(info) = &entry.info {
+                match info {
+                    ForwardedInfo::Empty => {}
+                    ForwardedInfo::Ptr(p) => {
+                        if !p.make_guards(&entry.arg, &mut guards, self) {
+                            return None;
+                        }
+                    }
+                    ForwardedInfo::Int(b) => b.make_guards(&entry.arg, &mut guards, self),
+                    ForwardedInfo::FloatConst(f) => {
+                        emit_const_guard(&entry.arg, &Value::Float(*f), &mut guards)
                     }
                 }
-                ForwardedInfo::Int(b) => b.make_guards(&entry.arg, &mut arg_guards, self),
-                ForwardedInfo::FloatConst(f) => {
-                    emit_const_guard(&entry.arg, &Value::Float(*f), &mut arg_guards)
-                }
             }
+            arg_guards.push(guards);
         }
         let mut result_guards = Vec::new();
         if let Some((result, info)) = &result_info {

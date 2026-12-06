@@ -1965,42 +1965,51 @@ impl AbstractShortPreambleBuilderState {
         preamble_op
     }
 
-    /// Non-recursive port of `AbstractShortPreambleBuilderState.use_box`: adds
-    /// non-input dependencies and guards for `preamble_op`, then appends the
-    /// operation and its result guards.
+    /// `AbstractShortPreambleBuilder.use_box`: for each arg, emit the dep
+    /// op (when its forwarded marker is set) then that arg's guards, then
+    /// append `preamble_op` and its result guards.
     /// Called by `OptUnroll.force_op_from_preamble`.
     ///
-    /// Dependency args carry the dep's replay op object (produce_arg
-    /// object-carry); a non-input, non-const arg whose bound op still
-    /// holds the builder's `set_forwarded` marker IS a short-box replay
-    /// op; append it and consume its marker with `arg.set_forwarded(None)`.
+    /// `arg_guards[i]` is the pre-collected `info.make_guards` list for
+    /// `preamble_op.args_slice()[i]` (collection is borrow-separated onto
+    /// `OptContext`). Empty when that arg is Const or has no info.
+    ///
+    /// `short_results` keyed by position is a compensation: pyre shares the
+    /// Phase-1 res box across the peel boundary, so after
+    /// `setinfo_from_preamble` the same object's `_forwarded` holds optimizer
+    /// info. Upstream's body box is fresh and the replay op is a distinct
+    /// object whose marker stays the emit-once flag (`get_forwarded() is
+    /// None` → pass, then `set_forwarded(None)`). Walking a previously
+    /// forced box as a dep without this skip would clear that planted info
+    /// (`test_force_op_from_preamble_imports_planted_short_box_info`).
     fn use_box(
         &mut self,
         preamble_op: &majit_ir::OpRc,
-        already_in_short: &FxIndexSet<OpRef>,
-        arg_guards: &[OpRc],
+        arg_guards: &[Vec<OpRc>],
         result_guards: &[OpRc],
     ) -> Op {
         let canonical_result = preamble_op.pos().get();
-        if self.short_results.contains(&canonical_result)
-            || already_in_short.contains(&canonical_result)
-        {
+        if self.short_results.contains(&canonical_result) {
             return (**preamble_op).clone();
         }
-        // shortpreamble.py:383-396: iterate preamble_op args
-        for arg in preamble_op.args_slice().iter() {
-            let arg_opref = arg.to_opref();
-            if self.short_results.contains(&arg_opref)
-                || already_in_short.contains(&arg_opref)
-                || self
-                    .short_inputargs
-                    .iter()
-                    .any(|inputarg| inputarg.same_box(arg))
-                || self.known_constants.contains(&arg_opref)
-            {
+        // AbstractShortPreambleBuilder.use_box walks args in order:
+        // Const skip; AbstractInputArg emits guards only; get_forwarded()
+        // is None pass; else append the arg, emit its guards, set_forwarded(None).
+        for (i, arg) in preamble_op.args_slice().iter().enumerate() {
+            let guards = arg_guards.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            if arg.is_constant() || arg.is_none() {
                 continue;
             }
-            // shortpreamble.py AbstractShortPreambleBuilder.use_box:
+            if arg.is_inputarg() {
+                self.short.extend(guards.iter().cloned());
+                continue;
+            }
+            let arg_opref = arg.to_opref();
+            if self.short_results.contains(&arg_opref) || self.known_constants.contains(&arg_opref)
+            {
+                // Already-emitted dep: do not read `_forwarded` (see fn docs).
+                continue;
+            }
             // `arg.get_forwarded() is None` → pass; otherwise append the
             // arg and consume the marker.
             let Some(dep) = arg.bound_op() else { continue };
@@ -2010,31 +2019,29 @@ impl AbstractShortPreambleBuilderState {
             }
             *dep.forwarded().borrow_mut() = majit_ir::forwarding::Forwarded::None;
             let dep_canonical = dep.pos().get();
-            if !self.short_results.contains(&dep_canonical)
-                && !already_in_short.contains(&dep_canonical)
-            {
+            if !self.short_results.contains(&dep_canonical) {
                 self.short_results.insert(dep_canonical);
                 self.short.push(dep.clone());
                 if dep.opcode.is_ovf() {
                     self.short
                         .push(OpRc::new(Op::new(OpCode::GuardNoOverflow, &[])));
                 }
+                self.short.extend(guards.iter().cloned());
             }
         }
-        // shortpreamble.py:389,396: info.make_guards(arg, self.short, optimizer)
-        self.short.extend(arg_guards.iter().cloned());
-        // shortpreamble.py:398: self.short.append(preamble_op)
+        // AbstractShortPreambleBuilder.use_box: self.short.append(preamble_op)
         self.short_results.insert(canonical_result);
         self.short.push(preamble_op.clone());
         if preamble_op.opcode.is_ovf() {
             self.short
                 .push(OpRc::new(Op::new(OpCode::GuardNoOverflow, &[])));
         }
-        // shortpreamble.py:401-402: `info = preamble_op.get_forwarded();
-        // preamble_op.set_forwarded(None)` — consume the own marker so a
-        // later consumer's arg walk doesn't re-append this op.
+        // `info = preamble_op.get_forwarded(); preamble_op.set_forwarded(None)`
+        // — consume the own marker so a later consumer's arg walk doesn't
+        // re-append this op. The peel-boundary share makes this the emit
+        // marker only until `setinfo_from_preamble` reuses the slot.
         *preamble_op.forwarded().borrow_mut() = majit_ir::forwarding::Forwarded::None;
-        // shortpreamble.py:405-406: info.make_guards(preamble_op, self.short, optimizer)
+        // info.make_guards(preamble_op, self.short, optimizer)
         self.short.extend(result_guards.iter().cloned());
         (**preamble_op).clone()
     }
@@ -2246,10 +2253,10 @@ impl ShortPreambleBuilder {
         &mut self,
         source: &Operand,
         preamble_op: &majit_ir::OpRc,
-        arg_guards: &[OpRc],
+        arg_guards: &[Vec<OpRc>],
         result_guards: &[OpRc],
     ) {
-        // shortpreamble.py ShortPreambleBuilder.use_box(box, preamble_op):
+        // ShortPreambleBuilder inherits AbstractShortPreambleBuilder.use_box.
         // `preamble_op` is the replay op created by `add_op_to_short`. Its
         // args are already `produce_arg` results, and `make_guards` was
         // called on this same op, so guard args name the replay result.
@@ -2262,12 +2269,7 @@ impl ShortPreambleBuilder {
         }
         #[cfg(not(debug_assertions))]
         let _ = source;
-        self.state.use_box(
-            preamble_op,
-            &FxIndexSet::with_hasher(FxBuildHasher),
-            arg_guards,
-            result_guards,
-        );
+        self.state.use_box(preamble_op, arg_guards, result_guards);
     }
 
     /// shortpreamble.py:284-285 `op in self.produced_short_boxes`.
@@ -2963,18 +2965,25 @@ impl ExtendedShortPreambleBuilder {
         self.use_box_recursive(result, &mut FxIndexSet::with_hasher(FxBuildHasher))
     }
 
-    /// Port of `ExtendedShortPreambleBuilder.use_box`: pop `JUMP`, add its
-    /// dependencies, and append `JUMP` again.
+    /// `ExtendedShortPreambleBuilder.use_box`: pop `JUMP`, run the
+    /// `AbstractShortPreambleBuilder.use_box` walk, re-append `JUMP`.
     /// Called by `OptUnroll.force_op_from_preamble`.
     ///
-    /// RPython passes `preamble_op.preamble_op` directly — the pop's
-    /// replay Rc is the carried object (threaded by the produce_op
-    /// family); the debug probe checks it against the builder entry.
+    /// Upstream delegates to `AbstractShortPreambleBuilder.use_box`, which
+    /// emits a dep via `arg.get_forwarded() is not None` then
+    /// `arg.set_forwarded(None)`. This path cannot: `setup` reconstructs
+    /// `short` from the flattened `ShortPreamble` (plus
+    /// `insert_dep_recursive`) without consuming those markers on the
+    /// original `preamble_op` objects. Upstream `setup` aliases the live
+    /// list from `ShortPreambleBuilder.build_short_preamble`, whose
+    /// markers peel `use_box` already consumed. A still-live marker here
+    /// would re-append a dep `setup` already copied, so deps are recovered
+    /// through `produced_short_boxes` and `short_results` instead.
     pub fn use_box(
         &mut self,
         source: &Operand,
         preamble_op: &majit_ir::OpRc,
-        arg_guards: &[OpRc],
+        arg_guards: &[Vec<OpRc>],
         result_guards: &[OpRc],
     ) {
         #[cfg(debug_assertions)]
@@ -2988,27 +2997,33 @@ impl ExtendedShortPreambleBuilder {
         let _ = source;
         let preamble_op = (**preamble_op).clone();
         let canonical = preamble_op.pos().get();
-        // shortpreamble.py:479: jump_op = self.short.pop()
+        // ExtendedShortPreambleBuilder.use_box: jump_op = self.short.pop()
         let jump_op = self.short.pop();
-        // shortpreamble.py: AbstractShortPreambleBuilder.use_box(...)
+        // `short_results` skip of the requested op is the same compensation:
+        // `setup` already placed that op in `short` without consuming its
+        // forwarded marker. Upstream always appends; doing so here would
+        // duplicate the setup copy.
         if !self.short_results.contains(&canonical) {
-            // Add deps for each arg. produced_short_boxes is keyed by each
-            // entry's replay result box, so a dep arg hits its entry by
-            // box identity — RPython single Box-identity lookup.
-            for arg in preamble_op.args_slice().iter() {
-                let arg_operand = arg;
+            for (i, arg) in preamble_op.args_slice().iter().enumerate() {
+                let guards = arg_guards.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                if arg.is_constant() || arg.is_none() {
+                    continue;
+                }
+                if arg.is_inputarg() {
+                    self.short.extend(guards.iter().map(|op| (**op).clone()));
+                    continue;
+                }
                 let arg_ref = arg.to_opref();
                 if self.short_results.contains(&arg_ref)
                     || self
                         .short_inputargs
                         .iter()
-                        .any(|inputarg| inputarg.same_box(arg_operand))
+                        .any(|inputarg| inputarg.same_box(arg))
                     || self.known_constants.contains(&arg_ref)
                 {
                     continue;
                 }
-                let dep = self.produced_short_boxes.get(arg_operand);
-                if let Some(dep) = dep {
+                if let Some(dep) = self.produced_short_boxes.get(arg) {
                     let dep_pos = dep.preamble_op.pos().get();
                     if !self.short_results.contains(&dep_pos) {
                         self.short_results.insert(dep_pos);
@@ -3016,11 +3031,10 @@ impl ExtendedShortPreambleBuilder {
                         if dep.preamble_op.opcode.is_ovf() {
                             self.short.push(Op::new(OpCode::GuardNoOverflow, &[]));
                         }
+                        self.short.extend(guards.iter().map(|op| (**op).clone()));
                     }
                 }
             }
-            self.short
-                .extend(arg_guards.iter().map(|op| (**op).clone()));
             self.short_results.insert(canonical);
             self.short.push(preamble_op.clone());
             if preamble_op.opcode.is_ovf() {
@@ -3029,7 +3043,7 @@ impl ExtendedShortPreambleBuilder {
             self.short
                 .extend(result_guards.iter().map(|op| (**op).clone()));
         }
-        // shortpreamble.py:481: self.short.append(jump_op)
+        // ExtendedShortPreambleBuilder.use_box: self.short.append(jump_op)
         if let Some(jump) = jump_op {
             self.short.push(jump);
         }

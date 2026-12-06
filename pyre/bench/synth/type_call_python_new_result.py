@@ -1,11 +1,5 @@
-# pyre-check: requires-modules=math
+# pyre-check: requires-modules=math,gc
 # pyre-check: jitstats-band=guard_failures=6
-# Under check.py's child environment guard_failures moves with where minor
-# collections land and the loop and bridge counts do not: on the previous
-# tree windows CI dynasm read 3214 against the macOS baseline 3208 (run
-# 41387529148) at the same 24 loops / 5 bridges. One macOS arm64 dynasm
-# binary reads 1213 under check.py, and 1215 or 1219 when run directly at
-# every PYPY_GC_NURSERY from 1M to 32M.
 # type.__call__ inlined for a class whose __new__ is a Python function and
 # whose __init__ is object.__init__.
 #
@@ -19,6 +13,7 @@
 # construction, an unjournaled `__new__` that sometimes returns an unrelated
 # class, and a `__new__` that returns a subclass with its own `__init__`.
 import decimal
+import gc
 import io
 import itertools
 
@@ -98,6 +93,13 @@ def decimal_mul(n):
     return total
 
 
+# `must_compile` keys a failing ref GUARD_VALUE by the object's address
+# (compile.py `lltype.cast_ptr_to_int`). Promote the classes, their
+# Python `__new__` Function objects, and `object.__new__` out of the
+# nursery before the loops warm up, so a minor collection does not move
+# them mid-warm-up and restart those counters at a point set by the
+# nursery size.
+gc.collect()
 print("newov", newov(N))
 print("newov_list", newov_list(N))
 acc, name = diffnew(N)
@@ -143,6 +145,7 @@ def run():
     return n, s
 
 
+gc.collect()
 print(run(), next(ctr), len(buf.getvalue()))
 
 
@@ -173,6 +176,7 @@ def cell_run():
     return len(cell_log), cell_log[0]
 
 
+gc.collect()
 print("cell", cell_run())
 
 
@@ -193,4 +197,5 @@ def varargs_new(n):
     return total
 
 
+gc.collect()
 print("varargs_new", varargs_new(N))

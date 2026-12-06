@@ -4680,18 +4680,20 @@ impl MapdictObject for Object {
                 let slot = self._mapdict_read_storage(storageindex);
                 let new_list: Vec<i64> = unsafe { unboxed_items(slot)[..listindex].to_vec() };
                 let _roots = pyre_object::gc_roots::push_roots();
-                let map_slot = pyre_object::gc_roots::pin_roots(&[map as PyObjectRef]);
-                let storage_base = pyre_object::gc_roots::pin_roots(&self.storage);
+                let n_storage = self.storage.len();
+                let map_slot = pyre_object::gc_roots::publish_roots(&[map as PyObjectRef]);
+                pyre_object::gc_roots::publish_roots(&self.storage);
+                pyre_object::gc_roots::normalize_roots(map_slot, 1 + n_storage);
                 let unboxed = erase_unboxed(&new_list);
                 if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
                     return false;
                 }
                 let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-                for (i, slot) in self.storage.iter_mut().enumerate() {
-                    *slot = pyre_object::gc_roots::shadow_stack_get(storage_base + i);
-                }
+                // `erase_unboxed` / `pin_root` collect. Re-read map and the
+                // storage list from the snapshot (`MapdictStorageMixin`
+                // `_mapdict_pop_attribute`).
+                self.mapdict_reload_extra(map_slot, 1 + n_storage);
                 self._mapdict_write_storage(storageindex, unboxed);
-                self.map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
                 return true;
             }
             None => {
@@ -4732,9 +4734,23 @@ impl MapdictObject for Object {
         Some((base, n))
     }
     fn mapdict_reload_extra(&mut self, base: usize, n: usize) {
+        // `pop_roots` of MapdictStorageMixin's `map` / `storage`. Follow
+        // forwarding in the snapshot first: a collecting `erase_unboxed`
+        // rewrites published slots, but a stub left in `self.map` looks
+        // like a PlainAttribute and `_mapdict_storage_length` then skips
+        // the grow (`PlainAttribute._switch_map_and_write_increase_storage1`).
+        // Callers publish the snapshot from current storage and re-pin after
+        // any resize, so `storage.len()` matches the extra word count.
+        debug_assert!(n >= 1, "Object extra is map plus storage words");
+        pyre_object::gc_roots::normalize_roots(base, n);
         self.map = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
-        let n = (n - 1).min(self.storage.len());
-        for (i, slot) in self.storage.iter_mut().enumerate().take(n) {
+        let words = n - 1;
+        debug_assert_eq!(
+            self.storage.len(),
+            words,
+            "snapshot published from current storage"
+        );
+        for (i, slot) in self.storage.iter_mut().enumerate() {
             *slot = pyre_object::gc_roots::shadow_stack_get(base + 1 + i);
         }
     }
@@ -5173,34 +5189,37 @@ unsafe fn copy_attr<O: MapdictObject>(
     // `pin_root` / `box_value` / `add_attr` (`erase_unboxed`, `malloc_varsize`)
     // collect; pin the instance and reload before every use.
     let _roots = pyre_object::gc_roots::push_roots();
-    let mut with = Vec::with_capacity(2 + new_obj.storage.len());
+    // Publish `new_obj`'s MapdictStorageMixin fields with the source
+    // instance so the first normalize cannot collect an unrooted terminator.
+    let n_storage = new_obj.storage.len();
+    let mut with = Vec::with_capacity(2 + n_storage);
     with.push(attr_node as PyObjectRef);
     with.push(new_obj._get_mapdict_map() as PyObjectRef);
     with.extend(new_obj.storage.iter().copied());
     let (obj_ptr, owner_slot, extra, attr_slot) = unsafe { mapdict_pin_source_with(obj, &with) };
     let map_slot = attr_slot + 1;
-    let storage_slot = attr_slot + 2;
+    let extra_new = Some((map_slot, 1 + n_storage));
     let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+    mapdict_apply_extra(new_obj, extra_new);
     let value_slot = pyre_object::gc_roots::pin_roots(&[unsafe {
         plain_direct_read(
             pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef,
             obj,
         )
     }]);
-    for (i, slot) in new_obj.storage.iter_mut().enumerate() {
-        *slot = pyre_object::gc_roots::shadow_stack_get(storage_slot + i);
-    }
+    let _ = unsafe { mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+    // `_prim_direct_read` / `pin_roots` collect. Re-read `new_obj` from the
+    // snapshot (`PlainAttribute._copy_attr`) before `add_attr`.
+    pyre_object::gc_roots::normalize_roots(attr_slot, 2 + n_storage);
+    mapdict_apply_extra(new_obj, extra_new);
     let (name, attrkind) = {
         let p =
             unsafe { (*(pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef)).as_plain() };
         (p.name.clone(), p.attrkind)
     };
-    // Reload `Object.map` after the read (`PlainAttribute._copy_attr`).
-    new_obj.map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
-    let map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
     unsafe {
         add_attr(
-            map,
+            pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef,
             new_obj,
             &name,
             attrkind,

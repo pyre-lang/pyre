@@ -759,16 +759,51 @@ impl<K, V, S> RDict<K, V, S> {
         (K, V): GcEntriesType,
     {
         let _roots = crate::gc_roots::push_roots();
-        let mut cloned = self.clone_rooted();
+        let cloned = self.clone_rooted();
         if crate::gc_hook::gc_alloc_failed_pending() {
             return std::ptr::null_mut();
         }
+        // `ll_dict_copy` + `gct_fv_gc_malloc`: `d.entries` / `d.indexes` are
+        // livevars across the dest dicttable malloc; `pop_roots` reloads them
+        // into the boxed table after the birth.
+        // `shadowstack.py` `push_roots` publishes both livevars first.
+        let mut n = 0;
+        let base = crate::gc_roots::shadow_stack_len();
         if !cloned.entries.is_null() {
-            cloned.entries =
-                crate::gc_roots::pin_root(cloned.entries as crate::pyobject::PyObjectRef)
-                    as *mut GcEntries<K, V>;
+            crate::gc_roots::publish_roots(&[cloned.entries as crate::pyobject::PyObjectRef]);
+            n += 1;
         }
-        crate::gc_storage::gc_alloc_young_storage_box(cloned, tid)
+        if !cloned.indexes.is_null() {
+            crate::gc_roots::publish_roots(&[cloned.indexes as crate::pyobject::PyObjectRef]);
+            n += 1;
+        }
+        crate::gc_roots::normalize_roots(base, n);
+        let entries_root = if !cloned.entries.is_null() {
+            Some(base)
+        } else {
+            None
+        };
+        let indexes_root = if !cloned.indexes.is_null() {
+            Some(base + n - 1)
+        } else {
+            None
+        };
+        let boxed = crate::gc_storage::gc_alloc_young_storage_box(cloned, tid);
+        if boxed.is_null() {
+            return boxed;
+        }
+        unsafe {
+            if let Some(slot) = entries_root {
+                (*boxed).entries = crate::gc_roots::shadow_stack_get(slot) as *mut GcEntries<K, V>;
+            }
+            if let Some(slot) = indexes_root {
+                (*boxed).indexes = crate::gc_roots::shadow_stack_get(slot) as *mut TypedItemsBlock;
+            }
+            if entries_root.is_some() || indexes_root.is_some() {
+                (*boxed).barrier_dicttable();
+            }
+        }
+        boxed
     }
 
     /// The `entries` field slot, one GcRef (`d.entries`).
@@ -2437,6 +2472,7 @@ where
         debug_assert_eq!(live, self.num_live_items);
         dst.num_live_items = live;
         dst.num_ever_used_items = n;
+        self.reload_table_and_entries(entries_slot);
         let index_len = self.index_len();
         let index_size = if index_len.is_power_of_two() && index_len != 0 {
             index_len
@@ -2632,6 +2668,10 @@ where
     (K, V): GcEntriesType,
 {
     pub fn clone_rooted(&mut self) -> Self {
+        // `ll_dict_copy`: `if dict.num_live_items == 0: return ll_newdict(DICT)`.
+        if self.num_live_items == 0 {
+            return Self::with_hasher(self.hash_builder.clone());
+        }
         let n = self.allocated_len();
         let _roots = crate::gc_roots::push_roots();
         let entries_slot = self.pin_table_and_entries();
