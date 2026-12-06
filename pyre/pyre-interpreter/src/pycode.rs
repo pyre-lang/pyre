@@ -11,7 +11,7 @@ use pyre_object::{
     w_str_new, w_str_new_managed, w_tuple_new,
 };
 use rustpython_compiler_core::SourceLocation;
-use rustpython_compiler_core::bytecode::{Constants, PyCodeLocationInfoKind};
+use rustpython_compiler_core::bytecode::{Constants, Names, PyCodeLocationInfoKind};
 
 const YIELDS_INSIDE_TRY_BIT: u16 = 0x8000;
 
@@ -1743,7 +1743,9 @@ fn w_code_new_owned(
             },
             _ => {
                 let code_ref = unsafe { &*(code_ptr as *const crate::CodeObject) };
-                pyre_object::unicodeobject::intern_str_value(code_ref.names[index].as_ref())
+                pyre_object::unicodeobject::intern_str_value(
+                    code_ref.names.as_slice()[index].as_ref(),
+                )
             }
         };
         if realized.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -2497,7 +2499,7 @@ pub unsafe fn code_get_field(obj: PyObjectRef, name: &str) -> Result<PyObjectRef
             pyre_object::bytesobject::w_bytes_from_bytes(&unsafe { code_bytes(obj) })
         }
         "co_consts" => constants_tuple(obj, code),
-        "co_names" => names_tuple(&code.names),
+        "co_names" => names_tuple(code.names.as_slice()),
         "co_varnames" => names_tuple(&code.varnames),
         "co_freevars" => names_tuple(&code.freevars),
         "co_cellvars" => names_tuple(&code.cellvars),
@@ -2618,7 +2620,7 @@ pub unsafe fn code_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
         obj_name,
         qualname,
         constants,
-        names,
+        names: names.into(),
         varnames,
         cellvars,
         freevars,
@@ -2883,7 +2885,12 @@ pub unsafe fn code_hash(obj: PyObjectRef) -> Result<i64, crate::PyError> {
         &mut result,
         pyre_object::bytesobject::w_bytes_from_bytes(&code.exceptiontable),
     )?;
-    for names in [&code.varnames, &code.freevars, &code.cellvars, &code.names] {
+    for names in [
+        code.varnames.as_ref(),
+        code.freevars.as_ref(),
+        code.cellvars.as_ref(),
+        code.names.as_slice(),
+    ] {
         for name in names.iter() {
             add_obj(&mut result, w_str_new_managed(name))?;
         }
@@ -3567,7 +3574,7 @@ pub unsafe fn code_replace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         filename_inherits_to_nested = false;
     }
     if let Some(v) = get("co_names") {
-        code.names = unsafe { read_code_names(v, "co_names")? };
+        code.names = unsafe { read_code_names(v, "co_names")? }.into();
     }
     if let Some(v) = get("co_varnames") {
         code.varnames = unsafe { read_code_names(v, "co_varnames")? };
@@ -5113,7 +5120,7 @@ fn release_code_object_body(code: &mut crate::CodeObject) {
     }
     code.instructions = crate::bytecode::CodeUnits::from(Vec::new());
     code.locations = Vec::new().into_boxed_slice();
-    code.names = Vec::new().into_boxed_slice();
+    code.names = Names::from(Vec::new().into_boxed_slice());
     code.varnames = Vec::new().into_boxed_slice();
     code.cellvars = Vec::new().into_boxed_slice();
     code.freevars = Vec::new().into_boxed_slice();

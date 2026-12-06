@@ -3027,19 +3027,6 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(build_list_from_refs(items))
     }
 
-    fn newlist_from_iter_hint(
-        &mut self,
-        last_val: Self::Value,
-    ) -> Result<(Self::Value, Self::Value), PyError> {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let iter_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(last_val);
-        let list = crate::opcode_ops::newlist_from_iter_hint(
-            pyre_object::gc_roots::shadow_stack_get(iter_slot),
-        )?;
-        Ok((list, pyre_object::gc_roots::shadow_stack_get(iter_slot)))
-    }
-
     fn build_tuple(&mut self, items: &[Self::Value]) -> Result<Self::Value, PyError> {
         Ok(build_tuple_from_refs(items))
     }
@@ -4660,7 +4647,7 @@ pub fn load_super_attr_value(
     let _ = roots.publish(&[global_super, self_obj, cls, w_code]);
     let code =
         unsafe { &*(crate::w_code_get_ptr(roots.get(base + 3)) as *const crate::CodeObject) };
-    let Some(name) = code.names.get(name_idx) else {
+    let Some(name) = code.names.as_slice().get(name_idx) else {
         return Err(PyError::runtime_error(format!(
             "LOAD_SUPER_ATTR name index {name_idx} out of range"
         )));
@@ -6250,7 +6237,7 @@ impl OpcodeStepExecutor for PyFrame {
             crate::pycode::w_code_getname_w_or_new(
                 live.getcode_w(),
                 name_idx,
-                &live.code().names[name_idx],
+                &live.code().names.as_slice()[name_idx],
             )
         };
         let self_ = unsafe { &mut *anchor.live() };

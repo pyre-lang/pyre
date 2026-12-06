@@ -7469,14 +7469,18 @@ fn collect_loop_body_referenced_roots(
         };
         match instr {
             I::LoadName { namei } => {
-                let name_idx = namei.get(op_arg) as usize;
-                if code.names.get(name_idx).is_some() && !global_names.contains(&name_idx) {
+                let name_idx = namei.get(op_arg).as_u32() as usize;
+                if code.names.as_slice().get(name_idx).is_some()
+                    && !global_names.contains(&name_idx)
+                {
                     global_names.push(name_idx);
                 }
             }
             I::LoadGlobal { namei } => {
-                let name_idx = (namei.get(op_arg) as usize) >> 1;
-                if code.names.get(name_idx).is_some() && !global_names.contains(&name_idx) {
+                let name_idx = (namei.get(op_arg).as_u32() as usize) >> 1;
+                if code.names.as_slice().get(name_idx).is_some()
+                    && !global_names.contains(&name_idx)
+                {
                     global_names.push(name_idx);
                 }
             }
@@ -7735,7 +7739,7 @@ fn loop_inlines_abort_permanent_callee(
             std::collections::VecDeque::new();
 
         for &name_idx in loop_body_global_names {
-            let name = &(&*raw_code).names[name_idx];
+            let name = &(&*raw_code).names.as_slice()[name_idx];
             let Some(cand) =
                 pyre_object::dictmultiobject::w_dict_getitem_str(root_globals, name.as_str())
             else {

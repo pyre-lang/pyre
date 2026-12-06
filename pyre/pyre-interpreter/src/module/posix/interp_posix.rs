@@ -14312,7 +14312,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                     let wide = wide_path(&path.as_bytes)?;
                     let allowed = {
                         let _blocked = crate::module::thread::before_external_block();
-                        host_nt::access(&wide, mode)
+                        host_nt::access(&wide, i32::from(mode))
                     };
                     Ok(pyre_object::w_bool_from(allowed))
                 },

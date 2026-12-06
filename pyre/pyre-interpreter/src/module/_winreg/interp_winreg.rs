@@ -772,7 +772,7 @@ fn create_key_ex(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::
     let rc = unsafe {
         host_reg::create_key_ex(
             key,
-            &wide_sub,
+            Some(&wide_sub),
             reserved,
             core::ptr::null_mut(),
             host_reg::REG_OPTION_NON_VOLATILE,
@@ -1158,7 +1158,7 @@ fn create_key(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyE
         ],
     )?;
     let mut out: HKEY = core::ptr::null_mut();
-    let rc = unsafe { host_reg::create_key(key, &wide_sub, &mut out) };
+    let rc = unsafe { host_reg::create_key(key, Some(&wide_sub), &mut out) };
     if rc != 0 {
         return Err(win_err(rc));
     }

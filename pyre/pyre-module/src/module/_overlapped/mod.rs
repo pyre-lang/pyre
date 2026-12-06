@@ -1027,10 +1027,15 @@ pub unsafe fn w_overlapped_dealloc(obj: PyObjectRef) {
 }
 
 fn connect_pipe(args: &[PyObjectRef]) -> pyre_interpreter::PyResult {
-    let address = pyre_interpreter::baseobjspace::text_w(arg(args, 0, "ConnectPipe")?)?;
+    let address = widestring::WideCString::from_str(pyre_interpreter::baseobjspace::text_w(arg(
+        args,
+        0,
+        "ConnectPipe",
+    )?)?)
+    .map_err(|_| pyre_interpreter::PyError::value_error("embedded null character"))?;
     let handle = {
         let _blocked = pyre_interpreter::module::thread::before_external_block();
-        host_overlapped::connect_pipe(address)
+        host_overlapped::connect_pipe(&address)
     };
     handle
         .map(|handle| w_uintptr(handle as usize))

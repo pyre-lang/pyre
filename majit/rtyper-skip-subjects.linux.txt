@@ -61,7 +61,6 @@ two-phase-annotate-skipped	option::Option::map__spec_Global__PyObject_closure_18
 two-phase-annotate-skipped	option::Option::map__spec_OpArg__String_closure_dc81401a314467b3
 two-phase-annotate-skipped	option::Option::map__spec_SimpleBufferBytes_Global__into_bytes_____11a823fd50ffa4d3
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::binary_op__spec_ae4c335137cea4d8__AccessDirect_None
-two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::build_list_from_arg__spec_b7b4a97ad67338d7__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::call_intrinsic_1__spec_b231b5c0fe803f31__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::call_intrinsic_2__spec_c95080770d6ab37c__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::compare_op__spec_e74dbf4731596bdf__AccessDirect_None
@@ -78,7 +77,6 @@ two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::unpack_sequence__spec_c
 two-phase-annotate-skipped	pyopcode::execute_binary_op__spec_PyFrame_df9dda82c3f02324__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_binary_slice__spec_PyFrame_3a451778c768e7f6__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_build_interpolation__spec_PyFrame_a639944fbd73aea5__AccessDirect_None
-two-phase-annotate-skipped	pyopcode::execute_build_list_from_arg__spec_PyFrame_b000c72aab4a0cf1__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_build_set__spec_PyFrame_3d4ec62843095f0a__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_build_string__spec_PyFrame_603176471017e5f2__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_build_template__spec_PyFrame_d9f1d179e428ebd2__AccessDirect_None
@@ -436,7 +434,6 @@ two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::load_special__AccessD
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::load_super_attr_with__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::map_add__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::match_keys__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::newlist_from_iter_hint__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::print_expr__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::raise_varargs__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::reraise::<Impl>::call_once
@@ -1157,7 +1154,6 @@ two-phase-annotate-skipped	pyre_interpreter::opcode_ops::dict_merge_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::map_add_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::map_add_value::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::match_keys_value
-two-phase-annotate-skipped	pyre_interpreter::opcode_ops::newlist_from_iter_hint
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::set_add_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::unary_negative_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::unary_positive_value
@@ -1269,7 +1265,6 @@ two-phase-annotate-skipped	pyre_interpreter::runtime_ops::sequence_len
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::store_slice_values
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::unpack_sequence_exact_tos
 two-phase-annotate-skipped	pyre_interpreter::shared_opcode::SharedOpcodeHandler::set_function_typeparams__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::shared_opcode::opcode_build_list_from_arg__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::shared_opcode::opcode_store_subscr__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::shared_opcode::opcode_unpack_sequence__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::sliceobject::eval_slice_index

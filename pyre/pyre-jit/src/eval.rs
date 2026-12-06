@@ -12240,11 +12240,11 @@ fn for_iter_frame_has_raising_named_handler(code: &pyre_interpreter::CodeObject)
                     break;
                 }
                 Some((I::StoreName { namei }, op_arg)) => {
-                    bound = Some(Bound::Name(namei.get(op_arg) as usize));
+                    bound = Some(Bound::Name(namei.get(op_arg).as_u32() as usize));
                     break;
                 }
                 Some((I::StoreGlobal { namei }, op_arg)) => {
-                    bound = Some(Bound::Name(namei.get(op_arg) as usize));
+                    bound = Some(Bound::Name(namei.get(op_arg).as_u32() as usize));
                     break;
                 }
                 _ => break,
@@ -12268,7 +12268,7 @@ fn for_iter_frame_has_raising_named_handler(code: &pyre_interpreter::CodeObject)
                 Some((I::DeleteName { namei }, op_arg))
                     if matches!(
                         bound,
-                        Bound::Name(slot) if namei.get(op_arg) as usize == slot
+                        Bound::Name(slot) if namei.get(op_arg).as_u32() as usize == slot
                     ) =>
                 {
                     break;
@@ -12276,7 +12276,7 @@ fn for_iter_frame_has_raising_named_handler(code: &pyre_interpreter::CodeObject)
                 Some((I::DeleteGlobal { namei }, op_arg))
                     if matches!(
                         bound,
-                        Bound::Name(slot) if namei.get(op_arg) as usize == slot
+                        Bound::Name(slot) if namei.get(op_arg).as_u32() as usize == slot
                     ) =>
                 {
                     break;

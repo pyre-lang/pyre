@@ -1492,7 +1492,7 @@ pub unsafe fn w_str_set_hash(obj: PyObjectRef, hash: i64) {
 ///
 /// # Safety
 /// `obj` must be a `W_UnicodeObject`.
-unsafe fn w_str_compute_hash(obj: PyObjectRef) -> i64 {
+pub unsafe fn w_str_compute_hash(obj: PyObjectRef) -> i64 {
     let Some(hash) = crate::dict_eq_hook::try_hash_str(unsafe { w_str_storage(obj) }) else {
         return 0;
     };

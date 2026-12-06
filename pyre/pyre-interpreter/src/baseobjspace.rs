@@ -18349,9 +18349,9 @@ pub fn length_hint(mut w_obj: PyObjectRef, default: i64) -> Result<i64, crate::P
     // baseobjspace.py `length_hint`: `w_obj` is a livevar across `len_w`,
     // `lookup('__length_hint__')`, and `get_and_call_function`. RPython
     // gctransform roots that local; pin for the whole body and reload
-    // after every collecting call. `pyopcode.py BUILD_LIST_FROM_ARG`
-    // pops the iterator into this argument, so a collect here with a
-    // stale `w_obj` poisons the iterator `FOR_ITER` / `space.next` then
+    // after every collecting call. A caller that passes an iterator
+    // here reads it again afterwards, so a collect here with a stale
+    // `w_obj` poisons the iterator `FOR_ITER` / `space.next` then
     // reads.
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();

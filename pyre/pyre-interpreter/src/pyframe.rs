@@ -7297,7 +7297,7 @@ pub fn load_name_from_code(code: &CodeObject, idx: usize) -> Option<&str> {
     // bounds check a plain `lt + getitem` instead of walking into an
     // `Option<&String>` the walker cannot fold.
     if idx < code.names.len() {
-        Some(code.names[idx].as_str())
+        Some(code.names.as_slice()[idx].as_str())
     } else {
         None
     }

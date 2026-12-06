@@ -5,9 +5,9 @@ use crate::bytecode::{
 };
 
 use crate::{
-    PyBigInt, PyError, SharedOpcodeHandler, opcode_build_list, opcode_build_list_from_arg,
-    opcode_build_map, opcode_build_tuple, opcode_call, opcode_list_append, opcode_load_attr,
-    opcode_make_function, opcode_store_attr, opcode_store_subscr, opcode_unpack_sequence,
+    PyBigInt, PyError, SharedOpcodeHandler, opcode_build_list, opcode_build_map,
+    opcode_build_tuple, opcode_call, opcode_list_append, opcode_load_attr, opcode_make_function,
+    opcode_store_attr, opcode_store_subscr, opcode_unpack_sequence,
 };
 
 use pyre_object::PyObjectRef;
@@ -292,10 +292,10 @@ pub fn code_is_self_recursive(code: &CodeObject) -> bool {
     for unit in code.instructions.iter().copied() {
         let (instruction, op_arg) = arg_state.get(unit);
         if let Instruction::LoadGlobal { namei } = instruction {
-            let name_idx = (namei.get(op_arg) as usize) >> 1;
+            let name_idx = (namei.get(op_arg).as_u32() as usize) >> 1;
             // closure-free, Option-pattern-free `names.get(name_idx)` rewrite —
             // keeps the bounds check a plain `lt + getitem`.
-            if name_idx < code.names.len() && code.names[name_idx].as_str() == own_name {
+            if name_idx < code.names.len() && code.names.as_slice()[name_idx].as_str() == own_name {
                 return true;
             }
         }
@@ -1376,13 +1376,6 @@ pub trait OpcodeStepExecutor: SharedOpcodeHandler {
         Self: SharedOpcodeHandler,
     {
         opcode_build_list(self, size)
-    }
-
-    fn build_list_from_arg(&mut self) -> Result<(), PyError>
-    where
-        Self: SharedOpcodeHandler,
-    {
-        opcode_build_list_from_arg(self)
     }
 
     fn build_tuple(&mut self, size: usize) -> Result<(), PyError>
@@ -3157,13 +3150,6 @@ pub fn execute_build_list<E: OpcodeStepExecutor>(
     Ok(StepResult::Continue)
 }
 
-pub fn execute_build_list_from_arg<E: OpcodeStepExecutor>(
-    executor: &mut E,
-) -> Result<StepResult<<E as SharedOpcodeHandler>::Value>, PyError> {
-    OpcodeStepExecutor::build_list_from_arg(executor)?;
-    Ok(StepResult::Continue)
-}
-
 pub fn execute_build_tuple<E: OpcodeStepExecutor>(
     executor: &mut E,
     instruction: Instruction,
@@ -3577,7 +3563,7 @@ where
     let Instruction::StoreName { namei } = instruction else {
         unreachable!()
     };
-    let idx = u32_as_usize(namei.get(op_arg));
+    let idx = u32_as_usize(namei.get(op_arg).as_u32());
     let name = executor.getname_u(idx)?;
     executor.store_name(name, idx)?;
     Ok(StepResult::Continue)
@@ -3595,7 +3581,7 @@ where
     let Instruction::StoreGlobal { namei } = instruction else {
         unreachable!()
     };
-    let idx = u32_as_usize(namei.get(op_arg));
+    let idx = u32_as_usize(namei.get(op_arg).as_u32());
     let name = executor.getname_u(idx)?;
     executor.store_global(name, idx)?;
     Ok(StepResult::Continue)
@@ -3613,7 +3599,7 @@ where
     let Instruction::LoadName { namei } = instruction else {
         unreachable!()
     };
-    let idx = u32_as_usize(namei.get(op_arg));
+    let idx = u32_as_usize(namei.get(op_arg).as_u32());
     // pyopcode.py LOAD_NAME: `getname_u` then `space.finditem_str`.
     let name = executor.getname_u(idx)?;
     executor.load_name(name, idx)?;
@@ -3632,7 +3618,7 @@ where
     let Instruction::LoadGlobal { namei } = instruction else {
         unreachable!()
     };
-    let raw = u32_as_usize(namei.get(op_arg));
+    let raw = u32_as_usize(namei.get(op_arg).as_u32());
     let name_idx = raw >> 1;
     let push_null = (raw & 1) != 0;
     // pyopcode.py LOAD_GLOBAL: `getname_w` then `LOAD_GLOBAL_cached`.
@@ -3650,7 +3636,7 @@ pub fn execute_delete_name<E: OpcodeStepExecutor>(
     let Instruction::DeleteName { namei } = instruction else {
         unreachable!()
     };
-    let nameindex = u32_as_usize(namei.get(op_arg));
+    let nameindex = u32_as_usize(namei.get(op_arg).as_u32());
     let name = executor.getname_u(nameindex)?;
     executor.delete_name(name, nameindex)?;
     Ok(StepResult::Continue)
@@ -3665,7 +3651,7 @@ pub fn execute_delete_global<E: OpcodeStepExecutor>(
     let Instruction::DeleteGlobal { namei } = instruction else {
         unreachable!()
     };
-    let nameindex = u32_as_usize(namei.get(op_arg));
+    let nameindex = u32_as_usize(namei.get(op_arg).as_u32());
     let name = executor.getname_u(nameindex)?;
     executor.delete_global(name)?;
     Ok(StepResult::Continue)
@@ -3680,7 +3666,7 @@ pub fn execute_delete_attr<E: OpcodeStepExecutor>(
     let Instruction::DeleteAttr { namei } = instruction else {
         unreachable!()
     };
-    let nameindex = u32_as_usize(namei.get(op_arg));
+    let nameindex = u32_as_usize(namei.get(op_arg).as_u32());
     let name = executor.getname_u(nameindex)?;
     executor.delete_attr(name)?;
     Ok(StepResult::Continue)
@@ -3695,7 +3681,7 @@ pub fn execute_store_attr<E: OpcodeStepExecutor>(
     let Instruction::StoreAttr { namei } = instruction else {
         unreachable!()
     };
-    let name_idx = u32_as_usize(namei.get(op_arg));
+    let name_idx = u32_as_usize(namei.get(op_arg).as_u32());
     let name = executor.getname_u(name_idx)?;
     executor.store_attr_cached(name, name_idx)?;
     Ok(StepResult::Continue)
@@ -3719,7 +3705,7 @@ pub fn execute_import_name<E: OpcodeStepExecutor>(
     let Instruction::ImportName { namei } = instruction else {
         unreachable!()
     };
-    let packed = namei.get(op_arg);
+    let packed = namei.get(op_arg).as_u32();
     let name_idx = import_name_index(packed);
     let name = executor.getname_u(name_idx)?;
     executor.import_name(name, name_idx, packed & 3)?;
@@ -3735,7 +3721,7 @@ pub fn execute_import_from<E: OpcodeStepExecutor>(
     let Instruction::ImportFrom { namei } = instruction else {
         unreachable!()
     };
-    let name_idx = u32_as_usize(namei.get(op_arg));
+    let name_idx = u32_as_usize(namei.get(op_arg).as_u32());
     let name = executor.getname_u(name_idx)?;
     executor.import_from(name)?;
     Ok(StepResult::Continue)
@@ -3754,7 +3740,7 @@ where
         unreachable!()
     };
     let attr = namei.get(op_arg);
-    let name_idx = u32_as_usize(attr.name_idx());
+    let name_idx = u32_as_usize(attr.name_idx().as_u32());
     let name = executor.getname_u(name_idx)?;
     if attr.is_method() {
         executor.load_method(name)?;
@@ -3773,7 +3759,7 @@ pub fn execute_load_from_dict_or_globals<E: OpcodeStepExecutor>(
     let Instruction::LoadFromDictOrGlobals { i } = instruction else {
         unreachable!()
     };
-    let idx = u32_as_usize(i.get(op_arg));
+    let idx = u32_as_usize(i.get(op_arg).as_u32());
     let name = executor.getname_u(idx)?;
     executor.load_from_dict_or_globals(name, idx)?;
     Ok(StepResult::Continue)
@@ -3946,8 +3932,6 @@ where
         Instruction::ReturnValue => execute_return_value(executor),
 
         Instruction::BuildList { .. } => execute_build_list(executor, instruction, op_arg),
-
-        Instruction::BuildListFromArg => execute_build_list_from_arg(executor),
 
         Instruction::BuildTuple { .. } => execute_build_tuple(executor, instruction, op_arg),
 

@@ -584,6 +584,13 @@ impl DecodeContext for PyreDecodeContext {
         &self.data[self.pos..]
     }
 
+    /// `unicodehelper.py` loads `unicodedata`'s name lookup on the first
+    /// `\N` escape. The decoder here resolves names from the linked shared
+    /// UCD, so the table is always present.
+    fn load_unicode_names(&self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn position(&self) -> usize {
         self.pos
     }

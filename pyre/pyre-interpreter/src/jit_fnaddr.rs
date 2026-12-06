@@ -755,7 +755,8 @@ extern "C" fn bh_load_attr_name_idx(oparg: i64) -> i64 {
     i64::from(
         rustpython_compiler_core::bytecode::oparg::LoadAttr::name_idx(
             rustpython_compiler_core::bytecode::oparg::LoadAttr::from_u32(oparg as u32),
-        ),
+        )
+        .as_u32(),
     )
 }
 
@@ -1848,11 +1849,6 @@ macro_rules! p5 {
     };
     ($e:expr, $p:expr, $f:expr $(,)?) => {
         publish_p5($e, $p, |a0, a1, a2, a3, a4| $f(a0, a1, a2, a3, a4), $f);
-    };
-}
-macro_rules! pa5 {
-    ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
-        publish_pa5($e, $m, $r, $f, $f);
     };
 }
 macro_rules! cpa5 {
@@ -3115,11 +3111,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::baseobjspace::filterfalse_next_w",
         crate::opcode_ops::jit_baseobjspace_filterfalse_next_w,
     );
-    cp1!(
-        &mut entries,
-        "pyre_interpreter::opcode_ops::newlist_from_iter_hint",
-        crate::opcode_ops::jit_newlist_from_iter_hint,
-    );
     cp2!(
         &mut entries,
         "pyre_interpreter::opcode_ops::list_extend_value",
@@ -3569,6 +3560,17 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::unicodeobject::w_str_compute_index_storage",
         "pyre_object::w_str_compute_index_storage",
         pyre_object::unicodeobject::w_str_compute_index_storage,
+    );
+    // One-word residual of `conditional_call_elidable` (`rlib/jit.py`).
+    // `w_str_hash_memoized` (`rstr.py LLHelpers.ll_strhash`) records this
+    // as the miss callee of `COND_CALL_VALUE_I`; without a row, the
+    // codewriter bakes `SYMBOLIC_FNADDR_BASE | hash` and
+    // `patch_constants_i_fnaddrs` cannot rebind it.
+    upa1!(
+        &mut entries,
+        "pyre_object::unicodeobject::w_str_compute_hash",
+        "pyre_object::w_str_compute_hash",
+        pyre_object::unicodeobject::w_str_compute_hash,
     );
     upa1!(
         &mut entries,
@@ -9016,6 +9018,21 @@ mod tests {
         assert_eq!(
             bindings["pyre_object::w_str_compute_index_storage"],
             compute_index_addr
+        );
+
+        let compute_hash: unsafe fn(pyre_object::PyObjectRef) -> i64 =
+            pyre_object::unicodeobject::w_str_compute_hash;
+        let compute_hash_addr = occupied_published_addr(
+            "pyre_object::unicodeobject::w_str_compute_hash",
+            compute_hash as *const () as usize as i64,
+        );
+        assert_eq!(
+            bindings["pyre_object::unicodeobject::w_str_compute_hash"],
+            compute_hash_addr
+        );
+        assert_eq!(
+            bindings["pyre_object::w_str_compute_hash"],
+            compute_hash_addr
         );
 
         let obj_hint = pyre_object::listobject::__majit_call_target_ll_list_obj_resize_hint_really

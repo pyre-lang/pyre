@@ -221,7 +221,7 @@ impl HostCode {
             code.flags.bits(),
             code.instructions.clone(),
             code.constants.iter().cloned().collect(),
-            code.names.to_vec(),
+            code.names.as_slice().to_vec(),
             code.varnames.to_vec(),
             code.source_path.clone(),
             code.obj_name.clone(),

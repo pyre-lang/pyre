@@ -602,7 +602,7 @@ pub(crate) fn stack_effects(
         // When namei & 1 == 1, a NULL sentinel is pushed before the result (+2).
         // When namei & 1 == 0, only the result is pushed (+1).
         Instruction::LoadGlobal { namei } => {
-            let raw = namei.get(op_arg) as usize;
+            let raw = namei.get(op_arg).as_u32() as usize;
             if raw & 1 != 0 {
                 (d + 2, d + 2)
             } else {
@@ -762,8 +762,6 @@ pub(crate) fn stack_effects(
             let s = count.get(op_arg) as usize as i32;
             (d - s + 1, d - s + 1)
         }
-        // BUILD_LIST_FROM_ARG: pop iterator, push list, push iterator. Net +1.
-        Instruction::BuildListFromArg => (d + 1, d + 1),
         Instruction::BuildSet { count } => {
             let s = count.get(op_arg) as usize as i32;
             (d - s + 1, d - s + 1)

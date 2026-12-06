@@ -135,16 +135,16 @@ pub(crate) fn recursive_force_cache_safe(callable: PyObjectRef) -> bool {
             let (instruction, op_arg) = arg_state.get(code_unit);
             match instruction {
                 Instruction::LoadName { namei } => {
-                    let idx = namei.get(op_arg) as usize;
-                    if code.names[idx].as_str() != func_name {
+                    let idx = namei.get(op_arg).as_u32() as usize;
+                    if code.names.as_slice()[idx].as_str() != func_name {
                         return false;
                     }
                     saw_self_reference = true;
                 }
                 Instruction::LoadGlobal { namei } => {
-                    let raw = namei.get(op_arg) as usize;
+                    let raw = namei.get(op_arg).as_u32() as usize;
                     let name_idx = raw >> 1;
-                    if code.names[name_idx].as_str() != func_name {
+                    if code.names.as_slice()[name_idx].as_str() != func_name {
                         return false;
                     }
                     saw_self_reference = true;
@@ -8379,7 +8379,7 @@ pub extern "C" fn bh_load_global_fn(
         return PY_NULL;
     }
 
-    let varname = code.names[idx].as_ref();
+    let varname = code.names.as_slice()[idx].as_ref();
     let _ = namespace_ptr;
     // The builtins leg reads the frame again after the globals lookup, and
     // `finditem_str` reaches a user `__getitem__` on a non-dict mapping.  A
@@ -8546,7 +8546,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
     if idx >= code.names.len() {
         return PY_NULL;
     }
-    let varname = code.names[idx].as_ref();
+    let varname = code.names.as_slice()[idx].as_ref();
 
     // CPython/PyPy LOAD_FROM_DICT_OR_GLOBALS uses mapping subscription, not
     // attribute lookup.  Preserve __getitem__/__missing__ and propagate every
@@ -8712,7 +8712,7 @@ pub extern "C" fn bh_load_attr_fn(
     if idx >= code.names.len() {
         return PY_NULL;
     }
-    let name = code.names[idx].as_ref();
+    let name = code.names.as_slice()[idx].as_ref();
     match pyre_interpreter::baseobjspace::getattr_str(obj, name) {
         Ok(attr) => attr,
         Err(mut err) => {
@@ -8752,7 +8752,7 @@ pub extern "C" fn bh_store_attr_fn(
     if idx >= code.names.len() {
         return;
     }
-    let name = code.names[idx].as_ref();
+    let name = code.names.as_slice()[idx].as_ref();
     if let Err(mut err) = pyre_interpreter::baseobjspace::setattr_str(obj, name, value) {
         publish_residual_call_error(err);
     }
@@ -8775,7 +8775,7 @@ pub extern "C" fn bh_delete_attr_fn(obj: PyObjectRef, w_code_ptr: PyObjectRef, n
     if idx >= code.names.len() {
         return;
     }
-    let name = code.names[idx].as_ref();
+    let name = code.names.as_slice()[idx].as_ref();
     if let Err(mut err) = pyre_interpreter::baseobjspace::delattr_str(obj, name) {
         publish_residual_call_error(err);
     }
@@ -8805,7 +8805,7 @@ pub extern "C" fn bh_import_from_fn(
     if idx >= code.names.len() {
         return PY_NULL;
     }
-    let name = code.names[idx].as_ref();
+    let name = code.names.as_slice()[idx].as_ref();
     // `pyopcode.py IMPORT_FROM` / `eval.rs import_from`: a lazy placeholder
     // module is a projection (`_PyEval_LazyImportFrom`), not a getattr.
     let result = if unsafe { pyre_object::is_lazy_import(module) } {
@@ -9049,7 +9049,7 @@ pub extern "C" fn bh_load_method_self_fn(
     if idx >= code.names.len() {
         return pyre_object::PY_NULL;
     }
-    let name = code.names[idx].as_ref();
+    let name = code.names.as_slice()[idx].as_ref();
     pyre_interpreter::eval::compute_load_method_bound(obj, attr, name)
 }
 

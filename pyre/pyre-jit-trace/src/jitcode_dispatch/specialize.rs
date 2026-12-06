@@ -22067,7 +22067,7 @@ fn code_delete_name_indices(
             | pyre_interpreter::Instruction::DeleteGlobal { namei } => namei,
             _ => return None,
         };
-        Some(namei.get(arg) as usize)
+        Some(namei.get(arg).as_usize())
     })
 }
 

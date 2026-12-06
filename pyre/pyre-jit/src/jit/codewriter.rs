@@ -5861,7 +5861,6 @@ struct FnPtrIndices {
     list_append_fn: HelperHandle,
     store_slice_fn: HelperHandle,
     get_iter_fn: HelperHandle,
-    newlist_from_iter_hint_fn: HelperHandle,
     for_iter_next_fn: HelperHandle,
     for_iter_exception_match_fn: HelperHandle,
     call_kw_fn_0: HelperHandle,
@@ -6648,15 +6647,6 @@ fn register_helper_fn_pointers(
         cpu.bytecode_trace_jitted_slow_fn as *const (),
         CallFlavor::MayForce,
     );
-    // `jit_newlist_from_iter_hint` runs `length_hint` then
-    // `w_list_new_with_sizehint`; a user `__length_hint__` may run Python
-    // and force the virtualizable → `CallFlavor::MayForce`.  Appended last
-    // to preserve fn_ptr indices.
-    let newlist_from_iter_hint_fn = bind(
-        assembler,
-        cpu.newlist_from_iter_hint_fn as *const (),
-        CallFlavor::MayForce,
-    );
     // `eval_lazy_import_name` runs `__lazy_import__` / `__import__` and
     // may execute module-level Python → `MayForce`. Appended last so
     // every pre-existing helper index remains stable.
@@ -6734,7 +6724,6 @@ fn register_helper_fn_pointers(
         store_slice_fn,
         unpack_ex_fn,
         get_iter_fn,
-        newlist_from_iter_hint_fn,
         for_iter_next_fn,
         for_iter_exception_match_fn,
         unary_positive_fn,
@@ -8983,11 +8972,6 @@ impl CodeWriter {
                     idx: get_iter_fn_idx,
                     flavor: _get_iter_fn_flavor,
                 },
-            newlist_from_iter_hint_fn:
-                HelperHandle {
-                    idx: newlist_from_iter_hint_fn_idx,
-                    flavor: _newlist_from_iter_hint_fn_flavor,
-                },
             for_iter_next_fn:
                 HelperHandle {
                     idx: for_iter_next_fn_idx,
@@ -9218,7 +9202,6 @@ impl CodeWriter {
                 call_kw_fn_12_idx,
                 call_kw_fn_13_idx,
             ],
-            newlist_from_iter_hint_fn_idx,
         });
 
         // RPython flatten.py: pre-create labels for each block.
@@ -11955,7 +11938,7 @@ impl CodeWriter {
                         // handle_regular_call`). Otherwise keep the
                         // `bh_load_global_fn` residual.
                         Instruction::LoadGlobal { namei } => {
-                            let raw_namei = namei.get(op_arg) as usize as i64;
+                            let raw_namei = namei.get(op_arg).as_u32() as usize as i64;
                             let nameindex = (raw_namei as usize) >> 1;
                             let _ = ssarepr.fresh_var(Kind::Ref, scratch_ref_base).0;
                             // The global lands at the deeper slot; the
@@ -11979,7 +11962,7 @@ impl CodeWriter {
                                 if fully_bound_callee_body(inline_call_targets::LOAD_GLOBAL_VALUE)
                                     .is_some()
                                 {
-                                    let name = code.names.get(nameindex).expect(
+                                    let name = code.names.as_slice().get(nameindex).expect(
                                         "LOAD_GLOBAL co_names index is validated by the compiler",
                                     );
                                     let w_name = unsafe {
@@ -12360,35 +12343,6 @@ impl CodeWriter {
                             let pushed: super::flow::FlowValue = result_value.into();
                             current_state.stack.push(pushed.clone());
                             emit_pushvalue_ref!(current_depth, current_depth, pushed, py_pc);
-                        }
-
-                        // pyopcode.py BUILD_LIST_FROM_ARG: pop iterator, call
-                        // `newlist_from_iter_hint` (`space.length_hint` then
-                        // `space.newlist([], sizehint=...)`), push list, push
-                        // iterator. Same operand-stack shape as BUILD_LIST 0;
-                        // SWAP 2. A user `__length_hint__` may run Python →
-                        // `CallFlavor::MayForce`.
-                        Instruction::BuildListFromArg => {
-                            let _iter_reg = emit_popvalue_ref!(current_depth, py_pc);
-                            let iter_value = pop_ref_or_fresh(&mut current_state, &mut graph);
-                            emit_after_pops_live!(py_pc);
-                            let list_var = residual_call!(
-                                newlist_from_iter_hint_fn_idx,
-                                CallFlavor::MayForce,
-                                vec![],
-                                vec![iter_value.clone()],
-                                vec![],
-                                vec![Kind::Ref],
-                                ResKind::Ref,
-                                py_pc as i64,
-                            );
-                            let list_value = list_var
-                                .map(super::flow::FlowValue::from)
-                                .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                            current_state.stack.push(list_value.clone());
-                            emit_pushvalue_ref!(current_depth, current_depth, list_value, py_pc);
-                            current_state.stack.push(iter_value.clone());
-                            emit_pushvalue_ref!(current_depth, current_depth, iter_value, py_pc);
                         }
 
                         // pyopcode.py BUILD_SLICE:
@@ -13265,13 +13219,13 @@ impl CodeWriter {
                             // and flatten it to `inline_call_ir_r`
                             // (`jtransform.py handle_regular_call`).
                             // Otherwise keep the `bh_load_name_fn` residual.
-                            let name_idx = namei.get(op_arg) as usize;
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
                             let loaded_dst_reg = stack_base + current_depth;
                             let result_fv: super::flow::FlowValue = {
                                 if fully_bound_callee_body(inline_call_targets::LOAD_NAME_VALUE)
                                     .is_some()
                                 {
-                                    let name = code.names.get(name_idx).expect(
+                                    let name = code.names.as_slice().get(name_idx).expect(
                                         "LOAD_NAME co_names index is validated by the compiler",
                                     );
                                     let w_name = unsafe {
@@ -13301,7 +13255,7 @@ impl CodeWriter {
                                     .into()
                                 } else {
                                     let attr_name = super::flow::Constant::string(
-                                        code.names[name_idx].as_str(),
+                                        code.names.as_slice()[name_idx].as_str(),
                                     );
                                     emit_frontend_load_name(
                                         &mut graph,
@@ -13323,9 +13277,10 @@ impl CodeWriter {
                             // `store_name` HLOp.  Flatten inlines
                             // `store_name_value_w` when that body is
                             // fully bound, else `bh_store_name_fn`.
-                            let name_idx = namei.get(op_arg) as usize;
-                            let attr_name =
-                                super::flow::Constant::string(code.names[name_idx].as_str());
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
+                            let attr_name = super::flow::Constant::string(
+                                code.names.as_slice()[name_idx].as_str(),
+                            );
                             let _value_reg = emit_popvalue_ref!(current_depth, py_pc);
                             let stored_value = pop_ref_or_fresh(&mut current_state, &mut graph);
                             emit_after_pops_live!(py_pc);
@@ -13346,9 +13301,10 @@ impl CodeWriter {
                             // that body is fully bound, else
                             // `bh_store_global_fn`. Same void 3-Ref shape
                             // as the StoreName arm.
-                            let name_idx = namei.get(op_arg) as usize;
-                            let attr_name =
-                                super::flow::Constant::string(code.names[name_idx].as_str());
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
+                            let attr_name = super::flow::Constant::string(
+                                code.names.as_slice()[name_idx].as_str(),
+                            );
                             let _value_reg = emit_popvalue_ref!(current_depth, py_pc);
                             let stored_value = pop_ref_or_fresh(&mut current_state, &mut graph);
                             emit_after_pops_live!(py_pc);
@@ -13371,8 +13327,10 @@ impl CodeWriter {
                             // compiles its implicit cleanup to this opcode, so
                             // leaving it unlowered blacks out the whole
                             // enclosing module loop.
-                            let name_idx = namei.get(op_arg) as usize;
-                            let name = super::flow::Constant::string(code.names[name_idx].as_str());
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
+                            let name = super::flow::Constant::string(
+                                code.names.as_slice()[name_idx].as_str(),
+                            );
                             emit_frontend_delete_name(
                                 &mut graph,
                                 &current_block.block(),
@@ -13388,8 +13346,10 @@ impl CodeWriter {
                             // `bh_delete_global_fn(frame, w_name)` residual
                             // call.  Same void 2-Ref, zero-stack-effect shape
                             // as the DeleteName arm.
-                            let name_idx = namei.get(op_arg) as usize;
-                            let name = super::flow::Constant::string(code.names[name_idx].as_str());
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
+                            let name = super::flow::Constant::string(
+                                code.names.as_slice()[name_idx].as_str(),
+                            );
                             emit_frontend_delete_global(
                                 &mut graph,
                                 &current_block.block(),
@@ -13445,7 +13405,7 @@ impl CodeWriter {
                             );
                         }
                         Instruction::StoreAttr { namei } => {
-                            let name_idx = namei.get(op_arg) as usize;
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
                             // rtyper-surrogate operands threaded into the
                             // `bh_store_attr_fn(obj, value, code, name_idx)`
                             // residual, identical to the LoadAttr arm: the
@@ -13490,9 +13450,10 @@ impl CodeWriter {
                             // (`load_method` pushes attr then bound; the CALL
                             // arm pops null_or_self first).
                             let attr = namei.get(op_arg);
-                            let name_idx = attr.name_idx() as usize;
-                            let attr_name =
-                                super::flow::Constant::string(code.names[name_idx].as_str());
+                            let name_idx = attr.name_idx().as_u32() as usize;
+                            let attr_name = super::flow::Constant::string(
+                                code.names.as_slice()[name_idx].as_str(),
+                            );
                             // pyopcode.py LOAD_ATTR jitted arm: getname_w then
                             // space.getattr. getname_w indexes
                             // getcode().co_names_w; pyframe.py getcode is
@@ -14905,7 +14866,7 @@ impl CodeWriter {
 
                         // DeleteAttr: pops 1 (obj). Net: -1.
                         Instruction::DeleteAttr { namei } => {
-                            let name_idx = namei.get(op_arg) as usize;
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
                             // rtyper-surrogate operands threaded into the
                             // `bh_delete_attr_fn(obj, code, name_idx)` residual,
                             // identical to the StoreAttr arm: the jitcode's own
@@ -15199,7 +15160,7 @@ impl CodeWriter {
                             // `import_name_index` / `execute_import_name`
                             // (`pyopcode.rs`): bit0 explicit lazy, bit1
                             // forced eager.
-                            let packed = namei.get(op_arg);
+                            let packed = namei.get(op_arg).as_u32();
                             let name_idx = pyre_interpreter::import_name_index(packed);
                             let import_flags = packed & 3;
                             let _ = emit_popvalue_ref!(current_depth, py_pc);
@@ -15208,10 +15169,10 @@ impl CodeWriter {
                             let level_value = pop_ref_or_fresh(&mut current_state, &mut graph);
                             emit_after_pops_live!(py_pc);
 
-                            let name = code
-                                .names
-                                .get(name_idx)
-                                .expect("IMPORT_NAME co_names index is validated by the compiler");
+                            let name =
+                                code.names.as_slice().get(name_idx).expect(
+                                    "IMPORT_NAME co_names index is validated by the compiler",
+                                );
                             // PyPy pyopcode.py `IMPORT_NAME`'s `getname_w` uses the exact interned
                             // object in this PyCode's `co_names_w` table.
                             let w_name = unsafe {
@@ -15333,7 +15294,7 @@ impl CodeWriter {
                             // `co_names` index the helper resolves the attribute
                             // name with.  `bh_import_from_fn` runs the import
                             // through the TLS execution context (MayForce).
-                            let name_idx = namei.get(op_arg) as usize;
+                            let name_idx = namei.get(op_arg).as_u32() as usize;
                             let code_const: super::flow::FlowValue = super::flow::Constant::new(
                                 super::flow::ConstantValue::Signed(roots.get(code_slot) as i64),
                                 Some(Kind::Ref),
@@ -15496,8 +15457,9 @@ impl CodeWriter {
                                     vec![cls_value, self_value],
                                     py_pc as i64,
                                 );
-                                let attr_name =
-                                    super::flow::Constant::string(code.names[name_idx].as_str());
+                                let attr_name = super::flow::Constant::string(
+                                    code.names.as_slice()[name_idx].as_str(),
+                                );
                                 emit_frontend_getattr(
                                     &mut graph,
                                     &current_block.block(),
@@ -15833,7 +15795,7 @@ impl CodeWriter {
                         // like bh_load_global_fn), else NameError.  `namei` is a
                         // direct co_names index.
                         Instruction::LoadFromDictOrGlobals { i } => {
-                            let name_idx = i.get(op_arg) as usize;
+                            let name_idx = i.get(op_arg).as_u32() as usize;
                             let _dict_reg = emit_popvalue_ref!(current_depth, py_pc);
                             let dict_value = pop_ref_or_fresh(&mut current_state, &mut graph);
                             emit_after_pops_live!(py_pc);

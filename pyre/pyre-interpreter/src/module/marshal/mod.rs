@@ -301,7 +301,7 @@ unsafe fn write_code(
     // A wrapped constant may have allocated and moved `w_code`; recover the
     // backing payload from the forwarded wrapper before touching later fields.
     let code = unsafe { &*(crate::pycode::w_code_get_ptr(code_root.get())) };
-    write_name_tuple(out, &code.names, version)?;
+    write_name_tuple(out, code.names.as_slice(), version)?;
 
     let cell_only_names: Vec<&str> = code
         .cellvars

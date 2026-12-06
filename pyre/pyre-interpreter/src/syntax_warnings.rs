@@ -775,11 +775,6 @@ pub fn compile_with_codegen_warnings_and_module(
     opts: CompileOpts,
     module: PyObjectRef,
 ) -> Result<CodeObject, SourceCompileError> {
-    // pyopcode.py BUILD_LIST_FROM_ARG: ast.ListComp.build_container_and_load_iter.
-    let opts = CompileOpts {
-        build_list_from_arg: true,
-        ..opts
-    };
     crate::module::thread::ensure_runtime_thread();
     let _module_roots = pyre_object::gc_roots::push_roots();
     let module_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -801,12 +796,12 @@ pub fn compile_with_codegen_warnings_and_module(
     // The compiler's `source_path` is a `String`. A lone surrogate stays on
     // the warning; the code object is renamed afterwards.
     let source_path = filename.to_string_lossy();
-    let mut handler = |location: crate::compile::SourceLocation, message: String| {
+    let mut handler = |location: rustpython_compiler_core::SourceLocationRange, message: String| {
         warn_codegen_syntax(
             &source,
             filename,
-            location.line.get(),
-            location.character_offset.get(),
+            location.line.max(0) as usize,
+            (location.col + 1).max(0) as usize,
             &message,
             pyre_object::gc_roots::shadow_stack_get(module_slot),
         )
@@ -815,7 +810,7 @@ pub fn compile_with_codegen_warnings_and_module(
             // This marker is intercepted below; the warning exception itself
             // is never flattened into this codegen error.
             crate::compile::codegen::error::CodegenError {
-                location: Some(location),
+                location: None,
                 end_location: None,
                 error: crate::compile::codegen::error::CodegenErrorType::SyntaxError(String::new()),
                 source_path: source_path.as_ref().to_owned(),
@@ -890,29 +885,24 @@ pub fn compile_ast_with_codegen_warnings_and_module(
     opts: CompileOpts,
     compile_module: PyObjectRef,
 ) -> Result<CodeObject, SourceCompileError> {
-    // pyopcode.py BUILD_LIST_FROM_ARG: ast.ListComp.build_container_and_load_iter.
-    let opts = CompileOpts {
-        build_list_from_arg: true,
-        ..opts
-    };
     crate::module::thread::ensure_runtime_thread();
     let _module_roots = pyre_object::gc_roots::push_roots();
     let module_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(compile_module);
     let escalated = core::cell::Cell::new(None);
-    let mut handler = |location: crate::compile::SourceLocation, message: String| {
+    let mut handler = |location: rustpython_compiler_core::SourceLocationRange, message: String| {
         warn_codegen_syntax(
             source,
             filename,
-            location.line.get(),
-            location.character_offset.get(),
+            location.line.max(0) as usize,
+            (location.col + 1).max(0) as usize,
             &message,
             pyre_object::gc_roots::shadow_stack_get(module_slot),
         )
         .map_err(|error| {
             escalated.set(Some(error));
             crate::compile::codegen::error::CodegenError {
-                location: Some(location),
+                location: None,
                 end_location: None,
                 error: crate::compile::codegen::error::CodegenErrorType::SyntaxError(String::new()),
                 source_path: filename.to_string_lossy().into_owned(),

@@ -125,7 +125,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
- "synstructure",
+ "synstructure 0.13.2",
 ]
 
 [[package]]
@@ -437,9 +437,9 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chacha20"
@@ -1417,9 +1417,9 @@ dependencies = [
 
 [[package]]
 name = "icu_casemap"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "070f98b5b82798fcb93654bf96ed9f40064fc44c86f51a09ea711092cd5cc5be"
+checksum = "1a6f143e9349267b80ae071a6ec25d4797c45756d8b2671a8b24b7b25b81ab94"
 dependencies = [
  "icu_casemap_data",
  "icu_collections",
@@ -1433,15 +1433,15 @@ dependencies = [
 
 [[package]]
 name = "icu_casemap_data"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "846b0857ca091204be3c874bc93daaf89d4777e8d2d20b0d3ffe8f671d98014b"
+checksum = "71a5c321208537711696af55bc2ab5dad939e4f6e0aef92dd6a2555deceedf3a"
 
 [[package]]
 name = "icu_collections"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2984d1cd16c883d7935b9e07e44071dca8d917fd52ecc02c04d5fa0b5a3f191c"
+checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
 dependencies = [
  "displaydoc",
  "potential_utf",
@@ -1454,24 +1454,24 @@ dependencies = [
 
 [[package]]
 name = "icu_locale"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5a396343c7208121dc86e35623d3dfe19814a7613cfd14964994cdc9c9a2e26"
+checksum = "fe8fa57bcddc15cb921582ee5259c5b77da39f946f188ca5213fad24d9241236"
 dependencies = [
  "icu_collections",
  "icu_locale_core",
  "icu_locale_data",
+ "icu_locale_fallback",
  "icu_provider",
- "potential_utf",
  "tinystr",
  "zerovec",
 ]
 
 [[package]]
 name = "icu_locale_core"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92219b62b3e2b4d88ac5119f8904c10f8f61bf7e95b640d25ba3075e6cac2c29"
+checksum = "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0"
 dependencies = [
  "displaydoc",
  "litemap",
@@ -1483,15 +1483,35 @@ dependencies = [
 
 [[package]]
 name = "icu_locale_data"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5fdcc9ac77c6d74ff5cf6e65ef3181d6af32003b16fce3a77fb451d2f695993"
+checksum = "a64014dac577a11d8d2cee48517c73c1984bd72ab11031e934269bd3cefb2ad9"
+
+[[package]]
+name = "icu_locale_fallback"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "406e9ae5b95d8aa37db6293405931b766a6172d1848daee22d70eb44aa78a43c"
+dependencies = [
+ "icu_locale_core",
+ "icu_locale_fallback_data",
+ "icu_provider",
+ "potential_utf",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_locale_fallback_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3632ebbd0c5c3637ba1a40bdf8288f2cb9d2268e73441a69d5fc73d7cfbaa87c"
 
 [[package]]
 name = "icu_normalizer"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c56e5ee99d6e3d33bd91c5d85458b6005a22140021cc324cea84dd0e72cff3b4"
+checksum = "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599"
 dependencies = [
  "icu_collections",
  "icu_normalizer_data",
@@ -1506,16 +1526,17 @@ dependencies = [
 
 [[package]]
 name = "icu_normalizer_data"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da3be0ae77ea334f4da67c12f149704f19f81d1adf7c51cf482943e84a2bad38"
+checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
 
 [[package]]
 name = "icu_properties"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bee3b67d0ea5c2cca5003417989af8996f8604e34fb9ddf96208a033901e70de"
+checksum = "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f"
 dependencies = [
+ "displaydoc",
  "icu_collections",
  "icu_locale_core",
  "icu_properties_data",
@@ -1526,15 +1547,15 @@ dependencies = [
 
 [[package]]
 name = "icu_properties_data"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e2bbb201e0c04f7b4b3e14382af113e17ba4f63e2c9d2ee626b720cbce54a14"
+checksum = "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf"
 
 [[package]]
 name = "icu_provider"
-version = "2.2.0"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "139c4cf31c8b5f33d7e199446eff9c1e02decfc2f0eec2c8d71f65befa45b421"
+checksum = "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514"
 dependencies = [
  "displaydoc",
  "icu_locale_core",
@@ -1883,12 +1904,12 @@ dependencies = [
 
 [[package]]
 name = "mac_address"
-version = "1.1.8"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0aeb26bf5e836cc1c341c8106051b573f1766dfa05aa87f0b98be5e51b02303"
+checksum = "dc044e573034e3d1f65e0fcee4467a6dc5720951cdb7ac2d16a32301ca9b4a29"
 dependencies = [
- "nix 0.29.0",
- "winapi",
+ "nix 0.32.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2198,9 +2219,9 @@ dependencies = [
 
 [[package]]
 name = "malachite-base"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5399d024a5e8fd066c158d208a02fb2dabb737c401ab03954f27d170fd49ffc"
+checksum = "1670019dae28ce187d8063adaa119a255dd4ebccd65687d8a331293190e3969f"
 dependencies = [
  "hashbrown 0.16.1",
  "itertools 0.14.0",
@@ -2210,9 +2231,9 @@ dependencies = [
 
 [[package]]
 name = "malachite-bigint"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ba82fa23fb2f63fcebd9ca012d885d41d4e95c9f14904df6cdcad9232646b2a"
+checksum = "bb1088b157465cf5c93ee088c60c72825307d62a60e78b2263aa45d84f5cbe5e"
 dependencies = [
  "malachite-base",
  "malachite-nz",
@@ -2223,9 +2244,9 @@ dependencies = [
 
 [[package]]
 name = "malachite-nz"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ac55a9e8426447c374668b93c35b7b6ab43a21dc7ba97ad0e852be2305a5900"
+checksum = "3b9522dacf7850e1cf1ca325ee57fe5e29d35f4929365acf233af363f65cf8c5"
 dependencies = [
  "bytemuck",
  "itertools 0.14.0",
@@ -2236,9 +2257,9 @@ dependencies = [
 
 [[package]]
 name = "malachite-q"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "070267491ad6c23e504a71368542a2376d62f6622286be47870d7dcd56f24fce"
+checksum = "de7de68ae8b4af62f27f01df2d315a7eca27ad83fe7b57d062441b0a4417f48e"
 dependencies = [
  "itertools 0.14.0",
  "libm",
@@ -2348,19 +2369,6 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
-dependencies = [
- "bitflags 2.13.0",
- "cfg-if",
- "cfg_aliases",
- "libc",
- "memoffset",
-]
-
-[[package]]
-name = "nix"
 version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
@@ -2376,6 +2384,18 @@ name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.0",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.0",
  "cfg-if",
@@ -3378,7 +3398,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2"
 version = "0.0.22"
-source = "git+https://github.com/RustPython/ruff.git?rev=9f3e734cddfe628b89bb388b3e742a576a25932e#9f3e734cddfe628b89bb388b3e742a576a25932e"
+source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
 dependencies = [
  "phf 0.14.0",
  "ruff_unicode_names2_generator",
@@ -3387,7 +3407,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2_generator"
 version = "0.0.22"
-source = "git+https://github.com/RustPython/ruff.git?rev=9f3e734cddfe628b89bb388b3e742a576a25932e#9f3e734cddfe628b89bb388b3e742a576a25932e"
+source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
 dependencies = [
  "phf_codegen 0.14.0",
  "rand 0.10.3",
@@ -3473,9 +3493,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.14"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0527518605e68109d875e248ea259b6758801cf165e4b2c2733ae3b51f12535a"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -3486,7 +3506,7 @@ dependencies = [
 [[package]]
 name = "rustpython-codegen"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "bitflags 2.13.0",
  "indexmap",
@@ -3495,6 +3515,7 @@ dependencies = [
  "malachite-bigint",
  "memchr",
  "num-complex",
+ "num-integer",
  "num-traits",
  "rapidhash",
  "rustpython-compiler-core",
@@ -3509,7 +3530,7 @@ dependencies = [
 [[package]]
 name = "rustpython-common"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "ascii",
  "bitflags 2.13.0",
@@ -3548,7 +3569,7 @@ dependencies = [
 [[package]]
 name = "rustpython-compiler"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "rustpython-codegen",
  "rustpython-compiler-core",
@@ -3556,13 +3577,14 @@ dependencies = [
  "rustpython-ruff_python_parser",
  "rustpython-ruff_source_file",
  "rustpython-ruff_text_size",
+ "rustpython-unicode",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "rustpython-compiler-core"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "bitflags 2.13.0",
  "bitflagset",
@@ -3578,7 +3600,7 @@ dependencies = [
 [[package]]
 name = "rustpython-host_env"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "bitflags 2.13.0",
  "bitflagset",
@@ -3593,9 +3615,8 @@ dependencies = [
  "libloading",
  "mac_address",
  "mach2 0.7.0",
- "memchr",
  "memmap2",
- "nix 0.31.3",
+ "nix 0.32.0",
  "num-traits",
  "num_cpus",
  "object 0.40.0",
@@ -3608,7 +3629,7 @@ dependencies = [
  "rustls-pemfile",
  "rustls-webpki",
  "rustpython-wtf8",
- "rustyline 18.0.1",
+ "rustyline 19.0.0",
  "schannel",
  "sha2 0.11.0",
  "socket2",
@@ -3623,11 +3644,14 @@ dependencies = [
 [[package]]
 name = "rustpython-literal"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "hexf-parse",
  "is-macro",
  "lexical-parse-float",
+ "malachite-base",
+ "malachite-bigint",
+ "malachite-q",
  "num-traits",
  "rustpython-unicode",
  "rustpython-wtf8",
@@ -3636,7 +3660,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_ast"
 version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=9f3e734cddfe628b89bb388b3e742a576a25932e#9f3e734cddfe628b89bb388b3e742a576a25932e"
+source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
 dependencies = [
  "aho-corasick",
  "arrayvec",
@@ -3657,7 +3681,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_parser"
 version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=9f3e734cddfe628b89bb388b3e742a576a25932e#9f3e734cddfe628b89bb388b3e742a576a25932e"
+source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
 dependencies = [
  "bitflags 2.13.0",
  "bstr",
@@ -3681,7 +3705,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_trivia"
 version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=9f3e734cddfe628b89bb388b3e742a576a25932e#9f3e734cddfe628b89bb388b3e742a576a25932e"
+source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
 dependencies = [
  "itertools 0.15.0",
  "memchr",
@@ -3695,7 +3719,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_source_file"
 version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=9f3e734cddfe628b89bb388b3e742a576a25932e#9f3e734cddfe628b89bb388b3e742a576a25932e"
+source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
 dependencies = [
  "memchr",
  "rustpython-ruff_text_size",
@@ -3704,7 +3728,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_text_size"
 version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=9f3e734cddfe628b89bb388b3e742a576a25932e#9f3e734cddfe628b89bb388b3e742a576a25932e"
+source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
 dependencies = [
  "get-size2",
 ]
@@ -3712,7 +3736,7 @@ dependencies = [
 [[package]]
 name = "rustpython-sre_engine"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "bitflags 2.13.0",
  "num_enum",
@@ -3724,7 +3748,7 @@ dependencies = [
 [[package]]
 name = "rustpython-unicode"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "icu_casemap",
  "icu_locale",
@@ -3739,7 +3763,7 @@ dependencies = [
 [[package]]
 name = "rustpython-wtf8"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=2229927c33b0c02e1a7ff9e276f333e94871b347#2229927c33b0c02e1a7ff9e276f333e94871b347"
+source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
 dependencies = [
  "ascii",
  "bstr",
@@ -3777,13 +3801,12 @@ dependencies = [
 
 [[package]]
 name = "rustyline"
-version = "18.0.1"
+version = "19.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53f6a737db68eb1a8ccff86b584b2fc13eca6a7bb6f78ebc7c529547e3ab9684"
+checksum = "56e1d6bd81c2d5feafd2419138df9183c45a10a492c4e873b8b0acb8eb2b549e"
 dependencies = [
  "bitflags 2.13.0",
  "buffer-redux",
- "cfg-if",
  "clipboard-win",
  "home",
  "libc",
@@ -4160,6 +4183,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "synstructure"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "system-configuration"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4324,9 +4358,9 @@ dependencies = [
 
 [[package]]
 name = "tinystr"
-version = "0.8.3"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8323304221c2a851516f22236c5722a72eaa19749016521d6dff0824447d96d"
+checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
  "serde_core",
@@ -5295,9 +5329,9 @@ checksum = "d1890f4022759daae28ed4fe62859b1236caebfc61ede2f63ed4e695f3f6d936"
 
 [[package]]
 name = "writeable"
-version = "0.6.3"
+version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
+checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x509-parser"
@@ -5347,9 +5381,9 @@ dependencies = [
 
 [[package]]
 name = "yoke"
-version = "0.8.3"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "709fe23a0424b6a435d82152b1bd3fdfb0833487d5fa90d05d42762a9891fef5"
+checksum = "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3"
 dependencies = [
  "stable_deref_trait",
  "yoke-derive",
@@ -5358,14 +5392,14 @@ dependencies = [
 
 [[package]]
 name = "yoke-derive"
-version = "0.8.2"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e"
+checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
- "synstructure",
+ "syn 3.0.9",
+ "synstructure 0.14.0",
 ]
 
 [[package]]
@@ -5406,7 +5440,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
- "synstructure",
+ "synstructure 0.13.2",
 ]
 
 [[package]]
@@ -5417,9 +5451,9 @@ checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 
 [[package]]
 name = "zerotrie"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f9152d31db0792fa83f70fb2f83148effb5c1f5b8c7686c3459e361d9bc20bf"
+checksum = "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f"
 dependencies = [
  "displaydoc",
  "yoke",
@@ -5429,9 +5463,9 @@ dependencies = [
 
 [[package]]
 name = "zerovec"
-version = "0.11.6"
+version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90f911cbc359ab6af17377d242225f4d75119aec87ea711a880987b18cd7b239"
+checksum = "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40"
 dependencies = [
  "serde",
  "yoke",
@@ -5441,13 +5475,13 @@ dependencies = [
 
 [[package]]
 name = "zerovec-derive"
-version = "0.11.3"
+version = "0.11.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "625dc425cab0dca6dc3c3319506e6593dcb08a9f387ea3b284dbd52a92c40555"
+checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 3.0.9",
 ]
 
 [[package]]

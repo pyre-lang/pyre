@@ -5,10 +5,10 @@
 # exact `range`; that test has to be a guard in the trace, or a later
 # non-range receiver is read through the range layout.
 #
-# build_list_from_arg_range_then_other_iterables:
+# listcomp_range_then_other_iterables:
 # the suite does not run one hot list comprehension over a `range` thousands of times and
 # then feed the same code object a list, a tuple, a user iterator, a dict, a generator,
-# and other ranges. a single-generator comprehension compiles to BUILD_LIST_FROM_ARG,
+# and other ranges. a single-generator comprehension compiles to BUILD_LIST 0 + LIST_APPEND,
 # which sizes the list from the iterator's length hint. The hint differs per receiver kind
 # (exact, absent, raising), and one traced code object has to stay correct across all of
 
@@ -41,7 +41,7 @@ while k < n:
     k += 1
 assert s == 86700, s
 
-def build_list_from_arg_range_then_other_iterables():
+def listcomp_range_then_other_iterables():
     def g(x):
         return [i for i in x]
 
@@ -87,5 +87,5 @@ def build_list_from_arg_range_then_other_iterables():
         s += len(g(objs[k])) + sum(g(objs[k]))
         k += 1
     assert s == 88200, s
-build_list_from_arg_range_then_other_iterables()
+listcomp_range_then_other_iterables()
 print("OK")

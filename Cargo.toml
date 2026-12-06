@@ -140,17 +140,20 @@ pyre-jit-trace = { version = "0.0.2", path = "pyre/pyre-jit-trace", default-feat
 # pinned Unicode 17 database (#9824).
 # Then RustPython/RustPython 2229927c3 (main): ruff rustpython-0.17.5
 # 9f3e734cd, which reports `from ... lazy import` at the `lazy` token (#9840).
+# Then RustPython/RustPython 78ad8cbbf (main): ruff rustpython-0.17.5
+# bd0bb627b; #10190 removes the RustPython-only BUILD_LIST_FROM_ARG opcode, so
+# a list comprehension compiles to BUILD_LIST 0 + LIST_APPEND.
 #
-rustpython-common = { git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347", features = ["binascii", "bz2", "cjk-codecs", "inet", "json", "lzma", "zlib"] }
-rustpython-literal = { git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347" }
-rustpython-compiler = { git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347" }
-rustpython-compiler-core = { git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347" }
-ruff-text-size = { package = "rustpython-ruff_text_size", git = "https://github.com/RustPython/ruff.git", rev = "9f3e734cddfe628b89bb388b3e742a576a25932e" }
+rustpython-common = { git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0", features = ["binascii", "bz2", "cjk-codecs", "inet", "json", "lzma", "zlib"] }
+rustpython-literal = { git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0" }
+rustpython-compiler = { git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0" }
+rustpython-compiler-core = { git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0" }
+ruff-text-size = { package = "rustpython-ruff_text_size", git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
 num-complex = "0.4"
-rustpython-host_env = { git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347" }
-rustpython-wtf8 = { git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347" }
-rustpython-unicode = { git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347" }
-sre-engine = { package = "rustpython-sre_engine", git = "https://github.com/RustPython/RustPython.git", rev = "2229927c33b0c02e1a7ff9e276f333e94871b347" }
+rustpython-host_env = { git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0" }
+rustpython-wtf8 = { git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0" }
+rustpython-unicode = { git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0" }
+sre-engine = { package = "rustpython-sre_engine", git = "https://github.com/RustPython/RustPython.git", rev = "78ad8cbbfbf13056612df034cef0727476a35ea0" }
 
 # majit JIT framework
 # Defaults off although that manifest declares none: backend selection there is
@@ -174,7 +177,7 @@ majit-charon-reader = { version = "0.0.2", path = "majit/majit-charon-reader" }
 
 # shared dependencies
 parking_lot = "0.12"
-malachite-bigint = "0.14"
+malachite-bigint = "0.15"
 num-traits = "0.2"
 num-integer = "0.1"
 bit-set = "0.10"

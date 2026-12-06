@@ -335,6 +335,7 @@ pub fn compile_object(
 /// is true for plain `PyCF_ONLY_AST` and false for `PyCF_OPTIMIZED_AST`.
 fn preprocess_module(
     module: &mut ast::Mod,
+    source_file: &SourceFile,
     mode: crate::compile::Mode,
     opts: crate::compile::CompileOpts,
     syntax_check_only: bool,
@@ -348,6 +349,7 @@ fn preprocess_module(
     {
         rustpython_compiler::codegen::preprocess::preprocess_statements(
             &mut module.body,
+            source_file,
             opts.optimize,
             future_annotations,
             syntax_check_only,
@@ -355,6 +357,7 @@ fn preprocess_module(
     } else {
         rustpython_compiler::codegen::preprocess::preprocess_mod(
             module,
+            source_file,
             opts.optimize,
             future_annotations,
             syntax_check_only,
@@ -364,6 +367,7 @@ fn preprocess_module(
 
 fn preprocess_module_with_locations(
     module: &mut ast::Mod,
+    source_file: &SourceFile,
     mode: crate::compile::Mode,
     opts: crate::compile::CompileOpts,
     syntax_check_only: bool,
@@ -378,6 +382,7 @@ fn preprocess_module_with_locations(
     {
         rustpython_compiler::codegen::preprocess::preprocess_statements_with_locations(
             &mut module.body,
+            source_file,
             opts.optimize,
             future_annotations,
             syntax_check_only,
@@ -386,6 +391,7 @@ fn preprocess_module_with_locations(
     } else {
         rustpython_compiler::codegen::preprocess::preprocess_mod_with_locations(
             module,
+            source_file,
             opts.optimize,
             future_annotations,
             syntax_check_only,
@@ -433,8 +439,16 @@ pub fn preprocess_object_to_object(
     })?;
     crate::astcompiler::validate::validate_ast(&module)?;
     let mut locations = converter.take_locations().unwrap_or_default();
-    preprocess_module_with_locations(&mut module, mode, opts, syntax_check_only, &mut locations)
-        .map_err(ast_location_error)?;
+    let synthetic_file = SourceFileBuilder::new("<unknown>", synthetic.clone()).finish();
+    preprocess_module_with_locations(
+        &mut module,
+        &synthetic_file,
+        mode,
+        opts,
+        syntax_check_only,
+        &mut locations,
+    )
+    .map_err(ast_location_error)?;
     let source = if source.is_empty() {
         &synthetic
     } else {
@@ -2723,7 +2737,7 @@ pub fn parse_to_object_with_opts(
             return Err(error);
         }
     }
-    preprocess_module(&mut module, mode, opts, syntax_check_only);
+    preprocess_module(&mut module, &source_file, mode, opts, syntax_check_only);
 
     let ast_module = crate::importing::importhook(
         rustpython_wtf8::Wtf8::new("_ast"),

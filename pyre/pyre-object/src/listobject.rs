@@ -5789,12 +5789,6 @@ pub unsafe fn w_list_len(obj: PyObjectRef) -> usize {
 /// the only allocation state is `len(l.items)` (`rlist.py`).
 ///
 /// Empty / Range have no backing (`ob_item == NULL`) and answer 0.
-///
-/// [3.15-spec] divergence kept (#2634): a list comprehension's backing is
-/// `BUILD_LIST_FROM_ARG`'s `newlist_hint` preallocation, taken as-is by
-/// `EmptyListStrategy.switch_to_correct_strategy` ↔ 3.15 starts the list at
-/// allocation 0 and grows it by `list_resize` on each `LIST_APPEND`
-/// (`[x for x in range(100)]`: 100 here, 108 there).
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
 pub unsafe fn w_list_allocated(obj: PyObjectRef) -> isize {
