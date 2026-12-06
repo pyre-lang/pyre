@@ -376,11 +376,7 @@ impl GraphBodyProvider {
         struct_fields: &crate::front::semantic::StructFieldRegistry,
     ) -> (
         Vec<crate::translator::rtyper::cutover::ResidualStubSpec>,
-        Vec<(
-            Vec<String>,
-            crate::flowspace::argument::Signature,
-            crate::model::ValueType,
-        )>,
+        Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal>,
     ) {
         self.tables.with_static_addrs(|static_addrs| {
             let mut stubs = mir::collect_unsafe_fn_stubs_from_llbc(

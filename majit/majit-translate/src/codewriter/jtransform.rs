@@ -49728,7 +49728,7 @@ mod tests {
             kind: OpKind::IndirectCall {
                 funcptr,
                 args,
-                graphs: Some(family),
+                graphs: Some(family.into()),
                 family_key: Some(crate::model::IndirectFamilyKey::dyn_trait(
                     "MapByName",
                     "call",

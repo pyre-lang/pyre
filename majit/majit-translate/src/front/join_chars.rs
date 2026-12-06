@@ -63,6 +63,15 @@ pub(crate) const LL_CHARPSIZE2STR: &str = "ll_charpsize2str";
 /// dest-list site.
 pub(crate) const LL_CHARPSIZE2UINTLIST: &str = "ll_charpsize2uintlist";
 
+/// Append CCHARP items onto an existing list of unsigned (`Vec<u8>`).
+///
+/// `rlist.py` `ll_extend_with_str` / `ll_extend_with_str_slice_startonly`:
+/// `_ll_resize_ge(len1+len2)` then `ll_setitem_fast` of each source char.
+/// The mint uses `vec::Vec::push` for `ll_setitem_fast` the same way
+/// [`build_ll_charpsize2uintlist_graph`] does; push grows the dest
+/// (`_ll_resize_ge`). The per-index load is `RawLoad` of CCHARP.
+pub(crate) const LL_EXTEND_WITH_CHARP: &str = "ll_extend_with_charp";
+
 /// Mint and register the look-inside `ll_join_chars` helper.
 pub(crate) fn register_ll_join_chars_helper(cc: &mut CallControl) {
     let path = CallPath::from_segments([LL_JOIN_CHARS]);
@@ -108,6 +117,16 @@ pub(crate) fn register_ll_charpsize2uintlist_helper(cc: &mut CallControl) {
     let mut graph = build_ll_charpsize2uintlist_graph().with_return_type("ref");
     graph.return_is_str = false;
     graph.return_container_root = Some("Vec<u8>".to_string());
+    cc.register_function_graph(path, graph);
+}
+
+/// Mint and register the look-inside [`LL_EXTEND_WITH_CHARP`] helper.
+pub(crate) fn register_ll_extend_with_charp_helper(cc: &mut CallControl) {
+    let path = CallPath::from_segments([LL_EXTEND_WITH_CHARP]);
+    if cc.has_function_graph(&path) {
+        return;
+    }
+    let graph = build_ll_extend_with_charp_graph();
     cc.register_function_graph(path, graph);
 }
 
@@ -675,6 +694,140 @@ pub(crate) fn build_ll_charpsize2uintlist_graph() -> FunctionGraph {
     graph
 }
 
+/// `rlist.py` `ll_extend_with_str_slice_startonly`: grow `lst` then
+/// `ll_setitem_fast` of `size` raw chars from `cp`. `vec::Vec::push`
+/// is the `ll_setitem_fast` mint [`build_ll_charpsize2uintlist_graph`]
+/// already uses; push grows the dest (`_ll_resize_ge`).
+pub(crate) fn build_ll_extend_with_charp_graph() -> FunctionGraph {
+    let mut graph = FunctionGraph::new(LL_EXTEND_WITH_CHARP);
+    let start = graph.startblock;
+
+    let lst = graph.alloc_value_var();
+    graph.push_inputarg_var(start, lst.clone());
+    graph.push_op_with_result_var(
+        start,
+        OpKind::Input {
+            name: "lst".to_string(),
+            ty: ValueType::Ref(None),
+            class_root: None,
+            param: None,
+        },
+        lst.clone(),
+    );
+
+    let cp = graph.alloc_value_var();
+    graph.push_inputarg_var(start, cp.clone());
+    graph.push_op_with_result_var(
+        start,
+        OpKind::Input {
+            name: "cp".to_string(),
+            ty: ValueType::Int,
+            class_root: Some("CCHARP".to_string()),
+            param: None,
+        },
+        cp.clone(),
+    );
+    stamp_input_as_ccharp(&cp);
+
+    let n = graph.alloc_value_var();
+    graph.push_inputarg_var(start, n.clone());
+    graph.push_op_with_result_var(
+        start,
+        OpKind::Input {
+            name: "size".to_string(),
+            ty: ValueType::Int,
+            class_root: None,
+            param: None,
+        },
+        n.clone(),
+    );
+
+    let i = graph.alloc_value_var();
+    graph.block_mut(start).operations.push(SpaceOperation {
+        result: Some(i.clone()),
+        kind: OpKind::ConstInt(0),
+    });
+
+    let (loop_bb, loop_args) = graph.create_block_with_arg_vars(4);
+    let (body_bb, body_args) = graph.create_block_with_arg_vars(4);
+    let (done_bb, _) = graph.create_block_with_arg_vars(0);
+
+    graph.set_goto(start, loop_bb, vec![lst, cp, n, i]);
+
+    let lst_loop = loop_args[0].clone();
+    let cp_loop = loop_args[1].clone();
+    let n_loop = loop_args[2].clone();
+    let i_loop = loop_args[3].clone();
+    let lt = graph.alloc_value_var();
+    graph.block_mut(loop_bb).operations.push(SpaceOperation {
+        result: Some(lt.clone()),
+        kind: OpKind::BinOp {
+            op: "lt".to_string(),
+            lhs: i_loop.clone(),
+            rhs: n_loop.clone(),
+            result_ty: ValueType::Int,
+        },
+    });
+    graph.set_branch(
+        loop_bb,
+        lt,
+        body_bb,
+        vec![
+            lst_loop.clone(),
+            cp_loop.clone(),
+            n_loop.clone(),
+            i_loop.clone(),
+        ],
+        done_bb,
+        vec![],
+    );
+
+    let lst_body = body_args[0].clone();
+    let cp_body = body_args[1].clone();
+    let n_body = body_args[2].clone();
+    let i_body = body_args[3].clone();
+    let byte = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(byte.clone()),
+        kind: OpKind::RawLoad {
+            base: cp_body.clone(),
+            offset: i_body.clone(),
+            item_ty: ValueType::Unsigned,
+            itemsize: 1,
+            is_item_signed: false,
+        },
+    });
+    let void = graph.alloc_value_var();
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(void),
+        kind: OpKind::Call {
+            target: CallTarget::function_path(["vec", "Vec", "push"]),
+            args: crate::model::call_args(vec![lst_body.clone(), byte]),
+            result_ty: ValueType::Void,
+        },
+    });
+    let one = graph.alloc_value_var();
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(one.clone()),
+        kind: OpKind::ConstInt(1),
+    });
+    let i_next = graph.alloc_value_var();
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(i_next.clone()),
+        kind: OpKind::BinOp {
+            op: "add".to_string(),
+            lhs: i_body,
+            rhs: one,
+            result_ty: ValueType::Int,
+        },
+    });
+    graph.set_goto(body_bb, loop_bb, vec![lst_body, cp_body, n_body, i_next]);
+
+    graph.set_return(done_bb, None);
+
+    graph
+}
+
 fn stamp_result_as_rstr_str(var: &Variable) {
     use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
     FunctionGraph::set_concretetype_of_inline(var, crate::model::ConcreteType::GcRef);
@@ -907,6 +1060,105 @@ mod tests {
         assert!(!g.return_is_str);
         assert_eq!(g.return_type.as_deref(), Some("ref"));
         assert_eq!(g.return_container_root.as_deref(), Some("Vec<u8>"));
+        match cp_input(&g) {
+            Some(OpKind::Input {
+                class_root: Some(root),
+                ..
+            }) if root == "CCHARP" => {}
+            other => panic!("registered helper cp Input class_root is CCHARP, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extend_with_charp_helper_appends_window_bytes_onto_a_uint_list() {
+        let g = build_ll_extend_with_charp_graph();
+        match cp_input(&g) {
+            Some(OpKind::Input {
+                ty: ValueType::Int,
+                class_root: Some(root),
+                ..
+            }) if root == "CCHARP" => {}
+            other => panic!("cp Input is Int + class_root CCHARP, got {other:?}"),
+        }
+        assert!(
+            g.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Input {
+                            name,
+                            ty: ValueType::Ref(_),
+                            ..
+                        } if name == "lst"
+                    )
+                })
+            }),
+            "dest list is the lst Input"
+        );
+        assert!(
+            g.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::RawLoad {
+                            itemsize: 1,
+                            item_ty: ValueType::Unsigned,
+                            ..
+                        }
+                    )
+                })
+            }),
+            "window byte is RawLoad of CHAR"
+        );
+        assert!(
+            !g.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            target: CallTarget::FunctionPath { segments, .. },
+                            ..
+                        } if is_vec_ctor_path(segments)
+                    )
+                })
+            }),
+            "extend does not allocate a fresh list (`rlist.py` ll_extend_with_str)"
+        );
+        assert!(
+            g.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            target: CallTarget::FunctionPath { segments, .. },
+                            ..
+                        } if is_vec_push_path(segments)
+                    )
+                })
+            }),
+            "store is vec::Vec::push (`rlist.py` ll_setitem_fast)"
+        );
+        assert!(has_loop_back_edge(&g), "the copy loops over bytes");
+        assert!(!has_path(&g, LL_CHARPSIZE2UINTLIST));
+        assert!(!has_path(&g, LL_CHARPSIZE2STR));
+        assert!(!has_path(&g, LL_STR2UINTLIST));
+        assert!(!has_path(&g, STRINGBUILDER_NEW));
+        assert!(!g.return_is_str);
+    }
+
+    #[test]
+    fn extend_with_charp_helper_is_registered_on_call_control() {
+        let mut cc = CallControl::new();
+        register_ll_extend_with_charp_helper(&mut cc);
+        let path = CallPath::from_segments([LL_EXTEND_WITH_CHARP]);
+        assert!(cc.has_function_graph(&path));
+        register_ll_extend_with_charp_helper(&mut cc);
+        assert!(cc.has_function_graph(&path));
+        let g = cc
+            .function_graphs()
+            .get_built(&path)
+            .expect("registered helper graph");
+        assert!(!g.return_is_str);
         match cp_input(&g) {
             Some(OpKind::Input {
                 class_root: Some(root),

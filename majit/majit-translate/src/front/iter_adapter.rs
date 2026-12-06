@@ -673,20 +673,51 @@ pub(crate) struct IteratorFindSite {
     pub payload_narrow_root: Option<String>,
 }
 
-/// Residual `Iterator::find` / `Iterator::position`. The capture site
-/// still proves the dest is `Option` and the predicate is a closure ADT;
-/// this only names the leaf.
+/// Residual `Iterator::find` / `Iterator::position`. Recognition is the
+/// FunDecl / trait-method identity (`call_target_iterator_method`); a
+/// user fn named `find` or `position` is not this.
 pub(crate) fn is_iterator_find_or_position_target(target: &CallTarget) -> Option<IteratorFindKind> {
-    let name = match target {
-        CallTarget::Method { name, .. } => name.as_str(),
-        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str)?,
-        _ => return None,
-    };
-    match name {
-        "find" => Some(IteratorFindKind::Find),
-        "position" => Some(IteratorFindKind::Position),
-        _ => None,
+    if is_iterator_find_target(target) {
+        Some(IteratorFindKind::Find)
+    } else if is_iterator_position_target(target) {
+        Some(IteratorFindKind::Position)
+    } else {
+        None
     }
+}
+
+/// A recognized `Iterator::position(it, f)` construction site. Types are
+/// resolved while the receiver iterator and the predicate closure are
+/// still MIR `TyRef`s; the post-pass only needs the closure's inherent
+/// `call_once` owner, the inner-item kind, and the `Option<usize>` owners.
+#[derive(Clone)]
+pub(crate) struct IteratorPositionSite {
+    /// The `position` call result (the `Option<usize>`) — locates block A.
+    pub result_var: Variable,
+    /// The closure env ADT `name_path` — the `call_once` inherent-method owner.
+    pub call_once_owner: String,
+    /// `I::Item` projected to a [`ValueType`] — the `next` element and the
+    /// `(x,)` args-tuple payload the synthesized `call_mut` writes.
+    pub payload_ty: ValueType,
+    /// Concrete class of a reference payload, matching
+    /// `InstanceRepr._setup_repr` (`rclass.py`) on the synthesized
+    /// `(x,)` tuple field.
+    pub payload_class_root: Option<String>,
+    /// `<X>` suffix for the closure `Args` tuple `(payload,)`.
+    pub args_tuple_suffix: String,
+    /// Element kind recorded beside the synthesized `next` so
+    /// `front::iter_next` can pick the list vs range answer.
+    pub inner_item_ty: ValueType,
+    /// The `Option` enum root `name_path` — the Some/None ctor owner.
+    pub option_owner: String,
+    /// The `Option::Some` variant `name_path` — the `__pos_0` payload owner.
+    pub some_owner: String,
+    /// `Option<usize>` payload kind (`Unsigned` / `Int`).
+    pub index_ty: ValueType,
+    /// Instance STRUCT of the built `Some`.
+    pub some_vsid: Option<majit_ir::descr::StructId>,
+    /// Instance STRUCT of the built `None`.
+    pub none_vsid: Option<majit_ir::descr::StructId>,
 }
 
 /// `true` iff `path` names the `Map` adapter ADT
@@ -711,17 +742,110 @@ pub(crate) fn is_map_collect_target(target: &CallTarget) -> bool {
     }
 }
 
-/// Residual `Iterator::any` / `slice::iter::Iter::any`. The capture site
-/// still proves the dest is `bool` and the predicate is a closure ADT;
-/// this only names the leaf so an unrelated `any` Method is not rejected
-/// before that type gate. `trait_default_call_segments` spells a
-/// concrete `slice::iter::Iter` call as `["slice","iter","Iter","any"]`.
+/// Residual `Iterator::any` / `slice::iter::Iter::any`. Recognition is
+/// the FunDecl / trait-method identity (`trait_default_call_segments`
+/// spells a concrete `slice::iter::Iter` call as
+/// `["slice","iter","Iter","any"]`); a user fn named `any` is not this.
 pub(crate) fn is_iterator_any_target(target: &CallTarget) -> bool {
+    call_target_iterator_method(target, "any")
+}
+
+/// Residual `Iterator::find` / `slice::iter::Iter::find`. Recognition is
+/// the FunDecl / trait-method identity (`trait_default_call_segments`
+/// spells a concrete `slice::iter::Iter` call as
+/// `["slice","iter","Iter","find"]`); a user fn named `find` is not this.
+/// Indirect calls are not accepted.
+pub(crate) fn is_iterator_find_target(target: &CallTarget) -> bool {
+    call_target_iterator_method(target, "find")
+}
+
+/// Residual `Iterator::position` / `slice::iter::Iter::position`.
+/// Recognition is the FunDecl / trait-method identity
+/// (`trait_default_call_segments` spells a concrete `slice::iter::Iter`
+/// call as `["slice","iter","Iter","position"]`); a user fn named
+/// `position` is not this. Indirect calls are not accepted.
+pub(crate) fn is_iterator_position_target(target: &CallTarget) -> bool {
+    call_target_iterator_method(target, "position")
+}
+
+/// `slice::iter::{Iter,IterMut}::{any,position}` after crate strip,
+/// including the Charon impl-identity segment. Production
+/// `identity_segments` spell the impl block as `"<Impl>"`
+/// (`FUN_DECL_IDENT` `core::slice::iter::<Impl>::<impl Iterator<…>>::any`);
+/// harvest `spec_segments` keep the `Iter` / `IterMut` owner leaf.
+pub(crate) fn slice_iter_method_identity(segments: &[String], leaf: &str) -> bool {
+    let segs = strip_core_std_prefix(segments);
+    if segs.last().map(String::as_str) != Some(leaf) {
+        return false;
+    }
+    if segs.len() == 4
+        && segs[0] == "slice"
+        && segs[1] == "iter"
+        && matches!(segs[2].as_str(), "Iter" | "IterMut")
+    {
+        return true;
+    }
+    segs.len() >= 5
+        && segs[0] == "slice"
+        && segs[1] == "iter"
+        && matches!(segs[2].as_str(), "Iter" | "IterMut" | "<Impl>")
+        && segs[segs.len() - 2].contains("Iterator")
+}
+
+fn strip_core_std_prefix(segments: &[String]) -> &[String] {
+    match segments.first().map(String::as_str) {
+        Some("core" | "std") => &segments[1..],
+        _ => segments,
+    }
+}
+
+fn iterator_trait_default_identity(segments: &[String], leaf: &str) -> bool {
+    let segs = strip_core_std_prefix(segments);
+    segs.len() >= 2
+        && segs.last().map(String::as_str) == Some(leaf)
+        && segs[segs.len() - 2] == "Iterator"
+}
+
+/// `impl Iterator for T` method FunDecl. Production identity_segments
+/// place the rendered trait-impl between the owner and the leaf
+/// (`"<impl core::iter::traits::iterator::Iterator<…>>"`). That segment
+/// is the core Iterator trait; a user `position` does not carry it.
+fn iterator_trait_impl_method_identity(segments: &[String], leaf: &str) -> bool {
+    let segs = strip_core_std_prefix(segments);
+    if segs.len() < 2 || segs.last().map(String::as_str) != Some(leaf) {
+        return false;
+    }
+    let ident = segs[segs.len() - 2].as_str();
+    ident.starts_with("<impl ")
+        && ident.ends_with('>')
+        && ident.contains("iter::traits::iterator::Iterator")
+}
+
+fn iterator_method_identity(segments: &[String], leaf: &str) -> bool {
+    slice_iter_method_identity(segments, leaf)
+        || iterator_trait_default_identity(segments, leaf)
+        || iterator_trait_impl_method_identity(segments, leaf)
+}
+
+fn call_target_iterator_method(target: &CallTarget, leaf: &str) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "any",
-        CallTarget::FunctionPath { segments, .. } => {
-            segments.last().map(String::as_str) == Some("any")
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => {
+            // `stamp_call_target_fun_decl` puts `identity_segments` on
+            // FunctionPath.resolved_path (`slice::iter::<Impl>::<impl
+            // Iterator<…>>::any`) and harvest `spec_segments` on
+            // `segments`. Either spelling is this FunDecl.
+            resolved_path
+                .as_ref()
+                .is_some_and(|path| iterator_method_identity(&path.segments, leaf))
+                || iterator_method_identity(segments, leaf)
         }
+        CallTarget::Method { resolved_path, .. } => resolved_path
+            .as_ref()
+            .is_some_and(|path| iterator_method_identity(&path.segments, leaf)),
         _ => false,
     }
 }
@@ -1958,6 +2082,310 @@ fn rewire_one_iterator_find_site(
     close_goto_mixed(graph, done_some, b_target, some_link_args);
 
     let emit_id = graph.blocks[a].id;
+    close_goto_mixed(
+        graph,
+        emit_id,
+        header,
+        header_sources.into_iter().map(LinkArg::Value).collect(),
+    );
+    Ok(opt)
+}
+
+/// Rewrite every recorded `position(it, f)` into
+/// `i = 0; loop { next(it) -> None => None; Some(x) => if f(x) { Some(i) } else { i += 1; continue } }`.
+/// The synthesized `next` is returned so `front::iter_next` can fold it.
+/// Fail-safe: a structural mismatch leaves the residual `position` (census Skip).
+pub(crate) fn rewire_iterator_position_sites(
+    graph: &mut FunctionGraph,
+    sites: &[IteratorPositionSite],
+) -> Vec<(Variable, ValueType)> {
+    let mut next_results = Vec::new();
+    for site in sites {
+        if site.call_once_owner.is_empty() {
+            continue;
+        }
+        match rewire_one_iterator_position_site(graph, site) {
+            Ok(next_opt) => next_results.push((next_opt, site.inner_item_ty.clone())),
+            Err(decline) => {
+                crate::decline::record_reason(
+                    crate::decline::gate::ITER_ADAPTER,
+                    "iterator-position-site-declined",
+                    &decline,
+                    &graph.name,
+                );
+            }
+        }
+    }
+    next_results
+}
+
+fn rewire_one_iterator_position_site(
+    graph: &mut FunctionGraph,
+    site: &IteratorPositionSite,
+) -> Result<Variable, String> {
+    let name = graph.name.clone();
+    let a = graph
+        .blocks
+        .iter()
+        .position(|b| {
+            b.operations
+                .iter()
+                .any(|op| op.result.as_ref() == Some(&site.result_var))
+        })
+        .ok_or_else(|| format!("{name}: Iterator::position result var has no producer block"))?;
+    let ci = graph.blocks[a]
+        .operations
+        .iter()
+        .position(|op| op.result.as_ref() == Some(&site.result_var))
+        .ok_or_else(|| format!("{name}: Iterator::position call op not found in block {a}"))?;
+    if ci + 1 != graph.blocks[a].operations.len() {
+        return Err(format!(
+            "{name}: Iterator::position call is not the last op of block {a}"
+        ));
+    }
+    let (inner, env) = match &graph.blocks[a].operations[ci].kind {
+        OpKind::Call { args, .. } if args.len() == 2 => (
+            args[0].clone().into_variable(),
+            args[1].clone().into_variable(),
+        ),
+        other => {
+            return Err(format!(
+                "{name}: Iterator::position producer op is not a 2-arg call: {other:?}"
+            ));
+        }
+    };
+    let [exit] = graph.blocks[a].exits.as_slice() else {
+        return Err(format!(
+            "{name}: Iterator::position call block {a} does not have a single exit"
+        ));
+    };
+    if exit.exitcase.is_some() || exit.last_exception.is_some() || exit.last_exc_value.is_some() {
+        return Err(format!(
+            "{name}: Iterator::position call block {a} exit is not a plain goto"
+        ));
+    }
+    let saved_exit = exit.clone();
+    let b_target = saved_exit.target;
+    if !inner_is_list_or_range(graph, &inner) {
+        return Err(format!(
+            "{name}: Iterator::position inner is neither a list iter nor an exclusive Range"
+        ));
+    }
+    if !var_in_block_scope(graph, a, &inner) || !var_in_block_scope(graph, a, &env) {
+        return Err(format!(
+            "{name}: position(it, f) operands are not in scope at the call"
+        ));
+    }
+    let mut carried: Vec<Variable> = Vec::new();
+    for arg in &saved_exit.args {
+        if let LinkArg::Value(v) = arg
+            && *v != site.result_var
+            && !carried.contains(v)
+        {
+            carried.push(v.clone());
+        }
+    }
+    for v in &carried {
+        if !var_in_block_scope(graph, a, v) {
+            return Err(format!(
+                "{name}: position continuation value is not in scope at the call"
+            ));
+        }
+    }
+
+    graph.blocks[a].operations.remove(ci);
+    let emit_id = graph.blocks[a].id;
+    let zero = graph.alloc_value_var();
+    let zero_kind = match site.index_ty {
+        ValueType::Unsigned => OpKind::ConstUInt(0),
+        _ => OpKind::ConstInt(0),
+    };
+    graph.block_mut(emit_id).operations.push(SpaceOperation {
+        result: Some(zero.clone()),
+        kind: zero_kind,
+    });
+
+    let mut header_sources = vec![inner.clone(), env.clone(), zero.clone()];
+    for v in &carried {
+        if !header_sources.contains(v) {
+            header_sources.push(v.clone());
+        }
+    }
+    let (header, header_inputs) = graph.create_block_with_arg_vars(header_sources.len());
+    let it_h = header_inputs[0].clone();
+
+    let opt = graph.alloc_value_var();
+    graph.block_mut(header).operations.push(SpaceOperation {
+        result: Some(opt.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::method("next", None),
+            args: crate::model::call_args(vec![it_h]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+
+    let mut switch_sources = vec![opt.clone()];
+    switch_sources.extend(header_inputs.iter().cloned());
+    let (switch_bb, switch_inputs) = graph.create_block_with_arg_vars(switch_sources.len());
+    let opt_c = switch_inputs[0].clone();
+    close_goto_mixed(
+        graph,
+        header,
+        switch_bb,
+        switch_sources.iter().cloned().map(LinkArg::Value).collect(),
+    );
+
+    // Header sources are `[it, env, counter, ...carried]`; the body
+    // prepends the Option, so the slots are `[opt, it, env, counter, ...carried]`.
+    let mut done_none_sources = Vec::with_capacity(carried.len());
+    for v in &carried {
+        let idx = header_sources
+            .iter()
+            .position(|s| s == v)
+            .expect("carried position-call values are header sources");
+        done_none_sources.push(switch_inputs[1 + idx].clone());
+    }
+    let mut done_some_sources = vec![switch_inputs[3].clone()];
+    done_some_sources.extend(done_none_sources.iter().cloned());
+    let body_sources: Vec<Variable> = switch_inputs.clone();
+    let (body_bb, body_inputs) = graph.create_block_with_arg_vars(body_sources.len());
+    let (done_none, done_none_inputs) = graph.create_block_with_arg_vars(done_none_sources.len());
+    let (done_some, done_some_inputs) = graph.create_block_with_arg_vars(done_some_sources.len());
+
+    let disc = graph.alloc_value_var();
+    graph.block_mut(switch_bb).operations.push(SpaceOperation {
+        result: Some(disc.clone()),
+        kind: OpKind::FieldRead {
+            base: opt_c.clone(),
+            field: FieldDescriptor::new("__discriminant", None),
+            ty: ValueType::Int,
+            pure: true,
+        },
+    });
+    let none_link = Link::new_mixed(
+        done_none_sources
+            .iter()
+            .cloned()
+            .map(LinkArg::Value)
+            .collect(),
+        done_none,
+        Some(ExitCase::Const(ConstValue::Int(0))),
+    )
+    .with_llexitcase_from_exitcase();
+    let some_link = Link::new_mixed(
+        body_sources.iter().cloned().map(LinkArg::Value).collect(),
+        body_bb,
+        Some(ExitCase::Const(ConstValue::Int(1))),
+    )
+    .with_llexitcase_from_exitcase();
+    graph.set_control_flow_metadata(
+        switch_bb,
+        Some(ExitSwitch::Value(disc)),
+        vec![none_link, some_link],
+    );
+
+    let opt_b = body_inputs[0].clone();
+    let it_b = body_inputs[1].clone();
+    let env_b = body_inputs[2].clone();
+    let counter_b = body_inputs[3].clone();
+    let payload = graph.alloc_value_var();
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(payload.clone()),
+        kind: OpKind::FieldRead {
+            base: opt_b,
+            field: FieldDescriptor::new("__pos_0", None),
+            ty: site.payload_ty.clone(),
+            pure: true,
+        },
+    });
+    let call_result = emit_call_mut(
+        graph,
+        body_bb,
+        env_b.clone(),
+        Some((
+            payload,
+            site.payload_ty.clone(),
+            site.payload_class_root.clone(),
+        )),
+        &site.call_once_owner,
+        ValueType::Bool,
+        &site.args_tuple_suffix,
+    );
+    let one = graph.alloc_value_var();
+    let one_kind = match site.index_ty {
+        ValueType::Unsigned => OpKind::ConstUInt(1),
+        _ => OpKind::ConstInt(1),
+    };
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(one.clone()),
+        kind: one_kind,
+    });
+    let next_counter = graph.alloc_value_var();
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(next_counter.clone()),
+        kind: OpKind::BinOp {
+            op: "add".to_string(),
+            lhs: counter_b.clone(),
+            rhs: one,
+            result_ty: site.index_ty.clone(),
+        },
+    });
+    let mut true_args = vec![counter_b.clone()];
+    for v in &carried {
+        let idx = header_sources
+            .iter()
+            .position(|s| s == v)
+            .expect("carried position-call values are header sources");
+        true_args.push(body_inputs[1 + idx].clone());
+    }
+    let mut false_args = vec![it_b, env_b, next_counter];
+    false_args.extend(body_inputs.iter().skip(4).cloned());
+    graph.set_branch(
+        body_bb,
+        call_result,
+        done_some,
+        true_args,
+        header,
+        false_args,
+    );
+
+    let none_val = emit_option_variant(
+        graph,
+        done_none,
+        &site.option_owner,
+        0,
+        None,
+        site.none_vsid,
+    );
+    let none_link_args = reproduce_exit_args(
+        &saved_exit,
+        &site.result_var,
+        &none_val,
+        &carried,
+        &done_none_inputs,
+        &name,
+    )?;
+    close_goto_mixed(graph, done_none, b_target, none_link_args);
+
+    let some_counter = done_some_inputs[0].clone();
+    let some_val = emit_option_variant(
+        graph,
+        done_some,
+        &site.option_owner,
+        1,
+        Some((&site.some_owner, some_counter, site.index_ty.clone())),
+        site.some_vsid,
+    );
+    let some_link_args = reproduce_exit_args(
+        &saved_exit,
+        &site.result_var,
+        &some_val,
+        &carried,
+        &done_some_inputs[1..],
+        &name,
+    )?;
+    close_goto_mixed(graph, done_some, b_target, some_link_args);
+
     close_goto_mixed(
         graph,
         emit_id,
@@ -4283,6 +4711,28 @@ mod tests {
         }
     }
 
+    /// Production `identity_segments` / `FUN_DECL_IDENT` spelling of the
+    /// `impl Iterator for slice::iter::Iter` method. `resolved_path` is
+    /// this walk; harvest `segments` stay `slice::iter::Iter::any`.
+    fn iterator_any_identity_segments_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "any"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core",
+                "slice",
+                "iter",
+                "<Impl>",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "any",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
     fn iterator_any_site(result_var: Variable) -> IteratorAnySite {
         IteratorAnySite {
             result_var,
@@ -4356,10 +4806,19 @@ mod tests {
     fn iterator_any_path_is_recognised() {
         assert!(is_iterator_any_target(&iterator_any_target()));
         assert!(is_iterator_any_target(&iterator_any_production_target()));
-        assert!(is_iterator_any_target(&CallTarget::method("any", None)));
+        assert!(is_iterator_any_target(
+            &CallTarget::method("any", None).with_resolved_path(
+                crate::parse::CallPath::from_segments(["slice", "iter", "Iter", "any"])
+            )
+        ));
+        assert!(!is_iterator_any_target(&CallTarget::method("any", None)));
         assert!(!is_iterator_any_target(&map_collect_target()));
         assert!(!is_iterator_any_target(&iter_target()));
         assert!(!is_map_collect_target(&iterator_any_target()));
+        assert!(
+            is_iterator_any_target(&iterator_any_identity_segments_target()),
+            "FUN_DECL_IDENT slice::iter::<Impl>::<impl Iterator<Iter>>::any is Iterator::any"
+        );
     }
 
     /// `xs.iter().any(f)` becomes `next` + `call_mut` + a bool early-exit
@@ -4557,6 +5016,25 @@ mod tests {
         }
     }
 
+    fn iterator_find_identity_segments_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "find"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core",
+                "slice",
+                "iter",
+                "<Impl>",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "find",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
     fn iterator_find_site(result_var: Variable) -> IteratorFindSite {
         IteratorFindSite {
             result_var,
@@ -4641,12 +5119,71 @@ mod tests {
             is_iterator_find_or_position_target(&iterator_find_production_target()),
             Some(IteratorFindKind::Find)
         );
-        assert_eq!(
-            is_iterator_find_or_position_target(&CallTarget::method("position", None)),
-            Some(IteratorFindKind::Position)
+        assert!(is_iterator_find_target(&iterator_find_target()));
+        assert!(is_iterator_find_target(&iterator_find_production_target()));
+        assert!(is_iterator_find_target(
+            &CallTarget::method("find", None).with_resolved_path(
+                crate::parse::CallPath::from_segments(["slice", "iter", "Iter", "find"])
+            )
+        ));
+        assert!(!is_iterator_find_target(&CallTarget::method("find", None)));
+        assert!(!is_iterator_find_target(&CallTarget::function_path([
+            "user", "find"
+        ])));
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::method("position", None)).is_none()
         );
         assert!(is_iterator_find_or_position_target(&iterator_any_target()).is_none());
         assert!(!is_iterator_any_target(&iterator_find_target()));
+        assert!(
+            is_iterator_find_target(&iterator_find_identity_segments_target()),
+            "FUN_DECL_IDENT slice::iter::<Impl>::<impl Iterator<Iter>>::find is Iterator::find"
+        );
+    }
+
+    /// A user function named `find` stays a residual Call.
+    #[test]
+    fn user_fn_named_find_stays_a_normal_call() {
+        let target = CallTarget::function_path(["user", "find"]);
+        assert!(
+            !is_iterator_find_target(&target),
+            "leaf name find is not Iterator::find"
+        );
+        let mut g = FunctionGraph::new("user_find");
+        let n = g.startblock;
+        let it = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(1), true).unwrap();
+        let found = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target,
+                    args: crate::model::call_args(vec![it, env]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(n, Some(found));
+        let nexts = rewire_iterator_find_sites(&mut g, &[]);
+        assert!(
+            nexts.is_empty(),
+            "capture does not fire for a user fn named find"
+        );
+        assert_eq!(
+            count_calls(&g, is_iterator_find_target),
+            0,
+            "user fn named find is not Iterator::find"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.as_slice() == ["user", "find"]
+            )),
+            1,
+            "user fn named find stays a normal call"
+        );
     }
 
     #[test]
@@ -4675,5 +5212,248 @@ mod tests {
             1,
             "synthesized next on the inner iterator"
         );
+    }
+
+    fn iterator_position_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "position"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_position_production_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: [
+                "slice",
+                "iter",
+                "Iter",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "position",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_position_identity_segments_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "position"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core",
+                "slice",
+                "iter",
+                "<Impl>",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "position",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_position_site(result_var: Variable) -> IteratorPositionSite {
+        IteratorPositionSite {
+            result_var,
+            call_once_owner: "test::closure".into(),
+            payload_ty: ValueType::Int,
+            payload_class_root: None,
+            args_tuple_suffix: "<i64>".into(),
+            inner_item_ty: ValueType::Int,
+            option_owner: "core::option::Option".into(),
+            some_owner: "core::option::Option::Some".into(),
+            index_ty: ValueType::Unsigned,
+            some_vsid: None,
+            none_vsid: None,
+        }
+    }
+
+    fn build_iterator_position_two_blocks() -> (FunctionGraph, Variable) {
+        let mut g = FunctionGraph::new("test_iterator_position");
+        let n = g.startblock;
+        let container = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            "some".to_string(),
+                            "container".to_string(),
+                            "make".to_string(),
+                        ],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(7), true).unwrap();
+        let (a, a_args) = g.create_block_with_arg_vars(2);
+        let it_a = a_args[0].clone();
+        let env_a = a_args[1].clone();
+        let found = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: iterator_position_target(),
+                    args: crate::model::call_args(vec![it_a, env_a]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(n, a, vec![it.clone(), env.clone()]);
+        g.set_goto(a, b, vec![found.clone()]);
+        (g, found)
+    }
+
+    #[test]
+    fn iterator_position_path_is_recognised() {
+        assert!(is_iterator_position_target(&iterator_position_target()));
+        assert!(is_iterator_position_target(
+            &iterator_position_production_target()
+        ));
+        assert!(is_iterator_position_target(
+            &CallTarget::method("position", None).with_resolved_path(
+                crate::parse::CallPath::from_segments(["slice", "iter", "Iter", "position"])
+            )
+        ));
+        assert!(!is_iterator_position_target(&CallTarget::method(
+            "position", None
+        )));
+        assert!(!is_iterator_position_target(&CallTarget::function_path([
+            "user", "position"
+        ])));
+        assert!(!is_iterator_position_target(&iterator_any_target()));
+        assert!(!is_iterator_any_target(&iterator_position_target()));
+        assert!(
+            is_iterator_position_target(&iterator_position_identity_segments_target()),
+            "FUN_DECL_IDENT slice::iter::<Impl>::<impl Iterator<Iter>>::position is Iterator::position"
+        );
+    }
+
+    /// A user function named `position` stays a residual Call.
+    #[test]
+    fn user_fn_named_position_stays_a_normal_call() {
+        let target = CallTarget::function_path(["user", "position"]);
+        assert!(
+            !is_iterator_position_target(&target),
+            "leaf name position is not Iterator::position"
+        );
+        let mut g = FunctionGraph::new("user_position");
+        let n = g.startblock;
+        let it = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(1), true).unwrap();
+        let found = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target,
+                    args: crate::model::call_args(vec![it, env]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(n, Some(found));
+        let nexts = rewire_iterator_position_sites(&mut g, &[]);
+        assert!(
+            nexts.is_empty(),
+            "capture does not fire for a user fn named position"
+        );
+        assert_eq!(
+            count_calls(&g, is_iterator_position_target),
+            0,
+            "user fn named position is not Iterator::position"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.as_slice() == ["user", "position"]
+            )),
+            1,
+            "user fn named position stays a normal call"
+        );
+    }
+
+    /// `xs.iter().position(f)` becomes `next` + `call_mut` + an
+    /// `Option<usize>` early-exit (`SomeList.iter` / `SomeIterator.next`,
+    /// then the predicate). The Opaque `position` residual must not
+    /// survive.
+    #[test]
+    fn rewrite_lowers_iterator_position_to_next_call_mut_option() {
+        let (mut g, found) = build_iterator_position_two_blocks();
+        let nexts = rewire_iterator_position_sites(&mut g, &[iterator_position_site(found)]);
+        assert_eq!(nexts.len(), 1, "the position chain must fold");
+        assert_eq!(
+            count_calls(&g, is_iterator_position_target),
+            0,
+            "Iterator::position residual must be gone"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "call_mut")
+            ),
+            1,
+            "the Some arm calls the closure through call_mut"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "next")
+            ),
+            1,
+            "synthesized next on the inner iterator"
+        );
+        let has_some = g.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if name == "Some"
+            )
+        });
+        let has_none = g.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if name == "None"
+            )
+        });
+        assert!(has_some, "found arm emits Option::Some");
+        assert!(has_none, "exhausted arm emits Option::None");
     }
 }

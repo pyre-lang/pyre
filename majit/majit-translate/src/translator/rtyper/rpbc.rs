@@ -318,7 +318,7 @@ pub fn lower_indirect_calls(graph: &mut JitFunctionGraph, call_control: &CallCon
 /// `c_graphs` row: the call family of each [`IndirectFamilyKey`], the
 /// builtin-wrapper family, and the result type the family declares.
 pub(crate) trait IndirectCallFamilies {
-    fn all_impls_for_family(&self, key: &crate::model::IndirectFamilyKey) -> Vec<CallPath>;
+    fn all_impls_for_family(&self, key: &crate::model::IndirectFamilyKey) -> Rc<[CallPath]>;
     fn all_impls_for_indirect(&self, trait_root: &str, method_name: &str) -> Vec<CallPath>;
     fn builtin_wrapper_indirect_graphs(&self) -> &[CallPath];
     fn declared_result_type_for_indirect(
@@ -328,7 +328,7 @@ pub(crate) trait IndirectCallFamilies {
 }
 
 impl IndirectCallFamilies for CallControl {
-    fn all_impls_for_family(&self, key: &crate::model::IndirectFamilyKey) -> Vec<CallPath> {
+    fn all_impls_for_family(&self, key: &crate::model::IndirectFamilyKey) -> Rc<[CallPath]> {
         CallControl::all_impls_for_family(self, key)
     }
 
@@ -421,7 +421,7 @@ pub(crate) fn lower_indirect_calls_with(
                 // unanswered request is unknown (`None`) when collapsing;
                 // otherwise it stays a marker.
                 if !builtin_wrappers.is_empty() {
-                    *graphs = Some(builtin_wrappers.to_vec());
+                    *graphs = Some(Rc::from(builtin_wrappers));
                 } else if collapse_unresolved {
                     *graphs = None;
                 }
@@ -822,7 +822,7 @@ pub(crate) mod tests {
             })
             .expect("indirect call survives rtyping");
         assert_eq!(indirect.0, &funcptr);
-        assert_eq!(indirect.1.as_ref().map(Vec::len), Some(1));
+        assert_eq!(indirect.1.as_ref().map(|g| g.len()), Some(1));
         assert!(indirect.2.is_none(), "rtyper must consume the family key");
     }
 
@@ -880,7 +880,7 @@ pub(crate) mod tests {
             })
             .expect("indirect call survives family fill");
         assert_eq!(indirect.0, &funcptr);
-        assert_eq!(indirect.1.as_ref().map(Vec::len), Some(2));
+        assert_eq!(indirect.1.as_ref().map(|g| g.len()), Some(2));
         assert!(indirect.2.is_none(), "rtyper must consume the family key");
     }
 
@@ -1059,7 +1059,7 @@ pub(crate) mod tests {
             OpKind::IndirectCall {
                 funcptr: funcptr_var,
                 args: vec![],
-                graphs: Some(Vec::new()),
+                graphs: Some(Vec::new().into()),
                 family_key: None,
                 result_ty: ValueType::Void,
             },
@@ -1069,7 +1069,7 @@ pub(crate) mod tests {
         graph
     }
 
-    fn sole_indirect_call_family(graph: &JitFunctionGraph) -> Option<Vec<crate::parse::CallPath>> {
+    fn sole_indirect_call_family(graph: &JitFunctionGraph) -> Option<Rc<[crate::parse::CallPath]>> {
         let mut found = graph
             .blocks
             .iter()
@@ -1118,7 +1118,7 @@ pub(crate) mod tests {
         lower_indirect_calls(&mut filled, &with_wrappers);
         assert_eq!(
             sole_indirect_call_family(&filled),
-            Some(vec![wrapper]),
+            Some(vec![wrapper].into()),
             "a fillable marker must be filled with the wrapper family"
         );
 
@@ -1166,7 +1166,7 @@ pub(crate) mod tests {
         lower_indirect_calls_with(&mut filled, &with_wrappers, false);
         assert_eq!(
             sole_indirect_call_family(&filled),
-            Some(vec![wrapper]),
+            Some(vec![wrapper].into()),
             "the in-place pass must write the PBC family onto the stored graph"
         );
 
@@ -1175,9 +1175,70 @@ pub(crate) mod tests {
         lower_indirect_calls_with(&mut unfilled, &without_wrappers, false);
         assert_eq!(
             sole_indirect_call_family(&unfilled),
-            Some(vec![]),
+            Some(vec![].into()),
             "without wrappers the in-place pass leaves the marker for a later fill"
         );
+    }
+
+    /// `rpbc.py FunctionReprBase.call` / `description.py FunctionDesc`
+    /// `row_of_graphs`: one list object per family, referenced from every
+    /// call op.
+    #[test]
+    fn two_indirect_call_sites_share_the_family_row() {
+        use crate::call::CallControl;
+
+        let mut cc = CallControl::new();
+        cc.register_trait_method(
+            "run",
+            Some("Handler"),
+            "A",
+            crate::model::FunctionGraph::new("A::run"),
+        );
+        cc.register_trait_method(
+            "run",
+            Some("Handler"),
+            "B",
+            crate::model::FunctionGraph::new("B::run"),
+        );
+
+        let mut graph = crate::model::FunctionGraph::new("caller");
+        let funcptr = graph.alloc_value_var();
+        for _ in 0..2 {
+            graph
+                .push_op_var(
+                    graph.startblock,
+                    OpKind::IndirectCall {
+                        funcptr: funcptr.clone(),
+                        args: Vec::new(),
+                        graphs: None,
+                        family_key: Some(crate::model::IndirectFamilyKey::dyn_trait(
+                            "Handler", "run",
+                        )),
+                        result_ty: ValueType::Void,
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        lower_indirect_calls_with(&mut graph, &cc, false);
+
+        let families: Vec<_> = graph.blocks[graph.startblock.0]
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::IndirectCall {
+                    graphs: Some(graphs),
+                    ..
+                } => Some(graphs.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(families.len(), 2);
+        assert!(Rc::ptr_eq(&families[0], &families[1]));
+        let stored = cc.all_impls_for_family(&crate::model::IndirectFamilyKey::dyn_trait(
+            "Handler", "run",
+        ));
+        assert!(Rc::ptr_eq(&families[0], &stored));
     }
 }
 

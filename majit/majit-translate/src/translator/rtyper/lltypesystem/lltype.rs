@@ -466,8 +466,9 @@ pub const UNICHAR: LowLevelType = LowLevelType::UniChar;
 
 impl LowLevelType {
     /// RPython `isinstance(self, Primitive)` — true for the scalar
-    /// types Number / Bool / Float / Char / UniChar / Void. `Ptr` is
-    /// NOT a Primitive in upstream's class hierarchy.
+    /// types Number / Bool / Float / Char / UniChar / Void / Address
+    /// (`llmemory.py` `Address = lltype.Primitive("Address", NULL)`).
+    /// `Ptr` is NOT a Primitive in upstream's class hierarchy.
     pub fn is_primitive(&self) -> bool {
         matches!(
             self,

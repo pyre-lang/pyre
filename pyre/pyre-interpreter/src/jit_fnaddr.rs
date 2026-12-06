@@ -8576,6 +8576,9 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
     }
     v.extend(jit_static_fnptrcell_addrs());
     v.extend(pyre_class_typeidcell_addrs());
+    if let Some(hooks) = crate::importing::optional_module_hooks() {
+        (hooks.publish_static_ref_addrs)(&mut v);
+    }
     v
 }
 

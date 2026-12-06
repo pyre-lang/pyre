@@ -4514,6 +4514,11 @@ fn analyze_pipeline_from_module_paths(
     // plus `ll_setitem_fast`). Minted because `<[u8]>::to_vec` of a
     // window rewrites on the front spine before prepass.
     front::join_chars::register_ll_charpsize2uintlist_helper(&mut call_control);
+    // Window → existing CHAR list (`rlist.py` `ll_extend_with_str` /
+    // `_ll_resize_ge` plus `ll_setitem_fast` of CCHARP items). Minted
+    // because `Vec<u8>::extend_from_slice(&[u8])` rewrites on the front
+    // spine before prepass.
+    front::join_chars::register_ll_extend_with_charp_helper(&mut call_control);
     // `unicodeobject.py` `_index_to_byte` without index storage:
     // `Wtf8CodePoints::nth` walks with `rutf8.py` `next_codepoint_pos`
     // / `codepoint_at_pos`. Minted because the rewrite runs on the
@@ -6131,7 +6136,10 @@ mod portal_driver_tests {
         assert_eq!(
             filled,
             vec![
-                (Some(vec![CallPath::from_segments(["A", "run"])]), None),
+                (
+                    Some(vec![CallPath::from_segments(["A", "run"])].into()),
+                    None
+                ),
                 (
                     None,
                     Some(crate::model::IndirectFamilyKey::dyn_trait(

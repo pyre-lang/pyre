@@ -684,7 +684,7 @@ fn transform_indirect_vtable_residual_graph(
         kind: OpKind::IndirectCall {
             funcptr,
             args,
-            graphs: Some(family),
+            graphs: Some(family.into()),
             family_key: None,
             result_ty: ValueType::Ref(None),
         },
