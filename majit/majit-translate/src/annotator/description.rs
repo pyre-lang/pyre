@@ -4845,19 +4845,22 @@ mod tests {
     #[test]
     fn default_specialize_splits_distinct_pointer_lltypes() {
         // `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
-        // keys `cachedgraph` on `annotation_to_lltype(s_obj)` for every
-        // pointer argument. `default_specialize` ports that for
-        // `SomePtr` / `SomeInteriorPtr` so one leftover helper is
-        // specialized per leftover Ptr. Integer graphs keep the unkeyed
-        // cache. No `specialize:ll`.
+        // (`specialize:ll` / `specialize__ll`) keys `cachedgraph` on
+        // `annotation_to_lltype(s_obj)` for every pointer argument.
+        // `objectmodel.py` `specialize.ll`. Two leftover Ptr types must
+        // not share a unique graph: `mergeinputargs` refuses
+        // `_ptr ∪ _ptr` (`llannotation.py`
+        // `pairtype(SomePtr, SomeObject).union`).
         use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
         use crate::translator::rtyper::rclass::OBJECTPTR;
 
         let (_ann, bk) = ann_bk();
-        let func = compiled_graph_func(
+        let mut func = compiled_graph_func(
             "def replace_slot(slot, value):\n    return None\n",
             Vec::new(),
         );
+        func.annspecialcase = Some("specialize:ll".to_string());
+        func._jit_look_inside_ = Some(false);
         let signature = func.code.as_ref().unwrap().signature.clone();
         let host = HostObject::new_user_function(func);
         let desc = bk
@@ -4867,9 +4870,9 @@ mod tests {
         assert!(
             matches!(
                 fd.borrow().specializer.as_ref(),
-                Some(Specializer::Default) | None
+                Some(Specializer::Ll { .. })
             ),
-            "Bookkeeper.newfuncdesc without annspecialcase is Default"
+            "Bookkeeper.newfuncdesc must install specialize:ll"
         );
         fd.borrow_mut().install_external_stub(
             dont_look_inside_stub("replace_slot", signature),
@@ -4882,7 +4885,6 @@ mod tests {
         };
         let s_gcref = SomeValue::Ptr(SomePtr::new(ptr_of(&GCREF)));
         let s_object = SomeValue::Ptr(SomePtr::new(ptr_of(&OBJECTPTR)));
-        let s_int = SomeValue::Integer(SomeInteger::default());
 
         let gcref_args = vec![Some(s_gcref.clone()), Some(s_gcref.clone())];
         let object_args = vec![Some(s_object.clone()), Some(s_object.clone())];
@@ -4948,6 +4950,69 @@ mod tests {
             !Rc::ptr_eq(&g_interior, &g_gcref) && !Rc::ptr_eq(&g_interior, &g_object),
             "SomeInteriorPtr leftover must not share a cached graph with SomePtr"
         );
+    }
+
+    #[test]
+    fn default_specialize_does_not_split_on_pointer_lltypes() {
+        // `specialize.py` `default_specialize` keys only
+        // `flatten_star_args` + `access_directly`. Distinct leftover
+        // Ptr types share the unkeyed graph. Pointer lltype keys belong
+        // to `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
+        // (`specialize:ll`).
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+
+        let (_ann, bk) = ann_bk();
+        let func = compiled_graph_func(
+            "def replace_slot(slot, value):\n    return None\n",
+            Vec::new(),
+        );
+        let signature = func.code.as_ref().unwrap().signature.clone();
+        let host = HostObject::new_user_function(func);
+        let desc = bk
+            .newfuncdesc_with_signature(&host, signature.clone())
+            .expect("newfuncdesc");
+        let fd = desc.as_function().expect("FunctionDesc");
+        assert!(
+            matches!(
+                fd.borrow().specializer.as_ref(),
+                Some(Specializer::Default) | None
+            ),
+            "Bookkeeper.newfuncdesc without annspecialcase is Default"
+        );
+        // Built template, not `SourceGraph::External`. A generic
+        // instantiation is a distinct FunctionDesc (`spec_leaf` /
+        // `FunctionDesc.cachedgraph`), not a `cachedgraph` key on one desc.
+        fd.borrow()
+            .install_source_template(dont_look_inside_stub("replace_slot", signature));
+
+        let ptr_of = |ll: &LowLevelType| match ll {
+            LowLevelType::Ptr(p) => (**p).clone(),
+            other => panic!("expected Ptr, got {other:?}"),
+        };
+        let s_gcref = SomeValue::Ptr(SomePtr::new(ptr_of(&GCREF)));
+        let s_object = SomeValue::Ptr(SomePtr::new(ptr_of(&OBJECTPTR)));
+        let s_int = SomeValue::Integer(SomeInteger::default());
+
+        let gcref_args = vec![Some(s_gcref.clone()), Some(s_gcref.clone())];
+        let object_args = vec![Some(s_object.clone()), Some(s_object.clone())];
+        let g_gcref = fd
+            .borrow()
+            .specialize(&mut gcref_args.clone(), None)
+            .expect("gcref specialize")
+            .expect_graph()
+            .unwrap();
+        let g_object = fd
+            .borrow()
+            .specialize(&mut object_args.clone(), None)
+            .expect("object specialize")
+            .expect_graph()
+            .unwrap();
+        assert!(
+            Rc::ptr_eq(&g_gcref, &g_object),
+            "plain default_specialize must not split on pointer lltypes"
+        );
+        assert_eq!(fd.borrow().cache.borrow().len(), 1);
 
         let int_func = compiled_graph_func("def add1(a, b):\n    return None\n", Vec::new());
         let int_sig = int_func.code.as_ref().unwrap().signature.clone();
@@ -4956,10 +5021,9 @@ mod tests {
             .newfuncdesc_with_signature(&int_host, int_sig.clone())
             .expect("int newfuncdesc");
         let int_fd = int_desc.as_function().expect("FunctionDesc");
-        int_fd.borrow_mut().install_external_stub(
-            dont_look_inside_stub("add1", int_sig),
-            SomeValue::Impossible,
-        );
+        int_fd
+            .borrow()
+            .install_source_template(dont_look_inside_stub("add1", int_sig));
         let int_args = vec![Some(s_int.clone()), Some(s_int.clone())];
         let g_int = int_fd
             .borrow()
@@ -4983,16 +5047,25 @@ mod tests {
     #[test]
     fn default_specialize_external_stub_splits_list_item_types() {
         // Bodyless generic residual (`register_external` /
-        // `SomeExternalFunction.call`): `default_specialize` keys
-        // `FunctionDesc.cachedgraph` per argument instantiation
-        // (`specialize.py` `specialize_arglistitemtype` /
-        // `specialize_argtype`, `annlowlevel.py` `lowlevelspecialize`).
+        // `SomeExternalFunction.call`): each substitution is its own
+        // FunctionDesc named with `spec_leaf` (`FunctionDesc.cachedgraph`).
         // Two `pycall`s with `SomeList` of distinct item types annotate
-        // on distinct graphs; `cachedgraph(None)` would `mergeinputargs`
+        // on distinct graphs; one desc would `mergeinputargs`
         // `ListItem.merge` (`listdef.py`).
         let (_ann, bk) = ann_bk();
         let declared = SomeValue::Integer(SomeInteger::default());
-        let fd = residual_function_desc(bk, "find_item", "iter", declared);
+        let fd_str = residual_function_desc(
+            bk.clone(),
+            "find_item__spec_str_aaaaaaaaaaaaaaaa",
+            "iter",
+            declared.clone(),
+        );
+        let fd_inst = residual_function_desc(
+            bk,
+            "find_item__spec_Entry_bbbbbbbbbbbbbbbb",
+            "iter",
+            declared,
+        );
 
         let list_str = SomeValue::List(SomeList::new(ListDef::new(
             None,
@@ -5010,31 +5083,33 @@ mod tests {
             false,
             false,
         )));
-        fd.pycall(
-            None,
-            &ArgumentsForTranslation::new(vec![Some(list_str.clone())], None, None),
-            &SomeValue::Impossible,
-            None,
-        )
-        .expect("list-of-str pycall");
-        fd.pycall(
-            None,
-            &ArgumentsForTranslation::new(vec![Some(list_inst.clone())], None, None),
-            &SomeValue::Impossible,
-            None,
-        )
-        .expect("list-of-instance pycall");
-        let g_str = fd
+        fd_str
+            .pycall(
+                None,
+                &ArgumentsForTranslation::new(vec![Some(list_str.clone())], None, None),
+                &SomeValue::Impossible,
+                None,
+            )
+            .expect("list-of-str pycall");
+        fd_inst
+            .pycall(
+                None,
+                &ArgumentsForTranslation::new(vec![Some(list_inst.clone())], None, None),
+                &SomeValue::Impossible,
+                None,
+            )
+            .expect("list-of-instance pycall");
+        let g_str = fd_str
             .specialize(&mut vec![Some(list_str.clone())], None)
             .expect("list-of-str specialize")
             .expect_graph()
             .unwrap();
-        let g_inst = fd
+        let g_inst = fd_inst
             .specialize(&mut vec![Some(list_inst)], None)
             .expect("list-of-instance specialize")
             .expect_graph()
             .unwrap();
-        let g_str_again = fd
+        let g_str_again = fd_str
             .specialize(&mut vec![Some(list_str)], None)
             .expect("list-of-str again")
             .expect_graph()
@@ -5047,15 +5122,16 @@ mod tests {
             Rc::ptr_eq(&g_str, &g_str_again),
             "the same list item type reuses the cached stub graph"
         );
-        assert_eq!(fd.cache.borrow().len(), 2);
+        assert_eq!(fd_str.cache.borrow().len(), 1);
+        assert_eq!(fd_inst.cache.borrow().len(), 1);
     }
 
-    /// `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
-    /// keys `cachedgraph` on `annotation_to_lltype` for pointer args.
-    /// The keyed copy of a bodyless external (`register_external` /
-    /// `SomeExternalFunction.call`) must pass `checkgraph`
-    /// (`flowspace/model.py`): startblock link args are operation
-    /// results.
+    /// A bodyless external (`register_external` /
+    /// `SomeExternalFunction.call`) per substitution (`spec_leaf` /
+    /// `FunctionDesc.cachedgraph`) mints a stub copy that must pass
+    /// `checkgraph` (`flowspace/model.py`): startblock link args are
+    /// operation results. Leftover Ptr types are not a `cachedgraph` key
+    /// (`specialize.py` `default_specialize`).
     #[test]
     fn default_specialize_pointer_keyed_stub_passes_checkgraph() {
         use crate::flowspace::model::checkgraph;
@@ -5064,31 +5140,46 @@ mod tests {
 
         let (_ann, bk) = ann_bk();
         let declared = SomeValue::Integer(SomeInteger::default());
-        let fd = residual_function_desc(bk, "replace_slot", "slot", declared);
+        let fd_gcref = residual_function_desc(
+            bk.clone(),
+            "replace_slot__spec_GCREF_aaaaaaaaaaaaaaaa",
+            "slot",
+            declared.clone(),
+        );
+        let fd_object = residual_function_desc(
+            bk,
+            "replace_slot__spec_object_bbbbbbbbbbbbbbbb",
+            "slot",
+            declared,
+        );
         let ptr_of = |ll: &LowLevelType| match ll {
             LowLevelType::Ptr(p) => (**p).clone(),
             other => panic!("expected Ptr, got {other:?}"),
         };
         let s_gcref = SomeValue::Ptr(SomePtr::new(ptr_of(&GCREF)));
         let s_object = SomeValue::Ptr(SomePtr::new(ptr_of(&OBJECTPTR)));
-        let gcref_args = vec![Some(s_gcref.clone())];
-        let object_args = vec![Some(s_object.clone())];
-        let g_gcref = fd
-            .specialize(&mut gcref_args.clone(), None)
+        let g_gcref = fd_gcref
+            .specialize(&mut vec![Some(s_gcref)], None)
             .expect("gcref specialize")
             .expect_graph()
             .unwrap();
-        let g_object = fd
-            .specialize(&mut object_args.clone(), None)
+        let g_object = fd_object
+            .specialize(&mut vec![Some(s_object)], None)
             .expect("object specialize")
             .expect_graph()
             .unwrap();
         assert!(
             !Rc::ptr_eq(&g_gcref, &g_object),
-            "distinct leftover Ptr types must not share a cached graph"
+            "per-substitution FunctionDescs must not share a stub graph"
         );
-        checkgraph(&g_gcref.graph.borrow());
-        checkgraph(&g_object.graph.borrow());
+        let g_gcref_copy = fd_gcref
+            .cachedgraph(GraphCacheKey::from("copy"), None, None)
+            .expect("gcref stub copy");
+        let g_object_copy = fd_object
+            .cachedgraph(GraphCacheKey::from("copy"), None, None)
+            .expect("object stub copy");
+        checkgraph(&g_gcref_copy.graph.borrow());
+        checkgraph(&g_object_copy.graph.borrow());
         let start_defines_link = |graph: &PyGraph| {
             let g = graph.graph.borrow();
             let start = g.startblock.borrow();
@@ -5104,8 +5195,8 @@ mod tests {
             })
         };
         assert!(
-            start_defines_link(&g_gcref) && start_defines_link(&g_object),
-            "keyed stub startblock defines the return link arg as an operation result"
+            start_defines_link(&g_gcref_copy) && start_defines_link(&g_object_copy),
+            "stub copy startblock defines the return link arg as an operation result"
         );
     }
 

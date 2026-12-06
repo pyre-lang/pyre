@@ -7105,19 +7105,6 @@ pub(in crate::front::mir) fn is_rdict_host_rewritten_call(reg: &RegularCall, llb
         .is_some_and(|path| matches!(rdict_method_leaf_if_owner(&path), Some("insert" | "get")))
 }
 
-/// Parse `fd`'s body only when the declared output is a naked pair slice
-/// of an enabled kind. A `Result<&[T], E>` is not a pair slice.
-pub(in crate::front::mir) fn unstructured_if_naked_pair_slice(
-    fd: &FunDecl,
-    llbc: &Llbc,
-) -> Option<Unstructured> {
-    tyref_pair_slice_item_kind(&fd.signature.output, llbc)
-        .filter(|kind| PAIR_SLICE_ITEM_KINDS.contains(kind))
-        .is_some()
-        .then(|| fd.unstructured())
-        .flatten()
-}
-
 /// `BytesBlock` as the lowleveltype (`rstr.py` `STR` analogue): the ADT
 /// leaf, not a function name.
 fn adt_node_is_bytes_block(node: &serde_json::Value, llbc: &Llbc) -> bool {

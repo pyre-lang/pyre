@@ -218,10 +218,11 @@ pub(crate) const CORE_NUM_SATURATING_ARITH_LEAVES: &[&str] =
     &["saturating_add", "saturating_sub", "saturating_mul"];
 
 /// Charon renders every inherent integer impl as `<Impl>`
-/// (`ItemMeta::render_name_path`), so `i64::saturating_mul` and
-/// `usize::saturating_mul` share `["core", "num", "<Impl>", "saturating_mul"]`.
-/// `instance_leaf` keeps that template path for a bodyless foreign
-/// instance ("one external whatever it is instantiated at").
+/// (`ItemMeta::render_name_path`), so an unspecialized
+/// `saturating_mul` harvest is `["core", "num", "<Impl>", "saturating_mul"]`.
+/// A Charon Instantiated copy occupies `spec_leaf`
+/// (`FunctionDesc.cachedgraph`). This helper still splits the
+/// unspecialized template by receiver knowntype.
 pub(crate) fn is_core_num_saturating_arith(segments: &[String]) -> bool {
     let n = segments.len();
     n >= 3

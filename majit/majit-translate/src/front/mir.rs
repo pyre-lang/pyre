@@ -1508,6 +1508,38 @@ fn intern_call_trait_refs(generics: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Instantiated FunDecl body: the same substitution `declare_spec`
+/// applies to a clause copy (`substituted_unstructured` /
+/// `FunctionDesc.cachedgraph`). HOST_ENV Instantiated residuals stay
+/// unsubstituted (`rlib/jit.py` `ConditionalCallEntry`).
+fn instantiated_unstructured(llbc: &Llbc, fd: &FunDecl) -> Option<Unstructured> {
+    if fun_decl_name_path_is_host_env(fd) {
+        return None;
+    }
+    let inst = fd.item_meta.instantiation()?;
+    let generics = instantiation_generic_args(inst, llbc).unwrap_or(inst);
+    let (types, const_generics) = crate::front::clause_spec::generic_args_lists(generics);
+    let trait_refs = intern_call_trait_refs(generics);
+    if types.is_empty() && const_generics.is_empty() && trait_refs.is_empty() {
+        return None;
+    }
+    crate::front::clause_spec::substituted_unstructured(
+        fd,
+        llbc,
+        &trait_refs,
+        &types,
+        &const_generics,
+    )
+}
+
+/// Unstructured body of `fd`: identity `Arg::get`, else the Instantiated
+/// substitution, else the template body.
+fn unstructured_body_for_decl(llbc: &Llbc, fd: &FunDecl) -> Option<Unstructured> {
+    maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
+        .or_else(|| instantiated_unstructured(llbc, fd))
+        .or_else(|| fd.unstructured())
+}
+
 /// `Ref` / `RawPtr` prefixes `PtrRepr.rtype_getattr` keeps on a field
 /// whose payload is a type variable ([`tyref_subst_bound_typevar`]).
 /// `&B` with `B = [u8]` is `&[u8]`, the two-word window
@@ -4474,11 +4506,18 @@ impl<'l> CrateLowering<'l> {
         fd: &FunDecl,
         stamp: &GraphStamp,
     ) -> Option<crate::model::FunctionGraph> {
-        let locals = fd.unstructured_locals()?;
+        // Same substituted locals `build_decl_body` / `declare_spec` stamp
+        // (`substituted_unstructured` / `FunctionDesc.cachedgraph`).
+        // `FunDecl::unstructured_locals` is the template `Option<v0>`:
+        // `tyref_is_void_zst` then paints Instantiated `self` Void while
+        // the body Input is the GCREF word, and `stamp_declared` cannot
+        // keep both.
+        let body = unstructured_body_for_decl(self.llbc, fd)?;
+        let locals = &body.locals;
         let mut graph = crate::model::FunctionGraph::new(graph_name_of(self.llbc, fd));
         let residual = fun_decl_is_dont_look_inside(self.llbc, fd, &self.state.dont_look_inside);
         let cells = gc_mut_ref_param_locals(
-            &locals,
+            locals,
             self.llbc,
             &self.state.tombstoned_leaves,
             &self.state.gc_struct_ids,
@@ -4487,7 +4526,7 @@ impl<'l> CrateLowering<'l> {
             Some(&self.state.struct_fields),
         );
         let option_cells = gc_mut_ref_option_param_locals(
-            &locals,
+            locals,
             self.llbc,
             &self.state.tombstoned_leaves,
             &self.state.gc_struct_ids,
@@ -4495,13 +4534,10 @@ impl<'l> CrateLowering<'l> {
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
         );
-        let block_u8 = unstructured_if_naked_pair_slice(fd, self.llbc)
-            .as_ref()
-            .map(|body| bytes_block_chars_view_locals(body, self.llbc))
-            .unwrap_or_default();
+        let block_u8 = bytes_block_chars_view_locals(&body, self.llbc);
         pygraph_initial_block(
             &mut graph,
-            &locals,
+            locals,
             self.llbc,
             fd.generics.as_ref(),
             trait_impl_id_for_fundecl(fd),
@@ -4512,7 +4548,7 @@ impl<'l> CrateLowering<'l> {
             fundecl_keeps_zst_self(
                 self.llbc,
                 fd,
-                Some(&locals),
+                Some(locals),
                 &self.state.tombstoned_leaves,
                 &self.state.gc_struct_ids,
                 &self.state.raw_alloc_flavor_structs,
@@ -4524,7 +4560,7 @@ impl<'l> CrateLowering<'l> {
             Some(&self.state.struct_fields),
         );
         let len_shadow = pair_len_shadows_of(
-            &locals,
+            locals,
             self.llbc,
             &[],
             &[],
@@ -4533,10 +4569,18 @@ impl<'l> CrateLowering<'l> {
             &block_u8,
             self.static_addrs.error_carrier,
         );
+        // Local 0 is the return place after substitution, as
+        // `spec_header_graph` reads it. The template signature still
+        // names the generic Result.
+        let output = locals
+            .locals
+            .first()
+            .map(|local| &local.ty)
+            .unwrap_or(&fd.signature.output);
         rewrite_exception_transformed_input_ops(
             &mut graph,
-            &locals,
-            &fd.signature.output,
+            locals,
+            output,
             self.llbc,
             self.static_addrs.error_carrier,
             &len_shadow,
@@ -4545,11 +4589,7 @@ impl<'l> CrateLowering<'l> {
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
         );
-        if declared_result_is_unit(
-            &fd.signature.output,
-            self.llbc,
-            self.static_addrs.error_carrier,
-        ) {
+        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier) {
             graph.return_type = Some("()".to_string());
         }
         Some(stamp.apply(graph))
@@ -5331,10 +5371,7 @@ fn prepare_fun_decl_unstructured(
     fd: &FunDecl,
     always_inline: &std::collections::HashSet<String>,
 ) -> Result<Unstructured, DeclBuildError> {
-    let Some(mut body) =
-        maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
-            .or_else(|| fd.unstructured())
-    else {
+    let Some(mut body) = unstructured_body_for_decl(llbc, fd) else {
         return Err(DeclBuildError::NoBody);
     };
     clear_unreachable_blocks(llbc, &mut body);
@@ -10699,15 +10736,12 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
 ) -> Result<FunctionGraph, LowerError> {
     let empty_effects = std::sync::Mutex::new(std::collections::HashMap::new());
     let effects = gc_root_effects.unwrap_or(&empty_effects);
-    let mut u =
-        maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
-            .or_else(|| fd.unstructured())
-            .ok_or_else(|| {
-                LowerError::Unsupported(format!(
-                    "{}: no Unstructured body (extracted with --ullbc?)",
-                    fd.item_meta.name_path_str()
-                ))
-            })?;
+    let mut u = unstructured_body_for_decl(llbc, fd).ok_or_else(|| {
+        LowerError::Unsupported(format!(
+            "{}: no Unstructured body (extracted with --ullbc?)",
+            fd.item_meta.name_path_str()
+        ))
+    })?;
     elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
     elaborate_vec_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
@@ -10864,15 +10898,12 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     input_bindings: crate::front::repr_binding::BindingKey,
     binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
 ) -> Result<FunctionGraph, LowerError> {
-    let mut u =
-        maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
-            .or_else(|| fd.unstructured())
-            .ok_or_else(|| {
-                LowerError::Unsupported(format!(
-                    "{}: no Unstructured body (extracted with --ullbc?)",
-                    fd.item_meta.name_path_str()
-                ))
-            })?;
+    let mut u = unstructured_body_for_decl(llbc, fd).ok_or_else(|| {
+        LowerError::Unsupported(format!(
+            "{}: no Unstructured body (extracted with --ullbc?)",
+            fd.item_meta.name_path_str()
+        ))
+    })?;
     elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
     elaborate_vec_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
@@ -11175,13 +11206,14 @@ fn graph_name_for_bindings(
 
 /// The leaf a Charon-monomorphized copy registers and is called under:
 /// [`crate::front::clause_spec::spec_leaf`] of its template leaf and its
-/// instance arguments.  `None` for an item Charon did not instantiate, and
-/// for a bodyless instance of a foreign or std declaration: that is one
-/// external whatever it is instantiated at, so it keeps the template path, as
-/// an opaque callee does in `enqueue_spec`.  A bodyless instance of a local
-/// crate's item is the copy that crate's own LLBC carries a body for, so it
-/// takes the same leaf and a call across the crate boundary resolves to that
-/// copy.
+/// instance arguments (`FunctionDesc.cachedgraph`). `None` for an item
+/// Charon did not instantiate, and for a HOST_ENV residual (`rlib/jit.py`
+/// `ConditionalCallEntry`): that is one ExtRegistry object. Spec-suffixing
+/// it makes Layer-1 miss the declined template and Layer-3b miss the
+/// builtin leaf, so `FunctionDesc.pycall` would walk the unique template
+/// graph. A bodyless foreign instance is still that copy: each
+/// substitution is its own FunctionDesc, the same way a look-inside
+/// generic is.
 fn instance_leaf(llbc: &Llbc, fd: &FunDecl) -> Option<String> {
     let args = fd.item_meta.instantiation()?;
     // A HOST_ENV residual (`rlib/jit.py ConditionalCallEntry`) is one
@@ -11190,15 +11222,6 @@ fn instance_leaf(llbc: &Llbc, fd: &FunDecl) -> Option<String> {
     // leaf, so `FunctionDesc.pycall` walks the unique template graph.
     if fun_decl_name_path_is_host_env(fd) {
         return None;
-    }
-    if !crate::front::clause_spec::decl_has_unstructured_body(fd) {
-        let sibling = fd.item_meta.name.first().is_some_and(|seg| {
-            matches!(seg, NameSeg::Ident { ident: (root, _) }
-                if crate::local_crates::is_local_crate_root(root))
-        });
-        if !sibling {
-            return None;
-        }
     }
     let name = fd.item_meta.name_path_str();
     let leaf = name.rsplit("::").next().unwrap_or(&name);

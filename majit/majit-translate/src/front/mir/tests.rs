@@ -2284,7 +2284,19 @@ fn int_to_registered_gc_ptr_emits_cast_int_to_ptr_then_instance() {
     let py_ptr = serde_json::json!({"RawPtr": [adt(0), "Mut"]});
     let gcref_ptr = serde_json::json!({"RawPtr": [adt(1), "Mut"]});
     let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let cast_fn = |def_id: u64, name: &str, dest_ty: &serde_json::Value| {
+    let cast_fn = |def_id: u64, name: &str, dest_ty: &serde_json::Value, rvalue: bool| {
+        let assign = if rvalue {
+            serde_json::json!({"Cast": [
+                {"PtrWithExposedProvenance": dest_ty.clone()},
+                {"Move": place(1, &src_ty)},
+                dest_ty.clone()
+            ]})
+        } else {
+            serde_json::json!({"UnaryOp": [
+                {"Cast": {"PtrWithExposedProvenance": dest_ty.clone()}},
+                {"Move": place(1, &src_ty)}
+            ]})
+        };
         serde_json::json!({
             "def_id": def_id,
             "item_meta": fixture_item_meta(ident_path(&["fixture", name])),
@@ -2302,13 +2314,7 @@ fn int_to_registered_gc_ptr_emits_cast_int_to_ptr_then_instance() {
                 "body": [{
                     "statements": [{
                         "span": span,
-                        "kind": {"Assign": [
-                            place(0, dest_ty),
-                            {"UnaryOp": [
-                                {"Cast": {"PtrWithExposedProvenance": dest_ty.clone()}},
-                                {"Move": place(1, &src_ty)}
-                            ]}
-                        ]}
+                        "kind": {"Assign": [place(0, dest_ty), assign]}
                     }],
                     "terminator": {"span": span, "kind": "Return"}
                 }]
@@ -2331,8 +2337,10 @@ fn int_to_registered_gc_ptr_emits_cast_int_to_ptr_then_instance() {
             "crate_name": "fixture",
             "type_decls": [object_decl, gcref],
             "fun_decls": [
-                cast_fn(0, "as_pyobject", &py_ptr),
-                cast_fn(1, "as_gcref", &gcref_ptr)
+                cast_fn(0, "as_pyobject", &py_ptr, false),
+                cast_fn(1, "as_gcref", &gcref_ptr, false),
+                cast_fn(2, "as_gcref_rvalue", &gcref_ptr, true),
+                cast_fn(3, "as_pyobject_rvalue", &py_ptr, true)
             ],
             "global_decls": [],
             "trait_decls": [gctype],
@@ -2389,6 +2397,218 @@ fn int_to_registered_gc_ptr_emits_cast_int_to_ptr_then_instance() {
             }),
         "GCREF dest is not narrowed to an instance; graph={}",
         gcref_graph.dump()
+    );
+    let gcref_rvalue = crate::test_support::lower_function(&llbc, "as_gcref_rvalue")
+        .expect("lower as_gcref_rvalue");
+    assert!(
+        gcref_rvalue
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| is_cast_int_to_ptr(&op.kind)),
+        "Rvalue::Cast int→GCREF keeps ann_cast_int_to_ptr; graph={}",
+        gcref_rvalue.dump()
+    );
+    assert!(
+        !gcref_rvalue
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                crate::model::cast_instance_root(&op.kind)
+                    .is_some_and(|root| root.contains("GCREF") || root.contains("GCREFOpaque"))
+            }),
+        "Rvalue::Cast GCREF dest is not narrowed to an instance; graph={}",
+        gcref_rvalue.dump()
+    );
+    let py_rvalue = crate::test_support::lower_function(&llbc, "as_pyobject_rvalue")
+        .expect("lower as_pyobject_rvalue");
+    assert!(
+        py_rvalue
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| is_cast_int_to_ptr(&op.kind)),
+        "Rvalue::Cast int→PyObjectRef keeps ann_cast_int_to_ptr; graph={}",
+        py_rvalue.dump()
+    );
+    assert!(
+        py_rvalue
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                crate::model::cast_instance_root(&op.kind)
+                    .is_some_and(|root| root.contains("PyObject"))
+            }),
+        "Rvalue::Cast int→PyObjectRef then cast_gcref_to_instance; graph={}",
+        py_rvalue.dump()
+    );
+}
+
+/// Instantiated `Option<*mut GCREFOpaque>` `self` Input is the GCREF word
+/// (`substituted_unstructured` of `item_meta.instantiation()`), not Void
+/// of generic `Option<v0>` (`tyref_is_void_zst`).
+#[test]
+fn instantiated_option_gcref_self_input_is_gcref() {
+    use crate::model::{OpKind, ValueType};
+    let span = fixture_span();
+    let option_td = option_enum(0);
+    let gcref = struct_decl(
+        1,
+        ident_path(&["majit_gc", "header", "GCREFOpaque"]),
+        serde_json::json!([]),
+        false,
+    );
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let opt_tvar = option_adt_node(0, tvar);
+    let gcref_ptr = serde_json::json!({"RawPtr": [adt_node(1), "Mut"]});
+    let inst_args = serde_json::json!({
+        "regions": [],
+        "types": [gcref_ptr],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let branch = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["option", 0]},
+                {"Ident": ["Option", 0]},
+                {"Ident": ["branch", 0]},
+                {"Instantiated": {
+                    "params": {},
+                    "kind": "Other",
+                    "skip_binder": inst_args
+                }}
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [opt_tvar.clone()],
+            "output": unit.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": unit.clone()},
+                {"index": 1, "name": "self", "span": span, "ty": opt_tvar.clone()}
+            ]},
+            "body": [{
+                "statements": [],
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_td, gcref],
+            "fun_decls": [branch],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "branch")
+        .expect("lower Instantiated Option::branch");
+    let self_input = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Input {
+                name,
+                ty,
+                class_root,
+                ..
+            } if name == "self" => Some((ty.clone(), class_root.clone())),
+            _ => None,
+        })
+        .expect("self Input");
+    assert!(
+        !matches!(self_input.0, ValueType::Void),
+        "Instantiated Option<GCREF> self is not Void; graph={}",
+        graph.dump()
+    );
+    assert!(
+        self_input
+            .1
+            .as_deref()
+            .is_some_and(crate::annotator::bookkeeper::is_gcref_type_spelling),
+        "Instantiated Option<GCREF> self stamps GCREF, got {:?}; graph={}",
+        self_input.1,
+        graph.dump()
+    );
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(&llbc),
+        crate::HostStaticAddrs::default(),
+        &[],
+        &["branch"],
+    )
+    .expect("Instantiated Option::branch SemanticProgram");
+    let func = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains("branch"))
+        .expect("declared Instantiated branch");
+    let header_self = func
+        .lazy_graph()
+        .header()
+        .block(func.lazy_graph().header().startblock)
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Input {
+                name,
+                ty,
+                class_root,
+                ..
+            } if name == "self" => Some((ty.clone(), class_root.clone())),
+            _ => None,
+        });
+    let built = func.graph();
+    let built_self = built
+        .block(built.startblock)
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Input {
+                name,
+                ty,
+                class_root,
+                ..
+            } if name == "self" => Some((ty.clone(), class_root.clone())),
+            _ => None,
+        });
+    assert!(
+        header_self
+            .as_ref()
+            .is_some_and(|(ty, root)| !matches!(ty, ValueType::Void)
+                && root
+                    .as_deref()
+                    .is_some_and(crate::annotator::bookkeeper::is_gcref_type_spelling)),
+        "Instantiated header self is GCREF; header={header_self:?} built={built_self:?} name={}",
+        func.name
+    );
+    assert_eq!(
+        header_self, built_self,
+        "stamp_declared header/body Input; name={}",
+        func.name
     );
 }
 

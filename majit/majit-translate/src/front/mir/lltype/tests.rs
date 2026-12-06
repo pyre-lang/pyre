@@ -28038,6 +28038,74 @@ fn foreign_opaque_gcrefopaque_ptr_is_gcref_ref() {
     );
 }
 
+/// Production `GCREFOpaque` is Foreign Opaque with `size.chosen`
+/// `Deduplicated` 0 and field offsets `{chosen: 0}` (`layout_for_target`
+/// yields `Some` with `size == None`). Generic Option may record a
+/// size-0 layout (`tyref_is_zero_sized`). `Option<*mut GCREFOpaque>` is
+/// still `llmemory.GCREF`'s null niche; `tyref_is_void_zst` must not
+/// paint Void (`input_param_value_type`).
+#[test]
+fn option_of_foreign_opaque_gcrefopaque_is_pointer_niche() {
+    let mut option = option_enum(0);
+    option["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 0,
+            "align": 8,
+            "variant_layouts": [
+                {"field_offsets": []},
+                {"field_offsets": [0]}
+            ],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let opaque = serde_json::json!({
+        "def_id": 1,
+        "item_meta": crate::front::mir::tests::interior_meta(
+            &["majit_gc", "header", "GCREFOpaque"],
+            false,
+        ),
+        "kind": "Opaque",
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": {"chosen": {"Deduplicated": 0}},
+                "align": {"chosen": 1},
+                "variant_layouts": [{"field_offsets": [{"chosen": 0, "guarantee": null}]}],
+                "repr": {"transparent": false}
+            }
+        }]
+    });
+    let llbc =
+        crate::front::mir::tests::llbc_with_types("pyre_interpreter", vec![option, opaque], vec![]);
+    let payload = TyRef::Other(raw_mut_adt(1).into());
+    let opt_ty = option_adt_ty(raw_mut_adt(1));
+    let ty = TyRef::Other(opt_ty.clone().into());
+    assert!(
+        tyref_is_gcref_spelling(&payload, &llbc),
+        "payload is llmemory.GCREF"
+    );
+    assert!(
+        tyref_is_niche_option(&ty, &llbc),
+        "Option<GCREF> is the null-pointer niche"
+    );
+    assert!(
+        !tyref_is_void_zst(&ty, &llbc),
+        "Option<GCREF> is not Void even with size-0 generic Option layout"
+    );
+    let (gcref_ty_in, gcref_class) = stamp_option_self_input(&llbc, &opt_ty);
+    assert!(
+        !matches!(gcref_ty_in, ValueType::Void),
+        "GCREF Option self is not Void, got {gcref_ty_in:?}"
+    );
+    assert!(
+        gcref_class
+            .as_deref()
+            .is_some_and(crate::annotator::bookkeeper::is_gcref_type_spelling),
+        "Input stamp of Option<*mut GCREFOpaque> is GCREF, got {gcref_class:?}"
+    );
+}
+
 /// `w_code_get_ptr` returns `*const CodeObject`. `history.py` `getkind`
 /// of that raw `Ptr` is `'int'` (`rclass.py` `getgcflavor`). The header
 /// stamps `raw:<owner>` so `call.py` `RESULT == FUNC.RESULT` rewrites a

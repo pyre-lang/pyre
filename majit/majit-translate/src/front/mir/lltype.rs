@@ -1637,11 +1637,18 @@ pub(in crate::front::mir) fn collect_fn_stubs_from_llbc_if(
         };
         push_key(identity.segments.clone());
         push_key(harvest.segments.clone());
-        push_key(name_path);
-        if let Some((owner_qualified, leaf)) = impl_method_owner_for_fundecl(llbc, fd) {
+        // `name_path()` drops `Instantiated` (`template_name`). Two
+        // substitutions of one bodyless generic would alias that
+        // template spelling onto two FunctionDescs
+        // (`Bookkeeper.getdesc`). A Charon instance already occupies
+        // `registered_leaf` / `spec_leaf`.
+        if instance_leaf(llbc, fd).is_none() {
+            push_key(name_path);
+        }
+        if let Some((owner_qualified, _)) = impl_method_owner_for_fundecl(llbc, fd) {
             let mut type_split: Vec<String> =
                 owner_qualified.split("::").map(String::from).collect();
-            type_split.push(leaf);
+            type_split.push(registered_leaf(llbc, fd));
             push_key(type_split);
         }
         // Prefer the Charon body's declared parameter names
@@ -1840,7 +1847,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
         if fd.is_global_initializer().is_some() {
             continue;
         }
-        if let Some((owner_qualified, leaf)) = impl_method_owner_for_fundecl(llbc, fd) {
+        if let Some((owner_qualified, _)) = impl_method_owner_for_fundecl(llbc, fd) {
             let Some(owner_def_id) = impl_owner_adt_def_id_for_fundecl(llbc, fd) else {
                 continue;
             };
@@ -1869,6 +1876,12 @@ pub(crate) fn collect_foreign_opaque_method_externals(
                 continue;
             };
             let signature = Signature::new(fundecl_stub_argnames(fd), None, None);
+            // `registered_leaf` is `spec_leaf` when Charon instantiated
+            // this FunDecl (`FunctionDesc.cachedgraph`). A bodyless
+            // generic is one `register_external` per substitution
+            // (`extfunc.py`), not one HostObject for every Instantiated
+            // copy of the template leaf.
+            let leaf = registered_leaf(llbc, fd);
             let mut segments: Vec<String> =
                 owner_qualified.split("::").map(str::to_string).collect();
             segments.push(leaf.clone());
@@ -13085,20 +13098,28 @@ pub(in crate::front::mir) fn tyref_niche_option_payload_paint(
     None
 }
 
-/// Pointee class of a pointer-niche `Option<&T>` / `Option<&mut T>`.
+/// Pointee class of a pointer-niche `Option<&T>` / `Option<&mut T>` /
+/// `Option<GCREF>`.
 ///
 /// Dest intern's that class (`Lowering::option_payload_instance_class_root`);
 /// a harvested `raw_word_owner` then stays `SomePtr`
-/// (`Bookkeeper::by_value_payload_annotation`). `Option<*mut T>` keeps
-/// today's payload-class CAST (`option_residual_narrow_root`). A remaining
-/// pointer after one `Ref` (`Option<&*mut T>`) is a slot address
-/// (`rdict.py` `ll_get`), not class `T`.
+/// (`Bookkeeper::by_value_payload_annotation`). `Option<*mut T>` of a
+/// classed T keeps today's payload-class CAST
+/// (`option_residual_narrow_root`). `Option<GCREF>` payload is
+/// `RawPtr(GCREFOpaque)`, not `Ref`: `llmemory.py` `GCREF` is that word
+/// (`lltype.py` `ann_cast_int_to_ptr` / `rbuiltin.py`
+/// `rtype_cast_int_to_ptr`). A remaining pointer after one `Ref`
+/// (`Option<&*mut T>`) is a slot address (`rdict.py` `ll_get`), not
+/// class `T`.
 fn niche_option_pointee_class_root(
     ty: &TyRef,
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
     let payload = crate::front::result_exc::tyref_option_payload(ty, llbc)?;
+    if tyref_is_gcref_spelling(&payload, llbc) {
+        return Some(niche_option_payload_inner_spelling(&payload, llbc));
+    }
     let payload_node = tyref_node(&payload, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
     if option_payload_remaining_pointer(payload_node, llbc) {
         return None;
@@ -13250,6 +13271,18 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
     // data word for `None`.
     if tyref_is_u8_window(ty, llbc) {
         return false;
+    }
+    // `llmemory.GCREF` (`Ptr(GCREFOpaque)`). A Foreign Opaque
+    // `GCREFOpaque` pointee (`GcType` in majit-gc) may record a layout
+    // whose `size.chosen` is `Deduplicated` and whose field offsets
+    // Charon left as `{chosen: 0}` objects; `layout_for_target` then
+    // yields `Some` with `size == None`, or `None` while `td.layout` is
+    // Some, so the raw-ptr+ADT arm below declines. The spelling is
+    // still one nullable pointer word (`tyref_is_gcref_spelling`).
+    if crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .is_some_and(|payload| tyref_is_gcref_spelling(&payload, llbc))
+    {
+        return true;
     }
     // `Option` of an rstr `STR` value is the nullable string: `None` is
     // the null `STR` pointer (`StringRepr.convert_const(None)`), `Some`

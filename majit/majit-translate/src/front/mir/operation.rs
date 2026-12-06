@@ -4424,6 +4424,31 @@ impl<'a> Lowering<'a> {
         LinkArg::Value(narrowed)
     }
 
+    /// Int → declared pointer: 1-arg `lltype.cast_int_to_ptr` then
+    /// [`Self::recast_gcref_word_to_registered_dest`] (`rbuiltin.py`
+    /// `rtype_cast_int_to_ptr`). A GCREF dest stays SomePtr
+    /// (`ann_cast_int_to_ptr`). Shared by UnaryOp Cast and `Rvalue::Cast`.
+    fn emit_int_to_declared_ptr(
+        &mut self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        dst_kind: ValueType,
+        arg: Variable,
+        segments: Vec<String>,
+    ) -> Variable {
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let op = OpKind::Call {
+            target: CallTarget::function_path(segments),
+            args: crate::model::call_args(vec![arg]),
+            result_ty: dst_kind,
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.push_op_with_result_var(bb_id, op, res.clone());
+        self.recast_gcref_word_to_registered_dest(bb_id, dest_ty, res)
+    }
+
     /// Narrow a GCREF word onto a registered GC pointer dest (`PyObjectRef`).
     /// `cast_gcref_to_instance` (`rgc.py`) / `annotationoftype`
     /// (`signature.py`) of the class: `SomeInstance(class, can_be_None)`.
@@ -5751,9 +5776,15 @@ impl<'a> Lowering<'a> {
                     // (`jtransform.py rewrite_op_cast_opaque_ptr`), then
                     // narrow to the dest class: a GCREF orig used as
                     // `PyObjectRef` must become `SomeInstance(PyObject)`,
-                    // not keep `SomePtr(GCREF)`. A flavor-raw dest is
-                    // int-banked (`rclass.py getgcflavor`); folding would
-                    // leave a GC `*const ()` actual against FUNC.ARGS Int.
+                    // not keep `SomePtr(GCREF)`. Dest GCREF of a classed
+                    // orig is `cast_instance_to_gcref` (`rgc.py`). A
+                    // flavor-raw dest is int-banked (`rclass.py
+                    // getgcflavor`); folding would leave a GC `*const ()`
+                    // actual against FUNC.ARGS Int. A true integer dest
+                    // GCREF (`(raw as usize + H) as GCREF`) is not in
+                    // this map: `int_add` is not `cast_ptr_to_int`, so
+                    // it falls through to `emit_int_to_declared_ptr`
+                    // (`rbuiltin.py` `rtype_cast_int_to_ptr`).
                     if matches!(dst_kind, ValueType::Ref(_) | ValueType::Str)
                         && flavor_raw_pointer_class_root(
                             dest_ty,
@@ -5845,6 +5876,21 @@ impl<'a> Lowering<'a> {
                             .and_then(|s| cast_call_segments(s, &dst_kind))
                         {
                             Some(segments) => {
+                                // 1-arg `ann_cast_int_to_ptr` is SomePtr(GCREF).
+                                // A registered GC dest (`PyObjectRef`) is
+                                // `cast_gcref_to_instance` / `annotationoftype`.
+                                if matches!(src_kind, Some(ValueType::Int | ValueType::Unsigned))
+                                    && matches!(dst_kind, ValueType::Ref(_))
+                                {
+                                    let recast = self.emit_int_to_declared_ptr(
+                                        mir_bb,
+                                        dest_ty,
+                                        dst_kind.clone(),
+                                        arg,
+                                        segments,
+                                    );
+                                    return Ok((None, recast));
+                                }
                                 let res = self
                                     .graph
                                     .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -5858,18 +5904,6 @@ impl<'a> Lowering<'a> {
                                     args: crate::model::call_args(vec![arg]),
                                     result_ty: dst_kind.clone(),
                                 };
-                                // 1-arg `ann_cast_int_to_ptr` is SomePtr(GCREF).
-                                // A registered GC dest (`PyObjectRef`) is
-                                // `cast_gcref_to_instance` / `annotationoftype`.
-                                if matches!(src_kind, Some(ValueType::Int | ValueType::Unsigned))
-                                    && matches!(dst_kind, ValueType::Ref(_))
-                                {
-                                    let bb_id = self.emit_bb(mir_bb);
-                                    self.graph.push_op_with_result_var(bb_id, op, res.clone());
-                                    let recast = self
-                                        .recast_gcref_word_to_registered_dest(bb_id, dest_ty, res);
-                                    return Ok((None, recast));
-                                }
                                 (Some(op), res)
                             }
                             // Same bank (or a bank pair with no host cast
@@ -6608,6 +6642,21 @@ impl<'a> Lowering<'a> {
                         ));
                     }
                     return Ok((Some(bank), converted));
+                }
+                // Int → Ref: `lltype.cast_int_to_ptr`. UnaryOp Cast already
+                // emits this (`cast_call_segments` / `rbuiltin.py`
+                // `rtype_cast_int_to_ptr`). rustc `as GCREF` after integer
+                // add is `Rvalue::Cast` (`PtrWithExposedProvenance`);
+                // aliasing the Signed word onto the GCREF dest
+                // (`Some((raw as usize + H) as GCREF)`) is the producer
+                // of `real=Signed` on Option::branch `self`.
+                if matches!(src_kind, Some(ValueType::Int | ValueType::Unsigned))
+                    && matches!(dst_kind, ValueType::Ref(_))
+                    && let Some(src) = src_kind.as_ref()
+                    && let Some(segments) = cast_call_segments(src, &dst_kind)
+                {
+                    let recast = self.emit_int_to_declared_ptr(mir_bb, &ty, dst_kind, v, segments);
+                    return Ok((None, recast));
                 }
                 Ok((None, v))
             }

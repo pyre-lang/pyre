@@ -2313,17 +2313,16 @@ mod tests {
             spec_leaf("f", 0, &args, &llbc),
             spec_leaf("f", 1, &args, &llbc)
         );
-        // An instance with no body is the external declaration itself.
-        assert_eq!(graph_name(2), "fixture::m::f");
-        assert_eq!(graph_name(3), "sibling::m::f");
-        // unless its crate is one of the local crates: that crate's own LLBC
-        // carries the body, registered under the same spec leaf.
-        crate::local_crates::with_local_crate_root("sibling", || {
-            assert_eq!(
-                graph_name(3),
-                format!("m::{}", spec_leaf("f", 3, &args, &llbc))
-            );
-        });
+        // A bodyless Instantiated copy is still `spec_leaf`
+        // (`FunctionDesc.cachedgraph`). HOST_ENV is the exception.
+        assert_eq!(
+            graph_name(2),
+            format!("m::{}", spec_leaf("f", 2, &args, &llbc))
+        );
+        assert_eq!(
+            graph_name(3),
+            format!("m::{}", spec_leaf("f", 3, &args, &llbc))
+        );
     }
 
     /// `&T` stays distinct from `T`.

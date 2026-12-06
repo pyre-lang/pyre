@@ -18,10 +18,7 @@ use super::classdesc::ClassDef;
 use super::description::{
     DescKey, FunctionDesc, GraphBuilder, GraphCacheKey, SourceGraph, SpecializeResult,
 };
-use super::model::{
-    AnnotatorError, KnownType, SomeInstance, SomeObjectTrait, SomeValue, SomeValueTag, not_const,
-    unionof,
-};
+use super::model::{AnnotatorError, SomeInstance, SomeObjectTrait, SomeValue, not_const, unionof};
 use crate::flowspace::argument::Signature;
 use crate::flowspace::bytecode::HostCode;
 use crate::flowspace::model::{
@@ -238,75 +235,6 @@ pub fn flatten_star_args<'a>(
     Ok((flattened_s, key_suffix, builder))
 }
 
-/// `specialize.py` `specialize_argtype` / `specialize_arglistitemtype`
-/// cache key for one argument of a bodyless external. List items and
-/// iterator containers are the generic substitution
-/// (`FunctionDesc.cachedgraph`); `SomeList.knowntype` is always `list`.
-fn instantiation_arg_key(s: &SomeValue) -> GraphCacheKey {
-    match s {
-        SomeValue::List(list) => GraphCacheKey::Tuple(vec![
-            GraphCacheKey::KnownType(KnownType::List),
-            FunctionDesc::argtype_knowntype_key(&list.listdef.s_value()),
-        ]),
-        SomeValue::Iterator(it) => {
-            let mut parts = vec![GraphCacheKey::KnownType(KnownType::Iterator)];
-            parts.extend(it.variant.iter().cloned().map(GraphCacheKey::String));
-            parts.push(instantiation_arg_key(&it.s_container));
-            GraphCacheKey::Tuple(parts)
-        }
-        SomeValue::RustVec(v) => GraphCacheKey::Tuple(vec![
-            GraphCacheKey::SomeValueTag(SomeValueTag::RustVec),
-            FunctionDesc::argtype_knowntype_key(&v.s_item),
-        ]),
-        SomeValue::Tuple(t) => {
-            let mut parts = vec![GraphCacheKey::KnownType(KnownType::Tuple)];
-            parts.extend(t.items.iter().map(FunctionDesc::argtype_knowntype_key));
-            GraphCacheKey::Tuple(parts)
-        }
-        SomeValue::Dict(d) => GraphCacheKey::Tuple(vec![
-            GraphCacheKey::KnownType(KnownType::OrderedDict),
-            FunctionDesc::argtype_knowntype_key(&d.dictdef.s_key()),
-            FunctionDesc::argtype_knowntype_key(&d.dictdef.s_value()),
-        ]),
-        SomeValue::Ptr(_) | SomeValue::InteriorPtr(_) => {
-            match crate::translator::rtyper::llannotation::annotation_to_lltype(s, None) {
-                Ok(lltype) => GraphCacheKey::LowLevelType(lltype),
-                Err(_) => GraphCacheKey::SomeValueTag(s.tag()),
-            }
-        }
-        _ => FunctionDesc::argtype_knowntype_key(s),
-    }
-}
-
-fn instantiation_sensitive(s: &SomeValue) -> bool {
-    matches!(
-        s,
-        SomeValue::List(_)
-            | SomeValue::Iterator(_)
-            | SomeValue::RustVec(_)
-            | SomeValue::Tuple(_)
-            | SomeValue::Dict(_)
-            | SomeValue::Instance(_)
-            | SomeValue::Ptr(_)
-            | SomeValue::InteriorPtr(_)
-    )
-}
-
-fn compose_cache_key(key: GraphCacheKey, extra: Vec<GraphCacheKey>) -> GraphCacheKey {
-    match key {
-        GraphCacheKey::None => GraphCacheKey::Tuple(extra),
-        GraphCacheKey::Tuple(mut parts) => {
-            parts.extend(extra);
-            GraphCacheKey::Tuple(parts)
-        }
-        other => {
-            let mut parts = vec![other];
-            parts.extend(extra);
-            GraphCacheKey::Tuple(parts)
-        }
-    }
-}
-
 /// RPython `default_specialize(funcdesc, args_s)` (specialize.py).
 pub fn default_specialize(
     funcdesc: &FunctionDesc,
@@ -333,64 +261,13 @@ pub fn default_specialize(
         .and_then(|pyobj| pyobj.user_function())
         .and_then(|func| func._jit_look_inside_)
         .unwrap_or(true);
+    // `specialize.py` `default_specialize` keys only `flatten_star_args`
+    // and `access_directly`. Pointer lltypes belong to
     // `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
-    // keys `cachedgraph` on `annotation_to_lltype(s_obj)` for every
-    // pointer argument (`specialize__ll` / `default_specialize`). Port
-    // that for `SomePtr` / `SomeInteriorPtr` so one leftover helper is
-    // specialized per leftover `InteriorPtrRepr.lowleveltype`. Integer
-    // / class graphs (no pointer args) keep the unkeyed cache. Compose
-    // before the `access_directly` wrap so that flag stays
-    // `(AccessDirect, key)` (`getuniquenondirectgraph`).
-    //
-    // A bodyless external (`register_external` /
-    // `SomeExternalFunction.call`) is one `FunctionDesc` for every
-    // generic instantiation: the leaf has no `__spec_`
-    // (`FunctionDesc.cachedgraph`). `specialize.py`
-    // `specialize_argtype` / `specialize_arglistitemtype` key
-    // `cachedgraph` per argument type so `mergeinputargs` does not
-    // union `SomeList` item types (`listdef.py` `ListItem.merge`).
-    // Look-inside graphs keep the pointer-only key.
-    if funcdesc.has_external_registration() {
-        let mut inst_keys = Vec::new();
-        let mut saw_instantiation = false;
-        for slot in inputcells.iter() {
-            let Some(s_obj) = slot else {
-                inst_keys.push(GraphCacheKey::None);
-                continue;
-            };
-            if instantiation_sensitive(s_obj) {
-                saw_instantiation = true;
-            }
-            inst_keys.push(instantiation_arg_key(s_obj));
-        }
-        if saw_instantiation {
-            key = compose_cache_key(key, inst_keys);
-        }
-    } else {
-        let mut ptr_keys = Vec::new();
-        let mut saw_ptr = false;
-        for slot in inputcells.iter() {
-            let Some(s_obj) = slot else {
-                ptr_keys.push(GraphCacheKey::None);
-                continue;
-            };
-            if matches!(s_obj, SomeValue::Ptr(_) | SomeValue::InteriorPtr(_)) {
-                saw_ptr = true;
-                ptr_keys.push(
-                    match crate::translator::rtyper::llannotation::annotation_to_lltype(s_obj, None)
-                    {
-                        Ok(lltype) => GraphCacheKey::LowLevelType(lltype),
-                        Err(_) => GraphCacheKey::SomeValueTag(s_obj.tag()),
-                    },
-                );
-            } else {
-                ptr_keys.push(GraphCacheKey::SomeValueTag(s_obj.tag()));
-            }
-        }
-        if saw_ptr {
-            key = compose_cache_key(key, ptr_keys);
-        }
-    }
+    // (`specialize:ll`). A generic instantiation is
+    // already a distinct FunctionDesc (`spec_leaf` /
+    // `FunctionDesc.cachedgraph`); `register_external` keys that
+    // HostObject (`extfunc.py`).
     let mut access_directly = false;
     for slot in inputcells.iter_mut() {
         let Some(s_obj) = slot else {
