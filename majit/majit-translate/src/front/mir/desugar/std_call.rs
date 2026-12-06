@@ -58,7 +58,7 @@ fn format_memo_place(kind: &PlaceKind) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MemoKey {
     Str(String),
-    Int(i64),
+    Int(i128),
     Bool(bool),
 }
 
@@ -76,11 +76,41 @@ fn format_memo_args(keys: &[MemoKey]) -> String {
 fn memo_key_from_const_lit(lit: ConstLit) -> Option<MemoKey> {
     match lit {
         ConstLit::Str(s) => Some(MemoKey::Str(s)),
-        ConstLit::Int(n) => Some(MemoKey::Int(n)),
-        ConstLit::UInt(n) => Some(MemoKey::Int(n as i64)),
+        ConstLit::Int(n) => Some(MemoKey::Int(i128::from(n))),
+        ConstLit::UInt(n) => Some(MemoKey::Int(i128::from(n))),
         ConstLit::Bool(b) => Some(MemoKey::Bool(b)),
         _ => None,
     }
+}
+
+/// Signed and unsigned integer scalars of every width, converted to
+/// `i128` exactly. A `u128` above `i128::MAX` has no exact `MemoArg::Int`.
+fn memo_key_from_integer_scalar(kind: &str, text: &str) -> Option<MemoKey> {
+    match kind {
+        "Signed" | "Isize" => text.parse::<i128>().ok().map(MemoKey::Int),
+        "Unsigned" | "Usize" => text
+            .parse::<u128>()
+            .ok()
+            .and_then(|n| i128::try_from(n).ok())
+            .map(MemoKey::Int),
+        _ => None,
+    }
+}
+
+fn memo_key_from_const_value(
+    llbc: &majit_charon_reader::Llbc,
+    value: &serde_json::Value,
+) -> Option<MemoKey> {
+    if let Some(literal) = llbc.const_expr_literal(value)
+        && let Some(scalar) = literal.get("Scalar").and_then(serde_json::Value::as_object)
+        && let Some((kind, payload)) = scalar.into_iter().next()
+        && let Some(pair) = payload.as_array()
+        && let Some(text) = pair.get(1).and_then(serde_json::Value::as_str)
+        && let Some(key) = memo_key_from_integer_scalar(kind.as_str(), text)
+    {
+        return Some(key);
+    }
+    decode_const_lit(llbc, value).and_then(memo_key_from_const_lit)
 }
 
 fn memo_arg_matches(arg: &crate::MemoArg<'_>, want: &MemoKey) -> bool {
@@ -4050,18 +4080,18 @@ impl<'a> Lowering<'a> {
 
     fn memo_arg_key(&self, operand: &Operand, resolved: &Variable) -> Option<MemoKey> {
         if let Operand::Const(value) = operand
-            && let Some(lit) = decode_const_lit(self.llbc, value)
+            && let Some(key) = memo_key_from_const_value(self.llbc, value)
         {
-            return memo_key_from_const_lit(lit);
+            return Some(key);
         }
         if let Operand::Copy(place) | Operand::Move(place) = operand
             && let PlaceKind::Local(i) = place.kind
             && let Some(Rvalue::Use(inner, _)) =
                 unique_assign_rvalue_in_body(self.body, self.llbc, i as usize)
             && let Operand::Const(value) = inner
-            && let Some(lit) = decode_const_lit(self.llbc, &value)
+            && let Some(key) = memo_key_from_const_value(self.llbc, &value)
         {
-            return memo_key_from_const_lit(lit);
+            return Some(key);
         }
         if let Some(s) = self.unique_str_const_of(resolved) {
             return Some(MemoKey::Str(s));
@@ -4098,10 +4128,12 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn unique_int_const_of(&self, var: &Variable) -> Option<i64> {
+    fn unique_int_const_of(&self, var: &Variable) -> Option<i128> {
         match self.unique_defining_op(var)?.kind {
-            OpKind::ConstInt(n) => Some(n),
-            OpKind::ConstUInt(n) => Some(n as i64),
+            OpKind::ConstInt(n) => Some(i128::from(n)),
+            OpKind::ConstUInt(n) => Some(i128::from(n)),
+            OpKind::ConstInt128(n) => Some(n),
+            OpKind::ConstUInt128(n) => i128::try_from(n).ok(),
             _ => None,
         }
     }

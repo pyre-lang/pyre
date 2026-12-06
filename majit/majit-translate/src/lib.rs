@@ -1725,7 +1725,7 @@ pub struct ScalarFieldStore<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoArg<'a> {
     Str(&'a str),
-    Int(i64),
+    Int(i128),
     Bool(bool),
 }
 

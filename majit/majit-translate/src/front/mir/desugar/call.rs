@@ -4482,8 +4482,10 @@ impl<'a> Lowering<'a> {
                 // is `__cast_instance_intrinsic[<root>]` of the payload,
                 // the same shape `resolve_place` uses for a refs-row
                 // STRUCT. An integer / raw-address output stays the
-                // bare alias.
-                if !args.is_empty() && !self.multi_assigned_locals.contains(&dest_local) {
+                // bare alias. A multi-assigned dest is an ordinary
+                // definition in this block; `edge_args` merges it
+                // (`specialize.py` `memo`).
+                if !args.is_empty() {
                     let memo_payload = self.try_specialize_memo_table_fold(
                         mir_bb,
                         bb_id,
@@ -4517,7 +4519,9 @@ impl<'a> Lowering<'a> {
                             payload
                         };
                         self.alias_dest_to_arg0_inherit(dest_local, folded, &arg_locals);
-                        self.prebuilt_once_value_locals.push(dest_local);
+                        if !self.multi_assigned_locals.contains(&dest_local) {
+                            self.prebuilt_once_value_locals.push(dest_local);
+                        }
                         let target_bb = self.block_id[target];
                         let link_args = self.edge_args(mir_bb, target)?;
                         self.graph.set_goto(bb_id, target_bb, link_args);

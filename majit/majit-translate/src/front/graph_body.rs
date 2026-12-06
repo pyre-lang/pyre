@@ -142,7 +142,7 @@ struct OwnedScalarFieldStore {
 
 enum OwnedMemoArg {
     Str(String),
-    Int(i64),
+    Int(i128),
     Bool(bool),
 }
 
