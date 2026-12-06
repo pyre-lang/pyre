@@ -397,9 +397,10 @@ impl Repr for FixedSizeListRepr {
     }
 
     /// RPython `AbstractBaseListRepr.rtype_setslice(r_lst, hop)` (`rlist.py`).
-    /// A slice dest (`&mut [T]`) is this fixed-size repr; it has no
-    /// `_ll_resize_le` / `_ll_resize_ge`, so the helper is the equal-length
-    /// arm. Rust `copy_from_slice` panics unless `len2 == stop - start`.
+    /// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`)
+    /// makes every slice-assigned list a `ListRepr`, so this fixed repr
+    /// only reaches the inherited body in a malformed case and fails for
+    /// lack of `_ll_resize_le` / `_ll_resize_ge`.
     fn rtype_setslice(&self, hop: &HighLevelOp) -> RTypeResult {
         let v_lst = hop.inputarg(ConvertedTo::Repr(self), 0)?;
         rtype_setslice_via_ll_listsetslice(
@@ -1739,9 +1740,11 @@ impl Repr for ListRepr {
     }
 
     /// RPython `AbstractBaseListRepr.rtype_setslice(r_lst, hop)` (`rlist.py`).
-    /// The resized dest has `_ll_resize_le` / `_ll_resize_ge`
-    /// (`lltypesystem/rlist.py` `ListRepr._setup_repr`), so the helper is
-    /// the three-arm `ll_listsetslice`.
+    /// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`)
+    /// makes every slice-assigned list this resized repr, which has
+    /// `_ll_resize_le` / `_ll_resize_ge` (`lltypesystem/rlist.py`
+    /// `ListRepr._setup_repr`). The helper is the three-arm
+    /// `ll_listsetslice`.
     fn rtype_setslice(&self, hop: &HighLevelOp) -> RTypeResult {
         let v_lst = hop.inputarg(ConvertedTo::Repr(self), 0)?;
         rtype_setslice_via_ll_listsetslice(
@@ -8583,6 +8586,9 @@ fn slice_kind_rpython_name(kind: SliceKind) -> &'static str {
 ///
 /// `decompose_slice_args` maps an omitted stop to `"startonly"`; only
 /// `"startstop"` is accepted. The dest has already been converted (`v_lst`).
+/// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`) makes
+/// the dest a `ListRepr`; a dest without `_ll_resize_le` / `_ll_resize_ge`
+/// is a `TyperError`.
 pub(crate) fn rtype_setslice_via_ll_listsetslice(
     hop: &HighLevelOp,
     dest_layout: ListLayout,
@@ -8624,55 +8630,50 @@ pub(crate) fn rtype_setslice_via_ll_listsetslice(
         ));
     }
     let v_lst2 = hop.inputarg(ConvertedTo::Repr(r_lst2.as_ref()), 3)?;
+    if !matches!(dest_layout, ListLayout::Resized) {
+        return Err(TyperError::message(
+            "ll_listsetslice: dest has no _ll_resize_le / _ll_resize_ge",
+        ));
+    }
     let arraycopy = mint_item_copy_helper(hop.rtyper.as_ref(), dest_layout, item_lltype.clone())?;
-    let resize = match dest_layout {
-        ListLayout::Resized => {
-            let arraycopy_le = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
-            let arraycopy_ge = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
-            let ptr_le = dest_ptr_lltype.clone();
-            let item_le = item_lltype.clone();
-            let resize_le = hop.rtyper.lowlevel_helper_function_with_builder(
-                "_ll_list_resize_le".to_string(),
-                vec![dest_ptr_lltype.clone(), LowLevelType::Signed],
-                LowLevelType::Void,
-                move |rtyper, _args, _result| {
-                    build_ll_list_resize_le_helper_graph(
-                        rtyper,
-                        "_ll_list_resize_le",
-                        ptr_le.clone(),
-                        item_le.clone(),
-                        &arraycopy_le,
-                    )
-                },
-            )?;
-            let ptr_ge = dest_ptr_lltype.clone();
-            let item_ge = item_lltype.clone();
-            let resize_ge = hop.rtyper.lowlevel_helper_function_with_builder(
-                "_ll_list_resize_ge".to_string(),
-                vec![dest_ptr_lltype.clone(), LowLevelType::Signed],
-                LowLevelType::Void,
-                move |rtyper, _args, _result| {
-                    build_ll_list_resize_ge_helper_graph(
-                        rtyper,
-                        "_ll_list_resize_ge",
-                        ptr_ge.clone(),
-                        item_ge.clone(),
-                        &arraycopy_ge,
-                    )
-                },
-            )?;
-            Some((
-                sub_helper_funcptr_constant(hop.rtyper.as_ref(), &resize_le)?,
-                sub_helper_funcptr_constant(hop.rtyper.as_ref(), &resize_ge)?,
-            ))
-        }
-        ListLayout::Fixed => None,
-        ListLayout::RustVec => {
-            return Err(TyperError::message(
-                "ll_listsetslice: RustVec dest has no _ll_resize_le / _ll_resize_ge",
-            ));
-        }
-    };
+    let arraycopy_le = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
+    let arraycopy_ge = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
+    let ptr_le = dest_ptr_lltype.clone();
+    let item_le = item_lltype.clone();
+    let resize_le = hop.rtyper.lowlevel_helper_function_with_builder(
+        "_ll_list_resize_le".to_string(),
+        vec![dest_ptr_lltype.clone(), LowLevelType::Signed],
+        LowLevelType::Void,
+        move |rtyper, _args, _result| {
+            build_ll_list_resize_le_helper_graph(
+                rtyper,
+                "_ll_list_resize_le",
+                ptr_le.clone(),
+                item_le.clone(),
+                &arraycopy_le,
+            )
+        },
+    )?;
+    let ptr_ge = dest_ptr_lltype.clone();
+    let item_ge = item_lltype.clone();
+    let resize_ge = hop.rtyper.lowlevel_helper_function_with_builder(
+        "_ll_list_resize_ge".to_string(),
+        vec![dest_ptr_lltype.clone(), LowLevelType::Signed],
+        LowLevelType::Void,
+        move |rtyper, _args, _result| {
+            build_ll_list_resize_ge_helper_graph(
+                rtyper,
+                "_ll_list_resize_ge",
+                ptr_ge.clone(),
+                item_ge.clone(),
+                &arraycopy_ge,
+            )
+        },
+    )?;
+    let resize = (
+        sub_helper_funcptr_constant(hop.rtyper.as_ref(), &resize_le)?,
+        sub_helper_funcptr_constant(hop.rtyper.as_ref(), &resize_ge)?,
+    );
     let dest_ptr = dest_ptr_lltype.clone();
     let src_ptr = src_ptr_lltype.clone();
     let item = item_lltype;
@@ -8727,14 +8728,11 @@ pub(crate) fn rtype_setslice_via_ll_listsetslice(
 ///         ll_arraycopy(l2, l1, 0, start, len2)
 /// ```
 ///
-/// `ListRepr` (resizable) mints all three arms: it has `_ll_resize_le` /
-/// `_ll_resize_ge` (`lltypesystem/rlist.py` `ListRepr._setup_repr`).
-///
-/// `FixedSizeListRepr` has no resize adtmeths, so this slice records the
-/// `len2 == stop - start` arm as `ll_assert` plus `ll_arraycopy`. The dest
-/// of a residual `copy_from_slice` is a slice (`FixedSizeListRepr`) that
-/// cannot resize, so the `_ll_resize_le` / `_ll_resize_ge` arms are not
-/// minted here. Rust `copy_from_slice` panics unless `len2 == stop - start`.
+/// One body: the three-arm helper of `AbstractBaseListRepr.rtype_setslice`.
+/// `unaryop.py` `SomeList.setslice` always `listdef.resize()`, so
+/// `rtyper_makerepr` mints `ListRepr` (`_ll_resize_le` / `_ll_resize_ge`
+/// on `lltypesystem/rlist.py` `ListRepr._setup_repr`). A dest without
+/// those adtmeths never reaches this graph.
 #[expect(
     clippy::too_many_arguments,
     reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
@@ -8748,7 +8746,7 @@ fn build_ll_listsetslice_helper_graph(
     src_ptr_lltype: LowLevelType,
     item_lltype: LowLevelType,
     arraycopy: &LowLevelFunction,
-    resize: Option<(Constant, Constant)>,
+    resize: (Constant, Constant),
 ) -> Result<PyGraph, TyperError> {
     let copy_const = sub_helper_funcptr_constant(rtyper, arraycopy)?;
 
@@ -8773,72 +8771,25 @@ fn build_ll_listsetslice_helper_graph(
     let len2 = emit_list_length_read(&startblock, src_layout, &l2_arg);
     emit_ll_listsetslice_leading_asserts(&startblock, &start_arg, &stop_arg, &len1);
 
-    match dest_layout {
-        ListLayout::Fixed => {
-            let count = variable_with_lltype("count", LowLevelType::Signed);
-            startblock.borrow_mut().operations.push(SpaceOperation::new(
-                "int_sub",
-                vec![
-                    Hlvalue::Variable(stop_arg),
-                    Hlvalue::Variable(start_arg.clone()),
-                ],
-                Hlvalue::Variable(count.clone()),
-            ));
-            let same = variable_with_lltype("same", LowLevelType::Bool);
-            startblock.borrow_mut().operations.push(SpaceOperation::new(
-                "int_eq",
-                vec![Hlvalue::Variable(len2.clone()), Hlvalue::Variable(count)],
-                Hlvalue::Variable(same.clone()),
-            ));
-            emit_debug_assert(
-                &startblock,
-                same,
-                "l[start:stop] = l2 requires len(l2) == stop - start",
-            );
-            emit_ll_listsetslice_equal_copy(
-                &startblock,
-                dest_layout,
-                src_layout,
-                &item_lltype,
-                &l1_arg,
-                &l2_arg,
-                &start_arg,
-                &len2,
-                &copy_const,
-            );
-            close_void_return(&startblock, &graph);
-        }
-        ListLayout::Resized => {
-            let Some((resize_le, resize_ge)) = resize else {
-                return Err(TyperError::message(
-                    "ll_listsetslice ListRepr requires _ll_resize_le and _ll_resize_ge",
-                ));
-            };
-            build_ll_listsetslice_resized_arms(
-                &graph,
-                &startblock,
-                dest_layout,
-                src_layout,
-                &dest_ptr_lltype,
-                &src_ptr_lltype,
-                &item_lltype,
-                &copy_const,
-                &resize_le,
-                &resize_ge,
-                &l1_arg,
-                &start_arg,
-                &stop_arg,
-                &l2_arg,
-                &len1,
-                &len2,
-            )?;
-        }
-        ListLayout::RustVec => {
-            return Err(TyperError::message(
-                "ll_listsetslice: RustVec dest has no _ll_resize_le / _ll_resize_ge",
-            ));
-        }
-    }
+    let (resize_le, resize_ge) = resize;
+    build_ll_listsetslice_resized_arms(
+        &graph,
+        &startblock,
+        dest_layout,
+        src_layout,
+        &dest_ptr_lltype,
+        &src_ptr_lltype,
+        &item_lltype,
+        &copy_const,
+        &resize_le,
+        &resize_ge,
+        &l1_arg,
+        &start_arg,
+        &stop_arg,
+        &l2_arg,
+        &len1,
+        &len2,
+    )?;
 
     let func = GraphFunc::new(
         name.to_string(),
@@ -13408,12 +13359,12 @@ mod tests {
         assert_eq!(n("int_add_ovf"), 1);
     }
 
-    /// A `FixedSizeListRepr` dest has no `_ll_resize_*`; `ll_listsetslice`
-    /// is the equal-length arm plus the three leading `ll_assert`s, and
-    /// `ll_assert(len2 == stop - start)` because `copy_from_slice` panics
-    /// unless those lengths match.
+    /// A `FixedSizeListRepr` dest has no `_ll_resize_le` / `_ll_resize_ge`.
+    /// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`)
+    /// makes every slice-assigned list a `ListRepr`, so the inherited
+    /// `rtype_setslice` body fails here and mints no helper graph.
     #[test]
-    fn translate_operation_setslice_fixed_equal_length_only() {
+    fn translate_operation_setslice_fixed_errors_without_resize_helpers() {
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
@@ -13476,9 +13427,14 @@ mod tests {
         hop.args_s.borrow_mut().push(SomeValue::Impossible);
         hop.args_r.borrow_mut().push(Some(r_list));
 
-        rtyper
-            .translate_operation(&hop)
-            .expect("translate_operation setslice must dispatch to rtype_setslice");
+        let err = rtyper.translate_operation(&hop).expect_err(
+            "FixedSizeListRepr rtype_setslice must fail without _ll_resize_le / _ll_resize_ge",
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("_ll_resize_le") && msg.contains("_ll_resize_ge"),
+            "expected missing resize helpers, got {msg:?}"
+        );
         let names: Vec<String> = ann
             .translator
             .graphs
@@ -13486,42 +13442,16 @@ mod tests {
             .iter()
             .map(|g| g.borrow().name.clone())
             .collect();
-        assert!(
-            names.iter().any(|n| n == "ll_listsetslice"),
-            "fixed setslice must mint ll_listsetslice, got {names:?}"
-        );
-        assert!(
-            !names
-                .iter()
-                .any(|n| n == "_ll_list_resize_le" || n == "_ll_list_resize_ge"),
-            "FixedSizeListRepr setslice must not mint resize helpers, got {names:?}"
-        );
-        let setslice_g = ann
-            .translator
-            .graphs
-            .borrow()
-            .iter()
-            .find(|g| g.borrow().name == "ll_listsetslice")
-            .cloned()
-            .expect("ll_listsetslice graph");
-        let inner = setslice_g.borrow();
-        let start = inner.startblock.borrow();
-        let msgs = debug_assert_msgs(&start.operations);
-        assert_eq!(
-            msgs,
-            [
-                "l[start:x] = l with unexpectedly negative start",
-                "l[start:x] = l with start > len(l)",
-                "stop cannot be past the end of l1",
-                "l[start:stop] = l2 requires len(l2) == stop - start",
-            ]
-        );
-        drop(start);
-        let (_, all_ops) = walk_ops(&inner.startblock);
-        let n = |name: &str| all_ops.iter().filter(|o| o.as_str() == name).count();
-        assert_eq!(n("int_add_ovf"), 0);
-        assert_eq!(n("int_lt"), 0);
-        assert_eq!(n("debug_assert"), 4);
+        for forbidden in [
+            "ll_listsetslice",
+            "_ll_list_resize_le",
+            "_ll_list_resize_ge",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == forbidden),
+                "FixedSizeListRepr setslice must mint no {forbidden}, got {names:?}"
+            );
+        }
     }
 
     /// `l[start:] = src` (stop constant `None`) decomposes to `"startonly"`
