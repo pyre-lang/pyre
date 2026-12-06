@@ -5,6 +5,7 @@ use crate::const_cell::{ConstChunkCursor, ConstRc, store_wide};
 use crate::forwarding::Forwarded;
 #[cfg(debug_assertions)]
 use crate::forwarding::ForwardingHost;
+use crate::intbound::IntBoundChunkCursor;
 use crate::operand::Operand;
 use crate::ptr_info::PtrInfo;
 #[cfg(debug_assertions)]
@@ -31,6 +32,7 @@ pub struct CompileArena {
     consts: RefCell<Vec<ConstRc>>,
     op_cursor: crate::resoperation::OpChunkCursor,
     const_cursor: ConstChunkCursor,
+    int_bound_cursor: IntBoundChunkCursor,
 }
 
 impl CompileArena {
@@ -41,6 +43,7 @@ impl CompileArena {
             consts: RefCell::new(Vec::new()),
             op_cursor: crate::resoperation::OpChunkCursor::new(),
             const_cursor: ConstChunkCursor::new(),
+            int_bound_cursor: IntBoundChunkCursor::new(),
         })
     }
 
@@ -50,6 +53,10 @@ impl CompileArena {
 
     pub(crate) fn const_cursor(&self) -> &ConstChunkCursor {
         &self.const_cursor
+    }
+
+    pub(crate) fn int_bound_cursor(&self) -> &IntBoundChunkCursor {
+        &self.int_bound_cursor
     }
 
     pub fn adopt_op(&self, op: &OpRc) {

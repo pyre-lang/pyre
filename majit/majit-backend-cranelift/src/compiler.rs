@@ -22904,7 +22904,7 @@ impl majit_backend::Backend for CraneliftBackend {
         args_f: &[i64],
         calldescr: &majit_jitcode::jitcode::BhCallDescr,
     ) -> i64 {
-        assert_ne!(func, 0, "bh_call_i: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_i: null function pointer");
         majit_backend::call_stub::verify_result_type(calldescr.result_type, "iS");
         unsafe {
             majit_backend::call_stub::call_stub_i(func as usize, args_i, args_r, args_f, calldescr)
@@ -22923,7 +22923,7 @@ impl majit_backend::Backend for CraneliftBackend {
         args_f: &[i64],
         calldescr: &majit_jitcode::jitcode::BhCallDescr,
     ) -> majit_ir::GcRef {
-        assert_ne!(func, 0, "bh_call_r: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_r: null function pointer");
         majit_backend::call_stub::verify_result_type(calldescr.result_type, "r");
         let raw = unsafe {
             majit_backend::call_stub::call_stub_i(func as usize, args_i, args_r, args_f, calldescr)
@@ -22943,7 +22943,7 @@ impl majit_backend::Backend for CraneliftBackend {
         args_f: &[i64],
         calldescr: &majit_jitcode::jitcode::BhCallDescr,
     ) -> f64 {
-        assert_ne!(func, 0, "bh_call_f: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_f: null function pointer");
         majit_backend::call_stub::verify_result_type(calldescr.result_type, "fL");
         unsafe {
             majit_backend::call_stub::call_stub_f(func as usize, args_i, args_r, args_f, calldescr)
@@ -22966,7 +22966,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // dispatcher so genuinely void C callees use the right C-ABI
         // signature instead of `extern "C" fn(...) -> i64` (which reads
         // garbage from rax/x0).
-        assert_ne!(func, 0, "bh_call_v: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_v: null function pointer");
         majit_backend::call_stub::verify_result_type(calldescr.result_type, "v");
         unsafe {
             majit_backend::call_stub::call_stub_v(func as usize, args_i, args_r, args_f, calldescr);

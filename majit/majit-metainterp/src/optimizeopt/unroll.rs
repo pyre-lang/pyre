@@ -3672,14 +3672,14 @@ impl OptUnroll {
         match info {
             Some(OpInfo::IntBound(b)) if b.borrow().is_unbounded() => {
                 if let Some(bound) = exported_int_bounds.and_then(|bounds| bounds.get(arg_box)) {
-                    Some(OpInfo::int_bound(bound.clone()))
+                    Some(OpInfo::int_bound_in(bound.clone(), &ctx.arena))
                 } else {
                     Some(OpInfo::IntBound(b))
                 }
             }
             None => exported_int_bounds
                 .and_then(|bounds| bounds.get(arg_box).cloned())
-                .map(OpInfo::int_bound),
+                .map(|bound| OpInfo::int_bound_in(bound, &ctx.arena)),
             other => other,
         }
     }
@@ -9222,7 +9222,7 @@ mod tests {
         ctx.set_preamble_forwarded_info(&produced21.preamble_op, &OpInfo::ptr(PtrInfo::nonnull()));
         ctx.set_preamble_forwarded_info(
             &produced22.preamble_op,
-            &OpInfo::int_bound(IntBound::from_constant(1)),
+            &OpInfo::int_bound_in(IntBound::from_constant(1), &ctx.arena),
         );
         let pop21 = crate::optimizeopt::info::PreambleOp {
             op: src21.clone(),

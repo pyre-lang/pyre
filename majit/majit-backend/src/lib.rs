@@ -3836,7 +3836,7 @@ pub trait Backend: Send {
         args_f: &[i64],
         calldescr: &majit_jitcode::jitcode::BhCallDescr,
     ) -> i64 {
-        assert_ne!(func, 0, "bh_call_i: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_i: null function pointer");
         // llmodel.py AbstractLLCPU.bh_call_i `calldescr.verify_types(..., history.INT + 'S')`.
         crate::call_stub::verify_result_type(calldescr.result_type, "iS");
         // SAFETY: `func` is a valid funcptr matching the ABI recovered from
@@ -3856,7 +3856,7 @@ pub trait Backend: Send {
         args_f: &[i64],
         calldescr: &majit_jitcode::jitcode::BhCallDescr,
     ) -> GcRef {
-        assert_ne!(func, 0, "bh_call_r: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_r: null function pointer");
         // llmodel.py AbstractLLCPU.bh_call_r `calldescr.verify_types(..., history.REF)`.
         crate::call_stub::verify_result_type(calldescr.result_type, "r");
         // SAFETY: see `bh_call_i`.
@@ -3876,7 +3876,7 @@ pub trait Backend: Send {
         args_f: &[i64],
         calldescr: &majit_jitcode::jitcode::BhCallDescr,
     ) -> f64 {
-        assert_ne!(func, 0, "bh_call_f: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_f: null function pointer");
         // llmodel.py AbstractLLCPU.bh_call_f `calldescr.verify_types(..., history.FLOAT + 'L')`.
         crate::call_stub::verify_result_type(calldescr.result_type, "fL");
         // SAFETY: see `bh_call_i`.
@@ -3895,7 +3895,7 @@ pub trait Backend: Send {
         args_f: &[i64],
         calldescr: &majit_jitcode::jitcode::BhCallDescr,
     ) {
-        assert_ne!(func, 0, "bh_call_v: null function pointer");
+        debug_assert_ne!(func, 0, "bh_call_v: null function pointer");
         // llmodel.py AbstractLLCPU.bh_call_v `calldescr.verify_types(..., history.VOID)`.
         crate::call_stub::verify_result_type(calldescr.result_type, "v");
         // SAFETY: see `bh_call_i`.

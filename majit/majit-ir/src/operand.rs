@@ -1494,9 +1494,10 @@ mod tests {
         assert!(a.int_bound_handle().is_none());
         assert!(a.int_bound_mut().is_none());
 
+        let arena = CompileArena::new();
         let b_op = op_at(1, Type::Int);
         let b = Operand::from_bound_op(&b_op);
-        b.set_forwarded_info(OpInfo::int_bound(IntBound::from_constant(42)));
+        b.set_forwarded_info(OpInfo::int_bound_in(IntBound::from_constant(42), &arena));
         let ib = b.int_bound().expect("int_bound Some");
         assert!(ib.is_constant());
         assert_eq!(ib.get_constant_int(), 42);
@@ -1506,7 +1507,6 @@ mod tests {
         assert!(b.ptr_info_mut().is_none());
 
         // Const has no _forwarded slot -> readers return None (no panic).
-        let arena = CompileArena::new();
         assert!(
             Operand::const_in(Const::Int(0), &arena)
                 .ptr_info()

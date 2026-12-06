@@ -1490,9 +1490,9 @@ pub enum IntBoundHandle {
 impl IntBoundHandle {
     /// Wrap a freshly synthesized `IntBound::from_constant(_)`
     /// (`optimizer.py` `from_constant` return path). Mints a fresh
-    /// slab cell so each call produces a distinct object.
-    pub fn const_(b: crate::optimizeopt::intutils::IntBound) -> Self {
-        IntBoundHandle::Const(majit_ir::intbound::IntBoundRc::new(b))
+    /// arena cell so each call produces a distinct object.
+    pub fn const_in(b: crate::optimizeopt::intutils::IntBound, arena: &CompileArena) -> Self {
+        IntBoundHandle::Const(majit_ir::intbound::IntBoundRc::new_in(arena, b))
     }
 
     /// Wrap a live `_forwarded` cell handle (`optimizer.py`
@@ -4565,8 +4565,9 @@ impl OptContext {
                     Some(majit_ir::Value::Float(f)) => Some(OpInfo::FloatConstInfo(
                         crate::optimizeopt::info::FloatConstInfo::new(f),
                     )),
-                    Some(majit_ir::Value::Int(i)) => Some(OpInfo::int_bound(
+                    Some(majit_ir::Value::Int(i)) => Some(OpInfo::int_bound_in(
                         crate::optimizeopt::intutils::IntBound::from_constant(i),
+                        &self.arena,
                     )),
                     Some(majit_ir::Value::Void) | None => None,
                 }
@@ -5703,8 +5704,9 @@ impl OptContext {
                 "getintbound_handle: expected 'i'-typed replacement, got {tp:?}"
             );
             if let Some(Value::Int(v)) = const_val {
-                return IntBoundHandle::const_(
+                return IntBoundHandle::const_in(
                     crate::optimizeopt::intutils::IntBound::from_constant(v),
+                    &self.arena,
                 );
             }
             match &resolved.get_forwarded() {
@@ -5713,8 +5715,9 @@ impl OptContext {
                 }
                 majit_ir::forwarding::Forwarded::None => {}
                 _ => {
-                    return IntBoundHandle::const_(
+                    return IntBoundHandle::const_in(
                         crate::optimizeopt::intutils::IntBound::unbounded(),
+                        &self.arena,
                     );
                 }
             }
@@ -5722,7 +5725,7 @@ impl OptContext {
             // identity that downstream `intersect`/`make_*` mutations
             // propagate through.
             let intbound = crate::optimizeopt::intutils::IntBound::unbounded();
-            resolved.set_forwarded_info(OpInfo::int_bound(intbound));
+            resolved.set_forwarded_info(OpInfo::int_bound_in(intbound, &self.arena));
             let rc = resolved
                 .int_bound_handle()
                 .expect("just installed OpInfo::IntBound");
@@ -5776,7 +5779,7 @@ impl OptContext {
         // consumed control; the else branch only runs when cur is None.
         use majit_ir::forwarding::Forwarded as BoxFwd;
         if matches!(op.get_forwarded(), BoxFwd::None) {
-            op.set_forwarded_info(OpInfo::int_bound(bound.clone()));
+            op.set_forwarded_info(OpInfo::int_bound_in(bound.clone(), &self.arena));
         }
     }
 
@@ -5844,7 +5847,7 @@ impl OptContext {
                 // mutate via closure, install on `_forwarded`.
                 let mut new_bound = crate::optimizeopt::intutils::IntBound::unbounded();
                 let result = f(&mut new_bound);
-                resolved.set_forwarded_info(OpInfo::int_bound(new_bound));
+                resolved.set_forwarded_info(OpInfo::int_bound_in(new_bound, &self.arena));
                 return result;
             }
             if let Some(mut bound) = resolved.int_bound_mut() {
@@ -8402,7 +8405,7 @@ impl OptContext {
                 }
                 // optimizer.py Optimizer.getintbound: intbound = unbounded; op.set_forwarded(intbound); return intbound
                 let intbound = crate::optimizeopt::intutils::IntBound::unbounded();
-                resolved.set_forwarded_info(OpInfo::int_bound(intbound.clone()));
+                resolved.set_forwarded_info(OpInfo::int_bound_in(intbound.clone(), &self.arena));
                 return intbound.getnullness();
             }
             // optimizer.py Optimizer.getnullness: assert False — Float / Void never reaches here in upstream.

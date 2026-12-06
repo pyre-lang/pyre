@@ -9,6 +9,7 @@
 //! `PtrInfo` provide shared-identity semantics matching PyPy's
 //! `_forwarded` slot — see `info.py get*ptrinfo` "return fw".
 
+use crate::compile_arena::CompileArena;
 use crate::intbound::{IntBound, IntBoundRc};
 use crate::ptr_info::PtrInfo;
 
@@ -56,8 +57,8 @@ pub enum OpInfo {
     EmptyInfo(EmptyInfo),
     /// Known integer bounds. `intutils.py` `IntBound`.
     /// `IntBound::from_constant(v)` is the canonical Int constant carrier.
-    /// Chunked [`IntBoundRc`] so first mint leaves the 56-byte
-    /// `RcBox<RefCell<IntBound>>` class.
+    /// Arena-chunked [`IntBoundRc`] (`intutils.py` `IntBound` on the
+    /// translated nursery).
     IntBound(IntBoundRc),
     /// Pointer info (non-null, known class, virtual, etc.).
     /// `PtrInfo::Constant(GcRef)` is the Ref constant carrier
@@ -96,8 +97,9 @@ impl OpInfo {
     }
 
     /// Helper for constructing `OpInfo::IntBound` from owned `IntBound`.
-    pub fn int_bound(b: IntBound) -> Self {
-        OpInfo::IntBound(IntBoundRc::new(b))
+    /// Mints the cell in `arena` (`intutils.py` `IntBound` construction).
+    pub fn int_bound_in(b: IntBound, arena: &CompileArena) -> Self {
+        OpInfo::IntBound(IntBoundRc::new_in(arena, b))
     }
 
     pub fn is_constant(&self) -> bool {

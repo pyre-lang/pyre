@@ -1861,6 +1861,11 @@ pub struct BhCallStub {
     pub call_stub_f: unsafe fn(usize, &[i64]) -> f64,
     /// `llmodel.py AbstractLLCPU.bh_call_v` — void result.
     pub call_stub_v: unsafe fn(usize, &[i64]),
+    /// `rffi.cast(lltype.Signed, res)` baked by `create_call_stub`: a narrow
+    /// integer result is extended by shifting left then right by `result_shift`;
+    /// 0 = the result word is used as is.
+    result_shift: u8,
+    result_signed: bool,
 }
 
 impl BhCallStub {
@@ -1891,6 +1896,32 @@ impl BhCallStub {
             call_stub_i,
             call_stub_f,
             call_stub_v,
+            result_shift: 0,
+            result_signed: false,
+        }
+    }
+
+    /// `descr.py create_call_stub`: bind the result cast of FUNC.RESULT.
+    pub fn with_result_cast(mut self, result_size: usize, result_signed: bool) -> Self {
+        self.result_shift = match result_size {
+            1 => 56,
+            2 => 48,
+            4 => 32,
+            _ => 0,
+        };
+        self.result_signed = result_signed;
+        self
+    }
+
+    #[inline(always)]
+    pub fn cast_result_i(&self, raw: i64) -> i64 {
+        let s = self.result_shift as u32;
+        if s == 0 {
+            raw
+        } else if self.result_signed {
+            (raw << s) >> s
+        } else {
+            (((raw as u64) << s) >> s) as i64
         }
     }
 

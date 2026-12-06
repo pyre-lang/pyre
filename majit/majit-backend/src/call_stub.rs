@@ -869,14 +869,20 @@ fn reflected_result(calldescr: &BhCallDescr) -> (char, bool, usize) {
 }
 
 fn call_stub_for(calldescr: &BhCallDescr) -> &BhCallStub {
-    calldescr
-        .call_stub
-        .get_or_init(|| create_call_stub(&calldescr.arg_classes, calldescr.result_type))
+    calldescr.call_stub.get_or_init(|| {
+        let (size, signed) = if !calldescr.void_word_abi && calldescr.result_type == 'i' {
+            (calldescr.result_size, calldescr.result_signed)
+        } else {
+            (8, false)
+        };
+        create_call_stub(&calldescr.arg_classes, calldescr.result_type)
+            .with_result_cast(size, signed)
+    })
 }
 
 /// `descr.py CallDescr.create_call_stub` `rffi.cast(lltype.Signed, res)`:
 /// a narrow integer FUNC.RESULT comes back sign- or zero-extended.
-#[inline(always)]
+#[cfg(test)]
 fn cast_call_result_to_signed(raw: i64, result_signed: bool, result_size: usize) -> i64 {
     match (result_size, result_signed) {
         (1, true) => raw as i8 as i64,
@@ -902,11 +908,9 @@ pub unsafe fn call_stub_i(
     args_f: &[i64],
     calldescr: &BhCallDescr,
 ) -> i64 {
-    let raw = unsafe { call_stub_for(calldescr).call_i(func, args_i, args_r, args_f) };
-    if calldescr.void_word_abi || calldescr.result_type != 'i' {
-        return raw;
-    }
-    cast_call_result_to_signed(raw, calldescr.result_signed, calldescr.result_size)
+    let stub = call_stub_for(calldescr);
+    let raw = unsafe { stub.call_i(func, args_i, args_r, args_f) };
+    stub.cast_result_i(raw)
 }
 
 /// `llmodel.py AbstractLLCPU.bh_call_i`: read the per-descr stub and call.
@@ -1696,5 +1700,72 @@ mod tests {
         assert_eq!(cast_call_result_to_signed(0x1ff, false, 1), 0xff);
         assert_eq!(cast_call_result_to_signed(0x80, true, 1), -128);
         assert_eq!(cast_call_result_to_signed(-5, true, 8), -5);
+    }
+
+    extern "C" fn returns_neg1() -> i64 {
+        -1
+    }
+
+    extern "C" fn returns_pattern() -> i64 {
+        0x1_8000_0080
+    }
+
+    fn descr_i(result_size: usize, result_signed: bool) -> BhCallDescr {
+        let mut descr = BhCallDescr::from_arg_classes(
+            String::new(),
+            'i',
+            majit_ir::descr::EffectInfo::MOST_GENERAL,
+        );
+        descr.result_size = result_size;
+        descr.result_signed = result_signed;
+        descr
+    }
+
+    /// `call_stub_for` bakes `create_call_stub`'s result cast: sizes 1/2/4
+    /// signed and unsigned match `cast_call_result_to_signed`; `void_word_abi`
+    /// and result `'r'` return the raw word.
+    #[test]
+    fn call_stub_for_bakes_create_call_stub_result_cast() {
+        let _hook_test = hold_hook_test_lock();
+        let funcs = [
+            returns_neg1 as *const () as usize,
+            returns_pattern as *const () as usize,
+        ];
+        for func in funcs {
+            for size in [1usize, 2, 4] {
+                for signed in [true, false] {
+                    let descr = descr_i(size, signed);
+                    let stub = call_stub_for(&descr);
+                    let raw = unsafe { stub.call_i(func, &[], &[], &[]) };
+                    let expected = cast_call_result_to_signed(raw, signed, size);
+                    assert_eq!(stub.cast_result_i(raw), expected);
+                    let through_i = unsafe { call_stub_i(func, &[], &[], &[], &descr) };
+                    assert_eq!(through_i, expected);
+                }
+            }
+        }
+
+        let raw_descrs = [
+            BhCallDescr::from_arg_classes(
+                String::new(),
+                'r',
+                majit_ir::descr::EffectInfo::MOST_GENERAL,
+            ),
+            BhCallDescr::from_arg_classes(
+                String::new(),
+                'v',
+                majit_ir::descr::EffectInfo::MOST_GENERAL,
+            )
+            .with_void_word_abi(),
+        ];
+        for descr in raw_descrs {
+            for func in funcs {
+                let stub = call_stub_for(&descr);
+                let raw = unsafe { stub.call_i(func, &[], &[], &[]) };
+                assert_eq!(stub.cast_result_i(raw), raw);
+                let through_i = unsafe { call_stub_i(func, &[], &[], &[], &descr) };
+                assert_eq!(through_i, raw);
+            }
+        }
     }
 }

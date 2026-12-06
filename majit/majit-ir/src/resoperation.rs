@@ -6621,7 +6621,10 @@ mod tests {
         let op = Op::new(OpCode::IntAdd, &[]);
         op.set_value(crate::value::Value::Int(1), &arena);
         op.forwarded.set(crate::forwarding::Forwarded::Info(
-            crate::op_info::OpInfo::int_bound(crate::intbound::IntBound::from_constant(7)),
+            crate::op_info::OpInfo::int_bound_in(
+                crate::intbound::IntBound::from_constant(7),
+                &arena,
+            ),
         ));
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(1)));
         assert!(matches!(
@@ -6656,7 +6659,10 @@ mod tests {
         let op = Op::with_descr(OpCode::GetfieldGcI, &[], descr);
         op.set_value(crate::value::Value::Int(1), &arena);
         op.forwarded.set(crate::forwarding::Forwarded::Info(
-            crate::op_info::OpInfo::int_bound(crate::intbound::IntBound::from_constant(7)),
+            crate::op_info::OpInfo::int_bound_in(
+                crate::intbound::IntBound::from_constant(7),
+                &arena,
+            ),
         ));
         assert!(op.has_descr());
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(1)));

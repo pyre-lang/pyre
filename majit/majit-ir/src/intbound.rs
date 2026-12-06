@@ -1310,39 +1310,193 @@ impl std::fmt::Display for IntBound {
     }
 }
 
-/// Shared-identity `IntBound` handle. `getintbound` / `setintbound`
-/// mint through [`IntBoundRc::new`]. A one-word refcount (no `Weak`).
-/// The count is a `Cell`, so a handle stays on the allocating thread
-/// and each value is an ordinary allocation. Clone is a count bump;
-/// the last drop frees the allocation.
+use std::alloc::Layout;
+use std::cell::Cell;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::compile_arena::CompileArena;
+
+/// Shared-identity `IntBound` handle (`intutils.py` `IntBound` on
+/// `box._forwarded`). Production mints through [`IntBoundRc::new_in`]
+/// into the owning [`CompileArena`]'s 8 KiB chunks (the compile-arena
+/// analogue of the translated nursery). A one-word refcount (no `Weak`):
+/// the count is a `Cell`, clone is a count bump, and the last drop of an
+/// arena slot releases it to the chunk. Host-allocated cells (no arena-slot
+/// bit) free with `free_int_bound_inner`.
 pub struct IntBoundRc {
-    ptr: std::ptr::NonNull<IntBoundInner>,
+    ptr: NonNull<IntBoundInner>,
 }
+
+const INT_BOUND_CHUNK_BYTES: usize = 8 * 1024;
+const INT_BOUND_ARENA_SLOT: usize = 1 << (usize::BITS - 2);
+
+#[cfg(debug_assertions)]
+const RELEASED_STRONG: usize = usize::MAX;
 
 #[repr(C)]
 struct IntBoundInner {
-    strong: std::cell::Cell<usize>,
+    strong: Cell<usize>,
     value: std::cell::RefCell<IntBound>,
 }
 
-fn alloc_int_bound_inner() -> std::ptr::NonNull<IntBoundInner> {
-    let layout = std::alloc::Layout::new::<IntBoundInner>();
-    let base = unsafe { std::alloc::alloc(layout) }.cast::<IntBoundInner>();
-    assert!(!base.is_null(), "IntBoundInner alloc failed");
-    unsafe { std::ptr::NonNull::new_unchecked(base) }
+#[repr(C)]
+struct IntBoundChunkHeader {
+    live: AtomicUsize,
 }
 
-fn free_int_bound_inner(p: std::ptr::NonNull<IntBoundInner>) {
-    let layout = std::alloc::Layout::new::<IntBoundInner>();
+#[derive(Debug)]
+pub(crate) struct IntBoundChunkCursor {
+    base: Cell<*mut u8>,
+    next: Cell<usize>,
+    #[cfg(test)]
+    chunks_allocated: Cell<usize>,
+}
+
+const fn int_bound_chunk_first_slot_offset() -> usize {
+    std::mem::size_of::<IntBoundChunkHeader>()
+        .next_multiple_of(std::mem::align_of::<IntBoundInner>())
+}
+
+pub(crate) const fn int_bound_chunk_capacity() -> usize {
+    (INT_BOUND_CHUNK_BYTES - int_bound_chunk_first_slot_offset())
+        / std::mem::size_of::<IntBoundInner>()
+}
+
+const _: () = {
+    assert!(int_bound_chunk_capacity() >= 16);
+    assert!(std::mem::align_of::<IntBoundInner>() <= INT_BOUND_CHUNK_BYTES);
+    assert!(std::mem::align_of::<IntBoundInner>() >= 8);
+    assert!(std::mem::offset_of!(IntBoundInner, value) % 8 == 0);
+};
+
+fn int_bound_chunk_layout() -> Layout {
+    Layout::from_size_align(INT_BOUND_CHUNK_BYTES, INT_BOUND_CHUNK_BYTES).unwrap()
+}
+
+fn int_bound_chunk_header(slot: *mut IntBoundInner) -> *const IntBoundChunkHeader {
+    ((slot as usize) & !(INT_BOUND_CHUNK_BYTES - 1)) as *const IntBoundChunkHeader
+}
+
+fn int_bound_chunk_sub(header: *const IntBoundChunkHeader, n: usize) {
+    if n == 0 {
+        return;
+    }
+    // SAFETY: `header` is the start of an `INT_BOUND_CHUNK_BYTES`-aligned
+    // chunk allocated by `IntBoundChunkCursor::alloc`; `live` starts at
+    // capacity and only this function subtracts.
+    let prev = unsafe { (*header).live.fetch_sub(n, Ordering::AcqRel) };
+    debug_assert!(prev >= n);
+    if prev == n {
+        // SAFETY: `live` reached zero, so no `IntBoundInner` slot in this
+        // chunk is still referenced; the layout matches `int_bound_chunk_layout`.
+        unsafe {
+            std::alloc::dealloc(header as *mut u8, int_bound_chunk_layout());
+        }
+    }
+}
+
+impl IntBoundChunkCursor {
+    pub(crate) const fn new() -> Self {
+        Self {
+            base: Cell::new(ptr::null_mut()),
+            next: Cell::new(0),
+            #[cfg(test)]
+            chunks_allocated: Cell::new(0),
+        }
+    }
+
+    fn alloc(&self) -> NonNull<IntBoundInner> {
+        let capacity = int_bound_chunk_capacity();
+        if self.base.get().is_null() || self.next.get() == capacity {
+            self.retire();
+            let layout = int_bound_chunk_layout();
+            // SAFETY: `layout` is a non-zero power-of-two chunk; the pointer
+            // is written as a header plus `IntBoundInner` slots before any read.
+            let raw = unsafe { std::alloc::alloc(layout) };
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            // SAFETY: `raw` is aligned to `INT_BOUND_CHUNK_BYTES` and exclusive.
+            unsafe {
+                (raw as *mut IntBoundChunkHeader).write(IntBoundChunkHeader {
+                    live: AtomicUsize::new(capacity),
+                });
+            }
+            self.base.set(raw);
+            self.next.set(0);
+            #[cfg(test)]
+            self.chunks_allocated.set(self.chunks_allocated.get() + 1);
+        }
+        let next = self.next.get();
+        // SAFETY: `next < capacity` and the chunk holds `capacity` slots
+        // after `int_bound_chunk_first_slot_offset`.
+        let slot = unsafe {
+            self.base.get().add(
+                int_bound_chunk_first_slot_offset() + next * std::mem::size_of::<IntBoundInner>(),
+            ) as *mut IntBoundInner
+        };
+        self.next.set(next + 1);
+        // SAFETY: `slot` is in-range in the current chunk.
+        unsafe { NonNull::new_unchecked(slot) }
+    }
+
+    fn retire(&self) {
+        let base = self.base.get();
+        if !base.is_null() {
+            int_bound_chunk_sub(
+                base as *const IntBoundChunkHeader,
+                int_bound_chunk_capacity() - self.next.get(),
+            );
+            self.base.set(ptr::null_mut());
+            self.next.set(0);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunks_allocated(&self) -> usize {
+        self.chunks_allocated.get()
+    }
+}
+
+impl Drop for IntBoundChunkCursor {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+#[cfg(test)]
+fn alloc_int_bound_inner() -> NonNull<IntBoundInner> {
+    let layout = Layout::new::<IntBoundInner>();
+    let base = unsafe { std::alloc::alloc(layout) }.cast::<IntBoundInner>();
+    assert!(!base.is_null(), "IntBoundInner alloc failed");
+    unsafe { NonNull::new_unchecked(base) }
+}
+
+fn free_int_bound_inner(p: NonNull<IntBoundInner>) {
+    let layout = Layout::new::<IntBoundInner>();
     unsafe { std::alloc::dealloc(p.as_ptr().cast(), layout) };
 }
 
 impl IntBoundRc {
+    pub fn new_in(arena: &CompileArena, bound: IntBound) -> Self {
+        let ptr = arena.int_bound_cursor().alloc();
+        // SAFETY: `alloc` returns an exclusive uninitialized `IntBoundInner` slot.
+        unsafe {
+            ptr.as_ptr().write(IntBoundInner {
+                strong: Cell::new(1 | INT_BOUND_ARENA_SLOT),
+                value: std::cell::RefCell::new(bound),
+            });
+        }
+        IntBoundRc { ptr }
+    }
+
+    #[cfg(test)]
     pub fn new(bound: IntBound) -> Self {
         let ptr = alloc_int_bound_inner();
         unsafe {
             ptr.as_ptr().write(IntBoundInner {
-                strong: std::cell::Cell::new(1),
+                strong: Cell::new(1),
                 value: std::cell::RefCell::new(bound),
             });
         }
@@ -1366,40 +1520,122 @@ impl IntBoundRc {
     /// # Safety
     /// `inner` must be a pointer previously returned by [`Self::into_raw`].
     pub unsafe fn from_raw(inner: *const ()) -> Self {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            // SAFETY: `inner` is an `IntBoundInner` previously given to `into_raw`.
+            unsafe { (*inner.cast::<IntBoundInner>()).strong.get() != RELEASED_STRONG },
+            "use of a released IntBound"
+        );
         IntBoundRc {
-            ptr: unsafe { std::ptr::NonNull::new_unchecked(inner.cast_mut().cast()) },
+            ptr: unsafe { NonNull::new_unchecked(inner.cast_mut().cast()) },
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn strong_count(this: &Self) -> usize {
+        // SAFETY: the handle keeps the inner alive.
+        let w = unsafe { this.ptr.as_ref().strong.get() };
+        #[cfg(debug_assertions)]
+        if w == RELEASED_STRONG {
+            return w;
+        }
+        w & !INT_BOUND_ARENA_SLOT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunk_live(this: &Self) -> Option<usize> {
+        // SAFETY: the handle keeps the inner alive.
+        let w = unsafe { this.ptr.as_ref().strong.get() };
+        if w & INT_BOUND_ARENA_SLOT == 0 {
+            return None;
+        }
+        let header = int_bound_chunk_header(this.ptr.as_ptr());
+        // SAFETY: arena-slot bit means `ptr` sits in a live chunk.
+        Some(unsafe { (*header).live.load(Ordering::Acquire) })
+    }
+
     pub fn borrow(&self) -> std::cell::Ref<'_, IntBound> {
+        Self::debug_assert_live(self);
         unsafe { self.ptr.as_ref().value.borrow() }
     }
 
     pub fn borrow_mut(&self) -> std::cell::RefMut<'_, IntBound> {
+        Self::debug_assert_live(self);
         unsafe { self.ptr.as_ref().value.borrow_mut() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn debug_assert_live(&self) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                // SAFETY: the handle keeps the inner alive, or the caller is
+                // about to assert that it is not released.
+                unsafe { self.ptr.as_ref().strong.get() != RELEASED_STRONG },
+                "use of a released IntBound"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = self;
     }
 }
 
 impl Clone for IntBoundRc {
+    #[inline]
     fn clone(&self) -> Self {
+        // SAFETY: the handle keeps the inner alive.
         let inner = unsafe { self.ptr.as_ref() };
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released IntBound"
+        );
         inner.strong.set(inner.strong.get() + 1);
         IntBoundRc { ptr: self.ptr }
     }
 }
 
 impl Drop for IntBoundRc {
+    #[inline]
     fn drop(&mut self) {
+        // SAFETY: the handle keeps the inner alive until this drop.
         let inner = unsafe { self.ptr.as_ref() };
-        let n = inner.strong.get() - 1;
-        if n == 0 {
-            unsafe {
-                std::ptr::drop_in_place(&mut (*self.ptr.as_ptr()).value);
-            }
-            free_int_bound_inner(self.ptr);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released IntBound"
+        );
+        let w = inner.strong.get();
+        let n = w - 1;
+        if n & !INT_BOUND_ARENA_SLOT == 0 {
+            release_int_bound_inner(self.ptr);
         } else {
             inner.strong.set(n);
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn release_int_bound_inner(ptr: NonNull<IntBoundInner>) {
+    // SAFETY: last handle; `strong` still holds the pre-decrement word.
+    let w = unsafe { ptr.as_ref().strong.get() };
+    let arena_slot = w & INT_BOUND_ARENA_SLOT != 0;
+    #[cfg(debug_assertions)]
+    if arena_slot {
+        // SAFETY: last handle; the slot is not reused until the chunk frees.
+        unsafe {
+            (*ptr.as_ptr()).strong.set(RELEASED_STRONG);
+        }
+    }
+    // SAFETY: last handle; `value` is initialized.
+    unsafe {
+        ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
+    }
+    if arena_slot {
+        int_bound_chunk_sub(int_bound_chunk_header(ptr.as_ptr()), 1);
+    } else {
+        free_int_bound_inner(ptr);
     }
 }
 
@@ -2710,5 +2946,73 @@ mod tests {
         assert_eq!(b.borrow().lower, 3);
         let c = IntBoundRc::new(IntBound::unbounded());
         assert!(!IntBoundRc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn int_bound_rc_new_in_survives_arena_drop() {
+        let handle = {
+            let arena = CompileArena::new();
+            let h = IntBoundRc::new_in(&arena, IntBound::from_constant(7));
+            assert_eq!(IntBoundRc::chunk_live(&h), Some(int_bound_chunk_capacity()));
+            assert_eq!(IntBoundRc::strong_count(&h), 1);
+            h
+        };
+        assert_eq!(IntBoundRc::chunk_live(&handle), Some(1));
+        assert_eq!(handle.borrow().get_constant_int(), 7);
+        let clone = handle.clone();
+        assert_eq!(IntBoundRc::strong_count(&handle), 2);
+        drop(clone);
+        assert_eq!(IntBoundRc::chunk_live(&handle), Some(1));
+        drop(handle);
+    }
+
+    #[test]
+    fn int_bound_rc_new_in_ptr_eq_and_borrow_mut() {
+        let arena = CompileArena::new();
+        let a = IntBoundRc::new_in(&arena, IntBound::unbounded());
+        let b = a.clone();
+        assert!(IntBoundRc::ptr_eq(&a, &b));
+        a.borrow_mut().lower = 3;
+        assert_eq!(b.borrow().lower, 3);
+        let c = IntBoundRc::new_in(&arena, IntBound::unbounded());
+        assert!(!IntBoundRc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn int_bound_rc_into_raw_from_raw_roundtrip() {
+        let arena = CompileArena::new();
+        let a = IntBoundRc::new_in(&arena, IntBound::from_constant(11));
+        let raw = IntBoundRc::into_raw(a);
+        let b = unsafe { IntBoundRc::from_raw(raw) };
+        assert_eq!(b.borrow().get_constant_int(), 11);
+        let c = b.clone();
+        assert!(IntBoundRc::ptr_eq(&b, &c));
+        drop(c);
+        assert_eq!(IntBoundRc::strong_count(&b), 1);
+    }
+
+    #[test]
+    fn repeated_arena_drop_releases_int_bound_chunks() {
+        let n = int_bound_chunk_capacity() * 3 + 11;
+        let first = {
+            let arena = CompileArena::new();
+            for i in 0..n {
+                let _ = IntBoundRc::new_in(&arena, IntBound::from_constant(i as i64));
+            }
+            let chunks = arena.int_bound_cursor().chunks_allocated();
+            assert!(
+                chunks >= 3,
+                "expected several chunks, got {chunks} for {n} bounds"
+            );
+            chunks
+        };
+        let second = {
+            let arena = CompileArena::new();
+            for i in 0..n {
+                let _ = IntBoundRc::new_in(&arena, IntBound::from_constant(i as i64));
+            }
+            arena.int_bound_cursor().chunks_allocated()
+        };
+        assert_eq!(first, second);
     }
 }
