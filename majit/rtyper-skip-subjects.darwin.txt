@@ -1089,6 +1089,7 @@ two-phase-annotate-skipped	pyre_interpreter::module::struct::parse_format
 two-phase-annotate-skipped	pyre_interpreter::module::struct::unpack_iter::<Impl>::__length_hint__
 two-phase-annotate-skipped	pyre_interpreter::module::struct::unpack_iter::__fastfunc___length_hint__
 two-phase-annotate-skipped	pyre_interpreter::module::struct::unpack_iter::__majit_wrap___length_hint__
+two-phase-annotate-skipped	pyre_interpreter::module::sys::get_flag
 two-phase-annotate-skipped	pyre_interpreter::module::sys::vm::monitoring_free_tool_id
 two-phase-annotate-skipped	pyre_interpreter::module::sys::vm::monitoring_set_tool_name
 two-phase-annotate-skipped	pyre_interpreter::module::sys::vm::monitoring_use_tool_id
@@ -1288,6 +1289,7 @@ two-phase-annotate-skipped	pyre_interpreter::type_methods::decode_utf16_32
 two-phase-annotate-skipped	pyre_interpreter::type_methods::decode_utf16_32_helper
 two-phase-annotate-skipped	pyre_interpreter::type_methods::dict_update1
 two-phase-annotate-skipped	pyre_interpreter::type_methods::encode_object
+two-phase-annotate-skipped	pyre_interpreter::type_methods::encode_object_with_errors
 two-phase-annotate-skipped	pyre_interpreter::type_methods::encode_raw_unicode_escape
 two-phase-annotate-skipped	pyre_interpreter::type_methods::encode_utf16_32
 two-phase-annotate-skipped	pyre_interpreter::type_methods::encode_utf8_with_errors
