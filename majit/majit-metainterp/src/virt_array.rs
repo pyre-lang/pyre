@@ -294,19 +294,21 @@ impl<T: Copy + 'static> VirtArray<T> {
             // `gctypelayout` assigns every typeid before the first malloc, so
             // declaration (`register_virt_array_field`, run by `JitDriver::new`)
             // must precede any allocation that a collector-owned tid has to
-            // cover. A block allocated earlier keeps tid 0; the examples and
-            // tests that allocate before `JitDriver::new` install no collector
-            // tid callback, so no descr they trace carries a collector tid and
-            // `ArrayPtrInfo::make_guards` emits no GUARD_GC_TYPE for them.
+            // cover. With the collector half installed, an undeclared ARRAY
+            // here is the `assert self.can_add_new_types` of
+            // `TypeLayoutBuilder.get_type_id`: the block would keep tid 0
+            // while the descr minted later carries the collector id that
+            // `ArrayPtrInfo::make_guards` guards on. Without it (the examples
+            // and tests that allocate before `JitDriver::new`), no descr
+            // carries a collector tid and no GUARD_GC_TYPE is emitted.
             let cache_key =
                 majit_ir::descr::array_identity_hash(std::any::type_name::<VirtArray<T>>());
-            if let Some(tid) = majit_ir::descr::gc_cache()
-                .lock()
-                ._cache_array
-                .get(&majit_ir::descr::LLType::Array(cache_key))
-                .and_then(|d| d.as_array_descr())
-                .map(|ad| ad.type_id())
-            {
+            let tid = declared_array_tid(
+                &majit_ir::descr::gc_cache().lock(),
+                cache_key,
+                std::any::type_name::<VirtArray<T>>(),
+            );
+            if let Some(tid) = tid {
                 if majit_ir::descr::is_collector_array_tid(tid) {
                     *(block.sub(BLOCK_HEADER) as *mut majit_gc::header::GcHeader) =
                         majit_gc::header::GcHeader::new(tid);
@@ -445,6 +447,25 @@ pub fn register_virt_array_field<S, B: VirtArrayBacking>(
         B::ITEMS_OFFSET,
         intern_virt_array_descr::<B>(item_type, item_size),
     );
+}
+
+/// The typeid `alloc_block` stamps: the declared ARRAY's descr tid, looked up
+/// and never minted (`incminimark.py malloc_varsize_clear` receives an
+/// established typeid). An undeclared ARRAY while the collector half is
+/// installed fails `TypeLayoutBuilder.get_type_id`'s
+/// `assert self.can_add_new_types`.
+fn declared_array_tid(gc: &majit_ir::descr::GcCache, cache_key: u64, name: &str) -> Option<u32> {
+    let tid = gc
+        ._cache_array
+        .get(&majit_ir::descr::LLType::Array(cache_key))
+        .and_then(|d| d.as_array_descr())
+        .map(|ad| ad.type_id());
+    assert!(
+        tid.is_some() || !gc.has_collector_array_tid_register(),
+        "{name} allocated before register_virt_array_field declared it \
+         (gctypelayout TypeLayoutBuilder.get_type_id: can_add_new_types)",
+    );
+    tid
 }
 
 /// `descr.py get_array_descr(gccache, ARRAY)` for a `VirtArray` backing.
@@ -889,50 +910,32 @@ mod tests {
     /// `incminimark.py malloc_varsize_clear` receives an established typeid
     /// and does not `register_type`. Allocation of an unseen backing is
     /// lookup-only.
+    /// `alloc_block`'s lookup takes the cache by shared reference, so it
+    /// cannot mint or `register_type` (`incminimark.py malloc_varsize_clear`
+    /// receives an established typeid). Uses a local cache: installing the
+    /// collector half on the global one would trip the assert for every
+    /// concurrently running test that allocates an undeclared backing.
     #[test]
-    fn allocating_an_unseen_backing_does_not_register_a_type() {
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct UnseenItem2789([u8; 17]);
+    fn an_undeclared_backing_without_the_collector_half_has_no_tid() {
+        let gc = majit_ir::descr::GcCache::default();
+        let key = majit_ir::descr::array_identity_hash("UnseenBacking2789");
+        assert_eq!(declared_array_tid(&gc, key, "UnseenBacking2789"), None);
+        assert!(gc._cache_array.is_empty(), "the lookup interns nothing");
+    }
 
-        fn panic_if_unseen_item(
-            _base: usize,
-            item: usize,
-            _len: usize,
-            _offs: Vec<usize>,
-            _is_ptr: bool,
-        ) -> u32 {
-            assert_ne!(
-                item,
-                std::mem::size_of::<UnseenItem2789>(),
-                "incminimark.py malloc_varsize_clear does not register_type"
-            );
-            0
+    /// `gctypelayout.py TypeLayoutBuilder.get_type_id`: `assert
+    /// self.can_add_new_types` -- with the collector half installed, a
+    /// block of an undeclared ARRAY would keep tid 0 under a descr that
+    /// later carries the collector id.
+    #[test]
+    #[should_panic(expected = "allocated before register_virt_array_field declared it")]
+    fn an_undeclared_backing_with_the_collector_half_installed_panics() {
+        fn register(_: usize, _: usize, _: usize, _: Vec<usize>, _: bool) -> u32 {
+            panic!("the lookup must not register_type")
         }
-
-        let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
-            std::any::type_name::<VirtArray<UnseenItem2789>>(),
-        ));
-        {
-            let gc = majit_ir::descr::gc_cache().lock();
-            assert!(
-                !gc._cache_array.contains_key(&key),
-                "unseen backing must not already be interned"
-            );
-        }
-        majit_ir::descr::gc_cache()
-            .lock()
-            .set_collector_tid_register(None, Some(panic_if_unseen_item));
-        let _array = VirtArray::<UnseenItem2789>::filled(UnseenItem2789([0; 17]), 1);
-        majit_ir::descr::gc_cache()
-            .lock()
-            .set_collector_tid_register(None, None);
-        {
-            let gc = majit_ir::descr::gc_cache().lock();
-            assert!(
-                !gc._cache_array.contains_key(&key),
-                "alloc_block is lookup-only"
-            );
-        }
+        let mut gc = majit_ir::descr::GcCache::default();
+        gc.set_collector_tid_register(None, Some(register));
+        let key = majit_ir::descr::array_identity_hash("UnseenBacking2789");
+        declared_array_tid(&gc, key, "UnseenBacking2789");
     }
 }

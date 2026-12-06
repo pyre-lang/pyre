@@ -2306,6 +2306,12 @@ impl GcCache {
         self.array_tid_register = arrays;
     }
 
+    /// Whether [`Self::set_collector_tid_register`] installed the array half,
+    /// i.e. an ARRAY minted now receives a collector typeid.
+    pub fn has_collector_array_tid_register(&self) -> bool {
+        self.array_tid_register.is_some()
+    }
+
     fn stamp_simple_size_descr(&self, sd: &SimpleSizeDescr) {
         if !simple_size_needs_mint_tid(sd) {
             return;
