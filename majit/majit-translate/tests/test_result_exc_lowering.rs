@@ -1202,11 +1202,15 @@ fn gateway_wrapper_refusals_all_residualize() {
     // reports a runtime receiver type, so unlike its two neighbours it could
     // never have been a literal, and left transparent it put one
     // materialisation in the wrapper per call site.
-    // `_random` lives in `pyre-module`, so `__majit_wrap_random`'s graph is in
-    // that artefact rather than the interpreter's.
+    // A qualifying 0..=4 builtin unpacks in `__fastfunc_*` and leaves
+    // `__majit_wrap_*` as a trampoline with no refusals. These two keep
+    // the slice body: `Random.seed` has a defaulted argument, `deque.maxlen`
+    // is a getter (properties never qualify). `_random` lives in
+    // `pyre-module`.
     for (llbc, name) in [
-        (optional_module(), "__majit_wrap_random"),
-        (interp(), "__majit_wrap_getvalue"),
+        (optional_module(), "__majit_wrap_seed"),
+        (interp(), "__majit_wrap_maxlen"),
+        (interp(), "__fastfunc_getvalue"),
     ] {
         let (fused, materialise, ctors) = raise_path_calls_in(llbc, name);
         assert_eq!((fused, materialise, ctors), (0, 0, 0), "{name}");
@@ -1324,8 +1328,10 @@ fn list_append_underflow_keeps_its_unfused_materialisation() {
 #[test]
 fn wrap_new_always_err_ok_payload_is_result_fieldread() {
     for name in [
+        // varargs `__new__`: wrap keeps the always-Err body
         "pyre_module::module::_hashlib::hash_state_class::__majit_wrap___new__",
-        "pyre_module::module::_ssl::ssl_session_methods::__majit_wrap___new__",
+        // arity-1 always-Err body moved into `__fastfunc___new__`
+        "pyre_module::module::_ssl::ssl_session_methods::__fastfunc___new__",
     ] {
         let g =
             lower_function(optional_module(), name).unwrap_or_else(|e| panic!("lower {name}: {e}"));

@@ -4287,28 +4287,51 @@ pub fn funccall_result(
     {
         // One-shot `pin_roots`: `gc_push_roots` publishes the whole live set.
         // Sequential `pin_root(code)` then per-arg is a safepoint window.
+        // `fastcall_N` pins `[code, w_func, w1..wN]`; include `func` here so
+        // that first publish cannot leave `w_func` from-space.
         let _roots = pyre_object::gc_roots::push_roots();
         let root_base = match nargs {
-            0 => _roots.pin_roots(&[code as PyObjectRef]),
-            1 => _roots.pin_roots(&[code as PyObjectRef, args[0]]),
-            2 => _roots.pin_roots(&[code as PyObjectRef, args[0], args[1]]),
-            3 => _roots.pin_roots(&[code as PyObjectRef, args[0], args[1], args[2]]),
-            4 => _roots.pin_roots(&[code as PyObjectRef, args[0], args[1], args[2], args[3]]),
+            0 => _roots.pin_roots(&[code as PyObjectRef, func]),
+            1 => _roots.pin_roots(&[code as PyObjectRef, func, args[0]]),
+            2 => _roots.pin_roots(&[code as PyObjectRef, func, args[0], args[1]]),
+            3 => _roots.pin_roots(&[code as PyObjectRef, func, args[0], args[1], args[2]]),
+            4 => _roots.pin_roots(&[
+                code as PyObjectRef,
+                func,
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+            ]),
             _ => unreachable!(),
         };
         let code = _roots.get(root_base);
-        let rooted_arg = |index| _roots.get(root_base + 1 + index);
+        let func = _roots.get(root_base + 1);
+        let rooted_arg = |index| _roots.get(root_base + 2 + index);
+        // `function.py Function.funccall`: `code.fastcall_N(space, self, ...)`.
         return match nargs {
-            0 => unsafe { crate::builtin_code_call(code, &[]) },
-            1 => unsafe { crate::builtin_code_call(code, &[rooted_arg(0)]) },
-            2 => unsafe { crate::builtin_code_call(code, &[rooted_arg(0), rooted_arg(1)]) },
+            0 => unsafe { crate::gateway::builtin_code_fastcall_0(code, func) },
+            1 => unsafe { crate::gateway::builtin_code_fastcall_1(code, func, rooted_arg(0)) },
+            2 => unsafe {
+                crate::gateway::builtin_code_fastcall_2(code, func, rooted_arg(0), rooted_arg(1))
+            },
             3 => unsafe {
-                crate::builtin_code_call(code, &[rooted_arg(0), rooted_arg(1), rooted_arg(2)])
+                crate::gateway::builtin_code_fastcall_3(
+                    code,
+                    func,
+                    rooted_arg(0),
+                    rooted_arg(1),
+                    rooted_arg(2),
+                )
             },
             4 => unsafe {
-                crate::builtin_code_call(
+                crate::gateway::builtin_code_fastcall_4(
                     code,
-                    &[rooted_arg(0), rooted_arg(1), rooted_arg(2), rooted_arg(3)],
+                    func,
+                    rooted_arg(0),
+                    rooted_arg(1),
+                    rooted_arg(2),
+                    rooted_arg(3),
                 )
             },
             _ => unreachable!(),
@@ -4581,73 +4604,89 @@ pub fn funccall_valuestack(
         // live across dropvalues() and the gateway call.  The Python frame
         // slots cease to be roots when dropvalues() clears them, so publish
         // the same live-variable set on pyre's shadow stack before doing so.
+        // `function.py Function.funccall_valuestack`: `code.fastcall_N`.
         let result = match nargs {
             0 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
+                let base = roots.pin_roots(&[code as PyObjectRef, func]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-                unsafe { crate::builtin_code_call(roots.get(base), &[]) }
+                unsafe {
+                    crate::gateway::builtin_code_fastcall_0(roots.get(base), roots.get(base + 1))
+                }
             }
             1 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-                unsafe { crate::builtin_code_call(roots.get(base), &[roots.get(base + 1)]) }
+                unsafe {
+                    crate::gateway::builtin_code_fastcall_1(
+                        roots.get(base),
+                        roots.get(base + 1),
+                        roots.get(base + 2),
+                    )
+                }
             }
             2 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(1));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(1),
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
-                    crate::builtin_code_call(
+                    crate::gateway::builtin_code_fastcall_2(
                         roots.get(base),
-                        &[roots.get(base + 1), roots.get(base + 2)],
+                        roots.get(base + 1),
+                        roots.get(base + 2),
+                        roots.get(base + 3),
                     )
                 }
             }
             3 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(2));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(1));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(2),
+                    unsafe { &*caller.live() }.peekvalue(1),
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
-                    crate::builtin_code_call(
+                    crate::gateway::builtin_code_fastcall_3(
                         roots.get(base),
-                        &[
-                            roots.get(base + 1),
-                            roots.get(base + 2),
-                            roots.get(base + 3),
-                        ],
+                        roots.get(base + 1),
+                        roots.get(base + 2),
+                        roots.get(base + 3),
+                        roots.get(base + 4),
                     )
                 }
             }
             4 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(3));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(2));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(1));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(3),
+                    unsafe { &*caller.live() }.peekvalue(2),
+                    unsafe { &*caller.live() }.peekvalue(1),
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
-                    crate::builtin_code_call(
+                    crate::gateway::builtin_code_fastcall_4(
                         roots.get(base),
-                        &[
-                            roots.get(base + 1),
-                            roots.get(base + 2),
-                            roots.get(base + 3),
-                            roots.get(base + 4),
-                        ],
+                        roots.get(base + 1),
+                        roots.get(base + 2),
+                        roots.get(base + 3),
+                        roots.get(base + 4),
+                        roots.get(base + 5),
                     )
                 }
             }
