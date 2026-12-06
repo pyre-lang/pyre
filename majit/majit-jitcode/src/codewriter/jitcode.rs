@@ -3015,15 +3015,20 @@ pub struct BhInteriorFieldSpec {
 }
 
 fn result_type_char_layout_key(result_type: char) -> (bool, usize, CallResultErasedKey) {
-    match result_type {
-        'i' => (true, 8, CallResultErasedKey::Signed),
-        'S' => (false, 4, CallResultErasedKey::SingleFloat),
-        'r' => (false, 8, CallResultErasedKey::GcRef),
-        'f' => (false, 8, CallResultErasedKey::Float),
-        'L' => (false, 8, CallResultErasedKey::SignedLongLong),
-        'v' => (false, 0, CallResultErasedKey::Void),
-        _ => (false, 0, CallResultErasedKey::Void),
-    }
+    let (signed, size, ir_type) = match result_type {
+        'i' => (true, 8, majit_ir::value::Type::Int),
+        'S' => (false, 4, majit_ir::value::Type::Int),
+        'r' => (false, 8, majit_ir::value::Type::Ref),
+        'f' => (false, 8, majit_ir::value::Type::Float),
+        'L' => (false, 8, majit_ir::value::Type::Float),
+        'v' => (false, 0, majit_ir::value::Type::Void),
+        _ => (false, 0, majit_ir::value::Type::Void),
+    };
+    (
+        signed,
+        size,
+        CallResultErasedKey::from_result_class(result_type, ir_type, signed, size),
+    )
 }
 
 fn ir_type_to_result_char(result_type: majit_ir::value::Type) -> char {
@@ -4225,6 +4230,43 @@ pub fn bh_interior_field_specs_from_array_descr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_type_char_layout_key_uses_from_result_class() {
+        let extra = majit_ir::descr::EffectInfo::new(
+            majit_ir::ExtraEffect::CannotRaise,
+            majit_ir::OopSpecIndex::None,
+        );
+        let single = BhCallDescr::from_arg_classes(String::new(), 'S', extra.clone());
+        assert_eq!(single.result_erased, CallResultErasedKey::SingleFloat);
+        let longlong = BhCallDescr::from_arg_classes(String::new(), 'L', extra.clone());
+        assert_eq!(longlong.result_erased, CallResultErasedKey::SignedLongLong);
+        let single_cd = majit_ir::descr::SimpleCallDescr::new_with_result_class(
+            0,
+            vec![],
+            majit_ir::value::Type::Int,
+            'S',
+            false,
+            4,
+            extra.clone(),
+        );
+        let from_simple = BhCallDescr::from_call_descr(&single_cd);
+        assert_eq!(from_simple.result_erased, CallResultErasedKey::SingleFloat);
+        let longlong_cd = majit_ir::descr::SimpleCallDescr::new_with_result_class(
+            0,
+            vec![],
+            majit_ir::value::Type::Float,
+            'L',
+            false,
+            8,
+            extra,
+        );
+        let from_longlong = BhCallDescr::from_call_descr(&longlong_cd);
+        assert_eq!(
+            from_longlong.result_erased,
+            CallResultErasedKey::SignedLongLong
+        );
+    }
 
     #[test]
     fn close_over_cycle_moves_blocker_behind_effect() {

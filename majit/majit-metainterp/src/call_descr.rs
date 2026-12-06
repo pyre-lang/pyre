@@ -1535,4 +1535,71 @@ mod result_erased_intern_tests {
             "one RESULT_ERASED Address signature is one CallDescr"
         );
     }
+
+    fn intern_simple_result_class(
+        result_class: char,
+        result_type: Type,
+        result_signed: bool,
+        result_size: usize,
+    ) -> DescrRef {
+        let simple = majit_ir::descr::SimpleCallDescr::new_with_result_class(
+            0,
+            vec![],
+            result_type,
+            result_class,
+            result_signed,
+            result_size,
+            EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None),
+        );
+        let key = majit_ir::descr::LLType::func_key(
+            &simple.arg_classes(),
+            simple.result_type(),
+            simple.result_class(),
+            simple.is_result_signed(),
+            simple.result_size(),
+            simple.result_erased(),
+            simple.extra_info_cell(),
+        );
+        let descr: DescrRef = Arc::new(simple);
+        majit_ir::descr::gc_cache()
+            .lock()
+            .intern_call_descr_with(key, || descr.clone())
+    }
+
+    /// `SimpleCallDescr` `'S'`/`'L'` round-trip through
+    /// `BhCallDescr::from_call_descr` keeps SingleFloat / SignedLongLong
+    /// and re-interns onto the same Arc.
+    #[test]
+    fn singlefloat_and_longlong_simple_calldescrs_round_trip() {
+        let single = intern_simple_result_class('S', Type::Int, false, 4);
+        assert_eq!(
+            single.as_call_descr().unwrap().result_erased(),
+            CallResultErasedKey::SingleFloat
+        );
+        let single_bh = BhCallDescr::from_call_descr(single.as_call_descr().unwrap());
+        assert_eq!(single_bh.result_erased, CallResultErasedKey::SingleFloat);
+        assert_eq!(single_bh.result_type, 'S');
+        let single_again = call_descr_from_bh(&single_bh);
+        assert!(
+            std::sync::Arc::ptr_eq(&single, &single_again),
+            "from_call_descr must keep RESULT_ERASED SingleFloat so re-intern hits the same Arc"
+        );
+
+        let longlong = intern_simple_result_class('L', Type::Float, false, 8);
+        assert_eq!(
+            longlong.as_call_descr().unwrap().result_erased(),
+            CallResultErasedKey::SignedLongLong
+        );
+        let longlong_bh = BhCallDescr::from_call_descr(longlong.as_call_descr().unwrap());
+        assert_eq!(
+            longlong_bh.result_erased,
+            CallResultErasedKey::SignedLongLong
+        );
+        assert_eq!(longlong_bh.result_type, 'L');
+        let longlong_again = call_descr_from_bh(&longlong_bh);
+        assert!(
+            std::sync::Arc::ptr_eq(&longlong, &longlong_again),
+            "from_call_descr must keep RESULT_ERASED SignedLongLong so re-intern hits the same Arc"
+        );
+    }
 }
