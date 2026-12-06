@@ -4577,12 +4577,21 @@ mod tests {
             !with_posonly.contains("__fastfunc_"),
             "#[posonly] must not emit __fastfunc_: {with_posonly}"
         );
+        let arity = fn_item_until_next(&with_posonly, "add_pyre_arity", "add_pyre_ndef");
+        assert!(
+            arity.contains("HOPELESS"),
+            "#[posonly] `_pyre_arity` is HOPELESS: {arity}"
+        );
         let methods = expand_methods(
             "impl Foo { #[staticmethod] fn add(a: i64, #[posonly] b: i64) -> i64 { a + b } }",
         );
         assert!(
             !methods.contains("__fastfunc_"),
             "#[posonly] method must not emit __fastfunc_: {methods}"
+        );
+        assert!(
+            methods.contains("HOPELESS"),
+            "#[posonly] method arity is HOPELESS: {methods}"
         );
         let without = expand_fn("fn add(a: i64, b: i64) -> i64 { a + b }");
         assert!(
