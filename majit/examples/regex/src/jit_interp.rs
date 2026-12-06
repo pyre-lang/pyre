@@ -361,6 +361,8 @@ mod tests {
 
     #[test]
     fn the_jit_matcher_agrees_with_the_interpreter() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for (re, s, want) in vectors() {
             let root = lower(&re);
             assert_eq!(matches_locked(root, s.as_bytes(), 3), want, "input {s:?}");
@@ -371,6 +373,8 @@ mod tests {
     /// threshold: a compiled loop that disagrees is the failure this catches.
     #[test]
     fn warm_agrees_with_cold_on_a_long_input() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(4096, 20, 42);
         let root = lower(&bench_regex(20));
         let cold = matches_locked(root, &s, u32::MAX);
@@ -384,6 +388,8 @@ mod tests {
     /// would still pass the test above. This one matches.
     #[test]
     fn warm_agrees_with_cold_on_a_matching_input() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut s = nonmatching(4096, 20, 42);
         // Two `a`s exactly 21 apart is the whole regex.
         s[100] = b'a';
@@ -397,6 +403,8 @@ mod tests {
 
     #[test]
     fn matcher_reuses_the_same_compiled_cell_across_calls() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         COMPILES.store(0, Ordering::Relaxed);
         let root = lower(&bench_regex(20));
@@ -419,6 +427,8 @@ mod tests {
     /// keep that address: the callback holds it until the guard drops.
     #[test]
     fn registered_driver_address_is_stable_across_a_move() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RegisteredMutator;
         impl Drop for RegisteredMutator {
@@ -446,6 +456,8 @@ mod tests {
     /// answers must still agree either way.
     #[test]
     fn the_left_associated_tree_gives_the_same_answers() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use crate::regex::bench_regex_left;
         let s = nonmatching(2048, 20, 7);
         let left = lower(&bench_regex_left(20));
@@ -481,6 +493,8 @@ mod tests {
     /// pointer reads, and would mean the walk never entered the trace.
     #[test]
     fn the_tree_walk_folds_to_marks_and_comparisons() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(4096, 20, 42);
         let root = lower(&bench_regex(20));
         let nodes = count(root);
@@ -622,6 +636,8 @@ mod tests {
     /// [`HOISTED`]; nothing else differs.
     #[test]
     fn the_four_node_tree_reproduces_the_posts_listing() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use crate::regex::{alt, ch, rep};
 
         // Any `a`/`b` string long enough to cross the threshold will do —

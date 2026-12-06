@@ -38,6 +38,7 @@ fn gk(raw: i64) -> majit_ir::GreenKey {
 
 #[test]
 fn elidable_canary_macro_advertises_extern_c_trampoline() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `call_policy_byte.rs`'s `INT_ELIDABLE_CANNOT_RAISE = 19`.
     // Also confirms the 4-tuple's trace_target slot points at the
     // macro-emitted `extern "C" fn(i64, i64) -> i64` wrapper — PyPy
@@ -57,6 +58,7 @@ fn elidable_canary_macro_advertises_extern_c_trampoline() {
 
 #[test]
 fn elidable_canary_traces_to_call_pure_i_when_args_not_all_const() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // pyjitpl.py:3570-3579 — one inputarg + one Const argument →
     // all_const=false → cut from patch_pos and re-emit CALL → CALL_PURE.
 
@@ -140,6 +142,7 @@ fn elidable_canary_traces_to_call_pure_i_when_args_not_all_const() {
 
 #[test]
 fn elidable_canary_all_const_args_fold_to_const_and_cut_call() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // pyjitpl.py:3568-3569 — every argument Const → CALL cut →
     // ConstInt(resvalue) returned.
 

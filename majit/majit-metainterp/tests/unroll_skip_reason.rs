@@ -35,6 +35,7 @@ const ALL_OPTS: &[&str] = &[
 
 #[test]
 fn each_cause_is_named_as_itself() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let with_unroll = opts(ALL_OPTS);
     let reason = unroll_skip_reason(true, &with_unroll, true)
         .expect("the env override suppresses unrolling whatever the opts say");
@@ -64,6 +65,7 @@ fn each_cause_is_named_as_itself() {
 /// than the message it was meant to fix.
 #[test]
 fn a_driver_that_asked_for_unrolling_gets_it() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         unroll_skip_reason(false, &opts(ALL_OPTS), true),
         None,
@@ -79,6 +81,7 @@ fn a_driver_that_asked_for_unrolling_gets_it() {
 /// unroll for a driver that never asked.
 #[test]
 fn an_empty_option_list_suppresses_rather_than_permits() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert!(
         unroll_skip_reason(false, &[], true).is_some(),
         "an empty enable_opts does not list `unroll`, so unrolling stays off",
@@ -89,6 +92,7 @@ fn an_empty_option_list_suppresses_rather_than_permits() {
 /// name. The comparison is on whole entries and this is what says so.
 #[test]
 fn a_different_option_containing_the_name_does_not_enable_unrolling() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert!(
         unroll_skip_reason(false, &opts(&["unroll_safe", "heap"]), true).is_some(),
         "only an exact `unroll` entry enables unrolling",
@@ -99,6 +103,7 @@ fn a_different_option_containing_the_name_does_not_enable_unrolling() {
 /// guards the short preamble emits. The reason names that capability.
 #[test]
 fn cpu_without_guard_gc_type_is_named_as_itself() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let reason = unroll_skip_reason(false, &opts(ALL_OPTS), false)
         .expect("a cpu without guard_gc_type suppresses unrolling even when `unroll` is listed");
     assert!(

@@ -113,6 +113,8 @@ mod tests {
 
     #[test]
     fn built_program_is_nonempty_and_halts() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let cases = [
             ("sum", sum_program(100)),
             ("factorial", factorial_program(10)),

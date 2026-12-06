@@ -86,6 +86,7 @@ fn mainloop(program: &Bytecode, limit: i64, threshold: u32) -> i64 {
 /// The machine computes what it computed with a `Vec` backing, warm and cold.
 #[test]
 fn a_block_backed_state_interprets_the_same_program_to_the_same_answer() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = count_program();
     assert_eq!(mainloop(&program, 7, u32::MAX), 7, "never-warm run");
     assert_eq!(mainloop(&program, 200, 3), 200, "warm run");
@@ -97,6 +98,7 @@ fn a_block_backed_state_interprets_the_same_program_to_the_same_answer() {
 /// needs to emit the reload preamble.
 #[test]
 fn a_block_backed_field_registers_the_storage_a_compiled_entry_can_reload() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let info = <Machine as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("a state with virt arrays builds a vinfo");
 
@@ -145,6 +147,7 @@ fn a_block_backed_field_registers_the_storage_a_compiled_entry_can_reload() {
 /// (`cpu.arraydescrof` / `cpu.sizeof` → `get_array_descr` / `get_size_descr`).
 #[test]
 fn generated_vable_info_interns_array_and_size_descrs_in_gc_cache() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let first = <Machine as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("a state with virt arrays builds a vinfo");
     let second = <Machine as majit_metainterp::JitState>::__build_virtualizable_info()
@@ -220,6 +223,7 @@ fn generated_vable_info_interns_array_and_size_descrs_in_gc_cache() {
 /// those same offsets.
 #[test]
 fn the_live_arrays_are_reachable_from_the_state_pointer_by_the_registered_offsets() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let info = <Machine as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("a state with virt arrays builds a vinfo");
     let mut state = Machine {
@@ -260,6 +264,7 @@ fn the_live_arrays_are_reachable_from_the_state_pointer_by_the_registered_offset
 /// with a position among the reds.
 #[test]
 fn installing_a_block_backed_machine_arms_the_flat_entry_contract() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = count_program();
     let mut driver: majit_metainterp::JitDriver<Machine> =
         majit_metainterp::JitDriver::new(u32::MAX);

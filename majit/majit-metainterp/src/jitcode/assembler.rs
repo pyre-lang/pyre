@@ -7601,6 +7601,7 @@ mod tests {
     /// and that it declines a position that is not the far side of one.
     #[test]
     fn inline_call_ending_at_recovers_what_the_emitter_wrote() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::JitArgKind;
 
         let args: [&[(u16, u16)]; 3] = [&[], &[(1, 0)], &[(1, 0), (2, 1), (3, 2)]];
@@ -7679,6 +7680,7 @@ mod tests {
     /// prefix rank (0) differ from the final rank (1).
     #[test]
     fn field_descr_index_follows_the_final_layout_not_the_mint_time_prefix() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0x5747_5F49_4458;
         let mut builder = JitCodeBuilder::new();
         // Site 1 registers only the HIGH offset, so the mint ranks it 0.
@@ -7747,6 +7749,7 @@ mod tests {
 
     #[test]
     fn field_descr_runtime_entry_reuses_one_optimizer_identity() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0x5254_4649_454c_44;
         let mut builder = JitCodeBuilder::new();
         builder.register_struct_layout(
@@ -7793,6 +7796,7 @@ mod tests {
     /// none.
     #[test]
     fn an_ambiguous_offset_is_arbitrated_by_name_and_otherwise_declined() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0x414D_4249_4755;
         let field_of = |name: &str| {
             let mut builder = JitCodeBuilder::new();
@@ -7892,6 +7896,7 @@ mod tests {
 
     #[test]
     fn rank_field_specs_matches_exact_key_before_shared_offset() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0x4B45_5946_4952_5354;
         publish_parent_layout(TID, 24, &[("agg", 8), ("leaf", 8)]);
         let fields = [
@@ -7911,6 +7916,7 @@ mod tests {
 
     #[test]
     fn register_struct_layout_reranks_known_offsets_after_cache_publication() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0x5245_5241_4E4B_504F;
         let mut builder = JitCodeBuilder::new();
         builder.register_struct_layout(
@@ -7965,6 +7971,7 @@ mod tests {
     /// — the offset is only a stand-in for the mint sites that carry no name.
     #[test]
     fn a_named_field_resolves_by_name_through_an_ambiguous_offset() {
+        let _test_gil = crate::test_gil();
         let fields = [
             (0, false, "head", 8, false, false),
             (8, false, "agg", 8, true, false),
@@ -8001,6 +8008,7 @@ mod tests {
 
     #[test]
     fn typed_vable_helpers_record_resulttypes_at_end_pc() {
+        let _test_gil = crate::test_gil();
         // RPython assembler.py records `argcodes[-1]` at
         // `len(code)` after all operands are emitted. These helper-side
         // adapters are not canonical argcode layouts, but their result
@@ -8017,6 +8025,7 @@ mod tests {
 
     #[test]
     fn canonical_vable_field_emit_uses_base_reg_and_descr_pool() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.vable_getfield_ref_with_base(2, 1, 3);
         let jitcode = builder.finish();
@@ -8038,6 +8047,7 @@ mod tests {
 
     #[test]
     fn canonical_new_with_vtable_emit_uses_size_descr_and_ref_result() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.new_with_vtable(2, 16, 0xAB, 0x1234);
         let jitcode = builder.finish();
@@ -8065,6 +8075,7 @@ mod tests {
 
     #[test]
     fn canonical_new_struct_emit_uses_size_descr_without_vtable() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.new_struct(3, 16, 0xCD, false, &[], "");
         let jitcode = builder.finish();
@@ -8122,6 +8133,7 @@ mod tests {
 
     #[test]
     fn switch_builder_patches_descr_labels_for_blackhole() {
+        let _test_gil = crate::test_gil();
         // RPython `flatten.py:270-308` + `blackhole.py:954-960` parity:
         // matching keys jump to attached label positions; misses fall
         // through to the default path immediately after the switch.
@@ -8133,6 +8145,7 @@ mod tests {
 
     #[test]
     fn canonical_vable_array_emit_uses_two_descrs() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.vable_getarrayitem_ref_with_base(4, 1, 7, 2);
         let jitcode = builder.finish();
@@ -8153,6 +8166,7 @@ mod tests {
 
     #[test]
     fn add_call_descr_pushes_canonical_call_entry() {
+        let _test_gil = crate::test_gil();
         // of — verify
         // that `add_call_descr` puts a `BhDescr::Call { calldescr }` at the
         // returned pool index so canonical `residual_call_*_v` handlers
@@ -8191,6 +8205,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "passes 1 int / 0 ref / 0 float argument(s)")]
     fn an_inline_call_passing_the_wrong_argument_kind_is_rejected() {
+        let _test_gil = crate::test_gil();
         // The callee takes one reference; the caller hands it an integer. The
         // callee would read its reference register 0, which this call never
         // wrote, and the frame would carry a stale value forward with nothing
@@ -8202,6 +8217,7 @@ mod tests {
 
     #[test]
     fn an_inline_call_matching_the_callees_signature_is_emitted() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let idx = builder.add_sub_jitcode(callee_declaring("r"));
         let start = builder.current_pos();
@@ -8212,6 +8228,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "passes 1 int / 0 ref / 0 float argument(s)")]
     fn a_canonical_inline_call_passing_the_wrong_argument_kind_is_rejected() {
+        let _test_gil = crate::test_gil();
         // The canonical varlist shape reaches the callee's register banks the
         // same way the grouped shape does, so it is held to the same
         // declaration: a callee taking one reference, handed one integer.
@@ -8229,6 +8246,7 @@ mod tests {
 
     #[test]
     fn a_canonical_inline_call_may_reorder_kinds_against_the_signature() {
+        let _test_gil = crate::test_gil();
         // `inline_call_ir_r` passes the integers first and the references
         // second, while the callee declares them in source order `(r, r, i)`.
         // The counts per kind agree, which is all the callee's register banks
@@ -8249,6 +8267,7 @@ mod tests {
 
     #[test]
     fn an_inline_call_into_a_callee_that_states_no_signature_is_not_checked() {
+        let _test_gil = crate::test_gil();
         // A jitcode this assembler builds carries the default calldescr, so
         // its empty `arg_classes` says nothing about what it accepts and the
         // check has to stand aside rather than read it as nullary.
@@ -8261,6 +8280,7 @@ mod tests {
 
     #[test]
     fn residual_call_void_canonical_emits_irf_for_mixed_kinds() {
+        let _test_gil = crate::test_gil();
         // — `residual_call_void_canonical_typed_args` writes the
         // canonical byte layout that `blackhole.rs`'s `handler_residual_call_irf_v`
         // reads: 1B funcptr_reg + (countI:1 + regI×N) + (countR:1 + regR×M)
@@ -8305,6 +8325,7 @@ mod tests {
 
     #[test]
     fn residual_call_void_canonical_uses_r_variant_for_ref_only() {
+        let _test_gil = crate::test_gil();
         // No int / float args → BC_RESIDUAL_CALL_R_V; layout is
         // funcptr_reg(1) + countR(1) + regR×M + descr(2).
         let mut builder = JitCodeBuilder::new();
@@ -8335,6 +8356,7 @@ mod tests {
 
     #[test]
     fn residual_call_void_canonical_uses_ir_variant_when_no_floats() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.touch_call_arg(JitCallArg::int(2));
         builder.touch_call_arg(JitCallArg::reference(3));
@@ -8368,6 +8390,7 @@ mod tests {
 
     #[test]
     fn residual_call_int_canonical_emits_irf_with_dst_for_mixed_kinds() {
+        let _test_gil = crate::test_gil();
         // — `residual_call_int_canonical_typed_args`
         // writes the same byte layout as the void IRF case, plus a
         // trailing `dst:u8` byte (`>i` suffix in `wellknown_bh_insns`).
@@ -8414,6 +8437,7 @@ mod tests {
 
     #[test]
     fn residual_call_float_canonical_always_uses_irf_even_for_int_only_args() {
+        let _test_gil = crate::test_gil();
         // Per `resoperation.py call_release_gil_for_descr`, float-result residual_calls
         // only have an IRF form — the R / IR shapes are "no such thing".
         // `emit_canonical_call_typed_irf_f` therefore always emits all
@@ -8457,6 +8481,7 @@ mod tests {
 
     #[test]
     fn residual_call_void_via_target_keeps_source_arg_classes() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let trace_ptr = 0x1111usize as *const ();
         let concrete_ptr = 0x1111usize as *const ();
@@ -8489,6 +8514,7 @@ mod tests {
 
     #[test]
     fn residual_call_target_bridge_is_keyed_per_calldescr() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let first_idx = builder.add_call_target(0x4444usize as *const (), 0x4444usize as *const ());
         let second_idx =
@@ -8524,6 +8550,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn residual_call_void_via_target_rejects_unequal_trace_concrete_ptr() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let fn_idx = builder.add_call_target(0x1111usize as *const (), 0x2222usize as *const ());
         builder.residual_call_void_canonical_via_target(fn_idx, &[]);
@@ -8531,6 +8558,7 @@ mod tests {
 
     #[test]
     fn typed_call_adapters_record_resulttypes_at_end_pc() {
+        let _test_gil = crate::test_gil();
         assert_resulttype_after(
             |b| {
                 let idx = b.add_fn_ptr(std::ptr::null());
@@ -8549,6 +8577,7 @@ mod tests {
 
     #[test]
     fn conditional_call_ir_v_emits_canonical_iiird_bytes() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let idx = builder.add_fn_ptr(0x1111 as *const ());
         builder.conditional_call_ir_v_typed_args(
@@ -8573,6 +8602,7 @@ mod tests {
 
     #[test]
     fn typed_void_call_adapters_do_not_record_resulttypes() {
+        let _test_gil = crate::test_gil();
         assert_no_resulttype_after(|b| {
             let idx = b.add_fn_ptr(std::ptr::null());
             b.residual_call_void_canonical_via_target(idx, &[]);
@@ -8581,6 +8611,7 @@ mod tests {
 
     #[test]
     fn live_writes_opcode_byte_then_two_offset_bytes() {
+        let _test_gil = crate::test_gil();
         // RPython assembler.py:146-158 — `live/` opcode followed by the
         // 2-byte offset returned by `_encode_liveness`.  The first call
         // for a never-seen liveness key must produce offset 0; the next
@@ -8620,6 +8651,7 @@ mod tests {
 
     #[test]
     fn live_distinct_keys_advance_offset() {
+        let _test_gil = crate::test_gil();
         let mut asm = Assembler::new();
         let mut builder = JitCodeBuilder::new();
 
@@ -8642,6 +8674,7 @@ mod tests {
 
     #[test]
     fn state_field_canonical_slots_empty_state() {
+        let _test_gil = crate::test_gil();
         // No scalars, no arrays, no virt arrays — empty triple.
         let (live_i, live_r, live_f) =
             super::live_slots_for_state_field_jit(0, &[], 0, 0, 0, 0, 0, 0);
@@ -8652,6 +8685,7 @@ mod tests {
 
     #[test]
     fn state_field_canonical_slots_ref_scalars_populate_live_r() {
+        let _test_gil = crate::test_gil();
         // 2 int scalars + 2 ref scalars at base 0: live_i = [0,1] (int
         // bank), live_r = [0,1] (ref bank), live_f empty.
         let (live_i, live_r, live_f) =
@@ -8663,6 +8697,7 @@ mod tests {
 
     #[test]
     fn state_field_canonical_slots_ref_scalars_offset_by_base() {
+        let _test_gil = crate::test_gil();
         // ref_scalar_base shifts the ref bank past the dispatch JitCode's
         // ref arguments (program at r0): 2 ref scalars at base 1 occupy
         // r1..r3 while the int bank stays 0-based.
@@ -8675,6 +8710,7 @@ mod tests {
 
     #[test]
     fn state_field_canonical_slots_int_scalars_offset_by_base() {
+        let _test_gil = crate::test_gil();
         // int_scalar_base shifts the int bank past the dispatch JitCode's
         // int arguments (pc at i0): 2 int scalars at base 1 occupy
         // i1..i3 while the ref bank stays at its own base.
@@ -8687,6 +8723,7 @@ mod tests {
 
     #[test]
     fn state_field_canonical_slots_mixed_layout() {
+        let _test_gil = crate::test_gil();
         // 1 scalar + a 3-element flattened array in the int bank, plus a
         // virtualizable identity in the ref bank (portal r1, with
         // `ref_scalar_base` = 2 past `program` at r0 and the identity).
@@ -8699,6 +8736,7 @@ mod tests {
 
     #[test]
     fn state_field_canonical_slots_fills_max_index_255() {
+        let _test_gil = crate::test_gil();
         // End-exclusive boundary: base 1 + 255 scalars → int_scalar_end = 256,
         // filling indices i1..=i255 (the highest u8). This must NOT panic.
         let (live_i, live_r, live_f) =
@@ -8711,6 +8749,7 @@ mod tests {
 
     #[test]
     fn state_field_canonical_slots_feeds_assembler_encode() {
+        let _test_gil = crate::test_gil();
         // The triple plumbs straight into `Assembler::_encode_liveness`
         // / `JitCodeBuilder::live` without further reshaping.  Two
         // distinct shapes must dedup or advance through `all_liveness`
@@ -8732,6 +8771,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds RPython jitcode u8 register-index limit")]
     fn state_field_canonical_slots_panics_on_overflow() {
+        let _test_gil = crate::test_gil();
         // 257 slots needs index 256, past the u8 register-index ceiling the
         // jitcode bytes are written through (assembler.py:241); 256 slots
         // (end-exclusive, indices 0..=255) is the valid maximum.
@@ -8740,6 +8780,7 @@ mod tests {
 
     #[test]
     fn live_placeholder_with_triple_records_then_finalize_patches() {
+        let _test_gil = crate::test_gil();
         // B.3-B.4 deferred-patch round-trip: `live_placeholder_with_triple`
         // emits the same `live/<00 00>` shape as `live_placeholder` but
         // additionally captures the triple in `pending_live_triples`.
@@ -8775,6 +8816,7 @@ mod tests {
 
     #[test]
     fn finalize_liveness_dedups_distinct_then_repeated_triples() {
+        let _test_gil = crate::test_gil();
         // Multiple pending triples: first distinct entries grow
         // all_liveness; repeats reuse offsets (assembler.py:235-238 dedup).
         let mut asm = Assembler::new();
@@ -8798,6 +8840,7 @@ mod tests {
 
     #[test]
     fn finalize_liveness_is_idempotent_after_drain() {
+        let _test_gil = crate::test_gil();
         // Calling `finalize_liveness` twice must not double-patch (the
         // pending list is drained on first call; the second call is a
         // no-op).  Guards against accidental re-entry from caller flows
@@ -8823,6 +8866,7 @@ mod tests {
 
     #[test]
     fn ref_return_const_encodes_constant_in_ref_window() {
+        let _test_gil = crate::test_gil();
         // `flatten.py make_return` emits `ref_return getcolor(v)`
         // where `getcolor` (`flatten.py`) passes a Constant
         // through unchanged; `assembler.py emit_const` encodes it
@@ -8838,6 +8882,7 @@ mod tests {
 
     #[test]
     fn emit_raise_const_encodes_constant_in_ref_window() {
+        let _test_gil = crate::test_gil();
         // `make_exception_link` / `make_return` reraise paths emit
         // `raise getcolor(exc_value)` with a Constant exception instance;
         // the operand byte resolves to `num_regs_r + pool_idx` (0 here).
@@ -8850,6 +8895,7 @@ mod tests {
 
     #[test]
     fn setarrayitem_gc_i_encodes_the_riid_operand_order() {
+        let _test_gil = crate::test_gil();
         // `handler_setarrayitem_gc_i` (blackhole.rs) reads
         // `code[position]` as the array ref reg, `+1` as the index int
         // reg, `+2` as the value int reg, then the descr — the `riid`
@@ -8879,6 +8925,7 @@ mod tests {
 
     #[test]
     fn setarrayitem_gc_i_c_encodes_the_value_inline_not_the_index() {
+        let _test_gil = crate::test_gil();
         // The `_c` form's constant operand is the stored VALUE, not the
         // index — `setarrayitem_gc_i/ricd`, unlike `setarrayitem_gc_r`'s
         // `/rcrd` where it is the index. `handler_setarrayitem_gc_i_c`
@@ -8907,6 +8954,7 @@ mod tests {
 
     #[test]
     fn try_finish_accepts_last_single_byte_constant_slot() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(1);
         for value in 0..255 {
@@ -8917,6 +8965,7 @@ mod tests {
 
     #[test]
     fn try_finish_declines_register_constant_overflow() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(1);
         for value in 0..256 {
@@ -8929,6 +8978,7 @@ mod tests {
     /// constant is written inline rather than into `constants_i`.
     #[test]
     fn load_const_i_value_uses_the_short_form_for_byte_sized_values() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(1);
         builder.load_const_i_value(0, -5);
@@ -8947,6 +8997,7 @@ mod tests {
     /// (`int_copy/d>i`), not a `constants_i` slot.
     #[test]
     fn load_const_i_value_uses_u16_immediate_for_wide_pcs() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(1);
         builder.load_const_i_value(0, 1000);
@@ -8967,6 +9018,7 @@ mod tests {
     /// as `int_copy/i>i`.
     #[test]
     fn load_const_i_value_pools_values_wider_than_u16() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(1);
         builder.load_const_i_value(0, 70_000);
@@ -8982,6 +9034,7 @@ mod tests {
     /// slot, `num_regs_i + const_idx`, and a repeated value reuses the slot.
     #[test]
     fn a_word_cast_onto_its_own_register_emits_nothing_on_a_64_bit_word() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(2);
         builder.cast_int_to_word(1, 1, false);
@@ -9005,6 +9058,7 @@ mod tests {
 
     #[test]
     fn a_constant_operand_is_patched_to_its_constants_slot() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(3);
         builder.record_binop_i_const(2, OpCode::IntSub, 1, 7);
@@ -9038,6 +9092,7 @@ mod tests {
     /// entirely, so a full byte range of distinct constants still assembles.
     #[test]
     fn a_full_byte_range_of_small_constants_still_assembles() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.ensure_i_regs(1);
         for value in -128..=127i64 {
@@ -9061,6 +9116,7 @@ mod tests {
     /// bytecode can name (`assembler.py:204`).
     #[test]
     fn try_finish_accepts_last_two_byte_descr_slot() {
+        let _test_gil = crate::test_gil();
         let builder = fill_descr_pool(u16::MAX as usize + 1);
         assert!(builder.try_finish().is_some());
     }
@@ -9070,6 +9126,7 @@ mod tests {
     /// `i16::MAX` is still addressable.
     #[test]
     fn try_finish_accepts_code_longer_than_i16() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.code.resize(i16::MAX as usize + 1, 0);
         assert!(builder.try_finish().is_some());
@@ -9079,6 +9136,7 @@ mod tests {
     /// with no label targeting that range still assembles.
     #[test]
     fn try_finish_accepts_code_past_u16_without_a_label_target() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.code.resize(u16::MAX as usize + 1, 0);
         assert!(builder.try_finish().is_some());
@@ -9088,6 +9146,7 @@ mod tests {
     /// operand is three bytes (`LABEL_TARGET_MAX`).
     #[test]
     fn try_finish_accepts_label_target_past_u16() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let label = builder.new_label();
         builder.jump(label);
@@ -9109,6 +9168,7 @@ mod tests {
     /// `encoding_overflow`.
     #[test]
     fn try_finish_declines_label_target_past_u24() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let label = builder.new_label();
         builder.code.resize(LABEL_TARGET_MAX + 1, 0);
@@ -9123,6 +9183,7 @@ mod tests {
     /// JitCode instead of wrapping the index with `as u16`.
     #[test]
     fn try_finish_declines_descr_pool_overflow() {
+        let _test_gil = crate::test_gil();
         let builder = fill_descr_pool(u16::MAX as usize + 2);
         assert!(builder.try_finish().is_none());
     }
@@ -9131,6 +9192,7 @@ mod tests {
     /// and emit nothing.
     #[test]
     fn alloc_int_temps_past_256_latches_overflow_and_skips_the_emit() {
+        let _test_gil = crate::test_gil();
         let mut floordiv = JitCodeBuilder::new();
         floordiv.touch_reg(251);
         let before = floordiv.code.len();
@@ -9164,6 +9226,7 @@ mod tests {
     /// (`descr.py get_array_descr` `_cache_array[ARRAY_OR_STRUCT]`).
     #[test]
     fn add_array_descr_producers_stamp_a_nonzero_cache_key() {
+        let _test_gil = crate::test_gil();
         fn cache_key_of(bh: &CanonicalBhDescr) -> u64 {
             match bh {
                 CanonicalBhDescr::Array {
@@ -9273,6 +9336,7 @@ mod tests {
 
     #[test]
     fn add_gc_varsize_array_descr_stores_the_gc_type_id() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let idx = builder.add_gc_varsize_array_descr(8, 0, 8, false, true, 0xABCD, 22);
         match builder.finish().exec.descrs[idx as usize].as_bh_descr() {
@@ -9290,6 +9354,7 @@ mod tests {
 
     #[test]
     fn add_gc_varsize_float_array_descr_stores_the_gc_type_id() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let idx = builder.add_gc_varsize_float_array_descr(8, 0, 0xBEEF, 23);
         match builder.finish().exec.descrs[idx as usize].as_bh_descr() {
@@ -9304,6 +9369,7 @@ mod tests {
     /// (`get_array_descr` keys on the lltype).
     #[test]
     fn array_descrs_with_distinct_gc_type_ids_do_not_share_a_slot() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let a = builder.add_gc_varsize_array_descr(8, 0, 8, false, true, 1, 22);
         let b = builder.add_gc_varsize_array_descr(8, 0, 8, false, true, 1, 23);
@@ -9315,6 +9381,7 @@ mod tests {
     /// (`descr.py` `get_array_descr`).
     #[test]
     fn acquire_array_descrs_intern_into_one_pool_slot() {
+        let _test_gil = crate::test_gil();
         fn array(load_is_acquire: bool) -> CanonicalBhDescr {
             CanonicalBhDescr::Array {
                 base_size: 0,

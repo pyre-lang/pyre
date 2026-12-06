@@ -95,6 +95,7 @@ fn all_jitcode_bodies(dispatch_jc: &majit_metainterp::JitCode) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_ref_state_field_bound_to_a_local_keeps_its_declared_pointee() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = build_dispatch_jitcode();
 
     let census = majit_metainterp::dispatch_arm_census();
@@ -126,6 +127,7 @@ fn a_ref_state_field_bound_to_a_local_keeps_its_declared_pointee() {
 /// lowered; this says what it lowered TO.
 #[test]
 fn each_arm_reads_the_field_through_a_getfield_gc() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     let reads: usize = all_jitcode_bodies(&dispatch_jc)
         .iter()
@@ -141,6 +143,7 @@ fn each_arm_reads_the_field_through_a_getfield_gc() {
 /// point: the degradation above never showed up here.
 #[test]
 fn both_spellings_read_the_same_field() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let node = Node {
         value: 5,
         next: std::ptr::null_mut(),

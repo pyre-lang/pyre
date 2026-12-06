@@ -3217,6 +3217,7 @@ mod tests {
 
     #[test]
     fn exact_w_class_guard_skips_primitive_values() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = TraceCtx::for_test_types(&[Type::Int, Type::Float]);
         let mut sym = PyreSym::new_uninit(OpRef::NONE);
         let mut frame = test_miframe(&mut ctx, &mut sym);
@@ -3245,6 +3246,7 @@ mod tests {
 
     #[test]
     fn stack_slot_writers_stamp_the_box_when_seeded_without_concretes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // An owner seeded with no live values still has boxes; a Ref push
         // stores the box and the box carries the concrete (`ConstPtr` inline /
         // `*FrontendOp._resref`). Production never reaches the unstamped
@@ -3297,6 +3299,7 @@ mod tests {
 
     #[test]
     fn normalize_raise_varargs_jit_null_frame_still_publishes_pending_exception() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         clear_pending_jit_exception();
         let execution_context = pyre_interpreter::PyExecutionContext::default();
@@ -3316,6 +3319,7 @@ mod tests {
 
     #[test]
     fn get_list_of_active_boxes_reads_kind_specific_register_banks() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use indexmap::IndexMap;
         use majit_jitcode::liveness::encode_liveness;
         use std::sync::Arc;
@@ -3407,6 +3411,7 @@ mod tests {
 
     #[test]
     fn get_list_of_active_boxes_reads_an_unmapped_color_from_the_walked_register_or_nulls_it() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use indexmap::IndexMap;
         use majit_jitcode::liveness::encode_liveness;
         use std::sync::Arc;
@@ -3586,6 +3591,7 @@ mod tests {
 
     #[test]
     fn get_list_of_active_boxes_reads_an_unmapped_inputarg_color_from_the_walked_register() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let leftover = OpRef::input_arg_ref(3);
         let walked = OpRef::ref_op(50);
         let mapped = OpRef::ref_op(20);
@@ -3599,6 +3605,7 @@ mod tests {
 
     #[test]
     fn get_list_of_active_boxes_keeps_an_unmapped_inputarg_color_the_shadow_still_holds() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let held = OpRef::input_arg_ref(3);
         let mapped = OpRef::ref_op(20);
         let stale_slot = OpRef::ref_op(99);
@@ -3612,6 +3619,7 @@ mod tests {
 
     #[test]
     fn get_list_of_active_boxes_records_const_null_for_an_unmapped_dead_color() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let leftover = OpRef::input_arg_ref(3);
         let mapped = OpRef::ref_op(20);
         let active = snapshot_live_ref_colors_1_and_2(leftover, Vec::new(), None);
@@ -3620,6 +3628,7 @@ mod tests {
 
     #[test]
     fn pre_opcode_snapshot_reads_coalesced_stack_color_by_semantic_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use indexmap::IndexMap;
         use majit_jitcode::liveness::encode_liveness;
         use std::sync::Arc;

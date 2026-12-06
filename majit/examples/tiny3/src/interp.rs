@@ -139,6 +139,8 @@ mod tests {
 
     #[test]
     fn test_add_int() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "6 7 ADD".split_whitespace().collect();
         let result = interpret(&prog, &mut []);
         assert_eq!(repr_stack(&result), "13");
@@ -146,6 +148,8 @@ mod tests {
 
     #[test]
     fn test_mul() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "7 5 MUL".split_whitespace().collect();
         let result = interpret(&prog, &mut []);
         assert_eq!(repr_stack(&result), "35");
@@ -153,6 +157,8 @@ mod tests {
 
     #[test]
     fn test_add_with_int_arg() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "#1 5 ADD".split_whitespace().collect();
         let result = interpret(&prog, &mut [Box::Int(20)]);
         assert_eq!(repr_stack(&result), "25");
@@ -160,6 +166,8 @@ mod tests {
 
     #[test]
     fn test_add_with_float_arg() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "#1 5 ADD".split_whitespace().collect();
         let result = interpret(&prog, &mut [Box::Float(3.2)]);
         assert_eq!(repr_stack(&result), "8.2");
@@ -167,6 +175,8 @@ mod tests {
 
     #[test]
     fn test_float_literal() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "3.8 1 ADD".split_whitespace().collect();
         let result = interpret(&prog, &mut []);
         assert_eq!(repr_stack(&result), "4.8");
@@ -174,6 +184,8 @@ mod tests {
 
     #[test]
     fn test_factorial() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // "The factorial of #1 is 1 { #1 MUL #1 1 SUB ->#1 #1 }"
         // tiny3 ignores non-numeric words, so "The", "factorial", "of", "is" are dropped.
         // Use the numeric-only version:
@@ -184,6 +196,8 @@ mod tests {
 
     #[test]
     fn test_fibonacci() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "{ #1 #2 #1 #2 ADD ->#2 ->#1 #3 1 SUB ->#3 #3 }"
             .split_whitespace()
             .collect();
@@ -193,6 +207,8 @@ mod tests {
 
     #[test]
     fn test_fibonacci_single() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "#3 1 SUB ->#3 { #2 #1 #2 ADD ->#2 ->#1 #3 1 SUB ->#3 #3 } #1"
             .split_whitespace()
             .collect();
@@ -202,6 +218,8 @@ mod tests {
 
     #[test]
     fn test_loop_countdown() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "{ #1 #1 1 SUB ->#1 #1 }".split_whitespace().collect();
         let result = interpret(&prog, &mut [Box::Int(5)]);
         assert_eq!(repr_stack(&result), "5 4 3 2 1");

@@ -160,6 +160,7 @@ fn run(program: &[u8], iterations: i64, threshold: u32) -> (i64, i64, i64) {
 #[test]
 
 fn a_residual_call_after_a_mid_opcode_guard_survives_a_bridge() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = vec![OP_PUSH, OP_BACK, OP_RET];
     // Deep enough that the branch is taken for far longer than the
     // trace-eagerness window it needs to earn a bridge.

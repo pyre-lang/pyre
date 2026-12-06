@@ -63,6 +63,7 @@ fn compile_guarded_add(
 
 #[test]
 fn the_guard_is_inert_until_invalidate_loop_writes_the_branch() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
@@ -104,6 +105,7 @@ fn the_guard_is_inert_until_invalidate_loop_writes_the_branch() {
 /// written branch stays written.
 #[test]
 fn a_second_invalidation_has_nothing_left_to_write() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
@@ -123,9 +125,10 @@ fn a_second_invalidation_has_nothing_left_to_write() {
 /// trace positions, not a single per-trace switch.
 #[test]
 fn every_recorded_position_in_a_trace_is_written() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(3);
 
@@ -184,6 +187,7 @@ fn every_recorded_position_in_a_trace_is_written() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn the_x86_site_emits_nothing_until_invalidated() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
@@ -237,6 +241,7 @@ fn the_x86_site_emits_nothing_until_invalidated() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_label_immediately_after_the_guard_is_at_least_five_bytes_later() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();

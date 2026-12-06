@@ -60,6 +60,8 @@ mod scalar {
 
     #[test]
     fn float_scalar_lowers_load_store_and_live_f() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::JitState as _;
 
         let mut asm = Assembler::new();
@@ -150,6 +152,8 @@ mod scalar_toplevel {
 
     #[test]
     fn toplevel_float_write_is_not_dropped_from_dispatch_body() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![1], vec![], vec![0]);
         __prebuild_jitcode_liveness_float_scalar_toplevel_write(&mut asm);
@@ -213,6 +217,8 @@ mod virt_array {
 
     #[test]
     fn float_virt_array_uses_float_vinfo_and_vable_ops() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let info = <FloatArrayState as majit_metainterp::JitState>::__build_virtualizable_info()
             .expect("float virt array should build vinfo");
         assert_eq!(info.array_fields.len(), 1);
@@ -286,6 +292,8 @@ mod scalar_f32 {
 
     #[test]
     fn f32_scalar_extracts_f64_widened_bits() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::JitState as _;
         let mut state = F32State { a: 0, f: 1.5f32 };
         let meta = state.build_meta(0, &[OP_NOP]);
@@ -356,6 +364,8 @@ mod scalar_float_slot_reserve {
 
     #[test]
     fn float_temp_does_not_alias_a_sibling_identity_slot() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // Two float scalars → identity slots f0 (a) and f1 (b);
         // `float_identity_end()` == 2. Every `load_state_field_float` dest is
         // a working register that must sit at or above that end.
@@ -468,6 +478,8 @@ mod virt_array_with_float_scalar {
 
     #[test]
     fn element_boxes_are_a_strict_suffix_of_the_reds() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let state = MixedState {
             sp: 0,
             cells: vec![0; 2],
@@ -506,6 +518,8 @@ mod virt_array_with_float_scalar {
 
     #[test]
     fn closing_jump_from_portal_includes_scalar_reds() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // Without a portal frame, `collect_jump_args_with_boxes` is the
         // vable identity plus the element suffix (`live_arg_boxes +=
         // virtualizable_boxes; pop`). Marker reds (cells) come from the
@@ -535,6 +549,8 @@ mod virt_array_with_float_scalar {
 
     #[test]
     fn merge_point_marker_lists_plain_int_array_as_one_red() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // Marker lists the `[int]` items-pointer then length
         // (`handle_jit_marker__jit_merge_point` / `make_three_lists`).
         // The `-live-` before the merge point keeps both so a
@@ -580,8 +596,8 @@ mod virt_array_with_float_scalar {
             .checked_sub(SIZE_LIVE_OP)
             .expect("op3 -live- precedes jit_merge_point");
         let meta = driver.meta_interp();
-        let all_liveness = meta.staticdata.liveness_info.snapshot_vec();
-        let op_live = meta.staticdata.op_live as u8;
+        let all_liveness = meta.staticdata.liveness_info().snapshot_vec();
+        let op_live = meta.staticdata.op_live() as u8;
         let indices = majit_metainterp::resume::read_frame_liveness_reg_indices(
             jc,
             live_pc,
@@ -605,6 +621,8 @@ mod virt_array_with_float_scalar {
     /// elements after all of them.
     #[test]
     fn the_entry_contract_carries_no_element_in_its_red_block() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut state = MixedState {
             sp: 0,
             cells: vec![0; 2],
@@ -642,6 +660,8 @@ mod virt_array_with_float_scalar {
 
     #[test]
     fn create_sym_holds_layout_not_red_inputargs() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let state = MixedState {
             sp: 7,
             cells: vec![11, 13],

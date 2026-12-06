@@ -307,6 +307,8 @@ mod tests {
     /// 1000-trip headers at pc 0 and pc 3, armed at threshold 3.
     #[test]
     fn header_variants_return_trip_count() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let cases: &[(&str, fn(i64) -> Vec<i64>)] = &[
             ("header_at_zero", loop_header_at_zero),
             ("header_at_three", loop_header_at_three),
@@ -322,6 +324,8 @@ mod tests {
     /// returns to pc 0.
     #[test]
     fn entry_door_straight_line() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (r, compiles) = probe("entry_door_straight_line", &straight_line_program(), 3, 1);
         assert_eq!(r, 333);
         assert!(
@@ -334,6 +338,8 @@ mod tests {
     /// return to the armed pc. Isolates "never returns" from "pc 0".
     #[test]
     fn entry_door_loops_back_to_zero() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (r, compiles) = probe(
             "entry_door_loops_back_to_zero",
             &loop_header_at_zero(1000),
@@ -353,12 +359,16 @@ mod tests {
     /// Walk armed at pc 0; the first instruction executed is `OP_RETURN`.
     #[test]
     fn entry_door_return_immediately() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (r, _) = probe("entry_door_return_immediately", &return_immediately(), 3, 1);
         assert_eq!(r, 0);
     }
 
     #[test]
     fn jit_tier_is_alive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (got, compiles, ops_after, unpeeled, shape) =
             probe_with_ops("jit_tier_is_alive", &count_program(1000, 1), 3, 3);
         // `unpeeled` counts loops this run compiled through the unroll-free
@@ -434,6 +444,8 @@ mod tests {
 
     #[test]
     fn straight_line_program_folds_to_one_finish() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (got, compiles, ops_after, _unpeeled, shape) =
             probe_with_ops("straight_line_body", &straight_line_program(), 3, 1);
         // The counterpart to `jit_tier_is_alive`'s shape assertion, and the
@@ -469,6 +481,8 @@ mod tests {
     /// reach 1000.
     #[test]
     fn i64_env_reads_wide_immediates() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (result, compiles) = probe(
             "i64_env_reads_wide_immediates",
             &count_program(1000, 1),
@@ -486,6 +500,8 @@ mod tests {
     /// deopt), all with byte-overflowing immediates.
     #[test]
     fn i64_env_varies_n() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [300_i64, 500, 1000, 4096, 100_000] {
             let r = run_locked(&count_program(n, 1), 3, 3);
             assert_eq!(r, n, "count to {n} mismatch");
@@ -496,6 +512,8 @@ mod tests {
     /// too: counting by 7 up to a multiple of 7 lands exactly on `n`.
     #[test]
     fn i64_env_wide_step() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let r = run_locked(&count_program(7 * 300, 7), 3, 3);
         assert_eq!(r, 7 * 300);
     }

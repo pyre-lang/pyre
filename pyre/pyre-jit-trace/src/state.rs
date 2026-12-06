@@ -163,13 +163,9 @@ struct MetaInterpStaticData {
     /// two lookups of one fnaddr would hand out two distinct objects and
     /// `indirectcall_dict`'s identity contract would be lost.
     ///
-    /// It must also stay on the thread-local state and must not be hoisted to a
-    /// process-wide registry. The whole jitcode table it derives from is
-    /// deliberately per-thread — `load_jitcode_cells` leaks a fresh cell slice
-    /// per thread, on the stated ground that the runtime is single-threaded by
-    /// construction and a per-thread cache is what matches the module-level
-    /// dict semantics. A shared map over per-thread arenas would hand one
-    /// thread a body minted from another thread's family.
+    /// It stays on the one process-global `MetaInterpStaticData`, beside the
+    /// process-global canonical jitcode cells, matching the module-level dict
+    /// semantics and preserving one identity per function address.
     frozen_indirectcall_dict:
         indexmap::IndexMap<usize, std::sync::Arc<majit_metainterp::jitcode::JitCode>>,
 }
@@ -757,11 +753,15 @@ pub fn bytecode_for_address(
 
 use std::cell::RefCell;
 
-thread_local! {
-    /// warmspot.py:282: MetaInterp.staticdata (per-thread for no-GIL).
-    pub(crate) static METAINTERP_SD: RefCell<MetaInterpStaticData> =
-        RefCell::new(MetaInterpStaticData::new());
+/// `WarmRunnerDesc.metainterp_sd`: one process-global staticdata object,
+/// serialized by the GIL.
+pub(crate) static METAINTERP_SD: majit_gc::rgil::GilCell<
+    std::cell::LazyCell<RefCell<MetaInterpStaticData>>,
+> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| {
+    RefCell::new(MetaInterpStaticData::new())
+}));
 
+thread_local! {
     /// Set when a guard's frame reports a resume coordinate the jitcode
     /// resume markers cannot resolve — the cross-frame snapshot gap (an inlined
     /// callee + exception-resume shape whose parent resume pc was never
@@ -789,10 +789,11 @@ pub fn take_trace_abort_requested() -> bool {
 /// pyjitpl.py `MetaInterpStaticData.finish_setup` parity entry point.
 ///
 /// RPython runs `finish_setup` once per `MetaInterpStaticData` object. Pyre's
-/// `METAINTERP_SD` is thread-local, so the opcode/liveness setup guard also
-/// lives on `MetaInterpStaticData`. The build-time descr pool is the frozen
-/// `Assembler.descrs` artifact (`setup_descrs` / blackhole.py
-/// `BlackholeInterpBuilder.setup_descrs`) and is process-global.
+/// `METAINTERP_SD` is the single process-global staticdata object, so the
+/// opcode/liveness setup guard also lives on `MetaInterpStaticData`. The
+/// build-time descr pool is the frozen `Assembler.descrs` artifact
+/// (`setup_descrs` / blackhole.py `BlackholeInterpBuilder.setup_descrs`) and
+/// is process-global.
 pub fn ensure_finish_setup() {
     // pyjitpl.py `self.setup_descrs(asm.descrs)` and blackhole.py
     // `BlackholeInterpBuilder.setup_descrs(asm.descrs)` share one list.
@@ -820,6 +821,12 @@ pub fn ensure_finish_setup() {
     METAINTERP_SD.with(|r| {
         r.borrow_mut().finish_setup_if_needed(&insns, all_liveness);
     });
+}
+
+#[cfg(test)]
+pub(crate) fn test_refresh_finish_setup() {
+    METAINTERP_SD.with(|slot| slot.borrow_mut().finish_setup_done = false);
+    ensure_finish_setup();
 }
 
 /// pyjitpl.py setup: frame.jitcode — resolve the JitCode for the frame's
@@ -890,7 +897,7 @@ pub fn install_jitcode_for(
     METAINTERP_SD.with(|r| r.borrow_mut().jitcode_for(code, Some(payload)) as *const ())
 }
 
-/// Install a build-time (code_ptr-less) portal jitcode into the thread-local
+/// Install a build-time (code_ptr-less) portal jitcode into the process-global
 /// `MetaInterpStaticData.jitcodes` at a FIXED absolute `index`, growing the
 /// store with skeleton placeholders as needed and overwriting any occupant of
 /// `index`.
@@ -1024,10 +1031,9 @@ pub fn install_codeless_jitcode(payload: std::sync::Arc<crate::PyJitCode>) -> i3
 ///
 /// PyCode wrappers are ordinary movable GC objects. The visitor therefore
 /// forwards each slot in place on minor collections (`PyCode` is a nursery
-/// `W_Root`, `malloc_fixedsize`) as well as marking it on majors. Keeping
-/// this walk on the same per-mutator area as the jitcode constants
-/// preserves the owner: RPython reaches both through
-/// `MetaInterpStaticData.jitcodes`.
+/// `W_Root`, `malloc_fixedsize`) as well as marking it on majors. The
+/// process-global walker shares the `MetaInterpStaticData.jitcodes` owner
+/// with the jitcode constants.
 pub fn walk_jitcode_code_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     METAINTERP_SD.with(|state| {
         walk_jitcode_code_roots_in(&state.borrow(), visitor);
@@ -1065,15 +1071,15 @@ fn walk_jitcode_code_roots_in(
 }
 
 /// # Safety
-/// `data` must come from [`capture_jitcode_constants_root_area`], and the
-/// owning thread must be quiesced.
+/// `data` must come from [`capture_jitcode_constants_root_area`], and the GIL
+/// must be held or all mutators quiesced.
 pub unsafe fn walk_jitcode_code_roots_area(
     data: *const (),
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
     let state = unsafe { &*(data as *const RefCell<MetaInterpStaticData>) };
-    // A collection may be re-entrant while the owner has a shared borrow on
-    // the collecting thread. The interrupted owner is quiesced for the walk;
+    // A collection may be re-entrant while the owner has a shared borrow. The
+    // GIL or collector quiescence suspends that owner for the walk;
     // reading through RefCell::as_ptr avoids dropping all jitcode roots merely
     // because that suspended read borrow is live.
     let sd = unsafe { &*state.as_ptr() };
@@ -1747,19 +1753,19 @@ pub fn walk_jitcode_constants_refs(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)
 }
 
 pub fn capture_jitcode_constants_root_area() -> *const () {
-    METAINTERP_SD.with(|state| state as *const _ as *const ())
+    METAINTERP_SD.with(|state| &**state as *const RefCell<MetaInterpStaticData> as *const ())
 }
 
 /// # Safety
-/// `data` must come from [`capture_jitcode_constants_root_area`], and the
-/// owning thread must be quiesced.
+/// `data` must come from [`capture_jitcode_constants_root_area`], and the GIL
+/// must be held or all mutators quiesced.
 pub unsafe fn walk_jitcode_constants_refs_area(
     data: *const (),
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
     let state = unsafe { &*(data as *const RefCell<MetaInterpStaticData>) };
-    // See `walk_jitcode_code_roots_area`: the owning mutator is quiesced even
-    // when the interrupted operation retains a RefCell borrow.
+    // See `walk_jitcode_code_roots_area`: the owner is suspended even when the
+    // interrupted operation retains a RefCell borrow.
     let sd = unsafe { &*state.as_ptr() };
     walk_jitcode_constants_refs_in(sd, visitor);
 }
@@ -3428,22 +3434,18 @@ pub(crate) fn seed_ref_slots_at_pcdep_colors(
 
 // Sentinel null JitCode for uninitialized PyreSym.
 //
-// Cannot be `static` because `Arc::new` is not const; use a thread_local
-// LazyCell so the initialiser runs once per thread and the resulting
-// reference stays valid for the thread's lifetime.
-thread_local! {
-    static NULL_JITCODE_CELL: std::cell::OnceCell<JitCode> = const { std::cell::OnceCell::new() };
-}
+// `Arc::new` is not const, so initialize the process-global sentinel lazily.
+static NULL_JITCODE_CELL: majit_gc::rgil::GilCell<std::cell::OnceCell<JitCode>> =
+    majit_gc::rgil::GilCell::new(std::cell::OnceCell::new());
 
 fn null_jitcode() -> &'static JitCode {
     NULL_JITCODE_CELL.with(|cell| {
-        let r = cell.get_or_init(|| JitCode {
+        let value = cell.get_or_init(|| JitCode {
             index: -1,
             payload: std::sync::Arc::new(crate::PyJitCode::skeleton(std::ptr::null())),
         });
-        // SAFETY: per-thread `OnceCell` initialises once; the
-        // resulting reference lives for the thread's lifetime.
-        unsafe { &*(r as *const JitCode) }
+        // SAFETY: the process-global cell is initialized once and never reset.
+        unsafe { &*(value as *const JitCode) }
     })
 }
 
@@ -8278,7 +8280,7 @@ impl PyreSym {
     /// helper; no production reader consumes them yet (pending the
     /// encoder's constant-bank read path).
     ///
-    /// Safe to call when `self.jitcode` points at the thread-local
+    /// Safe to call when `self.jitcode` points at the process-global
     /// `null_jitcode()` placeholder — the skeleton's
     /// `num_regs_and_consts_X` values are zero and the constant pools
     /// are empty, which makes both the resize and the constant fill a
@@ -14498,6 +14500,7 @@ mod tests {
 
     #[test]
     fn frame_debugdata_observation_requires_nullity_knowledge() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // pyjitpl.py MIFrame._establish_nullity guards box.nonnull() before
         // PyFrame.get_w_globals can select either namespace.
         for pointer in [0, pyre_object::w_none() as usize] {
@@ -14597,6 +14600,7 @@ mod tests {
 
     #[test]
     fn function_code_quasiimmut_instance_identity_via_mutate_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         let _hook_guard = QmutHookGuard::install();
 
@@ -14631,6 +14635,7 @@ mod tests {
 
     #[test]
     fn record_quasiimmut_field_declines_no_concrete_receiver_on_mutate_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         let _hook_guard =
             QmutHookGuard::install_with(test_get_current_qmut_instance_forbids_no_concrete);
@@ -14659,6 +14664,7 @@ mod tests {
 
     #[test]
     fn pycode_mutate_w_globals_descr_resolves_to_embedded_quasi_immut_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let offset = std::mem::offset_of!(pyre_interpreter::pycode::PyCode, mutate_w_globals);
         let field = crate::descr::pycode_w_globals_descr();
         let mutate = crate::descr::mutate_descr_for_quasi_field(&field)
@@ -14680,6 +14686,7 @@ mod tests {
 
     #[test]
     fn pycode_w_globals_quasiimmut_from_mutate_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         let _hook_guard = QmutHookGuard::install();
 
@@ -14710,6 +14717,7 @@ mod tests {
 
     #[test]
     fn reconstructed_ref_slot_does_not_invent_color_in_mapped_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let pcdep = [(1, 4, 0), (1, 5, 2), (1, 6, 3)];
 
         assert_eq!(reconstructed_ref_slot_color(&pcdep, 0), Some(4));
@@ -14719,6 +14727,7 @@ mod tests {
 
     #[test]
     fn materialized_inline_frame_slots_are_symbolic_heap_reads() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // libtest runs each test on a fresh thread; `HASH_W_HOOK` is TLS
         // and `space.builtin` is built once per process.
         pyre_interpreter::test_hooks::install_hash_hook();
@@ -14777,6 +14786,7 @@ mod tests {
 
     #[test]
     fn materialized_inline_frame_consumes_pending_ref_array_write() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         let code = compile_function_body("def f(a, b):\n    return a\n");
         let mut frame = pyre_interpreter::pyframe::PyFrame::new(code).expect("frame allocation");
@@ -14821,6 +14831,7 @@ mod tests {
 
     #[test]
     fn materialized_inline_frame_slots_skip_stream_covered_slots() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A slot the resume stream names is authoritative over the frame image
         // (resume.py consume_boxes), so the image must not be read
         // for it: the caller's `overlay_stream_ref_slots` owns that slot and
@@ -14876,6 +14887,7 @@ mod tests {
 
     #[test]
     fn concrete_value_preserves_int_subclass_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::typedef::init_typeobjects();
         let obj = pyre_object::intobject::w_int_subclass_new(7);
 
@@ -14884,6 +14896,7 @@ mod tests {
 
     #[test]
     fn concrete_value_still_unboxes_exact_int_and_bool() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::typedef::init_typeobjects();
         let int_obj = pyre_object::w_int_new(11);
         let true_obj = pyre_object::w_bool_from(true);
@@ -14902,6 +14915,7 @@ mod tests {
 
     #[test]
     fn concrete_value_preserves_float_subclass_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::typedef::init_typeobjects();
         // `float_descr_new_from` allocates with `w_float_subclass_new`
         // (`FLOAT_USER_TYPE`). Exactness is the typeptr
@@ -14919,7 +14933,7 @@ mod tests {
     struct FieldLoadTestCpu;
     impl majit_backend::Backend for FieldLoadTestCpu {
         fn compile_loop(
-            &mut self,
+            &self,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
             _token: &majit_backend::JitCellToken,
@@ -14927,7 +14941,7 @@ mod tests {
             unimplemented!("FieldLoadTestCpu::compile_loop")
         }
         fn compile_bridge(
-            &mut self,
+            &self,
             _fail_descr: &dyn majit_ir::FailDescr,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
@@ -14991,6 +15005,7 @@ mod tests {
     /// value with no recorded op; a non-pure descr still records.
     #[test]
     fn getfield_gc_const_receiver_through_pure_descr_folds_without_recording() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cpu = FieldLoadTestCpu;
         let mut ctx = TraceCtx::for_test(0);
         ctx.set_cpu(Some(&cpu));
@@ -15035,6 +15050,7 @@ mod tests {
     /// without recording.
     #[test]
     fn arraylen_gc_const_array_folds_to_the_loaded_length_without_recording() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cpu = FieldLoadTestCpu;
         let mut ctx = TraceCtx::for_test(0);
         ctx.set_cpu(Some(&cpu));
@@ -15076,6 +15092,7 @@ mod tests {
 
     #[test]
     fn arraylen_gc_nonconst_array_records_and_counts_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = TraceCtx::for_test_types(&[majit_ir::Type::Ref]);
         let array = OpRef::input_arg_ref(0);
         let descr = crate::descr::make_array_descr(8, 8, Some(0), majit_ir::Type::Int, true);
@@ -15108,6 +15125,7 @@ mod tests {
     /// `JC_DONT_TRACE_HERE` and the portal cell is not.
     #[test]
     fn note_root_trace_too_long_disables_the_huge_function_driver() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{GreenKey, Type};
         use majit_metainterp::BackEdgeAction;
         use majit_metainterp::warmstate::JcFlags;
@@ -15230,6 +15248,7 @@ mod tests {
     /// the portal cell.
     #[test]
     fn note_root_trace_too_long_names_shaped_abort_keeps_portal_compilable() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{GreenKey, Type};
         use majit_metainterp::BackEdgeAction;
 
@@ -15327,6 +15346,7 @@ mod tests {
     /// must name `names()` so the portal cell is not `JC_DONT_TRACE_HERE`.
     #[test]
     fn note_inline_subwalk_start_then_too_long_keeps_portal_compilable() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{GreenKey, Type};
         use majit_metainterp::BackEdgeAction;
         use majit_metainterp::warmstate::JcFlags;
@@ -15462,6 +15482,7 @@ mod tests {
     /// coordinate `_setup_return_value_r` later reads as `code[position-1]`.
     #[test]
     fn publish_caller_pc_past_inlined_call_stamps_matching_walk() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_metainterp::jitcode::JitCodeBuilder;
         let mut b = JitCodeBuilder::default();
         b.inline_call_r_r(0, &[], Some(7));
@@ -15478,6 +15499,7 @@ mod tests {
     /// callee is left alone when the walk jitcode does not match.
     #[test]
     fn publish_caller_pc_leaves_nonzero_when_walk_differs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_metainterp::jitcode::JitCodeBuilder;
         let mut b = JitCodeBuilder::default();
         b.void_return();
@@ -15489,6 +15511,7 @@ mod tests {
 
     #[test]
     fn callback_table_is_visible_to_new_threads() {
+        let _test_gil = crate::TestGilGuard::acquire();
         ensure_test_callbacks();
         assert!(
             std::thread::spawn(|| crate::callbacks::try_get().is_some())
@@ -15615,6 +15638,7 @@ mod tests {
 
     #[test]
     fn semantic_ref_slot_prefers_live_stack_color_reuse() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Color 0 is owned by both local slot 0 and live operand-stack slot 0
         // (abs slot nlocals+0 = 2). With the stack slot in the live window
         // (stack_only=1) the inverse prefers the stack slot.
@@ -15626,6 +15650,7 @@ mod tests {
 
     #[test]
     fn semantic_ref_slots_fan_out_a_copied_live_stack_color() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // JUMP_IF_FALSE_OR_POP/COPY can keep the same MIFrame register in two
         // semantic stack positions.  A slot-indexed reconstructed frame must
         // restore both positions from that one resume-stream value.
@@ -15642,6 +15667,7 @@ mod tests {
 
     #[test]
     fn semantic_ref_slot_falls_back_to_local_color_map() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Color 1 is owned only by local slot 1 (the sole live operand-stack
         // slot carries color 3), so the inverse falls through to the local.
         assert_eq!(
@@ -15652,6 +15678,7 @@ mod tests {
 
     #[test]
     fn semantic_ref_slot_ignores_dead_local_color_reuse() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A dead local is simply absent from the per-PC entries (they record
         // only live slots), so color 0 has no live owner here -> None.
         assert_eq!(semantic_ref_slot_for_reg_color(2, 0, &[(1, 1, 1)], 0), None,);
@@ -15659,6 +15686,7 @@ mod tests {
 
     #[test]
     fn semantic_ref_slot_none_for_beyond_window_stack_color() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // At BUILD_LIST entry (pc=40) the runtime stack is 3 deep
         // (stack_only=3), but the compile-time entries also carry color 5 at
         // operand-stack slot 3 (abs slot nlocals+3 = 5), live only at the
@@ -15699,6 +15727,7 @@ mod tests {
     /// stack depth; the inverse clamps out-of-window stack slots by stack_only.
     #[test]
     fn resume_symmetry_roundtrip_coalesced_color_map() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let nlocals = 2usize;
         // live stack depth = valuestackdepth - nlocals; the published stack map
         // is the FULL max_stackdepth (3), but only the live prefix is in window.
@@ -15762,6 +15791,7 @@ mod tests {
     /// `done_reading` is already true, so an empty frame section is a result.
     #[test]
     fn rebuild_from_resumedata_keeps_an_empty_frame_section() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut writer = majit_ir::resumecode::Writer::new(4);
         writer.append_int(0);
         writer.append_int(0);
@@ -15802,6 +15832,7 @@ mod tests {
 
     #[test]
     fn trace_too_long_publishes_forwarded_for_iter_stack_and_coordinate() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::pyframe::PyFrame;
 
         pyre_interpreter::test_hooks::install_hash_hook();
@@ -15849,6 +15880,7 @@ mod tests {
 
     #[test]
     fn fill_entry_reds_without_meta_emits_the_live_portal_reds() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `interp_jit.py` `reds = ['frame', 'ec']`; `warmstate.py`
         // `maybe_compile_and_run` unspecializes those live args.
         let mut state = empty_state();
@@ -15869,6 +15901,7 @@ mod tests {
 
     #[test]
     fn fill_entry_raw_reds_emits_the_live_portal_reds() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut state = empty_state();
         state.set_frame(0x11);
         state.execution_context = 0x22;
@@ -15881,6 +15914,7 @@ mod tests {
 
     #[test]
     fn is_compatible_ignores_namespace_length_when_not_namespace_dependent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A pure-compute / builtin-only trace does not fold a module global, so
         // its compiled code is independent of the globals dict: a later
         // top-level bind (namespace growth) must not refuse re-entry.
@@ -15894,6 +15928,7 @@ mod tests {
 
     #[test]
     fn is_compatible_ignores_namespace_length_when_namespace_dependent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A trace that read a module global is still compatible when the live
         // globals dict has a different length: correctness against a different
         // dict comes from guards inside the trace, not from this gate.
@@ -15907,6 +15942,7 @@ mod tests {
 
     #[test]
     fn test_pre_opcode_snapshot_gate_skips_peek_only_and_no_guard_opcodes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let iter_code =
             compile_function_body("def f(xs):\n    for x in xs:\n        return len(xs)\n");
         assert!(contains_instruction(&iter_code, |instruction| {
@@ -16087,6 +16123,7 @@ mod tests {
 
     #[test]
     fn test_pre_opcode_snapshot_gate_keeps_pop_before_guard_opcodes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let call_code = compile_function_body("def f(g, x):\n    return g(x)\n");
         assert!(contains_instruction(&call_code, |instruction| {
             matches!(instruction, Instruction::Call { .. })
@@ -16153,6 +16190,7 @@ mod tests {
 
     #[test]
     fn test_pypyjit_driver_descriptor_matches_interp_jit_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descriptor = PyreJitState::pypyjit_driver_descriptor();
 
         assert!(descriptor.is_recursive);
@@ -16178,6 +16216,7 @@ mod tests {
 
     #[test]
     fn test_pypyjit_live_values_with_ec_insert_execution_context_after_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::pyframe::PyFrame;
 
         pyre_interpreter::test_hooks::install_hash_hook();
@@ -16212,6 +16251,7 @@ mod tests {
 
     #[test]
     fn test_pypyjit_live_value_types_with_ec_match_descriptor_red_prefix() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let meta = PyreMeta {
             num_locals: 2,
             ns_len: 0,
@@ -16240,6 +16280,7 @@ mod tests {
 
     #[test]
     fn collect_jump_args_rejects_locals_beyond_register_storage() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = crate::trace_ctx_for_test(0);
         let mut sym = PyreSym::new_uninit(ctx.const_ref(0));
         sym.nlocals = 1;
@@ -16262,6 +16303,7 @@ mod tests {
 
     #[test]
     fn test_pypyjit_collect_jump_args_inserts_ec_after_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = crate::trace_ctx_for_test(0);
         let frame_ref = ctx.const_ref(0x1000);
         let ec_ref = ctx.const_ref(0x7000);
@@ -16298,6 +16340,7 @@ mod tests {
 
     #[test]
     fn test_pypyjit_collect_jump_args_with_boxes_uses_live_vable_shadow() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = crate::trace_ctx_for_test(0);
         let frame_ref = ctx.const_ref(0x1000);
         let ec_ref = ctx.const_ref(0x2000);
@@ -16345,6 +16388,7 @@ mod tests {
 
     #[test]
     fn test_pypyjit_create_sym_shifts_virtualizable_indices_after_ec() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let meta = PyreMeta {
             num_locals: 2,
             ns_len: 0,
@@ -16377,6 +16421,7 @@ mod tests {
 
     #[test]
     fn test_restore_expanded_virtualizable_with_extra_reds_skips_ec_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::GcRef;
         use pyre_interpreter::pyframe::PyFrame;
         use pyre_interpreter::{ConstantData, compile_exec};
@@ -16436,6 +16481,7 @@ mod tests {
 
     #[test]
     fn test_trace_unbox_int_with_resume_skips_guard_for_constant_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = crate::trace_ctx_for_test(0);
         let int_obj = ctx.const_ref(w_int_new(7) as i64);
         let mut sym = PyreSym::new_uninit(OpRef::NONE);
@@ -16487,6 +16533,7 @@ mod tests {
     /// yields `ConstInt`, recording no op.
     #[test]
     fn test_trace_unbox_int_const_w_intobject_records_no_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::typedef::init_typeobjects();
         let cpu = FieldLoadTestCpu;
         let mut ctx = crate::trace_ctx_for_test(0);
@@ -16517,6 +16564,8 @@ mod tests {
 
     #[test]
     fn test_init_symbolic_skips_heap_array_read_for_standard_virtualizable() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let _sd_guard = MetainterpSdGuard::swap(MetaInterpStaticData::new());
         use pyre_interpreter::pyframe::PyFrame;
 
         pyre_interpreter::test_hooks::install_hash_hook();
@@ -16547,6 +16596,8 @@ mod tests {
 
     #[test]
     fn test_init_symbolic_skips_heap_array_read_for_seeded_bridge_virtualizable() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let _sd_guard = MetainterpSdGuard::swap(MetaInterpStaticData::new());
         use pyre_interpreter::pyframe::PyFrame;
 
         ensure_test_callbacks();
@@ -16621,6 +16672,7 @@ mod tests {
 
     #[test]
     fn test_virtualizable_array_lengths_uses_full_array() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::pyframe::PyFrame;
 
         pyre_interpreter::test_hooks::install_hash_hook();
@@ -16682,6 +16734,7 @@ mod tests {
     /// `CONST_NULL`-shaped placeholder).
     #[test]
     fn test_setup_kind_register_banks_sizes_per_num_regs_and_consts() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut runtime_jc = majit_metainterp::jitcode::JitCode::default();
         runtime_jc.body_mut().c_num_regs_i = 3;
         runtime_jc.body_mut().c_num_regs_r = 4;
@@ -16792,12 +16845,13 @@ mod tests {
     }
 
     /// `setup_kind_register_banks` is safe to call when `self.jitcode`
-    /// points at the thread-local `null_jitcode()` placeholder — the
+    /// points at the process-global `null_jitcode()` placeholder — the
     /// skeleton's `num_regs_and_consts_X` values are zero and the
     /// constant pools are empty so the resize and the constant fill are
     /// both no-ops.
     #[test]
     fn test_setup_kind_register_banks_is_no_op_for_null_jitcode_placeholder() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sym = PyreSym::new_uninit(OpRef::NONE);
         // sym.jitcode was initialized by new_uninit to null_jitcode().
         let mut ctx = crate::trace_ctx_for_test(1);
@@ -16809,6 +16863,7 @@ mod tests {
 
     #[test]
     fn test_setup_bridge_sym_preserves_vable_locals_and_resumed_stack() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
         use majit_metainterp::jitcode::JitCodeBuilder;
         use pyre_interpreter::pyframe::PyFrame;
@@ -17117,6 +17172,7 @@ mod tests {
     /// carrier.
     #[test]
     fn setup_bridge_sym_keeps_helper_resume_recipe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
         use majit_metainterp::jitcode::JitCodeBuilder;
         use pyre_interpreter::pyframe::PyFrame;
@@ -17297,6 +17353,7 @@ mod tests {
     /// that dest.
     #[test]
     fn setup_bridge_sym_null_seeds_for_iter_zip_call_result() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jitcode_runtime::insns_opname_to_byte;
         use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
         use pyre_interpreter::pyframe::PyFrame;
@@ -17486,7 +17543,7 @@ mod tests {
         struct UnusedCpu;
         impl majit_backend::Backend for UnusedCpu {
             fn compile_loop(
-                &mut self,
+                &self,
                 _inputargs: &[majit_ir::InputArgRc],
                 _ops: &[majit_ir::OpRc],
                 _token: &majit_backend::JitCellToken,
@@ -17494,7 +17551,7 @@ mod tests {
                 unimplemented!("UnusedCpu::compile_loop")
             }
             fn compile_bridge(
-                &mut self,
+                &self,
                 _fail_descr: &dyn majit_ir::FailDescr,
                 _inputargs: &[majit_ir::InputArgRc],
                 _ops: &[majit_ir::OpRc],
@@ -17614,6 +17671,7 @@ mod tests {
     /// writes those boxes onto the live frame (`pyjitpl.py`).
     #[test]
     fn setup_bridge_sym_applies_vable_payload_when_frames_are_empty() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::resumedata::RebuiltValue;
         use pyre_interpreter::pyframe::PyFrame;
 
@@ -17702,6 +17760,7 @@ mod tests {
     /// still land on the consume-pinned frame.
     #[test]
     fn setup_bridge_sym_writes_array_to_consume_pin_when_concrete_vable_unbound() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::resumedata::RebuiltValue;
         use pyre_interpreter::pyframe::PyFrame;
 
@@ -17788,6 +17847,7 @@ mod tests {
     /// nonempty pending stream must keep the bridge complete.
     #[test]
     fn prepare_bridge_resume_applies_pending_fields_without_marking_incomplete() {
+        let _test_gil = crate::TestGilGuard::acquire();
         ensure_test_callbacks();
         #[repr(C)]
         struct FieldTarget {
@@ -17881,6 +17941,7 @@ mod tests {
     /// entries stay unset. `force_all_virtuals` is not this path.
     #[test]
     fn prepare_bridge_resume_materializes_only_named_virtuals() {
+        let _test_gil = crate::TestGilGuard::acquire();
         ensure_test_callbacks();
         #[repr(C)]
         struct FieldTarget {
@@ -17971,6 +18032,7 @@ mod tests {
     /// `wrappeditems` array.
     #[test]
     fn setup_bridge_sym_reuses_prepare_virtuals_cache_on_later_tagvirtual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::resumedata::RebuiltValue;
 
         ensure_test_callbacks();
@@ -18094,6 +18156,7 @@ mod tests {
     /// later TAGVIRTUAL must return that object, not `Value::Void`.
     #[test]
     fn setup_bridge_sym_recovers_direct_reader_object_on_recording_only_hit() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::resumedata::RebuiltValue;
 
         ensure_test_callbacks();
@@ -18223,6 +18286,7 @@ mod tests {
 
     #[test]
     fn bridge_semantic_maps_keep_width_but_drop_pcdep_at_non_live_jitcode_offset() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::pyframe::PyFrame;
 
         pyre_interpreter::test_hooks::install_hash_hook();
@@ -18262,6 +18326,7 @@ mod tests {
 
     #[test]
     fn pop_dest_colors_do_not_overlay_opcode_entry_locals() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // CALL opcode-entry pcdep: color 0 owns local `heap`, color 1 owns
         // local `pos`. After `emit_popvalue_ref` those colors hold dests
         // (color 1 is PUSH_NULL). Predecessor pcdep at the after-pops
@@ -18364,6 +18429,7 @@ mod tests {
 
     #[test]
     fn test_close_loop_args_preserves_ec_between_frame_and_virtualizable_header() {
+        let _test_gil = crate::TestGilGuard::acquire();
         ensure_test_callbacks();
         let input_types = [
             Type::Ref, // frame
@@ -18453,6 +18519,7 @@ mod tests {
 
     #[test]
     fn test_close_loop_args_uses_full_root_virtualizable_array_capacity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::pyframe::PyFrame;
 
         pyre_interpreter::test_hooks::install_hash_hook();
@@ -18568,6 +18635,7 @@ mod tests {
     /// registered from `inputarg_types`.
     #[test]
     fn init_symbolic_does_not_shrink_an_already_seeded_virtualizable_array() {
+        let _test_gil = crate::TestGilGuard::acquire();
         ensure_test_callbacks();
         // Seed a full `read_boxes` layout, then call init_symbolic with no
         // concrete frame so the live_prefix fallback would be 0.
@@ -18628,6 +18696,7 @@ mod tests {
     /// header binds is force-nulled into the JUMP.
     #[test]
     fn merge_point_stack_depth_recovers_the_header_depth() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::pyframe::PyFrame;
 
         ensure_test_callbacks();
@@ -18694,6 +18763,7 @@ mod tests {
     /// frame red is left alone.
     #[test]
     fn opcode_entry_seed_does_not_overwrite_frame_color_inside_slot_prefix() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let nlocals = 18;
         let stack_slot = 8;
         let semantic = nlocals + stack_slot;
@@ -18723,6 +18793,7 @@ mod tests {
     /// → `interpret()`). The trait default returns `None` without walking.
     #[test]
     fn portal_guard_resume_hands_framestack_to_trace_walk() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_metainterp::{GuardResumeFrame, JitCodeBuilder, JitCodeRuntime};
 
         struct LabelOnlyRuntime;
@@ -19366,6 +19437,7 @@ mod rooted_recipe_ref_tests {
     /// box is the value (`resume.py consume_boxes` / `_callback_r`).
     #[test]
     fn rooted_recipe_ref_uses_box_and_marks_unreconstructable() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Ref, Type::Ref]);
         let live_op = OpRef::input_arg_ref(0);
         let null_op = OpRef::input_arg_ref(1);
@@ -19400,6 +19472,7 @@ mod rooted_recipe_ref_tests {
     /// rather than `NO_CONCRETE`.
     #[test]
     fn publish_null_recipe_ref_reconstructs_null() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
         let fresh_op = OpRef::input_arg_ref(0);
         let recipe_op = OpRef::input_arg_ref(1);
@@ -19424,6 +19497,7 @@ mod rooted_recipe_ref_tests {
     /// Publishing a decoded NULL overwrites a stale live stamp on the same box.
     #[test]
     fn publish_null_recipe_ref_overwrites_stale_live_stamp() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
         let fresh_op = OpRef::input_arg_ref(0);
         let recipe_op = OpRef::input_arg_ref(1);
@@ -19451,6 +19525,7 @@ mod rooted_recipe_ref_tests {
     /// Encoder `CONST_NULL` / stamped `Ref(0)` are holes; a decoded class is live.
     #[test]
     fn reconstructed_box_holds_live_ref_rejects_encoder_null() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
         let live_op = OpRef::input_arg_ref(0);
         let null_op = OpRef::input_arg_ref(1);
@@ -19478,6 +19553,7 @@ mod reconstructed_stack_slot_value_tests {
     /// maps `NULLREF` to `CONST_NULL`, so a decoded null is the slot value.
     #[test]
     fn reconstructed_stack_slot_value_decoded_null_is_not_orig_fallback() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let orig = 0x2000 as PyObjectRef;
         let p = 0x1000 as PyObjectRef;
         assert_eq!(
@@ -20581,20 +20657,23 @@ pub unsafe fn int_strategy_preserves_identity(value: pyre_object::PyObjectRef) -
     unsafe { pyre_object::is_plain_int1(value) }
 }
 
-/// Test-only RAII guard: swap a `MetaInterpStaticData` into the
-/// thread-local `METAINTERP_SD` and restore the previous value on drop,
-/// so tests sharing a thread (`--test-threads=1`) do not observe each
-/// other's registrations.
+/// Test-only RAII guard: swap a `MetaInterpStaticData` into the process-global
+/// `METAINTERP_SD` and restore the previous value on drop.
 #[cfg(test)]
 pub(crate) struct MetainterpSdGuard {
+    _gil: crate::TestGilGuard,
     prev: Option<MetaInterpStaticData>,
 }
 
 #[cfg(test)]
 impl MetainterpSdGuard {
     pub(crate) fn swap(sd: MetaInterpStaticData) -> Self {
+        let gil = crate::TestGilGuard::acquire();
         let prev = METAINTERP_SD.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), sd));
-        Self { prev: Some(prev) }
+        Self {
+            _gil: gil,
+            prev: Some(prev),
+        }
     }
 }
 
@@ -20612,8 +20691,7 @@ mod indirectcalltargets_tests {
     //! Line-by-line parity tests for `pyjitpl.py setup_indirectcalltargets` and
     //! `pyjitpl.py bytecode_for_address`.  Tests exercise the local
     //! `MetaInterpStaticData` methods directly — independent of the
-    //! thread-local `METAINTERP_SD` singleton so concurrent callers
-    //! (and unrelated tests that use the thread-local) do not alias.
+    //! process-global `METAINTERP_SD` singleton.
     use super::{
         MetaInterpStaticData, MetainterpSdGuard, code_for_jitcode_index,
         pyjitcode_for_jitcode_index, raw_code_for_jitcode_index, walk_jitcode_code_roots_in,
@@ -20636,6 +20714,7 @@ mod indirectcalltargets_tests {
     /// (`indirectcall_dict`, `addr2name`) set to `None`.
     #[test]
     fn bytecode_for_address_none_when_empty() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         assert!(sd.bytecode_for_address(0xdeadbeef).is_none());
     }
@@ -20644,6 +20723,7 @@ mod indirectcalltargets_tests {
     /// their JitCode.
     #[test]
     fn bytecode_for_address_returns_jitcode_when_registered() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let j100 = make_jitcode_with_fnaddr(0x100);
         let j200 = make_jitcode_with_fnaddr(0x200);
@@ -20661,6 +20741,7 @@ mod indirectcalltargets_tests {
     /// dict so the next lookup rebuilds from the new list.
     #[test]
     fn setup_indirectcalltargets_invalidates_cache() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         sd.setup_indirectcalltargets(vec![make_jitcode_with_fnaddr(0x100)]);
         assert!(sd.bytecode_for_address(0x100).is_some());
@@ -20717,6 +20798,7 @@ mod indirectcalltargets_tests {
     /// still follows the complete `MetaInterpStaticData.jitcodes` graph.
     #[test]
     fn jitcode_constants_minor_walk_consumes_publication_remembered_set() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
         let mut sd = MetaInterpStaticData::new();
@@ -20768,6 +20850,7 @@ mod indirectcalltargets_tests {
     /// stale nursery word panics in `allocate_shadow`.
     #[test]
     fn jitcode_const_ref_slots_minor_walk_forwards_the_gcref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
         let mut sd = MetaInterpStaticData::new();
@@ -20794,6 +20877,7 @@ mod indirectcalltargets_tests {
     #[should_panic(expected = "make_jitcodes returned an unpopulated JitCode skeleton")]
     #[test]
     fn install_jitcodes_rejects_skeleton_payload() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let (_code, raw_code) = make_code("x = 1\n");
         let skeleton = Arc::new(crate::PyJitCode::skeleton(raw_code));
@@ -20802,6 +20886,7 @@ mod indirectcalltargets_tests {
 
     #[test]
     fn compiled_jitcode_lookup_returns_populated_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let (code, raw_code) = make_code("x = 1\n");
         sd.set_jitcodes_from_make_result(vec![populated_pyjit(raw_code, code)]);
@@ -20838,6 +20923,7 @@ mod indirectcalltargets_tests {
 
     #[test]
     fn compiled_jitcode_lookup_scans_by_raw_code_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let (code, raw_code) = make_code("x = 1\n");
         sd.set_jitcodes_from_make_result(vec![populated_pyjit(raw_code, code)]);
@@ -20850,6 +20936,7 @@ mod indirectcalltargets_tests {
 
     #[test]
     fn raw_code_for_jitcode_index_returns_canonical_graph_pointer() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let (code, expected_raw) = make_code("x = 1\n");
         sd.set_jitcodes_from_make_result(vec![populated_pyjit(expected_raw, code)]);
@@ -20896,6 +20983,7 @@ mod finish_setup_tests {
 
     #[test]
     fn finish_setup_refreshes_opcode_cache_after_initial_empty_snapshot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let empty: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
         sd.finish_setup_if_needed(&empty, Vec::new());
@@ -20927,6 +21015,7 @@ mod finish_setup_tests {
 
     #[test]
     fn blackhole_control_opcodes_reflect_finish_setup_cache() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let mut insns = indexmap::IndexMap::new();
         insns.insert("live/".to_string(), 88u8);
@@ -20940,6 +21029,7 @@ mod finish_setup_tests {
 
     #[test]
     fn blackhole_control_opcodes_refresh_after_initial_empty_snapshot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let empty: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
         sd.finish_setup_if_needed(&empty, Vec::new());

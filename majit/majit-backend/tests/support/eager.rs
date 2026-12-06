@@ -17,10 +17,10 @@ fn token() -> Arc<JitCellToken> {
 }
 
 fn backend() -> Box<dyn Backend> {
-    let mut backend = super::new_backend();
+    let backend = super::new_backend();
     // The embedding, not CompiledIr, owns AbstractCPU setup and the
     // compile.make_and_attach_done_descrs / propagate-exception attachments.
-    majit_backend::make_and_attach_done_descrs(&mut [&mut *backend]);
+    majit_backend::attach_done_descrs_to_backend(&*backend);
     backend.set_propagate_exception_descr(Arc::new(majit_backend::PropagateExceptionDescr::new()));
     backend.setup_once();
     backend
@@ -42,6 +42,7 @@ fn finish(args: &[Operand], types: Vec<Type>) -> OpRc {
 
 #[test]
 fn compiles_before_first_execution_and_reuses_code_for_new_inputs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut backend = backend();
     let tracker = Arc::clone(backend.cpu_tracker());
     let before = tracker.total_compiled_loops.load(Ordering::Relaxed);
@@ -110,6 +111,7 @@ fn compiles_before_first_execution_and_reuses_code_for_new_inputs() {
 
 #[test]
 fn guard_failure_is_returned_without_fallback_or_recompilation() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut backend = backend();
     let tracker = Arc::clone(backend.cpu_tracker());
     let arena = CompileArena::new();
@@ -165,6 +167,7 @@ fn guard_failure_is_returned_without_fallback_or_recompilation() {
 
 #[test]
 fn mixed_types_and_void_results_preserve_the_backend_contract() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut backend = backend();
     let int = InputArg::from_type_rc(Type::Int, 0);
     let float = InputArg::from_type_rc(Type::Float, 1);
@@ -197,6 +200,7 @@ fn mixed_types_and_void_results_preserve_the_backend_contract() {
 
 #[test]
 fn empty_submission_does_not_reach_codegen() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut backend = backend();
     let before = backend
         .cpu_tracker()
@@ -216,6 +220,7 @@ fn empty_submission_does_not_reach_codegen() {
 
 #[test]
 fn host_function_runs_only_on_explicit_execution() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     static CALLS: AtomicU64 = AtomicU64::new(0);
     extern "C" fn twice(value: i64) -> i64 {
         CALLS.fetch_add(1, Ordering::Relaxed);

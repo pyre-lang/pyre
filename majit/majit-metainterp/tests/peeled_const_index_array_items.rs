@@ -168,6 +168,7 @@ fn peeled_body_opcodes(optimized: &[OpRc]) -> Vec<OpCode> {
 
 #[test]
 fn peeled_body_reloads_no_item_of_an_invariant_input_array() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let body = peeled_body_opcodes(&optimize_sum_of_three_items(false));
     assert!(
         !body.contains(&OpCode::GetarrayitemGcF),
@@ -177,6 +178,7 @@ fn peeled_body_reloads_no_item_of_an_invariant_input_array() {
 
 #[test]
 fn peeled_body_reloads_no_item_of_an_invariant_field_array() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let body = peeled_body_opcodes(&optimize_sum_of_three_items(true));
     assert!(
         !body.contains(&OpCode::GetarrayitemGcF) && !body.contains(&OpCode::GetfieldGcR),

@@ -338,6 +338,7 @@ mod tests {
     /// the refusal is a `None` the caller already handles.
     #[test]
     fn an_index_that_does_not_fit_the_targets_usize_is_refused() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(item_index(0), Some(0));
         assert_eq!(item_index(7), Some(7));
         assert_eq!(item_index(-1), None);
@@ -353,6 +354,7 @@ mod tests {
 
     #[test]
     fn bh_strlen_reads_the_str_payload() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let obj = pyre_object::w_str_new("hello");
         let payload = unsafe { pyre_object::unicodeobject::w_str_storage(obj) };
         let cpu = PyreCpu::new();
@@ -369,6 +371,7 @@ mod tests {
 
     #[test]
     fn bh_unicodegetitem_ascii_reads_the_byte() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let obj = pyre_object::w_str_new("hello");
         assert!(unsafe { pyre_object::unicodeobject::w_str_is_ascii(obj) });
         agrees_with_walk(obj);
@@ -376,6 +379,7 @@ mod tests {
 
     #[test]
     fn bh_unicodegetitem_wide_without_a_table_walks() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let obj = pyre_object::w_str_new("héllo wörld ☃");
         assert!(!unsafe { pyre_object::unicodeobject::w_str_is_ascii(obj) });
         agrees_with_walk(obj);
@@ -383,6 +387,7 @@ mod tests {
 
     #[test]
     fn bh_unicodegetitem_wide_with_a_table_reads_the_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Long enough to span more than one 64-codepoint group, so the read
         // exercises `baseindex` selection rather than only the first entry.
         let obj = pyre_object::w_str_new(&"ábç".repeat(60));
@@ -393,6 +398,7 @@ mod tests {
 
     #[test]
     fn bh_unicodegetitem_yields_a_lone_surrogate() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut buf = rustpython_wtf8::Wtf8Buf::new();
         buf.push(CodePoint::from_char('a'));
         buf.push(CodePoint::from_u32(0xD800).unwrap());

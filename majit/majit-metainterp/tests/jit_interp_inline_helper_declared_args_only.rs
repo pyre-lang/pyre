@@ -126,6 +126,7 @@ fn collect_helper_i_list_lens(jc: &JitCode, helper_name: &str, lens: &mut Vec<u8
 
 #[test]
 fn helper_inline_call_i_list_matches_arg_classes_and_assembles() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("CellsHelperState");
 
@@ -155,6 +156,7 @@ fn helper_inline_call_i_list_matches_arg_classes_and_assembles() {
 
 #[test]
 fn compiled_helper_on_a_cells_machine_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = vec![7i64; 4];
     let program = vec![OP_ADD, OP_LOOP];
     let expected = N as i64;

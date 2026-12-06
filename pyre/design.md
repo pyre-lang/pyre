@@ -224,6 +224,12 @@ what supplies its exclusive-heap-access requirement has changed once.
   a TLS raw pointer into unsynchronized shared mutable state — the gh#396
   defect. Staged execution plan (P0 soundness core → P1 TLAB/SSB/back-edge
   polls → P2 `_thread` + object-model epic) is recorded on gh#396.
+- *2026-11:* upstream `shadowstack.py ShadowStackPool.thread_run` swaps a
+  global `root_stack_top` while holding the GIL. Pyre keeps the JIT root-stack
+  top and grow-synchronised limit in `ThreadLocalField` words of each
+  `pypy_threadlocal_s`, read through the frame's `threadlocal_addr`, like the
+  nursery words. Rust pushes/pops and compiled code use those same words,
+  so compiled loops can run on another thread and later run without the GIL.
 - *2026-11:* the nursery bump cursor (`nursery_free` / `nursery_top`) lives
   in two adjacent `ThreadLocalField` words of `pypy_threadlocal_s`
   (`tlfield_nursery_free` / `tlfield_nursery_top`). Compiled code reaches

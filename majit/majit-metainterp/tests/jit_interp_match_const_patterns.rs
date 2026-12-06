@@ -151,6 +151,7 @@ fn expected() -> i64 {
 
 #[test]
 fn the_traced_match_sends_each_tag_to_its_own_arm() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cold = dispatch_tags(&PROGRAM, u32::MAX, TICKS);
     assert_eq!(cold, expected(), "the cold arm states the answer");
 
@@ -170,6 +171,7 @@ fn the_traced_match_sends_each_tag_to_its_own_arm() {
 /// The denominator: the arms are in the trace as guarded comparisons.
 #[test]
 fn the_constant_arms_are_guarded_in_the_trace() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = dispatch_tags(&PROGRAM, 8, TICKS);
     let body = COMPILED.lock().clone();
     assert!(

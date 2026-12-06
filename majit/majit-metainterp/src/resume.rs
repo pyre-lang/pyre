@@ -403,6 +403,7 @@ impl From<majit_ir::OpRef> for SnapshotBox {
 mod snapshot_box_size {
     #[test]
     fn snapshot_box_carries_opref_and_cached_operand() {
+        let _test_gil = crate::test_gil();
         assert!(
             std::mem::size_of::<super::SnapshotBox>()
                 >= std::mem::size_of::<majit_ir::OpRef>()
@@ -4395,6 +4396,7 @@ mod tests {
     /// address with a fresh one.
     #[test]
     fn walking_the_memo_forwards_its_ref_consts_and_rekeys_the_cache() {
+        let _test_gil = crate::test_gil();
         let mut memo = super::ResumeDataLoopMemo::new();
         let before = 0x9B_0000_1000i64;
         let after = 0x9B_0000_2000i64;
@@ -4426,6 +4428,7 @@ mod tests {
 
     #[test]
     fn exit_source_from_tagged_nullref_is_constant_ref_zero() {
+        let _test_gil = crate::test_gil();
         let layout = super::exit_source_from_tagged(super::NULLREF, 0, &[], 0);
         assert_eq!(
             layout,
@@ -4439,6 +4442,7 @@ mod tests {
     /// second append). The vacated address must not inherit that slot.
     #[test]
     fn getconst_ref_reuses_the_pool_slot_after_a_move() {
+        let _test_gil = crate::test_gil();
         let mut memo = super::ResumeDataLoopMemo::new();
         let before = 0x9B_0000_3000i64;
         let after = 0x9B_0000_4000i64;
@@ -4471,6 +4475,7 @@ mod tests {
 
     #[test]
     fn orthodox_resume_shaped_virtuals_are_built_once() {
+        let _test_gil = crate::test_gil();
         let descr = majit_backend::make_resume_guard_descr_typed(vec![]);
         let fd = descr.as_fail_descr().expect("resume guard");
         fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
@@ -4505,6 +4510,7 @@ mod tests {
 
     #[test]
     fn resume_register_box_pairs_failargs_and_consts() {
+        let _test_gil = crate::test_gil();
         let fail_values = [11i64, 22];
         let (op, bits) = super::resume_register_box(
             &RebuiltValue::Box(1, majit_ir::Type::Int),
@@ -4525,6 +4531,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "liveboxes[4] is past the deadframe")]
     fn resume_register_box_box_past_deadframe_panics() {
+        let _test_gil = crate::test_gil();
         let fail_values = [11i64, 22];
         let _ = super::resume_register_box(
             &RebuiltValue::Box(4, majit_ir::Type::Int),
@@ -4536,17 +4543,20 @@ mod tests {
     #[test]
     #[should_panic(expected = "UNINITIALIZED is not a live-register box")]
     fn resume_register_box_unassigned_panics() {
+        let _test_gil = crate::test_gil();
         let _ = super::resume_register_box(&RebuiltValue::Unassigned, &[], &[]);
     }
 
     #[test]
     #[should_panic(expected = "TAGVIRTUAL is getvirtual_ptr")]
     fn resume_register_box_leftover_virtual_panics() {
+        let _test_gil = crate::test_gil();
         let _ = super::resume_register_box(&RebuiltValue::Virtual(0), &[], &[]);
     }
 
     #[test]
     fn numbering_keeps_the_resolved_box_for_identity_lookup() {
+        let _test_gil = crate::test_gil();
         struct Env {
             inner: SimpleBoxEnv,
             resolutions: std::cell::Cell<usize>,
@@ -4618,6 +4628,7 @@ mod tests {
 
     #[test]
     fn livebox_map_preserves_box_identity_and_insertion_order() {
+        let _test_gil = crate::test_gil();
         let mut liveboxes = LiveboxMap::new();
         // Two distinct logical boxes — an InputArg and a ResOp result, each
         // bound to a rooted producer so they shed to Operand::InputArg / Op.
@@ -4654,6 +4665,7 @@ mod tests {
 
     #[test]
     fn test_simple_resume_data() {
+        let _test_gil = crate::test_gil();
         let rd = ResumeData::simple(42, 3);
         let fail_values = vec![10, 20, 30];
         let frames = rd.reconstruct(&fail_values);
@@ -4671,6 +4683,7 @@ mod tests {
 
     #[test]
     fn test_resume_data_with_gaps() {
+        let _test_gil = crate::test_gil();
         let rd = ResumeData {
             frames: vec![FrameInfo {
                 jitcode_index: 0,
@@ -4701,6 +4714,7 @@ mod tests {
 
     #[test]
     fn test_multi_frame_resume() {
+        let _test_gil = crate::test_gil();
         let rd = ResumeData {
             frames: vec![
                 FrameInfo {
@@ -4736,6 +4750,7 @@ mod tests {
 
     #[test]
     fn test_builder() {
+        let _test_gil = crate::test_gil();
         let mut builder = ResumeDataVirtualAdder::new();
         builder.push_frame(0, 42);
         builder.map_slot(0, 0);
@@ -4756,6 +4771,7 @@ mod tests {
 
     #[test]
     fn test_memo_number_simple() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
@@ -4801,6 +4817,7 @@ mod tests {
 
     #[test]
     fn number_from_parts_preserves_an_empty_framestack_with_vable_state() {
+        let _test_gil = crate::test_gil();
         // opencoder.py create_empty_top_snapshot, reached after
         // pyjitpl.py finishframe has popped the last MIFrame.
         let arena = CompileArena::new();
@@ -4826,6 +4843,7 @@ mod tests {
 
     #[test]
     fn number_from_parts_keeps_a_one_frame_sizes_vector_on_the_default_path() {
+        let _test_gil = crate::test_gil();
         // A single-frame sizes entry is the implicit layout `number` already
         // emits. Using it as an explicit split would drop snapshot boxes
         // past that count.
@@ -4863,6 +4881,7 @@ mod tests {
 
     #[test]
     fn test_number_rebuild_roundtrip() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
@@ -4904,6 +4923,7 @@ mod tests {
 
     #[test]
     fn test_number_rebuild_with_virtual() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
@@ -4943,6 +4963,7 @@ mod tests {
 
     #[test]
     fn test_memo_number_with_virtual() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
@@ -4978,6 +4999,7 @@ mod tests {
 
     #[test]
     fn test_number_boxes_uses_replacement_type_for_virtual_classification() {
+        let _test_gil = crate::test_gil();
         struct RefOnlyVirtualEnv {
             constants: indexmap::IndexMap<u32, (i64, majit_ir::Type)>,
             replacements: indexmap::IndexMap<u32, majit_ir::OpRef>,
@@ -5096,6 +5118,7 @@ mod tests {
 
     #[test]
     fn test_multi_frame_snapshot() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
@@ -5168,6 +5191,7 @@ mod tests {
 
     #[test]
     fn test_finish_produces_rd_numb_and_liveboxes() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
@@ -5217,6 +5241,7 @@ mod tests {
 
     #[test]
     fn finish_preserves_canonical_numbered_box_identity() {
+        let _test_gil = crate::test_gil();
         // Every spelling of one replacement must return its canonical
         // producer so ResumeDataVirtualAdder.finish retains one box identity.
         use majit_ir::OpRef;
@@ -5343,6 +5368,7 @@ mod tests {
 
     #[test]
     fn guard_storages_share_the_memos_growing_const_pool() {
+        let _test_gil = crate::test_gil();
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
         let env = SimpleBoxEnv::new(arena.clone());
@@ -5363,6 +5389,7 @@ mod tests {
 
     #[test]
     fn test_number_virtualizable_array_preserves_payload_then_identity_order() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpRef;
 
         let mut memo = ResumeDataLoopMemo::new();
@@ -5417,6 +5444,7 @@ mod tests {
 
     #[test]
     fn blackhole_from_resumedata_accepts_runtime_jitcode_without_canonical_pair() {
+        let _test_gil = crate::test_gil();
         use crate::blackhole::BlackholeInterpBuilder;
         use crate::jitcode::JitCodeBuilder;
         use crate::jitcode::insns::{BC_ABORT, BC_CATCH_EXCEPTION, BC_LIVE, BC_RVMPROF_CODE};
@@ -5478,6 +5506,7 @@ mod tests {
     /// skipped `int_mul`. Starting the helper at 0 would return 82.
     #[test]
     fn blackhole_from_resumedata_helper_guard_after_effect_does_not_replay() {
+        let _test_gil = crate::test_gil();
         use crate::blackhole::BlackholeInterpBuilder;
         use crate::jitcode::JitCodeBuilder;
         use crate::jitcode::insns::{BC_CATCH_EXCEPTION, BC_LIVE, BC_RVMPROF_CODE};
@@ -5592,6 +5621,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "vable_size > 0")]
     fn test_consume_vref_and_vable_asserts_zero_vable_size_when_vinfo_present() {
+        let _test_gil = crate::test_gil();
         let mut writer = crate::resumecode::Writer::new(3);
         writer.append_int(0); // items_resume_section (patched below)
         writer.append_int(0); // count
@@ -5618,6 +5648,7 @@ mod tests {
     /// vable and vref sections (resume.py) instead of consuming them.
     #[test]
     fn blackhole_from_resumedata_with_all_virtuals_skips_the_vable_section() {
+        let _test_gil = crate::test_gil();
         use crate::blackhole::BlackholeInterpBuilder;
         use crate::jitcode::JitCodeBuilder;
         use crate::jitcode::insns::{BC_ABORT, BC_CATCH_EXCEPTION, BC_LIVE, BC_RVMPROF_CODE};
@@ -5745,6 +5776,7 @@ mod tests {
     /// written are the same observation.
     #[test]
     fn a_null_ref_register_is_seeded_when_no_identity_override_is_supplied() {
+        let _test_gil = crate::test_gil();
         let (virtualizable_ptr, r0) = leaf3_resume_null_identity();
         assert_eq!(virtualizable_ptr, 0, "NULLREF identity decodes to null");
         assert_eq!(r0, 0, "control: r0 is seeded, and null");
@@ -5756,6 +5788,7 @@ mod tests {
     /// the resume's only source of virtuals, and `rd_virtuals` stays None.
     #[test]
     fn prepare_virtuals_resets_a_preloaded_guard_not_forced_cache() {
+        let _test_gil = crate::test_gil();
         let rd = majit_ir::RdVirtualInfo::VRawSliceInfo {
             offset: 0,
             fieldnums: vec![],
@@ -5781,6 +5814,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "load_next_value_of_type: unexpected type Void")]
     fn test_next_value_of_type_rejects_void() {
+        let _test_gil = crate::test_gil();
         let mut reader = ResumeDataDirectReader::new(
             &[0, 0],
             &[],
@@ -5794,6 +5828,7 @@ mod tests {
 
     #[test]
     fn rd_virtual_keeps_const_tag_until_direct_reader_decode() {
+        let _test_gil = crate::test_gil();
         // resume.py keeps AbstractVirtualInfo.fieldnums tagged and
         // calls decoder.setfield(..., num, ...). In particular it does not
         // copy ConstPtr.value out of rd_consts before allocate(), because that
@@ -5826,6 +5861,7 @@ mod tests {
 
     #[test]
     fn rd_virtual_normalizes_numbering_sentinels_before_decode() {
+        let _test_gil = crate::test_gil();
         assert_eq!(
             rd_virtual_field_source(UNINITIALIZED_TAG),
             ResumeValueSource::Uninitialized
@@ -5846,6 +5882,7 @@ mod tests {
     /// as a *different* pool slot with no diagnostic anywhere.
     #[test]
     fn a_const_pool_past_the_tag_field_gives_up_instead_of_wrapping() {
+        let _test_gil = crate::test_gil();
         let mut memo = ResumeDataLoopMemo::new();
         // Floats never take the inline encoding, so each one is a pool entry.
         for i in 0..8192 {
@@ -6640,6 +6677,7 @@ mod llmodel_interiorfield_tests {
 
     #[test]
     fn llmodel_allocator_setinteriorfield_writes_memory() {
+        let _test_gil = crate::test_gil();
         let allocator = LlmodelBlackholeAllocator;
         let arr = Arc::new(majit_ir::descr::SimpleArrayDescr::with_flag(
             0,
@@ -8623,6 +8661,7 @@ mod setfields_tests {
 
     #[test]
     fn setfields_decodes_pointer_field_by_is_pointer_field_not_field_type() {
+        let _test_gil = crate::test_gil();
         // AbstractResumeDataReader.setfield uses is_pointer_field, not
         // field_type(). A FLAG_POINTER field whose snapshot FieldDescrInfo
         // still says Int must decode_ref.
@@ -8645,6 +8684,7 @@ mod setfields_tests {
 
     #[test]
     fn setfields_pairs_fieldnums_by_parent_list_slot_not_enumerate() {
+        let _test_gil = crate::test_gil();
         // Parent list [ref, int]; visitor/snapshot fielddescrs [int, ref].
         // get_virtual_fields already lined fieldnums up with that visitor
         // list (parent_list_slot_in). AbstractVirtualStructInfo.setfields
@@ -8671,6 +8711,7 @@ mod setfields_tests {
 
     #[test]
     fn setfields_decodes_ref_field_type_without_pointer_flag() {
+        let _test_gil = crate::test_gil();
         // field_type=Ref, is_pointer_field=false. Snapshot stores else
         // field_type(); setfields must still decode_ref.
         let fd = Arc::new(
@@ -8701,6 +8742,7 @@ mod setfields_tests {
 
     #[test]
     fn virtual_info_from_rd_setfields_uses_live_pointer_flag() {
+        let _test_gil = crate::test_gil();
         let (parent, ptr_fd, _int_fd) = pointer_as_int_parent();
         let tagged = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
         let rd = majit_ir::RdVirtualInfo::VirtualInfo {
@@ -8730,6 +8772,7 @@ mod setfields_tests {
 
     #[test]
     fn setfields_same_offset_uses_snapshot_kind_not_first_sibling() {
+        let _test_gil = crate::test_gil();
         // Flattened leaves share offset 16. Snapshot Int must pair with
         // slot 1 (AbstractResumeDataReader.setfield kind), not the first
         // same-offset Ref sibling at slot 0.
@@ -8779,6 +8822,7 @@ mod setfields_tests {
 
     #[test]
     fn setfields_snapshot_ref_does_not_decode_int_colliding_live_int() {
+        let _test_gil = crate::test_gil();
         // stable_field_index can make the live Int sibling share
         // index+offset with the snapshot Ref leaf. Live-first
         // AbstractResumeDataReader.setfield dispatch would then
@@ -8815,6 +8859,7 @@ mod setfields_tests {
 
     #[test]
     fn setfields_duplicate_index_uses_positional_fieldnums() {
+        let _test_gil = crate::test_gil();
         // stable_field_index can give two snapshot leaves the same
         // FieldDescrInfo.index. virtual_info_from_rd used to key fields
         // by that hash, so find fed the Ref TAGCONST to the Int descr
@@ -8883,6 +8928,7 @@ mod setfields_tests {
 
     #[test]
     fn setfields_duplicate_index_vstruct_uses_positional_fieldnums() {
+        let _test_gil = crate::test_gil();
         let ptr_fd = Arc::new(
             SimpleFieldDescr::new(0x1000_4102, 8, 8, Type::Ref, false).with_index_in_parent(0),
         );
@@ -9022,6 +9068,7 @@ mod pendingfields_tests {
     /// `virtuals_cache.get_ptr` after the value is resolved.
     #[test]
     fn prepare_guard_pendingfields_rereads_virtual_target_after_value_alloc() {
+        let _test_gil = crate::test_gil();
         let alloc = MovingAllocator::default();
         let virtuals = [
             empty_virtual_obj(size_descr()),
@@ -9061,6 +9108,7 @@ mod pendingfields_tests {
     /// `decode_ref` TAGBOX (`cpu.get_ref_value`).
     #[test]
     fn prepare_guard_pendingfields_rereads_tagbox_target_after_value_alloc() {
+        let _test_gil = crate::test_gil();
         let alloc = MovingAllocator::default();
         let virtuals = [empty_virtual_obj(size_descr())];
         let pending = [pending_entry(
@@ -9099,6 +9147,7 @@ mod pendingfields_tests {
     /// (`struct = decode_ref(num)`) before `setfield` decodes the value.
     #[test]
     fn prepare_guard_pendingfields_decodes_target_before_value() {
+        let _test_gil = crate::test_gil();
         let alloc = MovingAllocator::default();
         let target_tagged = tag(0, TAGBOX).unwrap();
         let value_tagged = tag(1, TAGBOX).unwrap();
@@ -9164,6 +9213,7 @@ mod deadframe_owner_tests {
     /// after a forwarding store.
     #[test]
     fn bind_deadframe_root_rereads_the_owner_slot_and_does_not_push_a_copy() {
+        let _test_gil = crate::test_gil();
         let from = alloc_off_gc_jitframe(JitFrame::alloc_size(4));
         let to = alloc_off_gc_jitframe(JitFrame::alloc_size(4));
         assert!(!from.is_null() && !to.is_null());
@@ -9424,6 +9474,7 @@ mod liveness_bank_tests {
 
     #[test]
     fn read_frame_liveness_reg_indices_covers_empty_inline_and_heap_banks() {
+        let _test_gil = crate::test_gil();
         let empty = indices(&[], &[], &[]);
         assert_eq!(empty.int.as_slice(), &[] as &[u32]);
         assert_eq!(empty.ref_.as_slice(), &[] as &[u32]);
@@ -9469,6 +9520,7 @@ mod numbering_encode_tests {
 
     #[test]
     fn encode_into_matches_encode_bytes_at_varint_boundaries() {
+        let _test_gil = crate::test_gil();
         let values: &[i32] = &[
             0,
             63,

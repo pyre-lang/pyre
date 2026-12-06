@@ -82,6 +82,8 @@ mod tests {
 
     #[test]
     fn two_tape_loop_sum() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // a[0]=10; loop 10x: a[0]-=1, a[1]+=1, b[0]+=1, b[1]+=1.
         // final: a[1]=10, b[0]=10, b[1]=10 → sum 30.
         assert_eq!(interpret(b"++++++++++[->+<*}*{]"), 30);

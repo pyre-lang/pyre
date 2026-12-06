@@ -53,6 +53,7 @@ mod tests {
 
     #[test]
     fn test_unbox_int_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(1);
         let obj = OpRef::input_arg_ref(0);
         let _intval = crate::trace_unbox_int(&mut ctx, obj, FAKE_INT_TYPE, intval_descr());
@@ -66,6 +67,7 @@ mod tests {
 
     #[test]
     fn test_box_int_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(1);
         let _obj = crate::trace_box_int(
             &mut ctx,
@@ -83,6 +85,7 @@ mod tests {
 
     #[test]
     fn test_int_binop_ovf_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(2);
         let _result = crate::trace_int_binop_ovf(
             &mut ctx,
@@ -112,6 +115,7 @@ mod tests {
 
     #[test]
     fn test_unbox_float_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(1);
         let obj = OpRef::input_arg_ref(0);
         let _floatval = crate::trace_unbox_float(&mut ctx, obj, FAKE_FLOAT_TYPE, floatval_descr());
@@ -122,6 +126,7 @@ mod tests {
 
     #[test]
     fn test_unbox_int_ops_read_immutable_descrs_as_plain_getfield() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(1);
         let obj = OpRef::input_arg_ref(0);
         let _intval =
@@ -135,6 +140,7 @@ mod tests {
 
     #[test]
     fn test_unbox_float_ops_read_immutable_descrs_as_plain_getfield() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(1);
         let obj = OpRef::input_arg_ref(0);
         let _floatval =
@@ -145,6 +151,7 @@ mod tests {
 
     #[test]
     fn test_box_float_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(1);
         let _obj = crate::trace_box_float(
             &mut ctx,
@@ -159,6 +166,7 @@ mod tests {
 
     #[test]
     fn test_float_binop_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = test_ctx(2);
         let _result = crate::trace_float_binop(
             &mut ctx,

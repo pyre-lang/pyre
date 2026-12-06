@@ -2276,12 +2276,6 @@ fn spawn_thread(
             bootstrap.publish(ident);
 
             let has_handle = !pyre_object::gc_roots::shadow_stack_get(worker_base + 3).is_null();
-            // `JitDriver` currently owns a per-TLS background compiler.
-            // Creating a compiler thread for every short-lived Python thread
-            // makes teardown wait on unrelated compiler polling.  Execute
-            // worker frames through the same interpreter source until the
-            // driver owner is made interpreter-global.
-            let _plain_worker = crate::call::force_plain_eval();
             // `Bootstrapper.run`: `space.call_args(w_callable, args)` with
             // `args = Arguments.frompacked(space, w_args, w_kwargs)`. The packed
             // tuple and dict sit in the bootstrapper slots; `frompacked` can

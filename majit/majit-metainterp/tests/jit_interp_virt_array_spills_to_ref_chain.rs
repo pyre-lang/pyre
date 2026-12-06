@@ -238,6 +238,7 @@ fn run(program: &[u8], iterations: i64, threshold: u32) -> (i64, i64) {
 
 #[test]
 fn a_ring_that_spills_to_a_ref_chain_agrees_with_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = program();
     const ITERATIONS: i64 = 200;
 

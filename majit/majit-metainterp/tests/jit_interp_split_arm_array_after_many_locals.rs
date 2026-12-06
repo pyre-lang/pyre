@@ -90,6 +90,7 @@ fn dispatch_subs(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 
 #[test]
 fn split_dispatch_arm_is_a_sub_jitcode_that_reads_and_writes_cells() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("SplitManyLocals");
 
@@ -119,6 +120,7 @@ fn split_dispatch_arm_is_a_sub_jitcode_that_reads_and_writes_cells() {
 
 #[test]
 fn compiled_split_dispatch_cells_with_many_locals_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = vec![7i64; CELL_LEN];
     let program = vec![OP_ADD, OP_LOOP];
     let expected = 7i64 + (1 + 2 + 3) * N as i64;
