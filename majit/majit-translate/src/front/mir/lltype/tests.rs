@@ -7398,7 +7398,8 @@ fn ensure_enum_variant_instance_layout_pair_slice_has_len() {
         &gc,
         &raw,
         &layouts,
-    );
+    )
+    .expect("ensure enum variant layout");
     let table = layouts.borrow();
     let layout = table
         .get(&vsid)
@@ -9598,10 +9599,14 @@ fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let ident_llbc_off = ident_td
         .layout_for_target(&llbc, &target)
+        .ok()
+        .flatten()
         .and_then(|layout| layout.struct_field_offset(live_idx))
         .expect("IdentityDictStorage Charon offset for num_live_items");
     let int_llbc_off = int_td
         .layout_for_target(&llbc, &target)
+        .ok()
+        .flatten()
         .and_then(|layout| layout.struct_field_offset(live_idx))
         .expect("IntDictStorage Charon offset for num_live_items");
     let canonical = rdict.item_meta.name_path_stripped();
@@ -18291,6 +18296,7 @@ fn transparent_handle_ctor_fn_item_is_identity_of_the_payload() {
     with_fixture_lowering(&llbc, |lowering| {
         let shape = lowering
             .constructor_fn_item_shape(fd, &handle_ty)
+            .expect("constructor_fn_item_shape Result")
             .expect("constructor_fn_item_shape of the handle");
         assert_eq!(
             shape,
@@ -24956,13 +24962,16 @@ fn deref_cast_root_is_one_word_handle_only() {
     };
     with_fixture_lowering(&llbc, |lowering| {
         assert_eq!(
-            lowering.deref_cast_root(&call(0), &dest_ty, None),
+            lowering
+                .deref_cast_root(&call(0), &dest_ty, None)
+                .expect("deref_cast_root"),
             None,
             "a three-field non-transparent handle is not a one-word reinterpret"
         );
         assert_eq!(
             lowering
                 .deref_cast_root(&call(1), &dest_ty, None)
+                .expect("deref_cast_root")
                 .as_deref(),
             Some("Payload"),
             "Box<T> keeps the one-word cast"
@@ -24970,6 +24979,7 @@ fn deref_cast_root_is_one_word_handle_only() {
         assert_eq!(
             lowering
                 .deref_cast_root(&call(2), &dest_ty, None)
+                .expect("deref_cast_root")
                 .as_deref(),
             Some("Payload"),
             "a transparent one-word handle keeps the one-word cast"
@@ -24977,6 +24987,7 @@ fn deref_cast_root_is_one_word_handle_only() {
         assert_eq!(
             lowering
                 .deref_cast_root(&call(3), &dest_ty, None)
+                .expect("deref_cast_root")
                 .as_deref(),
             Some("Payload"),
             "an opaque one-word guard (MutexGuard-shaped) keeps the one-word cast"

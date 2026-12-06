@@ -762,7 +762,7 @@ impl<'a> Lowering<'a> {
                 let Some((recv_local, var)) = self.recover_interior_header_var(*recv_local) else {
                     return Ok(None);
                 };
-                let Some((field, ty)) = self.entries_field_descriptor(recv_ty) else {
+                let Some((field, ty)) = self.entries_field_descriptor(recv_ty)? else {
                     return Ok(None);
                 };
                 InteriorHeader::Entries {
@@ -1084,7 +1084,7 @@ impl<'a> Lowering<'a> {
             .tyref_peel_ref_to_pointee(recv_ty)
             .unwrap_or_else(|| clone_tyref(recv_ty));
         let field_payload = serde_json::json!([null, field_idx]);
-        let Some((_, _, field_ty, _, _)) = self.resolve_adt_field(&pointee, &field_payload) else {
+        let Some((_, _, field_ty, _, _)) = self.resolve_adt_field(&pointee, &field_payload)? else {
             return Ok(false);
         };
         let place = Place {
@@ -1395,16 +1395,21 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn entries_field_descriptor(
         &self,
         recv_ty: &TyRef,
-    ) -> Option<(FieldDescriptor, ValueType)> {
-        let index = struct_field_index_named(recv_ty, self.llbc, "entries")?;
+    ) -> Result<Option<(FieldDescriptor, ValueType)>, LowerError> {
+        let Some(index) = struct_field_index_named(recv_ty, self.llbc, "entries") else {
+            return Ok(None);
+        };
         let payload = serde_json::json!([null, index]);
-        let (owner_root, field_name, field_ty, owner_id, _host_index) =
-            self.resolve_adt_field(recv_ty, &payload)?;
+        let Some((owner_root, field_name, field_ty, owner_id, _host_index)) =
+            self.resolve_adt_field(recv_ty, &payload)?
+        else {
+            return Ok(None);
+        };
         let field = FieldDescriptor::new(field_name, Some(owner_root))
             .with_owner_id(owner_id)
             .with_base_is_deref(true);
         let ty = self.value_type_of(&field_ty);
-        Some((field, ty))
+        Ok(Some((field, ty)))
     }
 
     /// Concrete `GcArray(DICTENTRY)` for `alias.array_type_id`
@@ -1782,7 +1787,7 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         };
         let Some((owner_root, field_name, field_ty, owner_id, _host_index)) =
-            self.resolve_adt_field(&inner.ty, field_payload)
+            self.resolve_adt_field(&inner.ty, field_payload)?
         else {
             return Ok(None);
         };
@@ -1973,8 +1978,10 @@ impl<'a> Lowering<'a> {
     fn interior_item_struct_fields(
         &self,
         ty: &TyRef,
-    ) -> Option<Vec<(FieldDescriptor, ValueType, TyRef)>> {
-        let fields = tyref_registered_struct_fields(ty, self.llbc)?;
+    ) -> Result<Option<Vec<(FieldDescriptor, ValueType, TyRef)>>, LowerError> {
+        let Some(fields) = tyref_registered_struct_fields(ty, self.llbc) else {
+            return Ok(None);
+        };
         let owner_declared_gc = container_declared_gc(
             ty,
             self.llbc,
@@ -1985,8 +1992,11 @@ impl<'a> Lowering<'a> {
         let mut out = Vec::with_capacity(fields.len());
         for i in 0..fields.len() {
             let payload = serde_json::json!([null, i]);
-            let (owner_root, field_name, mut field_ty, owner_id, host_index) =
-                self.resolve_adt_field(ty, &payload)?;
+            let Some((owner_root, field_name, mut field_ty, owner_id, host_index)) =
+                self.resolve_adt_field(ty, &payload)?
+            else {
+                return Ok(None);
+            };
             if super::tyref_mentions_typevar(&field_ty, self.llbc) {
                 if let Some(owner) =
                     tyref_node(ty, self.llbc).and_then(|n| strip_ty_wrappers(n, self.llbc))
@@ -2018,7 +2028,7 @@ impl<'a> Lowering<'a> {
                 field_ty,
             ));
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Inline shape of an ITEM field against its instantiated type.
@@ -2214,7 +2224,7 @@ impl<'a> Lowering<'a> {
             }
             return Ok(false);
         };
-        let Some(layout) = self.interior_item_struct_fields(&agg_ty) else {
+        let Some(layout) = self.interior_item_struct_fields(&agg_ty)? else {
             if alias_dest {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: interior aggregate ptr::write has no registered struct field list"
@@ -2386,7 +2396,7 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         };
         let Some((owner_root, field_name, _field_ty, owner_id, host_index)) =
-            self.resolve_adt_field(&inner.ty, field_payload)
+            self.resolve_adt_field(&inner.ty, field_payload)?
         else {
             return Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: interior-ptr expose lost field of element {local}"
@@ -2451,13 +2461,13 @@ impl<'a> Lowering<'a> {
         elem: &ProjectionElem,
         rvalue: &Rvalue,
         dest_ty: &TyRef,
-    ) -> Option<ConstValue> {
+    ) -> Result<Option<ConstValue>, LowerError> {
         // The sole field of an integer newtype is the value itself, not a
         // setfield target. Its write is redirected to the wrapper place by
         // `emit_projection_write`; keep constants materialised for a plain
         // dereference store, whose call operands are Variables.
         if self.integer_newtype_field_projection(inner, elem) {
-            return None;
+            return Ok(None);
         }
         // A `Field`, a `[i]` subscript, or an `index_mut`-aliased `Deref`
         // lowers to a `setfield_gc_*` / `setarrayitem_gc_*` whose value
@@ -2480,12 +2490,12 @@ impl<'a> Lowering<'a> {
             _ => false,
         };
         if !inlinable_target {
-            return None;
+            return Ok(None);
         }
         // Only a bare constant operand qualifies; a computed rvalue still
         // flows through `build_rvalue`.
         let Rvalue::Use(Operand::Const(value), _) = rvalue else {
-            return None;
+            return Ok(None);
         };
         // Inline only a genuinely pooled constant matched to the target's
         // value bank: int / bool into an int-kind target (`setfield_gc_i`
@@ -2495,10 +2505,10 @@ impl<'a> Lowering<'a> {
         // field.  `Str` / `FnPath` constants lower to a `Call`, not a
         // poolable `ConstPtr`, so they fall through to the materialised
         // path.
-        match (
-            self.value_type_of(dest_ty),
-            decode_constant(self.llbc, value).ok()?,
-        ) {
+        let Ok(decoded) = decode_constant(self.llbc, value) else {
+            return Ok(None);
+        };
+        Ok(match (self.value_type_of(dest_ty), decoded) {
             (ValueType::Int, DecodedConst::Int(n)) => Some(ConstValue::Int(n)),
             (ValueType::Int, DecodedConst::UniChar(code)) => {
                 char::from_u32(code).map(|c| ConstValue::UniStr(c.to_string()))
@@ -2518,7 +2528,7 @@ impl<'a> Lowering<'a> {
             // `emit_harvested_llptr_store_operand` can accept `None`
             // and decline any other constant
             // (`CastObjectToPtrEntry.specialize_call`).
-            (_, decoded) if self.harvested_objectptr_field_projection(inner, elem, dest_ty) => {
+            (_, decoded) if self.harvested_objectptr_field_projection(inner, elem, dest_ty)? => {
                 match decoded {
                     DecodedConst::Int(n) => Some(ConstValue::Int(n)),
                     DecodedConst::UInt(n) => Some(ConstValue::UInt(n)),
@@ -2527,7 +2537,7 @@ impl<'a> Lowering<'a> {
                 }
             }
             _ => None,
-        }
+        })
     }
 
     fn integer_newtype_field_projection(&self, inner: &Place, elem: &ProjectionElem) -> bool {
@@ -2602,12 +2612,16 @@ impl<'a> Lowering<'a> {
         &self,
         inner: &Place,
         elem: &ProjectionElem,
-    ) -> Option<(String, String, Option<majit_ir::descr::StructId>)> {
-        let leaf_payload = match elem {
-            ProjectionElem::Tagged(v) => v.as_object().and_then(|m| m.get("Field"))?,
-            _ => return None,
+    ) -> Result<Option<(String, String, Option<majit_ir::descr::StructId>)>, LowerError> {
+        let Some(leaf_payload) = (match elem {
+            ProjectionElem::Tagged(v) => v.as_object().and_then(|m| m.get("Field")),
+            _ => return Ok(None),
+        }) else {
+            return Ok(None);
         };
-        let (_, leaf_name, _, _, _) = self.resolve_adt_field(&inner.ty, leaf_payload)?;
+        let Some((_, leaf_name, _, _, _)) = self.resolve_adt_field(&inner.ty, leaf_payload)? else {
+            return Ok(None);
+        };
         let mut cur = inner;
         loop {
             match &cur.kind {
@@ -2615,11 +2629,20 @@ impl<'a> Lowering<'a> {
                     cur = next;
                 }
                 PlaceKind::Projection(nested_base, ProjectionElem::Tagged(v)) => {
-                    let nested_payload = v.as_object().and_then(|m| m.get("Field"))?;
-                    let (owner, nested_name, nested_ty, owner_id, host_index) =
-                        self.resolve_adt_field(&nested_base.ty, nested_payload)?;
+                    let Some(nested_payload) = v.as_object().and_then(|m| m.get("Field")) else {
+                        return Ok(None);
+                    };
+                    let Some((owner, nested_name, nested_ty, owner_id, host_index)) =
+                        self.resolve_adt_field(&nested_base.ty, nested_payload)?
+                    else {
+                        return Ok(None);
+                    };
                     if is_flattened_storage_leaf(&owner, &nested_name, &leaf_name) {
-                        return Some((owner, format!("{nested_name}.{leaf_name}"), owner_id));
+                        return Ok(Some((
+                            owner,
+                            format!("{nested_name}.{leaf_name}"),
+                            owner_id,
+                        )));
                     }
                     // `heaptracker.py all_fielddescrs` recurses into an
                     // inlined `lltype.Struct`; `lltype.Struct._note_inlined_into`
@@ -2639,36 +2662,45 @@ impl<'a> Lowering<'a> {
                     // `obj.field.leaf`; that second getfield is
                     // `jtransform.py rewrite_op_getfield` on the loaded
                     // pointer, not `_note_inlined_into`.
-                    tyref_by_value_struct_decl(
+                    let Some(_) = tyref_by_value_struct_decl(
                         &nested_ty,
                         self.llbc,
                         self.tombstoned_leaves,
                         self.gc_struct_ids,
                         &self.raw_alloc_flavor_structs,
                         self.struct_fields,
-                    )?;
+                    ) else {
+                        return Ok(None);
+                    };
                     // `all_fielddescrs` walks a GcStruct. An enum variant
                     // payload (`Result::Err.__pos_0`) is a nested getfield
                     // on that variant, not an inlined GC substructure.
                     if tyref_is_enum_free(&nested_base.ty, self.llbc) {
-                        return None;
+                        return Ok(None);
                     }
                     if !owner_id
                         .as_ref()
                         .is_some_and(|id| self.gc_struct_ids.contains(id))
                     {
-                        return None;
+                        return Ok(None);
                     }
-                    let nested_off =
-                        self.struct_field_offset_from_payload(&nested_base.ty, nested_payload)?;
+                    let Some(nested_off) =
+                        self.struct_field_offset_from_payload(&nested_base.ty, nested_payload)?
+                    else {
+                        return Ok(None);
+                    };
                     // `lltype.py` `Struct._first_struct`: declared field 0 at
                     // ABI offset 0. A later field at offset 0 still flattens.
                     if host_index == Some((0, 0)) && nested_off == 0 {
-                        return None;
+                        return Ok(None);
                     }
-                    return Some((owner, format!("{nested_name}.{leaf_name}"), owner_id));
+                    return Ok(Some((
+                        owner,
+                        format!("{nested_name}.{leaf_name}"),
+                        owner_id,
+                    )));
                 }
-                _ => return None,
+                _ => return Ok(None),
             }
         }
     }
@@ -2914,7 +2946,9 @@ impl<'a> Lowering<'a> {
             let value_ty = self.value_type_of(dest_ty);
             return self.pair_setitem(mir_bb, seq, &index_payload.clone(), value, &value_ty);
         }
-        if let Some((owner, flat_name, owner_id)) = self.flatten_list_storage_field(&inner, &elem) {
+        if let Some((owner, flat_name, owner_id)) =
+            self.flatten_list_storage_field(&inner, &elem)?
+        {
             let list_place = peel_nested_storage_place(inner);
             let base = self.resolve_place(mir_bb, list_place)?;
             let bb_id = self.emit_bb(mir_bb);
@@ -3029,11 +3063,16 @@ impl<'a> Lowering<'a> {
         // the base type; capture the type before `inner` is consumed.
         let field_base_ty = clone_tyref(&inner.ty);
         let cell_address_deref = matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
-            && inner_local.is_some_and(|local| {
-                !self.index_elem_alias.contains_key(&local)
-                    && tyref_is_primitive_scalar(dest_ty, self.llbc)
-                    && self.place_is_cell_address_repr(&inner)
-            });
+            && match inner_local {
+                Some(local)
+                    if !self.index_elem_alias.contains_key(&local)
+                        && tyref_is_primitive_scalar(dest_ty, self.llbc)
+                        && self.place_is_cell_address_repr(&inner)? =>
+                {
+                    true
+                }
+                _ => false,
+            };
         // Field-only interior: setfield on the owner Variable in `p`
         // (`InteriorPtrRepr.rtype_setattr`). Do not walk the recorded
         // Place — that names the owner MIR local, which may be dead.
@@ -3358,9 +3397,9 @@ impl<'a> Lowering<'a> {
                     if !store_rstr_attr
                         && !store_list_of_str
                         && !store_raw_owned
-                        && self.struct_field_offset_from_payload(&field_base_ty, field_payload)
+                        && self.struct_field_offset_from_payload(&field_base_ty, field_payload)?
                             == Some(0)
-                        && let Some(plan) = self.move_plan(dest_ty)
+                        && let Some(plan) = self.move_plan(dest_ty)?
                         && !plan.arms.is_empty()
                         && let LinkArg::Value(src) = &value
                     {
@@ -3408,9 +3447,9 @@ impl<'a> Lowering<'a> {
                             ))
                         })?;
                         let field_offset =
-                            self.struct_field_offset_from_payload(&field_base_ty, field_payload);
+                            self.struct_field_offset_from_payload(&field_base_ty, field_payload)?;
                         let container_field = match self
-                            .resolve_adt_field(&field_base_ty, field_payload)
+                            .resolve_adt_field(&field_base_ty, field_payload)?
                         {
                             Some((owner_root, field_name, _field_ty, owner_id, host_index)) => {
                                 FieldDescriptor::new(field_name, Some(owner_root))
@@ -3447,7 +3486,7 @@ impl<'a> Lowering<'a> {
                             // The index-only arm adds those offsets only
                             // when that access did not, then the fields
                             // still on the slot and this field.
-                            let slot_fields = self.container_deref_fields(slot);
+                            let slot_fields = self.container_deref_fields(slot)?;
                             if let Some((path, words)) =
                                 self.container_alias_access(mir_bb, slot, &container_field.name)?
                             {
@@ -3813,7 +3852,7 @@ impl<'a> Lowering<'a> {
                 ),
                 ty: clone_tyref(dest_ty),
             };
-            if self.move_plan(&place.ty).is_some()
+            if self.move_plan(&place.ty)?.is_some()
                 && self.store_moved_aggregate(mir_bb, &place, &value, Some(base.clone()))?
             {
                 return Ok(None);
@@ -4252,17 +4291,17 @@ impl<'a> Lowering<'a> {
         inner: &Place,
         elem: &ProjectionElem,
         dest_ty: &TyRef,
-    ) -> bool {
+    ) -> Result<bool, LowerError> {
         let ProjectionElem::Tagged(v) = elem else {
-            return false;
+            return Ok(false);
         };
         let Some(payload) = v.get("Field") else {
-            return false;
+            return Ok(false);
         };
-        let Some((owner_root, _, _, _, _)) = self.resolve_adt_field(&inner.ty, payload) else {
-            return false;
+        let Some((owner_root, _, _, _, _)) = self.resolve_adt_field(&inner.ty, payload)? else {
+            return Ok(false);
         };
-        self.harvested_objectptr_field(&owner_root, dest_ty)
+        Ok(self.harvested_objectptr_field(&owner_root, dest_ty))
     }
 
     /// Mix-level load of a harvested `STRPTR` field onto a high-level
@@ -6245,7 +6284,7 @@ impl<'a> Lowering<'a> {
                 // `&mut *(*env).flag` of a cell-address field is that
                 // field value. The reborrow does not load.
                 if borrow_kind_is_exclusive(&kind)
-                    && let Some(inner) = self.exclusive_reborrow_cell_address_inner(&place)
+                    && let Some(inner) = self.exclusive_reborrow_cell_address_inner(&place)?
                 {
                     let v = self.resolve_place(mir_bb, inner)?;
                     return Ok((None, v));
@@ -6274,7 +6313,7 @@ impl<'a> Lowering<'a> {
                 // `*q` is `rewrite_op_raw_load`. A recorded slot alias
                 // (`atomic_ref_place`) is not an address.
                 if borrow_kind_is_exclusive(&kind)
-                    && let Some(inner) = self.current_raw_address_reborrow_inner(&place)
+                    && let Some(inner) = self.current_raw_address_reborrow_inner(&place)?
                 {
                     let v = self.scalar_address_word_of_place(mir_bb, &inner)?;
                     return Ok((None, v));
@@ -6284,7 +6323,7 @@ impl<'a> Lowering<'a> {
                 // `p`: Interior is `LoadThroughPtr`, Raw is
                 // `rewrite_op_raw_load`.
                 if !borrow_kind_is_exclusive(&kind)
-                    && let Some(inner) = self.current_raw_address_reborrow_inner(&place)
+                    && let Some(inner) = self.current_raw_address_reborrow_inner(&place)?
                     && let PlaceKind::Local(local) = inner.kind
                     && let Some(v) = self.scalar_address_value_at_use(mir_bb, local as usize)?
                 {
@@ -6294,7 +6333,7 @@ impl<'a> Lowering<'a> {
                 // such a dest is `CArrayPtr(T)` whatever construction
                 // classified. Resolving the deref would `RawLoad` the pointee.
                 if tyref_cell_pointer_lltype(dest_ty, self.llbc).is_some()
-                    && let Some(inner) = self.raw_primitive_reborrow_inner(&place)
+                    && let Some(inner) = self.raw_primitive_reborrow_inner(&place)?
                 {
                     let v = self.resolve_place(mir_bb, inner)?;
                     return Ok((None, v));
@@ -6360,7 +6399,7 @@ impl<'a> Lowering<'a> {
                 // the dest was stamped from this rvalue
                 // (`is_field_interior_local`); otherwise keep the field value.
                 if dest_local.is_some_and(|local| self.is_field_interior_local(local))
-                    && let Some((inner, _)) = self.scalar_gc_field_interior_parts(&place)
+                    && let Some((inner, _)) = self.scalar_gc_field_interior_parts(&place)?
                 {
                     let owner = self.resolve_place(mir_bb, clone_place(inner))?;
                     return Ok((None, owner));
@@ -6439,7 +6478,7 @@ impl<'a> Lowering<'a> {
                 // `&raw const/mut *p` is the address `p` by type
                 // (`cast_ptr_to_adr`), including a multiply assigned dest.
                 // `*q` is `rewrite_op_raw_load` from that pointer.
-                if let Some(inner) = self.raw_primitive_reborrow_inner(&place) {
+                if let Some(inner) = self.raw_primitive_reborrow_inner(&place)? {
                     let v = self.scalar_address_word_of_place(mir_bb, &inner)?;
                     return Ok((None, v));
                 }
@@ -6981,9 +7020,7 @@ impl<'a> Lowering<'a> {
                         }
                     };
                 }
-                let shape = self
-                    .aggregate_shape(&kind, dest_ty, operands.len())
-                    .map_err(|msg| LowerError::Unsupported(format!("bb{mir_bb}: {msg}")))?;
+                let shape = self.aggregate_shape(&kind, dest_ty, operands.len())?;
                 match shape {
                     AggregateShape::Discriminant(tag) => {
                         let res = self
@@ -7005,7 +7042,7 @@ impl<'a> Lowering<'a> {
                         Ok((Some(OpKind::ConstNone), res))
                     }
                     AggregateShape::NicheNull => {
-                        let nullc = self.push_niche_null_ptr(mir_bb, dest_ty, dest_local);
+                        let nullc = self.push_niche_null_ptr(mir_bb, dest_ty, dest_local)?;
                         Ok((None, nullc))
                     }
                     AggregateShape::Operand { index, transparent } => {
@@ -7063,10 +7100,10 @@ impl<'a> Lowering<'a> {
                         // Owner → window is only for a window field
                         // (`FmtArg::Bytes.__pos_0: &[u8]`). A `(&String,)`
                         // format interpolant stays the rust-heap header.
-                        let operand_is_cell_addr: Vec<bool> = operands
-                            .iter()
-                            .map(|op| self.operand_is_cell_address_repr(op))
-                            .collect();
+                        let mut operand_is_cell_addr = Vec::with_capacity(operands.len());
+                        for op in &operands {
+                            operand_is_cell_addr.push(self.operand_is_cell_address_repr(op)?);
+                        }
                         let mut arg_vars: Vec<Variable> = Vec::with_capacity(operands.len());
                         let mut pair_lens: Vec<Option<Variable>> =
                             Vec::with_capacity(operands.len());
@@ -7488,8 +7525,8 @@ impl<'a> Lowering<'a> {
                     if let PlaceKind::Projection(f_base, ProjectionElem::Tagged(v)) = &place.kind
                         && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                         && let Some((f_owner_root, f_name, f_ty, f_owner_id, f_host_index)) =
-                            self.resolve_adt_field(&f_base.ty, field_payload)
-                        && self.inline_fieldless_enum_field_tag0(&f_ty)
+                            self.resolve_adt_field(&f_base.ty, field_payload)?
+                        && self.inline_fieldless_enum_field_tag0(&f_ty)?
                     {
                         Some((f_owner_root, f_name, f_owner_id, f_host_index))
                     } else {
@@ -7534,9 +7571,9 @@ impl<'a> Lowering<'a> {
                         && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                         && crate::front::result_exc::tyref_option_payload(&place.ty, self.llbc)
                             .is_some_and(|payload| tyref_is_cow_str(&payload, self.llbc))
-                        && self.raw_enum_host_tag(&place.ty).is_some()
+                        && self.raw_enum_host_tag(&place.ty)?.is_some()
                         && let Some((f_owner_root, f_name, _f_ty, f_owner_id, f_host_index)) =
-                            self.resolve_adt_field(&f_base.ty, field_payload)
+                            self.resolve_adt_field(&f_base.ty, field_payload)?
                     {
                         let owner_gc = container_declared_gc(
                             &f_base.ty,
@@ -7586,7 +7623,7 @@ impl<'a> Lowering<'a> {
                 let cow_addr_field =
                     if crate::front::result_exc::tyref_option_payload(&place.ty, self.llbc)
                         .is_some_and(|payload| tyref_is_cow_str(&payload, self.llbc))
-                        && self.raw_enum_host_tag(&place.ty).is_some()
+                        && self.raw_enum_host_tag(&place.ty)?.is_some()
                         && let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) =
                             &place.kind
                         && name == "Deref"
@@ -7735,7 +7772,7 @@ impl<'a> Lowering<'a> {
                         self.niche_disc_vars.insert(res.id());
                         return Ok((None, res));
                     }
-                    let nullc = self.push_niche_null_ptr(mir_bb, &option_ty, option_local);
+                    let nullc = self.push_niche_null_ptr(mir_bb, &option_ty, option_local)?;
                     // Preserve PyPy's identity test: first compute
                     // `base is None`, then negate that bool for the Rust
                     // discriminant (`Some` = 1). `ne` would dispatch to value
@@ -7862,7 +7899,7 @@ impl<'a> Lowering<'a> {
                 }
                 let disc_owner_gc = self.container_owner_declared_gc(&place, true);
                 if self.place_is_raw_pointer_discriminant(&place)
-                    && let Some(reason) = self.raw_enum_layout_unknown(&place.ty)
+                    && let Some(reason) = self.raw_enum_layout_unknown(&place.ty)?
                 {
                     return Err(LowerError::Unsupported(format!(
                         "bb{mir_bb}: raw Discriminant of a host enum with unknown instantiated layout: {reason}"
@@ -8045,7 +8082,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         place: &Place,
     ) -> Result<Option<Variable>, LowerError> {
-        let Some(tag) = self.raw_enum_host_tag(&place.ty) else {
+        let Some(tag) = self.raw_enum_host_tag(&place.ty)? else {
             return Ok(None);
         };
         let raw = match &place.kind {
@@ -8068,7 +8105,7 @@ impl<'a> Lowering<'a> {
             PlaceKind::Projection(inner, ProjectionElem::Tagged(v))
                 if let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                     && let Some(field_off) =
-                        self.struct_field_offset_from_payload(&inner.ty, field_payload)
+                        self.struct_field_offset_from_payload(&inner.ty, field_payload)?
                     && let Some(addr) = self.raw_deref_address(mir_bb, inner)? =>
             {
                 let Some(total) = field_off.checked_add(tag.offset) else {
@@ -8116,7 +8153,7 @@ impl<'a> Lowering<'a> {
                 // the host bytes behind a raw address. A value here is the
                 // explicit shell, whose `__discriminant` is the variant
                 // index unless Charon recorded the layout.
-                if self.charon_enum_host_tag(&place.ty).is_none() {
+                if self.charon_enum_host_tag(&place.ty)?.is_none() {
                     return Ok(None);
                 }
                 // GC-ref or `&Enum`: the host tag sits on that object at
@@ -8141,9 +8178,9 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn raw_enum_host_tag(
         &self,
         ty: &TyRef,
-    ) -> Option<majit_charon_reader::ullbc::TagLayout> {
-        if let Some(tag) = self.charon_enum_host_tag(ty) {
-            return Some(tag);
+    ) -> Result<Option<majit_charon_reader::ullbc::TagLayout>, LowerError> {
+        if let Some(tag) = self.charon_enum_host_tag(ty)? {
+            return Ok(Some(tag));
         }
         match super::host_tag::instantiated_enum_host_tag(self.llbc, ty) {
             Ok(Some(tag))
@@ -8152,22 +8189,40 @@ impl<'a> Lowering<'a> {
                     majit_charon_reader::ullbc::TagEncoding::Niche { .. }
                 ) =>
             {
-                self.loadable_host_tag(tag)
+                Ok(self.loadable_host_tag(tag))
             }
-            _ => None,
+            Ok(_) => Ok(None),
+            Err(super::host_tag::HostLayoutError::AbsentOnTarget(name)) => {
+                Err(LowerError::AbsentOnTarget(name))
+            }
+            Err(super::host_tag::HostLayoutError::Other(_)) => Ok(None),
         }
     }
 
-    fn charon_enum_host_tag(&self, ty: &TyRef) -> Option<majit_charon_reader::ullbc::TagLayout> {
-        let body = self.tyref_adt_body(ty)?;
-        let def_id = inline_adt_def_id(body)?;
-        let td = self.llbc.type_by_id(def_id)?;
+    fn charon_enum_host_tag(
+        &self,
+        ty: &TyRef,
+    ) -> Result<Option<majit_charon_reader::ullbc::TagLayout>, LowerError> {
+        let Some(body) = self.tyref_adt_body(ty) else {
+            return Ok(None);
+        };
+        let Some(def_id) = inline_adt_def_id(body) else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(def_id) else {
+            return Ok(None);
+        };
         if !matches!(&td.kind, TypeDeclKind::Enum(_)) {
-            return None;
+            return Ok(None);
         }
         let target = std::env::var("TARGET").unwrap_or_default();
-        let tag = td.layout_for_target(self.llbc, &target)?.tag()?;
-        self.loadable_host_tag(tag)
+        let Some(layout) = td.layout_for_target(self.llbc, &target)? else {
+            return Ok(None);
+        };
+        let Some(tag) = layout.tag() else {
+            return Ok(None);
+        };
+        Ok(self.loadable_host_tag(tag))
     }
 
     fn loadable_host_tag(
@@ -8185,29 +8240,38 @@ impl<'a> Lowering<'a> {
     /// `Some` when `ty` is a host enum whose instantiated tag cannot be
     /// determined: a raw Discriminant must not fall through to a
     /// `__discriminant` FieldRead of word 0.
-    fn raw_enum_layout_unknown(&self, ty: &TyRef) -> Option<String> {
-        let body = self.tyref_adt_body(ty)?;
-        let def_id = inline_adt_def_id(body)?;
-        let td = self.llbc.type_by_id(def_id)?;
+    fn raw_enum_layout_unknown(&self, ty: &TyRef) -> Result<Option<String>, LowerError> {
+        let Some(body) = self.tyref_adt_body(ty) else {
+            return Ok(None);
+        };
+        let Some(def_id) = inline_adt_def_id(body) else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(def_id) else {
+            return Ok(None);
+        };
         if !matches!(&td.kind, TypeDeclKind::Enum(_)) {
-            return None;
+            return Ok(None);
         }
-        if self.charon_enum_host_tag(ty).is_some() {
-            return None;
+        if self.charon_enum_host_tag(ty)?.is_some() {
+            return Ok(None);
         }
         match super::host_tag::instantiated_enum_host_tag(self.llbc, ty) {
             Ok(Some(tag)) => {
                 if self.loadable_host_tag(tag).is_none() {
-                    Some(format!(
+                    Ok(Some(format!(
                         "{} host tag width is not an int-bank load",
                         td.item_meta.name_path()
-                    ))
+                    )))
                 } else {
-                    None
+                    Ok(None)
                 }
             }
-            Ok(None) => None,
-            Err(reason) => Some(reason),
+            Ok(None) => Ok(None),
+            Err(super::host_tag::HostLayoutError::AbsentOnTarget(name)) => {
+                Err(LowerError::AbsentOnTarget(name))
+            }
+            Err(super::host_tag::HostLayoutError::Other(reason)) => Ok(Some(reason)),
         }
     }
 
@@ -9876,12 +9940,17 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn resolved_trait_const_op(
         &self,
         value: &serde_json::Value,
-    ) -> Option<OpKind> {
-        let global_id = self.resolved_trait_const_global_id(value)?;
-        let op = self
-            .const_eval_global(global_id)
-            .or_else(|| self.fold_size_const_global(global_id))
-            .or_else(|| self.fold_transparent_int_const_global(global_id))?;
+    ) -> Result<Option<OpKind>, LowerError> {
+        let Some(global_id) = self.resolved_trait_const_global_id(value) else {
+            return Ok(None);
+        };
+        let op = match self.const_eval_global(global_id) {
+            Some(op) => Some(op),
+            None => self.fold_size_const_global(global_id)?,
+        };
+        let Some(op) = op.or_else(|| self.fold_transparent_int_const_global(global_id)) else {
+            return Ok(None);
+        };
         match op {
             OpKind::ConstInt(_)
             | OpKind::ConstFnAddr { .. }
@@ -9891,8 +9960,8 @@ impl<'a> Lowering<'a> {
             | OpKind::ConstUInt128(_)
             | OpKind::ConstBool(_)
             | OpKind::ConstFloat(_)
-            | OpKind::ConstSingleFloat(_) => Some(op),
-            _ => None,
+            | OpKind::ConstSingleFloat(_) => Ok(Some(op)),
+            _ => Ok(None),
         }
     }
 
@@ -9920,7 +9989,7 @@ impl<'a> Lowering<'a> {
         // `history.getkind` of the folded word matches the parameter;
         // a string sentinel would be `Ref` and `CallControl.getcalldescr`
         // would reject the call.
-        if let Some(op) = self.resolved_trait_const_op(value) {
+        if let Some(op) = self.resolved_trait_const_op(value)? {
             let var = self
                 .graph
                 .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -10447,21 +10516,21 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn raw_primitive_reborrow_inner(
         &self,
         place: &Place,
-    ) -> Option<Place> {
+    ) -> Result<Option<Place>, LowerError> {
         let inner = match self.raw_primitive_deref_inner(place) {
             Some(inner) => inner,
             // `&*r` of a `&bool` / `&mut bool` / GCREF cell reference: `r` is
             // the cell address (`CArrayPtr(T)`), so its deref is a raw load too.
             None => {
                 let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
-                    return None;
+                    return Ok(None);
                 };
                 if name != "Deref"
                     || tyref_cell_pointer_lltype(&inner.ty, self.llbc).is_none()
                     || function_local_primitive_cell_descr(&place.ty, self.llbc, self.gc_struct_ids)
                         .is_none()
                 {
-                    return None;
+                    return Ok(None);
                 }
                 clone_place(inner)
             }
@@ -10471,17 +10540,17 @@ impl<'a> Lowering<'a> {
         // typed cell pointer would skip `atomic_ref_place` and the
         // inner env would not see the forwarded address.
         if self
-            .closure_env_cell_address_field_pointee(&inner)
+            .closure_env_cell_address_field_pointee(&inner)?
             .is_some()
         {
-            return None;
+            return Ok(None);
         }
         if let PlaceKind::Local(local) = inner.kind
             && self.atomic_ref_place.contains_key(&(local as usize))
         {
-            return None;
+            return Ok(None);
         }
-        Some(inner)
+        Ok(Some(inner))
     }
 
     /// Inner of `q = &*p` when `p`'s current binding is a raw scalar
@@ -10491,24 +10560,24 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn current_raw_address_reborrow_inner(
         &self,
         place: &Place,
-    ) -> Option<Place> {
-        if let Some(inner) = self.raw_primitive_reborrow_inner(place) {
+    ) -> Result<Option<Place>, LowerError> {
+        if let Some(inner) = self.raw_primitive_reborrow_inner(place)? {
             if let PlaceKind::Local(local) = inner.kind
                 && raw_ptr_typed_items_element(&inner.ty, self.llbc, self.struct_fields).is_some()
                 && base_traces_to_typed_items_block_accessor(self.body, local as usize, self.llbc)
             {
-                return None;
+                return Ok(None);
             }
-            return Some(inner);
+            return Ok(Some(inner));
         }
         let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
-            return None;
+            return Ok(None);
         };
         if name != "Deref" {
-            return None;
+            return Ok(None);
         }
         let PlaceKind::Local(local) = inner.kind else {
-            return None;
+            return Ok(None);
         };
         let local = local as usize;
         if !self.is_scalar_address_local(local)
@@ -10516,9 +10585,9 @@ impl<'a> Lowering<'a> {
             || function_local_primitive_cell_descr(&place.ty, self.llbc, self.gc_struct_ids)
                 .is_none()
         {
-            return None;
+            return Ok(None);
         }
-        Some(clone_place(inner))
+        Ok(Some(clone_place(inner)))
     }
 
     /// Address word of a ScalarAddress local, else `resolve_place`.
@@ -10561,22 +10630,32 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn inline_substruct_field_offset(
         &self,
         place: &Place,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>, LowerError> {
         let PlaceKind::Projection(inner, ProjectionElem::Tagged(elem)) = &place.kind else {
-            return None;
+            return Ok(None);
         };
         let PlaceKind::Projection(_, ProjectionElem::Atom(deref)) = &inner.kind else {
-            return None;
+            return Ok(None);
         };
         if deref != "Deref" {
-            return None;
+            return Ok(None);
         }
-        let payload = elem.as_object()?.get("Field")?;
-        let owner_node = strip_ty_wrappers(tyref_node(&inner.ty, self.llbc)?, self.llbc)?;
-        let owner_id = adt_node_def_id(owner_node)?;
-        let owner = self.llbc.type_by_id(owner_id)?;
+        let Some(payload) = elem.as_object().and_then(|m| m.get("Field")) else {
+            return Ok(None);
+        };
+        let Some(owner_node) =
+            tyref_node(&inner.ty, self.llbc).and_then(|node| strip_ty_wrappers(node, self.llbc))
+        else {
+            return Ok(None);
+        };
+        let Some(owner_id) = adt_node_def_id(owner_node) else {
+            return Ok(None);
+        };
+        let Some(owner) = self.llbc.type_by_id(owner_id) else {
+            return Ok(None);
+        };
         if !matches!(owner.kind, TypeDeclKind::Struct(_)) {
-            return None;
+            return Ok(None);
         }
         // A classdef-less `repr(C)` pointee is `rewrite_op_getsubstruct`
         // (`int_add(p, offsetof)`). Index pair `[null, i]`
@@ -10588,7 +10667,9 @@ impl<'a> Lowering<'a> {
         let classdef_less =
             adt_node_class_root_identity(owner_node, self.llbc, self.tombstoned_leaves).is_none();
         if classdef_less {
-            let field_idx = field_projection_index(payload)?;
+            let Some(field_idx) = field_projection_index(payload) else {
+                return Ok(None);
+            };
             let subst = adt_node_type_subst(owner_node, self.llbc);
             let subst = subst_bind_projected_field(
                 self.llbc,
@@ -10597,7 +10678,9 @@ impl<'a> Lowering<'a> {
                 field_idx,
                 &tyref_json(&place.ty),
             );
-            repr_c_struct_field_offset(self.llbc, owner, &subst, field_idx)
+            Ok(repr_c_struct_field_offset(
+                self.llbc, owner, &subst, field_idx,
+            ))
         } else {
             self.inline_substruct_named_adt_offset(place, payload)
         }
@@ -10611,10 +10694,12 @@ impl<'a> Lowering<'a> {
         &self,
         place: &Place,
         payload: &serde_json::Value,
-    ) -> Option<u64> {
-        let payload = payload.as_array()?;
+    ) -> Result<Option<u64>, LowerError> {
+        let Some(payload) = payload.as_array() else {
+            return Ok(None);
+        };
         let [container, field_idx] = payload.as_slice() else {
-            return None;
+            return Ok(None);
         };
         let owner = if container.is_null() {
             // An index pair on a class keeps the `FieldRead` alias for a
@@ -10622,35 +10707,58 @@ impl<'a> Lowering<'a> {
             // fields to alias and is not a word, so its borrow can only be
             // the address.
             if !self.field_type_decl_is_opaque(&place.ty) {
-                return None;
+                return Ok(None);
             }
             let PlaceKind::Projection(inner, _) = &place.kind else {
-                return None;
+                return Ok(None);
             };
-            let owner_node = strip_ty_wrappers(tyref_node(&inner.ty, self.llbc)?, self.llbc)?;
-            self.llbc.type_by_id(adt_node_def_id(owner_node)?)?
+            let Some(owner) = tyref_node(&inner.ty, self.llbc)
+                .and_then(|node| strip_ty_wrappers(node, self.llbc))
+                .and_then(adt_node_def_id)
+                .and_then(|id| self.llbc.type_by_id(id))
+            else {
+                return Ok(None);
+            };
+            owner
         } else {
-            let adt = container.as_object()?.get("Adt")?.as_array()?;
-            if adt.get(1).is_some_and(|variant| !variant.is_null()) {
-                return None;
-            }
-            let head = adt.first()?;
-            let owner_id = match head.as_u64() {
-                Some(id) => id,
-                None => type_decl_ref_adt_id(head.as_object()?)?,
+            let Some(adt) = container
+                .as_object()
+                .and_then(|obj| obj.get("Adt"))
+                .and_then(serde_json::Value::as_array)
+            else {
+                return Ok(None);
             };
-            self.llbc.type_by_id(owner_id)?
+            if adt.get(1).is_some_and(|variant| !variant.is_null()) {
+                return Ok(None);
+            }
+            let Some(head) = adt.first() else {
+                return Ok(None);
+            };
+            let owner_id = match head.as_u64() {
+                Some(id) => Some(id),
+                None => head.as_object().and_then(type_decl_ref_adt_id),
+            };
+            let Some(owner) = owner_id.and_then(|id| self.llbc.type_by_id(id)) else {
+                return Ok(None);
+            };
+            owner
         };
         if !matches!(owner.kind, TypeDeclKind::Struct(_)) {
-            return None;
+            return Ok(None);
         }
         if !self.inline_substruct_field_is_address(&place.ty) {
-            return None;
+            return Ok(None);
         }
         let target = std::env::var("TARGET").unwrap_or_default();
-        let layout = owner.layout_for_target(self.llbc, &target)?;
-        let field_idx = field_idx.as_u64()? as usize;
-        let offset = layout.struct_field_offset(field_idx)?;
+        let Some(layout) = owner.layout_for_target(self.llbc, &target)? else {
+            return Ok(None);
+        };
+        let Some(field_idx) = field_idx.as_u64() else {
+            return Ok(None);
+        };
+        let Some(offset) = layout.struct_field_offset(field_idx as usize) else {
+            return Ok(None);
+        };
         // An Opaque declaration does not say whether the field is an
         // aggregate or one scalar word: a dependency's fieldless enum
         // reaches another crate as Opaque too. Its size does: a field wider
@@ -10659,26 +10767,32 @@ impl<'a> Lowering<'a> {
         // bound (it includes the padding up to the next field).
         if let Some(decl) = self.opaque_field_type_decl(&place.ty) {
             let size = match decl
-                .layout_for_target(self.llbc, &target)
+                .layout_for_target(self.llbc, &target)?
                 .and_then(|own| own.size)
             {
                 Some(size) => size,
-                None => layout
-                    .variant_layouts
-                    .first()?
-                    .field_offsets
-                    .iter()
-                    .copied()
-                    .filter(|&other| other > offset)
-                    .min()
-                    .or(layout.size)?
-                    .saturating_sub(offset),
+                None => {
+                    let Some(first) = layout.variant_layouts.first() else {
+                        return Ok(None);
+                    };
+                    let Some(end) = first
+                        .field_offsets
+                        .iter()
+                        .copied()
+                        .filter(|&other| other > offset)
+                        .min()
+                        .or(layout.size)
+                    else {
+                        return Ok(None);
+                    };
+                    end.saturating_sub(offset)
+                }
             };
             if size <= crate::layout::target_word_size() as u64 {
-                return None;
+                return Ok(None);
             }
         }
-        Some(offset)
+        Ok(Some(offset))
     }
 
     /// The field's type declaration, when it is `TypeDeclKind::Opaque`.
@@ -10893,7 +11007,7 @@ impl<'a> Lowering<'a> {
             &serde_json::Value::Null,
             &container_field,
             &container_path,
-        );
+        )?;
         Ok(Some(copied))
     }
 
@@ -11007,31 +11121,38 @@ impl<'a> Lowering<'a> {
     /// `Field*` then `Deref` of one local. Field names are outermost
     /// first (`InteriorPtr.offsets`). The pointer type is the deref
     /// local's type (`*mut ITEM` / `&mut SUB`).
-    fn container_deref_fields(&self, place: &Place) -> Option<(usize, TyRef, Vec<String>)> {
+    fn container_deref_fields(
+        &self,
+        place: &Place,
+    ) -> Result<Option<(usize, TyRef, Vec<String>)>, LowerError> {
         let mut names_outside_in = Vec::new();
         let mut owned = clone_place(place);
         loop {
             let PlaceKind::Projection(pre, elem) = owned.kind else {
-                return None;
+                return Ok(None);
             };
             if let Some(payload) = elem.field_payload() {
-                let name = self
-                    .resolve_adt_field(&pre.ty, payload)
-                    .map(|(_, name, _, _, _)| name)
-                    .unwrap_or_else(|| field_label_from_payload(payload));
+                let name = match self.resolve_adt_field(&pre.ty, payload)? {
+                    Some((_, name, _, _, _)) => name,
+                    None => field_label_from_payload(payload),
+                };
                 names_outside_in.push(name);
                 owned = *pre;
                 continue;
             }
             let is_deref = matches!(elem, ProjectionElem::Atom(ref atom) if atom == "Deref");
             if !is_deref {
-                return None;
+                return Ok(None);
             }
             let PlaceKind::Local(local) = pre.kind else {
-                return None;
+                return Ok(None);
             };
             names_outside_in.reverse();
-            return Some((local as usize, clone_tyref(&pre.ty), names_outside_in));
+            return Ok(Some((
+                local as usize,
+                clone_tyref(&pre.ty),
+                names_outside_in,
+            )));
         }
     }
 
@@ -11049,7 +11170,7 @@ impl<'a> Lowering<'a> {
         slot: &Place,
         leaf: &str,
     ) -> Result<Option<(Vec<String>, ItemInteriorWords)>, LowerError> {
-        let Some((local, ptr_ty, extra)) = self.container_deref_fields(slot) else {
+        let Some((local, ptr_ty, extra)) = self.container_deref_fields(slot)? else {
             return Ok(None);
         };
         let Some(var) = self.bound_local_var(local) else {
@@ -11102,10 +11223,10 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         };
         let local = local as usize;
-        let field_name = self
-            .resolve_adt_field(&inner.ty, payload)
-            .map(|(_, name, _, _, _)| name)
-            .unwrap_or_else(|| field_label_from_payload(payload));
+        let field_name = match self.resolve_adt_field(&inner.ty, payload)? {
+            Some((_, name, _, _, _)) => name,
+            None => field_label_from_payload(payload),
+        };
         // Nested `&mut (*sub).inner` extends the borrow already bound
         // to this local. The captured word is not re-resolved.
         if let Some(var) = self.bound_local_var(local)
@@ -11166,7 +11287,7 @@ impl<'a> Lowering<'a> {
         if self.interior_alias_field_place(place) {
             return Ok(None);
         }
-        let Some(offset) = self.inline_substruct_field_offset(place) else {
+        let Some(offset) = self.inline_substruct_field_offset(place)? else {
             return Ok(None);
         };
         let PlaceKind::Projection(inner, _) = &place.kind else {
@@ -11291,27 +11412,31 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn scalar_gc_field_interior_parts<'p>(
         &self,
         place: &'p Place,
-    ) -> Option<(&'p Place, &'p serde_json::Value)> {
+    ) -> Result<Option<(&'p Place, &'p serde_json::Value)>, LowerError> {
         let PlaceKind::Projection(inner, ProjectionElem::Tagged(elem)) = &place.kind else {
-            return None;
+            return Ok(None);
         };
-        let field_payload = elem.as_object()?.get("Field")?;
-        let (variant_idx, _) = indexed_field_parts(field_payload)?;
+        let Some(field_payload) = elem.as_object().and_then(|m| m.get("Field")) else {
+            return Ok(None);
+        };
+        let Some((variant_idx, _)) = indexed_field_parts(field_payload) else {
+            return Ok(None);
+        };
         if variant_idx.is_some() {
-            return None;
+            return Ok(None);
         }
         // Field-only parent is a GC object reference (`&mut Obj.field`,
         // `InteriorPtrRepr` `numitemoffsets == 0`). A RawPtr parent is an
         // array-item interior (`(*p.add(i)).y`) and stays on
         // `getinteriorfield`.
         let PlaceKind::Projection(ptr_place, ProjectionElem::Atom(label)) = &inner.kind else {
-            return None;
+            return Ok(None);
         };
         if label != "Deref" {
-            return None;
+            return Ok(None);
         }
         if tyref_peel_one_ref_node(&ptr_place.ty, self.llbc).is_none() {
-            return None;
+            return Ok(None);
         }
         // `e = &*ptr.add(i)` reborrows the item as `&Entry`. `e.field` is
         // still array-item `InteriorPtrRepr` (`numitemoffsets != 0` /
@@ -11321,16 +11446,16 @@ impl<'a> Lowering<'a> {
         if let PlaceKind::Local(local) = ptr_place.kind {
             let local = local as usize;
             if self.interior_field_alias.contains_key(&local) {
-                return None;
+                return Ok(None);
             }
             if self.index_only_interior_word(local).is_some() {
-                return None;
+                return Ok(None);
             }
         }
         let gc_ref_field = tyref_peel_one_raw_ptr_node(&place.ty, self.llbc).is_some()
             && self.registered_gc_ptr_field_root(&place.ty).is_some();
         if !tyref_is_primitive_scalar(&place.ty, self.llbc) && !gc_ref_field {
-            return None;
+            return Ok(None);
         }
         if tyref_transparent_inner_value_type(
             &inner.ty,
@@ -11342,7 +11467,7 @@ impl<'a> Lowering<'a> {
         )
         .is_some()
         {
-            return None;
+            return Ok(None);
         }
         if container_declared_gc(
             &inner.ty,
@@ -11355,9 +11480,11 @@ impl<'a> Lowering<'a> {
             // Opaque owners have no Struct/Enum field list
             // (`declared_adt_struct_id`); the shared getattr still
             // emits their layout word (`opaque_scalar_field`).
-            self.opaque_scalar_field(&inner.ty, &place.ty, field_payload)?;
+            let Some(_) = self.opaque_scalar_field(&inner.ty, &place.ty, field_payload)? else {
+                return Ok(None);
+            };
         }
-        Some((inner.as_ref(), field_payload))
+        Ok(Some((inner.as_ref(), field_payload)))
     }
 
     /// Field-only interior identity: the Repr's Field place, its inner
@@ -11369,19 +11496,26 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn field_interior_access(
         &self,
         local: usize,
-    ) -> Option<(Place, Place, serde_json::Value, TyRef)> {
-        let recorded = clone_place(self.field_interior_place(local)?);
-        let dest_ty = self.mir_local_ty(local)?;
+    ) -> Result<Option<(Place, Place, serde_json::Value, TyRef)>, LowerError> {
+        let Some(recorded) = self.field_interior_place(local) else {
+            return Ok(None);
+        };
+        let recorded = clone_place(recorded);
+        let Some(dest_ty) = self.mir_local_ty(local) else {
+            return Ok(None);
+        };
         if tyref_peel_one_ref_node(&dest_ty, self.llbc).is_none()
             && tyref_peel_one_raw_ptr_node(&dest_ty, self.llbc).is_none()
         {
-            return None;
+            return Ok(None);
         }
-        let (inner, field_payload) = self.scalar_gc_field_interior_parts(&recorded)?;
+        let Some((inner, field_payload)) = self.scalar_gc_field_interior_parts(&recorded)? else {
+            return Ok(None);
+        };
         let inner = clone_place(inner);
         let field_payload = field_payload.clone();
         let place_ty = clone_tyref(&recorded.ty);
-        Some((recorded, inner, field_payload, place_ty))
+        Ok(Some((recorded, inner, field_payload, place_ty)))
     }
 
     /// Parent class root of a field-0 inlined parent read of a GC class
@@ -11407,28 +11541,28 @@ impl<'a> Lowering<'a> {
         owner_id: Option<&majit_ir::descr::StructId>,
         owner_root: &str,
         container: &Place,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, LowerError> {
         if container_is_enum || owner_is_closure_env {
-            return None;
+            return Ok(None);
         }
         if !(container.is_deref_projection()
             || self
-                .gc_instance_first_struct_parent_root_of_place(container)
+                .gc_instance_first_struct_parent_root_of_place(container)?
                 .is_some())
         {
-            return None;
+            return Ok(None);
         }
         if host_index != Some((0, 0)) {
-            return None;
+            return Ok(None);
         }
         let owner_gc = match owner_id {
             Some(id) => struct_id_is_declared_gc(self.gc_struct_ids, *id, owner_root),
             None => spelling_path_is_declared_gc(self.gc_struct_ids, owner_root),
         };
         if !owner_gc {
-            return None;
+            return Ok(None);
         }
-        let parent_td = tyref_by_value_struct_decl(
+        let Some(parent_td) = tyref_by_value_struct_decl(
             field_ty,
             self.llbc,
             self.tombstoned_leaves,
@@ -11445,27 +11579,40 @@ impl<'a> Lowering<'a> {
                 &self.raw_alloc_flavor_structs,
                 self.struct_fields,
             )
-        })?;
+        }) else {
+            return Ok(None);
+        };
         if type_decl_is_by_value_integer_newtype(parent_td, self.llbc) {
-            return None;
+            return Ok(None);
         }
-        let parent_root = tyref_class_root_with(place_ty, self.llbc, self.tombstoned_leaves)
-            .or_else(|| tyref_class_root_with(field_ty, self.llbc, self.tombstoned_leaves))?;
+        let Some(parent_root) = tyref_class_root_with(place_ty, self.llbc, self.tombstoned_leaves)
+            .or_else(|| tyref_class_root_with(field_ty, self.llbc, self.tombstoned_leaves))
+        else {
+            return Ok(None);
+        };
         let parent_id = struct_id_for_type_decl(parent_td);
         if !struct_id_is_declared_gc(self.gc_struct_ids, parent_id, &parent_root) {
-            return None;
+            return Ok(None);
         }
-        Some(parent_root)
+        Ok(Some(parent_root))
     }
 
     /// [`Self::gc_instance_first_struct_parent_root`] of a Field place.
-    fn gc_instance_first_struct_parent_root_of_place(&self, place: &Place) -> Option<String> {
+    fn gc_instance_first_struct_parent_root_of_place(
+        &self,
+        place: &Place,
+    ) -> Result<Option<String>, LowerError> {
         let PlaceKind::Projection(inner, elem) = &place.kind else {
-            return None;
+            return Ok(None);
         };
-        let payload = elem.field_payload()?;
-        let (owner_root, _, field_ty, owner_id, host_index) =
-            self.resolve_adt_field(&inner.ty, payload)?;
+        let Some(payload) = elem.field_payload() else {
+            return Ok(None);
+        };
+        let Some((owner_root, _, field_ty, owner_id, host_index)) =
+            self.resolve_adt_field(&inner.ty, payload)?
+        else {
+            return Ok(None);
+        };
         let field_ty = tyref_subst_bound_typevar(&field_ty, &inner.ty, self.llbc);
         let place_ty = tyref_subst_bound_typevar(&place.ty, &inner.ty, self.llbc);
         self.gc_instance_first_struct_parent_root(
@@ -11504,7 +11651,7 @@ impl<'a> Lowering<'a> {
         // is not that alias unpacks (`emit_unpacked_item_field_read`).
         if self.ty_scan_is_item(&inner.ty)
             && let Some((owner, name, field_ty, owner_id, host_index)) =
-                self.resolve_adt_field(&inner.ty, field_payload)
+                self.resolve_adt_field(&inner.ty, field_payload)?
         {
             let field_ty = tyref_subst_bound_typevar(&field_ty, &inner.ty, self.llbc);
             let place_ty = tyref_subst_bound_typevar(place_ty, &inner.ty, self.llbc);
@@ -11537,7 +11684,7 @@ impl<'a> Lowering<'a> {
                         field_payload,
                         &field,
                         &container_path,
-                    ));
+                    )?);
                 }
             } else if let Some(res) = self.try_emit_interior_field_read(
                 mir_bb,
@@ -11579,7 +11726,7 @@ impl<'a> Lowering<'a> {
         // prefix fields, and an ordinary struct with an
         // `_arrayfld` tail, keep those as `getattr`.
         if let Some(array_type_id) =
-            self.flexible_gcarray_header_array_type_id(&inner.ty, field_payload)
+            self.flexible_gcarray_header_array_type_id(&inner.ty, field_payload)?
         {
             let bb_id = self.emit_bb(mir_bb);
             let res = self
@@ -11598,10 +11745,10 @@ impl<'a> Lowering<'a> {
             return Ok(res);
         }
         let Some((owner_root, field_name, field_ty, owner_id, host_index)) =
-            self.resolve_adt_field(&inner.ty, field_payload)
+            self.resolve_adt_field(&inner.ty, field_payload)?
         else {
             if let Some((owner, name, ty, word)) =
-                self.opaque_scalar_field(&inner.ty, place_ty, field_payload)
+                self.opaque_scalar_field(&inner.ty, place_ty, field_payload)?
             {
                 let base_is_deref = inner.is_deref_projection();
                 let bb_id = self.emit_bb(mir_bb);
@@ -11744,7 +11891,7 @@ impl<'a> Lowering<'a> {
             owner_id.as_ref(),
             &owner_root,
             inner,
-        );
+        )?;
         let field_vt = tyref_to_value_type_with(
             &place_ty,
             self.llbc,
@@ -12157,7 +12304,7 @@ impl<'a> Lowering<'a> {
         // The word is not a settable field. Ordinary projection writes
         // and field-only interior stores share this rejection.
         if self
-            .flexible_gcarray_header_array_type_id(&inner.ty, field_payload)
+            .flexible_gcarray_header_array_type_id(&inner.ty, field_payload)?
             .is_some()
         {
             return Err(LowerError::Unsupported(format!(
@@ -12189,7 +12336,7 @@ impl<'a> Lowering<'a> {
                 self.llbc,
                 &self.raw_alloc_flavor_structs,
             );
-        let (mut field, ty) = match self.resolve_adt_field(&field_base_ty, field_payload) {
+        let (mut field, ty) = match self.resolve_adt_field(&field_base_ty, field_payload)? {
             Some((owner_root, field_name, field_ty, owner_id, host_index)) => {
                 // Rust type-checks every assignment against the
                 // projected place's substituted field type.  A
@@ -12367,7 +12514,7 @@ impl<'a> Lowering<'a> {
             }
             None => {
                 if let Some((owner, name, ty, word)) =
-                    self.opaque_scalar_field(&field_base_ty, dest_ty, field_payload)
+                    self.opaque_scalar_field(&field_base_ty, dest_ty, field_payload)?
                 {
                     (
                         FieldDescriptor::new(name, Some(owner))
@@ -12434,7 +12581,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         local: usize,
     ) -> Result<Option<Variable>, LowerError> {
-        let Some((_, inner, field_payload, place_ty)) = self.field_interior_access(local) else {
+        let Some((_, inner, field_payload, place_ty)) = self.field_interior_access(local)? else {
             return Ok(None);
         };
         let owner = self.defined_local(mir_bb, local)?;
@@ -12573,7 +12720,7 @@ impl<'a> Lowering<'a> {
         local: usize,
         value: LinkArg,
     ) -> Result<bool, LowerError> {
-        let Some((_, inner, field_payload, place_ty)) = self.field_interior_access(local) else {
+        let Some((_, inner, field_payload, place_ty)) = self.field_interior_access(local)? else {
             return Ok(false);
         };
         let owner = self.defined_local(mir_bb, local)?;
@@ -12632,17 +12779,15 @@ impl<'a> Lowering<'a> {
             });
             return Ok(true);
         }
-        let Some(repr) = self.field_interior_repr_from_place(&place) else {
+        let Some(repr) = self.field_interior_repr_from_place(&place)? else {
             return Ok(false);
         };
-        let (inner, field_payload) = self
-            .scalar_gc_field_interior_parts(&repr.place)
-            .ok_or_else(|| {
-                LowerError::Unsupported(format!(
-                    "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
+        let Some((inner, field_payload)) = self.scalar_gc_field_interior_parts(&repr.place)? else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
                  (`rptr.py` `InteriorPtrRepr.__init__`)"
-                ))
-            })?;
+            )));
+        };
         let owner_var = self.resolve_place(mir_bb, clone_place(inner))?;
         self.emit_resolved_adt_field_write(
             mir_bb,
@@ -13156,7 +13301,7 @@ impl<'a> Lowering<'a> {
                 let addr = self.item_addr_var(mir_bb, i as usize)?;
                 let value_ty = self.with_item_class_root(self.value_type_of(&place_ty), &place_ty);
                 let helper_ty = Self::pair_helper_item_ty(majit_ir::rvec::VecItemKind::Ref);
-                let null = self.push_niche_null_ptr(mir_bb, &place_ty, Some(i as usize));
+                let null = self.push_niche_null_ptr(mir_bb, &place_ty, Some(i as usize))?;
                 let null = self.retype_word(mir_bb, null, &value_ty, &helper_ty);
                 let item = self.emit_path_call(
                     mir_bb,
@@ -13294,7 +13439,7 @@ impl<'a> Lowering<'a> {
                 if let ProjectionElem::Tagged(v) = &elem
                     && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                     && let Some((owner_root, field_name, field_ty, owner_id, host_index)) =
-                        self.resolve_adt_field(&inner.ty, field_payload)
+                        self.resolve_adt_field(&inner.ty, field_payload)?
                 {
                     // Decl field / Charon Field `place.ty` stay the binder
                     // TypeVar (`Result<T,E>::Ok.0`). Substitute from the
@@ -13371,7 +13516,7 @@ impl<'a> Lowering<'a> {
                             field_payload,
                             &container_field,
                             &container_path,
-                        ));
+                        )?);
                     }
                     // InteriorPtr getattr is getinteriorfield
                     // (`InteriorPtrRepr.rtype_getattr`) before the
@@ -13706,7 +13851,7 @@ impl<'a> Lowering<'a> {
                         return Ok(self.emit_unit(self.emit_bb(mir_bb)));
                     }
                     if let Some((owner, flat_name, owner_id)) =
-                        self.flatten_list_storage_field(&inner, &elem)
+                        self.flatten_list_storage_field(&inner, &elem)?
                     {
                         let list_place = peel_nested_storage_place(clone_place(&inner));
                         let base = self.resolve_place(mir_bb, list_place)?;
@@ -14176,7 +14321,7 @@ impl<'a> Lowering<'a> {
                     // A `repr(transparent)` primitive wrapper is the inner
                     // word (`tyref_primitive_or_transparent_primitive_node`).
                     if !self.index_elem_alias.contains_key(&local)
-                        && self.place_is_cell_address_repr(inner.as_ref())
+                        && self.place_is_cell_address_repr(inner.as_ref())?
                         && let Some((item_ty, itemsize, is_item_signed)) =
                             function_local_primitive_cell_descr(
                                 &place_ty,
@@ -14461,7 +14606,7 @@ impl<'a> Lowering<'a> {
                         || tyref_cell_pointer_lltype(&inner.ty, self.llbc).is_some()
                         || scalar_address
                         || self
-                            .closure_env_cell_address_field_pointee(&inner)
+                            .closure_env_cell_address_field_pointee(&inner)?
                             .is_some())
                     && !matches!(inner.kind, PlaceKind::Local(local)
                         if self.atomic_ref_place.contains_key(&(local as usize))
@@ -14537,7 +14682,7 @@ impl<'a> Lowering<'a> {
                     .is_some()
                     && indexed_field_parts(field_payload)
                         .is_some_and(|(variant, idx)| variant.is_none() && idx == 0)
-                    && self.resolve_adt_field(&inner.ty, field_payload).is_none()
+                    && self.resolve_adt_field(&inner.ty, field_payload)?.is_none()
                 {
                     // Opaque registered scalar: no field list, so the
                     // `resolve_adt_field` peel above does not run. The
@@ -14549,7 +14694,7 @@ impl<'a> Lowering<'a> {
                 if let ProjectionElem::Tagged(v) = &elem
                     && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                     && self
-                        .opaque_scalar_field(&inner.ty, &place_ty, field_payload)
+                        .opaque_scalar_field(&inner.ty, &place_ty, field_payload)?
                         .is_some()
                 {
                     // `(*p).field` of an opaque dependency struct. The
@@ -14897,12 +15042,15 @@ impl<'a> Lowering<'a> {
                     });
                     return Ok(res);
                 }
-                let op = self
+                let mut op = self
                     .static_addr_op(&segments)
                     .or_else(|| self.static_int_value_op(&segments))
                     .or_else(|| known_array_layout_const(&segments))
-                    .or_else(|| self.const_eval_global(id))
-                    .or_else(|| self.fold_size_const_global(id))
+                    .or_else(|| self.const_eval_global(id));
+                if op.is_none() {
+                    op = self.fold_size_const_global(id)?;
+                }
+                let op = op
                     .or_else(|| self.fold_transparent_int_const_global(id))
                     .or_else(|| self.fold_named_const_int_array_global(id))
                     .or_else(|| self.fold_named_const_str_array_global(id))
@@ -15000,20 +15148,20 @@ impl<'a> Lowering<'a> {
         &self,
         rvalue: &Rvalue,
         dest_ty: &TyRef,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, LowerError> {
         match rvalue {
-            Rvalue::Aggregate(kind, _) if self.resolve_aggregate_adt(kind, None).is_none() => {
+            Rvalue::Aggregate(kind, _) if self.resolve_aggregate_adt(kind, None)?.is_none() => {
                 // Suffix from `dest_ty` (the positional aggregate's
                 // `place.ty`, element types present), matching the
                 // construction-side `build_rvalue` owner and the projection
                 // read; the `AggregateKind` head carries no element `types`.
-                Some(format!(
+                Ok(Some(format!(
                     "{}{}",
                     aggregate_ctor_name(kind),
                     tyref_positional_aggregate_suffix(dest_ty, self.llbc)
-                ))
+                )))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -15055,23 +15203,42 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn aggregate_fieldless_enum_discriminant(
         &self,
         kind: &serde_json::Value,
-    ) -> Option<i64> {
-        let adt = kind.as_object()?.get("Adt")?.as_array()?;
-        let head = adt.first()?;
+    ) -> Result<Option<i64>, LowerError> {
+        let Some(adt) = kind
+            .as_object()
+            .and_then(|obj| obj.get("Adt"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Ok(None);
+        };
+        let Some(head) = adt.first() else {
+            return Ok(None);
+        };
         let type_id = match head.as_u64() {
             Some(id) => id,
-            None => type_decl_ref_adt_id(head.as_object()?)?,
+            None => {
+                let Some(id) = head.as_object().and_then(type_decl_ref_adt_id) else {
+                    return Ok(None);
+                };
+                id
+            }
         };
-        let variant_idx = adt.get(1).and_then(serde_json::Value::as_u64)? as usize;
-        let td = self.llbc.type_by_id(type_id)?;
+        let Some(variant_idx) = adt.get(1).and_then(serde_json::Value::as_u64) else {
+            return Ok(None);
+        };
+        let variant_idx = variant_idx as usize;
+        let Some(td) = self.llbc.type_by_id(type_id) else {
+            return Ok(None);
+        };
         match &td.kind {
             TypeDeclKind::Enum(variants) if type_decl_is_fieldless_enum(td, self.llbc) => {
-                variants.get(variant_idx)?.discriminant_i64()
+                Ok(variants
+                    .get(variant_idx)
+                    .and_then(|variant| variant.discriminant_i64()))
             }
-            TypeDeclKind::Opaque => opaque_fieldless_enum_tags(self.llbc, td)?
-                .get(variant_idx)
-                .copied(),
-            _ => None,
+            TypeDeclKind::Opaque => Ok(opaque_fieldless_enum_tags(self.llbc, td)?
+                .and_then(|tags| tags.get(variant_idx).copied())),
+            _ => Ok(None),
         }
     }
 
@@ -15089,7 +15256,7 @@ impl<'a> Lowering<'a> {
         kind: &serde_json::Value,
         dest_ty: &TyRef,
         n_operands: usize,
-    ) -> Result<AggregateShape, String> {
+    ) -> Result<AggregateShape, LowerError> {
         // A fieldless (C-like) enum variant carries no payload, so
         // constructing it is just naming its discriminant integer
         // — the by-value representation of the whole enum (RPython
@@ -15100,7 +15267,7 @@ impl<'a> Lowering<'a> {
         // transparent ctor (a `Ref` result) here would disagree
         // with the int coloring `tyref_to_value_type` gives the
         // destination and re-introduce the classdef-less base.
-        if let Some(tag) = self.aggregate_fieldless_enum_discriminant(kind) {
+        if let Some(tag) = self.aggregate_fieldless_enum_discriminant(kind)? {
             return Ok(AggregateShape::Discriminant(tag));
         }
         // A one-word niche `Option` is represented by its payload
@@ -15150,7 +15317,9 @@ impl<'a> Lowering<'a> {
                     index: 0,
                     transparent: false,
                 }),
-                n => Err(format!("Option<fieldless-enum> aggregate has {n} operands")),
+                n => Err(LowerError::Unsupported(format!(
+                    "Option<fieldless-enum> aggregate has {n} operands"
+                ))),
             };
         }
         // `Option<NonZero<_>>`: `None` is the integer 0 and `Some` is the
@@ -15166,7 +15335,9 @@ impl<'a> Lowering<'a> {
                     index: 0,
                     transparent: false,
                 }),
-                n => Err(format!("Option<NonZero> aggregate has {n} operands")),
+                n => Err(LowerError::Unsupported(format!(
+                    "Option<NonZero> aggregate has {n} operands"
+                ))),
             };
         }
         // A `repr(transparent)` aggregate is its one sized field.
@@ -15231,7 +15402,9 @@ impl<'a> Lowering<'a> {
         {
             if let Some((index, _)) = tyref_transparent_nonzst_field(dest_ty, self.llbc) {
                 if index >= n_operands {
-                    return Err(format!("transparent aggregate missing field {index}"));
+                    return Err(LowerError::Unsupported(format!(
+                        "transparent aggregate missing field {index}"
+                    )));
                 }
                 return Ok(AggregateShape::Operand {
                     index,
@@ -15273,7 +15446,7 @@ impl<'a> Lowering<'a> {
         // `{"Adt": [type_id, variant_idx, ..]}`; struct variants
         // use `variant_idx = null`, enum variants index into the
         // `TypeDeclKind::Enum` variant list.
-        let resolved = self.resolve_aggregate_adt(kind, Some(dest_ty));
+        let resolved = self.resolve_aggregate_adt(kind, Some(dest_ty))?;
         let (owner_path, ctor_name, field_rows, owner_id, adt_is_struct, enum_variant_tag) =
             match resolved {
                 Some((owner_path, ctor_name, field_rows, owner_id, is_struct, tag)) => (
@@ -15534,18 +15707,28 @@ impl<'a> Lowering<'a> {
         &self,
         fd: &FunDecl,
         dest_ty: &TyRef,
-    ) -> Option<AggregateShape> {
+    ) -> Result<Option<AggregateShape>, LowerError> {
         if !fd.is_adt_constructor() {
-            return None;
+            return Ok(None);
         }
         let dest = self
             .tyref_peel_ref_to_pointee(dest_ty)
             .unwrap_or_else(|| dest_ty.clone());
-        let node = strip_ty_indirections(tyref_node(&dest, self.llbc)?, self.llbc)?;
-        let head = node.as_object()?.get("Adt")?.clone();
-        let td = self
-            .llbc
-            .type_by_id(type_decl_ref_adt_id(head.as_object()?)?)?;
+        let Some(node) =
+            tyref_node(&dest, self.llbc).and_then(|n| strip_ty_indirections(n, self.llbc))
+        else {
+            return Ok(None);
+        };
+        let Some(head) = node.as_object().and_then(|obj| obj.get("Adt")).cloned() else {
+            return Ok(None);
+        };
+        let Some(td) = head
+            .as_object()
+            .and_then(type_decl_ref_adt_id)
+            .and_then(|id| self.llbc.type_by_id(id))
+        else {
+            return Ok(None);
+        };
         // `rclass.py InstanceRepr.new_instance` / `setfield` use the
         // defining class's fields for initialization as well as projection.
         // Published fields retain that owner's identity across crates.
@@ -15553,31 +15736,43 @@ impl<'a> Lowering<'a> {
         // tuple-struct constructor `<Struct>`.
         let variant_idx = match &td.kind {
             TypeDeclKind::Enum(variants) => {
-                let leaf = fd.item_meta.name_path_str();
-                let leaf = leaf.rsplit("::").next()?;
-                Some(variants.iter().position(|v| v.name == leaf)?)
+                let Some(leaf) = fd.item_meta.name_path_str().rsplit("::").next() else {
+                    return Ok(None);
+                };
+                let Some(idx) = variants.iter().position(|v| v.name == leaf) else {
+                    return Ok(None);
+                };
+                Some(idx)
             }
             TypeDeclKind::Struct(_) => None,
-            _ => return None,
+            _ => return Ok(None),
         };
         let kind = serde_json::json!({ "Adt": [head, variant_idx, null] });
-        self.aggregate_shape(&kind, &dest, fd.signature.inputs.len())
-            .ok()
+        match self.aggregate_shape(&kind, &dest, fd.signature.inputs.len()) {
+            Ok(shape) => Ok(Some(shape)),
+            Err(LowerError::AbsentOnTarget(name)) => Err(LowerError::AbsentOnTarget(name)),
+            Err(_) => Ok(None),
+        }
     }
 
     pub(in crate::front::mir) fn resolve_aggregate_adt(
         &self,
         kind: &serde_json::Value,
         dest_ty: Option<&TyRef>,
-    ) -> Option<(
-        Vec<String>,
-        String,
-        Vec<(String, String, Option<TyRef>)>,
-        majit_ir::descr::StructId,
-        bool,
-        Option<i64>,
-    )> {
-        let adt = kind.as_object()?.get("Adt")?.as_array()?;
+    ) -> Result<
+        Option<(
+            Vec<String>,
+            String,
+            Vec<(String, String, Option<TyRef>)>,
+            majit_ir::descr::StructId,
+            bool,
+            Option<i64>,
+        )>,
+        LowerError,
+    > {
+        let Some(adt) = kind.as_object().and_then(|o| o.get("Adt")?.as_array()) else {
+            return Ok(None);
+        };
         // `AggregateKind::Adt` head: either a bare `type_id` u64 or a
         // full `TypeDeclRef` object `{"generics": …, "id": // <type_id> | "Tuple" | {"Builtin": …}}` (the object shape is
         // what Charon emits for generic-instantiated types such as
@@ -15587,13 +15782,22 @@ impl<'a> Lowering<'a> {
         // owner lost).  A `"Tuple"` / builtin atom `id` has no
         // user-defined class and falls through to `None` (the
         // Tuple/Array placeholder).
-        let head = adt.first()?;
+        let Some(head) = adt.first() else {
+            return Ok(None);
+        };
         let type_id = match head.as_u64() {
             Some(id) => id,
-            None => type_decl_ref_adt_id(head.as_object()?)?,
+            None => {
+                let Some(id) = head.as_object().and_then(type_decl_ref_adt_id) else {
+                    return Ok(None);
+                };
+                id
+            }
         };
         let variant_idx = adt.get(1).and_then(serde_json::Value::as_u64);
-        let td = self.llbc.type_by_id(type_id)?;
+        let Some(td) = self.llbc.type_by_id(type_id) else {
+            return Ok(None);
+        };
         let name_path = td.item_meta.name_path_str();
         let head_adt = head.as_object();
         let type_leaf = class_identity_spelling(&name_path, self.tombstoned_leaves);
@@ -15704,17 +15908,19 @@ impl<'a> Lowering<'a> {
                     .map(|suffix| majit_ir::descr::with_instantiation_suffix(&type_leaf, &suffix))
                     .unwrap_or(type_leaf);
 
-                Some((
+                Ok(Some((
                     owner_path,
                     type_leaf,
                     field_rows,
                     concrete_adt_struct_id(template, inst_adt, self.llbc, self.tombstoned_leaves),
                     true,
                     None,
-                ))
+                )))
             }
             (TypeDeclKind::Enum(variants), Some(idx)) => {
-                let v = variants.get(idx as usize)?;
+                let Some(v) = variants.get(idx as usize) else {
+                    return Ok(None);
+                };
                 // A reference-payload workspace enum instantiation
                 // constructs into its per-instantiation variant class
                 // (`Result<Tuple>::Ok`), the same spelling the receiver
@@ -15811,17 +16017,17 @@ impl<'a> Lowering<'a> {
                     self.gc_struct_ids,
                     &self.raw_alloc_flavor_structs,
                     &self.struct_layouts,
-                );
-                Some((
+                )?;
+                Ok(Some((
                     variant_owner,
                     v.name.clone(),
                     field_rows,
                     vsid,
                     false,
                     Some(idx as i64),
-                ))
+                )))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -15933,30 +16139,43 @@ impl<'a> Lowering<'a> {
         &self,
         base_ty: &TyRef,
         payload: &serde_json::Value,
-    ) -> Option<String> {
-        let (variant_idx, field_idx) = indexed_field_parts(payload)?;
+    ) -> Result<Option<String>, LowerError> {
+        let Some((variant_idx, field_idx)) = indexed_field_parts(payload) else {
+            return Ok(None);
+        };
         if variant_idx.is_some() {
-            return None;
+            return Ok(None);
         }
-        let offset = self.struct_field_offset_from_payload(base_ty, payload);
+        let offset = self.struct_field_offset_from_payload(base_ty, payload)?;
         let is_length_header = match offset {
             Some(0) => true,
             Some(_) => false,
             None => field_idx == 0,
         };
         if !is_length_header {
-            return None;
+            return Ok(None);
         }
-        let type_id = type_decl_ref_adt_id(self.flexible_gcarray_field_base_adt(base_ty)?)?;
-        let td = self.llbc.type_by_id(type_id)?;
+        let Some(type_id) = self
+            .flexible_gcarray_field_base_adt(base_ty)
+            .and_then(type_decl_ref_adt_id)
+        else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(type_id) else {
+            return Ok(None);
+        };
         if !self.type_decl_is_declared_gc(td) {
-            return None;
+            return Ok(None);
         }
-        let fields = type_decl_struct_fields(td, self.llbc)?;
+        let Some(fields) = type_decl_struct_fields(td, self.llbc) else {
+            return Ok(None);
+        };
         if fields.len() != 2 {
-            return None;
+            return Ok(None);
         }
-        let last = fields.last()?;
+        let Some(last) = fields.last() else {
+            return Ok(None);
+        };
         let last_spelling = tyref_to_field_layout_string(
             &last.ty,
             self.llbc,
@@ -15964,14 +16183,16 @@ impl<'a> Lowering<'a> {
             &self.raw_alloc_flavor_structs,
             self.struct_fields,
         );
-        let (item, 0) = shaped_array_parts(&last_spelling)? else {
-            return None;
+        let Some((item, 0)) = shaped_array_parts(&last_spelling) else {
+            return Ok(None);
         };
-        let header = fields.get(field_idx)?;
+        let Some(header) = fields.get(field_idx) else {
+            return Ok(None);
+        };
         if !tyref_is_integer_scalar(&header.ty, self.llbc) {
-            return None;
+            return Ok(None);
         }
-        Some(flexible_gcarray_array_type_id(item))
+        Ok(Some(flexible_gcarray_array_type_id(item)))
     }
 
     fn type_decl_is_declared_gc(&self, td: &TypeDecl) -> bool {
@@ -16063,23 +16284,34 @@ impl<'a> Lowering<'a> {
         &self,
         base_ty: &TyRef,
         payload: &serde_json::Value,
-    ) -> Option<(
-        String,
-        String,
-        TyRef,
-        Option<majit_ir::descr::StructId>,
-        Option<(u32, u32)>,
-    )> {
-        let (variant_idx, field_idx) = indexed_field_parts(payload)?;
+    ) -> Result<
+        Option<(
+            String,
+            String,
+            TyRef,
+            Option<majit_ir::descr::StructId>,
+            Option<(u32, u32)>,
+        )>,
+        LowerError,
+    > {
+        let Some((variant_idx, field_idx)) = indexed_field_parts(payload) else {
+            return Ok(None);
+        };
         let host_index = host_field_index(variant_idx, field_idx);
-        let head = self.field_base_adt(base_ty)?;
+        let Some(head) = self.field_base_adt(base_ty) else {
+            return Ok(None);
+        };
         // Same dest/head choice as `resolve_aggregate_adt`: the place type
         // still carries use-site generics when alias peel / a bare TypeDeclRef
         // dropped them (`ItemMeta::instantiation`, `getinstancerepr`).
         let dest_adt = tyref_adt_map(base_ty, self.llbc);
         let inst_adt = concrete_instantiation_adt(Some(head), dest_adt, self.llbc);
-        let type_id = type_decl_ref_adt_id(head)?;
-        let td = self.llbc.type_by_id(type_id)?;
+        let Some(type_id) = type_decl_ref_adt_id(head) else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(type_id) else {
+            return Ok(None);
+        };
         // The full `name_path()` is in hand here, so mint the owning
         // type's object-identity token from the crate-stripped qualified
         // path (`module::Type` / `module::Enum::Variant`) — the same key
@@ -16126,7 +16358,9 @@ impl<'a> Lowering<'a> {
             // `type Alias = Struct<…>` is transparent: `field_base_adt`
             // already peeled to the aliased ADT, so `owner_id` is the
             // instance STRUCT (`descr.py` `get_field_descr`).
-            let f = fields.get(field_idx)?;
+            let Some(f) = fields.get(field_idx) else {
+                return Ok(None);
+            };
             let name = f
                 .name
                 .clone()
@@ -16142,12 +16376,16 @@ impl<'a> Lowering<'a> {
                 self.llbc,
                 self.tombstoned_leaves,
             ));
-            return Some((owner_root, name, ty, owner_id, host_index));
+            return Ok(Some((owner_root, name, ty, owner_id, host_index)));
         }
         match (&td.kind, variant_idx) {
             (TypeDeclKind::Enum(variants), Some(vidx)) => {
-                let variant = variants.get(vidx as usize)?;
-                let f = variant.fields.get(field_idx)?;
+                let Some(variant) = variants.get(vidx as usize) else {
+                    return Ok(None);
+                };
+                let Some(f) = variant.fields.get(field_idx) else {
+                    return Ok(None);
+                };
                 let name = f.name.clone().unwrap_or_else(|| {
                     majit_charon_reader::ullbc::positional_field_name(field_idx)
                 });
@@ -16155,7 +16393,7 @@ impl<'a> Lowering<'a> {
                 if let Some(class_name) =
                     self.exception_class_attr_owner(&name_path, variants, &variant.name, &name)
                 {
-                    return Some((class_name, name, ty, None, host_index));
+                    return Ok(Some((class_name, name, ty, None, host_index)));
                 }
                 // owner_root = the variant subclass `{enum_leaf}::{variant}`
                 // — the read resolves the variant's own field at its exact
@@ -16184,10 +16422,10 @@ impl<'a> Lowering<'a> {
                     self.gc_struct_ids,
                     &self.raw_alloc_flavor_structs,
                     &self.struct_layouts,
-                );
-                Some((variant_owner, name, ty, Some(owner_id), host_index))
+                )?;
+                Ok(Some((variant_owner, name, ty, Some(owner_id), host_index)))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -16319,33 +16557,59 @@ impl<'a> Lowering<'a> {
         base_ty: &TyRef,
         place_ty: &TyRef,
         payload: &serde_json::Value,
-    ) -> Option<(String, String, ValueType, crate::model::ScalarFieldWord)> {
-        let (variant_idx, field_idx) = indexed_field_parts(payload)?;
+    ) -> Result<Option<(String, String, ValueType, crate::model::ScalarFieldWord)>, LowerError>
+    {
+        let Some((variant_idx, field_idx)) = indexed_field_parts(payload) else {
+            return Ok(None);
+        };
         if variant_idx.is_some() {
-            return None;
+            return Ok(None);
         }
-        let head = self.field_base_adt(base_ty)?;
-        let type_id = type_decl_ref_adt_id(head)?;
-        let td = self.llbc.type_by_id(type_id)?;
+        let Some(head) = self.field_base_adt(base_ty) else {
+            return Ok(None);
+        };
+        let Some(type_id) = type_decl_ref_adt_id(head) else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(type_id) else {
+            return Ok(None);
+        };
         if !matches!(td.kind, TypeDeclKind::Opaque) {
-            return None;
+            return Ok(None);
         }
         let target = std::env::var("TARGET").unwrap_or_default();
-        let layout = td.layout_for_target(self.llbc, &target)?;
+        let Some(layout) = td.layout_for_target(self.llbc, &target)? else {
+            return Ok(None);
+        };
         if layout.variant_layouts.len() != 1 || layout.discriminant_offset().is_some() {
-            return None;
+            return Ok(None);
         }
-        let offset = usize::try_from(layout.struct_field_offset(field_idx)?).ok()?;
-        let place = strip_ty_indirections(tyref_node(place_ty, self.llbc)?, self.llbc)?;
+        let Some(offset) = layout
+            .struct_field_offset(field_idx)
+            .and_then(|off| usize::try_from(off).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(place) =
+            tyref_node(place_ty, self.llbc).and_then(|node| strip_ty_indirections(node, self.llbc))
+        else {
+            return Ok(None);
+        };
         // A fieldless (C-like) enum is the discriminant integer — RPython
         // has no enum type — including when the defining crate is Opaque
         // here.  Leaving the projection to collapse onto the parent struct
         // makes `eq` compare that instance with a `ConstInt` tag
         // (`pair(rtype_eq) not implemented for (InstanceRepr, IntegerRepr)`).
         let (ty, size, signed) = if json_ty_is_copy_scalar(place, self.llbc) {
-            json_ty_raw_store_descr(place, self.llbc, self.gc_struct_ids)?
+            let Some(descr) = json_ty_raw_store_descr(place, self.llbc, self.gc_struct_ids) else {
+                return Ok(None);
+            };
+            descr
         } else {
-            fieldless_enum_raw_store_descr(place_ty, self.llbc)?
+            let Some(descr) = fieldless_enum_raw_store_descr(place_ty, self.llbc)? else {
+                return Ok(None);
+            };
+            descr
         };
         let width = match (&ty, signed, size) {
             (ValueType::Int, true, 1 | 2 | 4 | 8) => crate::model::ScalarFieldWidth::Signed,
@@ -16353,17 +16617,17 @@ impl<'a> Lowering<'a> {
                 crate::model::ScalarFieldWidth::Unsigned
             }
             (ValueType::Float, _, 8) => crate::model::ScalarFieldWidth::Float,
-            _ => return None,
+            _ => return Ok(None),
         };
         let owner = td.item_meta.name_path();
         if owner.is_empty() {
-            return None;
+            return Ok(None);
         }
         let name = self.struct_fields.map_or_else(
             || format!("__pos_{field_idx}"),
             |reg| opaque_struct_field_name(&owner, field_idx, reg),
         );
-        Some((
+        Ok(Some((
             owner,
             name,
             ty,
@@ -16372,7 +16636,7 @@ impl<'a> Lowering<'a> {
                 size,
                 width,
             },
-        ))
+        )))
     }
 
     /// Decode an inline-Field `dyn Trait` call operand into the
@@ -16392,34 +16656,52 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn dyn_indirect_target(
         &self,
         dyn_operand: &Operand,
-    ) -> Option<(String, String)> {
+    ) -> Result<Option<(String, String)>, LowerError> {
         let place = match dyn_operand {
             Operand::Copy(p) | Operand::Move(p) => p,
-            Operand::Const(_) => return None,
+            Operand::Const(_) => return Ok(None),
         };
         let PlaceKind::Projection(base, elem) = &place.kind else {
-            return None;
+            return Ok(None);
         };
         let ProjectionElem::Tagged(v) = elem else {
-            return None;
+            return Ok(None);
         };
-        let field_payload = v.as_object()?.get("Field")?;
+        let Some(field_payload) = v.as_object().and_then(|m| m.get("Field")) else {
+            return Ok(None);
+        };
         // The terminal container must be an `Adt` (the vtable struct).
-        let vtable_id = type_decl_ref_adt_id(self.field_base_adt(&base.ty)?)?;
+        let Some(vtable_id) = self.field_base_adt(&base.ty).and_then(type_decl_ref_adt_id) else {
+            return Ok(None);
+        };
         // `resolve_adt_field` names the slot `method_<name>`; strip the
         // prefix for the trait method leaf.
-        let (_owner, field_name, _ty, _id, _) = self.resolve_adt_field(&base.ty, field_payload)?;
-        let method_name = field_name.strip_prefix("method_")?.to_string();
+        let Some((_owner, field_name, _ty, _id, _)) =
+            self.resolve_adt_field(&base.ty, field_payload)?
+        else {
+            return Ok(None);
+        };
+        let Some(method_name) = field_name.strip_prefix("method_").map(str::to_string) else {
+            return Ok(None);
+        };
         // The vtable type is spelled `<path>::<Trait>::{vtable}`; the
         // trait_root the family lookup keys on is the bare trait leaf
         // (matching `register_trait_method`, which registers under
         // `SemanticFunction.trait_root` = the trait's leaf name).
-        let vtable_path = self.llbc.type_by_id(vtable_id)?.item_meta.name_path_str();
+        let Some(vtable_path) = self
+            .llbc
+            .type_by_id(vtable_id)
+            .map(|td| td.item_meta.name_path_str())
+        else {
+            return Ok(None);
+        };
         let trait_path = vtable_path
             .strip_suffix("::{vtable}")
-            .unwrap_or(vtable_path);
-        let trait_root = trait_path.rsplit("::").next()?.to_string();
-        Some((trait_root, method_name))
+            .unwrap_or(&vtable_path);
+        let Some(trait_root) = trait_path.rsplit("::").next().map(str::to_string) else {
+            return Ok(None);
+        };
+        Ok(Some((trait_root, method_name)))
     }
 
     /// Decode a Dynamic call through a struct FnPtr field into the
@@ -16647,17 +16929,20 @@ impl<'a> Lowering<'a> {
     /// bytes (sized to the enum at `disc_ty` above) yields the
     /// discriminant.  A data-carrying enum or a non-zero tag offset is
     /// rejected so the read never picks up variant payload bytes.
-    pub(in crate::front::mir) fn inline_fieldless_enum_field_tag0(&self, ty: &TyRef) -> bool {
+    pub(in crate::front::mir) fn inline_fieldless_enum_field_tag0(
+        &self,
+        ty: &TyRef,
+    ) -> Result<bool, LowerError> {
         let Some(mut v) = self.tyref_body(ty) else {
-            return false;
+            return Ok(false);
         };
         loop {
             let Some(obj) = v.as_object() else {
-                return false;
+                return Ok(false);
             };
             if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
                 let Some(next) = self.llbc.dedup_body(id) else {
-                    return false;
+                    return Ok(false);
                 };
                 v = next;
                 continue;
@@ -16671,17 +16956,17 @@ impl<'a> Lowering<'a> {
             break;
         }
         let Some(def_id) = inline_adt_def_id(v) else {
-            return false;
+            return Ok(false);
         };
         let Some(td) = self.llbc.type_by_id(def_id) else {
-            return false;
+            return Ok(false);
         };
         let target = std::env::var("TARGET").unwrap_or_default();
-        type_decl_is_fieldless_enum(td, self.llbc)
+        Ok(type_decl_is_fieldless_enum(td, self.llbc)
             && td
-                .layout_for_target(self.llbc, &target)
+                .layout_for_target(self.llbc, &target)?
                 .and_then(|l| l.discriminant_offset())
-                == Some(0)
+                == Some(0))
     }
 
     /// The resolved JSON body of a [`TyRef`], following the dedup
@@ -16973,22 +17258,17 @@ impl<'a> Lowering<'a> {
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
         let dest_ty = self.mir_local_ty(dest_local);
-        let variant_ids = dest_ty
-            .as_ref()
-            .map(|ty| {
-                if crate::front::result_exc::tyref_is_option(ty, self.llbc) {
-                    [
-                        self.stamp_variant_vsid(ty, "None"),
-                        self.stamp_variant_vsid(ty, "Some"),
-                    ]
-                } else {
-                    [
-                        self.stamp_variant_vsid(ty, "Ok"),
-                        self.stamp_variant_vsid(ty, "Err"),
-                    ]
-                }
-            })
-            .unwrap_or([None, None]);
+        let variant_ids = match dest_ty.as_ref() {
+            Some(ty) if crate::front::result_exc::tyref_is_option(ty, self.llbc) => [
+                self.stamp_variant_vsid(ty, "None")?,
+                self.stamp_variant_vsid(ty, "Some")?,
+            ],
+            Some(ty) => [
+                self.stamp_variant_vsid(ty, "Ok")?,
+                self.stamp_variant_vsid(ty, "Err")?,
+            ],
+            None => [None, None],
+        };
         self.tagged_pair_aggregate_sites
             .push(TaggedPairAggregateSite {
                 block: bb_id,
@@ -17600,10 +17880,7 @@ pub(in crate::front::mir) fn tyref_exact_layout_size(ty: &TyRef, llbc: &Llbc) ->
 
     if let Some(def_id) = adt_node_def_id(node) {
         let target = std::env::var("TARGET").unwrap_or_default();
-        return llbc
-            .type_by_id(def_id)?
-            .layout_for_target(llbc, &target)?
-            .size;
+        return harvest_layout_for_target(llbc.type_by_id(def_id)?, llbc, &target)?.size;
     }
 
     let pointee = obj
@@ -17672,13 +17949,7 @@ fn recorded_adt_size_when_offsets_unresolved(node: &serde_json::Value, llbc: &Ll
     let def_id = obj.get("Adt")?.as_object()?.get("id")?.as_u64()?;
     let td = llbc.type_by_id(def_id)?;
     let target = std::env::var("TARGET").unwrap_or_default();
-    // Instantiated STRUCT offsetof is the target (`has_layout_entry_for`);
-    // a foreign sole-entry is not WORD (`lltype.Signed`).
-    if !td.has_layout_entry_for(&target) {
-        return None;
-    }
-    td.size_align_for_target(llbc, &target)
-        .and_then(|(size, _)| size)
+    harvest_size_align_for_target(td, llbc, &target).and_then(|(size, _)| size)
 }
 
 /// The fully-qualified host-callable path for a bank-crossing cast, or

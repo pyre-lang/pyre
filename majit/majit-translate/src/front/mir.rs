@@ -146,7 +146,7 @@
 //! by widening this surface, not by failing silently.
 
 use majit_charon_reader::{
-    Llbc,
+    LayoutUseError, Llbc,
     ullbc::{
         BasicBlock, CallClass, CallFunc, CallKind, CallPayload, FieldDecl, FunDecl, FunGenerics,
         FunId, GlobalDecl, JsonVal, NameSeg, Operand, Place, PlaceKind, ProjectionElem,
@@ -2727,21 +2727,21 @@ fn ensure_enum_variant_instance_layout(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_layouts: &crate::codewriter::call::StructLayoutTable,
-) {
+) -> Result<(), LowerError> {
     let TypeDeclKind::Enum(variants) = &td.kind else {
-        return;
+        return Ok(());
     };
     let Some(variant) = variants.get(vidx) else {
-        return;
+        return Ok(());
     };
     // A TypeVar or unbound TraitType projection is not a known class:
     // `getuniqueclassdef` exists only for concrete classes.
     if !enum_instantiation_type_args_are_concrete(inst_adt, llbc) {
-        return;
+        return Ok(());
     }
     let name = td.item_meta.name_path();
     let target = std::env::var("TARGET").unwrap_or_default();
-    let enum_layout = td.layout_for_target(llbc, &target);
+    let enum_layout = td.layout_for_target(llbc, &target)?;
     let fieldless = type_decl_is_fieldless_enum(td, llbc);
     let discr_ty = enum_layout
         .as_ref()
@@ -2831,7 +2831,7 @@ fn ensure_enum_variant_instance_layout(
                 && tyref_pair_field_kind(&field_ty, llbc).is_none()
         });
         if payload_unresolved {
-            return;
+            return Ok(());
         }
     }
     let tag_off = if explicit_sum_shell {
@@ -2954,6 +2954,7 @@ fn ensure_enum_variant_instance_layout(
     struct_layouts
         .borrow_mut()
         .insert(vsid, std::rc::Rc::new(layout));
+    Ok(())
 }
 
 /// Unsubstituted generic arguments are a template body; diamonds keep the
@@ -2973,24 +2974,35 @@ fn stamp_enum_variant_instance_layout(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_layouts: &crate::codewriter::call::StructLayoutTable,
-) -> Option<majit_ir::descr::StructId> {
-    let dest_adt = tyref_adt_map(ty, llbc)?;
+) -> Result<Option<majit_ir::descr::StructId>, LowerError> {
+    let Some(dest_adt) = tyref_adt_map(ty, llbc) else {
+        return Ok(None);
+    };
     let peeled = tyref_node(ty, llbc)
         .and_then(|n| strip_ty_wrappers(n, llbc))
         .and_then(|n| type_node_peel_aliases(n, llbc))
         .and_then(|n| n.as_object()?.get("Adt")?.as_object());
-    let inst_adt = concrete_instantiation_adt(peeled, Some(dest_adt), llbc)?;
-    let def_id = peeled
-        .and_then(type_decl_ref_adt_id)
-        .or_else(|| type_decl_ref_adt_id(inst_adt))?;
-    let td = llbc.type_by_id(def_id)?;
-    let TypeDeclKind::Enum(variants) = &td.kind else {
-        return None;
+    let Some(inst_adt) = concrete_instantiation_adt(peeled, Some(dest_adt), llbc) else {
+        return Ok(None);
     };
-    let vidx = variants.iter().position(|v| v.name == variant_name)?;
+    let Some(def_id) = peeled
+        .and_then(type_decl_ref_adt_id)
+        .or_else(|| type_decl_ref_adt_id(inst_adt))
+    else {
+        return Ok(None);
+    };
+    let Some(td) = llbc.type_by_id(def_id) else {
+        return Ok(None);
+    };
+    let TypeDeclKind::Enum(variants) = &td.kind else {
+        return Ok(None);
+    };
+    let Some(vidx) = variants.iter().position(|v| v.name == variant_name) else {
+        return Ok(None);
+    };
     let inst_args = render_adt_type_args(inst_adt, llbc, 0, tombstoned);
     if type_args_are_template(&inst_args) {
-        return None;
+        return Ok(None);
     }
     let name_path = td.item_meta.name_path();
     let template = majit_ir::descr::StructId::from_canonical(&format!(
@@ -3010,8 +3022,8 @@ fn stamp_enum_variant_instance_layout(
         gc_struct_ids,
         raw_alloc_flavor_structs,
         struct_layouts,
-    );
-    Some(vsid)
+    )?;
+    Ok(Some(vsid))
 }
 
 /// Charon hash-conses a payload-free TyKind as a JSON string
@@ -3671,9 +3683,7 @@ pub(in crate::front::mir) fn foreign_instantiation_exact_layout(
         return None;
     }
     let target = layout_target();
-    if let Some(layout) = td.layout_for_target(llbc, &target)
-        && td.has_layout_entry_for(&target)
-    {
+    if let Some(layout) = harvest_layout_for_target(td, llbc, &target) {
         return Some(exact_layout_from_charon(fields, &layout, llbc, subst));
     }
     if !decl_repr_c_field_offsets(td, &target) {
@@ -7507,7 +7517,7 @@ fn register_alias_instantiation_layouts(
         if fields.is_empty() {
             continue;
         }
-        let Some(layout) = td.layout_for_target(llbc, target) else {
+        let Some(layout) = harvest_layout_for_target(td, llbc, target) else {
             continue;
         };
         let Some(adt) = alias_target_adt(body, llbc) else {
@@ -7531,12 +7541,7 @@ fn register_alias_instantiation_layouts(
         let sid = concrete_adt_struct_id(template, Some(adt), llbc, tombstoned);
         if sid != template {
             let exact = exact_layout_from_charon(fields, &layout, llbc, &subst);
-            // `layout_for_target` may have taken a foreign triple's sole
-            // entry. `llmemory.offsetof` is the target STRUCT
-            // (`rordereddict.rtype_len` reads `num_live_items`, WORD-sized
-            // `lltype.Signed`); do not publish host offsets as this
-            // instance.
-            if !exact.field_offsets.is_empty() && td.has_layout_entry_for(target) {
+            if !exact.field_offsets.is_empty() {
                 exact_layouts.entry(sid).or_insert(exact);
             }
         }
@@ -7810,7 +7815,7 @@ fn register_ambiguous_opaque_or_union_identity(
         .entry(canonical_name.clone())
         .or_insert(attr_rows);
     if !field_offsets.is_empty()
-        && let Some(layout) = td.layout_for_target(llbc, target)
+        && let Some(layout) = harvest_layout_for_target(td, llbc, target)
     {
         exact_layouts.insert(
             sid,
@@ -7837,21 +7842,19 @@ fn opaque_or_union_positional_rows(
     std::collections::HashMap<String, u64>,
 ) {
     let word = u64::from(llbc.target_pointer_size().unwrap_or(8));
-    let mut offsets: Vec<u64> = td
-        .layout_for_target(llbc, target)
+    let layout = harvest_layout_for_target(td, llbc, target);
+    let mut offsets: Vec<u64> = layout
+        .as_ref()
         .and_then(|layout| {
             let variant = layout.variant_layouts.first()?;
             (!variant.field_offsets.is_empty()).then(|| variant.field_offsets.clone())
         })
         .unwrap_or_default();
     if offsets.is_empty() {
-        let size = td
-            .layout_for_target(llbc, target)
+        let size = layout
+            .as_ref()
             .and_then(|layout| layout.size)
-            .or_else(|| {
-                td.size_align_for_target(llbc, target)
-                    .and_then(|(size, _)| size)
-            })
+            .or_else(|| harvest_size_align_for_target(td, llbc, target).and_then(|(size, _)| size))
             .unwrap_or(0);
         if size > 0 && word > 0 {
             offsets = (0..size.div_ceil(word)).map(|i| i * word).collect();
@@ -8760,6 +8763,30 @@ fn enum_variant_payload_attr_rows(
     vattrs
 }
 
+/// Enumeration over TypeDecls: TargetResolved numbers, no layout for
+/// UnresolvedEverywhere and AbsentOnTarget. PresentUnresolvedOnTarget panics.
+pub(in crate::front::mir) fn harvest_layout_for_target(
+    td: &TypeDecl,
+    llbc: &Llbc,
+    target: &str,
+) -> Option<TypeLayout> {
+    match td.layout_for_target(llbc, target) {
+        Ok(layout) => layout,
+        Err(LayoutUseError::AbsentOnTarget { .. }) => None,
+    }
+}
+
+pub(in crate::front::mir) fn harvest_size_align_for_target(
+    td: &TypeDecl,
+    llbc: &Llbc,
+    target: &str,
+) -> Option<(Option<u64>, Option<u64>)> {
+    match td.size_align_for_target(llbc, target) {
+        Ok(size_align) => size_align,
+        Err(LayoutUseError::AbsentOnTarget { .. }) => None,
+    }
+}
+
 pub(in crate::front::mir) fn derive_program_metadata(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
@@ -8776,10 +8803,10 @@ pub(in crate::front::mir) fn derive_program_metadata(
     std::collections::HashMap<majit_ir::descr::StructId, crate::front::semantic::ExactLayout>,
     std::collections::HashMap<String, Option<majit_ir::descr::StructId>>,
 ) {
-    // Charon resolves layout per target; the LLBC carries a single
-    // entry for the extraction target (build-script `TARGET`).  An
-    // absent/non-matching target falls back to the sole entry inside
-    // `layout_for_target`, so an empty value still resolves it.
+    // Charon resolves layout per target. Native / empty `TARGET` may
+    // take the sole entry. A cross-target request reads this artefact's
+    // own sidecar. Enumeration maps AbsentOnTarget to no layout;
+    // PresentUnresolvedOnTarget panics.
     let target = std::env::var("TARGET").unwrap_or_default();
     let mut known_struct_names = std::collections::HashSet::new();
     let mut known_trait_names = std::collections::HashSet::new();
@@ -9080,7 +9107,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 // Absent layout (opaque type) leaves the type unrecorded;
                 // the heuristic provider covers it.  Keyed by the identity
                 // token — one entry per type definition.
-                if let Some(layout) = layout_td.layout_for_target(llbc, &target) {
+                if let Some(layout) = harvest_layout_for_target(layout_td, llbc, &target) {
                     exact_layouts.insert(
                         sid,
                         exact_layout_from_charon(row_fields, &layout, llbc, &[]),
@@ -9253,7 +9280,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 // switch-arm discr→name mapping — both independent of the
                 // base ClassDef.
                 let fieldless = type_decl_is_fieldless_enum(td, llbc);
-                let enum_layout = td.layout_for_target(llbc, &target);
+                let enum_layout = harvest_layout_for_target(td, llbc, &target);
                 let base_sid = majit_ir::descr::StructId::from_canonical(&canon_base);
                 // The tag is an int-bank value, but its physical width is
                 // not necessarily a machine word. Charon records the exact
@@ -11719,7 +11746,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     let empty_oopspec = std::collections::HashSet::new();
     crate::front::repr_binding::drain_binding_worklist(cache, |key, spec| {
         let Some(callee) = fun_decl_by_def_id(llbc, key.fn_id) else {
-            return Ok(None);
+            return Ok::<_, LowerError>(None);
         };
         let substituted_body = if let Some(spec) = spec {
             let signature = crate::front::clause_spec::substituted_signature(
@@ -11775,8 +11802,12 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
             substituted_body,
         ) {
             Ok(graph) => Ok(Some(graph)),
-            Err(LowerError::Unsupported(_) | LowerError::FunctionNotFound(_)) => Ok(None),
-            Err(LowerError::Schema(_)) => Ok(None),
+            Err(
+                LowerError::Unsupported(_)
+                | LowerError::FunctionNotFound(_)
+                | LowerError::Schema(_)
+                | LowerError::AbsentOnTarget(_),
+            ) => Ok(None),
         }
     })?;
     let mut cache = cache.borrow_mut();
@@ -12102,6 +12133,68 @@ fn declared_result_is_unit(
 }
 
 fn lower_unstructured_with_static_addrs_and_attrs(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    u: &Unstructured,
+    static_addrs: crate::HostStaticAddrs<'_>,
+    jitdriver_receiver_roots: &[String],
+    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
+    struct_fields: &crate::front::semantic::StructFieldRegistry,
+    struct_layouts: crate::codewriter::call::StructLayoutTable,
+    dont_look_inside: &std::collections::HashSet<String>,
+    specialize_memo: &std::collections::HashSet<String>,
+    program_oopspec: &std::collections::HashSet<String>,
+    tombstoned_leaves: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    builder_mode: bool,
+    accum: &AccumulatorFacts,
+    root_stack: &RootStackAnalyzer<'_>,
+    spec: Option<&std::cell::RefCell<crate::front::clause_spec::SpecQueue>>,
+    spec_body: bool,
+    graph_name: Option<String>,
+    value_type_by_id: Option<&std::cell::RefCell<Vec<Option<ValueType>>>>,
+    cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
+    gc_root_effects: Option<&gc_root_registration::EffectMemo>,
+    func_hints: &std::collections::HashMap<String, Vec<String>>,
+    input_bindings: crate::front::repr_binding::BindingKey,
+    binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
+    cache_leaf: String,
+) -> Result<FunctionGraph, LowerError> {
+    lower_unstructured_body(
+        llbc,
+        fd,
+        u,
+        static_addrs,
+        jitdriver_receiver_roots,
+        struct_field_attrs,
+        struct_fields,
+        struct_layouts,
+        dont_look_inside,
+        specialize_memo,
+        program_oopspec,
+        tombstoned_leaves,
+        gc_struct_ids,
+        immutable_fields,
+        raw_alloc_flavor_structs,
+        builder_mode,
+        accum,
+        root_stack,
+        spec,
+        spec_body,
+        graph_name,
+        value_type_by_id,
+        cross_crate,
+        gc_root_effects,
+        func_hints,
+        input_bindings,
+        binding_graphs,
+        cache_leaf,
+    )
+}
+
+fn lower_unstructured_body(
     llbc: &Llbc,
     fd: &FunDecl,
     u: &Unstructured,
@@ -12807,7 +12900,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         let result_try_stats = if lo.result_try_sites.is_empty() {
             ResultTryStats::default()
         } else {
-            let return_owners = lo.resolve_result_return_owners(output);
+            let return_owners = lo.resolve_result_return_owners(output)?;
             rewire_result_try_call_sites(&mut lo.graph, &lo.result_try_sites, return_owners)
         };
         // A `?` whose diamond did not match still has `Try::branch`.
@@ -13326,6 +13419,8 @@ pub enum LowerError {
     Unsupported(String),
     /// A failure to project raw JSON into the typed ULLBC subset.
     Schema(String),
+    /// A use of a type that is not compiled for the requested target.
+    AbsentOnTarget(String),
 }
 
 impl std::fmt::Display for LowerError {
@@ -13334,11 +13429,22 @@ impl std::fmt::Display for LowerError {
             LowerError::FunctionNotFound(n) => write!(f, "function not found: {n}"),
             LowerError::Unsupported(s) => write!(f, "unsupported MIR: {s}"),
             LowerError::Schema(s) => write!(f, "schema decode: {s}"),
+            LowerError::AbsentOnTarget(name) => write!(f, "absent on target: {name}"),
         }
     }
 }
 
 impl std::error::Error for LowerError {}
+
+impl From<LayoutUseError> for LowerError {
+    fn from(err: LayoutUseError) -> Self {
+        match err {
+            LayoutUseError::AbsentOnTarget { type_name, .. } => {
+                LowerError::AbsentOnTarget(type_name)
+            }
+        }
+    }
+}
 
 // Lowering state
 

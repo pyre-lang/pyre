@@ -888,7 +888,8 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &raw,
         &layouts,
     )
-    .expect("Continue instance");
+    .expect("Continue instance")
+    .expect("Continue vsid");
     let break_vsid = super::stamp_enum_variant_instance_layout(
         &llbc,
         &flow_ty,
@@ -898,7 +899,8 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &raw,
         &layouts,
     )
-    .expect("Break instance");
+    .expect("Break instance")
+    .expect("Break vsid");
     let ok_vsid = super::stamp_enum_variant_instance_layout(
         &llbc,
         &result_ty,
@@ -908,7 +910,8 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &raw,
         &layouts,
     )
-    .expect("Ok instance");
+    .expect("Ok instance")
+    .expect("Ok vsid");
     let err_vsid = super::stamp_enum_variant_instance_layout(
         &llbc,
         &result_ty,
@@ -918,7 +921,8 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &raw,
         &layouts,
     )
-    .expect("Err instance");
+    .expect("Err instance")
+    .expect("Err vsid");
     let row = |vsid: majit_ir::descr::StructId| {
         let table = layouts.borrow();
         let layout = table.get(&vsid).expect("ensured layout");
@@ -1134,7 +1138,8 @@ fn enum_variant_vec_u8_payload_gets_two_field_layout_and_owner_id() {
         &raw,
         &layouts,
     )
-    .expect("Ok instance");
+    .expect("Ok instance")
+    .expect("Ok vsid");
     let continue_vsid = super::stamp_enum_variant_instance_layout(
         &llbc,
         &flow_ty,
@@ -1144,7 +1149,8 @@ fn enum_variant_vec_u8_payload_gets_two_field_layout_and_owner_id() {
         &raw,
         &layouts,
     )
-    .expect("Continue instance");
+    .expect("Continue instance")
+    .expect("Continue vsid");
     let row = |vsid: majit_ir::descr::StructId| {
         let table = layouts.borrow();
         let layout = table.get(&vsid).expect("ensured layout");
@@ -1367,7 +1373,8 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
-    );
+    )
+    .expect("unresolved Some instance");
     super::ensure_enum_variant_instance_layout(
         &llbc,
         td,
@@ -1379,7 +1386,8 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
-    );
+    )
+    .expect("unresolved None instance");
     super::ensure_enum_variant_instance_layout(
         &llbc,
         td,
@@ -1391,7 +1399,8 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
-    );
+    )
+    .expect("unit Some instance");
     super::ensure_enum_variant_instance_layout(
         &llbc,
         td,
@@ -1403,7 +1412,8 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
-    );
+    )
+    .expect("i64 Some instance");
     assert!(
         !layouts.borrow().contains_key(&unresolved_some),
         "unbound TraitType instantiation is not a known class"
@@ -10781,6 +10791,7 @@ fn gc_ref_niche_discriminant_decodes_to_switch_targets() {
     let tag: TagLayout = td
         .layout_for_target(&llbc, &std::env::var("TARGET").unwrap_or_default())
         .expect("host layout")
+        .expect("host layout present")
         .tag()
         .expect("host tag");
     let (discr, mut cases) = gc_disc_switch_int_cases(&graph);
@@ -11302,6 +11313,7 @@ fn resolve_adt_field_keys_a_closure_capture_by_its_full_path() {
     let payload = serde_json::json!([null, 0]);
     let (owner_root, field_name, _, _, _) = lowering
         .resolve_adt_field(&base, &payload)
+        .expect("closure field projection must resolve")
         .expect("closure field projection must resolve");
     assert_eq!(field_name, "__pos_0");
     assert_eq!(
@@ -12083,6 +12095,7 @@ fn resolve_aggregate_adt_uses_dest_ty_generics_when_head_is_bare_id() {
     let owner_tail = |signed: bool| {
         let (path, leaf, _, _, _, _) = lowering
             .resolve_aggregate_adt(&kind, Some(&dest(signed)))
+            .expect("Some constructor")
             .expect("Some constructor");
         assert_eq!(leaf, "Some");
         path.last().cloned().unwrap_or_default()
@@ -12097,6 +12110,7 @@ fn resolve_aggregate_adt_uses_dest_ty_generics_when_head_is_bare_id() {
     );
     let (bare_path, _, _, _, _, _) = lowering
         .resolve_aggregate_adt(&kind, None)
+        .expect("presence check without dest_ty still resolves the ADT")
         .expect("presence check without dest_ty still resolves the ADT");
     assert_eq!(
         bare_path.last().map(String::as_str),
@@ -12157,6 +12171,7 @@ fn resolve_aggregate_adt_result_err_dest_ty_scalar_keeps_suffix() {
     );
     let (path, leaf, _, _, _, _) = lowering
         .resolve_aggregate_adt(&kind, Some(&dest))
+        .expect("Err constructor")
         .expect("Err constructor");
     assert_eq!(leaf, "Err");
     assert_eq!(
@@ -12166,6 +12181,7 @@ fn resolve_aggregate_adt_result_err_dest_ty_scalar_keeps_suffix() {
     );
     let (bare_path, _, _, _, _, _) = lowering
         .resolve_aggregate_adt(&kind, None)
+        .expect("presence check without dest_ty still resolves the ADT")
         .expect("presence check without dest_ty still resolves the ADT");
     assert_eq!(
         bare_path.last().map(String::as_str),
@@ -12235,6 +12251,7 @@ fn resolve_aggregate_adt_control_flow_continue_matches_field_intern_identity() {
     );
     let (path, ctor, _, _, _, _) = lowering
         .resolve_aggregate_adt(&kind, Some(&dest))
+        .expect("Continue constructor")
         .expect("Continue constructor");
     let recast = if path.is_empty() {
         ctor.clone()
@@ -12304,6 +12321,7 @@ fn resolve_aggregate_adt_option_unit_some_payload_is_void() {
     );
     let (_path, leaf, fields, _, _, _) = lowering
         .resolve_aggregate_adt(&kind, Some(&dest))
+        .expect("Some constructor")
         .expect("Some constructor");
     assert_eq!(leaf, "Some");
     assert_eq!(
@@ -12401,6 +12419,7 @@ fn resolve_aggregate_adt_rdict_hasher_field_is_void() {
     );
     let (_path, _leaf, fields, _, _, _) = lowering
         .resolve_aggregate_adt(&kind, Some(&dest))
+        .expect("RDict constructor")
         .expect("RDict constructor");
     let hasher = fields
         .iter()
@@ -12826,6 +12845,7 @@ fn resolve_aggregate_adt_range_inclusive_uses_dest_ty_when_head_is_bare_id() {
     let leaf_of = |ty: serde_json::Value| {
         let (_, leaf, _, _, _, _) = lowering
             .resolve_aggregate_adt(&kind, Some(&dest(ty)))
+            .expect("RangeInclusive constructor")
             .expect("RangeInclusive constructor");
         leaf
     };
@@ -12839,6 +12859,7 @@ fn resolve_aggregate_adt_range_inclusive_uses_dest_ty_when_head_is_bare_id() {
     );
     let (_, bare_leaf, _, _, _, _) = lowering
         .resolve_aggregate_adt(&kind, None)
+        .expect("presence check without dest_ty still resolves the ADT")
         .expect("presence check without dest_ty still resolves the ADT");
     assert_eq!(
         bare_leaf, "ops::range::RangeInclusive",
@@ -12862,6 +12883,7 @@ fn resolve_aggregate_adt_range_inclusive_uses_dest_ty_when_head_is_bare_id() {
     let leaf_tvar = |ty: serde_json::Value| {
         let (_, leaf, _, _, _, _) = lowering
             .resolve_aggregate_adt(&kind_tvar, Some(&dest(ty)))
+            .expect("RangeInclusive constructor with TypeVar head")
             .expect("RangeInclusive constructor with TypeVar head");
         leaf
     };
@@ -13273,6 +13295,7 @@ fn crate_root_tombstoned_leaf_paints_the_full_declaration_path() {
     let payload = serde_json::json!([null, 0]);
     let (owner_root, field_name, _, _, _) = lowering
         .resolve_adt_field(&base, &payload)
+        .expect("field projection")
         .expect("field projection");
     assert_eq!(field_name, "n");
     assert_eq!(
@@ -13322,6 +13345,7 @@ fn tombstoned_module_leaf_field_owner_matches_the_class_root() {
     let payload = serde_json::json!([null, 0]);
     let (owner_root, _, _, _, _) = lowering
         .resolve_adt_field(&base, &payload)
+        .expect("field projection")
         .expect("field projection");
     assert_eq!(
         owner_root, "other::Code",
@@ -13408,12 +13432,14 @@ fn cross_crate_same_module_leaf_keeps_distinct_rows() {
     let payload = serde_json::json!([null, 0]);
     let (owner_a, field_a, _, id_a, _) = lowering_a
         .resolve_adt_field(&base, &payload)
+        .expect("field projection")
         .expect("field projection");
     assert_eq!(owner_a, "a::same::Code");
     assert_eq!(field_a, "n");
     let kind = serde_json::json!({"Adt": [0, null]});
     let (ctor_path, ctor_leaf, _, ctor_id, _, _) = lowering_a
         .resolve_aggregate_adt(&kind, None)
+        .expect("constructor")
         .expect("constructor");
     let ctor_owner = if ctor_path.is_empty() {
         ctor_leaf
@@ -13453,6 +13479,7 @@ fn cross_crate_same_module_leaf_keeps_distinct_rows() {
     .unwrap();
     let (owner_b, field_b, _, id_b, _) = lowering_b
         .resolve_adt_field(&base, &payload)
+        .expect("field projection")
         .expect("field projection");
     assert_eq!(owner_b, "b::same::Code");
     assert_eq!(field_b, "m");

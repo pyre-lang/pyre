@@ -923,24 +923,21 @@ fn layout_sidecar_filename(crate_stem: &str, target: &str) -> String {
 /// build.
 ///
 /// `scripts/extract-llbc.py` re-extracts each crate for every cross target
-/// and reduces the result to its `type_decls`; `majit-translate`'s
-/// `auto_discover_workspace_llbc_paths` merges them ahead of the host
-/// artefacts so their Charon-resolved field offsets win.
+/// and reduces the result to its `type_decls`. Each host artefact reads
+/// its own sidecar (`<crate>.ullbc` pairs with
+/// `<crate>.{target}.layouts.ullbc`). `pyre-jit` is always in the set: the
+/// prepass lowers pyre-jit bodies for the target and those bodies read
+/// pyre-jit's own type layouts. `pyre-module` follows `LLBC_CRATES`
+/// (`cfg(feature = "pyre-module")`).
 pub(super) fn llbc_layout_sidecars() -> Vec<String> {
     let target = std::env::var("TARGET").unwrap_or_default();
     let host = std::env::var("HOST").unwrap_or_default();
     if !is_cross_target(&target, &host) {
         return Vec::new();
     }
-    // `pyre-jit` is absent: it has no sidecar (see the extraction driver's
-    // spec for why), so only the object/interpreter/module crates get
-    // cross-target layouts. Derive from `LLBC_CRATES` so `pyre-module` gets
-    // its sidecar whenever the `pyre-module` feature links it, and stays out
-    // of core builds.
     LLBC_CRATES
         .iter()
         .copied()
-        .filter(|&crate_name| crate_name != "pyre-jit")
         .map(|crate_name| layout_sidecar_filename(crate_name, &target))
         .collect()
 }

@@ -6,11 +6,49 @@
 //! `TagEncoding::Niche`) from the instantiated field types and returns the
 //! `TagLayout` `emit_host_variant_index` already understands.
 
+use majit_charon_reader::LayoutUseError;
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
     TagEncoding, TagLayout, TyRef, TypeDecl, TypeDeclKind, TypeLayout, VariantDecl,
 };
 use serde_json::Value;
+
+#[derive(Debug)]
+pub(in crate::front::mir) enum HostLayoutError {
+    AbsentOnTarget(String),
+    Other(String),
+}
+
+impl std::fmt::Display for HostLayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostLayoutError::AbsentOnTarget(name) => write!(f, "absent on target: {name}"),
+            HostLayoutError::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl From<LayoutUseError> for HostLayoutError {
+    fn from(err: LayoutUseError) -> Self {
+        match err {
+            LayoutUseError::AbsentOnTarget { type_name, .. } => {
+                HostLayoutError::AbsentOnTarget(type_name)
+            }
+        }
+    }
+}
+
+impl From<String> for HostLayoutError {
+    fn from(s: String) -> Self {
+        HostLayoutError::Other(s)
+    }
+}
+
+impl From<&str> for HostLayoutError {
+    fn from(s: &str) -> Self {
+        HostLayoutError::Other(s.to_string())
+    }
+}
 
 const LAYOUT_DEPTH: u8 = 16;
 
@@ -158,7 +196,7 @@ fn align_up(offset: u64, align: u64) -> Option<u64> {
 pub(in crate::front::mir) fn instantiated_enum_host_tag(
     llbc: &Llbc,
     ty: &TyRef,
-) -> Result<Option<TagLayout>, String> {
+) -> Result<Option<TagLayout>, HostLayoutError> {
     let json = super::tyref_json(ty);
     // A generic template still names TypeVars. Its Discriminant is the
     // explicit sum shell, not a host niche that depends on the parameters.
@@ -181,7 +219,12 @@ pub(in crate::front::mir) fn instantiated_enum_host_tag(
     }
 }
 
-fn layout_of_ty(llbc: &Llbc, ty: &Value, subst: &[Value], depth: u8) -> Result<LayoutInfo, String> {
+fn layout_of_ty(
+    llbc: &Llbc,
+    ty: &Value,
+    subst: &[Value],
+    depth: u8,
+) -> Result<LayoutInfo, HostLayoutError> {
     if depth > LAYOUT_DEPTH {
         return Err("layout recursion limit".into());
     }
@@ -270,7 +313,8 @@ fn layout_of_ty(llbc: &Llbc, ty: &Value, subst: &[Value], depth: u8) -> Result<L
         body.as_object()
             .and_then(|m| m.keys().next().cloned())
             .unwrap_or_else(|| "<?>".into())
-    ))
+    )
+    .into())
 }
 
 fn value_has_typevar(llbc: &Llbc, v: &Value, depth: u8) -> bool {
@@ -328,7 +372,7 @@ fn subst_value(llbc: &Llbc, v: &Value, subst: &[Value], depth: u8) -> Value {
     }
 }
 
-fn scalar_layout(lit: &Value) -> Result<LayoutInfo, String> {
+fn scalar_layout(lit: &Value) -> Result<LayoutInfo, HostLayoutError> {
     if matches!(lit.as_str(), Some("Bool")) || lit.get("Bool").is_some() {
         return Ok(LayoutInfo {
             size: 1,
@@ -368,7 +412,7 @@ fn scalar_layout(lit: &Value) -> Result<LayoutInfo, String> {
     })
 }
 
-fn thin_nonnull_ptr_layout() -> Result<LayoutInfo, String> {
+fn thin_nonnull_ptr_layout() -> Result<LayoutInfo, HostLayoutError> {
     let word = word_bytes();
     let bits = (word * 8) as u32;
     Ok(LayoutInfo {
@@ -385,7 +429,7 @@ fn thin_nonnull_ptr_layout() -> Result<LayoutInfo, String> {
     })
 }
 
-fn ptr_layout(llbc: &Llbc, pointee: &Value, is_ref: bool) -> Result<LayoutInfo, String> {
+fn ptr_layout(llbc: &Llbc, pointee: &Value, is_ref: bool) -> Result<LayoutInfo, HostLayoutError> {
     let word = word_bytes();
     let fat = pointee_is_unsized(llbc, pointee);
     let size = if fat { word * 2 } else { word };
@@ -449,7 +493,7 @@ fn adt_layout(
     adt: &serde_json::Map<String, Value>,
     outer_subst: &[Value],
     depth: u8,
-) -> Result<LayoutInfo, String> {
+) -> Result<LayoutInfo, HostLayoutError> {
     let builtin = adt.get("builtin").and_then(Value::as_str);
     let args = adt_type_args(llbc, adt, outer_subst);
     if builtin == Some("Tuple") {
@@ -476,7 +520,7 @@ fn adt_layout(
                 .iter()
                 .map(|field| subst_ty(llbc, &super::tyref_json(&field.ty), &args))
                 .collect();
-            let charon = td.layout_for_target(llbc, &target_triple());
+            let charon = td.layout_for_target(llbc, &target_triple())?;
             if matches!(td.kind, TypeDeclKind::Union(_)) {
                 union_from_field_types(llbc, &field_tys, charon.as_ref(), depth)
             } else {
@@ -484,10 +528,9 @@ fn adt_layout(
             }
         }
         TypeDeclKind::Enum(variants) => enum_layout(llbc, td, variants, &args, depth),
-        TypeDeclKind::Unknown => Err(format!(
-            "unknown TypeDeclKind for {}",
-            td.item_meta.name_path()
-        )),
+        TypeDeclKind::Unknown => {
+            Err(format!("unknown TypeDeclKind for {}", td.item_meta.name_path()).into())
+        }
     }
 }
 
@@ -616,8 +659,8 @@ fn take_opaque_three_word_hits() -> Vec<String> {
     OPAQUE_THREE_WORD_HITS.with(|hits| hits.replace(Vec::new()))
 }
 
-fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, String> {
-    if let Some(layout) = td.layout_for_target(llbc, &target_triple()) {
+fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, HostLayoutError> {
+    if let Some(layout) = td.layout_for_target(llbc, &target_triple())? {
         let size = layout.size.ok_or_else(|| {
             format!(
                 "opaque type {} has no resolved size",
@@ -659,7 +702,8 @@ fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, String> {
         return Err(format!(
             "opaque type {} size={size} align={align} has no recovered scalar niche",
             td.item_meta.name_path()
-        ));
+        )
+        .into());
     }
     // Generic Opaque: Charon writes `layout: []`. Production `Vec` is
     // this shape; `tyref_is_vec_value` already identifies it by
@@ -674,7 +718,8 @@ fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, String> {
     Err(format!(
         "opaque type {} has no resolved layout",
         td.item_meta.name_path()
-    ))
+    )
+    .into())
 }
 
 fn struct_from_field_types(
@@ -682,7 +727,7 @@ fn struct_from_field_types(
     field_tys: &[Value],
     charon: Option<&TypeLayout>,
     depth: u8,
-) -> Result<LayoutInfo, String> {
+) -> Result<LayoutInfo, HostLayoutError> {
     let mut fields = Vec::with_capacity(field_tys.len());
     for ty in field_tys {
         fields.push(layout_of_ty(llbc, ty, &[], depth + 1)?);
@@ -740,7 +785,7 @@ fn union_from_field_types(
     field_tys: &[Value],
     charon: Option<&TypeLayout>,
     depth: u8,
-) -> Result<LayoutInfo, String> {
+) -> Result<LayoutInfo, HostLayoutError> {
     let mut size = 0u64;
     let mut align = 1u64;
     for ty in field_tys {
@@ -765,7 +810,7 @@ fn union_from_field_types(
     })
 }
 
-fn sequential_offsets(fields: &[LayoutInfo]) -> Result<Vec<u64>, String> {
+fn sequential_offsets(fields: &[LayoutInfo]) -> Result<Vec<u64>, HostLayoutError> {
     let mut offset = 0u64;
     let mut out = Vec::with_capacity(fields.len());
     for field in fields {
@@ -779,7 +824,7 @@ fn sequential_offsets(fields: &[LayoutInfo]) -> Result<Vec<u64>, String> {
     Ok(out)
 }
 
-fn sequential_size_align(fields: &[LayoutInfo]) -> Result<(u64, u64), String> {
+fn sequential_size_align(fields: &[LayoutInfo]) -> Result<(u64, u64), HostLayoutError> {
     let mut offset = 0u64;
     let mut align = 1u64;
     for field in fields {
@@ -799,8 +844,8 @@ fn enum_layout(
     variants: &[VariantDecl],
     args: &[Value],
     depth: u8,
-) -> Result<LayoutInfo, String> {
-    let charon = td.layout_for_target(llbc, &target_triple());
+) -> Result<LayoutInfo, HostLayoutError> {
+    let charon = td.layout_for_target(llbc, &target_triple())?;
     if let Some(layout) = charon.as_ref()
         && let Some(tag) = layout.tag()
     {
@@ -816,7 +861,7 @@ fn enum_layout(
         });
     }
     if variants.is_empty() {
-        return Err(format!("enum {} has no variants", td.item_meta.name_path()));
+        return Err(format!("enum {} has no variants", td.item_meta.name_path()).into());
     }
     let mut variant_layouts = Vec::with_capacity(variants.len());
     for (index, variant) in variants.iter().enumerate() {
@@ -846,7 +891,10 @@ fn enum_layout(
     fill_enum_niche(td, variant_layouts)
 }
 
-fn fill_enum_niche(td: &TypeDecl, variants: Vec<LayoutInfo>) -> Result<LayoutInfo, String> {
+fn fill_enum_niche(
+    td: &TypeDecl,
+    variants: Vec<LayoutInfo>,
+) -> Result<LayoutInfo, HostLayoutError> {
     let n = variants.len();
     let mut size = 0u64;
     let mut align = 1u64;
@@ -1393,7 +1441,7 @@ mod tests {
         let arc = opaque_layout(td, &llbc);
         assert!(
             arc.as_ref()
-                .is_err_and(|reason| reason.contains("no resolved layout")),
+                .is_err_and(|reason| reason.to_string().contains("no resolved layout")),
             "empty-layout alloc::sync::Arc must not inherit the Vec cap niche, got {arc:?}"
         );
     }
@@ -1555,7 +1603,7 @@ mod tests {
         assert!(
             tuple_layout
                 .as_ref()
-                .is_err_and(|reason| reason.contains("no Charon field offsets")),
+                .is_err_and(|reason| reason.to_string().contains("no Charon field offsets")),
             "Option<(u8, Cow)> needs Charon field order, got {tuple_layout:?}"
         );
     }
@@ -1578,7 +1626,7 @@ mod tests {
             if !matches!(td.kind, TypeDeclKind::Opaque) {
                 continue;
             }
-            let Some(layout) = td.layout_for_target(llbc, &target) else {
+            let Ok(Some(layout)) = td.layout_for_target(llbc, &target) else {
                 continue;
             };
             if layout.tag().is_some() {

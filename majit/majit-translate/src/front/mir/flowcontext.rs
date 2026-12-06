@@ -2811,7 +2811,7 @@ impl<'a> Lowering<'a> {
                 key.owner_fallback, key.field_name
             ))
         })?;
-        self.field_interior_repr_from_place(&place).ok_or_else(|| {
+        self.field_interior_repr_from_place(&place)?.ok_or_else(|| {
             LowerError::Unsupported(format!(
                 "dummy Place for {}::{} is not a scalar GC field",
                 key.owner_fallback, key.field_name
@@ -4199,39 +4199,46 @@ impl<'a> Lowering<'a> {
     /// when [`Self::scalar_gc_field_interior_parts`] rejects it.
     /// Identity is `owner_id` + field + field type
     /// (`InteriorPtrRepr.__init__` / `convert_from_to` `__dict__`).
-    fn field_interior_dict_key(&self, place: &Place) -> Option<FieldInteriorDictKey> {
-        let (inner, payload) = self.scalar_gc_field_interior_parts(place)?;
+    fn field_interior_dict_key(
+        &self,
+        place: &Place,
+    ) -> Result<Option<FieldInteriorDictKey>, LowerError> {
+        let Some((inner, payload)) = self.scalar_gc_field_interior_parts(place)? else {
+            return Ok(None);
+        };
         let (owner_def_id, owner_generics) = self.owner_place_identity(&inner.ty);
-        if let Some((owner, name, ty, owner_id, _)) = self.resolve_adt_field(&inner.ty, payload) {
-            Some(FieldInteriorDictKey {
+        if let Some((owner, name, ty, owner_id, _)) = self.resolve_adt_field(&inner.ty, payload)? {
+            Ok(Some(FieldInteriorDictKey {
                 owner_id,
                 owner_fallback: owner,
                 owner_def_id,
                 owner_generics,
                 field_name: name,
                 field_ty: tyref_to_ast_string(&ty, self.llbc),
-            })
+            }))
         } else if let Some((owner, name, _, _)) =
-            self.opaque_scalar_field(&inner.ty, &place.ty, payload)
+            self.opaque_scalar_field(&inner.ty, &place.ty, payload)?
         {
-            Some(FieldInteriorDictKey {
+            Ok(Some(FieldInteriorDictKey {
                 owner_id: None,
                 owner_fallback: owner,
                 owner_def_id,
                 owner_generics,
                 field_name: name,
                 field_ty: tyref_to_ast_string(&place.ty, self.llbc),
-            })
+            }))
         } else {
-            let (_, field_idx) = indexed_field_parts(payload)?;
-            Some(FieldInteriorDictKey {
+            let Some((_, field_idx)) = indexed_field_parts(payload) else {
+                return Ok(None);
+            };
+            Ok(Some(FieldInteriorDictKey {
                 owner_id: None,
                 owner_fallback: format!("opaque#{field_idx}"),
                 owner_def_id,
                 owner_generics,
                 field_name: format!("__pos_{field_idx}"),
                 field_ty: tyref_to_ast_string(&place.ty, self.llbc),
-            })
+            }))
         }
     }
 
@@ -4254,22 +4261,27 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn field_interior_repr_from_place(
         &self,
         place: &Place,
-    ) -> Option<Rc<FieldInteriorRepr>> {
-        let dict_key = self.field_interior_dict_key(place)?;
-        Some(Rc::new(FieldInteriorRepr {
+    ) -> Result<Option<Rc<FieldInteriorRepr>>, LowerError> {
+        let Some(dict_key) = self.field_interior_dict_key(place)? else {
+            return Ok(None);
+        };
+        Ok(Some(Rc::new(FieldInteriorRepr {
             dict_key,
             place: clone_place(place),
-        }))
+        })))
     }
 
     /// Fresh `Rc` per `Rvalue::Ref` / `Rvalue::RawPtr`. Shared among
     /// copies, overlays, and merges of that binding; not interned per
     /// key (unlike `RPythonTyper.getrepr`'s `reprs` cache). Equality is
     /// by `dict_key`.
-    fn field_interior_repr_from_ref(&self, rvalue: &Rvalue) -> Option<Rc<FieldInteriorRepr>> {
+    fn field_interior_repr_from_ref(
+        &self,
+        rvalue: &Rvalue,
+    ) -> Result<Option<Rc<FieldInteriorRepr>>, LowerError> {
         let place = match rvalue {
             Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
-            _ => return None,
+            _ => return Ok(None),
         };
         self.field_interior_repr_from_place(place)
     }
@@ -4363,14 +4375,12 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         repr: &FieldInteriorRepr,
     ) -> Result<Variable, LowerError> {
-        let (inner, _) = self
-            .scalar_gc_field_interior_parts(&repr.place)
-            .ok_or_else(|| {
-                LowerError::Unsupported(format!(
-                    "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
+        let Some((inner, _)) = self.scalar_gc_field_interior_parts(&repr.place)? else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
                  (`rptr.py` `InteriorPtrRepr.__init__`)"
-                ))
-            })?;
+            )));
+        };
         self.resolve_place(mir_bb, clone_place(inner))
     }
 
@@ -4379,7 +4389,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         place: &Place,
     ) -> Result<Option<(Variable, Rc<FieldInteriorRepr>)>, LowerError> {
-        let Some(repr) = self.field_interior_repr_from_place(place) else {
+        let Some(repr) = self.field_interior_repr_from_place(place)? else {
             return Ok(None);
         };
         let parent = self.field_interior_parent_from_repr(mir_bb, &repr)?;
@@ -4515,7 +4525,7 @@ impl<'a> Lowering<'a> {
         if dest >= self.local_var.len() {
             return Ok(false);
         }
-        if let Some(repr) = self.field_interior_repr_from_ref(rvalue) {
+        if let Some(repr) = self.field_interior_repr_from_ref(rvalue)? {
             let place = match rvalue {
                 Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
                 _ => return Ok(false),
@@ -4530,11 +4540,11 @@ impl<'a> Lowering<'a> {
             if self.field_ref_base_is_opaque_call_result(place) {
                 return Ok(false);
             }
-            let (inner, _) = self.scalar_gc_field_interior_parts(place).ok_or_else(|| {
-                LowerError::Unsupported(format!(
+            let Some((inner, _)) = self.scalar_gc_field_interior_parts(place)? else {
+                return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: field-interior local {dest} lost its owner"
-                ))
-            })?;
+                )));
+            };
             let owner = self.resolve_place(mir_bb, clone_place(inner))?;
             self.local_var[dest] = Some(LocalValue::FieldInterior(owner, repr));
             return Ok(true);
@@ -4617,16 +4627,20 @@ impl<'a> Lowering<'a> {
     /// (`InteriorPtrRepr`; `ann_cast_ptr_to_adr` rejects an interior
     /// pointer). `q = &*p` of a raw primitive pointer is
     /// `cast_ptr_to_adr`.
-    fn apply_scalar_address_rvalue(&mut self, dest: usize, rvalue: &Rvalue) -> bool {
+    fn apply_scalar_address_rvalue(
+        &mut self,
+        dest: usize,
+        rvalue: &Rvalue,
+    ) -> Result<bool, LowerError> {
         if dest >= self.local_var.len() {
-            return false;
+            return Ok(false);
         }
         if let Some(src) = whole_local_copy_source(rvalue)
             && let Some(LocalValue::ScalarAddress(addr, kind)) =
                 self.local_var.get(src).cloned().flatten()
         {
             self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, kind));
-            return true;
+            return Ok(true);
         }
         if let Rvalue::Ref {
             kind: borrow_kind, ..
@@ -4637,7 +4651,7 @@ impl<'a> Lowering<'a> {
                 self.local_var.get(src).cloned().flatten()
         {
             self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, addr_kind));
-            return true;
+            return Ok(true);
         }
         if let Rvalue::RawPtr { .. } = rvalue
             && let Some(src) = atomic_pure_reborrow_source(rvalue)
@@ -4649,18 +4663,18 @@ impl<'a> Lowering<'a> {
                 ScalarAddressKind::Interior => LocalValue::ScalarAddress(addr, kind),
             };
             self.local_var[dest] = Some(dest_value);
-            return true;
+            return Ok(true);
         }
         if let Rvalue::Ref { .. } = rvalue
             && let Some(src) = atomic_pure_reborrow_source(rvalue)
             && let Some(place) = borrowed_place_referent(rvalue)
-            && self.current_raw_address_reborrow_inner(&place).is_some()
+            && self.current_raw_address_reborrow_inner(&place)?.is_some()
             && let Some(LocalValue::One(addr)) = self.local_var.get(src).cloned().flatten()
         {
             self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, ScalarAddressKind::Raw));
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Whether `_i = &place` / `&raw place` records `place` on
@@ -4683,27 +4697,27 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
         rvalue: &Rvalue,
         place: &Place,
-    ) -> bool {
-        if self.current_raw_address_reborrow_inner(place).is_some() {
-            return false;
+    ) -> Result<bool, LowerError> {
+        if self.current_raw_address_reborrow_inner(place)?.is_some() {
+            return Ok(false);
         }
         // Same decision as `apply_field_interior_rvalue`: construction
         // (`field_interior_repr_from_ref`) or inherit of a live
         // FieldInterior reborrow. Not a use-scan.
-        if self.field_interior_repr_from_ref(rvalue).is_some()
+        if self.field_interior_repr_from_ref(rvalue)?.is_some()
             && !self.field_ref_base_is_opaque_call_result(place)
         {
-            return false;
+            return Ok(false);
         }
         if atomic_pure_reborrow_source(rvalue).is_some_and(|src| self.is_field_interior_local(src))
         {
-            return false;
+            return Ok(false);
         }
         let cell_reborrow = self
             .reborrow_cell_param(place)
             .or_else(|| self.deref_cell_param_local(place))
             .is_some();
-        cell_reborrow || !self.multi_assigned_locals.contains(&dest_local)
+        Ok(cell_reborrow || !self.multi_assigned_locals.contains(&dest_local))
     }
 
     pub(in crate::front::mir) fn lower_assign(
@@ -4986,7 +5000,7 @@ impl<'a> Lowering<'a> {
                     // Const byte-string STR: `&s` aliases the Constant
                     // (`rstr.py` `ll_stritem_nonneg`). Recording the array
                     // local would peel a later Index of `*_t` to a dead slot.
-                    if self.records_atomic_ref_place(local, &rvalue, &place)
+                    if self.records_atomic_ref_place(local, &rvalue, &place)?
                         && self.place_const_byte_str_alias(&place).is_none()
                     {
                         self.atomic_ref_place.insert(local, place);
@@ -5019,7 +5033,7 @@ impl<'a> Lowering<'a> {
                 // consumes the rvalue, so `.N` reads of the local can
                 // later emit a symmetric `FieldRead __pos_<N>` carrying
                 // the same owner (see `resolve_place`).
-                let positional_owner = self.positional_aggregate_owner(&rvalue, &dest_ty);
+                let positional_owner = self.positional_aggregate_owner(&rvalue, &dest_ty)?;
                 // `as_bytes()` marks its dest; a later `Copy` / `&*view`
                 // assign must keep the mark so `slice::len` / `Rvalue::Len`
                 // still emit `__strlen` rather than `arraylen_gc`.
@@ -5131,7 +5145,7 @@ impl<'a> Lowering<'a> {
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
                 }
-                if self.apply_scalar_address_rvalue(dest_local, &rvalue) {
+                if self.apply_scalar_address_rvalue(dest_local, &rvalue)? {
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
                 }
@@ -5260,14 +5274,14 @@ impl<'a> Lowering<'a> {
                             self.emit_dyn_fat_field_write(mir_bb, *inner, elem, ptr, meta)
                         }
                         None => {
-                            let field = self.dyn_fat_write_field_name(&inner, &elem);
+                            let field = self.dyn_fat_write_field_name(&inner, &elem)?;
                             Err(LowerError::Unsupported(format!(
                                 "bb{mir_bb}: one-word dyn-fat write into field {field}"
                             )))
                         }
                     };
                 }
-                let value = match self.field_write_inline_const(&inner, &elem, &rvalue, &dest_ty) {
+                let value = match self.field_write_inline_const(&inner, &elem, &rvalue, &dest_ty)? {
                     // An int / bool / float field write keeps its constant
                     // operand inline (`LinkArg::Const`) instead of
                     // materialising a `ConstInt` / `ConstFloat` + copy into

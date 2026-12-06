@@ -5853,8 +5853,7 @@ fn foreign_instantiation_exact_layout_size_from_charon_or_repr_c() {
         layout_struct_unresolved_offsets(&[("a", u8_ty.clone()), ("b", u64_ty.clone())], c_repr);
     let td = repr_c.type_by_id(0).expect("Pair");
     assert!(
-        td.layout_for_target(&repr_c, &super::layout_target())
-            .is_none(),
+        super::super::harvest_layout_for_target(td, &repr_c, &super::layout_target()).is_none(),
         "unresolved offsets must decline layout_for_target"
     );
     let exact = super::super::foreign_instantiation_exact_layout(&repr_c, td, &subst)
@@ -6006,8 +6005,7 @@ fn foreign_instantiation_exact_layout_repr_c_align32() {
     let llbc = layout_struct_unresolved_offsets(&[("a", u64_ty)], c_repr);
     let td = llbc.type_by_id(0).expect("Pair");
     assert!(
-        td.layout_for_target(&llbc, &super::layout_target())
-            .is_none(),
+        super::super::harvest_layout_for_target(td, &llbc, &super::layout_target()).is_none(),
         "unresolved offsets must decline layout_for_target"
     );
     let exact =
@@ -6041,13 +6039,13 @@ fn foreign_instantiation_exact_layout_ignores_foreign_triple_only() {
     );
     if target.is_empty() {
         assert!(
-            td.layout_for_target(&llbc, &target).is_none(),
+            super::super::harvest_layout_for_target(td, &llbc, &target).is_none(),
             "empty TARGET: unresolved foreign offsets decline layout_for_target"
         );
     } else {
         assert!(
-            td.layout_for_target(&llbc, &target).is_some(),
-            "sole foreign-triple entry still feeds layout_for_target"
+            super::super::harvest_layout_for_target(td, &llbc, &target).is_none(),
+            "sole foreign-triple entry must not feed harvest_layout_for_target"
         );
         assert!(
             !td.has_layout_entry_for(&target),

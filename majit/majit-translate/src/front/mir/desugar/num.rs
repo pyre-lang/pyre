@@ -731,7 +731,7 @@ impl<'a> Lowering<'a> {
         };
         if let Some((item_ty, itemsize, is_item_signed)) = self
             .raw_word_descr(dest_ty)
-            .or_else(|| self.span_raw_for_ty(dest_ty))
+            .or(self.span_raw_for_ty(dest_ty)?)
         {
             let bb_id = self.emit_bb(mir_bb);
             let offset = self
@@ -765,7 +765,7 @@ impl<'a> Lowering<'a> {
         // A residual `core::ptr::const_ptr::<Impl>::read` has no code
         // address, so the walker sets `symbolic_residual_abort` and
         // `run_blackhole_interp_to_cancel_tracing` refuses the frames.
-        if self.move_plan(dest_ty).is_some() {
+        if self.move_plan(dest_ty)?.is_some() {
             let place = Place {
                 kind: PlaceKind::Projection(
                     Box::new(Place {
@@ -1261,8 +1261,8 @@ impl<'a> Lowering<'a> {
                 suffix,
                 payload_ty: ValueType::Int,
                 sum: None,
-                ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok"),
-                err_vsid: self.stamp_variant_vsid(dest_ty, "Err"),
+                ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok")?,
+                err_vsid: self.stamp_variant_vsid(dest_ty, "Err")?,
             });
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
@@ -1433,10 +1433,10 @@ impl<'a> Lowering<'a> {
         else {
             return Ok(false);
         };
-        let Some(size) = self.size_align_const_uint(false, ty) else {
+        let Some(size) = self.size_align_const_uint(false, ty)? else {
             return Ok(false);
         };
-        let Some(align) = self.size_align_const_uint(true, ty) else {
+        let Some(align) = self.size_align_const_uint(true, ty)? else {
             return Ok(false);
         };
         let bb_id = self.emit_bb(mir_bb);

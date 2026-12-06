@@ -183,6 +183,45 @@ pub fn layout_sidecar_filename(crate_stem: &str, target: &str) -> String {
     format!("{crate_stem}.{target}.layouts.ullbc")
 }
 
+/// Crate stems whose `.layouts.ullbc` sidecars the prepass consumes on a
+/// cross target. `include_optional_product` is the same signal
+/// `codegen_cache_key` folds (`CARGO_FEATURE_PYRE_MODULE`).
+///
+/// `pyre-jit` is always present: the prepass lowers pyre-jit bodies for the
+/// target (`GraphBodyProvider::declare_crate` from
+/// `register_configured_jitdrivers`), and those bodies read pyre-jit's own
+/// type layouts (`pyre_jit::eval::LoopResult`'s enum host tag).
+pub fn layout_sidecar_crate_stems(include_optional_product: bool) -> &'static [&'static str] {
+    if include_optional_product {
+        &[
+            "majit-rlib",
+            "pyre-object",
+            "pyre-interpreter",
+            "pyre-module",
+            "pyre-jit",
+        ]
+    } else {
+        &["majit-rlib", "pyre-object", "pyre-interpreter", "pyre-jit"]
+    }
+}
+
+/// Layout-sidecar artefact names a prepass with this `target` / `host` /
+/// `pyre-module` feature consumes. Empty when `target` is not a cross
+/// target.
+pub fn layout_sidecar_names(
+    target: &str,
+    host: &str,
+    include_optional_product: bool,
+) -> Vec<String> {
+    if !is_cross_target(target, host) {
+        return Vec::new();
+    }
+    layout_sidecar_crate_stems(include_optional_product)
+        .iter()
+        .map(|crate_name| layout_sidecar_filename(crate_name, target))
+        .collect()
+}
+
 /// RPython: `symbolic.get_field_token` + `symbolic.get_size` provider.
 ///
 /// Supplies struct layouts for the codewriter pipeline. Each struct is
@@ -780,6 +819,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn layout_sidecar_names_are_empty_when_not_cross() {
+        let host = "aarch64-apple-darwin";
+        assert!(layout_sidecar_names(host, host, true).is_empty());
+        assert!(layout_sidecar_names("", host, true).is_empty());
+        assert!(layout_sidecar_names(host, host, false).is_empty());
+    }
+
+    #[test]
+    fn layout_sidecar_names_include_jit_crate_when_cross_and_product_iff_flag() {
+        let host = "aarch64-apple-darwin";
+        let target = "wasm32-unknown-unknown";
+        let with_module = layout_sidecar_names(target, host, true);
+        let without_module = layout_sidecar_names(target, host, false);
+        assert!(with_module.iter().any(|n| n.starts_with("pyre-module.")));
+        assert!(
+            without_module
+                .iter()
+                .all(|n| !n.starts_with("pyre-module."))
+        );
+        assert_eq!(
+            without_module,
+            vec![
+                "majit-rlib.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+                "pyre-object.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+                "pyre-interpreter.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+                "pyre-jit.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+            ]
+        );
+        assert_eq!(
+            with_module,
+            vec![
+                "majit-rlib.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+                "pyre-object.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+                "pyre-interpreter.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+                "pyre-module.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+                "pyre-jit.wasm32-unknown-unknown.layouts.ullbc".to_string(),
+            ]
+        );
+        assert!(layout_sidecar_crate_stems(true).contains(&"pyre-jit"));
+        assert!(layout_sidecar_crate_stems(false).contains(&"pyre-jit"));
+    }
     /// `get_field_descr(STRUCT, fieldname)` reads FIELD off STRUCT. An
     /// exact layout whose identity has no registry spelling must not
     /// borrow another STRUCT's rows because the field names match.

@@ -1524,7 +1524,7 @@ impl<'a> Lowering<'a> {
                             .get("types")
                             .and_then(serde_json::Value::as_array)
                             .and_then(|a| a.first())
-                        && let Some(size) = self.size_align_const_uint(want_align, ty)
+                        && let Some(size) = self.size_align_const_uint(want_align, ty)?
                     {
                         let res = self
                             .graph
@@ -2091,7 +2091,7 @@ impl<'a> Lowering<'a> {
                 // ordinary lowering.
                 if args.len() == 1
                     && let Some(root) =
-                        self.deref_cast_root(&reg, &call.dest.ty, first_arg_ty.as_ref())
+                        self.deref_cast_root(&reg, &call.dest.ty, first_arg_ty.as_ref())?
                 {
                     let res = self
                         .graph
@@ -4695,7 +4695,8 @@ impl<'a> Lowering<'a> {
                     if let Some((template, parent)) = foldable
                         && (ordering.as_deref() == Some("Relaxed")
                             || (is_acquire
-                                && self.atomic_template_final_field_is_quasi_immutable(&template)))
+                                && self
+                                    .atomic_template_final_field_is_quasi_immutable(&template)?))
                     {
                         let value = self.fold_atomic_field_on_captured_parent(
                             template,
@@ -4833,9 +4834,12 @@ impl<'a> Lowering<'a> {
                     });
                     let want_fold = ordering.as_deref() == Some("Relaxed")
                         || (ordering.as_deref() == Some("Release")
-                            && template.is_some_and(|place| {
-                                self.atomic_template_final_field_is_quasi_immutable(place)
-                            }));
+                            && match template {
+                                Some(place) => {
+                                    self.atomic_template_final_field_is_quasi_immutable(place)?
+                                }
+                                None => false,
+                            });
                     let sources = recv
                         .map(|local| self.atomic_receiver_sources(mir_bb, local))
                         .unwrap_or_default();
@@ -5905,14 +5909,12 @@ impl<'a> Lowering<'a> {
                 if args.len() == 1
                     && regular_call_name_path(&reg, self.llbc)
                         .is_some_and(|path| items_block_accessor_returns_its_block(&path))
-                    && (arg_locals
-                        .first()
-                        .copied()
-                        .flatten()
-                        .is_some_and(|local| self.local_is_fixed_object_array(local))
-                        || first_arg_ty
-                            .as_ref()
-                            .is_some_and(|ty| self.tyref_is_scalar_flexible_gcarray(ty)))
+                    && (match arg_locals.first().copied().flatten() {
+                        Some(local) => self.local_is_fixed_object_array(local)?,
+                        None => false,
+                    } || first_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| self.tyref_is_scalar_flexible_gcarray(ty)))
                 {
                     self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     let target_bb = self.block_id[target];
@@ -5934,11 +5936,10 @@ impl<'a> Lowering<'a> {
                 // `FixedObjectArray` vs the header).
                 if args.len() == 1
                     && self.is_items_block_capacity(&reg)
-                    && arg_locals
-                        .first()
-                        .copied()
-                        .flatten()
-                        .is_some_and(|local| self.local_is_fixed_object_array(local))
+                    && match arg_locals.first().copied().flatten() {
+                        Some(local) => self.local_is_fixed_object_array(local)?,
+                        None => false,
+                    }
                 {
                     let res = self
                         .graph
@@ -5969,11 +5970,10 @@ impl<'a> Lowering<'a> {
                 // the header).
                 if args.len() == 1
                     && self.is_items_block_items_base(&reg)
-                    && arg_locals
-                        .first()
-                        .copied()
-                        .flatten()
-                        .is_some_and(|local| self.local_is_fixed_object_array(local))
+                    && match arg_locals.first().copied().flatten() {
+                        Some(local) => self.local_is_fixed_object_array(local)?,
+                        None => false,
+                    }
                 {
                     self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     let target_bb = self.block_id[target];
@@ -7898,7 +7898,7 @@ impl<'a> Lowering<'a> {
                 let vtable_slot = vtable_slot_under_fn_ptr_cast(self.llbc, self.body, &dyn_operand)
                     .or_else(|| fnptr_field_under_use(self.llbc, self.body, &dyn_operand))
                     .unwrap_or_else(|| dyn_operand.clone());
-                let indirect = self.dyn_indirect_target(&vtable_slot);
+                let indirect = self.dyn_indirect_target(&vtable_slot)?;
                 let fnptr_field = self.fnptr_struct_field_target(&vtable_slot);
                 // A stored `Ptr(FuncType)` call site in RPython writes
                 // `cast_instance_to_base_ptr` or `cast_instance_to_gcref`
@@ -9154,7 +9154,7 @@ impl<'a> Lowering<'a> {
                 second_arg_ty.as_ref(),
                 &call.dest.ty,
                 &result_var,
-            ) {
+            )? {
             self.option_ok_or_else_try_sites.push(site);
             true
         } else {
@@ -9271,8 +9271,8 @@ impl<'a> Lowering<'a> {
                             self.llbc,
                             self.static_addrs.error_carrier,
                         ),
-                        ok_vsid: self.stamp_variant_vsid(&call.dest.ty, "Ok"),
-                        err_vsid: self.stamp_variant_vsid(&call.dest.ty, "Err"),
+                        ok_vsid: self.stamp_variant_vsid(&call.dest.ty, "Ok")?,
+                        err_vsid: self.stamp_variant_vsid(&call.dest.ty, "Err")?,
                     });
             }
         }
@@ -9429,9 +9429,10 @@ impl<'a> Lowering<'a> {
             // Tuple-struct / tuple-variant constructor (`AdtConstructor`)
             // has no graph; `constructor_fn_item_shape` is the aggregate
             // `ClassDesc.pycall` / `InstanceRepr.new_instance` builds.
-            let fn_item_ctor = fn_item_fd
-                .filter(|fd| fd.is_adt_constructor())
-                .and_then(|fd| self.constructor_fn_item_shape(fd, &elem_tyref));
+            let fn_item_ctor = match fn_item_fd.filter(|fd| fd.is_adt_constructor()) {
+                Some(fd) => self.constructor_fn_item_shape(fd, &elem_tyref)?,
+                None => None,
+            };
             let fn_item_segments = if call_once_owner.is_empty() {
                 self.tyref_fn_item_segments(&f_ty).or_else(|| {
                     self.tyref_peel_ref_to_pointee(&f_ty)
@@ -9667,8 +9668,8 @@ impl<'a> Lowering<'a> {
                             option_owner,
                             some_owner,
                             index_ty,
-                            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
-                            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
+                            some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
+                            none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
                         },
                     );
                 }
@@ -9898,7 +9899,7 @@ impl<'a> Lowering<'a> {
                 &call.dest.ty,
                 &result_var,
                 closure_arg,
-            )
+            )?
         {
             self.checked_arith_ok_or_else_sites.push(site);
         }
@@ -9972,7 +9973,7 @@ impl<'a> Lowering<'a> {
                     &result_var,
                     payload_hint,
                     bits,
-                ) {
+                )? {
                     self.checked_arith_uint_sites.push(site);
                 }
             }
@@ -10006,8 +10007,8 @@ impl<'a> Lowering<'a> {
             && args.len() == 2
             && crate::front::from_size_align::is_layout_from_size_align_target(target)
             && let Some(site) = self
-                .recognize_from_size_align_call_site(dest_class_ty, &result_var)
-                .or_else(|| self.recognize_from_size_align_call_site(&call.dest.ty, &result_var))
+                .recognize_from_size_align_call_site(dest_class_ty, &result_var)?
+                .or(self.recognize_from_size_align_call_site(&call.dest.ty, &result_var)?)
         {
             self.from_size_align_call_sites.push(site);
         }
@@ -10037,7 +10038,8 @@ impl<'a> Lowering<'a> {
             && args.len() == 1
             && crate::front::slice_get::is_result_ok_call_target(target)
             && crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc)
-            && let Some(site) = self.recognize_from_size_align_ok_site(&call.dest.ty, &result_var)
+            && let Some(site) =
+                self.recognize_from_size_align_ok_site(&call.dest.ty, &result_var)?
         {
             self.from_size_align_sites.push(site);
         }
@@ -10069,7 +10071,8 @@ impl<'a> Lowering<'a> {
         } = &op_kind
             && args.len() == 1
             && name == "branch"
-            && let Some(site) = self.recognize_result_try_site(first_arg_ty.as_ref(), &result_var)
+            && let Some(site) =
+                self.recognize_result_try_site(first_arg_ty.as_ref(), &result_var)?
         {
             self.result_try_sites.push(site);
         }
@@ -10086,7 +10089,7 @@ impl<'a> Lowering<'a> {
         } = &op_kind
             && args.len() == 1
             && fmt_path_ends_with(segments, &["slice", "<Impl>", "first"])
-            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)
+            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
             self.annotate_slice_first_site(
                 &mut site,
@@ -10106,7 +10109,7 @@ impl<'a> Lowering<'a> {
         } = &op_kind
             && args.len() == 1
             && fmt_path_ends_with(segments, &["slice", "<Impl>", "last"])
-            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)
+            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
             site.access = crate::front::slice_first::SliceAccess::Last;
             self.annotate_slice_first_site(
@@ -10127,7 +10130,7 @@ impl<'a> Lowering<'a> {
         } = &op_kind
             && args.len() == 1
             && fmt_path_ends_with(segments, &["slice", "<Impl>", "last_mut"])
-            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)
+            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
             site.access = crate::front::slice_first::SliceAccess::Last;
             self.annotate_slice_first_site(
@@ -10182,7 +10185,7 @@ impl<'a> Lowering<'a> {
                     &result_var,
                     item_ty,
                     array_type_id,
-                )
+                )?
             {
                 site.object_array_type_id = slice_object_array_type_id.clone();
                 if payload_is_element_addr {
@@ -10236,7 +10239,7 @@ impl<'a> Lowering<'a> {
                 .iter()
                 .find(|range_site| range_site.range_result == args[1])
                 .cloned()
-            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)
+            && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
             site.access = crate::front::slice_first::SliceAccess::RangeFrom {
                 range: range_site.range_result,
@@ -10355,7 +10358,7 @@ impl<'a> Lowering<'a> {
                 second_arg_fn_item.as_deref(),
                 &call.dest.ty,
                 &result_var,
-            )
+            )?
         {
             self.result_map_err_sites.push(site);
         }
@@ -10397,14 +10400,14 @@ impl<'a> Lowering<'a> {
                 second_arg_fn_decl,
                 &call.dest.ty,
                 &result_var,
-            )
+            )?
         {
             self.disc_combinator_sites.push(site);
         }
         let op_kind =
-            self.rewrite_equal_layout_result_branch(op_kind, first_arg_ty.as_ref(), &call.dest.ty);
+            self.rewrite_equal_layout_result_branch(op_kind, first_arg_ty.as_ref(), &call.dest.ty)?;
         let mut op_kind =
-            self.stamp_result_branch_payloads(op_kind, first_arg_ty.as_ref(), &call.dest.ty);
+            self.stamp_result_branch_payloads(op_kind, first_arg_ty.as_ref(), &call.dest.ty)?;
         if from_bytes_identity && !resolved_call_args.is_empty() {
             // `rstr.STR` stores the UTF-8/WTF-8 bytes in the string itself
             // (`rutf8` reads that same buffer), so a Wtf8 view of those
@@ -12147,8 +12150,8 @@ impl Lowering<'_> {
                 result_ty: ValueType::Bool,
             },
         });
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some")?;
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None")?;
         let option_owner_some = option_owner.clone();
         let some_owner_some = some_owner.clone();
         let payload_ty_some = payload_ty.clone();

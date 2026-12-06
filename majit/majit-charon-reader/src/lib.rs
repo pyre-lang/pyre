@@ -27,9 +27,9 @@ pub use raw_body::RawBody;
 pub use schema::{AssocType, ImplGenericsLens, ImplMethod, LlbcFile};
 pub use ullbc::{
     BasicBlock, ClosureSrc, FieldDecl, FunDecl, FunGenerics, FunSrc, GlobalDecl, GlobalKind,
-    GlobalTy, GlobalValue, Locals, Statement, StmtKind, TagEncoding, TagLayout, TermKind,
-    TraitClauseBound, TraitDecl, TraitMethod, TypeDecl, TypeDeclKind, TypeDeclSrc, Unstructured,
-    VariantDecl,
+    GlobalTy, GlobalValue, LayoutClass, LayoutUseError, Locals, Statement, StmtKind, TagEncoding,
+    TagLayout, TermKind, TraitClauseBound, TraitDecl, TraitMethod, TypeDecl, TypeDeclKind,
+    TypeDeclSrc, Unstructured, VariantDecl,
 };
 
 use serde::Deserialize;
@@ -114,6 +114,12 @@ pub struct Llbc {
     /// the translator. A pointer to that ADT is the exception value `raise`
     /// stores, not a raw address. Empty until published.
     exception_carrier: parking_lot::RwLock<String>,
+    /// This artefact's own cross-target layout sidecar, when the prepass
+    /// attached one. Layout lookups for a distinct `TARGET` read that
+    /// sidecar's TypeDecls (paired by `name_path` plus instantiation
+    /// identity; `def_id` is per-extraction) and resolve `Deduplicated`
+    /// ids against the sidecar's tables.
+    layout_sidecar: Option<Box<Llbc>>,
     /// Dedup id of `register_eval_override`'s first parameter, resolved
     /// once from every `FunDecl` this artefact carries (local and
     /// external). `None` once the scan has finished without a match.
@@ -530,6 +536,7 @@ impl Llbc {
             profilefunc_spellings: parking_lot::RwLock::new(Vec::new()),
             root_stack_effects: parking_lot::RwLock::new((Vec::new(), Vec::new())),
             exception_carrier: parking_lot::RwLock::new(String::new()),
+            layout_sidecar: None,
             eval_fn_type_id: std::sync::OnceLock::new(),
             body_crate_roots: std::sync::OnceLock::new(),
             stack_sensitive_fns: parking_lot::RwLock::new(Vec::new()),
@@ -1469,6 +1476,34 @@ impl Llbc {
         &self.file.translated.crate_name
     }
 
+    /// Pair this host artefact with its own layout sidecar. Sidecar
+    /// `Deduplicated` layout ids resolve against the sidecar's tables.
+    pub fn attach_layout_sidecar(&mut self, sidecar: Llbc) {
+        debug_assert!(
+            sidecar.layout_sidecar.is_none(),
+            "layout sidecar must not itself carry a sidecar"
+        );
+        self.layout_sidecar = Some(Box::new(sidecar));
+    }
+
+    /// The attached layout sidecar, if any.
+    pub fn layout_sidecar(&self) -> Option<&Llbc> {
+        self.layout_sidecar.as_deref()
+    }
+
+    /// Sidecar TypeDecl for `td`. Pairing stays inside this artefact's
+    /// sidecar: a unique `name_path` matches; an ambiguous template path
+    /// matches only the candidate whose instantiation identity agrees.
+    /// Instantiation Adt ids are rewritten to each artefact's own
+    /// `name_path`, so host and sidecar `def_id` spaces stay separate.
+    pub fn sidecar_type_decl(&self, td: &ullbc::TypeDecl) -> Option<&ullbc::TypeDecl> {
+        let side = self.layout_sidecar.as_deref()?;
+        let path = td.item_meta.name_path_str();
+        let want = sidecar_pair_key(self, td);
+        side.type_decls_named(path)
+            .find(|cand| sidecar_pair_key(side, cand) == want)
+    }
+
     /// The one pointer width, in bytes, shared by every extraction target in
     /// this artefact.  RPython's translator carries this on its target system
     /// configuration; Charon's ordered `target_information` rows are the
@@ -1479,6 +1514,100 @@ impl Llbc {
         let width = rows.next()?.value.target_pointer_size;
         rows.all(|row| row.value.target_pointer_size == width)
             .then_some(width)
+    }
+}
+
+/// Pairing key for a TypeDecl against a layout sidecar. `name_path` is
+/// the template; instantiation Adt ids become that artefact's
+/// `name_path` so host and sidecar `def_id` spaces do not have to agree.
+fn sidecar_pair_key(llbc: &Llbc, td: &ullbc::TypeDecl) -> String {
+    let path = td.item_meta.name_path_str();
+    match td.item_meta.instantiation() {
+        None => path.to_string(),
+        Some(inst) => format!(
+            "{path}#{}",
+            rewrite_sidecar_ty(llbc, inst, 0, TyRewriteCtx::Any)
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TyRewriteCtx {
+    Any,
+    TypesArray,
+}
+
+fn rewrite_sidecar_ty(llbc: &Llbc, v: &serde_json::Value, depth: u8, ctx: TyRewriteCtx) -> String {
+    if depth > 24 {
+        return "?".into();
+    }
+    if let Some(id) = v.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+        return match llbc.dedup_body(id) {
+            Some(body) => rewrite_sidecar_ty(llbc, body, depth + 1, TyRewriteCtx::Any),
+            None => format!("#{id}"),
+        };
+    }
+    if let Some(pair) = v.get("Value").and_then(serde_json::Value::as_array)
+        && pair.len() == 2
+    {
+        return rewrite_sidecar_ty(llbc, &pair[1], depth + 1, TyRewriteCtx::Any);
+    }
+    if let Some(adt) = v.get("Adt") {
+        let name = if let Some(id) = adt.get("id").and_then(serde_json::Value::as_u64) {
+            llbc.type_by_id(id)
+                .map(|td| td.item_meta.name_path_str().to_string())
+                .unwrap_or_else(|| format!("id:{id}"))
+        } else if let Some(builtin) = adt.get("builtin").and_then(serde_json::Value::as_str) {
+            builtin.to_string()
+        } else {
+            "?".into()
+        };
+        let gens = adt
+            .get("generics")
+            .map(|g| rewrite_sidecar_ty(llbc, g, depth + 1, TyRewriteCtx::Any))
+            .unwrap_or_default();
+        return format!("{name}<{gens}>");
+    }
+    match v {
+        serde_json::Value::Array(items) => {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    if matches!(ctx, TyRewriteCtx::TypesArray) {
+                        if let Some(id) = item.as_u64() {
+                            if let Some(td) = llbc.type_by_id(id) {
+                                return td.item_meta.name_path_str().to_string();
+                            }
+                        }
+                    }
+                    rewrite_sidecar_ty(llbc, item, depth + 1, TyRewriteCtx::Any)
+                })
+                .collect();
+            format!("[{}]", inner.join(","))
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    let child_ctx = if k == "types" {
+                        TyRewriteCtx::TypesArray
+                    } else {
+                        TyRewriteCtx::Any
+                    };
+                    format!(
+                        "{k}:{}",
+                        rewrite_sidecar_ty(llbc, &map[k], depth + 1, child_ctx)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Null => "null".into(),
     }
 }
 
@@ -1803,6 +1932,7 @@ mod tests {
             .type_by_id(0)
             .expect("S")
             .layout_for_target(&l, "t")
+            .unwrap()
             .expect("layout");
         assert_eq!(layout.size, Some(3));
         assert_eq!(layout.align, Some(0));
@@ -1837,6 +1967,7 @@ mod tests {
             .type_by_id(0)
             .expect("S")
             .layout_for_target(&l, "t")
+            .unwrap()
             .expect("layout");
         assert_eq!(layout.struct_field_offset(0), Some(16));
         assert_eq!(layout.struct_field_offset(1), Some(8));
@@ -1869,6 +2000,7 @@ mod tests {
             l.type_by_id(0)
                 .expect("decl")
                 .layout_for_target(&l, "t")
+                .unwrap()
                 .is_none()
         );
     }

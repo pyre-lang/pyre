@@ -66,6 +66,7 @@ fn main() {
         total += 1;
         let is_zero_sized = td
             .layout_for_target(&llbc, "")
+            .unwrap()
             .is_some_and(|l| l.size == Some(0));
         if !is_zero_sized {
             continue;
@@ -106,6 +107,7 @@ fn main() {
         .flatten()
         .filter(|td| {
             td.layout_for_target(&llbc, "")
+                .unwrap()
                 .is_some_and(|l| l.size == Some(0))
                 && !type_decl_is_fieldless_enum(td)
         })
