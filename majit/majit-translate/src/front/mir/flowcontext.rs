@@ -831,6 +831,8 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Startblock Repr instantiation (`bindinputargs`). All-`One` is today's
     /// harvest graph.
     pub(in crate::front::mir) input_bindings: BindingKey,
+    /// FunDecl id of this graph (`notify` caller identity).
+    pub(in crate::front::mir) fn_id: u64,
     /// `FunctionDesc.cachedgraph` for this lowering session.
     pub(in crate::front::mir) binding_graphs:
         Option<&'a std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
@@ -2692,6 +2694,7 @@ impl<'a> Lowering<'a> {
             gc_root_effects: None,
             gc_root_only_dropped: None,
             input_bindings,
+            fn_id: 0,
             binding_graphs,
             struct_field_attrs,
             func_hints,
@@ -2926,11 +2929,15 @@ impl<'a> Lowering<'a> {
     }
 
     /// `FunctionDesc.cachedgraph` + `recursivecall` at a look-inside Call.
+    /// `None` is no graph: lowering failed, so the call is not a
+    /// look-inside into a graph. `find_all_graphs` residualizes a missing
+    /// graph (`func.graph.is_none()`). `s_ImpossibleValue` (`One`) is only
+    /// the in-progress seed.
     pub(in crate::front::mir) fn ensure_cached_graph(
         &self,
         fd: &FunDecl,
         bindings: &BindingKey,
-    ) -> Result<crate::model::GraphReturnBinding, LowerError> {
+    ) -> Result<Option<crate::model::GraphReturnBinding>, LowerError> {
         let Some(cache) = self.binding_graphs else {
             return Err(LowerError::Unsupported(
                 "look-inside BindingKey Call without FunctionDesc._cache".to_string(),
@@ -2941,23 +2948,55 @@ impl<'a> Lowering<'a> {
             let mut cache = cache.borrow_mut();
             if let Some(entry) = cache.get_mut(fn_id, bindings) {
                 if entry.graph.is_some() {
-                    return Ok(entry.return_binding.clone());
+                    return Ok(Some(entry.return_binding.clone()));
                 }
                 if entry.in_progress {
                     // Mutual recursion: `RPythonAnnotator.recursivecall`
-                    // seeds `s_ImpossibleValue` (`One`). `notify` /
-                    // `reflowfromposition` re-lowers callers when the
-                    // finished return binding is not the seed. That
-                    // reflow is not ported.
-                    return Ok(crate::model::GraphReturnBinding::One);
+                    // seeds `s_ImpossibleValue` (`One`) and records the
+                    // caller on `notify`. `reflowfromposition` re-lowers
+                    // those callers when the finished return is not One.
+                    let caller = (self.fn_id, self.input_bindings.clone());
+                    if !entry.notify.iter().any(|seen| seen == &caller) {
+                        entry.notify.push(caller);
+                    }
+                    return Ok(Some(crate::model::GraphReturnBinding::One));
                 }
             }
             cache.insert_in_progress(fn_id, bindings.clone());
         }
-        let graph = self.lower_callee_for_bindings(fd, bindings.clone())?;
-        Ok(cache
-            .borrow_mut()
-            .store_finished(fn_id, bindings.clone(), graph))
+        let graph = match self.lower_callee_for_bindings(fd, bindings.clone()) {
+            Ok(graph) => graph,
+            Err(_) => {
+                cache.borrow_mut().abandon(fn_id, bindings);
+                return Ok(None);
+            }
+        };
+        let (return_binding, notify) =
+            cache
+                .borrow_mut()
+                .store_finished(fn_id, bindings.clone(), graph);
+        if !return_binding.is_one() {
+            self.reflow_notify_callers(notify)?;
+        }
+        Ok(Some(return_binding))
+    }
+
+    /// Whole-graph re-lower of `notify` callers (`reflowpendingblock`).
+    pub(in crate::front::mir) fn reflow_notify_callers(
+        &self,
+        callers: Vec<(u64, BindingKey)>,
+    ) -> Result<(), LowerError> {
+        let Some(cache) = self.binding_graphs else {
+            return Ok(());
+        };
+        crate::front::repr_binding::reflow_binding_callers(cache, callers, |fn_id, bindings| {
+            let Some(fd) = self.llbc.fn_by_id(fn_id) else {
+                return Err(LowerError::Schema(format!(
+                    "notify caller FunDecl {fn_id} missing"
+                )));
+            };
+            self.lower_callee_for_bindings(fd, bindings)
+        })
     }
 
     fn lower_callee_for_bindings(
@@ -2995,6 +3034,10 @@ impl<'a> Lowering<'a> {
             self.func_hints.unwrap_or(&empty_hints),
             bindings,
             Some(cache),
+            self.spec,
+            self.value_type_by_id,
+            self.cross_crate,
+            self.oopspec_fns.program(),
         )
     }
 
@@ -5330,20 +5373,12 @@ impl<'a> Lowering<'a> {
                 // STR-view local 0 becomes a window here
                 // (`rffi.get_raw_address_of_string`).
                 if self.is_field_interior_local(0) {
-                    let ret = if self
-                        .mir_local_ty(0)
-                        .is_some_and(|ty| tyref_remaining_mut_pointer_slot(&ty, self.llbc))
-                        || !self.input_bindings.is_all_one()
-                    {
-                        self.defined_local(mir_bb, 0)?
-                    } else {
-                        self.field_interior_value_at_use(mir_bb, 0)?
-                            .ok_or_else(|| {
-                                LowerError::Unsupported(format!(
-                                    "bb{mir_bb}: field-interior return lost its owner"
-                                ))
-                            })?
-                    };
+                    // FieldInterior `_0` is parentptrtype (`InteriorPtrRepr`
+                    // `RETURN_VALUE`). `field_interior_value_at_use` stays
+                    // only for a leftover that is not parentptrtype; none
+                    // remains after remaining-pointer leftover already
+                    // returns the parent.
+                    let ret = self.defined_local(mir_bb, 0)?;
                     self.graph.set_return(bb_id, Some(ret));
                     return Ok(());
                 }

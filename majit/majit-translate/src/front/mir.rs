@@ -4561,6 +4561,72 @@ impl<'l> CrateLowering<'l> {
         &self,
         fd: &FunDecl,
     ) -> Result<crate::model::FunctionGraph, DeclBuildError> {
+        let key = crate::front::repr_binding::BindingKey::all_one();
+        if let Some(cached) = self
+            .state
+            .binding_graphs
+            .borrow()
+            .finished_graph(fd.def_id, &key)
+        {
+            return Ok(cached);
+        }
+        let llbc = self.llbc;
+        // `FunDecl::body` is raw JSON and `unstructured()` re-parses it on
+        // every call, so hold the one projection this build needs: it is
+        // both the "has a lowerable body" gate and the input the lowering
+        // below reads.
+        let body = prepare_fun_decl_unstructured(llbc, fd, &self.state.always_inline)?;
+        // A single function whose body the driver does not yet handle
+        // should not abort the whole-program build.  Capture
+        // per-function errors into a side bucket and continue; they are
+        // surfaced via `MAJIT_MIR_FRONTEND_DEBUG=1` for triage, but
+        // production keeps going with a degraded SemanticProgram —
+        // failing-loud on the single broken function rather than
+        // erroring out at program-build time.
+        {
+            let mut cache = self.state.binding_graphs.borrow_mut();
+            if cache
+                .get_mut(fd.def_id, &key)
+                .is_some_and(|entry| entry.in_progress)
+            {
+                return Err(DeclBuildError::Lower {
+                    name: instance_leaf(llbc, fd)
+                        .unwrap_or_else(|| decl_module_path_and_name(fd).1),
+                    error: LowerError::Unsupported(
+                        "all-One harvest re-entered an in-progress FunctionDesc._cache entry"
+                            .to_string(),
+                    ),
+                });
+            }
+            cache.insert_in_progress(fd.def_id, key.clone());
+        }
+        let graph = match self.lower_decl_unstructured(fd, &body, key.clone()) {
+            Ok(graph) => graph,
+            Err(error) => {
+                self.state
+                    .binding_graphs
+                    .borrow_mut()
+                    .abandon(fd.def_id, &key);
+                return Err(error);
+            }
+        };
+        let (return_binding, notify) =
+            self.state
+                .binding_graphs
+                .borrow_mut()
+                .store_finished(fd.def_id, key, graph.clone());
+        if !return_binding.is_one() {
+            self.reflow_notify_callers(notify)?;
+        }
+        Ok(graph)
+    }
+
+    fn lower_decl_unstructured(
+        &self,
+        fd: &FunDecl,
+        body: &Unstructured,
+        bindings: crate::front::repr_binding::BindingKey,
+    ) -> Result<crate::model::FunctionGraph, DeclBuildError> {
         let CrateLoweringState {
             struct_field_attrs,
             struct_fields,
@@ -4571,7 +4637,6 @@ impl<'l> CrateLowering<'l> {
             value_type_by_id,
             dont_look_inside,
             specialize_memo,
-            always_inline,
             oopspec_fns,
             spec,
             ..
@@ -4583,35 +4648,12 @@ impl<'l> CrateLowering<'l> {
             ref root_stack,
             ..
         } = *self;
-        // `FunDecl::body` is raw JSON and `unstructured()` re-parses it on
-        // every call, so hold the one projection this build needs: it is
-        // both the "has a lowerable body" gate and the input the lowering
-        // below reads.
-        let Some(mut body) =
-            maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
-                .or_else(|| fd.unstructured())
-        else {
-            return Err(DeclBuildError::NoBody);
-        };
-        clear_unreachable_blocks(llbc, &mut body);
-        elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
-        elaborate_vec_drops(llbc, &mut body);
-        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
-            crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
-        });
-        // A single function whose body the driver does not yet handle
-        // should not abort the whole-program build.  Capture
-        // per-function errors into a side bucket and continue; they are
-        // surfaced via `MAJIT_MIR_FRONTEND_DEBUG=1` for triage, but
-        // production keeps going with a degraded SemanticProgram —
-        // failing-loud on the single broken function rather than
-        // erroring out at program-build time.
-        let accum = AccumulatorFacts::build(llbc, &body);
+        let accum = AccumulatorFacts::build(llbc, body);
         let builder_mode = accum.has_builder;
-        let graph = match lower_unstructured_with_static_addrs_and_attrs(
+        match lower_unstructured_with_static_addrs_and_attrs(
             llbc,
             fd,
-            &body,
+            body,
             static_addrs,
             jitdriver_receiver_roots,
             struct_field_attrs,
@@ -4634,19 +4676,35 @@ impl<'l> CrateLowering<'l> {
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
-            crate::front::repr_binding::BindingKey::all_one(),
+            bindings,
             Some(&self.state.binding_graphs),
         ) {
-            Ok(g) => g,
-            Err(error) => {
-                return Err(DeclBuildError::Lower {
-                    name: instance_leaf(llbc, fd)
-                        .unwrap_or_else(|| decl_module_path_and_name(fd).1),
-                    error,
-                });
-            }
-        };
-        Ok(graph)
+            Ok(g) => Ok(g),
+            Err(error) => Err(DeclBuildError::Lower {
+                name: instance_leaf(llbc, fd).unwrap_or_else(|| decl_module_path_and_name(fd).1),
+                error,
+            }),
+        }
+    }
+
+    fn reflow_notify_callers(
+        &self,
+        callers: Vec<(u64, crate::front::repr_binding::BindingKey)>,
+    ) -> Result<(), DeclBuildError> {
+        crate::front::repr_binding::reflow_binding_callers(
+            &self.state.binding_graphs,
+            callers,
+            |fn_id, bindings| {
+                let Some(fd) = self.llbc.fn_by_id(fn_id) else {
+                    return Err(DeclBuildError::Lower {
+                        name: format!("fn_id={fn_id}"),
+                        error: LowerError::Schema(format!("notify caller FunDecl {fn_id} missing")),
+                    });
+                };
+                let body = prepare_fun_decl_unstructured(self.llbc, fd, &self.state.always_inline)?;
+                self.lower_decl_unstructured(fd, &body, bindings)
+            },
+        )
     }
 
     /// Pop the next queued clause specialization.
@@ -5001,6 +5059,27 @@ impl<'l> CrateLowering<'l> {
             }
         };
         graph.name = graph_name;
+        if !spec.bindings.is_all_one() {
+            let (return_binding, notify) = self.state.binding_graphs.borrow_mut().store_finished(
+                spec.fn_id,
+                spec.bindings.clone(),
+                graph.clone(),
+            );
+            if !return_binding.is_one()
+                && let Err(error) = self.reflow_notify_callers(notify)
+            {
+                if record_skip {
+                    let msg = match error {
+                        DeclBuildError::NoBody => "notify reflow missing body".to_string(),
+                        DeclBuildError::Lower { name, error } => {
+                            format!("{name}: {error}")
+                        }
+                    };
+                    skipped.borrow_mut().push((spec.name.clone(), msg));
+                }
+                return None;
+            }
+        }
         Some(graph)
     }
 }
@@ -5235,6 +5314,27 @@ pub(crate) enum DeclBuildError {
     NoBody,
     /// The body did not lower.
     Lower { name: String, error: LowerError },
+}
+
+/// Harvest-quality Unstructured body: identity rewrite, unreachable
+/// drop, root-close / vec-drop elaboration, then shadow-stack erase.
+fn prepare_fun_decl_unstructured(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    always_inline: &std::collections::HashSet<String>,
+) -> Result<Unstructured, DeclBuildError> {
+    let Some(mut body) =
+        maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
+            .or_else(|| fd.unstructured())
+    else {
+        return Err(DeclBuildError::NoBody);
+    };
+    clear_unreachable_blocks(llbc, &mut body);
+    elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
+    elaborate_vec_drops(llbc, &mut body);
+    Ok(shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
+    }))
 }
 
 /// A declaration's crate-stripped module path and bare leaf name. Each
@@ -10575,12 +10675,34 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
     func_hints: &std::collections::HashMap<String, Vec<String>>,
     input_bindings: crate::front::repr_binding::BindingKey,
     binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
+    spec: Option<&std::cell::RefCell<crate::front::clause_spec::SpecQueue>>,
+    value_type_by_id: Option<&std::cell::RefCell<Vec<Option<ValueType>>>>,
+    cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
+    program_oopspec: &std::collections::HashSet<String>,
 ) -> Result<FunctionGraph, LowerError> {
     let empty_effects = std::sync::Mutex::new(std::collections::HashMap::new());
     let effects = gc_root_effects.unwrap_or(&empty_effects);
-    lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
+    let mut u =
+        maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
+            .or_else(|| fd.unstructured())
+            .ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "{}: no Unstructured body (extracted with --ullbc?)",
+                    fd.item_meta.name_path_str()
+                ))
+            })?;
+    elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
+    elaborate_vec_drops(llbc, &mut u);
+    let always_inline = always_inline_from_hints(func_hints);
+    let u = shadow_stack_erase::erase_or_keep(fd, u, llbc, &|cfd| {
+        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
+    });
+    let accum = AccumulatorFacts::build(llbc, &u);
+    let builder_mode = accum.has_builder;
+    let graph = lower_unstructured_with_static_addrs_and_attrs(
         llbc,
         fd,
+        &u,
         static_addrs,
         jitdriver_receiver_roots,
         struct_field_attrs,
@@ -10588,16 +10710,27 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         struct_layouts,
         dont_look_inside,
         specialize_memo,
+        program_oopspec,
         tombstoned_leaves,
         gc_struct_ids,
         immutable_fields,
         raw_alloc_flavor_structs,
-        &RootStackState::new(llbc),
-        effects,
+        builder_mode,
+        &accum,
+        &RootStackAnalyzer::new(llbc, &RootStackState::new(llbc)),
+        spec,
+        false,
+        None,
+        value_type_by_id,
+        cross_crate,
+        Some(effects),
         func_hints,
         input_bindings,
         binding_graphs,
-    )
+    )?;
+    Ok(graph
+        .with_funcobj_identity(scope_owner_identity(llbc, fd))
+        .with_fun_decl_id(fd.def_id))
 }
 
 /// The `#[dont_look_inside]` marker set for this LLBC, keyed by
@@ -12075,6 +12208,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 Some(struct_field_attrs),
                 Some(func_hints),
             )?;
+            lo.fn_id = fd.def_id;
             lo.struct_layouts = struct_layouts.clone();
             lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
             if builder_mode {
@@ -12149,6 +12283,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         Some(struct_field_attrs),
         Some(func_hints),
     )?;
+    lo.fn_id = fd.def_id;
     lo.struct_layouts = struct_layouts.clone();
     lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
     if builder_mode {
@@ -12226,6 +12361,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             if let Some(cache) = gc_root_effects {
                 lo.set_gc_root_effects(cache);
             }
+            lo.fn_id = fd.def_id;
             lo.lower(BlockOrder::ReversePostorder)?;
             finish(&mut lo)?;
             Ok(lo.graph)

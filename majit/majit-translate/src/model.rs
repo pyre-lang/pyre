@@ -25,6 +25,12 @@ pub enum GraphReturnBinding {
     FieldInterior(FieldInteriorDictKey),
 }
 
+impl GraphReturnBinding {
+    pub fn is_one(&self) -> bool {
+        matches!(self, Self::One)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub usize);
 

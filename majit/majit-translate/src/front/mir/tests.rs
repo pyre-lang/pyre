@@ -61078,13 +61078,16 @@ fn lower_unstructured_order(
     let raw_alloc = std::collections::HashSet::<String>::new();
     let root_state = super::RootStackState::new(llbc);
     let root_stack = super::RootStackAnalyzer::new(llbc, &root_state);
-    let mut lowering = super::Lowering::new(
+    let cache = std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
+    let struct_fields = crate::front::semantic::StructFieldRegistry::default();
+    let mut lowering = super::Lowering::new_with_program_oopspec(
         llbc,
         name.into(),
         &body,
         crate::HostStaticAddrs::default(),
         &[],
         fd.generics.as_ref(),
+        None,
         &dont_look_inside,
         super::empty_hint_set(),
         &tombstoned,
@@ -61095,7 +61098,15 @@ fn lower_unstructured_order(
         &root_stack,
         false,
         false,
+        super::empty_hint_set(),
+        None,
+        Some(&struct_fields),
+        crate::front::repr_binding::BindingKey::all_one(),
+        Some(&cache),
+        None,
+        None,
     )?;
+    lowering.fn_id = fd.def_id;
     lowering.lower(order)?;
     Ok(lowering.graph)
 }
@@ -61307,28 +61318,11 @@ fn param_vs_interior_join_llbc() -> Llbc {
     llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller])
 }
 
-/// Decline vs main: `if cond { p = identity(p) }; *p` of a `&mut bool`
-/// parameter. The identity helper has an unstructured body, so
-/// `dest_scalar_address_kind` tags the Call dest `Interior`
-/// (`deref_base_is_call_result` / `defining_call` / `has_unstructured_body`).
-/// The incoming parameter is `One` (`tyref_cell_pointer_lltype` /
-/// `CArrayPtr(Bool)`). `merge_field_interior` then refuses the join.
-///
-/// Main bound that dest as `One`: `dest_is_scalar_address` required
-/// `!deref_base_is_call_result`. `FrameState.union` joined two Ones.
-/// After that join `*p` still saw `defining_call` of local `p`: the
-/// identity Call is the only Assign/Call producer (`producers == 1`; a
-/// parameter is not a producer). The Deref arm's `call_result_interior`
-/// was therefore true and emitted `LoadThroughPtr`. That was incorrect:
-/// a `&mut bool` parameter word is a cell (`tyref_cell_pointer_lltype` /
-/// `CArrayPtr(Bool)`), not `InteriorPtrRepr` and not a bare raw address.
-/// Identity forwards that cell.
-///
-/// `deref_base_is_call_result` classifies the identity helper as an
-/// exposed interior because it only checks that the callee has a
-/// lowerable body, not whether it returns a forwarded parameter.
+/// `if cond { p = identity(p) }; *p` of a `&mut bool` parameter.
+/// Identity of a `One` parameter returns `One` (`recursivecall` /
+/// `binding(getreturnvar())`), so the dest joins with the parameter.
 #[test]
-fn identity_mut_bool_join_with_param_is_convert_from_to() {
+fn identity_of_one_mut_bool_joins_with_param() {
     let bool_ty = interior_bool();
     let mut_bool = mut_ref(&bool_ty);
     let p_place = interior_place(2, &mut_bool);
@@ -61381,17 +61375,22 @@ fn identity_mut_bool_join_with_param_is_convert_from_to() {
         ],
     );
     let llbc = llbc_with_types("fixture", vec![], vec![caller, identity]);
-    let err = crate::test_support::lower_function(&llbc, "join_identity")
-        .expect_err("join of &mut bool param and identity Interior must be convert_from_to");
-    assert_interior_convert_from_to(err);
+    let graph = crate::test_support::lower_function(&llbc, "join_identity")
+        .expect("identity of One joins with the One parameter");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "identity"),
+            _ => false,
+        }),
+        "look-inside identity Call; ops={ops:?}"
+    );
     for order in [
         super::BlockOrder::Linear,
         super::BlockOrder::ReversePostorder,
     ] {
-        let err = lower_unstructured_order(&llbc, "join_identity", order).expect_err(
-            "monotonic join of &mut bool param and identity Interior must be convert_from_to",
-        );
-        assert_interior_convert_from_to(err);
+        lower_unstructured_order(&llbc, "join_identity", order)
+            .expect("monotonic identity of One joins with the One parameter");
     }
 }
 
@@ -61707,6 +61706,296 @@ fn look_inside_id_of_field_interior_dest_is_field_interior() {
         ),
         "id of FieldInterior reports FieldInterior f; {:?}",
         fi_graphs[0].return_binding
+    );
+}
+
+/// Look-inside `fn(&mut Obj) -> &mut i64 { &mut o.f }`. The all-One harvest
+/// returns FieldInterior (`InteriorPtrRepr` `RETURN_VALUE`); the caller dest
+/// is that binding and `*r = v` is `setfield f` on the parent.
+#[test]
+fn look_inside_field_mut_return_dest_is_field_interior() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let field_mut = interior_fun(
+        1,
+        "field_mut",
+        1,
+        vec![mut_obj.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+        ],
+        vec![interior_bb(
+            vec![assign_mut_field_borrow(
+                interior_place(0, &mut_i64),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    );
+    let r_place = interior_place(3, &mut_i64);
+    let caller = interior_caller(
+        "store_through_field_mut",
+        2,
+        vec![mut_obj.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("r"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &mut_obj))],
+                    r_place,
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_deref(3, &mut_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(2, &i64_ty)}, "No"]
+                    }),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_f_decl()], vec![caller, field_mut]);
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "store_through_field_mut")
+        .expect("lower r = field_mut(o); *r = v");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let field_mut_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "field_mut"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside field_mut Call; ops={ops:?}"));
+    let OpKind::Call {
+        args, result_ty, ..
+    } = &field_mut_call.kind
+    else {
+        unreachable!("filtered to Call");
+    };
+    assert_eq!(
+        args.first().and_then(LinkArg::as_variable),
+        Some(obj),
+        "field_mut(&mut obj) passes the parent; ops={ops:?}"
+    );
+    assert!(
+        matches!(result_ty, crate::model::ValueType::Ref(_)),
+        "FieldInterior dest is parentptrtype; result_ty={result_ty:?}"
+    );
+    let call_res = field_mut_call
+        .result
+        .as_ref()
+        .expect("field_mut Call has a result");
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::FieldWrite { field, base, .. } if field.name == "f" => {
+                var_is_call_word(&graph, &ops, base, call_res)
+            }
+            _ => false,
+        }),
+        "*r = v must setfield f on the returned parent; ops={ops:?}"
+    );
+    let harvest = cache.graphs_for_fn(1);
+    assert_eq!(harvest.len(), 1, "all-One harvest of field_mut");
+    assert!(
+        matches!(
+            harvest[0].return_binding,
+            crate::model::GraphReturnBinding::FieldInterior(ref key)
+                if key.field_name == "f"
+        ),
+        "field_mut reports FieldInterior f; {:?}",
+        harvest[0].return_binding
+    );
+}
+
+/// Mutual recursion: `ping` returns `&mut o.f`; `pong` calls `ping`.
+/// Seed `One` (`s_ImpossibleValue`) then `reflowfromposition` re-lowers
+/// `pong` so its dest follows `ping`'s FieldInterior return.
+#[test]
+fn look_inside_mutual_recursion_field_interior_reflow() {
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let assign_field_return = assign_mut_field_borrow(interior_place(0, &mut_i64), field_place);
+    let ping = interior_fun(
+        1,
+        "ping",
+        2,
+        vec![mut_obj.clone(), bool_ty.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+            interior_local(2, Some("deep"), &bool_ty),
+            interior_local(3, Some("tmp"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 2, 1),
+            ),
+            interior_bb(vec![assign_field_return.clone()], interior_return()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(1, &mut_obj))],
+                    interior_place(3, &mut_i64),
+                    3,
+                    4,
+                ),
+            ),
+            interior_bb(vec![assign_field_return], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let pong = interior_fun(
+        2,
+        "pong",
+        1,
+        vec![mut_obj.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+            interior_local(2, Some("deep"), &bool_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &bool_ty),
+                    serde_json::json!({
+                        "Use": [{"Const": [{"Bool": false}, bool_ty.clone()]}, "No"]
+                    }),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &mut_obj)),
+                        interior_copy(interior_place(2, &bool_ty)),
+                    ],
+                    interior_place(0, &mut_i64),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let r_place = interior_place(4, &mut_i64);
+    let caller = interior_caller(
+        "call_ping",
+        3,
+        vec![mut_obj.clone(), bool_ty.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("deep"), &bool_ty),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("r"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &mut_obj)),
+                        interior_copy(interior_place(2, &bool_ty)),
+                    ],
+                    r_place,
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_deref(4, &mut_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(3, &i64_ty)}, "No"]
+                    }),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_f_decl()], vec![caller, ping, pong]);
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_ping")
+        .expect("lower mutual recursion ping/pong");
+    let ops = graph_ops(&graph);
+    let ping_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "ping"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside ping Call; ops={ops:?}"));
+    let call_res = ping_call.result.as_ref().expect("ping Call has a result");
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::FieldWrite { field, base, .. } if field.name == "f" => {
+                var_is_call_word(&graph, &ops, base, call_res)
+            }
+            _ => false,
+        }),
+        "*r = v must setfield f after ping dest reflow; ops={ops:?}"
+    );
+    let ping_graphs = cache.graphs_for_fn(1);
+    let pong_graphs = cache.graphs_for_fn(2);
+    assert_eq!(ping_graphs.len(), 1, "one ping graph");
+    assert_eq!(pong_graphs.len(), 1, "one pong graph");
+    assert!(
+        matches!(
+            ping_graphs[0].return_binding,
+            crate::model::GraphReturnBinding::FieldInterior(ref key)
+                if key.field_name == "f"
+        ),
+        "ping returns FieldInterior f; {:?}",
+        ping_graphs[0].return_binding
+    );
+    assert!(
+        matches!(
+            pong_graphs[0].return_binding,
+            crate::model::GraphReturnBinding::FieldInterior(ref key)
+                if key.field_name == "f"
+        ),
+        "reflowed pong returns FieldInterior f; {:?}",
+        pong_graphs[0].return_binding
     );
 }
 
@@ -63196,13 +63485,10 @@ fn replace_of_mutably_borrowed_field_borrow_temp_reads_the_new_field_value() {
     );
 }
 
-/// `fn f(o: &O) -> &i64 { &o.field }`. `_0` is the return local and is
-/// not deref-only, so the owner representation is not bound. A
-/// non-deref-only local keeps main's existing value representation.
-/// Preserving the reference through return is out of scope for this PR
-/// (needs an owner+offset interior representation).
+/// `fn f(o: &O) -> &i64 { &o.field }`. FieldInterior `_0` is parentptrtype
+/// (`InteriorPtrRepr` `RETURN_VALUE`); the harvest returns the parent.
 #[test]
-fn returned_field_borrow_is_the_field_value() {
+fn returned_field_borrow_is_the_parent() {
     let i64_ty = interior_i64();
     let obj_ty = interior_adt(0);
     let shared_obj = shared_ref(&obj_ty);
@@ -63228,14 +63514,13 @@ fn returned_field_borrow_is_the_field_value() {
     let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
     let graph = crate::test_support::lower_function(&llbc, "return_field")
         .expect("lower fn f(o: &O) -> &i64 { &o.field }");
-    let ops = graph_ops(&graph);
     let o = graph
         .block(graph.startblock)
         .inputargs
         .first()
         .expect("o is the first inputarg");
-    let ret = returned_word(&graph).expect("startblock returns &o.field");
-    assert_ne!(ret, o, "return must not leak the GC owner; ops={ops:?}");
+    let ret = returned_word(&graph).expect("startblock returns the parent");
+    assert_eq!(ret, o, "FieldInterior _0 returns the parent");
 }
 
 /// `a = &*p; b = &*r; q = a; q = b; return *q`. Copies inherit the
@@ -68991,7 +69276,7 @@ fn deref_store_through_returned_tuple_field_emits_store_through_ptr() {
     let tuple_field = serde_json::json!({
         "kind": {
             "Projection": [
-                interior_place(2, &tuple_ty),
+                interior_place(4, &tuple_ty),
                 {"Field": [null, 1]}
             ]
         },
@@ -69001,27 +69286,40 @@ fn deref_store_through_returned_tuple_field_emits_store_through_ptr() {
         "kind": {"Projection": [tuple_field, "Deref"]},
         "ty": i64_ty
     });
-    // A helper with a body the flow space lowers; an opaque host
-    // function has no graph to return an interior pointer from.
     let helper = interior_fun(
         0,
         "get_pair",
-        0,
-        vec![],
+        2,
+        vec![v_ref.clone(), v_ref.clone()],
         tuple_ty.clone(),
-        vec![interior_local(0, None, &tuple_ty)],
-        vec![interior_bb(vec![], interior_return())],
+        vec![
+            interior_local(0, None, &tuple_ty),
+            interior_local(1, Some("a"), &v_ref),
+            interior_local(2, Some("b"), &v_ref),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &tuple_ty),
+                serde_json::json!({"Aggregate": ["Tuple", [
+                    interior_copy(interior_place(1, &v_ref)),
+                    interior_copy(interior_place(2, &v_ref))
+                ]]}),
+            )],
+            interior_return(),
+        )],
     );
     let caller = interior_fun(
         1,
         "store_through_tuple_field",
-        1,
-        vec![i64_ty.clone()],
+        3,
+        vec![v_ref.clone(), v_ref.clone(), i64_ty.clone()],
         unit.clone(),
         vec![
             interior_local(0, None, &unit),
-            interior_local(1, Some("v"), &i64_ty),
-            interior_local(2, Some("pair"), &tuple_ty),
+            interior_local(1, Some("a"), &v_ref),
+            interior_local(2, Some("b"), &v_ref),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("pair"), &tuple_ty),
         ],
         vec![
             interior_bb(
@@ -69029,13 +69327,22 @@ fn deref_store_through_returned_tuple_field_emits_store_through_ptr() {
                     interior_place(0, &unit),
                     serde_json::json!({"Aggregate": ["Tuple", []]}),
                 )],
-                interior_call(0, vec![], interior_place(2, &tuple_ty), 2, 1),
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &v_ref)),
+                        interior_copy(interior_place(2, &v_ref)),
+                    ],
+                    interior_place(4, &tuple_ty),
+                    2,
+                    1,
+                ),
             ),
             interior_bb(vec![], interior_unwind()),
             interior_bb(
                 vec![interior_assign(
                     deref_field,
-                    interior_use(interior_place(1, &i64_ty)),
+                    interior_use(interior_place(3, &i64_ty)),
                 )],
                 interior_return(),
             ),
@@ -69283,53 +69590,141 @@ fn call_result_scalar_deref_load_emits_load_through_ptr() {
     );
 }
 
-/// `let x = *get_object_slot_mut()` of a call-returned
-/// `&mut PyObjectRef` is a GC-word `LoadThroughPtr`.
-#[test]
-fn call_result_gc_ref_deref_load_emits_load_through_ptr() {
+/// `fn get_object_slot_mut(h: &mut Holder) -> &mut PyObjectRef { &mut h.slot }`.
+fn object_slot_holder_types() -> (
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+) {
     let object_ty = interior_adt(0);
     let object_ref_ty = interior_raw_mut(object_ty);
+    let holder_ty = interior_adt(1);
     let slot_ref_ty = interior_mut_ref(object_ref_ty.clone());
     let object_decl = serde_json::json!({
         "def_id": 0,
         "item_meta": interior_meta(&["pyre_object", "pyobject", "PyObject"], false),
         "kind": {"Struct": []}
     });
-    let helper = interior_fun(
-        0,
-        "get_object_slot_mut",
-        0,
-        vec![],
-        slot_ref_ty.clone(),
-        vec![interior_local(0, None, &slot_ref_ty)],
-        vec![interior_bb(vec![], interior_return())],
-    );
-    let caller = interior_fun(
+    let holder_decl = interior_struct(
         1,
+        &["fixture", "Holder"],
+        &[("slot", object_ref_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    (
+        object_decl,
+        holder_decl,
+        holder_ty,
+        object_ref_ty,
+        slot_ref_ty,
+    )
+}
+
+fn get_object_slot_mut_fun(
+    def_id: u64,
+    holder_ty: &serde_json::Value,
+    object_ref_ty: &serde_json::Value,
+    slot_ref_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let mut_holder = mut_ref(holder_ty);
+    let field_place = interior_field(1, &mut_holder, holder_ty, object_ref_ty, 0);
+    interior_fun(
+        def_id,
+        "get_object_slot_mut",
+        1,
+        vec![mut_holder.clone()],
+        slot_ref_ty.clone(),
+        vec![
+            interior_local(0, None, slot_ref_ty),
+            interior_local(1, Some("h"), &mut_holder),
+        ],
+        vec![interior_bb(
+            vec![assign_mut_field_borrow(
+                interior_place(0, slot_ref_ty),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn consume_object_slot_fun(
+    def_id: u64,
+    name: &str,
+    slot_arg_ty: &serde_json::Value,
+    object_ref_ty: &serde_json::Value,
+) -> serde_json::Value {
+    interior_fun(
+        def_id,
+        name,
+        1,
+        vec![slot_arg_ty.clone()],
+        object_ref_ty.clone(),
+        vec![
+            interior_local(0, None, object_ref_ty),
+            interior_local(1, Some("slot"), slot_arg_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, object_ref_ty),
+                interior_use(interior_deref(1, slot_arg_ty, object_ref_ty)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+/// `let x = *get_object_slot_mut(h)` of a field-slot `&mut PyObjectRef`.
+/// Harvest `return_binding` is `One` (`scalar_gc_field_interior_parts`
+/// does not stamp `*mut PyObject`); dest-from-return is that `One`,
+/// so `*slot` is `LoadThroughPtr`.
+#[test]
+fn call_result_gc_ref_deref_load_emits_load_through_ptr() {
+    let (object_decl, holder_decl, holder_ty, object_ref_ty, slot_ref_ty) =
+        object_slot_holder_types();
+    let mut_holder = mut_ref(&holder_ty);
+    let helper = get_object_slot_mut_fun(0, &holder_ty, &object_ref_ty, &slot_ref_ty);
+    let caller = interior_fun(
+        2,
         "load_object_slot",
-        0,
-        vec![],
+        1,
+        vec![mut_holder.clone()],
         object_ref_ty.clone(),
         vec![
             interior_local(0, None, &object_ref_ty),
-            interior_local(1, Some("slot"), &slot_ref_ty),
+            interior_local(1, Some("h"), &mut_holder),
+            interior_local(2, Some("slot"), &slot_ref_ty),
         ],
         vec![
             interior_bb(
                 vec![],
-                interior_call(0, vec![], interior_place(1, &slot_ref_ty), 2, 1),
+                interior_call(
+                    0,
+                    vec![interior_copy(interior_place(1, &mut_holder))],
+                    interior_place(2, &slot_ref_ty),
+                    2,
+                    1,
+                ),
             ),
             interior_bb(vec![], interior_unwind()),
             interior_bb(
                 vec![interior_assign(
                     interior_place(0, &object_ref_ty),
-                    interior_use(interior_deref(1, &slot_ref_ty, &object_ref_ty)),
+                    interior_use(interior_deref(2, &slot_ref_ty, &object_ref_ty)),
                 )],
                 interior_return(),
             ),
         ],
     );
-    let llbc = llbc_with_types("fixture", vec![object_decl], vec![helper, caller]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![object_decl, holder_decl],
+        vec![helper, caller],
+    );
     let caller_graph = lower_interior(&llbc, "load_object_slot");
     let caller_ops = graph_ops(&caller_graph);
     assert_eq!(
@@ -69348,52 +69743,79 @@ fn call_result_gc_ref_deref_load_emits_load_through_ptr() {
     );
 }
 
-/// The ops of `swap_opt_slot(v)`, which does `_0 = *slot; *slot = v`
-/// through `slot = get_opt_slot_mut()`, a call-returned `&mut Option<P>`
-/// for the given `payload` `P` (`fixture::RawCell` is def_id 1).
+/// The ops of `swap_opt_slot(cell, v)`, which does `_0 = *slot; *slot = v`
+/// through `slot = get_raw_opt_slot_mut(cell)`, a field-slot
+/// `&mut Option<P>` (`fixture::RawCell` is def_id 1, `Holder.slot`).
 fn call_result_niche_option_slot_ops(payload: serde_json::Value) -> Vec<SpaceOperation> {
     let opt_ty = option_adt_node(0, payload);
     let slot_ref_ty = interior_mut_ref(opt_ty.clone());
+    let holder_ty = interior_adt(2);
+    let mut_holder = mut_ref(&holder_ty);
     let cell_decl = serde_json::json!({
         "def_id": 1,
         "item_meta": interior_meta(&["fixture", "RawCell"], false),
         "kind": {"Struct": []}
     });
+    let holder_decl = interior_struct(
+        2,
+        &["fixture", "Holder"],
+        &[("slot", opt_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let field_place = interior_field(1, &mut_holder, &holder_ty, &opt_ty, 0);
     let helper = interior_fun(
         0,
         "get_raw_opt_slot_mut",
-        0,
-        vec![],
+        1,
+        vec![mut_holder.clone()],
         slot_ref_ty.clone(),
-        vec![interior_local(0, None, &slot_ref_ty)],
-        vec![interior_bb(vec![], interior_return())],
+        vec![
+            interior_local(0, None, &slot_ref_ty),
+            interior_local(1, Some("h"), &mut_holder),
+        ],
+        vec![interior_bb(
+            vec![assign_mut_field_borrow(
+                interior_place(0, &slot_ref_ty),
+                field_place,
+            )],
+            interior_return(),
+        )],
     );
     let caller = interior_fun(
         1,
         "swap_raw_opt_slot",
-        1,
-        vec![opt_ty.clone()],
+        2,
+        vec![mut_holder.clone(), opt_ty.clone()],
         opt_ty.clone(),
         vec![
             interior_local(0, None, &opt_ty),
-            interior_local(1, Some("v"), &opt_ty),
-            interior_local(2, Some("slot"), &slot_ref_ty),
+            interior_local(1, Some("h"), &mut_holder),
+            interior_local(2, Some("v"), &opt_ty),
+            interior_local(3, Some("slot"), &slot_ref_ty),
         ],
         vec![
             interior_bb(
                 vec![],
-                interior_call(0, vec![], interior_place(2, &slot_ref_ty), 2, 1),
+                interior_call(
+                    0,
+                    vec![interior_copy(interior_place(1, &mut_holder))],
+                    interior_place(3, &slot_ref_ty),
+                    2,
+                    1,
+                ),
             ),
             interior_bb(vec![], interior_unwind()),
             interior_bb(
                 vec![
                     interior_assign(
                         interior_place(0, &opt_ty),
-                        interior_use(interior_deref(2, &slot_ref_ty, &opt_ty)),
+                        interior_use(interior_deref(3, &slot_ref_ty, &opt_ty)),
                     ),
                     interior_assign(
-                        interior_deref(2, &slot_ref_ty, &opt_ty),
-                        interior_use(interior_place(1, &opt_ty)),
+                        interior_deref(3, &slot_ref_ty, &opt_ty),
+                        interior_use(interior_place(2, &opt_ty)),
                     ),
                 ],
                 interior_return(),
@@ -69402,7 +69824,7 @@ fn call_result_niche_option_slot_ops(payload: serde_json::Value) -> Vec<SpaceOpe
     );
     let llbc = llbc_with_types(
         "fixture",
-        vec![option_enum(0), cell_decl],
+        vec![option_enum(0), cell_decl, holder_decl],
         vec![helper, caller],
     );
     let caller_graph = lower_interior(&llbc, "swap_raw_opt_slot");
@@ -69467,68 +69889,47 @@ fn call_result_remaining_pointer_slot_option_store_and_load_are_gc_words() {
     );
 }
 
-/// `consume(&mut *get_object_slot_mut())`: the exclusive reborrow of a
-/// call-returned `&mut PyObjectRef` is the pointer itself (`&mut *p` =
-/// `p`), so `replace_value` after `RDict::get_mut` (`rordereddict.rs`)
-/// passes the slot. The GC-reference cell the callee takes is filled
-/// with the word loaded through that pointer (`LoadThroughPtr` then
-/// `MutRef.value`), not with the pointer.
+/// `consume(&mut *get_object_slot_mut(h))`: dest-from-return is `One`;
+/// exclusive reborrow copies the loaded GC word into a cell.
 #[test]
 fn call_result_gc_ref_reborrow_copies_in_the_loaded_word() {
-    let object_ty = interior_adt(0);
-    let object_ref_ty = interior_raw_mut(object_ty);
-    let slot_ref_ty = interior_mut_ref(object_ref_ty.clone());
-    let object_decl = serde_json::json!({
-        "def_id": 0,
-        "item_meta": interior_meta(&["pyre_object", "pyobject", "PyObject"], false),
-        "kind": {"Struct": []}
-    });
-    let helper = interior_fun(
-        0,
-        "get_object_slot_mut",
-        0,
-        vec![],
-        slot_ref_ty.clone(),
-        vec![interior_local(0, None, &slot_ref_ty)],
-        vec![interior_bb(vec![], interior_return())],
-    );
-    let consume = interior_fun(
-        2,
-        "consume_slot",
-        1,
-        vec![slot_ref_ty.clone()],
-        object_ref_ty.clone(),
-        vec![
-            interior_local(0, None, &object_ref_ty),
-            interior_local(1, Some("slot"), &slot_ref_ty),
-        ],
-        vec![interior_bb(vec![], interior_return())],
-    );
+    let (object_decl, holder_decl, holder_ty, object_ref_ty, slot_ref_ty) =
+        object_slot_holder_types();
+    let mut_holder = mut_ref(&holder_ty);
+    let helper = get_object_slot_mut_fun(0, &holder_ty, &object_ref_ty, &slot_ref_ty);
+    let consume = consume_object_slot_fun(2, "consume_slot", &slot_ref_ty, &object_ref_ty);
     let caller = interior_fun(
         1,
         "reborrow_object_slot",
-        0,
-        vec![],
+        1,
+        vec![mut_holder.clone()],
         object_ref_ty.clone(),
         vec![
             interior_local(0, None, &object_ref_ty),
-            interior_local(1, Some("slot"), &slot_ref_ty),
-            interior_local(2, Some("r"), &slot_ref_ty),
+            interior_local(1, Some("h"), &mut_holder),
+            interior_local(2, Some("slot"), &slot_ref_ty),
+            interior_local(3, Some("r"), &slot_ref_ty),
         ],
         vec![
             interior_bb(
                 vec![],
-                interior_call(0, vec![], interior_place(1, &slot_ref_ty), 2, 1),
+                interior_call(
+                    0,
+                    vec![interior_copy(interior_place(1, &mut_holder))],
+                    interior_place(2, &slot_ref_ty),
+                    2,
+                    1,
+                ),
             ),
             interior_bb(vec![], interior_unwind()),
             interior_bb(
                 vec![assign_mut_field_borrow(
-                    interior_place(2, &slot_ref_ty),
-                    interior_deref(1, &slot_ref_ty, &object_ref_ty),
+                    interior_place(3, &slot_ref_ty),
+                    interior_deref(2, &slot_ref_ty, &object_ref_ty),
                 )],
                 interior_call(
                     2,
-                    vec![interior_copy(interior_place(2, &slot_ref_ty))],
+                    vec![interior_copy(interior_place(3, &slot_ref_ty))],
                     interior_place(0, &object_ref_ty),
                     3,
                     1,
@@ -69537,7 +69938,11 @@ fn call_result_gc_ref_reborrow_copies_in_the_loaded_word() {
             interior_bb(vec![], interior_return()),
         ],
     );
-    let llbc = llbc_with_types("fixture", vec![object_decl], vec![helper, caller, consume]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![object_decl, holder_decl],
+        vec![helper, caller, consume],
+    );
     let caller_graph = lower_interior(&llbc, "reborrow_object_slot");
     let caller_ops = graph_ops(&caller_graph);
     let loads: Vec<_> = caller_ops
@@ -69562,66 +69967,48 @@ fn call_result_gc_ref_reborrow_copies_in_the_loaded_word() {
     );
 }
 
-/// `consume(&*get_object_slot_mut())`: a shared reborrow of a
-/// call-returned `&mut PyObjectRef` is the field word, like any shared
-/// `&T` of a field, so the callee gets the word loaded through the slot.
+/// `consume(&*get_object_slot_mut(h))`: dest-from-return is `One`; a
+/// shared reborrow passes the loaded GC word.
 #[test]
 fn call_result_gc_ref_shared_reborrow_passes_the_loaded_word() {
-    let object_ty = interior_adt(0);
-    let object_ref_ty = interior_raw_mut(object_ty);
-    let slot_ref_ty = interior_mut_ref(object_ref_ty.clone());
+    let (object_decl, holder_decl, holder_ty, object_ref_ty, slot_ref_ty) =
+        object_slot_holder_types();
+    let mut_holder = mut_ref(&holder_ty);
     let shared_ref_ty = serde_json::json!({"Ref": [null, object_ref_ty.clone(), "Shared"]});
-    let object_decl = serde_json::json!({
-        "def_id": 0,
-        "item_meta": interior_meta(&["pyre_object", "pyobject", "PyObject"], false),
-        "kind": {"Struct": []}
-    });
-    let helper = interior_fun(
-        0,
-        "get_object_slot_mut",
-        0,
-        vec![],
-        slot_ref_ty.clone(),
-        vec![interior_local(0, None, &slot_ref_ty)],
-        vec![interior_bb(vec![], interior_return())],
-    );
-    let consume = interior_fun(
-        2,
-        "consume_shared",
-        1,
-        vec![shared_ref_ty.clone()],
-        object_ref_ty.clone(),
-        vec![
-            interior_local(0, None, &object_ref_ty),
-            interior_local(1, Some("slot"), &shared_ref_ty),
-        ],
-        vec![interior_bb(vec![], interior_return())],
-    );
+    let helper = get_object_slot_mut_fun(0, &holder_ty, &object_ref_ty, &slot_ref_ty);
+    let consume = consume_object_slot_fun(2, "consume_shared", &shared_ref_ty, &object_ref_ty);
     let caller = interior_fun(
         1,
         "shared_reborrow_object_slot",
-        0,
-        vec![],
+        1,
+        vec![mut_holder.clone()],
         object_ref_ty.clone(),
         vec![
             interior_local(0, None, &object_ref_ty),
-            interior_local(1, Some("slot"), &slot_ref_ty),
-            interior_local(2, Some("r"), &shared_ref_ty),
+            interior_local(1, Some("h"), &mut_holder),
+            interior_local(2, Some("slot"), &slot_ref_ty),
+            interior_local(3, Some("r"), &shared_ref_ty),
         ],
         vec![
             interior_bb(
                 vec![],
-                interior_call(0, vec![], interior_place(1, &slot_ref_ty), 2, 1),
+                interior_call(
+                    0,
+                    vec![interior_copy(interior_place(1, &mut_holder))],
+                    interior_place(2, &slot_ref_ty),
+                    2,
+                    1,
+                ),
             ),
             interior_bb(vec![], interior_unwind()),
             interior_bb(
                 vec![assign_shared_deref_reborrow(
-                    interior_place(2, &shared_ref_ty),
-                    interior_deref(1, &slot_ref_ty, &object_ref_ty),
+                    interior_place(3, &shared_ref_ty),
+                    interior_deref(2, &slot_ref_ty, &object_ref_ty),
                 )],
                 interior_call(
                     2,
-                    vec![interior_copy(interior_place(2, &shared_ref_ty))],
+                    vec![interior_copy(interior_place(3, &shared_ref_ty))],
                     interior_place(0, &object_ref_ty),
                     3,
                     1,
@@ -69630,7 +70017,11 @@ fn call_result_gc_ref_shared_reborrow_passes_the_loaded_word() {
             interior_bb(vec![], interior_return()),
         ],
     );
-    let llbc = llbc_with_types("fixture", vec![object_decl], vec![helper, caller, consume]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![object_decl, holder_decl],
+        vec![helper, caller, consume],
+    );
     let caller_graph = lower_interior(&llbc, "shared_reborrow_object_slot");
     let caller_ops = graph_ops(&caller_graph);
     let loads: Vec<_> = caller_ops
@@ -69675,7 +70066,7 @@ fn deref_load_through_returned_tuple_field_emits_load_through_ptr() {
     let tuple_field = serde_json::json!({
         "kind": {
             "Projection": [
-                interior_place(1, &tuple_ty),
+                interior_place(3, &tuple_ty),
                 {"Field": [null, 1]}
             ]
         },
@@ -69688,26 +70079,50 @@ fn deref_load_through_returned_tuple_field_emits_load_through_ptr() {
     let helper = interior_fun(
         0,
         "get_pair",
-        0,
-        vec![],
+        2,
+        vec![v_ref.clone(), v_ref.clone()],
         tuple_ty.clone(),
-        vec![interior_local(0, None, &tuple_ty)],
-        vec![interior_bb(vec![], interior_return())],
+        vec![
+            interior_local(0, None, &tuple_ty),
+            interior_local(1, Some("a"), &v_ref),
+            interior_local(2, Some("b"), &v_ref),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &tuple_ty),
+                serde_json::json!({"Aggregate": ["Tuple", [
+                    interior_copy(interior_place(1, &v_ref)),
+                    interior_copy(interior_place(2, &v_ref))
+                ]]}),
+            )],
+            interior_return(),
+        )],
     );
     let caller = interior_fun(
         1,
         "load_through_tuple_field",
-        0,
-        vec![],
+        2,
+        vec![v_ref.clone(), v_ref.clone()],
         i64_ty.clone(),
         vec![
             interior_local(0, None, &i64_ty),
-            interior_local(1, Some("pair"), &tuple_ty),
+            interior_local(1, Some("a"), &v_ref),
+            interior_local(2, Some("b"), &v_ref),
+            interior_local(3, Some("pair"), &tuple_ty),
         ],
         vec![
             interior_bb(
                 vec![],
-                interior_call(0, vec![], interior_place(1, &tuple_ty), 2, 1),
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &v_ref)),
+                        interior_copy(interior_place(2, &v_ref)),
+                    ],
+                    interior_place(3, &tuple_ty),
+                    2,
+                    1,
+                ),
             ),
             interior_bb(vec![], interior_unwind()),
             interior_bb(
@@ -70049,60 +70464,32 @@ fn call_result_reborrow_copy_deref_store_emits_store_through_ptr() {
     );
 }
 
-/// Lowerable `get_slot_mut` returning `&mut (*elem).field` of a Point, plus
-/// `ptr::add`. The dest is exposed interior (`dest_scalar_address_kind`).
-fn mut_i64_field_slot_helper() -> (serde_json::Value, serde_json::Value) {
+/// Look-inside `fn get_slot_mut(o: &mut Obj) -> &mut i64 { &mut o.f }`.
+/// Harvest `return_binding` is FieldInterior f (`InteriorPtrRepr` `RETURN_VALUE`).
+fn mut_i64_field_slot_helper() -> serde_json::Value {
     let i64_ty = interior_i64();
-    let usize_ty = interior_usize();
-    let adt = interior_adt(0);
-    let ptr = interior_raw_mut(adt.clone());
-    let v_ref = interior_mut_ref(i64_ty.clone());
-    let value_field = interior_field(3, &ptr, &adt, &i64_ty, 1);
-    let helper = interior_fun(
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    interior_fun(
         0,
         "get_slot_mut",
-        2,
-        vec![ptr.clone(), usize_ty.clone()],
-        v_ref.clone(),
-        vec![
-            interior_local(0, None, &v_ref),
-            interior_local(1, Some("p"), &ptr),
-            interior_local(2, Some("i"), &usize_ty),
-            interior_local(3, Some("slot"), &ptr),
-        ],
-        vec![
-            interior_bb(
-                vec![],
-                interior_call(
-                    1,
-                    vec![
-                        interior_copy(interior_place(1, &ptr)),
-                        interior_copy(interior_place(2, &usize_ty)),
-                    ],
-                    interior_place(3, &ptr),
-                    2,
-                    1,
-                ),
-            ),
-            interior_bb(vec![], interior_unwind()),
-            interior_bb(
-                vec![interior_assign(
-                    interior_place(0, &v_ref),
-                    serde_json::json!({
-                        "Ref": {"place": value_field, "kind": "Mut", "ptr_metadata": null}
-                    }),
-                )],
-                interior_return(),
-            ),
-        ],
-    );
-    let add = interior_opaque(
         1,
-        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
-        vec![ptr.clone(), usize_ty],
-        ptr,
-    );
-    (helper, add)
+        vec![mut_obj.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+        ],
+        vec![interior_bb(
+            vec![assign_mut_field_borrow(
+                interior_place(0, &mut_i64),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    )
 }
 
 fn graph_return_var(graph: &FunctionGraph) -> Variable {
@@ -70121,13 +70508,18 @@ fn graph_return_var(graph: &FunctionGraph) -> Variable {
         .unwrap_or_else(|| panic!("return link missing"))
 }
 
+/// `binding_leaf_postfix` appends `__p{i}_…` to a FieldInterior Call leaf.
+fn call_leaf_is(leaf: Option<&str>, name: &str) -> bool {
+    leaf.is_some_and(|s| s == name || s.starts_with(&format!("{name}__p")))
+}
+
 fn call_named_result(ops: &[&SpaceOperation], name: &str) -> Variable {
     ops.iter()
         .find_map(|op| match &op.kind {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } if segments.last().map(String::as_str) == Some(name) => op.result.clone(),
+            } if call_leaf_is(segments.last().map(String::as_str), name) => op.result.clone(),
             _ => None,
         })
         .unwrap_or_else(|| panic!("{name} call missing; ops={ops:?}"))
@@ -70141,7 +70533,7 @@ fn call_named_arg0<'a>(ops: &'a [&SpaceOperation], name: &str) -> &'a Variable {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } if segments.last().map(String::as_str) == Some(name) => Some(args.as_slice()),
+            } if call_leaf_is(segments.last().map(String::as_str), name) => Some(args.as_slice()),
             _ => None,
         })
         .unwrap_or_else(|| panic!("{name} call missing; ops={ops:?}"));
@@ -70221,39 +70613,33 @@ fn assert_no_pointee_load(ops: &[&SpaceOperation], label: &str) {
     );
 }
 
-/// `p = get_slot_mut(..); return p` of a lowerable `&mut i64`. The dest is
-/// `ScalarAddress(Interior)`; the return is the Call result Variable
-/// (`RETURN_VALUE` of the existing flow value).
+/// `p = get_slot_mut(o); return p`. Dest is FieldInterior parentptrtype
+/// (`return_binding`); the return is the Call result Variable (the parent).
 #[test]
 fn call_result_interior_return_is_the_pointer_word() {
     let i64_ty = interior_i64();
-    let usize_ty = interior_usize();
-    let adt = interior_adt(0);
-    let ptr = interior_raw_mut(adt);
-    let v_ref = interior_mut_ref(i64_ty);
-    let (helper, add) = mut_i64_field_slot_helper();
-    let p_place = interior_place(3, &v_ref);
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let v_ref = mut_ref(&i64_ty);
+    let helper = mut_i64_field_slot_helper();
+    let p_place = interior_place(2, &v_ref);
     let caller = interior_fun(
-        2,
+        1,
         "return_slot",
-        2,
-        vec![ptr.clone(), usize_ty.clone()],
+        1,
+        vec![mut_obj.clone()],
         v_ref.clone(),
         vec![
             interior_local(0, None, &v_ref),
-            interior_local(1, Some("p"), &ptr),
-            interior_local(2, Some("i"), &usize_ty),
-            interior_local(3, Some("slot"), &v_ref),
+            interior_local(1, Some("o"), &mut_obj),
+            interior_local(2, Some("slot"), &v_ref),
         ],
         vec![
             interior_bb(
                 vec![],
                 interior_call(
                     0,
-                    vec![
-                        interior_copy(interior_place(1, &ptr)),
-                        interior_copy(interior_place(2, &usize_ty)),
-                    ],
+                    vec![interior_copy(interior_place(1, &mut_obj))],
                     p_place.clone(),
                     2,
                     1,
@@ -70269,7 +70655,7 @@ fn call_result_interior_return_is_the_pointer_word() {
             ),
         ],
     );
-    let llbc = llbc_with_types("fixture", vec![interior_point()], vec![helper, add, caller]);
+    let llbc = llbc_with_types("fixture", vec![gc_obj_f_decl()], vec![helper, caller]);
     let graph = lower_interior(&llbc, "return_slot");
     let ops = graph_ops(&graph);
     assert_no_pointee_load(&ops, "return_slot");
@@ -70277,24 +70663,23 @@ fn call_result_interior_return_is_the_pointer_word() {
     let returned = graph_return_var(&graph);
     assert!(
         var_is_call_word(&graph, &ops, &returned, &call_res),
-        "return p must be the Call result Variable; returned={returned:?} call={call_res:?} ops={ops:?}"
+        "return p must be the Call result Variable (FieldInterior parent); returned={returned:?} call={call_res:?} ops={ops:?}"
     );
 }
 
-/// `p = get_slot_mut(..); take_slot(p)` of a lowerable `&mut i64` into
-/// look-inside `f(x: &mut i64)`. The call argument is the Call result
-/// Variable (`LOAD_FAST` of the existing flow value).
+/// `p = get_slot_mut(o); take_slot(p)` into look-inside `f(x: &mut i64)`.
+/// Dest is FieldInterior parentptrtype; the argument is the Call result
+/// Variable (the parent, `LOAD_FAST`).
 #[test]
 fn call_result_interior_look_inside_arg_is_the_pointer_word() {
     let i64_ty = interior_i64();
-    let usize_ty = interior_usize();
-    let adt = interior_adt(0);
-    let ptr = interior_raw_mut(adt);
-    let v_ref = interior_mut_ref(i64_ty.clone());
-    let (helper, add) = mut_i64_field_slot_helper();
-    let p_place = interior_place(3, &v_ref);
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let v_ref = mut_ref(&i64_ty);
+    let helper = mut_i64_field_slot_helper();
+    let p_place = interior_place(2, &v_ref);
     let take_slot = interior_fun(
-        3,
+        2,
         "take_slot",
         1,
         vec![v_ref.clone()],
@@ -70314,26 +70699,22 @@ fn call_result_interior_look_inside_arg_is_the_pointer_word() {
         )],
     );
     let caller = interior_fun(
-        2,
+        1,
         "call_take_slot",
-        2,
-        vec![ptr.clone(), usize_ty.clone()],
+        1,
+        vec![mut_obj.clone()],
         i64_ty.clone(),
         vec![
             interior_local(0, None, &i64_ty),
-            interior_local(1, Some("p"), &ptr),
-            interior_local(2, Some("i"), &usize_ty),
-            interior_local(3, Some("slot"), &v_ref),
+            interior_local(1, Some("o"), &mut_obj),
+            interior_local(2, Some("slot"), &v_ref),
         ],
         vec![
             interior_bb(
                 vec![],
                 interior_call(
                     0,
-                    vec![
-                        interior_copy(interior_place(1, &ptr)),
-                        interior_copy(interior_place(2, &usize_ty)),
-                    ],
+                    vec![interior_copy(interior_place(1, &mut_obj))],
                     p_place.clone(),
                     2,
                     1,
@@ -70343,7 +70724,7 @@ fn call_result_interior_look_inside_arg_is_the_pointer_word() {
             interior_bb(
                 vec![],
                 interior_call(
-                    3,
+                    2,
                     vec![interior_copy(p_place)],
                     interior_place(0, &i64_ty),
                     4,
@@ -70356,8 +70737,8 @@ fn call_result_interior_look_inside_arg_is_the_pointer_word() {
     );
     let llbc = llbc_with_types(
         "fixture",
-        vec![interior_point()],
-        vec![helper, add, caller, take_slot],
+        vec![gc_obj_f_decl()],
+        vec![helper, caller, take_slot],
     );
     let graph = lower_interior(&llbc, "call_take_slot");
     let ops = graph_ops(&graph);
@@ -70366,29 +70747,27 @@ fn call_result_interior_look_inside_arg_is_the_pointer_word() {
     let arg0 = call_named_arg0(&ops, "take_slot");
     assert!(
         var_is_call_word(&graph, &ops, arg0, &call_res),
-        "take_slot must receive the Call result Variable; arg0={arg0:?} call={call_res:?} ops={ops:?}"
+        "take_slot must receive the FieldInterior parent (Call result); arg0={arg0:?} call={call_res:?} ops={ops:?}"
     );
 }
 
-/// `p = get_slot_mut(..); q = &*p; read(q)` of a lowerable `&mut i64`
-/// into look-inside `f(x: &i64) -> i64 { *x }`. A shared reborrow of a
-/// ScalarAddress is the pointee (`InteriorPtrRepr.rtype_getattr`); the
-/// argument is that loaded word, not the Call result. A lowerable
-/// shared `&i64` parameter is the value word, so passing the interior
-/// pointer would return the pointer.
+/// `p = get_slot_mut(o); q = &*p; read(q)` into look-inside
+/// `f(x: &i64) -> i64 { *x }`. Dest is FieldInterior parentptrtype; a
+/// shared reborrow inherits that binding (`InteriorPtrRepr.__init__`),
+/// so `read` receives the parent (Call result), not a leftover
+/// `LoadThroughPtr` word.
 #[test]
 fn call_result_interior_shared_reborrow_look_inside_arg_is_the_loaded_word() {
     let i64_ty = interior_i64();
-    let usize_ty = interior_usize();
-    let adt = interior_adt(0);
-    let ptr = interior_raw_mut(adt);
-    let v_ref = interior_mut_ref(i64_ty.clone());
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let v_ref = mut_ref(&i64_ty);
     let shared_i64 = interior_shared(i64_ty.clone());
-    let (helper, add) = mut_i64_field_slot_helper();
-    let p_place = interior_place(3, &v_ref);
-    let q_place = interior_place(4, &shared_i64);
+    let helper = mut_i64_field_slot_helper();
+    let p_place = interior_place(2, &v_ref);
+    let q_place = interior_place(3, &shared_i64);
     let read = interior_fun(
-        3,
+        2,
         "read",
         1,
         vec![shared_i64.clone()],
@@ -70406,27 +70785,23 @@ fn call_result_interior_shared_reborrow_look_inside_arg_is_the_loaded_word() {
         )],
     );
     let caller = interior_fun(
-        2,
+        1,
         "call_read",
-        2,
-        vec![ptr.clone(), usize_ty.clone()],
+        1,
+        vec![mut_obj.clone()],
         i64_ty.clone(),
         vec![
             interior_local(0, None, &i64_ty),
-            interior_local(1, Some("p"), &ptr),
-            interior_local(2, Some("i"), &usize_ty),
-            interior_local(3, Some("slot"), &v_ref),
-            interior_local(4, Some("q"), &shared_i64),
+            interior_local(1, Some("o"), &mut_obj),
+            interior_local(2, Some("slot"), &v_ref),
+            interior_local(3, Some("q"), &shared_i64),
         ],
         vec![
             interior_bb(
                 vec![],
                 interior_call(
                     0,
-                    vec![
-                        interior_copy(interior_place(1, &ptr)),
-                        interior_copy(interior_place(2, &usize_ty)),
-                    ],
+                    vec![interior_copy(interior_place(1, &mut_obj))],
                     p_place,
                     2,
                     1,
@@ -70436,10 +70811,10 @@ fn call_result_interior_shared_reborrow_look_inside_arg_is_the_loaded_word() {
             interior_bb(
                 vec![assign_shared_deref_reborrow(
                     q_place.clone(),
-                    interior_deref(3, &v_ref, &i64_ty),
+                    interior_deref(2, &v_ref, &i64_ty),
                 )],
                 interior_call(
-                    3,
+                    2,
                     vec![interior_copy(q_place)],
                     interior_place(0, &i64_ty),
                     4,
@@ -70450,30 +70825,21 @@ fn call_result_interior_shared_reborrow_look_inside_arg_is_the_loaded_word() {
             interior_bb(vec![], interior_return()),
         ],
     );
-    let llbc = llbc_with_types(
-        "fixture",
-        vec![interior_point()],
-        vec![helper, add, caller, read],
-    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_f_decl()], vec![helper, caller, read]);
     let graph = lower_interior(&llbc, "call_read");
     let ops = graph_ops(&graph);
     let call_res = call_named_result(&ops, "get_slot_mut");
     let arg0 = call_named_arg0(&ops, "read");
-    let loaded = load_through_ptr_of_call_word(&graph, &ops, &call_res).unwrap_or_else(|| {
-        panic!("shared reborrow of get_slot_mut must LoadThroughPtr the Call word; ops={ops:?}")
-    });
     assert!(
-        ops.iter()
-            .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
-        "Interior pointee load is LoadThroughPtr, not RawLoad; ops={ops:?}"
-    );
-    assert_eq!(
-        arg0, &loaded,
-        "read must receive the loaded pointee; arg0={arg0:?} loaded={loaded:?} ops={ops:?}"
+        ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::RawLoad { .. } | OpKind::LoadThroughPtr { .. }
+        )),
+        "FieldInterior reborrow must not LoadThroughPtr; ops={ops:?}"
     );
     assert!(
-        !var_is_call_word(&graph, &ops, arg0, &call_res),
-        "read must not receive the Call result Variable; arg0={arg0:?} call={call_res:?} ops={ops:?}"
+        var_is_call_word(&graph, &ops, arg0, &call_res),
+        "read must receive the FieldInterior parent (Call result); arg0={arg0:?} call={call_res:?} ops={ops:?}"
     );
 }
 
@@ -70602,46 +70968,41 @@ fn raw_reborrow_of_call_returned_mut_bool_look_inside_arg_is_the_pointer_word() 
     );
 }
 
-/// Lowerable `get_slot_mut() -> &mut i64` (Interior kind), then
-/// `q = &raw mut *p; *q = 7; return *q`. The raw reborrow inherits the
-/// exposed-interior binding (`InteriorPtrRepr`; `ann_cast_ptr_to_adr`
-/// rejects an interior pointer). Load and store are `LoadThroughPtr` /
-/// `StoreThroughPtr` with `raw: Some(_)` through the Call result word.
+/// Look-inside `get_slot_mut(o) -> &mut i64` (FieldInterior f), then
+/// `q = &raw mut *p; *q = 7; return *q`. The raw reborrow inherits
+/// parentptrtype (`InteriorPtrRepr`; `ann_cast_ptr_to_adr` rejects an
+/// interior pointer). Load and store are `getfield` / `setfield f` on
+/// the returned parent.
 #[test]
 fn raw_reborrow_of_call_returned_mut_i64_load_store_are_through_ptr() {
     let i64_ty = interior_i64();
-    let usize_ty = interior_usize();
-    let adt = interior_adt(0);
-    let ptr = interior_raw_mut(adt);
-    let v_ref = interior_mut_ref(i64_ty.clone());
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let v_ref = mut_ref(&i64_ty);
     let raw_i64 = interior_raw_mut(i64_ty.clone());
-    let (helper, add) = mut_i64_field_slot_helper();
-    let p_place = interior_place(3, &v_ref);
-    let q_place = interior_place(4, &raw_i64);
-    let seven_place = interior_place(5, &i64_ty);
+    let helper = mut_i64_field_slot_helper();
+    let p_place = interior_place(2, &v_ref);
+    let q_place = interior_place(3, &raw_i64);
+    let seven_place = interior_place(4, &i64_ty);
     let caller = interior_fun(
-        2,
+        1,
         "raw_reborrow_store_load",
-        2,
-        vec![ptr.clone(), usize_ty.clone()],
+        1,
+        vec![mut_obj.clone()],
         i64_ty.clone(),
         vec![
             interior_local(0, None, &i64_ty),
-            interior_local(1, Some("arr"), &ptr),
-            interior_local(2, Some("i"), &usize_ty),
-            interior_local(3, Some("p"), &v_ref),
-            interior_local(4, Some("q"), &raw_i64),
-            interior_local(5, Some("seven"), &i64_ty),
+            interior_local(1, Some("o"), &mut_obj),
+            interior_local(2, Some("p"), &v_ref),
+            interior_local(3, Some("q"), &raw_i64),
+            interior_local(4, Some("seven"), &i64_ty),
         ],
         vec![
             interior_bb(
                 vec![],
                 interior_call(
                     0,
-                    vec![
-                        interior_copy(interior_place(1, &ptr)),
-                        interior_copy(interior_place(2, &usize_ty)),
-                    ],
+                    vec![interior_copy(interior_place(1, &mut_obj))],
                     p_place,
                     2,
                     1,
@@ -70650,63 +71011,55 @@ fn raw_reborrow_of_call_returned_mut_i64_load_store_are_through_ptr() {
             interior_bb(vec![], interior_unwind()),
             interior_bb(
                 vec![
-                    assign_raw_mut_deref_reborrow(q_place, interior_deref(3, &v_ref, &i64_ty)),
+                    assign_raw_mut_deref_reborrow(q_place, interior_deref(2, &v_ref, &i64_ty)),
                     interior_assign(
                         seven_place.clone(),
                         serde_json::json!({"Use": [interior_const_i64("7", &i64_ty), "No"]}),
                     ),
                     interior_assign(
-                        interior_deref(4, &raw_i64, &i64_ty),
+                        interior_deref(3, &raw_i64, &i64_ty),
                         interior_use(seven_place),
                     ),
                     interior_assign(
                         interior_place(0, &i64_ty),
-                        interior_use(interior_deref(4, &raw_i64, &i64_ty)),
+                        interior_use(interior_deref(3, &raw_i64, &i64_ty)),
                     ),
                 ],
                 interior_return(),
             ),
         ],
     );
-    let llbc = llbc_with_types("fixture", vec![interior_point()], vec![helper, add, caller]);
+    let llbc = llbc_with_types("fixture", vec![gc_obj_f_decl()], vec![helper, caller]);
     let graph = lower_interior(&llbc, "raw_reborrow_store_load");
     let ops = graph_ops(&graph);
     let call_res = call_named_result(&ops, "get_slot_mut");
-    let loaded = load_through_ptr_of_call_word(&graph, &ops, &call_res).unwrap_or_else(|| {
-        panic!("raw reborrow of get_slot_mut must LoadThroughPtr the Call word; ops={ops:?}")
-    });
-    let stores: Vec<_> = ops
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::StoreThroughPtr {
-                ptr, raw: Some(_), ..
-            } if var_is_call_word(&graph, &ops, ptr, &call_res) => Some(ptr.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        stores.len(),
-        1,
-        "raw reborrow must StoreThroughPtr the Call word; ops={ops:?}"
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::FieldWrite { field, base, .. } if field.name == "f" => {
+                var_is_call_word(&graph, &ops, base, &call_res)
+            }
+            _ => false,
+        }),
+        "*q = 7 must setfield f on the returned parent; ops={ops:?}"
     );
     assert!(
-        ops.iter()
-            .all(|op| !matches!(op.kind, OpKind::RawLoad { .. } | OpKind::RawStore { .. })),
-        "Interior raw reborrow must not emit RawLoad/RawStore; ops={ops:?}"
+        ops.iter().any(|op| match &op.kind {
+            OpKind::FieldRead { field, base, .. } if field.name == "f" => {
+                var_is_call_word(&graph, &ops, base, &call_res)
+            }
+            _ => false,
+        }),
+        "return *q must getfield f on the returned parent; ops={ops:?}"
     );
-    let returned = graph_return_var(&graph);
-    let loaded_is_return = returned == loaded
-        || graph.blocks.iter().any(|block| {
-            block.inputargs.iter().any(|v| v == &returned)
-                && block.exits.iter().any(|link| {
-                    link.args
-                        .iter()
-                        .any(|arg| arg.as_variable() == Some(&loaded))
-                })
-        });
     assert!(
-        loaded_is_return,
-        "return *q must be the loaded pointee; returned={returned:?} loaded={loaded:?} ops={ops:?}"
+        ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::RawLoad { .. }
+                | OpKind::RawStore { .. }
+                | OpKind::LoadThroughPtr { .. }
+                | OpKind::StoreThroughPtr { .. }
+        )),
+        "FieldInterior raw reborrow must not emit through-ptr leftover; ops={ops:?}"
     );
 }
 

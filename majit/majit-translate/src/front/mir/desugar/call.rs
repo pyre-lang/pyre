@@ -703,6 +703,32 @@ impl<'a> Lowering<'a> {
             }),
             _ => None,
         };
+        // Look-inside dest is `binding(getreturnvar())` (`recursivecall`)
+        // for every BindingKey, all-One included. A generic FunDecl's
+        // BindingKey copy stays the spec body (`decl_is_generic`).
+        let dest_from_return_eligible = look_inside_fd_id.is_some_and(|fd_id| {
+            self.llbc
+                .fn_by_id(fd_id)
+                .is_some_and(|fd| !crate::front::clause_spec::decl_is_generic(fd))
+        });
+        // A failed callee graph is no graph (`ensure_cached_graph`
+        // `None`). `find_all_graphs` residualizes `func.graph.is_none()`,
+        // so dest uses the residual dest path below.
+        let callee_return_binding =
+            if dest_from_return_eligible && let Some(fd_id) = look_inside_fd_id {
+                let need_callee_graph = call_bindings.has_field_interior()
+                    || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
+                let fd = self.llbc.fn_by_id(fd_id).ok_or_else(|| {
+                    LowerError::Schema(format!("bb{mir_bb}: look-inside FunDecl {fd_id} missing"))
+                })?;
+                if need_callee_graph {
+                    self.ensure_cached_graph(fd, &call_bindings)?
+                } else {
+                    Some(crate::model::GraphReturnBinding::One)
+                }
+            } else {
+                None
+            };
         self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Kept beside `arg_locals`. A projection (`pair.0`) and a literal
         // have no bare local; `spill_address_source` reads the operand.
@@ -1027,15 +1053,22 @@ impl<'a> Lowering<'a> {
         });
 
         let class = call.func.classify();
-        let remaining_pointer_overlay = match &call.func {
-            CallFunc::Regular(reg) => self.remaining_pointer_call_dest_interior(
-                mir_bb,
-                dest_local,
-                &call.dest.ty,
-                reg,
-                &arg_locals,
-            ),
-            _ => None,
+        // Overlay is leftover for residual / generic dests, and for a
+        // look-inside FunDecl whose graph failed (`callee_return_binding`
+        // `None`). A harvested return stamps dest itself.
+        let remaining_pointer_overlay = if callee_return_binding.is_some() {
+            None
+        } else {
+            match &call.func {
+                CallFunc::Regular(reg) => self.remaining_pointer_call_dest_interior(
+                    mir_bb,
+                    dest_local,
+                    &call.dest.ty,
+                    reg,
+                    &arg_locals,
+                ),
+                _ => None,
+            }
         };
         // A STR view is one word, so `pair_lens` is empty. Rewrite to
         // `same_as` after Result-scope / combinator capture so identity
@@ -8857,7 +8890,7 @@ impl<'a> Lowering<'a> {
         // every `StringRepr` value; `_handle_stroruni_call` reads that
         // cell (`jtransform.py` `SoU = args[0].concretetype`).
         stamp_rstr_str_ptr_from_pointee(&result_var, &call.dest.ty, self.llbc);
-        // A call returning `&mut T` for a primitive `T` of a lowerable
+        // A call returning `&mut T` for a primitive `T` of a residual
         // callee, or `&T` / `&mut T` of a host/opaque callee, yields the
         // address. `*dest` is then `LoadThroughPtr` / `rewrite_op_raw_load`
         // and `history.getkind` of the loaded bool / int is `int`. A
@@ -8867,14 +8900,15 @@ impl<'a> Lowering<'a> {
         // The destination local stays bound to the previous value until
         // after copy-in, so `p = f(&mut p)` still reads that value.
         //
-        // Kind is decided here, once: the dest-local primitive case of
-        // `call_result_through_ptr_word`. Exclusive `&mut T` of a
-        // lowerable callee is exposed interior (`InteriorPtrRepr` /
-        // `_interior_ptr_type_with_index`). A shared `&T` of a lowerable
-        // callee is the field word (`None`: not a ScalarAddress). A
-        // host/opaque result (`&T` or `&mut T`) is a raw address
-        // (`cast_ptr_to_adr`). Uses read the kind off the binding.
-        let dest_scalar_kind = if matches!(op_kind, OpKind::Call { .. })
+        // Look-inside dest is `return_binding`. `dest_scalar_address_kind`
+        // remains for residual / opaque dests, a skipped harvest graph,
+        // and for the field-chain `call_result_through_ptr_word` case.
+        // Exclusive `&mut T` of a residual is Raw (`cast_ptr_to_adr`).
+        // A shared `&T` of a residual is the field word (`None`). Uses
+        // read the kind off the binding.
+        let dest_scalar_kind = if callee_return_binding.is_some() {
+            None
+        } else if matches!(op_kind, OpKind::Call { .. })
             && !tyref_is_raw_pointer(&call.dest.ty, self.llbc)
             && tyref_scalar_pointee_value_type(&call.dest.ty, self.llbc).is_some()
         {
@@ -10202,29 +10236,22 @@ impl<'a> Lowering<'a> {
             &call.dest.ty,
         )?;
         let dest_is_cell = self.is_cell_local(dest_local);
-        // FieldInterior look-inside dest is `binding(getreturnvar())`
-        // (`recursivecall`). All-One and ScalarAddress dests still use
-        // `dest_scalar_address_kind` (C3 switches the all-One case).
-        // A generic FunDecl's BindingKey copy is the spec body
-        // (`specialize_argtype` plus `spec_leaf`); lowering the
-        // unsubstituted template here makes `stamp_declared` see a
-        // harvest leaf and a parentptrtype formal against the spec
-        // header (`getcalldescr`).
+        // Look-inside dest is `binding(getreturnvar())` (`recursivecall`)
+        // for every BindingKey, all-One included. A declared return with
+        // no reference or pointer is `One` by type (`SomeInteger` is
+        // never `SomeInteriorPtr`); FieldInterior args still lower the
+        // BindingKey copy for the parent ABI. A generic FunDecl's
+        // BindingKey copy is the spec body (`specialize_argtype` plus
+        // `spec_leaf`); lowering the unsubstituted template here makes
+        // `stamp_declared` see a harvest leaf and a parentptrtype formal
+        // against the spec header (`getcalldescr`). No graph uses the
+        // residual dest path (`dest_scalar_kind` / overlay).
         let dest_from_return = if matches!(&op_kind, OpKind::Call { .. })
-            && call_bindings.has_field_interior()
-            && let Some(fd_id) = look_inside_fd_id
-            && self
-                .llbc
-                .fn_by_id(fd_id)
-                .is_some_and(|fd| !crate::front::clause_spec::decl_is_generic(fd))
+            && let Some(return_binding) = &callee_return_binding
         {
-            let return_binding = {
-                let fd = self.llbc.fn_by_id(fd_id).ok_or_else(|| {
-                    LowerError::Schema(format!("bb{mir_bb}: look-inside FunDecl {fd_id} missing"))
-                })?;
-                self.ensure_cached_graph(fd, &call_bindings)?
-            };
-            if let OpKind::Call { args, target, .. } = &mut op_kind {
+            if call_bindings.has_field_interior()
+                && let OpKind::Call { args, target, .. } = &mut op_kind
+            {
                 self.rewrite_look_inside_field_interior_args(mir_bb, args, &arg_locals)?;
                 match target {
                     CallTarget::FunctionPath { segments, .. } => {
@@ -10241,10 +10268,21 @@ impl<'a> Lowering<'a> {
                     _ => {}
                 }
             }
-            Some(self.dest_from_return_binding(result_var.clone(), &return_binding)?)
+            Some(self.dest_from_return_binding(result_var.clone(), return_binding)?)
         } else {
             None
         };
+        // FieldInterior dest is parentptrtype (`InteriorPtrRepr`
+        // `lowleveltype`). `getcalldescr` kind `'r'` on both sides.
+        if let Some(LocalValue::FieldInterior(_, repr)) = &dest_from_return {
+            if let OpKind::Call { result_ty, .. } = &mut op_kind {
+                *result_ty = ValueType::Ref(Some(repr.dict_key.owner_fallback.clone()));
+            }
+            crate::model::FunctionGraph::set_concretetype_of_inline(
+                &result_var,
+                crate::model::ConcreteType::GcRef,
+            );
+        }
         if !dest_is_cell {
             if let Some(dest) = dest_from_return {
                 self.local_var[dest_local] = Some(dest);

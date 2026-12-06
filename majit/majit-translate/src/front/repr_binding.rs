@@ -197,6 +197,8 @@ pub(crate) struct BindingCacheEntry {
     pub graph: Option<FunctionGraph>,
     pub return_binding: GraphReturnBinding,
     pub in_progress: bool,
+    /// Callers that read the seed `One` (`RPythonAnnotator.notify`).
+    pub notify: Vec<(u64, BindingKey)>,
 }
 
 /// `FunctionDesc.cachedgraph` keyed by `(fn_id, BindingKey)`.
@@ -227,6 +229,7 @@ impl BindingGraphCache {
                 graph: None,
                 return_binding: GraphReturnBinding::One,
                 in_progress: true,
+                notify: Vec::new(),
             },
         );
     }
@@ -241,28 +244,59 @@ impl BindingGraphCache {
             .and_then(|entry| entry.graph.clone())
     }
 
+    /// Drop a failed in-progress entry so a later site is a miss.
+    pub(crate) fn abandon(&mut self, fn_id: u64, bindings: &BindingKey) {
+        self.entries.remove(&(fn_id, bindings.clone()));
+    }
+
+    /// Clear a finished entry and mark it in-progress for whole-graph re-lower
+    /// (`reflowfromposition`). False when the entry is still on the stack.
+    pub(crate) fn invalidate_for_reflow(&mut self, fn_id: u64, bindings: &BindingKey) -> bool {
+        match self.entries.get_mut(&(fn_id, bindings.clone())) {
+            Some(entry) if entry.in_progress => false,
+            Some(entry) => {
+                entry.graph = None;
+                entry.in_progress = true;
+                entry.return_binding = GraphReturnBinding::One;
+                entry.notify.clear();
+                true
+            }
+            None => {
+                self.insert_in_progress(fn_id, bindings.clone());
+                true
+            }
+        }
+    }
+
     pub(crate) fn store_finished(
         &mut self,
         fn_id: u64,
         bindings: BindingKey,
         graph: FunctionGraph,
-    ) -> GraphReturnBinding {
+    ) -> (GraphReturnBinding, Vec<(u64, BindingKey)>) {
         let return_binding = graph.return_binding.clone();
-        if let Some(entry) = self.entries.get_mut(&(fn_id, bindings.clone())) {
+        let notify = if let Some(entry) = self.entries.get_mut(&(fn_id, bindings.clone())) {
             entry.graph = Some(graph);
             entry.return_binding = return_binding.clone();
             entry.in_progress = false;
+            std::mem::take(&mut entry.notify)
         } else {
             self.entries.insert(
-                (fn_id, bindings),
+                (fn_id, bindings.clone()),
                 BindingCacheEntry {
                     return_binding: return_binding.clone(),
                     graph: Some(graph),
                     in_progress: false,
+                    notify: Vec::new(),
                 },
             );
-        }
-        return_binding
+            Vec::new()
+        };
+        let notify = notify
+            .into_iter()
+            .filter(|(id, key)| *id != fn_id || key != &bindings)
+            .collect();
+        (return_binding, notify)
     }
 
     #[cfg(test)]
@@ -275,4 +309,37 @@ impl BindingGraphCache {
         graphs.sort_by_key(|g| g.name.as_str());
         graphs
     }
+}
+
+/// Invalidate, rebuild, store, and recurse `notify` callers
+/// (`reflowfromposition` / `reflowpendingblock`). The rebuild closure
+/// is the only context difference: nested `Lowering` uses
+/// `lower_callee_for_bindings`; harvest `CrateLowering` uses the
+/// harvest body-prep plus `lower_decl_unstructured`.
+pub(crate) fn reflow_binding_callers<E>(
+    cache: &std::cell::RefCell<BindingGraphCache>,
+    callers: Vec<(u64, BindingKey)>,
+    mut rebuild: impl FnMut(u64, BindingKey) -> Result<FunctionGraph, E>,
+) -> Result<(), E> {
+    let mut pending = callers;
+    while let Some((fn_id, bindings)) = pending.pop() {
+        {
+            let mut cache = cache.borrow_mut();
+            if !cache.invalidate_for_reflow(fn_id, &bindings) {
+                continue;
+            }
+        }
+        let graph = match rebuild(fn_id, bindings.clone()) {
+            Ok(graph) => graph,
+            Err(err) => {
+                cache.borrow_mut().abandon(fn_id, &bindings);
+                return Err(err);
+            }
+        };
+        let (return_binding, more) = cache.borrow_mut().store_finished(fn_id, bindings, graph);
+        if !return_binding.is_one() {
+            pending.extend(more);
+        }
+    }
+    Ok(())
 }
