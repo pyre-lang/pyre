@@ -16847,6 +16847,7 @@ mod tests {
         let pyjit = std::sync::Arc::new(crate::PyJitCode::from_parts(
             runtime_jitcode,
             crate::PyJitCodeMetadata {
+                inline_call_continuations: Vec::new(),
                 forward_py_pc_marker_by_jit_pc: Vec::new(),
                 forward_py_pc_pred_by_jit_pc: Vec::new(),
                 after_residual_call_resume_marker_by_jit_pc: Vec::new(),
@@ -17141,6 +17142,7 @@ mod tests {
         let pyjit = std::sync::Arc::new(crate::PyJitCode::from_parts(
             runtime_jitcode,
             crate::PyJitCodeMetadata {
+                inline_call_continuations: Vec::new(),
                 forward_py_pc_marker_by_jit_pc: Vec::new(),
                 forward_py_pc_pred_by_jit_pc: Vec::new(),
                 after_residual_call_resume_marker_by_jit_pc: Vec::new(),
@@ -17350,6 +17352,7 @@ mod tests {
         let pyjit = std::sync::Arc::new(crate::PyJitCode::from_parts(
             runtime_jitcode,
             crate::PyJitCodeMetadata {
+                inline_call_continuations: Vec::new(),
                 forward_py_pc_marker_by_jit_pc: Vec::new(),
                 forward_py_pc_pred_by_jit_pc: Vec::new(),
                 after_residual_call_resume_marker_by_jit_pc: Vec::new(),

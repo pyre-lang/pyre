@@ -20,6 +20,7 @@ use rustpython_wtf8::Wtf8;
 
 use super::*;
 use crate::PyJitCode;
+use crate::pyjitcode::HelperResumeBodySummary;
 use majit_metainterp::jitcode::{JitCallArg, JitCodeBuilder};
 
 #[derive(Clone, Copy)]
@@ -1790,67 +1791,29 @@ pub(crate) fn helper_resume_reaches_blocker(
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
-    // Runtime-installed payloads (`install_codeless_jitcode`) live in
-    // `MetaInterpStaticData.jitcodes`, not the build-time `JITCODE_CELLS`
-    // table `get_jitcode_ref_by_index` reads. The payload already in
-    // hand is the body to scan.
-    let payload = std::sync::Arc::clone(&pjc);
     let scan = || {
-        let jitcode = &payload.jitcode;
-        // `JitCode.descr_at` / `blackhole.py` `read_descr` (`self.descrs[index]`)
-        // read this jitcode's own `exec.descrs`. A codeless payload the
-        // builder filled (`ctor_continuation` `build` → `add_call_descr`)
-        // must not resolve `d` against the build-time `descr_ref_table`.
-        let payload_descrs = helper_resume_codeless_descrs(&payload);
-        let descr_refs =
-            payload_descrs.unwrap_or_else(|| descr_refs_for_jitcode_index(jitcode_index));
         let entry_array_lengths: Vec<(usize, usize)> =
             entry_array_len.map(|len| (0, len)).into_iter().collect();
-        let mut call_effect_free = |index| residual_call_is_effect_free_in(payload_descrs, index);
-        let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
-        let mut callee_fnaddr =
-            |index| helper_resume_inline_callee(&payload, index).map(|jc| jc.fnaddr);
-        let summary = summarize_body_blockers_from(
-            Some(pc),
-            jitcode.code.as_slice(),
-            jitcode.num_regs_i(),
-            jitcode.constants_i.as_slice(),
-            |descr_index, _caller_effect, _entry_lens| {
-                helper_resume_inline_callee(&payload, descr_index).map(|callee| {
-                    // `bhimpl_inline_call_*` calls `jitcode.fnaddr` and does
-                    // not interpret this body; the native call can still
-                    // allocate, raise or write the heap.
-                    let calls_native = !blackhole_interprets_inline_callee(callee.fnaddr);
-                    if calls_native {
-                        DescentBlockerSummary {
-                            may_execute_effect: true,
-                            ..DescentBlockerSummary::default()
-                        }
-                    } else {
-                        callee
-                            .try_index()
-                            .map(descent_blocker_summary)
-                            .unwrap_or_else(body_not_walked)
-                    }
-                })
-            },
-            &mut |_blocker, _effect| true,
-            &mut call_effect_free,
-            &mut switch_targets,
-            &entry_array_lengths,
-            &mut callee_fnaddr,
-            descr_refs,
-        );
-        let blocked = summary.body_not_walked
-            || summary.blocker_effect_free.is_some()
-            || summary.blocker_after_effect.is_some();
+        let blocked = if pc == 0 && entry_array_len.is_none() {
+            helper_resume_whole_body_summary(&pjc).blocked
+        } else {
+            let summary = helper_resume_blocker_summary(
+                &pjc,
+                Some(pc),
+                &entry_array_lengths,
+                helper_resume_whole_body_summary,
+            );
+            summary.body_not_walked
+                || summary.blocker_effect_free.is_some()
+                || summary.blocker_after_effect.is_some()
+        };
         // The dataflow scan starts at entry and may prune a `goto_if` /
         // `switch` arm (`known_goto_if_taken`). Deopt restores the seated
         // registers, so an `abort` that walk can still reach from `pc`
         // is a blocker even when entry facts excluded its arm.
-        blocked || abort_reachable_from(jitcode.code.as_slice(), pc)
+        blocked || abort_reachable_from(pjc.jitcode.code.as_slice(), pc)
     };
-    if pc >= payload.jitcode.code.len() {
+    if pc >= pjc.jitcode.code.len() {
         return true;
     }
     scan()
@@ -1932,6 +1895,137 @@ fn abort_reachable_from(code: &[u8], pc: usize) -> bool {
         }
     }
     false
+}
+
+/// `graphanalyze.py DependencyTracker.enter` / `leave_with` joins the
+/// facts of mutually recursive graphs before caching every member. The
+/// work stack is local; visitation and the completed memo belong to the
+/// PyJitCode whose body they describe, and `replace_with` resets both.
+#[derive(Default)]
+struct HelperResumeComponents {
+    stack: Vec<(std::sync::Arc<PyJitCode>, HelperResumeBodySummary)>,
+    next_index: usize,
+}
+
+impl HelperResumeComponents {
+    fn visit(&mut self, payload: std::sync::Arc<PyJitCode>) -> usize {
+        let index = self.next_index;
+        self.next_index += 1;
+        let position = self.stack.len();
+        payload.helper_resume_component_index.set(Some(index));
+        self.stack
+            .push((payload.clone(), HelperResumeBodySummary::default()));
+        let mut lowlink = index;
+        let scanned = helper_resume_blocker_summary(&payload, Some(0), &[], |callee| {
+            if let Some(summary) = callee.helper_resume_body_summary.get() {
+                return *summary;
+            }
+            if let Some(backedge) = callee.helper_resume_component_index.get() {
+                lowlink = lowlink.min(backedge);
+            } else {
+                let child_lowlink = self.visit(callee.clone());
+                if let Some(summary) = callee.helper_resume_body_summary.get() {
+                    return *summary;
+                }
+                lowlink = lowlink.min(child_lowlink);
+            }
+            // The component root joins this member's local facts below.
+            // Returning bottom here records the edge without rescanning it.
+            HelperResumeBodySummary::default()
+        });
+        self.stack[position].1 = HelperResumeBodySummary {
+            blocked: scanned.body_not_walked
+                || scanned.has_reachable_abort
+                || scanned.blocker_effect_free.is_some()
+                || scanned.blocker_after_effect.is_some(),
+            may_execute_effect: scanned.may_execute_effect,
+        };
+        if lowlink == index {
+            let component = self.stack.split_off(position);
+            let mut joined = HelperResumeBodySummary::default();
+            for (_, facts) in &component {
+                joined.blocked |= facts.blocked;
+                joined.may_execute_effect |= facts.may_execute_effect;
+            }
+            for (member, _) in component {
+                member.helper_resume_component_index.set(None);
+                assert!(member.helper_resume_body_summary.set(joined).is_ok());
+            }
+        }
+        lowlink
+    }
+}
+
+impl Drop for HelperResumeComponents {
+    fn drop(&mut self) {
+        for (member, _) in &self.stack {
+            member.helper_resume_component_index.set(None);
+        }
+    }
+}
+
+pub(super) fn helper_resume_whole_body_summary(
+    payload: &std::sync::Arc<PyJitCode>,
+) -> HelperResumeBodySummary {
+    if let Some(summary) = payload.helper_resume_body_summary.get() {
+        return *summary;
+    }
+    HelperResumeComponents::default().visit(payload.clone());
+    *payload
+        .helper_resume_body_summary
+        .get()
+        .expect("completed component")
+}
+
+/// `blackhole.py bhimpl_inline_call_*` calls each callee's `fnaddr`.
+/// Native callees are effectful leaves; interpreted callees contribute
+/// their memoised whole-body facts. A saved-pc query scans only this body.
+fn helper_resume_blocker_summary(
+    payload: &PyJitCode,
+    resume_pc: Option<usize>,
+    entry_array_lengths: &[(usize, usize)],
+    mut callee_summary: impl FnMut(&std::sync::Arc<PyJitCode>) -> HelperResumeBodySummary,
+) -> DescentBlockerSummary {
+    let payload_descrs = helper_resume_codeless_descrs(payload);
+    let descr_refs = payload_descrs
+        .unwrap_or_else(|| descr_refs_for_jitcode_index(payload.jitcode.index() as usize));
+    let mut call_effect_free = |index| residual_call_is_effect_free_in(payload_descrs, index);
+    let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
+    let mut callee_fnaddr = |index| helper_resume_inline_callee(payload, index).map(|jc| jc.fnaddr);
+    summarize_body_blockers_from(
+        resume_pc,
+        payload.jitcode.code.as_slice(),
+        payload.jitcode.num_regs_i(),
+        payload.jitcode.constants_i.as_slice(),
+        |descr_index, _caller_effect, _entry_lens| {
+            let callee_jitcode = helper_resume_inline_callee(payload, descr_index)?;
+            let facts = if !blackhole_interprets_inline_callee(callee_jitcode.fnaddr) {
+                HelperResumeBodySummary {
+                    may_execute_effect: true,
+                    blocked: false,
+                }
+            } else {
+                let Some(callee) = callee_jitcode
+                    .try_index()
+                    .and_then(|index| crate::state::pyjitcode_for_jitcode_index(index as i32))
+                else {
+                    return Some(body_not_walked());
+                };
+                callee_summary(&callee)
+            };
+            Some(DescentBlockerSummary {
+                may_execute_effect: facts.may_execute_effect,
+                blocker_after_effect: facts.blocked.then_some(0),
+                ..DescentBlockerSummary::default()
+            })
+        },
+        &mut |_blocker, _effect| true,
+        &mut call_effect_free,
+        &mut switch_targets,
+        entry_array_lengths,
+        &mut callee_fnaddr,
+        descr_refs,
+    )
 }
 
 /// Why a descent into a body is refused.
@@ -2234,7 +2328,11 @@ fn descent_blocker_summary_for_entry_len(
     entry_len: usize,
 ) -> DescentBlockerSummary {
     let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
-        return body_not_walked();
+        // Runtime-installed helpers have no frozen build-time table entry.
+        // Their descrs and memo belong to the live payload (`JitCode.descr_at`).
+        return crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32)
+            .map(|payload| descent_summary_for_payload(&payload, Some(entry_len)))
+            .unwrap_or_else(body_not_walked);
     };
     jitcode.descent_blocker_summary_for_entry_len(entry_len, || {
         walk_with_entry_facts(
@@ -2248,11 +2346,11 @@ fn descent_blocker_summary_for_entry_len(
 /// Memoizing entry point for [`analyze_direct_call`].
 pub(crate) fn descent_blocker_summary(jitcode_index: usize) -> DescentBlockerSummary {
     let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
-        // The same condition the descent answers `body_not_walked` for, one
-        // level up and with nothing walked at all.  Unreachable from the gate,
-        // which holds the `JitCode` this index came off; see the note in
-        // `analyze_direct_call`.
-        return body_not_walked();
+        // Runtime-installed helpers have no frozen build-time table entry.
+        // Their descrs and memo belong to the live payload (`JitCode.descr_at`).
+        return crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32)
+            .map(|payload| descent_summary_for_payload(&payload, None))
+            .unwrap_or_else(body_not_walked);
     };
     if let Some(cached) = jitcode.descent_blocker_summary_if_computed() {
         return cached;
@@ -2261,6 +2359,178 @@ pub(crate) fn descent_blocker_summary(jitcode_index: usize) -> DescentBlockerSum
     jitcode
         .descent_blocker_summary_if_computed()
         .unwrap_or(result)
+}
+
+#[derive(Clone)]
+struct DescentSummaryNode {
+    payload: std::sync::Arc<PyJitCode>,
+    entry_len: Option<usize>,
+}
+
+impl DescentSummaryNode {
+    fn memo(&self) -> &crate::pyjitcode::DescentSummaryMemo {
+        self.payload
+            .descent_summary_memo(self.entry_len)
+            .expect("bounded entry length")
+    }
+
+    fn scan(
+        &self,
+        mut callee_summary: impl FnMut(DescentSummaryNode) -> DescentBlockerSummary,
+    ) -> DescentBlockerSummary {
+        let payload_descrs = helper_resume_codeless_descrs(&self.payload);
+        let descr_refs = payload_descrs
+            .unwrap_or_else(|| descr_refs_for_jitcode_index(self.payload.jitcode.index() as usize));
+        let entry: Vec<_> = self.entry_len.map(|len| (0, len)).into_iter().collect();
+        summarize_body_blockers_with(
+            &self.payload.jitcode.code,
+            self.payload.jitcode.num_regs_i(),
+            &self.payload.jitcode.constants_i,
+            |descr_index, _effect, entry_lens| {
+                // The callee `read_inline_call_jitcode` executes, not the
+                // adapted table's slot (`helper_resume_inline_callee`).
+                let callee = helper_resume_inline_callee(&self.payload, descr_index)?;
+                let entry_len = match entry_lens {
+                    [] => None,
+                    &[(0, len)] => Some(len),
+                    _ => unreachable!("identity trampolines forward only r0's length"),
+                };
+                // No instruction invents an array-length fact: only ref_copy
+                // and identity trampolines carry the bounded incoming fact.
+                assert!(entry_len.is_none_or(|len| {
+                    len < majit_jitcode::codewriter::jitcode::DESCENT_ENTRY_LEN_SLOTS
+                }));
+                Some(
+                    match callee
+                        .try_index()
+                        .and_then(|index| crate::state::pyjitcode_for_jitcode_index(index as i32))
+                    {
+                        Some(payload) => callee_summary(DescentSummaryNode { payload, entry_len }),
+                        None => body_not_walked(),
+                    },
+                )
+            },
+            &mut |_blocker, _effect| true,
+            &mut |index| residual_call_is_effect_free_in(payload_descrs, index),
+            &mut |index| switch_descr_targets_in(payload_descrs, index),
+            &entry,
+            descr_refs,
+        )
+    }
+}
+
+/// `graphanalyze.py DependencyTracker` caches recursive graphs together.
+/// Admission also distinguishes blockers before/after effects, so each SCC
+/// solves those transfer functions to a fixed point before publishing any
+/// answer. The existing conservative effect at a recursive edge is retained.
+#[derive(Default)]
+struct DescentSummaryComponents {
+    stack: Vec<DescentSummaryNode>,
+    next_index: usize,
+}
+
+impl DescentSummaryComponents {
+    fn visit(&mut self, node: DescentSummaryNode) -> usize {
+        let index = self.next_index;
+        self.next_index += 1;
+        let position = self.stack.len();
+        node.memo().component_index.set(Some(index));
+        self.stack.push(node.clone());
+        let mut lowlink = index;
+        let mut self_edge = false;
+        let summary = node.scan(|callee| {
+            if let Some(summary) = callee.memo().summary.get() {
+                return *summary;
+            }
+            if let Some(backedge) = callee.memo().component_index.get() {
+                lowlink = lowlink.min(backedge);
+                self_edge |= backedge == index;
+                let mut partial = callee.memo().partial.get();
+                partial.may_execute_effect = true;
+                return partial;
+            }
+            let child_lowlink = self.visit(callee.clone());
+            if let Some(summary) = callee.memo().summary.get() {
+                *summary
+            } else {
+                lowlink = lowlink.min(child_lowlink);
+                callee.memo().partial.get()
+            }
+        });
+        node.memo().partial.set(summary);
+        if lowlink == index {
+            if self_edge || self.stack.len() > position + 1 {
+                loop {
+                    let mut changed = false;
+                    for member in &self.stack[position..] {
+                        let previous = member.memo().partial.get();
+                        let next = member.scan(|callee| {
+                            callee.memo().summary.get().copied().unwrap_or_else(|| {
+                                assert!(callee.memo().component_index.get().is_some());
+                                callee.memo().partial.get()
+                            })
+                        });
+                        let joined = previous.join(next);
+                        if joined != previous {
+                            member.memo().partial.set(joined);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            for member in &self.stack[position..] {
+                let summary = member.memo().partial.get();
+                assert!(member.memo().summary.set(summary).is_ok());
+                member.memo().component_index.set(None);
+                // Keep the runtime JitCode's existing derived-facts API in
+                // agreement, without holding an initializing OnceLock over
+                // recursive analysis.
+                match member.entry_len {
+                    Some(len) => {
+                        member
+                            .payload
+                            .jitcode
+                            .descent_blocker_summary_for_entry_len(len, || summary);
+                    }
+                    None => {
+                        member.payload.jitcode.descent_blocker_summary(|| summary);
+                    }
+                }
+            }
+            self.stack.truncate(position);
+        }
+        lowlink
+    }
+}
+
+impl Drop for DescentSummaryComponents {
+    fn drop(&mut self) {
+        for node in &self.stack {
+            node.memo().component_index.set(None);
+        }
+    }
+}
+
+pub(super) fn descent_summary_for_payload(
+    payload: &std::sync::Arc<PyJitCode>,
+    entry_len: Option<usize>,
+) -> DescentBlockerSummary {
+    let node = DescentSummaryNode {
+        payload: payload.clone(),
+        entry_len,
+    };
+    if let Some(summary) = node.memo().summary.get() {
+        return *summary;
+    }
+    DescentSummaryComponents::default().visit(node.clone());
+    *node
+        .memo()
+        .summary
+        .get()
+        .expect("completed descent component")
 }
 
 /// One reachable point of [`walk_descent_body`]'s dataflow.
@@ -2279,22 +2549,30 @@ struct DescentPoint {
     /// What each Int-bank slot is known to hold, in the same encoding
     /// `allocate_callee_register_banks` uses: the slots at and above
     /// `num_regs_i` are pre-filled from `constants_i`.
-    known_i: Vec<Option<i64>>,
+    known_i: std::rc::Rc<Vec<Option<i64>>>,
     /// Known lengths of Ref-bank slots that hold GC arrays.  Generated
     /// `__majit_wrap_*` gateways receive their concrete argument-array length
     /// from the call site; copies preserve it and any other Ref producer drops
     /// it back to unknown.
-    known_array_len_r: Vec<Option<usize>>,
+    known_array_len_r: std::rc::Rc<Vec<Option<usize>>>,
     /// Which Ref-bank slots hold an object this body itself allocated (a
     /// `new*` result) on every path to here.  A write into such an object is
     /// not an effect: a rewind discards the allocation with it.
-    fresh_r: Vec<bool>,
+    fresh_r: std::rc::Rc<Vec<bool>>,
     /// Whether a symbolic fnaddr constant (`is_symbolic_fnaddr`) may reach
     /// each Int-bank slot. Union at joins; set when a symbolic constant is
     /// moved or loaded into the slot; cleared when the slot is overwritten
     /// by a non-symbolic value or op result. A runtime-only unknown is
     /// false: `ResumeDataDirectReader.consume_one_section` restores it.
-    may_symbolic_i: Vec<bool>,
+    may_symbolic_i: std::rc::Rc<Vec<bool>>,
+}
+
+/// `FrameState.copy` / `FrameState.union` keep branch images independent.
+/// Share unchanged fact banks and copy a bank only when a write changes it.
+fn set_descent_fact<T: Clone + PartialEq>(bank: &mut std::rc::Rc<Vec<T>>, index: usize, value: T) {
+    if bank.get(index).is_some_and(|old| *old != value) {
+        std::rc::Rc::make_mut(bank)[index] = value;
+    }
 }
 
 /// True when a funcbox constant names a residual
@@ -2496,8 +2774,14 @@ fn jitcode_fnaddr_for_descr_in(
 ) -> Option<i64> {
     helper_resume_descr_at(payload_descrs, descr_index)
         .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
-        .and_then(crate::jitcode_runtime::get_jitcode_ref_by_index)
-        .map(|jc| jc.fnaddr)
+        .and_then(|index| {
+            crate::jitcode_runtime::get_jitcode_ref_by_index(index)
+                .map(|jc| jc.fnaddr)
+                .or_else(|| {
+                    crate::state::pyjitcode_for_jitcode_index(index as i32)
+                        .map(|payload| payload.jitcode.fnaddr)
+                })
+        })
 }
 
 /// Whether the blackhole byte-interprets this `inline_call_*` callee.
@@ -3235,8 +3519,8 @@ fn summarize_body_blockers_from(
     // `residual_call` in a handler reads its funcbox from. A register there is
     // a runtime value `consume_one_section` restores, unless a symbolic
     // constant still occupies the slot.
-    let handler_known = entry_known.clone();
-    let handler_may_symbolic = entry_may_symbolic.clone();
+    let handler_known = std::rc::Rc::new(entry_known.clone());
+    let handler_may_symbolic = std::rc::Rc::new(entry_may_symbolic.clone());
     let mut entry_array_len_r = vec![None; FRESH_SLOTS];
     for &(slot, len) in entry_array_lengths {
         if let Some(value) = entry_array_len_r.get_mut(slot) {
@@ -3253,10 +3537,10 @@ fn summarize_body_blockers_from(
         DescentPoint {
             resumed: resume_pc.is_none(),
             effect: false,
-            known_i: entry_known,
-            known_array_len_r: entry_array_len_r,
-            fresh_r: vec![false; FRESH_SLOTS],
-            may_symbolic_i: entry_may_symbolic,
+            known_i: std::rc::Rc::new(entry_known),
+            known_array_len_r: std::rc::Rc::new(entry_array_len_r),
+            fresh_r: std::rc::Rc::new(vec![false; FRESH_SLOTS]),
+            may_symbolic_i: std::rc::Rc::new(entry_may_symbolic),
         },
     );
     let mut work = std::collections::VecDeque::from([0usize]);
@@ -3283,35 +3567,39 @@ fn summarize_body_blockers_from(
                             existing.effect = true;
                             widened = true;
                         }
-                        for (slot, incoming) in existing.known_i.iter_mut().zip(&state.known_i) {
-                            if *slot != *incoming && slot.is_some() {
-                                *slot = None;
+                        for i in 0..existing.known_i.len().min(state.known_i.len()) {
+                            if existing.known_i[i].is_some()
+                                && existing.known_i[i] != state.known_i[i]
+                            {
+                                set_descent_fact(&mut existing.known_i, i, None);
                                 widened = true;
                             }
                         }
-                        for (slot, incoming) in existing
+                        for i in 0..existing
                             .known_array_len_r
-                            .iter_mut()
-                            .zip(&state.known_array_len_r)
+                            .len()
+                            .min(state.known_array_len_r.len())
                         {
-                            if *slot != *incoming && slot.is_some() {
-                                *slot = None;
+                            if existing.known_array_len_r[i].is_some()
+                                && existing.known_array_len_r[i] != state.known_array_len_r[i]
+                            {
+                                set_descent_fact(&mut existing.known_array_len_r, i, None);
                                 widened = true;
                             }
                         }
-                        for (slot, incoming) in existing.fresh_r.iter_mut().zip(&state.fresh_r) {
-                            if *slot && !*incoming {
-                                *slot = false;
+                        for i in 0..existing.fresh_r.len().min(state.fresh_r.len()) {
+                            if existing.fresh_r[i] && !state.fresh_r[i] {
+                                set_descent_fact(&mut existing.fresh_r, i, false);
                                 widened = true;
                             }
                         }
-                        for (slot, incoming) in existing
+                        for i in 0..existing
                             .may_symbolic_i
-                            .iter_mut()
-                            .zip(&state.may_symbolic_i)
+                            .len()
+                            .min(state.may_symbolic_i.len())
                         {
-                            if !*slot && *incoming {
-                                *slot = true;
+                            if !existing.may_symbolic_i[i] && state.may_symbolic_i[i] {
+                                set_descent_fact(&mut existing.may_symbolic_i, i, true);
                                 widened = true;
                             }
                         }
@@ -3377,8 +3665,9 @@ fn summarize_body_blockers_from(
                 None => &[],
             };
             if !resumed {
-                // A callee entered before the resume point already ran in the
-                // trace; its section, if any, is counted on its own.
+                // `blackhole.py _resume_mainloop` starts at the saved pc.
+                // An earlier call contributes its effect history, but none
+                // of its blockers. Preserve the callee's actual effect fact.
                 if callee_summary(descr_index, effect, trampoline_entry)
                     .is_some_and(|callee| callee.may_execute_effect)
                 {
@@ -3511,12 +3800,8 @@ fn summarize_body_blockers_from(
                 }),
                 _ => carried.is_some_and(majit_jitcode::codewriter::call::is_symbolic_fnaddr),
             };
-            if let Some(slot) = known_i.get_mut(dst as usize) {
-                *slot = carried;
-            }
-            if let Some(slot) = may_symbolic_i.get_mut(dst as usize) {
-                *slot = may_symbolic;
-            }
+            set_descent_fact(&mut known_i, dst as usize, carried);
+            set_descent_fact(&mut may_symbolic_i, dst as usize, may_symbolic);
         }
         // The Ref-bank destination color, if this op writes one: the dst byte
         // is the last operand.  Both facts below are keyed on it.
@@ -3534,9 +3819,7 @@ fn summarize_body_blockers_from(
                         .get(d.pc + 1)
                         .and_then(|&src| fresh_r.get(src as usize).copied())
                         .unwrap_or(false));
-            if let Some(slot) = fresh_r.get_mut(dst as usize) {
-                *slot = fresh;
-            }
+            set_descent_fact(&mut fresh_r, dst as usize, fresh);
             // The wrapper-argument array can move between Ref colors before its
             // length check.  Only a plain ref copy preserves that entry fact.
             let carried = (d.key == "ref_copy/r>r")
@@ -3544,9 +3827,7 @@ fn summarize_body_blockers_from(
                 .flatten()
                 .and_then(|&src| known_array_len_r.get(src as usize).copied())
                 .flatten();
-            if let Some(slot) = known_array_len_r.get_mut(dst as usize) {
-                *slot = carried;
-            }
+            set_descent_fact(&mut known_array_len_r, dst as usize, carried);
         }
 
         let state = DescentPoint {
@@ -3604,8 +3885,8 @@ fn summarize_body_blockers_from(
                             resumed,
                             effect: true,
                             known_i: handler_known.clone(),
-                            known_array_len_r: vec![None; FRESH_SLOTS],
-                            fresh_r: vec![false; FRESH_SLOTS],
+                            known_array_len_r: std::rc::Rc::new(vec![None; FRESH_SLOTS]),
+                            fresh_r: std::rc::Rc::new(vec![false; FRESH_SLOTS]),
                             may_symbolic_i: handler_may_symbolic.clone(),
                         }
                     );
@@ -3656,8 +3937,8 @@ fn summarize_body_blockers_from(
                             resumed,
                             effect: true,
                             known_i: handler_known.clone(),
-                            known_array_len_r: vec![None; FRESH_SLOTS],
-                            fresh_r: vec![false; FRESH_SLOTS],
+                            known_array_len_r: std::rc::Rc::new(vec![None; FRESH_SLOTS]),
+                            fresh_r: std::rc::Rc::new(vec![false; FRESH_SLOTS]),
                             may_symbolic_i: handler_may_symbolic.clone(),
                         }
                     );
@@ -4995,8 +5276,9 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
     // `opimpl_recursive_call`). The inlined prologue already closed its
     // own `walker_ec_enter` / `walker_ec_leave` pair; this is the one
     // enter for the portal activation, not a second enter of that
-    // prologue scope. A reconstructed callee (`dst` is None) stays in
-    // its carrier scope (`carrier_ec_leave`).
+    // prologue scope. A reconstructed callee (`dst` is None) keeps its
+    // existing scope; `leave_callee_ec` closes it before
+    // `handle_possible_exception`.
     let portal_vref = dst.is_some().then(|| {
         record_ec_enter_virtual_ref(
             ctx.trace_ctx,

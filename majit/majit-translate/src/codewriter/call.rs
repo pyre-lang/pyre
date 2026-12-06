@@ -5300,6 +5300,16 @@ impl std::fmt::Display for UnknownCalleeCensus {
     }
 }
 
+/// Family of an `indirect_call` (`graphanalyze.py analyze_indirect_call`).
+///
+/// `None` is unknown (`graphs is None` → `top_result()`). `Some([])` is
+/// only the deferred `FnPtrFamily::BuiltinWrapper` marker, never a closed
+/// empty family; fold it to unknown so a walker that meets the marker
+/// (before `lower_registered_indirect_calls` fills it) takes top.
+fn indirect_call_family(graphs: &Option<Vec<CallPath>>) -> Option<&[CallPath]> {
+    graphs.as_deref().filter(|members| !members.is_empty())
+}
+
 /// `CallTarget`'s variant name, for bucketing a target no `CallPath`
 /// resolution reached.
 fn is_residual_jit_force_virtualizable(target: &CallTarget) -> bool {
@@ -15191,7 +15201,7 @@ impl CallControl {
                                 ignore_memoryerror,
                             )
                         }
-                        OpKind::IndirectCall { graphs, .. } => match graphs.as_deref() {
+                        OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
                             None => true, // graphanalyze.py → top_result()
                             Some(graphs) => graphs.iter().any(|callee_path| {
                                 self.analyze_can_raise_impl(
@@ -15298,7 +15308,7 @@ impl CallControl {
                                 break 'walk true;
                             }
                         }
-                        OpKind::IndirectCall { graphs, .. } => match graphs.as_deref() {
+                        OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
                             None => break 'walk true, // BoolGraphAnalyzer.top_result()
                             Some(graphs) => {
                                 for callee_path in graphs {
@@ -15401,7 +15411,7 @@ impl CallControl {
                                 break 'walk true;
                             }
                         }
-                        OpKind::IndirectCall { graphs, .. } => match graphs.as_deref() {
+                        OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
                             None => break 'walk true, // BoolGraphAnalyzer.top_result()
                             Some(graphs) => {
                                 for callee_path in graphs {
@@ -15495,10 +15505,8 @@ impl CallControl {
                         Some("forces a virtualizable".to_string())
                     }
                     OpKind::IndirectCall {
-                        graphs: None,
-                        funcptr,
-                        ..
-                    } => Some(format!(
+                        graphs, funcptr, ..
+                    } if indirect_call_family(graphs).is_none() => Some(format!(
                         "calls the function pointer {funcptr} indirectly, and its \
                          family is unknown"
                     )),
@@ -15625,7 +15633,7 @@ impl CallControl {
                                 break 'walk true;
                             }
                         }
-                        OpKind::IndirectCall { graphs, .. } => match graphs.as_deref() {
+                        OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
                             None => break 'walk true, // BoolGraphAnalyzer.top_result()
                             Some(graphs) => {
                                 for callee_path in graphs {
@@ -15788,7 +15796,7 @@ impl CallControl {
                                 break 'walk true;
                             }
                         }
-                        OpKind::IndirectCall { graphs, .. } => match graphs.as_deref() {
+                        OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
                             None => break 'walk true, // BoolGraphAnalyzer.top_result()
                             Some(graphs) => {
                                 for callee_path in graphs {
@@ -15842,8 +15850,8 @@ impl CallControl {
         cache: &mut AnalysisCache,
     ) -> CanRaise {
         let graphs = match graphs {
-            Some(graphs) => graphs,
-            None => return CanRaise::Yes,
+            Some(graphs) if !graphs.is_empty() => graphs,
+            _ => return CanRaise::Yes,
         };
         let mut result = CanRaise::No;
         for path in graphs {
@@ -15880,8 +15888,8 @@ impl CallControl {
         cache: &mut AnalysisCache,
     ) -> bool {
         let graphs = match graphs {
-            Some(graphs) => graphs,
-            None => return true,
+            Some(graphs) if !graphs.is_empty() => graphs,
+            _ => return true,
         };
         graphs
             .iter()
@@ -15908,8 +15916,8 @@ impl CallControl {
         cache: &mut AnalysisCache,
     ) -> bool {
         let graphs = match graphs {
-            Some(graphs) => graphs,
-            None => return true,
+            Some(graphs) if !graphs.is_empty() => graphs,
+            _ => return true,
         };
         graphs
             .iter()
@@ -15935,8 +15943,8 @@ impl CallControl {
         cache: &mut AnalysisCache,
     ) -> bool {
         let graphs = match graphs {
-            Some(graphs) => graphs,
-            None => return true,
+            Some(graphs) if !graphs.is_empty() => graphs,
+            _ => return true,
         };
         graphs
             .iter()
@@ -15965,8 +15973,8 @@ impl CallControl {
         cache: &mut AnalysisCache,
     ) -> bool {
         let graphs = match graphs {
-            Some(graphs) => graphs,
-            None => return true,
+            Some(graphs) if !graphs.is_empty() => graphs,
+            _ => return true,
         };
         graphs
             .iter()
@@ -16030,25 +16038,17 @@ impl CallControl {
             // An empty family is folded to `None` HERE, once, rather than
             // left for each analyzer to meet.  `graphs` distinguishes "the
             // family is unknown" (`None` → top) from "the family is known
-            // and has no members" (`Some([])`), but every family analyzer
-            // below unwraps the `Option` and then iterates, so `Some([])`
-            // reaches each one's bottom result — `CanRaise::No`,
+            // and has no members" (`Some([])`), but a walker that iterates
+            // members folds `Some([])` to its bottom result — `CanRaise::No`,
             // `forces_virtualizable = false`, no random effects — i.e. it
             // silently asserts that a callee nobody enumerated has no
             // effects.  Nothing in this pipeline ever proves a family
             // closed and empty: `Some([])` is only ever the deferred
-            // `FnPtrFamily::BuiltinWrapper` marker (in `front/mir.rs`), and it
-            // survives to here exactly when the fill in `lower_indirect_calls`
-            // had no registered wrappers to fill it with.  "No members"
-            // therefore means "unknown", which is `None`.
-            //
-            // `lower_indirect_calls` already makes this fold at the other site
-            // that answers the same question, with the same reasoning.
-            OpKind::IndirectCall { graphs, .. } => CallShape::Indirect(
-                graphs
-                    .as_deref()
-                    .filter(|candidates| !candidates.is_empty()),
-            ),
+            // `FnPtrFamily::BuiltinWrapper` marker (in `front/mir.rs`).
+            // `indirect_call_family` is the same fold the graph walkers use.
+            OpKind::IndirectCall { graphs, .. } => {
+                CallShape::Indirect(indirect_call_family(graphs))
+            }
             other => panic!("getcalldescr called on non-call op: {other:?}"),
         };
 
@@ -16560,12 +16560,12 @@ impl CallControl {
         cache: &mut AnalysisCache,
     ) -> ReadWriteEffects {
         match graphs {
-            Some(graphs) => self.analyze_readwrite_indirect(
+            Some(graphs) if !graphs.is_empty() => self.analyze_readwrite_indirect(
                 graphs,
                 &mut ReadWriteTracker::new(),
                 &mut cache.readwrite,
             ),
-            None => ReadWriteEffects::top_result(),
+            _ => ReadWriteEffects::top_result(),
         }
     }
 
@@ -16651,7 +16651,7 @@ impl CallControl {
                         Some(callee) => self.analyze_readwrite(&callee, seen, analyzed),
                         None => ReadWriteEffects::bottom_result(),
                     },
-                    OpKind::IndirectCall { graphs, .. } => match graphs.as_deref() {
+                    OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
                         Some(graphs) => self.analyze_readwrite_indirect(graphs, seen, analyzed),
                         None => ReadWriteEffects::top_result(),
                     },
@@ -36589,6 +36589,109 @@ mod tests {
             cc._canraise(&CallTarget::function_path(["caller"]), &mut cache),
             CanRaise::Yes,
             "a caller of the deferred-family callee must see the impl raise"
+        );
+    }
+
+    /// Residual `builtin_code_call` is a direct_call. VirtualizableAnalyzer
+    /// walks that stored body. The deferred BuiltinCodeFn marker `Some([])`
+    /// is unknown (`graphanalyze.py` `graphs is None` → `top_result()`), not
+    /// a closed empty family.
+    #[test]
+    fn deferred_wrapper_marker_on_dispatcher_is_forces() {
+        let mut cc = CallControl::new();
+        let mut dispatcher = FunctionGraph::new("builtin_code_call");
+        let funcptr = dispatcher.alloc_value_var();
+        dispatcher.push_op_var(
+            dispatcher.startblock,
+            OpKind::IndirectCall {
+                funcptr,
+                args: Vec::new(),
+                graphs: Some(Vec::new()),
+                family_key: None,
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        dispatcher.set_return(dispatcher.startblock, None);
+        cc.register_function_graph(CallPath::from_segments(["builtin_code_call"]), dispatcher);
+        cc.find_all_graphs_for_tests();
+
+        let mut cache = AnalysisCache::default();
+        let descriptor = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["builtin_code_call"])),
+            Vec::new(),
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert!(
+            descriptor
+                .extra_info
+                .check_forces_virtual_or_virtualizable(),
+            "deferred marker is the unknown family (top), extraeffect={:?}",
+            descriptor.extra_info.extraeffect
+        );
+    }
+
+    /// After `lower_registered_indirect_calls` writes `c_graphs`, the
+    /// same residual still forces because a gateway in the family carries
+    /// `jit_force_virtualizable` (`effectinfo.py VirtualizableAnalyzer`).
+    #[test]
+    fn residual_builtin_dispatcher_forces_when_wrapper_family_carries_vable() {
+        let mut cc = CallControl::new();
+        let wrap_leaf = format!(
+            "{}{}",
+            crate::runtime_names::shims::WRAP_PREFIX,
+            "fget_getdictscope"
+        );
+        let wrap_path = CallPath::from_segments(["helpers", wrap_leaf.as_str()]);
+        let mut wrap = FunctionGraph::new(&wrap_leaf);
+        wrap.push_op_var(
+            wrap.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["jit_force_virtualizable"]),
+                args: Vec::new(),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        wrap.set_return(wrap.startblock, None);
+        cc.register_function_graph(wrap_path.clone(), wrap);
+        cc.register_function_fnaddr(wrap_path, 0x1000);
+
+        let mut dispatcher = FunctionGraph::new("builtin_code_call");
+        let funcptr = dispatcher.alloc_value_var();
+        dispatcher.push_op_var(
+            dispatcher.startblock,
+            OpKind::IndirectCall {
+                funcptr,
+                args: Vec::new(),
+                graphs: Some(Vec::new()),
+                family_key: None,
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        dispatcher.set_return(dispatcher.startblock, None);
+        cc.register_function_graph(CallPath::from_segments(["builtin_code_call"]), dispatcher);
+        cc.find_all_graphs_for_tests();
+        cc.lower_registered_indirect_calls();
+
+        let mut cache = AnalysisCache::default();
+        let descriptor = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["builtin_code_call"])),
+            Vec::new(),
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert_eq!(
+            descriptor.extra_info.extraeffect,
+            ExtraEffect::ForcesVirtualOrVirtualizable
         );
     }
 

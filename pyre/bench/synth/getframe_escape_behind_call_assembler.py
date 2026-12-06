@@ -2,7 +2,11 @@
 # macOS reads 13.2-15.7x on dynasm (19.4x once); the ceiling is about twice
 # that. Generatorentry guards compile bridges the way `compile.py handle_fail` does.
 # pyre-check: jitstats-band=bridges_compiled=1,guard_failures=8
-# macOS dynasm, cranelift and wasm read 6/9/37268 (cranelift 37275 once).
+# macOS dynasm, cranelift and wasm read 10 loops / 14 bridges / 73743. The
+# `run_rec` entry trace descends the call to `rec` through
+# `call_builtin_code_positional` instead of a residual CALL_MAY_FORCE, as the
+# oracle's `run_rec` loop records the nested `rec -> step -> rec` frames
+# (`pycode.py PyCode.funcrun`; the oracle reads 8 loops / 15 bridges).
 # All other counters are identical. One TY_NONE guard's `must_compile` crosses the
 # threshold a second time only after its `JitCounter` slot decays.
 # `decay_all_counters` runs on minor collections (`counter.py`), so the

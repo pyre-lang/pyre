@@ -940,6 +940,22 @@ pub(crate) fn helper_too_long_decision(
     }
 }
 
+/// Whether a helper too_long latch stays the convert image.
+///
+/// A 0-effect walk Aborts so the enclosing Python CALL latches
+/// (`mod2730-too-long`). Keeping the helper image would convert that
+/// helper (`blackhole.py convert_and_run_from_pyjitpl`) with a `(0, 0)`
+/// virtualizable (`portal_red_regs_at`); `reject_unresolved_call` then
+/// stamps the portal CALL (`handle_jitexception`) while vable dest-writes
+/// already applied to portal locals no longer match the iterator the
+/// CALL-entry image holds.
+pub(crate) fn helper_too_long_keeps_helper_image(
+    latched_complete: bool,
+    executed_effects: usize,
+) -> bool {
+    latched_complete && executed_effects > 0
+}
+
 /// `_interpret` (`pyjitpl.py`) `blackhole_if_trace_too_long` at the
 /// ChangeFrame where an opcode's own MIFrame exits. The portal
 /// (`interp_jit.py` `PyFrame.dispatch`) reaches each opcode through
@@ -3555,6 +3571,7 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
         // (`recursive_portal_inline_parents`). Identity is the live
         // `WalkFrameState` Rc (`framestack_resume_parent_frames`).
         let parents = super::resume_snapshot::framestack_resume_parent_frames(&session.framestack);
+        drop(session);
         for (index, parent) in parents.iter().enumerate() {
             let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
                 return None;
@@ -3562,7 +3579,6 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
             frames.push(handoff.miframe);
             banks.push(handoff.banks);
         }
-        drop(session);
     }
 
     let Some(innermost_jitcode) = innermost_walk_jitcode(ctx) else {
@@ -4603,6 +4619,31 @@ fn residual_operands_are_not_all_objects<Sym: WalkSym>(
         || BIGINT_FNADDRS.contains(&addr)
 }
 
+/// Whether `obj` is a live proxy onto `frame_ptr`, or a type-9
+/// `GcArray(OBJECTPTR)` that holds one.
+///
+/// `call_builtin_code_positional` publishes its `&[PyObjectRef]` as one array
+/// word, so a proxy handed to `__getitem__` sits in that array rather than as
+/// a direct CALL argument.
+fn residual_arg_views_traced_proxy(obj: pyre_object::PyObjectRef, frame_ptr: usize) -> bool {
+    if proxy_viewed_frame(obj).is_some_and(|frame| frame as usize == frame_ptr) {
+        return true;
+    }
+    if obj.is_null() || (obj as usize) < majit_gc::header::GcHeader::SIZE {
+        return false;
+    }
+    let header = unsafe {
+        &*((obj as usize - majit_gc::header::GcHeader::SIZE) as *const majit_gc::header::GcHeader)
+    };
+    if header.type_id() != pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID {
+        return false;
+    }
+    let items = unsafe { &*(obj as *const pyre_object::FixedObjectArray) }.as_slice();
+    items.iter().any(|&item| {
+        !item.is_null() && proxy_viewed_frame(item).is_some_and(|frame| frame as usize == frame_ptr)
+    })
+}
+
 /// Write the traced frame's locals region out before a residual that reads it
 /// through a live `FrameLocalsProxy`.
 ///
@@ -4633,6 +4674,8 @@ fn residual_operands_are_not_all_objects<Sym: WalkSym>(
 /// passed to, whose own subscript is the residual that carries it -- with one
 /// exception: `p.get("x")` binds `get` first, so the CALL sees a `Method` and
 /// the proxy only as its receiver.  [`proxy_viewed_frame`] takes that hop.
+/// A published `call_builtin_code_positional` residual carries the proxy in
+/// its args array; [`residual_arg_views_traced_proxy`] unwraps that word.
 ///
 /// Called beside `vable_and_vrefs_before_residual_call` (step 1 of
 /// `do_residual_call`), before the concrete call.  `CALL_MAY_FORCE` is
@@ -4661,7 +4704,7 @@ pub(crate) fn write_back_locals_for_proxy_reader<Sym: WalkSym>(
         let Some(obj) = walker_concrete_ref_object(ctx, arg) else {
             continue;
         };
-        if proxy_viewed_frame(obj).is_some_and(|frame| frame as usize == frame_ptr) {
+        if residual_arg_views_traced_proxy(obj, frame_ptr) {
             reads_traced_frame = true;
             break;
         }
@@ -5982,16 +6025,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             }
         };
         args.push(v);
-    }
-    // A cannot-raise `CALL_PURE` declines every NULL Ref, sentinels included.
-    // The fold that used to run this call refused all of them, so executing a
-    // sentinel here would run a helper the trace previously left recorded.
-    if cannot_raise_pure {
-        for (i, &arg) in args.iter().enumerate() {
-            if arg == 0 && matches!(call_descr.arg_types().get(i), Some(majit_ir::Type::Ref)) {
-                return Ok(ResidualExecOutcome::Declined(ResidualDecline::PureUnfolded));
-            }
-        }
     }
     let helper = call_descr.get_extra_info().runtime_helper;
     // `bh_load_method_self_fn` dereferences `attr` (`is_method`) before it

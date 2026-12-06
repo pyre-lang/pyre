@@ -7538,7 +7538,7 @@ pub(crate) fn take_published_residual_error() -> crate::PyError {
     if obj == 0 {
         crate::PyError::type_error("residual published no exception")
     } else {
-        unsafe { crate::PyError::from_exc_object(obj as PyObjectRef) }
+        unsafe { crate::PyError::from_exc_cell(obj as PyObjectRef) }
     }
 }
 

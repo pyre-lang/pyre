@@ -1281,6 +1281,61 @@ fn journaled_concrete_traceback_attach(
     *exc_ptr = pyre_object::gc_roots::shadow_stack_get(slot);
 }
 
+/// The application exception object of a carrier-backed cell, for walker
+/// field operations: `error.py OperationError.get_w_value`.  Callers keep the
+/// original carrier box in the standing exception cell.
+fn exc_cell_w_value_for_recording(
+    ctx: &mut TraceCtx,
+    exc: OpRef,
+    exc_ptr: pyre_object::PyObjectRef,
+) -> (OpRef, pyre_object::PyObjectRef) {
+    if !pyre_interpreter::error::is_pyerror_object(exc_ptr) {
+        return (exc, exc_ptr);
+    }
+    let carrier_pin = residual_call::owner_root_if_gc(exc_ptr as usize);
+    let live_carrier = carrier_pin
+        .as_ref()
+        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+        .unwrap_or(exc_ptr);
+    // `error.py OperationError.get_w_value` returns the memoised `_w_value`
+    // without normalizing.  Every carrier the JIT exception cells receive is
+    // published with that memo already set (`runtime_ops.rs
+    // jit_publish_residual_error`, `PyError::from_exc_object`), so the
+    // recording reads the field.  The residual conversion below is only for a
+    // carrier that reached the cell without a memo.
+    let memoised =
+        unsafe { (*(live_carrier as *mut pyre_interpreter::error::PyErrorObject)).exc_object };
+    if !memoised.is_null() {
+        let w_value_box =
+            crate::state::opimpl_getfield_gc_r(ctx, exc, crate::descr::pyerror_exc_object_descr());
+        // Recording can collect (see `intern_live_exc`); reread the field
+        // through the rooted carrier rather than publish the pre-record copy.
+        let live_carrier = carrier_pin
+            .as_ref()
+            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+            .unwrap_or(live_carrier);
+        let memoised =
+            unsafe { (*(live_carrier as *mut pyre_interpreter::error::PyErrorObject)).exc_object };
+        ctx.set_opref_concrete(w_value_box, Value::Ref(majit_ir::GcRef(memoised as usize)));
+        return (w_value_box, memoised);
+    }
+    let w_value = pyre_interpreter::error::exc_cell_w_value(live_carrier);
+    let w_value_pin = residual_call::owner_root_if_gc(w_value as usize);
+    let helper = crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(
+        "pyre_interpreter::error::pyerror_to_exc_object",
+    )
+    .expect("pyerror_to_exc_object must be published in jit_trace_fnaddrs")
+        as usize as *const ();
+    let w_value_box =
+        ctx.call_ref_typed_with_effect(helper, &[exc], &[Type::Ref], default_effect_info());
+    let w_value = w_value_pin
+        .as_ref()
+        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+        .unwrap_or(w_value);
+    ctx.set_opref_concrete(w_value_box, Value::Ref(majit_ir::GcRef(w_value as usize)));
+    (w_value_box, w_value)
+}
+
 /// Intern `ptr` as `history.py` `ConstPtr` and return the live address.
 ///
 /// `TraceCtx::const_ref` appends to `opencoder.py Trace._ops`. The
@@ -1409,7 +1464,10 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(from_holder);
-    if exc_ptr.is_null() || !unsafe { pyre_object::is_exception(exc_ptr) } {
+    if exc_ptr.is_null()
+        || !(unsafe { pyre_object::is_exception(exc_ptr) }
+            || pyre_interpreter::error::is_pyerror_object(exc_ptr))
+    {
         return;
     }
     // An exception a raise lowering already chained is not this compensation's
@@ -1424,6 +1482,8 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
     if fbw_context_chained_contains(exc) {
         return;
     }
+    let carrier = pyre_interpreter::error::is_pyerror_object(exc_ptr);
+    let (w_exc, exc_ptr) = exc_cell_w_value_for_recording(ctx, exc, exc_ptr);
     // Do not consult recording-time `chain_context_would_write` here.
     // `handle_bytecode` / `handle_exception_with_context` already ran
     // `OperationError.record_context` on a residual or inlined callee's
@@ -1450,10 +1510,6 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
     majit_metainterp::resolve_exception_context_for_recording(exc_ptr as usize as i64);
     let hook = majit_metainterp::resolve_exception_context_hook_address();
     if !hook.is_null() && !exc.is_none() {
-        let exc_ptr = pin
-            .as_ref()
-            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-            .unwrap_or(exc_ptr);
         // `w_context` sits at one offset for every kind, so the recording
         // iteration's kind names the right bytes even if a later one differs;
         // the descr must still name the layout `allocate_instance` stamped,
@@ -1463,11 +1519,28 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
         let context_descr = crate::descr::w_exception_context_descr_for(kind, user);
         let mut effect = majit_metainterp::cannot_raise_effect_info();
         effect.can_collect = false;
-        let w_context = ctx.call_ref_typed_with_effect(hook, &[exc], &[Type::Ref], effect);
+        let w_context = ctx.call_ref_typed_with_effect(hook, &[w_exc], &[Type::Ref], effect);
         let context_idx = context_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[exc, w_context], context_descr);
-        ctx.heapcache_setfield_cached(exc, context_idx, w_context);
+        ctx.record_op_with_descr(OpCode::SetfieldGc, &[w_exc, w_context], context_descr);
+        ctx.heapcache_setfield_cached(w_exc, context_idx, w_context);
     }
+    if carrier {
+        let live_carrier = pin
+            .as_ref()
+            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+            .unwrap_or(from_holder);
+        record_carrier_context_latch(ctx, exc, live_carrier);
+    }
+}
+
+fn record_carrier_context_latch(ctx: &mut TraceCtx, exc: OpRef, carrier: pyre_object::PyObjectRef) {
+    // The concrete write goes first: recording below can grow GC-backed
+    // trace buffers and move `carrier`.
+    pyre_interpreter::error::set_exc_cell_context_recorded(carrier, true);
+    let one = ctx.const_int(1);
+    let descr = crate::descr::pyerror_context_recorded_descr();
+    ctx.record_op_with_descr(OpCode::SetfieldGc, &[exc, one], descr.clone());
+    ctx.heapcache_setfield_cached(exc, descr.index(), one);
 }
 
 fn record_top_level_application_traceback<Sym: WalkSym>(
@@ -1625,7 +1698,12 @@ fn stamp_traceback_node_concrete<Sym: WalkSym>(
     if exc_ptr.is_null() || frame_ptr.is_null() {
         return;
     }
-    let head = unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(exc_ptr) };
+    let frame_pin = residual_call::owner_root_if_gc(frame_ptr as usize);
+    let frame_ptr = frame_pin
+        .as_ref()
+        .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
+        .unwrap_or(frame_ptr);
+    let head = pyre_interpreter::error::exc_cell_application_traceback(exc_ptr);
     if head.is_null()
         || unsafe { !pyre_interpreter::pytraceback::is_pytraceback(head) }
         || unsafe { pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) } != frame_ptr
@@ -2048,8 +2126,7 @@ fn traceback_node_site<Sym: WalkSym>(
 fn emit_traceback_node<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     exc: OpRef,
-    kind: pyre_object::interp_exceptions::ExcKind,
-    user: bool,
+    traceback_descr: DescrRef,
     site: &TracebackNodeSite,
     w_next: OpRef,
     opcode_position: usize,
@@ -2139,7 +2216,6 @@ fn emit_traceback_node<Sym: WalkSym>(
     })?;
     let _ = write;
 
-    let traceback_descr = crate::descr::w_exception_traceback_descr_for(kind, user);
     ctx.trace_ctx.record_op_with_descr(
         OpCode::SetfieldGc,
         &[exc, traceback],
@@ -2199,7 +2275,10 @@ fn record_prepend_application_traceback<Sym: WalkSym>(
     // `opimpl_getfield_gc_r` / `emit_traceback_node`, which append to
     // `opencoder.py Trace._ops`. Pin before `is_exception`.
     let (exc_pin, exc_ptr) = pin_exc_from_holder(ctx, exc, copied);
-    if exc_ptr.is_null() || unsafe { !pyre_object::is_exception(exc_ptr) } {
+    if exc_ptr.is_null()
+        || !(unsafe { pyre_object::is_exception(exc_ptr) }
+            || pyre_interpreter::error::is_pyerror_object(exc_ptr))
+    {
         return Ok(None);
     }
     let Some(site) = traceback_node_site(ctx, opcode_position) else {
@@ -2225,18 +2304,22 @@ fn record_prepend_application_traceback<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
-    let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
-    let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
     // `tb = operror.get_traceback()`.  MUST precede the node's own store, or
     // the heapcache answers with the node being built and `w_next` self-links.
-    let traceback_descr = crate::descr::w_exception_traceback_descr_for(kind, user);
-    let w_next = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, exc, traceback_descr);
+    let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
+        crate::descr::pyerror_application_traceback_descr()
+    } else {
+        let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
+        let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
+        crate::descr::w_exception_traceback_descr_for(kind, user)
+    };
+    let w_next = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, exc, traceback_descr.clone());
     // `record_application_traceback` reads the chain through
     // `operror.get_traceback()`, which marks the node's frame escaped
     // (error.py `OperationError.get_traceback`). The concrete attach that
     // follows this emission performs that write, so the trace records it.
     emit_previous_traceback_frame_escape(ctx, w_next);
-    let node = emit_traceback_node(ctx, exc, kind, user, &site, w_next, opcode_position)?;
+    let node = emit_traceback_node(ctx, exc, traceback_descr, &site, w_next, opcode_position)?;
     Ok(Some(node))
 }
 
@@ -2311,7 +2394,10 @@ fn record_fresh_application_traceback<Sym: WalkSym>(
         _ => pyre_object::PY_NULL,
     };
     let (exc_pin, exc_ptr) = pin_exc_from_holder(ctx, exc, copied);
-    if exc_ptr.is_null() || unsafe { !pyre_object::is_exception(exc_ptr) } {
+    if exc_ptr.is_null()
+        || !(unsafe { pyre_object::is_exception(exc_ptr) }
+            || pyre_interpreter::error::is_pyerror_object(exc_ptr))
+    {
         return Ok(None);
     }
     let Some(site) = traceback_node_site(ctx, opcode_position) else {
@@ -2328,10 +2414,15 @@ fn record_fresh_application_traceback<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
-    let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
-    let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
+    let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
+        crate::descr::pyerror_application_traceback_descr()
+    } else {
+        let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
+        let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
+        crate::descr::w_exception_traceback_descr_for(kind, user)
+    };
     let w_next = ctx.trace_ctx.const_ref(0);
-    let node = emit_traceback_node(ctx, exc, kind, user, &site, w_next, opcode_position)?;
+    let node = emit_traceback_node(ctx, exc, traceback_descr, &site, w_next, opcode_position)?;
     Ok(Some(node))
 }
 
@@ -6080,6 +6171,23 @@ pub(crate) fn helper_blackhole_after_run_one_step<Sym: WalkSym>(
         let splice_ok = inline_call::splice_active_driver_ancestors::<Sym>(ctx.trace_ctx);
         blackhole_latched = finish_helper_abort_latch(ctx.session, splice_ok);
     }
+    // A live `snapshot_sym` is the `convert_and_run_from_pyjitpl` image.
+    // `latch_test_helper_without_snapshot` is not: unit tests read the
+    // latched helper pc to prove dest-write / `finishframe_exception` ran
+    // before `_interpret` `blackhole_if_trace_too_long`.
+    // Bridge-only: in-place adopt (`try_adopt_multi_frame_blackhole`) of a
+    // `(0, 0)` helper (`portal_red_regs_at`) dest-writes portal locals while
+    // `adopt_blackhole_crn` stamps the live frame's `last_instr`, which on a
+    // FOR_ITER bridge is still the merge point. A root portal convert keeps
+    // the helper image (`run_blackhole_interp_to_cancel_tracing`).
+    if blackhole_latched
+        && !helper_too_long_keeps_helper_image(blackhole_latched, fbw_executed_effect_count())
+        && !ctx.fbw_mode.snapshot_sym.is_null()
+        && ctx.trace_ctx.is_bridge_trace
+    {
+        discard_staged_abort(ctx.session);
+        blackhole_latched = false;
+    }
     match helper_too_long_decision(true, blackhole_latched, fbw_executed_effect_count()) {
         HelperTooLongDecision::DeliverOutcome => Ok(()),
         HelperTooLongDecision::Abort => Err(helper_too_long_result(ctx, error_pc)),
@@ -8163,7 +8271,10 @@ pub(crate) fn seed_standing_exception_for_walk<Sym: WalkSym>(
     let grab = majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.get());
     if grab != 0 {
         let exc = grab as pyre_object::PyObjectRef;
-        if !exc.is_null() && unsafe { pyre_object::is_exception(exc) } {
+        if !exc.is_null()
+            && (unsafe { pyre_object::is_exception(exc) }
+                || pyre_interpreter::error::is_pyerror_object(exc))
+        {
             // `const_ref` intern appends to the Trace and can collect.
             // `ExceptionRoot` walks these cells (`pyjitpl.py`
             // `execute_ll_raised`); store the live address
@@ -8221,14 +8332,13 @@ pub(crate) fn pin_nonconst_standing_exception_class<Sym: WalkSym>(
     let ConcreteValue::Ref(exc_ptr) = ctx.last_exc_value_concrete() else {
         return Ok(());
     };
-    if exc_ptr.is_null() || !unsafe { pyre_object::is_exception(exc_ptr) } {
+    if exc_ptr.is_null()
+        || !(unsafe { pyre_object::is_exception(exc_ptr) }
+            || pyre_interpreter::error::is_pyerror_object(exc_ptr))
+    {
         return Ok(());
     }
-    let exc_class_ptr = unsafe {
-        (*(exc_ptr as *const pyre_object::interp_exceptions::W_BaseException))
-            .ob_header
-            .ob_type
-    };
+    let exc_class_ptr = unsafe { (*exc_ptr).ob_type };
     let cls_const = ctx.trace_ctx.const_int(exc_class_ptr as usize as i64);
     ctx.trace_ctx
         .record_guard(OpCode::GuardClass, &[exc, cls_const]);
@@ -11628,11 +11738,7 @@ pub(crate) fn walker_record_guard_exception_scoped<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_obj);
-    let exc_type_ptr = unsafe {
-        (*(exc_obj as *const pyre_object::interp_exceptions::W_BaseException))
-            .ob_header
-            .ob_type as i64
-    };
+    let exc_type_ptr = unsafe { (*exc_obj).ob_type as i64 };
     let exc_type_const = ctx.trace_ctx.const_int(exc_type_ptr);
     // The guard and its snapshot append to `opencoder.py Trace._ops` and can
     // minor-collect; stamp the forwarded exception.
@@ -18190,7 +18296,10 @@ fn handle<Sym: WalkSym>(
                 && gc_ref != majit_ir::GcRef::NO_CONCRETE
             {
                 let ptr = gc_ref.as_usize() as pyre_object::PyObjectRef;
-                if !ptr.is_null() && unsafe { pyre_object::is_exception(ptr) } {
+                if !ptr.is_null()
+                    && (unsafe { pyre_object::is_exception(ptr) }
+                        || pyre_interpreter::error::is_pyerror_object(ptr))
+                {
                     concrete_exc = ConcreteValue::Ref(ptr);
                 }
             }
@@ -18206,11 +18315,7 @@ fn handle<Sym: WalkSym>(
             if !exc.is_constant() {
                 if let ConcreteValue::Ref(exc_ptr) = concrete_exc {
                     if !exc_ptr.is_null() && !ctx.trace_ctx.heap_cache().is_class_known(exc) {
-                        let exc_class_ptr = unsafe {
-                            (*(exc_ptr as *const pyre_object::interp_exceptions::W_BaseException))
-                                .ob_header
-                                .ob_type
-                        };
+                        let exc_class_ptr = unsafe { (*exc_ptr).ob_type };
                         let cls_const = ctx.trace_ctx.const_int(exc_class_ptr as usize as i64);
                         ctx.trace_ctx
                             .record_guard(OpCode::GuardClass, &[exc, cls_const]);
@@ -18354,11 +18459,7 @@ fn handle<Sym: WalkSym>(
                     });
                 }
             };
-            let typeptr = unsafe {
-                (*(exc_ptr as *const pyre_object::interp_exceptions::W_BaseException))
-                    .ob_header
-                    .ob_type as i64
-            };
+            let typeptr = unsafe { (*exc_ptr).ob_type as i64 };
             let is_match = walker_ll_issubclass(typeptr, bounding);
             Ok((
                 DispatchOutcome::Continue,
@@ -18379,7 +18480,7 @@ fn handle<Sym: WalkSym>(
             // The class pointer is the standing exception's `ob_type`.
             // `read_typeptr_from_exception` (`dispatch.rs`) routes
             // through `cpu.cls_of_box`. Walker reads the live concrete
-            // exception's `W_BaseException.ob_header.ob_type` directly. The result is
+            // exception's generic object-header `ob_type` directly. The result is
             // a `ConstInt(typeptr)` — no IR op recorded, matching
             // RPython's `return ConstInt(...)`.
             //
@@ -18393,11 +18494,7 @@ fn handle<Sym: WalkSym>(
                     return Err(DispatchError::LastExceptionWithoutActiveException { pc: op.pc });
                 }
             };
-            let typeptr = unsafe {
-                (*(exc_ptr as *const pyre_object::interp_exceptions::W_BaseException))
-                    .ob_header
-                    .ob_type as i64
-            };
+            let typeptr = unsafe { (*exc_ptr).ob_type as i64 };
             let dst = code[op.pc + 1] as usize;
             let cls_const = ctx.trace_ctx.const_int(typeptr);
             write_int_reg(ctx, op.pc, dst, cls_const, ConcreteValue::Int(typeptr))?;

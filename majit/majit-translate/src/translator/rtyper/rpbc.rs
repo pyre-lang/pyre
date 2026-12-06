@@ -349,9 +349,10 @@ impl IndirectCallFamilies for CallControl {
 }
 
 /// Same as [`lower_indirect_calls`]. `collapse_unresolved` rewrites an
-/// empty lookup to the unknown family (`graphs: None`). The in-place pass
-/// passes `false` and leaves that marker: the one empty family it still
-/// sees is not registered on any translated graph.
+/// unanswered lookup to the unknown family (`graphs: None`). The in-place
+/// pass passes `false` so a still-empty trait family stays a marker a later
+/// registration can fill; a non-empty builtin-wrapper family is written
+/// either way (`FunctionReprBase.call` `c_graphs`).
 pub(crate) fn lower_indirect_calls_with(
     graph: &mut JitFunctionGraph,
     call_control: &dyn IndirectCallFamilies,
@@ -413,11 +414,13 @@ pub(crate) fn lower_indirect_calls_with(
                     continue;
                 }
                 // Filling the marker with an empty wrapper set would leave
-                // `Some([])`, which every family analyzer reads as "the
-                // family is known and has no members" and folds to its
-                // bottom result. An unfilled marker is an unknown family
-                // (`None`) when collapsing; otherwise it stays a marker.
-                if !builtin_wrappers.is_empty() && collapse_unresolved {
+                // `Some([])`, which a family walker that iterates members
+                // folds to its bottom result. A non-empty family is the
+                // `c_graphs` row `FunctionReprBase.call` writes before
+                // analyzers read the stored graph, collapse or not. An
+                // unanswered request is unknown (`None`) when collapsing;
+                // otherwise it stays a marker.
+                if !builtin_wrappers.is_empty() {
                     *graphs = Some(builtin_wrappers.to_vec());
                 } else if collapse_unresolved {
                     *graphs = None;
@@ -1134,6 +1137,46 @@ pub(crate) mod tests {
             sole_indirect_call_family(&unfilled),
             None,
             "an unfillable marker is an unknown family, not an empty one"
+        );
+    }
+
+    /// `lower_registered_indirect_calls` runs this pass with
+    /// `collapse_unresolved = false` so an unanswered trait family stays a
+    /// marker. A known builtin-wrapper family is still `c_graphs` on the
+    /// stored graph: VirtualizableAnalyzer walks that body for a residual
+    /// `builtin_code_call`, and `Some([])` would fold to bottom.
+    #[test]
+    fn in_place_pass_fills_wrapper_marker_without_collapsing() {
+        use crate::call::CallControl;
+        use crate::parse::CallPath;
+
+        let wrapper = CallPath::from_segments(["helpers", crate::runtime_names::symbols::WRAP_ADD]);
+        let mut with_wrappers = CallControl::new();
+        with_wrappers.register_function_graph(
+            wrapper.clone(),
+            JitFunctionGraph::new(crate::runtime_names::symbols::WRAP_ADD),
+        );
+        with_wrappers.register_function_fnaddr(wrapper.clone(), 0x1234);
+        assert_eq!(
+            with_wrappers.builtin_wrapper_indirect_graphs().to_vec(),
+            vec![wrapper.clone()]
+        );
+
+        let mut filled = graph_with_deferred_wrapper_marker();
+        lower_indirect_calls_with(&mut filled, &with_wrappers, false);
+        assert_eq!(
+            sole_indirect_call_family(&filled),
+            Some(vec![wrapper]),
+            "the in-place pass must write the PBC family onto the stored graph"
+        );
+
+        let without_wrappers = CallControl::new();
+        let mut unfilled = graph_with_deferred_wrapper_marker();
+        lower_indirect_calls_with(&mut unfilled, &without_wrappers, false);
+        assert_eq!(
+            sole_indirect_call_family(&unfilled),
+            Some(vec![]),
+            "without wrappers the in-place pass leaves the marker for a later fill"
         );
     }
 }

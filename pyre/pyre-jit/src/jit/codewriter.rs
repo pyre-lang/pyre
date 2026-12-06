@@ -2221,7 +2221,11 @@ fn remap_outputargs_for_merged_target(
         .collect()
 }
 
-fn handler_entry_state_from_catch_site(
+/// Build the state at the head of the exception-unwind landing, before
+/// `pyopcode.py handle_operation_error` normalizes and pushes the app-level
+/// exception value.  The landing body performs the lasti/value pushes and its
+/// outgoing link therefore carries the actual values defined by those ops.
+fn unwind_landing_state_from_catch_site(
     code: &CodeObject,
     graph: &mut super::flow::FunctionGraph,
     landing_state: &FrameState,
@@ -2229,23 +2233,14 @@ fn handler_entry_state_from_catch_site(
 ) -> FrameState {
     let mut state = landing_state.clone();
     sync_stack_state(graph, &mut state, site.stack_depth);
-    if site.push_lasti {
-        state.stack.push(fresh_ref_value(graph));
-    }
-    let exc_value = state
-        .last_exception
-        .as_ref()
-        .map(|(_w_type, w_value)| w_value.clone())
-        .unwrap_or_else(|| fresh_ref_value(graph));
-    state.stack.push(exc_value);
     state.next_offset = site.handler_py_pc;
     state.blocklist = frame_blocks_for_offset(code, site.handler_py_pc);
     state
 }
 
 /// True for a handler whose reconstructed entry stack carries an exception slot
-/// (`handler_entry_state_from_catch_site` always pushes one, below it a
-/// `push_lasti` box when the table entry is lasti-marked). That exception slot
+/// (the shared unwind landing always pushes one, below it a `push_lasti` box
+/// when the table entry is lasti-marked). That exception slot
 /// has no defining op, so under the inline splice regalloc — which sources
 /// interference only from per-PC resume snapshots — it never interferes with
 /// the values live across the handler and coalesces onto one of their
@@ -3422,10 +3417,11 @@ fn emit_trace_arm_exception_dispatch(
                 .copied()
                 .unwrap_or(site.stack_depth);
             sync_stack_state(graph, &mut catch_source, depth_p);
-            // `handle_operation_error` unwinds to the handler's depth, pushes
-            // the exception and continues at the handler: a plain link into
-            // the shared unwind landing, carrying X's exception pair.
-            let edge_state = handler_entry_state_from_catch_site(code, graph, &catch_source, &site);
+            // Enter the shared unwind before `handle_operation_error` pushes
+            // lasti/the normalized exception.  The landing body defines those
+            // values and its outgoing link carries them to the handler.
+            let edge_state =
+                unwind_landing_state_from_catch_site(code, graph, &catch_source, &site);
             let raising_depth = (catch_source.stack.len() as u16).max(depth_p);
             let (landing, lasti_int) = lookup_or_create_shared_unwind(
                 graph,
@@ -3867,6 +3863,53 @@ fn emit_inline_call_noargs_i(
         Kind::Int,
         offset,
     )
+}
+
+/// `pyopcode.py handle_operation_error`: materialise
+/// `operr.normalize_exception(space)` before the caught value becomes a
+/// Python value-stack entry.  This is an inline call so a carrier and its
+/// memoised application exception can remain virtual in one trace.
+fn emit_exc_cell_w_value_inline_call(
+    graph: &mut super::flow::FunctionGraph,
+    block: &super::flow::BlockRef,
+    exc_cell_value: super::flow::FlowValue,
+    offset: i64,
+) -> super::flow::Variable {
+    use super::flow::{FlowListOfKind, SpaceOperationArg};
+    let jitcode_index = pyre_jit_trace::jitcode_runtime::exc_cell_w_value_jitcode_index()
+        .expect("exc_cell_w_value jitcode");
+    emit_graph_op_with_result(
+        graph,
+        block,
+        "inline_call_r_r",
+        vec![
+            pyre_jit_trace::descr::make_jitcode_descr(jitcode_index).into(),
+            SpaceOperationArg::ListOfKind(FlowListOfKind::new(Kind::Ref, vec![exc_cell_value])),
+        ],
+        Kind::Ref,
+        offset,
+    )
+}
+
+/// A helper call's paused Python frame, before its result has been delivered
+/// (`pyjitpl.py MIFrame.get_list_of_active_boxes(in_a_call=True)`).
+struct InlineCallContinuation {
+    block: super::flow::BlockRef,
+    result: super::flow::Variable,
+    state: FrameState,
+    py_pc: usize,
+    result_on_stack: bool,
+}
+
+struct ColoredInlineCallContinuation {
+    block: super::flow::BlockRef,
+    result_color: u16,
+    py_pc: usize,
+    depth: u16,
+    /// Physical `locals_cells_stack_w` slots (`frame_layout_slot`).
+    slots: Vec<(u8, u16, u16)>,
+    constants: Vec<(u16, i64)>,
+    result_slot: Option<u16>,
 }
 
 fn copy_spam_block_at_pc(
@@ -5553,12 +5596,11 @@ fn attach_catch_exception_edge(
     // Variables can be threaded into BOTH `link.args` (via
     // `getoutputargs` below) AND `link.extravars`.
     //
-    // Reshape the cloned state to the handler-entry layout: unwind the
-    // operand stack to the handler's try-level `stack_depth`, push the
-    // `lasti` box (when flagged) and the exception value, and retarget
-    // `next_offset` to the handler PC — the exact transform
-    // `handler_entry_state_from_catch_site` applies when it builds the
-    // catch landing's framestate / inputargs.  A `raise` reached from a
+    // Reshape the cloned state to the unwind-landing layout: unwind the
+    // operand stack to the handler's try-level `stack_depth` and retarget
+    // `next_offset` to the handler PC.  The shared landing body then pushes
+    // the `lasti` box (when flagged) and the converted exception value.  A
+    // `raise` reached from a
     // DEEPER operand-stack PC (e.g. mid-expression, inside a call's
     // argument build-up) otherwise leaves `edge_state` at the raise
     // point's stack depth and `next_offset`, so it is NOT union-
@@ -5571,7 +5613,7 @@ fn attach_catch_exception_edge(
     // time and as an `enforce_input_args` colour collision when the
     // shifted CFG coalesce pair merges two landing inputargs.
     let seeded = exception_landing_state(graph, source_state);
-    let edge_state = handler_entry_state_from_catch_site(code, graph, &seeded, site);
+    let edge_state = unwind_landing_state_from_catch_site(code, graph, &seeded, site);
     let raising_depth = (source_state.stack.len() as u16).max(
         depth_at_pc
             .get(site.lasti_py_pc)
@@ -9337,6 +9379,7 @@ impl CodeWriter {
         // precise liveness generation. Stack registers stack_base..stack_base+depth
         // are live at each PC.
         let mut depth_at_pc: Vec<u16> = vec![0; num_instrs];
+        let mut inline_call_continuations = Vec::<InlineCallContinuation>::new();
         // Per-PC top-of-stack graph Variable at the resume-depth (pre-dispatch)
         // FrameState, captured at the same program point `depth_at_pc[py_pc]` is
         // set. `result_color_at_pc` reads the call-result operand slot's colour
@@ -13036,8 +13079,8 @@ impl CodeWriter {
                             // slots in lasti-first order, discarding the
                             // exception from TOS and threading the
                             // never-defined lasti placeholder
-                            // (`handler_entry_state_from_catch_site`'s
-                            // `fresh_ref_value`) into the raise edge —
+                            // (the shared unwind landing's fresh lasti slot)
+                            // into the raise edge —
                             // surfacing as an uncolored Variable in the
                             // canonical stream's `regalloc_color`.  The lasti
                             // restore itself (`reraise_lasti`) is runtime
@@ -13088,8 +13131,8 @@ impl CodeWriter {
                             // emits the catch when `catch_for_pc[py_pc]`
                             // is Some, otherwise it falls through to
                             // `exceptblock`. The catch-landing union path
-                            // (`attach_catch_exception_edge` →
-                            // `handler_entry_state_from_catch_site`)
+                            // (`attach_catch_exception_edge` → the shared
+                            // unwind landing)
                             // reshapes the POP_EXCEPT-mutated source stack
                             // to the handler try-level, so the landing no
                             // longer mismatches the explicit-raise shape.
@@ -13842,12 +13885,30 @@ impl CodeWriter {
                                 .framestate()
                                 .expect("FOR_ITER catch must have a FrameState");
                             let (_, stop_is_exc_value) = exception_edge_extravars(&stop_is_state);
+                            let stop_is_w_exc_value = emit_exc_cell_w_value_inline_call(
+                                &mut graph,
+                                &stop_match.block(),
+                                stop_is_exc_value.into(),
+                                py_pc as i64,
+                            );
+                            // The caller is paused inside FOR_ITER at this inline
+                            // call: `pyopcode.py FOR_ITER` has not matched
+                            // `e.w_type` against StopIteration yet, so the
+                            // iterator is still on the stack. The class test
+                            // below selects the loop exit or the re-raise.
+                            inline_call_continuations.push(InlineCallContinuation {
+                                block: stop_match.block(),
+                                result: stop_is_w_exc_value,
+                                state: stop_is_state.clone(),
+                                py_pc,
+                                result_on_stack: false,
+                            });
                             let stop_is_class = emit_graph_op_with_result(
                                 &mut graph,
                                 &stop_match.block(),
                                 "getfield_gc_r",
                                 vec![
-                                    stop_is_exc_value.into(),
+                                    stop_is_w_exc_value.into(),
                                     pyre_jit_trace::descr::w_class_descr().into(),
                                 ],
                                 Kind::Ref,
@@ -13875,10 +13936,13 @@ impl CodeWriter {
                                 graph.new_block(Vec::new()),
                                 Some(stop_match_state.clone()),
                             );
-                            stop_match.block().borrow_mut().inputargs =
-                                stop_match_state.getvariables();
+                            let stop_match_w_exc_value = graph.fresh_variable(Kind::Ref);
+                            {
+                                let mut inputargs = stop_match_state.getvariables();
+                                inputargs.push(stop_match_w_exc_value.into());
+                                stop_match.block().borrow_mut().inputargs = inputargs;
+                            }
                             all_walker_blocks.push(stop_match.clone());
-                            let (_, stop_exc_value) = exception_edge_extravars(&stop_match_state);
                             let matched = record_residual_call_graph_op(
                                 &mut graph,
                                 &stop_match.block(),
@@ -13887,7 +13951,7 @@ impl CodeWriter {
                                 majit_ir::RuntimeHelperKind::ForIterExceptionMatch,
                                 vec![],
                                 vec![
-                                    stop_exc_value.into(),
+                                    stop_match_w_exc_value.into(),
                                     pyobject_const_ref_value(stop_iteration),
                                 ],
                                 vec![],
@@ -14006,15 +14070,12 @@ impl CodeWriter {
                             append_exit(&stop_match.block(), matched_link);
                             // The identity test's exits: false enters the
                             // residual match, true is the same matched edge.
-                            append_exit(
-                                &stop_is_block.block(),
-                                super::flow::Link::new(
-                                    stop_is_state.getoutputargs(&stop_match_state),
-                                    Some(stop_match.block()),
-                                    None,
-                                )
-                                .into_ref(),
-                            );
+                            append_exit(&stop_is_block.block(), {
+                                let mut args = stop_is_state.getoutputargs(&stop_match_state);
+                                args.push(stop_is_w_exc_value.into());
+                                super::flow::Link::new(args, Some(stop_match.block()), None)
+                                    .into_ref()
+                            });
                             set_last_bool_exitcase(&stop_is_block.block(), false);
                             let mut stop_is_matched_source = stop_is_state.clone();
                             stop_is_matched_source
@@ -16919,26 +16980,15 @@ impl CodeWriter {
                 // `last_exc_value` SSARepr op at flatten time only — there
                 // is no graph SpaceOperation counterpart, the Variable
                 // flows through `link.last_exc_value` and is materialised
-                // by the flatten-time emission.  Reuse the landing's own
-                // `last_exception` value Variable — the edge pair set by
-                // `exception_landing_state`, whose colour `generate_last_exc`
-                // writes into — as the pushed exception value, instead of a
-                // producerless fresh Ref.  A fresh Ref has no defining op, so
-                // regalloc treats it as dead-until-first-use and coalesces it
-                // onto a body colour (e.g. a local live across the `try`); on
-                // a guard-failure bridge that re-walks the handler the body
-                // colour's def sits in the skipped prefix, so the pushed value
-                // is read unbound (`RegisterReadUnbound`).  The landing value
-                // is produced by `generate_last_exc`, is re-derived on any
-                // bridge, and interferes with the surrounding live ranges so
-                // it earns a distinct colour.  Same fix as the PUSH_EXC_INFO
-                // handler at the `last_exc_value` re-read above.
-                let exc_value: super::flow::FlowValue = current_state
+                // by the flatten-time emission. Use the landing's own
+                // exception-edge Variable as the normalization argument, so
+                // a guard-failure bridge reconstructs the cell before the
+                // inline call defines the application-level result.
+                let exc_cell_value: super::flow::FlowValue = current_state
                     .last_exception
                     .as_ref()
                     .map(|(_, value)| value.clone())
                     .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                current_state.stack.push(exc_value.clone());
                 // pyframe.py + `eval.rs`'s `dropvaluesuntil` parity:
                 //
                 //     while frame.valuestackdepth > target_depth:
@@ -17040,6 +17090,23 @@ impl CodeWriter {
                     depth += 1;
                     emit_vsd!(depth, handler_py_pc);
                 }
+                // `pyopcode.py handle_operation_error` normalizes after
+                // dropvaluesuntil and the optional lasti push. Its caller
+                // resumes at the handler, with this result in the next slot.
+                let exc_value = emit_exc_cell_w_value_inline_call(
+                    &mut graph,
+                    &current_block.block(),
+                    exc_cell_value,
+                    -1,
+                );
+                current_state.stack.push(exc_value.into());
+                inline_call_continuations.push(InlineCallContinuation {
+                    block: current_block.block(),
+                    result: exc_value,
+                    state: current_state.clone(),
+                    py_pc: handler_py_pc,
+                    result_on_stack: true,
+                });
                 // `flatten.py generate_last_exc` emits
                 // `last_exception` immediately before `last_exc_value` at
                 // every exception link landing where
@@ -17069,7 +17136,7 @@ impl CodeWriter {
                         vable_setarrayitem_ref_graph_args(
                             frame_var.into(),
                             v_idx.into(),
-                            exc_value.clone().into(),
+                            exc_value.into(),
                         ),
                         None,
                         -1,
@@ -17905,6 +17972,56 @@ impl CodeWriter {
         // codewriter.py:67-72 step 4 — assemble the SSARepr into an
         // owned JitCode, translate pc_map insn indices to byte offsets,
         // and stamp the per-graph metadata. See `Self::finalize_jitcode`.
+        // `finalize_jitcode` overlays these maps onto the already-physical
+        // pcdep / const-ref twins for the paused CALL range
+        // (`pyjitpl.py capture_resumedata`). FrameState is still compact
+        // (`framestate.py locals_w` then `stack`); translate here so the
+        // overlay keeps `locals_cells_stack_w` indices (`pyframe.py`
+        // `_stack_start`).
+        let inline_call_continuations = inline_call_continuations
+            .into_iter()
+            .map(|entry| {
+                let mut slots = Vec::new();
+                let mut constants = Vec::new();
+                let values = entry
+                    .state
+                    .locals_w
+                    .iter()
+                    .cloned()
+                    .chain(entry.state.stack.iter().cloned().map(Some));
+                for (slot, value) in values.enumerate() {
+                    let slot = frame_layout_slot(slot as u16, nlocals, stack_base_absolute);
+                    match value {
+                        Some(super::flow::FlowValue::Variable(var)) => {
+                            if let Some(&color) = ref_coloring.get(&var.id) {
+                                slots.push((1, color, slot));
+                            }
+                        }
+                        Some(super::flow::FlowValue::Constant(value)) => {
+                            if let Some(raw) = resolve_const_ref_slot(&value) {
+                                constants.push((slot, raw));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                ColoredInlineCallContinuation {
+                    block: entry.block,
+                    result_color: ref_coloring[&entry.result.id],
+                    py_pc: entry.py_pc,
+                    depth: entry.state.stack.len() as u16,
+                    result_slot: entry.result_on_stack.then(|| {
+                        frame_layout_slot(
+                            (entry.state.locals_w.len() + entry.state.stack.len() - 1) as u16,
+                            nlocals,
+                            stack_base_absolute,
+                        )
+                    }),
+                    slots,
+                    constants,
+                }
+            })
+            .collect();
         self.finalize_jitcode(
             assembler,
             ssarepr,
@@ -17926,6 +18043,7 @@ impl CodeWriter {
             &dispatch_head_block,
             dispatch_switch_block.as_ref(),
             &dispatch_head_blocks,
+            inline_call_continuations,
         )
     }
 
@@ -18007,6 +18125,7 @@ impl CodeWriter {
         dispatch_head: &super::flow::BlockRef,
         dispatch_switch: Option<&super::flow::BlockRef>,
         dispatch_head_blocks: &[super::flow::BlockRef],
+        inline_call_continuations: Vec<ColoredInlineCallContinuation>,
     ) -> Option<PyJitCode> {
         // call.py — `(fnaddr, calldescr) = get_jitcode_calldescr(graph);
         // jitcode = JitCode(name, fnaddr, calldescr)`.  Stage the values
@@ -18101,6 +18220,32 @@ impl CodeWriter {
                     combined_indices.push(end_idx);
                 }
                 head_block_range_meta.push((k, has_end));
+            }
+        }
+        let continuation_index_base = combined_indices.len();
+        let mut continuation_entries = Vec::new();
+        for entry in inline_call_continuations {
+            let mut call_index = None;
+            for (start, end) in
+                labeled_block_insn_ranges(&ssarepr, std::slice::from_ref(&entry.block))
+            {
+                for idx in start..end.unwrap_or(ssarepr.insns.len()) {
+                    if matches!(&ssarepr.insns[idx], super::flatten::Insn::Op {
+                        opname, result: Some(result), ..
+                    } if opname.starts_with("inline_call_")
+                        && result.kind == Kind::Ref && result.index == entry.result_color)
+                    {
+                        call_index = Some(idx);
+                        break;
+                    }
+                }
+                if call_index.is_some() {
+                    break;
+                }
+            }
+            if let Some(idx) = call_index {
+                combined_indices.push(idx);
+                continuation_entries.push(entry);
             }
         }
         let (jitcode, combined_bytes) = {
@@ -19000,7 +19145,97 @@ impl CodeWriter {
         // and attach it to BlackholeInterpreter setup when pyre needs it.
         let frame_stack_base = code.varnames.len() + pyre_interpreter::pyframe::ncells(code);
 
+        let mut inline_call_continuations = Vec::new();
+        for (index, entry) in continuation_entries.into_iter().enumerate() {
+            let call_pc = combined_bytes[continuation_index_base + index];
+            let call = pyre_jit_trace::jitcode_runtime::decode_op_at(&jitcode.code, call_pc)?;
+            let marker = call.next_pc;
+            let live = pyre_jit_trace::jitcode_runtime::decode_op_at(&jitcode.code, marker)?;
+            assert_eq!(
+                live.opname, "live",
+                "inline caller must pause at post-call live"
+            );
+            inline_call_continuations.push((call_pc, entry.result_slot));
+            // `pyjitpl.py capture_resumedata` numbers the caller paused after
+            // the CALL. Synthetic calls have their own stack shape, independent
+            // of the Python opcode whose bytes happen to precede the landing.
+            let range = [(call_pc, live.next_pc, entry.py_pc)];
+            Self::override_predecessor_twin_ranges(&mut pcdep_by_jit_pc, &range, |_| {
+                entry.slots.clone()
+            });
+            Self::override_predecessor_twin_ranges(&mut depth_pred_by_jit_pc, &range, |_| {
+                entry.depth
+            });
+            Self::override_predecessor_twin_ranges(&mut const_ref_slots_by_jit_pc, &range, |_| {
+                entry.constants.clone()
+            });
+            Self::override_predecessor_twin_ranges(
+                &mut depth_trivia_pred_by_jit_pc,
+                &range,
+                |_| Some(entry.depth),
+            );
+            Self::override_predecessor_twin_ranges(
+                &mut pcdep_trivia_pred_by_jit_pc,
+                &range,
+                |_| entry.slots.clone(),
+            );
+            Self::override_predecessor_twin_ranges(
+                &mut const_ref_trivia_pred_by_jit_pc,
+                &range,
+                |_| entry.constants.clone(),
+            );
+            Self::override_predecessor_twin_ranges(
+                &mut after_residual_fallthrough_py_pc_pred_by_jit_pc,
+                &range,
+                |_| entry.py_pc as u32,
+            );
+            Self::override_predecessor_twin_ranges(
+                &mut depth_after_residual_pred_by_jit_pc,
+                &range,
+                |_| Some(entry.depth),
+            );
+            for pc in [call_pc, marker] {
+                Self::upsert_predecessor_twin(&mut block_head_py_by_jit_pc, pc, entry.py_pc as u32);
+                Self::upsert_predecessor_twin(
+                    &mut forward_py_pc_marker_by_jit_pc,
+                    pc,
+                    entry.py_pc as u32,
+                );
+                Self::upsert_predecessor_twin(
+                    &mut depth_trivia_marker_by_jit_pc,
+                    pc,
+                    Some(entry.depth),
+                );
+                Self::upsert_predecessor_twin(
+                    &mut pcdep_trivia_marker_by_jit_pc,
+                    pc,
+                    entry.slots.clone(),
+                );
+                Self::upsert_predecessor_twin(
+                    &mut const_ref_trivia_marker_by_jit_pc,
+                    pc,
+                    entry.constants.clone(),
+                );
+                Self::upsert_predecessor_twin(
+                    &mut after_residual_fallthrough_py_pc_marker_by_jit_pc,
+                    pc,
+                    entry.py_pc as u32,
+                );
+                Self::upsert_predecessor_twin(
+                    &mut depth_after_residual_marker_by_jit_pc,
+                    pc,
+                    Some(entry.depth),
+                );
+                Self::upsert_predecessor_twin(
+                    &mut result_color_trivia_marker_by_jit_pc,
+                    pc,
+                    entry.result_slot.map(|_| entry.result_color),
+                );
+            }
+        }
+        inline_call_continuations.sort_unstable_by_key(|&(pc, _)| pc);
         let metadata = PyJitCodeMetadata {
+            inline_call_continuations,
             forward_py_pc_marker_by_jit_pc,
             forward_py_pc_pred_by_jit_pc,
             after_residual_call_resume_marker_by_jit_pc,
@@ -20240,6 +20475,79 @@ mod tests {
     }
 
     #[test]
+    fn inline_landing_call_metadata_describes_its_paused_stack() {
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+        let cases = [
+            (
+                "def f(xs):\n    for x in xs:\n        try:\n            x()\n        except ValueError:\n            pass\n    return 0\n",
+                "f",
+                0usize,
+            ),
+            (
+                "def outer():\n    self = 1\n    def f(xs):\n        for x in xs:\n            try:\n                x()\n            except ValueError:\n                pass\n        return self\n    return f\n",
+                "f",
+                1usize,
+            ),
+        ];
+        for (source, name, expected_ncells) in cases {
+            let code = nested_function_code_named(source, name);
+            let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+            let code = unsafe { &*pyre_interpreter::w_code_get_ptr(w_code) };
+            assert_eq!(pyre_interpreter::pyframe::ncells(code), expected_ncells);
+            let pyjit = CodeWriter::new().transform_graph_to_jitcode(code).unwrap();
+            let mut saw_handler = false;
+            let mut saw_exit = false;
+            let stack_base = code.varnames.len() + expected_ncells;
+            for &(pc, result_slot) in &pyjit.metadata.inline_call_continuations {
+                let call =
+                    pyre_jit_trace::jitcode_runtime::decode_op_at(&pyjit.jitcode.code, pc).unwrap();
+                assert_eq!(call.opname, "inline_call_r_r");
+                let marker = call.next_pc;
+                assert_eq!(
+                    pyre_jit_trace::jitcode_runtime::decode_op_at(&pyjit.jitcode.code, marker)
+                        .unwrap()
+                        .opname,
+                    "live"
+                );
+                let owner = pyjit
+                    .metadata
+                    .block_head_py_by_jit_pc
+                    .iter()
+                    .find(|&&(off, _)| off == pc)
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    pyjit.after_residual_fallthrough_py_pc_for_jitcode_pc(pc),
+                    Some(owner)
+                );
+                let depth = pyjit.depth_for_jitcode_pc_pred(pc).unwrap();
+                assert_eq!(pyjit.depth_trivia_for_jitcode_pc(marker), Some(depth));
+                assert_eq!(
+                    pyjit.pcdep_for_jitcode_pc(pc),
+                    pyjit.pcdep_trivia_for_jitcode_pc(marker)
+                );
+                if let Some(slot) = result_slot {
+                    saw_handler = true;
+                    assert_eq!(slot as usize, stack_base + depth as usize - 1);
+                    let result_color = pyjit.jitcode.code[call.next_pc - 1] as u16;
+                    assert!(pyjit.pcdep_for_jitcode_pc(pc).unwrap().contains(&(
+                        1,
+                        result_color,
+                        slot
+                    )));
+                } else {
+                    saw_exit = true;
+                    assert!(!matches!(
+                        pyre_interpreter::decode_instruction_at(code, owner as usize),
+                        Some((Instruction::EndFor | Instruction::PopIter, _))
+                    ));
+                }
+            }
+            assert!(saw_handler && saw_exit);
+        }
+    }
+
+    #[test]
     fn pop_except_restores_the_slot_it_reads_before_the_clear() {
         // `pyopcode.py POP_EXCEPT`: `popvalue_maybe_none` reads
         // `locals_cells_stack_w[depth - 1]` before clearing it, then
@@ -20665,9 +20973,8 @@ mod tests {
 
     // Minimal `ExceptionCatchSite` for the `attach_catch_exception_edge`
     // tests: a try-level stack depth of 0 with no `lasti` push and a
-    // handler PC at offset 0.  `handler_entry_state_from_catch_site`
-    // unwinds the edge state to this depth and pushes the exception value,
-    // matching the landing block's handler-entry layout.
+    // handler PC at offset 0.  The shared unwind landing first unwinds the
+    // edge state to this depth, then pushes the converted exception value.
     fn synthetic_catch_site(landing: &SpamBlockRef) -> ExceptionCatchSite {
         ExceptionCatchSite {
             landing_label: 0,
@@ -23820,7 +24127,9 @@ def f(x):
             pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
         let arm_pc = ops
             .iter()
-            .find(|op| op.opname == "inline_call_r_r")
+            .find(|op| {
+                op.opname == "inline_call_r_r" && pyjit.metadata.dispatch_head_contains(op.pc)
+            })
             .map(|op| op.pc)
             .expect("bytecode_only_trace arm");
         assert!(
@@ -24401,9 +24710,10 @@ def f(x):
         let inputargs = catch_block.borrow().inputargs.clone();
         assert_eq!(
             inputargs.len(),
-            4,
-            "handler-entry layout: 1 local + the pushed exception value + \
-             the (last_exception, last_exc_value) pair, got {:?}",
+            3,
+            "unwind-landing layout: 1 local + the \
+             (last_exception, last_exc_value) pair; the converted value is \
+             defined and pushed by the landing body, got {:?}",
             inputargs
         );
         assert!(

@@ -2266,10 +2266,12 @@ fn helper_resume_from_a_pruned_goto_if_still_reaches_abort() {
 
 /// `w_list_pop_end_inner` no longer emits `abort/` — the Float arm inlines
 /// `w_float_new` as `inline_call_irf_r` after `ll_list_float_length`. A
-/// helper section seated at the strategy `switch` still reaches a
-/// remaining-body blocker (Object-arm `residual_call_*`), so capture must
-/// not number that pc (`blackhole.py` `convert_and_run_from_pyjitpl`;
-/// `numbered_helper_sections_blocker_free`).
+/// helper section seated at the strategy `switch` reaches no remaining-body
+/// blocker: every residual funcbox there is a published address, and the
+/// range arms' allocation (`alloc_typed_items_block`) is an inline callee
+/// with a callable `fnaddr`, which `bhimpl_inline_call_*` calls natively
+/// instead of interpreting its body (`blackhole.py`
+/// `convert_and_run_from_pyjitpl`).
 #[test]
 fn helper_resume_from_list_pop_end_switch_reaches_abort() {
     let jc = crate::jitcode_runtime::list_pop_end_jitcode()
@@ -2293,7 +2295,7 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
     );
     assert!(
         ops.iter().any(|op| op.opname.starts_with("residual_call")),
-        "Object arm still residualizes; that remaining-body call is the switch blocker"
+        "the Bytes arm residualizes w_bytes_from_block"
     );
     assert!(
         !super::inline_call::helper_resume_can_reach_abort(index, switch.pc),
@@ -2301,8 +2303,8 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
         switch.pc
     );
     assert!(
-        super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
-        "numbering the strategy switch would seat the blackhole on a remaining-body blocker"
+        !super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
+        "the blackhole can finish a section seated at the strategy switch"
     );
 }
 
@@ -2327,9 +2329,16 @@ fn a_callees_reachable_abort_is_a_resume_blocker() {
     assert_eq!(whole.blocker_effect_free, None);
     assert_eq!(whole.blocker_after_effect, None);
 
-    let resume = super::inline_call::summarize_body_blockers_resume(0, &code, 1, &[real], |d| {
-        (d == 7).then_some(callee)
-    });
+    // The callee is `fnaddr=None` (0); global slot 7 is an unrelated
+    // published helper.
+    let resume = super::inline_call::summarize_body_blockers_resume_fnaddr(
+        0,
+        &code,
+        1,
+        &[real],
+        |d| (d == 7).then_some(callee),
+        |d| (d == 7).then_some(0),
+    );
     assert_eq!(resume.blocker_effect_free, Some(0));
 }
 
@@ -2356,6 +2365,170 @@ fn a_callable_callees_reachable_abort_is_not_a_resume_blocker() {
     );
     assert_eq!(resume.blocker_effect_free, None);
     assert_eq!(resume.blocker_after_effect, None);
+}
+
+/// A paused caller resumes after its inline call (`_resume_mainloop`), so
+/// the call's already-executed body is not part of its blocker scan.
+#[test]
+fn helper_resume_before_saved_pc_keeps_only_the_callees_effect_fact() {
+    use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
+    let mut code = inline_call_with_descr(7);
+    let resume_pc = code.len();
+    code.extend(void_return());
+    for effect in [false, true] {
+        let summary =
+            super::inline_call::summarize_body_blockers_resume(resume_pc, &code, 0, &[], |_| {
+                Some(DescentBlockerSummary {
+                    may_execute_effect: effect,
+                    blocker_after_effect: Some(17),
+                    ..Default::default()
+                })
+            });
+        assert!(!summary.body_not_walked);
+        assert_eq!(summary.blocker_effect_free, None);
+        assert_eq!(summary.blocker_after_effect, None);
+        assert_eq!(summary.may_execute_effect, effect);
+    }
+}
+
+/// Duplicate edges around a recursive ring must not expand into one scan
+/// per call path. Every member receives the component's positive or
+/// negative answer, including effects from a native leaf whose body aborts.
+#[test]
+fn helper_resume_recursive_components_memoise_every_member() {
+    use crate::pyjitcode::HelperResumeBodySummary;
+    use std::sync::Arc;
+
+    fn body(code: Vec<u8>, callees: &[usize], index: usize) -> crate::PyJitCode {
+        let mut jc = majit_metainterp::jitcode::JitCode::new("helper_resume_component");
+        if index != usize::MAX {
+            jc.set_index(index);
+        }
+        jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code,
+            c_num_regs_r: 2,
+            ..Default::default()
+        });
+        // `read_inline_call_jitcode` executes the `JitCode` entry itself;
+        // `replace_with` keeps each installed allocation, so the edge stays
+        // the callee's identity.
+        for &callee in callees {
+            jc.exec
+                .descrs
+                .push(majit_metainterp::jitcode::RuntimeBhDescr::JitCode(
+                    super::residual_call::helper_jitcode_arc(callee).expect("installed callee"),
+                ));
+        }
+        crate::PyJitCode::from_core_degenerate(Arc::new(jc), std::ptr::null(), false)
+    }
+
+    for (blocked, native_effect, forward_r0) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let nodes: Vec<_> = (0..24)
+            .map(|_| {
+                let payload = Arc::new(body(void_return(), &[], usize::MAX));
+                let index = crate::state::install_codeless_jitcode(payload.clone()) as usize;
+                (index, payload)
+            })
+            .collect();
+        let mut native = majit_metainterp::jitcode::JitCode::new("helper_resume_native_leaf");
+        native.fnaddr = 0x1234_5678;
+        native.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code: abort_op(),
+            ..Default::default()
+        });
+        let native = Arc::new(crate::PyJitCode::from_core_degenerate(
+            Arc::new(native),
+            std::ptr::null(),
+            true,
+        ));
+        let native_index = crate::state::install_codeless_jitcode(native.clone()) as usize;
+        for (i, (index, payload)) in nodes.iter().enumerate() {
+            let next = nodes[(i + 1) % nodes.len()].0;
+            let call = if forward_r0 {
+                inline_call_r_r_with_r0(0, 1)
+            } else {
+                inline_call_with_descr(0)
+            };
+            let mut code = call.clone();
+            code.extend(call);
+            let mut callees = vec![next];
+            if native_effect && i == 0 {
+                code.extend(inline_call_with_descr(1));
+                callees.push(native_index);
+            }
+            if blocked && i == 12 {
+                code.extend(abort_op());
+            }
+            if forward_r0 {
+                code.extend([*insns_opname_to_byte().get("ref_return/r").unwrap(), 0]);
+            } else {
+                code.extend(void_return());
+            }
+            // Setup fills the stable JitCode identities before any query.
+            unsafe { payload.replace_with(body(code, &callees, *index)) };
+        }
+        let expected = HelperResumeBodySummary {
+            blocked,
+            may_execute_effect: native_effect,
+        };
+        assert_eq!(
+            super::inline_call::helper_resume_whole_body_summary(&nodes[0].1),
+            expected
+        );
+        for (index, payload) in &nodes {
+            assert_eq!(payload.helper_resume_body_summary.get(), Some(&expected));
+            assert_eq!(payload.helper_resume_component_index.get(), None);
+            assert_eq!(
+                super::inline_call::helper_resume_reaches_blocker(*index, 0, None),
+                blocked
+            );
+        }
+        assert!(
+            native.helper_resume_body_summary.get().is_none(),
+            "native body was not scanned"
+        );
+        // Admission has a distinct view: it descends native bodies and
+        // retains the conservative effect fact at recursive edges. Cache
+        // both its fact-free and argument-length-specialised SCCs.
+        for entry in [None, Some(2)] {
+            let admission = super::inline_call::descent_summary_for_payload(&nodes[0].1, entry);
+            assert!(admission.may_execute_effect);
+            assert_eq!(admission.has_reachable_abort, blocked || native_effect);
+            assert!(!admission.body_not_walked);
+            if entry.is_none() {
+                assert_eq!(
+                    super::inline_call::descent_blocker_summary(nodes[0].0),
+                    admission,
+                    "runtime-installed bodies keep their payload-local descrs"
+                );
+            }
+            for (_, payload) in &nodes {
+                if entry.is_none() || forward_r0 {
+                    assert!(
+                        payload
+                            .descent_summary_memo(entry)
+                            .unwrap()
+                            .summary
+                            .get()
+                            .is_some()
+                    );
+                }
+            }
+        }
+        assert!(
+            !super::inline_call::helper_resume_reaches_blocker(
+                nodes[1].0,
+                if forward_r0 { 12 } else { 8 },
+                None,
+            ),
+            "completed calls do not block the saved-pc continuation"
+        );
+    }
 }
 
 /// An inline callee with a callable `fnaddr` contributes no body blockers:
@@ -2425,6 +2598,33 @@ fn helper_resume_skips_blockers_of_a_natively_called_inline_callee() {
         !super::inline_call::helper_resume_reaches_blocker(native_helper, 0, None),
         "a natively called inline callee contributes no body blockers"
     );
+
+    // A second interpreted level must use the same native-call rule for
+    // its child; the walker's transitive body summary follows that child's
+    // body and would incorrectly classify this blackhole continuation.
+    let mut code = inline_call_with_descr(0);
+    code.extend(void_return());
+    let mut outer = majit_metainterp::jitcode::JitCode::new("helper_resume_nested_native");
+    outer.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([0_usize, 4].into_iter().collect()),
+        ..Default::default()
+    });
+    outer
+        .exec
+        .descrs
+        .push(majit_metainterp::jitcode::RuntimeBhDescr::JitCode(
+            super::residual_call::helper_jitcode_arc(native_helper).expect("installed helper"),
+        ));
+    let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
+        std::sync::Arc::new(outer),
+        std::ptr::null(),
+        false,
+    ));
+    let nested = crate::state::install_codeless_jitcode(payload) as usize;
+    assert!(!super::inline_call::helper_resume_reaches_blocker(
+        nested, 0, None
+    ));
 }
 
 /// Helper levels numbered for `list(iterable)`'s type call.
@@ -2492,6 +2692,24 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     assert_callable("add");
     assert_callable("add_impl");
     assert_callable("floordiv");
+    assert_callable("iadd_impl");
+    assert_callable("isub_impl");
+    assert_callable("mul");
+    assert_callable("mod_");
+    assert_callable("truediv");
+    assert_callable("lshift");
+    assert_callable("rshift");
+    assert_callable("and_");
+    assert_callable("or_");
+    assert_callable("xor");
+    assert_callable("mul_impl");
+    assert_callable("floordiv_impl");
+    assert_callable("and_impl");
+    assert_callable("or_impl");
+    assert_callable("xor_impl");
+    assert_callable("operator_symbol");
+    assert_callable("try_call_special");
+    assert_callable("lookup_type_special");
 
     let sub = crate::jitcode_runtime::named_jitcode("sub").expect("sub");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
@@ -2545,6 +2763,61 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     assert!(
         !super::inline_call::helper_resume_reaches_blocker(add.index(), after_shortcut, None),
         "add remaining after shortcut_add must not fold add_impl body blockers"
+    );
+
+    // `binary_value` remaining after `try_inplace_special` and
+    // `try_inplace_special` remaining at `try_call_special` used to
+    // interpret unpublished `mul_impl` / `operator_symbol` /
+    // `try_call_special` (`call.py get_jitcode` / `getfunctionptr`).
+    let binary_value = crate::jitcode_runtime::named_jitcode("binary_value")
+        .or_else(|| {
+            crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::opcode_ops::binary_value")
+        })
+        .expect("binary_value");
+    let bv_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&binary_value.code).collect();
+    let try_inplace = bv_ops
+        .iter()
+        .find(|op| inline_call_callee_name(&binary_value.code, op) == Some("try_inplace_special"))
+        .expect("binary_value inline_call of try_inplace_special");
+    let after_try_inplace = bv_ops
+        .iter()
+        .find(|op| op.opname == "live" && op.pc > try_inplace.pc)
+        .map(|op| op.pc)
+        .expect("live marker after try_inplace_special");
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(
+            binary_value.index(),
+            after_try_inplace,
+            None
+        ),
+        "binary_value remaining after try_inplace_special must not reach a blocker"
+    );
+
+    let try_inplace_jc = crate::jitcode_runtime::named_jitcode("try_inplace_special")
+        .or_else(|| {
+            crate::jitcode_runtime::pathed_jitcode(
+                "pyre_interpreter::objspace::descroperation::try_inplace_special",
+            )
+        })
+        .expect("try_inplace_special");
+    let ti_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&try_inplace_jc.code).collect();
+    let try_call = ti_ops
+        .iter()
+        .find(|op| inline_call_callee_name(&try_inplace_jc.code, op) == Some("try_call_special"))
+        .expect("try_inplace_special inline_call of try_call_special");
+    let at_try_call = ti_ops
+        .iter()
+        .rev()
+        .find(|op| op.opname == "live" && op.pc < try_call.pc)
+        .map(|op| op.pc)
+        .unwrap_or(try_call.pc);
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(
+            try_inplace_jc.index(),
+            at_try_call,
+            None
+        ),
+        "try_inplace_special remaining at try_call_special must not reach a blocker"
     );
 }
 
@@ -7354,6 +7627,16 @@ fn helper_too_long_decision_table() {
         helper_too_long_decision(true, false, 1),
         HelperTooLongDecision::KeepExecuting
     );
+    assert!(
+        !helper_too_long_keeps_helper_image(true, 0),
+        "0-effect helper too_long discards so the enclosing CALL latches"
+    );
+    assert!(
+        helper_too_long_keeps_helper_image(true, 1),
+        "effectful helper too_long keeps the helper convert image"
+    );
+    assert!(!helper_too_long_keeps_helper_image(false, 0));
+    assert!(!helper_too_long_keeps_helper_image(false, 1));
 }
 
 /// `_interpret` (`pyjitpl.py`) `blackhole_if_trace_too_long` after each
@@ -14035,15 +14318,16 @@ static WALKER_QMUT_HOOK_TEST_LOCK: parking_lot::ReentrantMutex<()> =
 
 impl WalkerQmutHookGuard {
     fn install() -> Self {
-        // Lock before `ensure_runtime_thread`: that call holds the GIL
-        // until the test thread exits, so taking the GIL first then this
-        // mutex deadlocks a sibling that already holds the mutex and
-        // waits for the GIL (`alloc_execution_context` / `init_typeobjects`).
+        // `rgil.py acquire_maybe_in_new_thread` holds the GIL until the
+        // test thread exits. Some callers already acquired it while loading
+        // JitCodes, so every entry must take the GIL before this mutex.
+        // The reverse order lets a hook installer hold the mutex while
+        // waiting for a caller that holds the GIL and needs that mutex.
         // Reentrant so a test that takes the guard before constructing
         // (`w_property_new` / `alloc_execution_context`) can still enter
         // `walker_pin_mapdict_records_quasiimmut_from_mutate`.
-        let lock = WALKER_QMUT_HOOK_TEST_LOCK.lock();
         pyre_interpreter::test_hooks::install_hash_hook();
+        let lock = WALKER_QMUT_HOOK_TEST_LOCK.lock();
         let saved = majit_metainterp::host_hooks();
         majit_metainterp::publish_host_hooks(majit_metainterp::HostHooks {
             get_current_qmut_instance: Some(walker_test_get_current_qmut_instance),
@@ -28869,10 +29153,14 @@ fn probe_nested_helper_later_abort(
     let lookup = {
         let child_body = child_body.clone();
         let grandchild_body = grandchild_body.clone();
-        move |idx: usize| match idx {
-            7 => Some(child_body.clone()),
-            8 => Some(grandchild_body.clone()),
-            _ => None,
+        move |idx: usize| {
+            if idx == child_index {
+                Some(child_body.clone())
+            } else if idx == grandchild_index {
+                Some(grandchild_body.clone())
+            } else {
+                None
+            }
         }
     };
     let caller_code = [
@@ -28900,8 +29188,25 @@ fn probe_nested_helper_later_abort(
     reset_single_frame_blackhole();
     arm(grandchild_index, child_index);
     let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
-    descr_pool[7] = make_jitcode_descr(7);
-    descr_pool[8] = make_jitcode_descr(8);
+    // The `d` operands name the installed helpers, whose `fnaddr` is 0; a
+    // build-time table index would resolve to an unrelated published helper.
+    descr_pool[7] = make_jitcode_descr(child_index);
+    descr_pool[8] = make_jitcode_descr(grandchild_index);
+    // `bhimpl_inline_call_*` reads `jitcode.fnaddr` through the raw pool, so
+    // the same slots name the installed helpers there too.
+    let mut raw_pool: Vec<majit_metainterp::jitcode::RuntimeBhDescr> = (0..16)
+        .map(|_| {
+            majit_metainterp::jitcode::RuntimeBhDescr::Descr(Box::new(
+                majit_jitcode::jitcode::BhDescr::VableArray { index: 0 },
+            ))
+        })
+        .collect();
+    raw_pool[7] = majit_metainterp::jitcode::RuntimeBhDescr::JitCode(
+        super::residual_call::helper_jitcode_arc(child_index).expect("installed child"),
+    );
+    raw_pool[8] = majit_metainterp::jitcode::RuntimeBhDescr::JitCode(
+        super::residual_call::helper_jitcode_arc(grandchild_index).expect("installed grandchild"),
+    );
     let session = std::cell::RefCell::new(WalkSession::default());
     let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
@@ -28923,7 +29228,7 @@ fn probe_nested_helper_later_abort(
         registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
+        raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
         is_top_level: true,
@@ -40337,6 +40642,78 @@ fn dict_delitem_post_checked_resume_is_blackhole_runnable() {
         !super::inline_call::helper_resume_reaches_blocker(empty_index, 0, None),
         "w_exception_new_empty must be blackhole-runnable from entry"
     );
+}
+
+/// `pyjitpl.py capture_resumedata` must retain the normalization helper
+/// sections and the bytecode caller paused after the landing's inline call.
+/// A cold normalization branch must not collapse a hot-path class guard
+/// back onto the already-executed Python CALL.
+#[test]
+fn exception_landing_normalization_sections_are_blackhole_runnable() {
+    for name in [
+        "exc_cell_w_value",
+        "to_exc_object",
+        "copy_application_traceback_to_w",
+    ] {
+        let jc = named_jitcode(name).expect("normalization helper JitCode");
+        let index = jc.try_index().expect("normalization helper index");
+        let live = crate::state::blackhole_control_opcodes().0 as u8;
+        // Root-helper inlining changes the byte offsets. Check the actual
+        // sections `convert_and_run_from_pyjitpl` can resume, not old PCs.
+        let mut markers = 0;
+        let mut pc = 0;
+        while pc < jc.code.len() {
+            let op = crate::jitcode_runtime::decode_op_at(&jc.code, pc)
+                .expect("normalization helper instruction");
+            if op.opname == "live" {
+                markers += 1;
+                assert!(jc.can_decode_live_vars(pc, live), "{name}@{pc}");
+                assert!(
+                    !super::inline_call::helper_resume_reaches_blocker(index, pc, None),
+                    "{name}@{pc} must resume in its own numbered section"
+                );
+            }
+            pc = op.next_pc;
+        }
+        assert!(markers > 0, "{name} must have resumable sections");
+    }
+}
+
+/// `execute_frame`'s finally belongs to one frame. The reconstructed loop
+/// callee has already closed its scope before the exception guard; the
+/// carrier drain must leave the surviving caller's scope open.
+#[test]
+fn carrier_leave_does_not_close_an_already_returned_callees_parent() {
+    let raw_code = pyre_interpreter::compile_exec("None").expect("test code");
+    let mut parent_frame = pyre_interpreter::PyFrame::new(raw_code.clone()).expect("parent frame");
+    let mut callee_frame = pyre_interpreter::PyFrame::new(raw_code).expect("callee frame");
+    let parent_ptr = &mut *parent_frame as *mut pyre_interpreter::PyFrame;
+    let callee_ptr = &mut *callee_frame as *mut pyre_interpreter::PyFrame;
+    let ec = pyre_interpreter::alloc_execution_context();
+    unsafe { (*ec.as_mut_ptr()).set_topframeref(parent_ptr) };
+    let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Ref, Type::Ref]);
+    let parent = OpRef::input_arg_ref(0);
+    let callee = OpRef::input_arg_ref(1);
+    let ec_box = OpRef::input_arg_ref(2);
+    for (op, ptr) in [
+        (parent, parent_ptr as usize),
+        (callee, callee_ptr as usize),
+        (ec_box, ec.as_ptr() as usize),
+    ] {
+        ctx.set_opref_concrete(op, majit_ir::Value::Ref(majit_ir::GcRef(ptr)));
+    }
+    ctx.track_recorded_virtual_ref(parent, OpRef::const_ptr(majit_ir::GcRef::NULL));
+    let mut sym = crate::state::PyreSym::new_uninit(parent);
+    sym.concrete_execution_context = ec.as_ptr();
+    sym.set_test_execution_context(ec_box);
+    let before = ctx.virtualref_boxes_len();
+    super::bridge_subwalk::carrier_ec_leave_frame(&mut ctx, &sym, false, Some(callee));
+    assert_eq!(ctx.virtualref_boxes_len(), before);
+    assert_eq!(
+        ctx.innermost_virtualref_virtual().map(|(frame, _)| frame),
+        Some(parent)
+    );
+    assert_eq!(ec.topframeref(), parent_ptr);
 }
 
 /// Parked generator-resume caller lives on the session (`pending_portal_level`

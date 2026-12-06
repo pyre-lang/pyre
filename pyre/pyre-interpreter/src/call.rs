@@ -1582,6 +1582,21 @@ fn call_builtin_code_many_from_roots(root_base: usize, nargs: usize) -> PyResult
     builtin_code_call_positional(rooted[0], &rooted[1..])
 }
 
+/// One-word residual-call ABI for [`call_builtin_code_positional`].
+///
+/// A residual call carries `args` as one length-prefixed object array word
+/// (the `publish_roots_jit_abi` shape). The items are copied before
+/// `call_builtin_code_positional` pins them, and nothing between the copy and
+/// the pins can collect. An error is published and answered as null; the
+/// calldescr marks the call can-raise.
+pub extern "C" fn call_builtin_code_positional_jit_abi(
+    callable: PyObjectRef,
+    args: *const pyre_object::object_array::GcTypedArray,
+) -> i64 {
+    let items = pyre_object::gc_roots::gcarray_ref_items(args);
+    crate::jit_word_adapter::JitWordRet::into_reg(call_builtin_code_positional(callable, &items))
+}
+
 fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
     // `gateway.py BuiltinCode.funcrun` is translated with both its code
     // object and `Arguments.arguments_w` live across gateway dispatch.  A

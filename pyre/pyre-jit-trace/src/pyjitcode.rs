@@ -59,6 +59,11 @@ use std::ops::{Deref, DerefMut};
 /// translation maps live here instead of polluting either upstream's
 /// canonical `JitCode` or pyre's eventual single-store replacement.
 pub struct PyJitCodeMetadata {
+    /// Inline calls emitted between Python opcodes. Their jitcode-PC stack
+    /// maps describe the paused caller directly (`pyjitpl.py capture_resumedata`),
+    /// rather than the operands of a Python CALL. The optional slot is the
+    /// Python value-stack position receiving the result.
+    pub inline_call_continuations: Vec<(usize, Option<u16>)>,
     /// Codewrite-time forward Python-PC twin for resume data.  The exact
     /// block-head and predecessor-op-start tiers mirror
     /// `containing_py_pc_for_jitcode_pc` and already include the forward trivia
@@ -390,6 +395,24 @@ pub(crate) struct BlackholeResumeFacts {
     pub(crate) may_stop: bool,
 }
 
+/// Whole-body facts for blackhole execution. Mutually recursive bodies
+/// share their component's union (`graphanalyze.py DependencyTracker`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HelperResumeBodySummary {
+    pub(crate) blocked: bool,
+    pub(crate) may_execute_effect: bool,
+}
+
+/// One of the existing descent-entry shapes: no length fact, or a known
+/// r0 argument-array length. Recursive analysis state stays on its owner.
+#[derive(Default)]
+pub(crate) struct DescentSummaryMemo {
+    pub(crate) summary:
+        std::cell::OnceCell<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>,
+    pub(crate) component_index: std::cell::Cell<Option<usize>>,
+    pub(crate) partial: std::cell::Cell<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>,
+}
+
 /// Per-pc slots for [`BlackholeResumeFacts`]. Index 0 is
 /// `in_flight_callee_may_raise = false`; index 1 is true.
 struct BlackholeResumePcScan {
@@ -571,6 +594,11 @@ pub struct PyJitCodePayload {
     /// op start; a jit pc that is not an op boundary bypasses the table.
     /// Dropped with the body by `replace_with`.
     pub(crate) op_marker_facts: std::sync::OnceLock<Box<[OpMarkerFacts]>>,
+    pub(crate) descent_summaries: std::cell::OnceCell<Box<[DescentSummaryMemo]>>,
+    pub(crate) helper_resume_body_summary: std::cell::OnceCell<HelperResumeBodySummary>,
+    /// Tarjan index while this body is on the current analysis stack.
+    /// Cleared when its component is published or the analysis unwinds.
+    pub(crate) helper_resume_component_index: std::cell::Cell<Option<usize>>,
     /// Lazily-built per-pc answers of [`Self::blackhole_resume_facts`],
     /// dropped with the body by `replace_with`.
     pub(crate) blackhole_resume_scans: std::cell::OnceCell<Box<[BlackholeResumePcScan]>>,
@@ -647,6 +675,22 @@ impl OpMarkerFacts {
 }
 
 impl PyJitCodePayload {
+    pub(crate) fn descent_summary_memo(
+        &self,
+        entry_len: Option<usize>,
+    ) -> Option<&DescentSummaryMemo> {
+        let count = majit_jitcode::codewriter::jitcode::DESCENT_ENTRY_LEN_SLOTS;
+        let slot = match entry_len {
+            Some(len) if len < count => len + 1,
+            Some(_) => return None,
+            None => 0,
+        };
+        Some(
+            &self
+                .descent_summaries
+                .get_or_init(|| (0..=count).map(|_| DescentSummaryMemo::default()).collect())[slot],
+        )
+    }
     /// [`LoopScanIndex`] of this body, decoded on first use.
     pub(crate) fn loop_scan(&self) -> &LoopScanIndex {
         self.loop_scan
@@ -945,6 +989,9 @@ impl PyJitCode {
             loop_scan: std::cell::OnceCell::new(),
             decoded_ops: std::sync::OnceLock::new(),
             op_marker_facts: std::sync::OnceLock::new(),
+            descent_summaries: std::cell::OnceCell::new(),
+            helper_resume_body_summary: std::cell::OnceCell::new(),
+            helper_resume_component_index: std::cell::Cell::new(None),
             blackhole_resume_scans: std::cell::OnceCell::new(),
             loop_body_abort_permanent: std::cell::OnceCell::new(),
             loop_body_referenced_roots: std::cell::OnceCell::new(),
@@ -1001,6 +1048,9 @@ impl PyJitCode {
             loop_scan,
             decoded_ops,
             op_marker_facts,
+            descent_summaries,
+            helper_resume_body_summary,
+            helper_resume_component_index,
             blackhole_resume_scans,
             loop_body_abort_permanent,
             loop_body_referenced_roots,
@@ -1028,6 +1078,9 @@ impl PyJitCode {
             current.loop_scan = loop_scan;
             current.decoded_ops = decoded_ops;
             current.op_marker_facts = op_marker_facts;
+            current.descent_summaries = descent_summaries;
+            current.helper_resume_body_summary = helper_resume_body_summary;
+            current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;
             current.loop_body_abort_permanent = loop_body_abort_permanent;
             current.loop_body_referenced_roots = loop_body_referenced_roots;
@@ -1728,6 +1781,12 @@ impl PyJitCodeMetadata {
             .collect()
     }
 
+    pub fn inline_call_continuation(&self, jit_pc: usize) -> Option<Option<u16>> {
+        self.inline_call_continuations
+            .binary_search_by_key(&jit_pc, |&(pc, _)| pc)
+            .ok()
+            .map(|i| self.inline_call_continuations[i].1)
+    }
     /// The identity/empty metadata: all `*_by_jit_pc` translation tables empty,
     /// `portal_frame_reg`/`portal_ec_reg` at the `u16::MAX` sentinel (a real `0`
     /// would alias locals-bank color 0), every scalar zero/false.  Shared by
@@ -1769,6 +1828,7 @@ impl PyJitCodeMetadata {
             depth_after_residual_pred_by_jit_pc: Vec::new(),
             after_residual_fallthrough_py_pc_marker_by_jit_pc: Vec::new(),
             after_residual_fallthrough_py_pc_pred_by_jit_pc: Vec::new(),
+            inline_call_continuations: Vec::new(),
             // Encoder/decoder readers in `get_list_of_active_boxes`,
             // `regalloc::external/input_indices`, and
             // `setup_bridge_sym::portal_red_regs_at` sentinel-skip both values

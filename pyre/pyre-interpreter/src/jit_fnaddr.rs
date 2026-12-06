@@ -2904,6 +2904,161 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::objspace::descroperation::floordiv",
         crate::opcode_ops::jit_descroperation_floordiv,
     );
+    // `binary_value_from_tag_inner` tags 2-12 call these graphs, not the
+    // `*_impl` bodies. `PyResult` is sret (`call.py getfunctionptr`);
+    // bind each to the one-word C-ABI wrapper `add` / `sub` already use.
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::mul",
+        "pyre_interpreter::mul",
+        crate::opcode_ops::jit_descroperation_mul,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::mod_",
+        "pyre_interpreter::mod_",
+        crate::opcode_ops::jit_descroperation_mod,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::truediv",
+        "pyre_interpreter::truediv",
+        crate::opcode_ops::jit_descroperation_truediv,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::lshift",
+        "pyre_interpreter::lshift",
+        crate::opcode_ops::jit_descroperation_lshift,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::rshift",
+        "pyre_interpreter::rshift",
+        crate::opcode_ops::jit_descroperation_rshift,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::and_",
+        "pyre_interpreter::and_",
+        crate::opcode_ops::jit_descroperation_and,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::or_",
+        "pyre_interpreter::or_",
+        crate::opcode_ops::jit_descroperation_or,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::xor",
+        "pyre_interpreter::xor",
+        crate::opcode_ops::jit_descroperation_xor,
+    );
+    // Remaining-body of `binary_value` / `try_inplace_special` after a
+    // `CALL_MAY_FORCE` (`pyjitpl.py` `capture_resumedata`; blackhole
+    // `bhimpl_inline_call_*`). Native `&str` / `&[T]` / `PyResult` sret
+    // cannot be `getfunctionptr`; bind each graph to its one-word C-ABI
+    // wrapper. The wrapper's own `jit_*` path is not registered: two leaf
+    // names on one address make `patch_constants_i_fnaddrs` ambiguous.
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::iadd_impl",
+        crate::opcode_ops::jit_descroperation_iadd_impl,
+    );
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::isub_impl",
+        crate::opcode_ops::jit_descroperation_isub_impl,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::pow",
+        "pyre_interpreter::pow",
+        crate::opcode_ops::jit_descroperation_pow,
+    );
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::inplace_pow",
+        crate::opcode_ops::jit_descroperation_inplace_pow,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::mul_impl",
+        crate::opcode_ops::jit_descroperation_mul_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::floordiv_impl",
+        crate::opcode_ops::jit_descroperation_floordiv_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::mod_impl",
+        crate::opcode_ops::jit_descroperation_mod_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::truediv_impl",
+        crate::opcode_ops::jit_descroperation_truediv_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::lshift_impl",
+        crate::opcode_ops::jit_descroperation_lshift_impl,
+    );
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::setattr_str",
+        "pyre_interpreter::setattr_str",
+        crate::opcode_ops::jit_baseobjspace_setattr_str,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::rshift_impl",
+        crate::opcode_ops::jit_descroperation_rshift_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::and_impl",
+        crate::opcode_ops::jit_descroperation_and_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::or_impl",
+        crate::opcode_ops::jit_descroperation_or_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::xor_impl",
+        crate::opcode_ops::jit_descroperation_xor_impl,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::matmul_impl",
+        crate::opcode_ops::jit_descroperation_matmul_impl,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::opcode_ops::operator_symbol",
+        crate::opcode_ops::jit_operator_symbol,
+    );
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::try_call_special",
+        crate::opcode_ops::jit_try_call_special,
+    );
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::lookup_type_special",
+        crate::opcode_ops::jit_lookup_type_special,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::getitem",
+        "pyre_interpreter::getitem",
+        crate::opcode_ops::jit_descroperation_getitem,
+    );
     cp1!(
         &mut entries,
         "pyre_interpreter::baseobjspace::not_",
@@ -3138,6 +3293,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     // `get_current_exception` precedent);
     // `w_type_set_uses_object_setattr` rides a C-ABI bridge that
     // normalises its `bool` argument.
+    // `shadowstack.py push_roots` opens the bracket whose remaining
+    // operations are published below. `RootScope` carries its saved top in
+    // one word, so blackhole `bhimpl_residual_call_i` can resume a helper
+    // through this call just as through the matching close operation.
+    pa0!(
+        &mut entries,
+        "pyre_object::gc_roots::push_roots",
+        "pyre_object::push_roots",
+        pyre_object::gc_roots::push_roots,
+    );
     pa0!(
         &mut entries,
         "pyre_object::gc_roots::shadow_stack_len",
@@ -3238,6 +3403,18 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::interp_exceptions::lookup_exc_class_for_kind",
         "pyre_object::lookup_exc_class_for_kind",
         crate::opcode_ops::bh_lookup_exc_class_for_kind,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_object::interp_exceptions::w_exception_new_empty",
+        "pyre_object::w_exception_new_empty",
+        crate::opcode_ops::bh_exception_new_empty,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_object::interp_exceptions::w_exception_args_new",
+        "pyre_object::w_exception_args_new",
+        crate::opcode_ops::bh_exception_args_new,
     );
     // `exc_kind_discriminant` reads the caught exception object's `kind`
     // discriminant; its residual call rides a C-ABI bridge that returns the
@@ -3900,6 +4077,15 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::lazyimport::eval_lazy_import_name",
         "pyre_interpreter::eval_lazy_import_name",
         crate::lazyimport::eval_lazy_import_name_jit_abi,
+    );
+    // The codewriter leaves `call_builtin_code_positional` residual. Its
+    // `&[PyObjectRef]` reaches the call as one array word, so the address
+    // published for that graph is the one-word ABI.
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::call::call_builtin_code_positional",
+        "pyre_interpreter::call_builtin_code_positional",
+        crate::call::call_builtin_code_positional_jit_abi,
     );
     cpa2!(
         &mut entries,
@@ -5797,6 +5983,14 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::PyError::key_error_with_key",
         crate::error::key_error_with_key_jit_abi,
     );
+    // `pyopcode.py handle_operation_error`: handler landings look through the
+    // OperationError cell before pushing its application-level exception.
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::error::exc_cell_w_value",
+        "pyre_interpreter::exc_cell_w_value",
+        crate::error::exc_cell_w_value_jit_abi,
+    );
     // The same materialisation with the `type_error` constructor folded in, so
     // the raise site carries neither body. The typed local spells the
     // trampoline's signature at the call site; `cpa1` checks the same thing
@@ -6792,14 +6986,23 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     // `String` argument is a three-word aggregate with no one-word
     // residual-call ABI.
 
-    // `PyError::to_exc_object` — residual exception materialization emitted by
-    // the two-phase rtyper for `PyError.to_exc_object()` call sites.  This uses
-    // the same impl-method CallPath shape as `type_error`, resolving to
-    // `["PyError", "to_exc_object"]` after the crate segment is stripped.
-    p1!(
+    // `blackhole.py bhimpl_inline_call_r`: the translated receiver is the
+    // carrier word. The native Rust method takes a reference to its handle,
+    // so publish the carrier-ABI entry under both method spellings.
+    cpa1!(
         &mut entries,
+        "pyre_interpreter::error::PyError::to_exc_object",
         "pyre_interpreter::PyError::to_exc_object",
-        crate::PyError::to_exc_object,
+        crate::error::to_exc_object_method_jit_abi,
+    );
+    // `OperationError.normalize_exception` returns a W or raises. Its
+    // JitCode carries no Rust Result aggregate across
+    // `blackhole.py bhimpl_inline_call_r`.
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::error::PyError::normalize_exception",
+        "pyre_interpreter::PyError::normalize_exception",
+        crate::error::normalize_exception_method_jit_abi,
     );
 
     // RPython convention (cross-reference `support.py:255-271` for
@@ -9606,6 +9809,150 @@ mod tests {
                 crate::opcode_ops::jit_descroperation_floordiv as *const () as usize as i64,
             ),
             (
+                "pyre_interpreter::objspace::descroperation::mul",
+                crate::opcode_ops::jit_descroperation_mul as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::mul",
+                crate::opcode_ops::jit_descroperation_mul as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::mod_",
+                crate::opcode_ops::jit_descroperation_mod as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::mod_",
+                crate::opcode_ops::jit_descroperation_mod as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::truediv",
+                crate::opcode_ops::jit_descroperation_truediv as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::truediv",
+                crate::opcode_ops::jit_descroperation_truediv as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::lshift",
+                crate::opcode_ops::jit_descroperation_lshift as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::lshift",
+                crate::opcode_ops::jit_descroperation_lshift as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::rshift",
+                crate::opcode_ops::jit_descroperation_rshift as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::rshift",
+                crate::opcode_ops::jit_descroperation_rshift as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::and_",
+                crate::opcode_ops::jit_descroperation_and as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::and_",
+                crate::opcode_ops::jit_descroperation_and as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::or_",
+                crate::opcode_ops::jit_descroperation_or as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::or_",
+                crate::opcode_ops::jit_descroperation_or as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::xor",
+                crate::opcode_ops::jit_descroperation_xor as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::xor",
+                crate::opcode_ops::jit_descroperation_xor as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::iadd_impl",
+                crate::opcode_ops::jit_descroperation_iadd_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::isub_impl",
+                crate::opcode_ops::jit_descroperation_isub_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::pow",
+                crate::opcode_ops::jit_descroperation_pow as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::pow",
+                crate::opcode_ops::jit_descroperation_pow as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::inplace_pow",
+                crate::opcode_ops::jit_descroperation_inplace_pow as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::mul_impl",
+                crate::opcode_ops::jit_descroperation_mul_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::floordiv_impl",
+                crate::opcode_ops::jit_descroperation_floordiv_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::mod_impl",
+                crate::opcode_ops::jit_descroperation_mod_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::truediv_impl",
+                crate::opcode_ops::jit_descroperation_truediv_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::lshift_impl",
+                crate::opcode_ops::jit_descroperation_lshift_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::rshift_impl",
+                crate::opcode_ops::jit_descroperation_rshift_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::and_impl",
+                crate::opcode_ops::jit_descroperation_and_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::or_impl",
+                crate::opcode_ops::jit_descroperation_or_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::xor_impl",
+                crate::opcode_ops::jit_descroperation_xor_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::matmul_impl",
+                crate::opcode_ops::jit_descroperation_matmul_impl as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::opcode_ops::operator_symbol",
+                crate::opcode_ops::jit_operator_symbol as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::try_call_special",
+                crate::opcode_ops::jit_try_call_special as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::objspace::descroperation::lookup_type_special",
+                crate::opcode_ops::jit_lookup_type_special as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::baseobjspace::getitem",
+                crate::opcode_ops::jit_descroperation_getitem as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::getitem",
+                crate::opcode_ops::jit_descroperation_getitem as *const () as usize as i64,
+            ),
+            (
                 "pyre_interpreter::baseobjspace::not_",
                 crate::opcode_ops::jit_baseobjspace_not_ as *const () as usize as i64,
             ),
@@ -9673,6 +10020,10 @@ mod tests {
             (
                 "pyre_interpreter::builtins::try_hash_value",
                 crate::opcode_ops::jit_builtins_try_hash_value as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::error::exc_cell_w_value",
+                crate::error::exc_cell_w_value_jit_abi as *const () as usize as i64,
             ),
         ] {
             assert_eq!(bindings.get(path), Some(&expected), "missing {path}");

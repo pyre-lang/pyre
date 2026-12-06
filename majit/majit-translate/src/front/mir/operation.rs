@@ -10204,7 +10204,8 @@ impl<'a> Lowering<'a> {
         // (`indexed_field_parts`) and named `{"Adt": ...}` both name
         // field `i`. A GC inline struct keeps the named-Adt path: an
         // index pair on a class is a `FieldRead`; treating it as
-        // `getsubstruct` would alias the field to the parent.
+        // `getsubstruct` would alias the field to the parent. An Opaque
+        // field is the exception (`inline_substruct_named_adt_offset`).
         let classdef_less =
             adt_node_class_root_identity(owner_node, self.llbc, self.tombstoned_leaves).is_none();
         if classdef_less {
@@ -10223,8 +10224,10 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// `{"Adt": ...}` field container. `None` when the payload is an index
-    /// pair or the field is not an inline struct address.
+    /// Named `{"Adt": ...}` field container, or Charon's `[null, i]` index
+    /// pair (`&(*p).f` of a GC class) when field `i` is Opaque. `None` when
+    /// the payload names an enum variant or the field is not an inline
+    /// aggregate address (`rewrite_op_getsubstruct` / `lltype.OpaqueType`).
     pub(in crate::front::mir) fn inline_substruct_named_adt_offset(
         &self,
         place: &Place,
@@ -10234,16 +10237,31 @@ impl<'a> Lowering<'a> {
         let [container, field_idx] = payload.as_slice() else {
             return None;
         };
-        let adt = container.as_object()?.get("Adt")?.as_array()?;
-        if adt.get(1).is_some_and(|variant| !variant.is_null()) {
-            return None;
-        }
-        let head = adt.first()?;
-        let owner_id = match head.as_u64() {
-            Some(id) => id,
-            None => type_decl_ref_adt_id(head.as_object()?)?,
+        let owner = if container.is_null() {
+            // An index pair on a class keeps the `FieldRead` alias for a
+            // harvested inline struct. An Opaque field has no harvested
+            // fields to alias and is not a word, so its borrow can only be
+            // the address.
+            if !self.field_type_decl_is_opaque(&place.ty) {
+                return None;
+            }
+            let PlaceKind::Projection(inner, _) = &place.kind else {
+                return None;
+            };
+            let owner_node = strip_ty_wrappers(tyref_node(&inner.ty, self.llbc)?, self.llbc)?;
+            self.llbc.type_by_id(adt_node_def_id(owner_node)?)?
+        } else {
+            let adt = container.as_object()?.get("Adt")?.as_array()?;
+            if adt.get(1).is_some_and(|variant| !variant.is_null()) {
+                return None;
+            }
+            let head = adt.first()?;
+            let owner_id = match head.as_u64() {
+                Some(id) => id,
+                None => type_decl_ref_adt_id(head.as_object()?)?,
+            };
+            self.llbc.type_by_id(owner_id)?
         };
-        let owner = self.llbc.type_by_id(owner_id)?;
         if !matches!(owner.kind, TypeDeclKind::Struct(_)) {
             return None;
         }
@@ -10251,14 +10269,63 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let target = std::env::var("TARGET").unwrap_or_default();
-        let offset = owner
-            .layout_for_target(self.llbc, &target)?
-            .struct_field_offset(field_idx.as_u64()? as usize)?;
+        let layout = owner.layout_for_target(self.llbc, &target)?;
+        let field_idx = field_idx.as_u64()? as usize;
+        let offset = layout.struct_field_offset(field_idx)?;
+        // An Opaque declaration does not say whether the field is an
+        // aggregate or one scalar word: a dependency's fieldless enum
+        // reaches another crate as Opaque too. Its size does: a field wider
+        // than a word is not a word the owner holds. The declaration's own
+        // layout gives that size; without one, the owner's field span is the
+        // bound (it includes the padding up to the next field).
+        if let Some(decl) = self.opaque_field_type_decl(&place.ty) {
+            let size = match decl
+                .layout_for_target(self.llbc, &target)
+                .and_then(|own| own.size)
+            {
+                Some(size) => size,
+                None => layout
+                    .variant_layouts
+                    .first()?
+                    .field_offsets
+                    .iter()
+                    .copied()
+                    .filter(|&other| other > offset)
+                    .min()
+                    .or(layout.size)?
+                    .saturating_sub(offset),
+            };
+            if size <= crate::layout::target_word_size() as u64 {
+                return None;
+            }
+        }
         Some(offset)
     }
 
-    /// The borrowed field is a by-value struct, so its address is an
+    /// The field's type declaration, when it is `TypeDeclKind::Opaque`.
+    fn opaque_field_type_decl(&self, field_ty: &TyRef) -> Option<&TypeDecl> {
+        let node = tyref_node(field_ty, self.llbc)?;
+        adt_node_def_id(node)
+            .or_else(|| strip_ty_wrappers(node, self.llbc).and_then(adt_node_def_id))
+            .and_then(|id| self.llbc.type_by_id(id))
+            .filter(|decl| matches!(decl.kind, TypeDeclKind::Opaque))
+    }
+
+    /// The field's type declaration is `TypeDeclKind::Opaque`.
+    fn field_type_decl_is_opaque(&self, field_ty: &TyRef) -> bool {
+        self.opaque_field_type_decl(field_ty).is_some()
+    }
+
+    /// The borrowed field is a by-value aggregate, so its address is an
     /// interior pointer rather than a word the container holds.
+    ///
+    /// A non-empty `TypeDeclKind::Struct` is that aggregate. An Opaque
+    /// declaration can be one too: Charon dropped the field list of an
+    /// external type, but the value still occupies memory, so `&p.f` is
+    /// `rewrite_op_getsubstruct` rather than a `getfield` of
+    /// `lltype.OpaqueType`. [`Self::inline_substruct_named_adt_offset`]
+    /// admits an Opaque field only when the owner's layout gives it more
+    /// than a word.
     pub(in crate::front::mir) fn inline_substruct_field_is_address(
         &self,
         field_ty: &TyRef,
@@ -10271,10 +10338,12 @@ impl<'a> Lowering<'a> {
         let Some(field_decl) = decl_id.and_then(|id| self.llbc.type_by_id(id)) else {
             return false;
         };
-        let TypeDeclKind::Struct(fields) = &field_decl.kind else {
-            return false;
-        };
-        if fields.is_empty() || field_decl.is_repr_transparent() {
+        match &field_decl.kind {
+            TypeDeclKind::Struct(fields) if !fields.is_empty() => {}
+            TypeDeclKind::Opaque => {}
+            _ => return false,
+        }
+        if field_decl.is_repr_transparent() {
             return false;
         }
         // A linked transparent scalar (`CodeFlags`) is the inner word.
@@ -10294,6 +10363,14 @@ impl<'a> Lowering<'a> {
             return false;
         }
         let field_path = field_decl.item_meta.name_path_str();
+        // A str-family field is one `Ptr(STR)` word (`rstr.py`
+        // `StringRepr`; `Bookkeeper.project_struct_field_type`), even
+        // when Charon dropped the dependency's field list (`Wtf8Buf`).
+        // Its borrow is a getfield of that word, not
+        // `rewrite_op_getsubstruct` of a multi-word Rust struct.
+        if is_str_family_class_root(&field_path) {
+            return false;
+        }
         !["core::", "alloc::", "std::"]
             .iter()
             .any(|prefix| field_path.starts_with(prefix))
