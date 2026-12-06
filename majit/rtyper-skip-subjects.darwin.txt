@@ -383,6 +383,7 @@ two-phase-annotate-skipped	pyre_interpreter::display::unicode_err_int_slot
 two-phase-annotate-skipped	pyre_interpreter::display::unicode_err_str_slot
 two-phase-annotate-skipped	pyre_interpreter::display::unicode_translate_error_str
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::_exception_getclass_from_call
+two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::copy_application_traceback_to_w
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::message_text
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::message_wtf8
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::new
