@@ -579,7 +579,9 @@ impl FunDecl {
                 let assign = serde_json::json!({
                     "Assign": [dest, {"BinaryOp": [op, arg0, arg1]}]
                 });
-                blocks[i].statements.push(statement_from_kind(assign, span));
+                blocks[i]
+                    .statements
+                    .push(Statement::from_kind(assign, span));
                 let target_idx = target as usize;
                 let new_term = if target_idx < blocks.len()
                     && blocks[target_idx].statements.is_empty()
@@ -3063,7 +3065,7 @@ pub fn splice_call_site(
         for st in &bb.statements {
             let mut kind = st.kind_value().clone();
             remap_local_indices(&mut kind, &remap);
-            statements.push(statement_from_kind(kind, st.span.clone()));
+            statements.push(Statement::from_kind(kind, st.span.clone()));
         }
         let mut term_kind = bb.terminator.kind_value().clone();
         remap_local_indices(&mut term_kind, &remap);
@@ -3080,7 +3082,7 @@ pub fn splice_call_site(
                 .span
                 .clone()
                 .unwrap_or_else(|| call_span.clone());
-            statements.push(statement_from_kind(assign, span));
+            statements.push(Statement::from_kind(assign, span));
             term_kind = serde_json::json!({"Goto": {"target": target}});
         } else if term_kind.as_str() == Some("UnwindResume") {
             if let Some(uw) = on_unwind {
@@ -3109,7 +3111,7 @@ pub fn splice_call_site(
                     {"Use": [arg, "No"]}
                 ]
             });
-            statement_from_kind(assign, call_span.clone())
+            Statement::from_kind(assign, call_span.clone())
         })
         .collect();
     {
@@ -3808,7 +3810,7 @@ fn materialize(init: &PromotedInit, use_ty: Value, ctx: &mut SpliceCtx<'_>) -> u
         let mut kind = kind.clone();
         remap_local_indices(&mut kind, &remap);
         ctx.inserts
-            .push(statement_from_kind(kind, ctx.span.clone()));
+            .push(Statement::from_kind(kind, ctx.span.clone()));
     }
     let mut rv = init.ret_rvalue.clone();
     remap_local_indices(&mut rv, &remap);
@@ -3819,17 +3821,8 @@ fn materialize(init: &PromotedInit, use_ty: Value, ctx: &mut SpliceCtx<'_>) -> u
         ]
     });
     ctx.inserts
-        .push(statement_from_kind(assign, ctx.span.clone()));
+        .push(Statement::from_kind(assign, ctx.span.clone()));
     t
-}
-
-fn statement_from_kind(kind: Value, span: SpanRef) -> Statement {
-    Statement {
-        kind: serde_json::value::to_raw_value(&kind).expect("a JSON value serializes"),
-        span,
-        stmt_cache: OnceLock::new(),
-        value_cache: OnceLock::from(Box::new(kind)),
-    }
 }
 
 /// Remap `{"Local": n}` place kinds and `StorageLive` / `StorageDead`
@@ -4080,6 +4073,16 @@ impl Clone for Statement {
 }
 
 impl Statement {
+    /// A statement whose raw kind is `kind`, with the parsed tree cached.
+    pub fn from_kind(kind: Value, span: SpanRef) -> Statement {
+        Statement {
+            kind: serde_json::value::to_raw_value(&kind).expect("a JSON value serializes"),
+            span,
+            stmt_cache: OnceLock::new(),
+            value_cache: OnceLock::from(Box::new(kind)),
+        }
+    }
+
     /// The statement kind as an untyped JSON tree, parsed on first query.
     pub fn kind_value(&self) -> &Value {
         self.value_cache.get_or_init(|| {

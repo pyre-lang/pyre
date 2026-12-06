@@ -54,9 +54,9 @@ use std::time::Instant;
 
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
-    CallFunc, FunDecl, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue, SpanRef,
-    Statement, StmtKind, SwitchTargets, TermKind, TyRef, Unstructured, UnwindKind,
-    operand_json_place, splice_call_site,
+    CallFunc, FunDecl, Local, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue,
+    Statement, StmtKind, SwitchTargets, TermKind, TyRef, Unstructured, operand_json_place,
+    splice_call_site,
 };
 use serde_json::{Value, json};
 
@@ -4086,11 +4086,11 @@ fn leftover_published_slice(
 /// (`funccall_flat_from_args` `match nargs`) are live through the shared
 /// suffix, so the short arm needs a definition even though it never
 /// pinned that index. The arm that did pin overwrites the seed.
-fn slot_seed_rvalue(u: &Value, ty: &Value) -> Option<Value> {
-    let locals = u["locals"]["locals"].as_array()?;
-    let arg_count = u["locals"]["arg_count"].as_u64()? as usize;
+fn slot_seed_rvalue(body: &Unstructured, ty: &Value) -> Option<Value> {
+    let arg_count = body.locals.arg_count as usize;
     (1..=arg_count).find_map(|i| {
-        (locals.get(i)?.get("ty") == Some(ty))
+        let local = body.locals.locals.get(i)?;
+        (ty_ref_json(&local.ty) == *ty)
             .then(|| json!({ "Use": [{ "Read": local_place_json(i, ty) }, "Yes"] }))
     })
 }
@@ -4718,8 +4718,7 @@ pub(super) fn erase_shadow_stack(
         Some(plan) => plan,
         None => return Ok(None),
     };
-    let mut u = unstructured_json_from_body(body);
-    let span = u["span"].clone();
+    let mut out = body.clone();
     // Slot locals. Seed them in bb0 so a merge whose predecessors pinned
     // different counts still has every extra slot assigned on the short
     // arms: those locals are live through the shared suffix. A later
@@ -4736,28 +4735,27 @@ pub(super) fn erase_shadow_stack(
             })
             .collect();
         let tys = tys?;
-        let seeds: Vec<Option<Value>> = tys.iter().map(|ty| slot_seed_rvalue(&u, ty)).collect();
-        let locals = u["locals"]["locals"].as_array_mut().ok_or("body-json")?;
-        let base = locals.len();
+        let seeds: Vec<Option<Value>> = tys.iter().map(|ty| slot_seed_rvalue(body, ty)).collect();
+        let base = out.locals.locals.len();
         for (k, ty) in tys.iter().enumerate() {
-            locals.push(json!({
-                "index": base + k,
-                "name": null,
-                "span": span,
-                "ty": ty,
-            }));
+            out.locals.locals.push(Local {
+                index: (base + k) as u64,
+                name: None,
+                span: body.span.clone(),
+                ty: serde_json::from_value::<TyRef>(ty.clone())
+                    .map_err(|_| "rewritten-body-unparsable")?,
+            });
         }
         Some((base, tys, seeds))
     } else {
         None
     };
-    let blocks = u["body"].as_array_mut().ok_or("body-json")?;
-    for (bb, block) in blocks.iter_mut().enumerate() {
+    for (bb, block) in out.body_mut().iter_mut().enumerate() {
         // An unreachable block may still name a guard or an index whose
         // definition is gone; nothing runs it.
         if plan.unreachable.contains(&bb) {
-            block["statements"] = Value::Array(Vec::new());
-            block["terminator"]["kind"] = json!({ "Abort": "UnwindTerminate" });
+            block.statements.clear();
+            block.set_terminator_kind(json!({ "Abort": "UnwindTerminate" }));
             continue;
         }
         let removed = plan.removed.get(&bb);
@@ -4770,15 +4768,19 @@ pub(super) fn erase_shadow_stack(
         if removed.is_none() && term.is_none() && !has_inserts && !seed_here {
             continue;
         }
-        let stmt_span = block["terminator"]["span"].clone();
-        let make_stmt = |kind: Value| {
-            json!({
-                "span": stmt_span,
-                "kind": kind,
-                "comments_before": [],
-            })
+        let creating = seed_here
+            || term.is_some()
+            || plan
+                .inserted_after
+                .iter()
+                .any(|((b, _), extra)| *b == bb && !extra.is_empty());
+        let span = match block.terminator.span.clone() {
+            Some(span) => span,
+            None if creating => return Err("rewritten-body-unparsable"),
+            None => body.span.clone(),
         };
-        let old = block["statements"].as_array().cloned().unwrap_or_default();
+        let make_stmt = |kind: Value| Statement::from_kind(kind, span.clone());
+        let old = std::mem::take(&mut block.statements);
         let mut new = Vec::with_capacity(old.len() + plan.slot_count);
         if seed_here && let Some((base, tys, seeds)) = &slot_seed {
             for (k, (ty, rv)) in tys.iter().zip(seeds.iter()).enumerate() {
@@ -4800,84 +4802,15 @@ pub(super) fn erase_shadow_stack(
         }
         if let Some(term) = term {
             new.extend(term.stmts.iter().cloned().map(make_stmt));
-            block["terminator"]["kind"] = json!({ "Goto": { "target": term.target } });
+            block.set_terminator_kind(json!({ "Goto": { "target": term.target } }));
         }
-        block["statements"] = Value::Array(new);
+        block.statements = new;
     }
-    serde_json::from_value::<Unstructured>(u)
-        .map(Some)
-        .map_err(|_| "rewritten-body-unparsable")
-}
-
-fn span_ref_json(span: &SpanRef) -> Value {
-    match span {
-        SpanRef::Inline(data) => json!({
-            "data": {
-                "file_id": data.file_id,
-                "beg": { "line": data.beg.line, "col": data.beg.col },
-                "end": { "line": data.end.line, "col": data.end.col },
-            }
-        }),
-        SpanRef::Deduplicated(id) => json!({ "Deduplicated": id }),
-    }
+    Ok(Some(out))
 }
 
 fn ty_ref_json(ty: &TyRef) -> Value {
     super::tyref_as_json(ty)
-}
-
-/// JSON for `body` as the rewrite sees it: same blocks, same statement
-/// indices, same terminator targets as the typed CFG.
-fn unstructured_json_from_body(body: &Unstructured) -> Value {
-    let locals: Vec<Value> = body
-        .locals
-        .locals
-        .iter()
-        .map(|loc| {
-            json!({
-                "index": loc.index,
-                "name": loc.name,
-                "span": span_ref_json(&loc.span),
-                "ty": ty_ref_json(&loc.ty),
-            })
-        })
-        .collect();
-    let blocks: Vec<Value> = body
-        .body()
-        .iter()
-        .map(|bb| {
-            let statements: Vec<Value> = bb
-                .statements
-                .iter()
-                .map(|st| {
-                    json!({
-                        "span": span_ref_json(&st.span),
-                        "kind": st.kind_value().clone(),
-                    })
-                })
-                .collect();
-            json!({
-                "statements": statements,
-                "terminator": {
-                    "span": bb.terminator.span.as_ref().map(span_ref_json),
-                    "kind": bb.terminator.kind_value().clone(),
-                },
-                "kind": match bb.kind {
-                    UnwindKind::Regular => "Regular",
-                    UnwindKind::Cleanup => "Cleanup",
-                    UnwindKind::Terminate => "Terminate",
-                },
-            })
-        })
-        .collect();
-    json!({
-        "span": span_ref_json(&body.span),
-        "locals": {
-            "arg_count": body.locals.arg_count,
-            "locals": locals,
-        },
-        "body": blocks,
-    })
 }
 
 /// Whether `body` contains a root-bracket opener (`Leaf::Open` /
