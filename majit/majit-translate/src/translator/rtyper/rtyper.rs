@@ -44,8 +44,8 @@ use crate::translator::rtyper::lltypesystem::lltype::{
 };
 use crate::translator::rtyper::lltypesystem::rgcref::GCRefRepr;
 use crate::translator::rtyper::rclass::{
-    CLASSTYPE, Flavor, InstanceRepr, InstanceReprKey, NONGCOBJECTPTR, OBJECTPTR, RootClassRepr,
-    getinstancerepr,
+    CLASSTYPE, ClassDefKey, Flavor, InstanceRepr, InstanceReprKey, NONGCOBJECTPTR, OBJECTPTR,
+    RecordRepr, RootClassRepr, getinstancerepr,
 };
 use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprKey, inputconst, inputconst_from_lltype, rtyper_makekey, rtyper_makerepr,
@@ -387,6 +387,10 @@ pub struct RPythonTyper {
     /// (rtyper.py). `None` classdef mirrors upstream Python's ability
     /// to use `None` as a dict key (option 3A from the porting plan).
     pub instance_reprs: RefCell<HashMap<InstanceReprKey, Arc<InstanceRepr>>>,
+    /// Per-ClassDef outcome of `rclass::getrecordrepr`: `Some` when the
+    /// ClassDef is represented by a `RecordRepr`, `None` when the record
+    /// gate declined it. Same ownership as `instance_reprs`.
+    pub record_reprs: RefCell<IndexMap<ClassDefKey, Option<Arc<RecordRepr>>>>,
     /// RPython `self.gcrefreprcache = {}` (`rtyper.py`) — used by
     /// `rgcref.GCRefRepr.make(r_base, cache)` when container reprs
     /// request `externalvsinternal(..., gcref=True)`.
@@ -520,6 +524,7 @@ impl RPythonTyper {
             annotator: Rc::downgrade(annotator),
             rootclass_repr: RefCell::new(None),
             instance_reprs: RefCell::new(HashMap::new()),
+            record_reprs: RefCell::new(IndexMap::new()),
             gcrefreprcache: RefCell::new(HashMap::new()),
             exceptiondata: RefCell::new(None),
             self_weak: RefCell::new(Weak::new()),
@@ -668,6 +673,11 @@ impl RPythonTyper {
         let mut result = HashMap::new();
         for repr in self.instance_reprs.borrow().values() {
             result.insert(repr.lowleveltype().clone(), repr.classdef());
+        }
+        // A ClassDef represented by `RecordRepr` has no entry in
+        // `instance_reprs`; its layout maps back to it the same way.
+        for repr in self.record_reprs.borrow().values().flatten() {
+            result.insert(repr.lowleveltype().clone(), Some(repr.classdef()));
         }
         result
     }

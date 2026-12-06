@@ -4527,17 +4527,24 @@ impl Struct {
         hints: Vec<(String, ConstValue)>,
     ) -> Self {
         let mut result = Self::_build(name, fields, GcKind::Gc, vec![], hints, true);
+        result.install_rtti();
+        result
+    }
+
+    /// `RttiStruct._install_extras(rtti=True)` (`lltype.py`): mints the
+    /// `RuntimeTypeInfo` opaque of this GcStruct and stores it in
+    /// `_runtime_type_info`.
+    pub fn install_rtti(&mut self) {
         let rtti_ptr = opaqueptr_with_attrs(
             RUNTIME_TYPE_INFO.clone(),
-            &result._name,
-            Some(LowLevelType::Struct(Box::new(result.clone()))),
+            &self._name,
+            Some(LowLevelType::Struct(Box::new(self.clone()))),
         )
-        .expect("opaqueptr(RuntimeTypeInfo, ...) must succeed for gc_rtti()");
+        .expect("opaqueptr(RuntimeTypeInfo, ...) must succeed for install_rtti()");
         let Ok(Some(_ptr_obj::Opaque(rtti_opaque))) = rtti_ptr._obj0_value() else {
             panic!("opaqueptr(RuntimeTypeInfo, ...) must yield an opaque container");
         };
-        result._runtime_type_info = Some(Box::new(rtti_opaque));
-        result
+        self._runtime_type_info = Some(Box::new(rtti_opaque));
     }
 
     /// Unified constructor mirroring RPython `Struct.__init__` /
