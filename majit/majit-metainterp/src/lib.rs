@@ -94,6 +94,7 @@ pub(crate) static CONST_PTR_TABLE_TEST_LOCK: parking_lot::Mutex<()> = parking_lo
 
 pub mod blackhole;
 pub mod box_trace;
+pub use box_trace::{ExceptionTraceResidual, register_exception_trace_residual};
 pub(crate) mod call_descr;
 pub(crate) mod compile;
 pub mod counter;

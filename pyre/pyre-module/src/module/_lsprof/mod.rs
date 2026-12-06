@@ -429,21 +429,21 @@ fn create_spec_for_object(w_type: PyObjectRef) -> PyObjectRef {
     pyre_object::w_str_new_managed(&format!("<'{class_name}' object>"))
 }
 
-fn prepare_spec(w_arg: PyObjectRef) -> (PyObjectRef, PyObjectRef, PyObjectRef) {
+fn prepare_spec(mut w_arg: PyObjectRef) -> (PyObjectRef, PyObjectRef, PyObjectRef) {
     if !w_arg.is_null() && unsafe { pyre_object::function::is_method(w_arg) } {
-        let w_func = unsafe { pyre_object::function::w_method_get_func(w_arg) };
+        let mut w_func = unsafe { pyre_object::function::w_method_get_func(w_arg) };
         let w_self = unsafe { pyre_object::function::w_method_get_self(w_arg) };
-        let w_type = pyre_interpreter::typedef::r#type(w_self)
+        let mut w_type = pyre_interpreter::typedef::r#type(w_self)
             .map_or(pyre_object::PY_NULL, |ty| ty.as_ptr());
-        let w_frame = create_spec_for_method(w_func, w_type);
+        let w_frame = pyre_object::with_roots!(w_arg, w_func, w_type => create_spec_for_method(w_func, w_type));
         (w_func, w_type, w_frame)
     } else if !w_arg.is_null() && unsafe { pyre_interpreter::function::is_function(w_arg) } {
-        let w_frame = create_spec_for_function(w_arg);
+        let w_frame = pyre_object::with_roots!(w_arg => create_spec_for_function(w_arg));
         (w_arg, pyre_object::PY_NULL, w_frame)
     } else {
-        let w_type =
+        let mut w_type =
             pyre_interpreter::typedef::r#type(w_arg).map_or(pyre_object::PY_NULL, |ty| ty.as_ptr());
-        let w_frame = create_spec_for_object(w_type);
+        let w_frame = pyre_object::with_roots!(w_arg, w_type => create_spec_for_object(w_type));
         (pyre_object::PY_NULL, w_type, w_frame)
     }
 }

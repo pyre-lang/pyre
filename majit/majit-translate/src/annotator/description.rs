@@ -4339,6 +4339,52 @@ mod tests {
         );
     }
 
+    /// A first `install_external_stub` of a `SomeList` publishes that
+    /// `ListDef` as `_signature_[1]` (`listdef.py` `same_as`). A second
+    /// install of the same key panics (`extregistry.py`
+    /// `AutoRegisteringType._register`).
+    #[test]
+    fn install_external_stub_keeps_published_list_signature_identity() {
+        use super::super::signature::enforce_signature_return;
+        use crate::flowspace::model::{ConstValue, Constant, GraphFunc, HostObject};
+
+        let mut host_func =
+            GraphFunc::new("stub", Constant::new(ConstValue::Dict(Default::default())));
+        host_func._jit_look_inside_ = Some(false);
+        let mut fd = FunctionDesc::new(
+            bk(),
+            Some(HostObject::new_user_function(host_func)),
+            "alloc_frame_locals_array_nursery",
+            int_sig(&["n"]),
+            None,
+            None,
+        );
+        let item = SomeValue::Integer(SomeInteger::default());
+        let first = SomeValue::List(SomeList::new(ListDef::new(
+            None,
+            item.clone(),
+            false,
+            false,
+        )));
+        let second = SomeValue::List(SomeList::new(ListDef::new(None, item, false, false)));
+        assert!(
+            !first.contains(&second),
+            "distinct ListDefs must not contain each other"
+        );
+        fd.install_external_stub(make_pygraph(int_sig(&["n"]), Some(Vec::new())), first);
+        let kept = fd
+            .residual_signature_result()
+            .expect("External s_result after the first install");
+        let annsig = fd.annsignature.as_ref().expect("published _signature_");
+        enforce_signature_return(
+            "alloc_frame_locals_array_nursery",
+            &bk(),
+            &annsig.result,
+            &kept,
+        )
+        .expect("published ListDef must contain the stub result");
+    }
+
     /// A minted per-key stub keeps the template's func id, defaults and
     /// `access_directly`.
     #[test]
