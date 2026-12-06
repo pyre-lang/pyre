@@ -1784,23 +1784,6 @@ fn is_slice_copy_from_slice_segments(segments: &[String]) -> bool {
         && segments[3] == "copy_from_slice"
 }
 
-/// Residual `core::convert::num::<Impl>::try_from` / `ptr_try_from_impls`.
-/// The write-lift may leave the call; leftover source lift then hits
-/// CallRegistry. Same integer conversion as `usize.try_from`
-/// (`rbuiltin.py` primitive From/TryFrom).
-fn is_core_convert_num_try_from_segments(segments: &[String]) -> bool {
-    let segs: Vec<&str> = segments
-        .iter()
-        .map(String::as_str)
-        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
-        .collect();
-    let n = segs.len();
-    n >= 2
-        && segs[n - 1] == "try_from"
-        && segs.iter().any(|s| *s == "convert")
-        && segs.iter().any(|s| *s == "num")
-}
-
 /// Residual `MutexGuard::deref` / `deref_mut`. Looking inside lifts
 /// lock_api internals as FunctionPaths with no CallRegistry entry.
 /// Identity of the guard (`same_as`): intern of the guard is the
@@ -2222,13 +2205,6 @@ pub(crate) fn op_canraise(kind: &OpKind) -> bool {
             args,
             ..
         } if args.len() == 2 && is_slice_copy_from_slice_segments(segments) => false,
-        // `core::convert::num::<Impl>::try_from` lowers to the integer
-        // conversion builtin, whose `canraise` is `[]` after unwrap.
-        OpKind::Call {
-            target: crate::model::CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } if args.len() == 1 && is_core_convert_num_try_from_segments(segments) => false,
         // `MutexGuard::deref` / `deref_mut` lowers to `same_as`.
         OpKind::Call {
             target: crate::model::CallTarget::FunctionPath { segments, .. },
@@ -3103,7 +3079,6 @@ enum FunctionPathHighLevel<'a> {
     SliceIterEnumerate,
     RdictInsertOrGet(&'static str),
     MutexGuardDeref,
-    PrimitiveTryFrom,
 }
 
 /// True when this `CallTarget::FunctionPath` is rewritten by [`translate_op`]
@@ -3341,9 +3316,6 @@ fn function_path_high_level_kind<'a>(
     }
     if is_slice_copy_from_slice_segments(segments) && nargs == 2 {
         return Some(FunctionPathHighLevel::SliceCopyFromSlice);
-    }
-    if is_core_convert_num_try_from_segments(segments) && nargs == 1 {
-        return Some(FunctionPathHighLevel::PrimitiveTryFrom);
     }
     if is_mutex_guard_deref_segments(segments) && nargs == 1 {
         return Some(FunctionPathHighLevel::MutexGuardDeref);
@@ -3815,20 +3787,6 @@ fn emit_function_path_high_level_op(
                 )));
             }
             Ok(vec![FlowspaceOp::new("same_as", arg_hls, result)])
-        }
-        FunctionPathHighLevel::PrimitiveTryFrom => {
-            let module = HOST_ENV.import_module("usize").ok_or_else(|| {
-                TyperError::message("usize module missing from HOST_ENV bootstrap".to_string())
-            })?;
-            let callable = module.module_get("try_from").ok_or_else(|| {
-                TyperError::message("usize.try_from missing from HOST_ENV usize module".to_string())
-            })?;
-            let mut call_args = Vec::with_capacity(arg_hls.len() + 1);
-            call_args.push(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
-                callable,
-            ))));
-            call_args.extend(arg_hls);
-            Ok(vec![FlowspaceOp::new("simple_call", call_args, result)])
         }
         FunctionPathHighLevel::SliceCopyFromSlice => {
             if arg_hls.len() != 2 {
@@ -13824,22 +13782,17 @@ mod tests {
         assert_eq!(translated[1].result, result);
     }
 
-    #[test]
-    fn translate_op_core_convert_num_try_from_lowers_to_integer_conversion() {
+    fn leftover_try_from_call(
+        segments: Vec<String>,
+        result_ty: ValueType,
+    ) -> (HashMap<Variable, Hlvalue>, SpaceOperation, Hlvalue) {
         let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_op_try_from_fixture");
+        let mut graph = LegacyGraph::new("leftover_try_from_fixture");
         let vars = mint_vars(&mut graph, 2);
         let src = Hlvalue::Variable(Variable::new());
         let result = Hlvalue::Variable(Variable::new());
-        value_map.insert(vars[0].clone(), src.clone());
+        value_map.insert(vars[0].clone(), src);
         value_map.insert(vars[1].clone(), result.clone());
-        let segments = vec![
-            "core".into(),
-            "convert".into(),
-            "num".into(),
-            "<Impl>".into(),
-            "try_from".into(),
-        ];
         let op = SpaceOperation {
             result: Some(vars[1].clone()),
             kind: OpKind::Call {
@@ -13850,18 +13803,85 @@ mod tests {
                     specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
-                result_ty: ValueType::Int,
+                result_ty,
             },
         };
+        (value_map, op, result)
+    }
+
+    #[test]
+    fn leftover_core_convert_num_try_from_stays_residual_result() {
+        // Leftover `T::try_from(x)` returns `Result<T, TryFromIntError>`.
+        // `rint.py` `IntegerRepr.convert_from_to` is destination-typed;
+        // leftover source lift must not collapse every target to `usize`.
+        let segments = vec![
+            "core".into(),
+            "convert".into(),
+            "num".into(),
+            "<Impl>".into(),
+            "try_from".into(),
+        ];
         assert!(
-            !op_canraise(&op.kind),
-            "try_from lowers to the integer conversion builtin"
+            function_path_high_level_kind(&segments, 1).is_none(),
+            "leftover numeric try_from is not a high-level rewrite"
         );
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("try_from must lower to simple_call(usize.try_from)");
+        let (value_map, op, _) = leftover_try_from_call(segments, ValueType::Int);
+        assert!(
+            op_canraise(&op.kind),
+            "leftover try_from keeps CallOp.canraise [Exception] (operation.py); the Err arm is live"
+        );
+        let err = translate_op(&op, &value_map, &empty_call_registry())
+            .expect_err("leftover try_from is not rewritten to usize.try_from");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("not registered in CallRegistry"),
+            "leftover try_from must stay a residual FunctionPath, got: {msg}"
+        );
+        assert!(
+            !msg.contains("usize.try_from"),
+            "leftover try_from must not collapse to usize.try_from, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn leftover_i64_to_u8_try_from_keeps_registered_result_call() {
+        use crate::flowspace::argument::Signature;
+        use crate::translator::rtyper::call_registry::FunctionPathKey;
+        let segments = vec![
+            "core".into(),
+            "convert".into(),
+            "num".into(),
+            "<Impl>".into(),
+            "try_from".into(),
+        ];
+        let (value_map, op, result) =
+            leftover_try_from_call(segments.clone(), ValueType::Ref(None));
+        assert!(
+            op_canraise(&op.kind),
+            "i64 -> u8 try_from keeps the Result Err path"
+        );
+        let registry = empty_call_registry();
+        registry.get_or_register(
+            FunctionPathKey::from_segments(segments.iter().cloned()),
+            Signature::new(vec!["x".into()], None, None),
+        );
+        let translated = translate_op(&op, &value_map, &registry)
+            .expect("registered leftover try_from is a residual simple_call");
         assert_eq!(translated.len(), 1);
         assert_eq!(translated[0].opname, "simple_call");
         assert_eq!(translated[0].result, result);
+        let Hlvalue::Constant(ref callable) = translated[0].args[0] else {
+            panic!("simple_call callable must be a Constant");
+        };
+        let ConstValue::HostObject(ref host) = callable.value else {
+            panic!("FunctionPath callable must be ConstValue::HostObject");
+        };
+        assert_eq!(host.qualname(), "try_from");
+        assert_ne!(
+            host.qualname(),
+            "usize.try_from",
+            "i64 -> u8 must not collapse to usize.try_from"
+        );
     }
 
     #[test]
