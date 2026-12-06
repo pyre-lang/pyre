@@ -1771,8 +1771,11 @@ fn is_slice_reverse_segments(segments: &[String]) -> bool {
 
 /// Residual `core::slice::<Impl>::copy_from_slice` (`dst.copy_from_slice(src)`).
 /// The write-lift may leave the call; leftover source lift then hits
-/// CallRegistry. Same `lst[start:stop] = src` as `rlist.py`
-/// `ListRepr.rtype_setslice`.
+/// CallRegistry. Emits `len(dest)` then `setslice(dest, 0, that_len, src)`
+/// so `decompose_slice_args` selects `"startstop"` (`rlist.py`
+/// `rtype_setslice`). An omitted stop is `"startonly"`, which
+/// `rtype_setslice` rejects. `copy_from_slice` panics when the lengths
+/// differ; `ll_listsetslice` asserts `len(src) == stop - start`.
 fn is_slice_copy_from_slice_segments(segments: &[String]) -> bool {
     segments.len() == 4
         && segments[0] == "core"
@@ -3842,16 +3845,20 @@ fn emit_function_path_high_level_op(
             let src = iter.next().ok_or_else(|| {
                 TyperError::message("slice::copy_from_slice requires a src arg".to_string())
             })?;
-            Ok(vec![FlowspaceOp::new(
-                "setslice",
-                vec![
-                    dest,
-                    Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
-                    Hlvalue::Constant(Constant::new(ConstValue::None)),
-                    src,
-                ],
-                result,
-            )])
+            let dest_len = Hlvalue::Variable(Variable::new());
+            Ok(vec![
+                FlowspaceOp::new("len", vec![dest.clone()], dest_len.clone()),
+                FlowspaceOp::new(
+                    "setslice",
+                    vec![
+                        dest,
+                        Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
+                        dest_len,
+                        src,
+                    ],
+                    result,
+                ),
+            ])
         }
         FunctionPathHighLevel::SliceIterEnumerate => {
             if arg_hls.len() != 1 {
@@ -13798,12 +13805,23 @@ mod tests {
             "copy_from_slice lowers to setslice, which does not raise"
         );
         let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("copy_from_slice must lower to setslice");
-        assert_eq!(translated.len(), 1);
-        assert_eq!(translated[0].opname, "setslice");
-        assert_eq!(translated[0].args[0], dest);
-        assert_eq!(translated[0].args[3], src);
-        assert_eq!(translated[0].result, result);
+            .expect("copy_from_slice must lower to len + setslice");
+        assert_eq!(translated.len(), 2);
+        assert_eq!(translated[0].opname, "len");
+        assert_eq!(translated[0].args, vec![dest.clone()]);
+        assert_eq!(translated[1].opname, "setslice");
+        assert_eq!(translated[1].args[0], dest);
+        assert_eq!(
+            translated[1].args[1],
+            Hlvalue::Constant(Constant::new(ConstValue::Int(0)))
+        );
+        assert_eq!(translated[1].args[2], translated[0].result);
+        assert!(!matches!(
+            &translated[1].args[2],
+            Hlvalue::Constant(c) if matches!(c.value, ConstValue::None)
+        ));
+        assert_eq!(translated[1].args[3], src);
+        assert_eq!(translated[1].result, result);
     }
 
     #[test]
