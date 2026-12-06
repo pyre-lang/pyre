@@ -14036,6 +14036,9 @@ mod tests {
         graph.closeblock(entry, vec![second_link]);
     }
 
+    // `install_exits_keeping_order` checks this with `debug_assert!`, so the
+    // panic exists only when debug assertions are on.
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "'default' branch of a switch is not the last exit")]
     fn closeblock_panics_on_misplaced_default() {
