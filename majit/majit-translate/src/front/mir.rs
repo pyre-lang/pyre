@@ -5040,6 +5040,7 @@ impl DeclaredSpec {
             return_type: lowered.return_type,
             return_class_root: lowered.return_class_root,
             return_can_be_none: lowered.return_can_be_none,
+            return_result_layout: graph.header().return_result_layout,
             hints: lowered.hints,
         };
         let mut declared = vec![crate::codewriter::call::DeclaredFuncObj {
@@ -5359,6 +5360,7 @@ pub(crate) struct SemanticFunctionHeader {
     return_type: Option<String>,
     residual_return_type: Option<String>,
     return_is_result: bool,
+    return_result_layout: Option<(usize, bool)>,
     return_class_root: Option<String>,
     return_is_str: bool,
     return_interior_type: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
@@ -5518,6 +5520,7 @@ impl SemanticFunctionHeader {
                 error_carrier,
             )
             .is_none();
+        let return_result_layout = tyref_call_result_layout(&signature.output, llbc, error_carrier);
         let return_is_str = dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
         let return_container_root = dont_look_inside_return_container_root(
             &signature.output,
@@ -5625,6 +5628,7 @@ impl SemanticFunctionHeader {
             return_type,
             residual_return_type,
             return_is_result,
+            return_result_layout,
             return_class_root,
             return_is_str,
             return_interior_type,
@@ -5691,6 +5695,7 @@ impl SemanticFunctionHeader {
             return_type: self.return_type.clone(),
             residual_return_type: self.residual_return_type.clone(),
             return_is_result: self.return_is_result,
+            return_result_layout: self.return_result_layout,
             return_class_root: self.return_class_root.clone(),
             return_is_str: self.return_is_str,
             return_interior_type: self.return_interior_type.clone(),
@@ -5784,6 +5789,10 @@ pub(crate) struct GraphStamp {
     return_type: Option<String>,
     residual_return_type: Option<String>,
     return_is_result: bool,
+    /// Physical ABI of `FUNC.RESULT` when it is a narrow integer
+    /// (`descr.py get_call_descr`). Stored beside `return_type` because
+    /// a fieldless enum residual token is `"i64"`.
+    return_result_layout: Option<(usize, bool)>,
     return_class_root: Option<String>,
     return_is_str: bool,
     return_interior_type: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
@@ -5816,6 +5825,7 @@ impl GraphStamp {
         }
         graph.residual_return_type = self.residual_return_type.clone();
         graph.return_is_result = self.return_is_result;
+        graph.return_result_layout = self.return_result_layout;
         graph.return_class_root = self.return_class_root.clone();
         graph.return_is_str = self.return_is_str;
         if let Some(ty) = &self.return_interior_type

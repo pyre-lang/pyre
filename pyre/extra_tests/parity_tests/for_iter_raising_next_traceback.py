@@ -112,4 +112,16 @@ assert loop_frame_lasti == {
     ("enclosed", expected_lasti["enclosed"]),
     ("bare", expected_lasti["bare"]),
 }, sorted(loop_frame_lasti)
+
+
+def kw_boom(*, obj):
+    return obj.missing
+
+
+for _ in range(8):
+    try:
+        kw_boom(obj=Boom())
+    except AttributeError:
+        pass
+
 print("OK")

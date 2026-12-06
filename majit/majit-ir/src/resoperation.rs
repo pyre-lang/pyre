@@ -6528,6 +6528,23 @@ mod tests {
     }
 
     #[test]
+    fn set_value_on_a_clone_or_copy_leaves_the_original_stamp() {
+        let arena = crate::compile_arena::CompileArena::new();
+        let original = Op::new(OpCode::IntAdd, &[]);
+        let wide = crate::value::Value::Int(1 << 40);
+        original.set_value(wide, &arena);
+        assert_eq!(original.get_value(), Some(wide));
+
+        let cloned = original.clone();
+        cloned.set_value(crate::value::Value::Int(1 << 41), &arena);
+        assert_eq!(original.get_value(), Some(wide));
+
+        let changed = original.copy_and_change(original.opcode, None, None);
+        changed.set_value(crate::value::Value::Int(1 << 42), &arena);
+        assert_eq!(original.get_value(), Some(wide));
+    }
+
+    #[test]
     fn descr_and_stamp_coexist_in_either_order() {
         let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(11, false);

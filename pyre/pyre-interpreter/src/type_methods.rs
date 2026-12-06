@@ -7523,22 +7523,31 @@ fn dict_update_pair_note(mut err: crate::PyError, idx: usize) -> crate::PyError 
     }
 }
 
+/// `dictmultiobject.py init_signature = Signature(['seq_or_map'], None, 'kwargs')`.
+/// [3.15-spec] ours `posonlyargcount=1` ↔ pypy `posonlyargcount=0` —
+/// `dict(seq_or_map=...)` / `dict.update(seq_or_map=...)` store the name as a
+/// key (`dict(iterable, /, **kwargs)`). Evidence: `lib-python/3/pydoc_data/topics.py`
+/// `class dict(iterable, /, **kwargs)`.
+fn dict_init_signature() -> crate::gateway::Signature {
+    crate::gateway::Signature::new(vec!["seq_or_map"], None, Some("kwargs"), 0, 1)
+}
+
 /// `dictmultiobject.py init_or_update` — shared by `dict.__init__`
 /// and `dict.update`; `name` selects the error-message verb (`"dict"` vs
 /// `"update"`). Stores resolve the subclass backing before writing, so a dict
 /// subclass instance is updated through its backing dict rather than its own
 /// (uninitialised) strategy slot.
 ///
-/// Keyword arguments arrive out of band on `Arguments` (`keyword_names_w`
-/// / `keywords_w`); the wrap path is positional only.
+/// The wrap path is positional only. Keywords stay on `Arguments` and bind
+/// through `parse_obj` (`func__args__`).
 pub fn dict_init_or_update(
     args: &[PyObjectRef],
     name: &str,
 ) -> Result<PyObjectRef, crate::PyError> {
     // `dictmultiobject.py init_or_update` receives an `Arguments`
     // object whose `arguments_w` entries are roots in translated RPython.
-    // Keep the flat Rust ABI's equivalent slots live before inspecting the
-    // trailing kwargs vehicle or passing an operand to `update1`.
+    // Keep the flat Rust ABI's equivalent slots live before packing them
+    // into `Arguments` for `parse_obj`.
     let nargs = args.len();
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = pyre_object::gc_roots::pin_roots(args);
@@ -7546,15 +7555,20 @@ pub fn dict_init_or_update(
         .map(|i| pyre_object::gc_roots::shadow_stack_get(root_base + i))
         .collect::<Vec<_>>();
     require_receiver(&rooted_args, "update")?;
-    dict_init_or_update_from(
-        rooted_args[0],
-        rooted_args.get(1..).unwrap_or(&[]),
-        None,
+    let rest = &rooted_args[1..];
+    let arguments = crate::argument::Arguments::positional_only(rest)?;
+    dict_init_or_update_args(
+        pyre_object::gc_roots::shadow_stack_get(root_base),
+        &arguments,
         name,
     )
 }
 
 /// Keyword path: names stay on `Arguments` (`func__args__`).
+///
+/// `dictmultiobject.py init_or_update`:
+/// `w_src, w_kwds = __args__.parse_obj(None, funcname, init_signature, init_defaults)`
+/// then `update1` of the source and of the kwargs dict.
 pub fn dict_init_or_update_args(
     self_: PyObjectRef,
     args: &crate::argument::Arguments,
@@ -7563,62 +7577,35 @@ pub fn dict_init_or_update_args(
     let _roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(self_);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
-    dict_init_or_update_from(
-        pyre_object::gc_roots::shadow_stack_get(self_slot),
-        &pos,
-        kwargs,
-        name,
-    )
-}
-
-fn dict_init_or_update_from(
-    self_: PyObjectRef,
-    rest: &[PyObjectRef],
-    kwargs_dict: Option<PyObjectRef>,
-    name: &str,
-) -> Result<PyObjectRef, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = _roots.pin_roots(&[self_]);
-    let rest_slot = _roots.pin_roots(rest);
-    let has_kwargs = kwargs_dict.is_some();
-    let kwargs_slot = _roots.pin_roots(&[kwargs_dict.unwrap_or(pyre_object::PY_NULL)]);
-    if rest.len() > 1 {
+    let nargs = args.arguments_w.len();
+    if nargs > 1 {
+        // `init_or_update`: `shortname = funcname.split('.')[-1]`
+        let shortname = name.rsplit('.').next().unwrap_or(name);
         return Err(crate::PyError::type_error(format!(
-            "{name} expected at most 1 argument, got {}",
-            rest.len()
+            "{shortname} expected at most 1 argument, got {nargs}"
         )));
     }
-    if rest.len() == 1 {
-        dict_update1(_roots.get(self_slot), _roots.get(rest_slot))?;
+    let signature = dict_init_signature();
+    let defaults_w = [pyre_object::PY_NULL];
+    let scope = args.parse_obj(
+        pyre_object::PY_NULL,
+        name,
+        &signature,
+        &defaults_w,
+        pyre_object::PY_NULL,
+        0,
+    )?;
+    let scope_base = pyre_object::gc_roots::pin_roots(&scope);
+    let w_src = pyre_object::gc_roots::shadow_stack_get(scope_base);
+    if !w_src.is_null() {
+        dict_update1(pyre_object::gc_roots::shadow_stack_get(self_slot), w_src)?;
     }
-    let backing = resolve_dict_backing(_roots.get(self_slot));
-    if backing.is_null() {
-        // A dict subclass declared with `__slots__` has no attribute storage
-        // for its item backing (pyre keeps a dict subclass's items in an
-        // instance attribute), so there is nowhere to merge into. Full
-        // slotted-dict-subclass support needs intrinsic dict backing.
-        return Ok(w_none());
-    }
-    let backing_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(backing);
-    if has_kwargs {
-        let kwargs = _roots.get(kwargs_slot);
-        unsafe {
-            // Every pair stays rooted while an earlier store runs a key's
-            // `__hash__` / `__eq__`.
-            let items = pyre_object::w_dict_items(kwargs);
-            let flat: Vec<PyObjectRef> = items.iter().flat_map(|&(k, v)| [k, v]).collect();
-            let items_base = pyre_object::gc_roots::pin_roots(&flat);
-            for i in 0..items.len() {
-                let k = pyre_object::gc_roots::shadow_stack_get(items_base + 2 * i);
-                dict_store_checked(
-                    pyre_object::gc_roots::shadow_stack_get(backing_slot),
-                    k,
-                    pyre_object::gc_roots::shadow_stack_get(items_base + 2 * i + 1),
-                )?;
-            }
-        }
+    let w_kwds = pyre_object::gc_roots::shadow_stack_get(scope_base + 1);
+    if crate::baseobjspace::is_true(w_kwds)? {
+        dict_update1(
+            pyre_object::gc_roots::shadow_stack_get(self_slot),
+            pyre_object::gc_roots::shadow_stack_get(scope_base + 1),
+        )?;
     }
     Ok(w_none())
 }
@@ -7638,9 +7625,37 @@ pub fn dict_method_update_args(
     dict_init_or_update_args(self_, args, "update")
 }
 
-pub fn dict_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    dict_init_or_update(args, "dict")
+/// `dictmultiobject.py W_DictMultiObject.descr_init` → `init_or_update`.
+///
+/// Named `__majit_wrap_*` so `BuiltinCode.func`'s PBC family has a jitcode
+/// (`__majit_wrap_dict_descr_keys`, `__majit_wrap_list_descr_init`). A method
+/// registered under any other name has no member, so `bytecode_for_address`
+/// finds no jitcode and a traced `dict(src)` declines
+/// `try_walker_inline_builtin_call` with `no jitcode for address`.
+///
+/// Type-call walks this with `[self]` or `[self, src]`. Keywords stay on
+/// `Arguments` (`dict_descr_init_args` → `parse_obj`). `Arguments::new`'s
+/// `freeze_gc_arrays` is residual, so the length-1/2 body calls `update1`
+/// directly the way `descr_init` does after a no-keyword `parse_obj`.
+pub fn __majit_wrap_dict_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if args.len() > 2 || args.is_empty() {
+        return dict_init_or_update(args, "dict");
+    }
+    if args.len() == 2 {
+        let _roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::pin_roots(args);
+        dict_update1(
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+        )?;
+    }
+    Ok(w_none())
 }
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_dict_descr_init,
+    __majit_wrap_dict_descr_init
+);
 
 pub fn dict_descr_init_args(
     self_: PyObjectRef,

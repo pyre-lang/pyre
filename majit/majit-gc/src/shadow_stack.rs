@@ -2332,6 +2332,9 @@ pub unsafe fn push_resume_ref_root(slot: &mut GcRef) {
 /// blackhole frame's `registers_r` are stable after allocation
 /// (`prepare_virtuals` / `setposition` size them once; later fills only
 /// index), so the captured pointer stays valid for the whole window.
+/// A pooled interpreter's `registers_r` is not this case: `setposition`
+/// may grow the Vec, so `register_bh_interp_with_live` walks the live
+/// `*mut Vec` instead of a frozen data pointer.
 #[inline]
 #[track_caller]
 pub unsafe fn push_resume_ref_roots(slice: &mut [i64]) {
@@ -2997,6 +3000,38 @@ mod tests {
             push_resume_ref_roots_pair(&mut [], &mut []);
         }
         assert_eq!(resume_ref_roots_depth(), depth);
+    }
+
+    #[test]
+    fn bh_interp_roots_follow_a_grown_register_bank() {
+        let _lock = TEST_MUTEX.lock();
+        let mut regs = vec![0x1000_i64];
+        let mut tmpreg = 0i64;
+        let mut exc = 0i64;
+        let mut vable = 0i64;
+        let mut pending = 0i64;
+        unsafe {
+            register_bh_interp_with_live(
+                &mut regs,
+                &mut tmpreg,
+                &mut exc,
+                &mut vable,
+                &mut pending,
+                std::ptr::null(),
+            );
+        }
+        // Grow past the original allocation. A frozen `as_mut_slice()`
+        // capture would still name the vacated buffer; the `*mut Vec`
+        // registration re-reads the live data pointer.
+        regs.resize(64, 0);
+        regs[63] = 0x2000;
+        walk_bh_regs(|slot| {
+            if slot.0 == 0x2000 {
+                slot.0 = 0x3000;
+            }
+        });
+        assert_eq!(regs[63], 0x3000);
+        unregister_bh_interp(&regs);
     }
 
     fn jf_root_stack_base_for_test() -> usize {
