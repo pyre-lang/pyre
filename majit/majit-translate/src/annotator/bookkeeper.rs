@@ -7560,9 +7560,12 @@ impl Bookkeeper {
         if let Some(llty) = fn_ptr_cell_pointer_lltype(t) {
             return crate::translator::rtyper::llannotation::lltype_to_annotation(llty);
         }
-        // Fat `&dyn Trait` is `two_word_fat_struct` (`{data, len}`), not a
-        // classdef-less instance. `getitem` of that pair is FatData / FatLen.
-        if crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(t) {
+        // Fat `&dyn Trait` / `*const dyn Trait` / `*mut dyn Trait` is
+        // `two_word_fat_struct` (`{data, len}`), not a classdef-less
+        // instance. `getitem` of that pair is FatData / FatMeta
+        // (`llannotation.py` `lltype_to_annotation`; `rptr.py`
+        // `PtrRepr.rtype_getattr`).
+        if crate::fat_ptr_layout::spelling_is_dyn_fat_field(t) {
             return super::classdesc::dyn_fat_field_annotation();
         }
         // A `Vec` of one-word items is the raw `{ptr, len, cap}` header
@@ -25240,6 +25243,14 @@ mod tests {
                 "{spelling}: two_word_fat_struct is the data/len pair (`rtuple.py` rtype_getitem)"
             );
         }
+        let expected = bk.project_struct_field_type("&dyn SetStrategy");
+        for spelling in ["*const dyn SetStrategy", "*mut dyn SetStrategy"] {
+            assert_eq!(
+                bk.project_struct_field_type(spelling),
+                expected,
+                "{spelling} field is the same pair as &dyn SetStrategy"
+            );
+        }
         let list = bk.project_struct_field_type("&[PyObjectRef]");
         assert!(
             matches!(list, SomeValue::List(_)),
@@ -25254,7 +25265,12 @@ mod tests {
         // Production `tyref_to_field_layout_string` keeps the `&` of a
         // `&'static dyn Trait` field. Charon `DynTrait { id }` without a
         // resolved leaf is the fallback spelling `&dyn`.
-        for spelling in ["&dyn SetStrategy", "&dyn"] {
+        for spelling in [
+            "&dyn SetStrategy",
+            "&dyn",
+            "*const dyn SetStrategy",
+            "*mut dyn SetStrategy",
+        ] {
             let bk = bk();
             let mut reg = StructFieldRegistry::default();
             reg.fields.insert(

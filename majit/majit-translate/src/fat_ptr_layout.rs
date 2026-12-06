@@ -70,6 +70,29 @@ pub fn spelling_is_dyn_fat_ptr(s: &str) -> bool {
     is_dyn_pointee(s)
 }
 
+/// Fat-dyn *field value*: the two-word pair [`spelling_is_dyn_fat_ptr`]
+/// already accepts, plus a raw `*const dyn Trait` / `*mut dyn Trait`
+/// field. Layout of those fields is `two_word_fat_struct`; the annotator
+/// follows that type (`llannotation.py` `lltype_to_annotation`;
+/// `rptr.py` `PtrRepr.rtype_getattr`).
+///
+/// [`spelling_is_dyn_fat_ptr`] stays the `get_type_flag` FLAG_POINTER
+/// arm and still rejects raw spellings (those are FLAG_STRUCT fields).
+/// `Option<*mut dyn Trait>` is not this predicate.
+pub fn spelling_is_dyn_fat_field(s: &str) -> bool {
+    if spelling_is_dyn_fat_ptr(s) {
+        return true;
+    }
+    let s = s.trim();
+    let Some(rest) = s
+        .strip_prefix("*const ")
+        .or_else(|| s.strip_prefix("*mut "))
+    else {
+        return false;
+    };
+    is_dyn_pointee(rest)
+}
+
 /// A pointer to an unsized pointee (`dyn Trait`, `[T]`, `str`) is two
 /// words: data then metadata (`lltype` models that as a struct).
 /// `Option` of such a pointer keeps the same two-word value.
@@ -231,6 +254,20 @@ mod tests {
         ));
         assert!(!super::spelling_is_dyn_fat_ptr("&Holder"));
         assert!(!super::spelling_is_dyn_fat_ptr("Box<Holder>"));
+    }
+
+    #[test]
+    fn dyn_fat_field_spellings_include_raw_pointers() {
+        assert!(super::spelling_is_dyn_fat_field("&dyn Storage"));
+        assert!(super::spelling_is_dyn_fat_field("Box<dyn Storage>"));
+        assert!(super::spelling_is_dyn_fat_field("*const dyn Trait"));
+        assert!(super::spelling_is_dyn_fat_field("*mut dyn Storage"));
+        assert!(super::spelling_is_dyn_fat_field("*const dyn"));
+        assert!(!super::spelling_is_dyn_fat_field(
+            "Option<*mut dyn AsyncActionOps>"
+        ));
+        assert!(!super::spelling_is_dyn_fat_field("&[i64]"));
+        assert!(!super::spelling_is_dyn_fat_field("*mut Holder"));
     }
 
     #[test]

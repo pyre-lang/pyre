@@ -1257,9 +1257,10 @@ impl<'a> Lowering<'a> {
                 }
                 self.pair_field_parts(mir_bb, place)
             }
-            // Fat `&dyn Trait` field: `{data, vtable}` of the same field
-            // the ordinary field read resolves (`dyn_fat_field_parts`;
-            // `rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+            // Fat `&dyn Trait` / `Box<dyn Trait>` / `*const dyn Trait`
+            // field: `{data, vtable}` of the same field the ordinary
+            // field read resolves (`dyn_fat_field_parts`; `rtuple.py`
+            // `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
             PlaceKind::Projection(_, ProjectionElem::Tagged(v))
                 if v.get("Field").is_some()
                     && tyref_fat_dyn_takes_pair_abi(&place.ty, self.llbc) =>
