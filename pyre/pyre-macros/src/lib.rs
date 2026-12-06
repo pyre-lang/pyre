@@ -106,6 +106,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     let mut has_posonly = false;
     let mut kwonly_tail = false;
     let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
+    let mut positional_ty_defaults = Vec::<(Type, Option<proc_macro2::TokenStream>)>::new();
     let user_name_str = user_name.to_string();
     let reads: Vec<ArgRead> = user_sig
         .inputs
@@ -149,6 +150,9 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         }
         param_required.push(default_expr.is_none() && option_inner(&pat_type.ty).is_none());
         param_positional.push(!kwonly_tail && !is_kwargs);
+        if *param_positional.last().unwrap() {
+            positional_ty_defaults.push(((*pat_type.ty).clone(), default_expr.clone()));
+        }
         let (unwrap, reread, ident) =
             unwrap_arg(idx, pat_type, Some((&user_name_str, idx + 1)), rooted)?;
         unwrap_stmts.push(unwrap);
@@ -435,7 +439,8 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     // for `Function.defs_w` (`interp2app._getdefaults`). Required slots stay
     // absent so `_match_signature` raises `ArgErrMissing`; PY_NULL in
     // `defs_w` keeps wrapper `#[default]` / `Option<T>` omission distinct
-    // from an explicit `None`.
+    // from an explicit `None`. Wrap-able `#[default]` values are stored as
+    // objects by `_pyre_apply_kwonly_defaults`; PY_NULL pads stay sentinels.
     let ndef = trailing_optional_positional_count(&param_required, &param_positional);
     let ndef_fn_name = format_ident!("{}_pyre_ndef", user_name);
     let ndef_fn = quote! {
@@ -446,19 +451,23 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     };
 
     // Companion `<name>_pyre_apply_kwonly_defaults` — `interp2app._getdefaults`
-    // → `Function.w_kw_defs`. Required kw-only names stay absent so
-    // `_match_signature` raises `ArgErrMissing`. A qualifying builtin also
+    // → `Function.defs_w` / `Function.w_kw_defs`. Required names stay absent
+    // so `_match_signature` raises `ArgErrMissing`. A qualifying builtin also
     // stamps `fastfunc_N` here (`BuiltinCode.__init__` `make_fastfunc`),
     // through the Function's code object.
     let apply_kwonly_fn_name = format_ident!("{}_pyre_apply_kwonly_defaults", user_name);
     let apply_kwonly_fn_slot = format_ident!("__pyre_fn_slot");
+    let pos_slots = trailing_positional_default_slots(&positional_ty_defaults, ndef);
+    let apply_pos_stmts = positional_apply_to_slot(&apply_kwonly_fn_slot, &pos_slots);
     let apply_kwonly_stmts = kwonly_apply_to_slot(&apply_kwonly_fn_slot, &kwonly_default_pairs);
     let stamped_fn = if qualifies_fastfunc {
         stamp_after_make(&stamp_code_fn, quote! { function })
     } else {
         quote! { function }
     };
-    let apply_kwonly_fn = if kwonly_default_pairs.is_empty() {
+    let needs_defaults_apply =
+        !kwonly_default_pairs.is_empty() || positional_slots_need_wrap(&pos_slots);
+    let apply_kwonly_fn = if !needs_defaults_apply {
         quote! {
             #[allow(non_snake_case)]
             #vis fn #apply_kwonly_fn_name(
@@ -477,6 +486,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 let _pyre_kw_roots = ::pyre_object::gc_roots::push_roots();
                 let #apply_kwonly_fn_slot = ::pyre_object::gc_roots::shadow_stack_len();
                 let _ = ::pyre_object::gc_roots::pin_root(function);
+                #apply_pos_stmts
                 #apply_kwonly_stmts
                 ::pyre_object::gc_roots::shadow_stack_get(#apply_kwonly_fn_slot)
             }
@@ -515,6 +525,128 @@ fn kwonly_apply_to_slot(
         }
     });
     quote! { #(#stmts)* }
+}
+
+/// One trailing optional positional `defs_w` slot (`interp2app._getdefaults`).
+enum PositionalDefaultSlot {
+    /// Wrap `expr` once via `PywrapKind::into_py` at registration.
+    Wrap {
+        ty: Type,
+        expr: proc_macro2::TokenStream,
+    },
+    /// Omitted sentinel: `PY_NULL`, `Option<T>` without `#[default]`, or a
+    /// type `PywrapKind` does not cover (wrapper `else { #default }` remains).
+    Null,
+}
+
+fn default_expr_is_py_null(expr: &proc_macro2::TokenStream) -> bool {
+    let Ok(parsed) = syn::parse2::<syn::Expr>(expr.clone()) else {
+        return false;
+    };
+    expr_is_py_null(&parsed)
+}
+
+fn expr_is_py_null(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "PY_NULL"),
+        syn::Expr::Paren(p) => expr_is_py_null(&p.expr),
+        syn::Expr::Group(g) => expr_is_py_null(&g.expr),
+        _ => false,
+    }
+}
+
+/// Types with a `PywrapKind` impl: rust scalars, `&str` / `String`, and
+/// `PyObjectRef` (passthrough). Newtypes such as `PyIndexCInt` stay
+/// unwrapped until that impl exists.
+fn pywrap_kind_covers(ty: &Type) -> bool {
+    let ty = unwrap_type_group(ty);
+    if type_is_py_object_ref(ty) {
+        return true;
+    }
+    if let Type::Reference(r) = ty {
+        if r.mutability.is_none() {
+            if let Type::Path(p) = unwrap_type_group(&r.elem) {
+                return path_is_ident(&p.path, "str");
+            }
+        }
+        return false;
+    }
+    let Type::Path(p) = ty else {
+        return false;
+    };
+    let Some(seg) = p.path.segments.last() else {
+        return false;
+    };
+    matches!(
+        seg.ident.to_string().as_str(),
+        "i64" | "i32" | "u32" | "usize" | "f64" | "bool" | "String"
+    )
+}
+
+fn classify_positional_default_slot(
+    ty: &Type,
+    default: Option<&proc_macro2::TokenStream>,
+) -> PositionalDefaultSlot {
+    let Some(expr) = default else {
+        return PositionalDefaultSlot::Null;
+    };
+    if default_expr_is_py_null(expr) || !pywrap_kind_covers(ty) {
+        return PositionalDefaultSlot::Null;
+    }
+    PositionalDefaultSlot::Wrap {
+        ty: ty.clone(),
+        expr: expr.clone(),
+    }
+}
+
+fn trailing_positional_default_slots(
+    positional: &[(Type, Option<proc_macro2::TokenStream>)],
+    ndef: usize,
+) -> Vec<PositionalDefaultSlot> {
+    if ndef == 0 || ndef > positional.len() {
+        return Vec::new();
+    }
+    positional[positional.len() - ndef..]
+        .iter()
+        .map(|(ty, default)| classify_positional_default_slot(ty, default.as_ref()))
+        .collect()
+}
+
+fn positional_slots_need_wrap(slots: &[PositionalDefaultSlot]) -> bool {
+    slots
+        .iter()
+        .any(|s| matches!(s, PositionalDefaultSlot::Wrap { .. }))
+}
+
+/// Pin each wrap-able positional default as it is created, then store the
+/// `defs_w` tuple on the function already published at `fn_slot`
+/// (`interp2app._getdefaults` / `Function.defs_w`). PY_NULL slots stay
+/// the omitted sentinel.
+fn positional_apply_to_slot(
+    fn_slot: &proc_macro2::Ident,
+    slots: &[PositionalDefaultSlot],
+) -> proc_macro2::TokenStream {
+    if !positional_slots_need_wrap(slots) {
+        return quote! {};
+    }
+    let pushes = slots.iter().map(|slot| match slot {
+        PositionalDefaultSlot::Wrap { ty, expr } => quote! {
+            __pyre_pos_defs.push(<#ty as ::pyre_interpreter::PywrapKind>::into_py(#expr));
+        },
+        PositionalDefaultSlot::Null => quote! {
+            __pyre_pos_defs.push(::pyre_object::PY_NULL);
+        },
+    });
+    quote! {
+        {
+            let mut __pyre_pos_defs = ::pyre_object::gc_roots::RootedItems::new();
+            #(#pushes)*
+            let _ = ::pyre_interpreter::gateway::function_set_positional_defaults(
+                ::pyre_object::gc_roots::shadow_stack_get(#fn_slot),
+                &__pyre_pos_defs.take(),
+            );
+        }
+    }
 }
 
 fn trailing_optional_positional_count(param_required: &[bool], param_positional: &[bool]) -> usize {
@@ -3602,6 +3734,7 @@ fn expand_pyre_methods(
         let mut kwonly_tail = false;
         let mut kwonly_marked = false;
         let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
+        let mut positional_ty_defaults = Vec::<(Type, Option<proc_macro2::TokenStream>)>::new();
         // `_generate_text_signature` inputs; a `**kwargs` slot or a
         // destructured parameter leaves the method without one.
         let mut text_params = Vec::<TextSigParam>::new();
@@ -3657,6 +3790,9 @@ fn expand_pyre_methods(
             }
             param_required.push(default_expr.is_none() && option_inner(&pt.ty).is_none());
             param_positional.push(!kwonly_tail && !is_kwargs);
+            if *param_positional.last().unwrap() {
+                positional_ty_defaults.push(((*pt.ty).clone(), default_expr.clone()));
+            }
             let (stmt, reread, ident) = unwrap_arg(arg_idx, pt, None, rooted)?;
             unwrap_stmts.push(stmt);
             reread_stmts.extend(reread);
@@ -4107,9 +4243,12 @@ fn expand_pyre_methods(
         };
         let method_sig = quote! {{ #method_sig_body }};
 
-        // Trailing optional positionals become `Function.defs_w` PY_NULL
-        // (`interp2app._getdefaults`). `self` is not a defaulted slot.
+        // Trailing optional positionals become `Function.defs_w`
+        // (`interp2app._getdefaults`). Wrap-able `#[default]` values are
+        // stored once; PY_NULL keeps omission distinct from `None`. `self`
+        // is not a defaulted slot.
         let method_ndef = trailing_optional_positional_count(&param_required, &param_positional);
+        let pos_slots = trailing_positional_default_slots(&positional_ty_defaults, method_ndef);
 
         // gateway.py `_generate_text_signature` for an instance method
         // (`$self`). A default is rendered only where `text_default` reads
@@ -4155,6 +4294,7 @@ fn expand_pyre_methods(
             raw_fn
         };
         let built_slot_ident = format_ident!("__pyre_built_slot");
+        let positional_apply = positional_apply_to_slot(&built_slot_ident, &pos_slots);
         let kwonly_apply = kwonly_apply_to_slot(&built_slot_ident, &kwonly_default_pairs);
         match &kind {
             MethodKind::Instance => {
@@ -4163,6 +4303,7 @@ fn expand_pyre_methods(
                         let __pyre_built = #raw_fn;
                         let #built_slot_ident = ::pyre_object::gc_roots::shadow_stack_len();
                         let _ = ::pyre_object::gc_roots::pin_root(__pyre_built);
+                        #positional_apply
                         #kwonly_apply
                         unsafe { ::pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
                     ::pyre_object::gc_roots::shadow_stack_get(ns_slot),
@@ -4236,6 +4377,7 @@ fn expand_pyre_methods(
                         let __pyre_built = #descr;
                         let #built_slot_ident = ::pyre_object::gc_roots::shadow_stack_len();
                         let _ = ::pyre_object::gc_roots::pin_root(__pyre_built);
+                        #positional_apply
                         #kwonly_apply
                         unsafe { ::pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
                     ::pyre_object::gc_roots::shadow_stack_get(ns_slot),
@@ -4250,6 +4392,7 @@ fn expand_pyre_methods(
                         let __pyre_built = #raw_fn;
                         let #built_slot_ident = ::pyre_object::gc_roots::shadow_stack_len();
                         let _ = ::pyre_object::gc_roots::pin_root(__pyre_built);
+                        #positional_apply
                         #kwonly_apply
                         let __pyre_wrapped = ::pyre_object::w_staticmethod_new(
                             ::pyre_object::gc_roots::shadow_stack_get(#built_slot_ident),
@@ -4269,6 +4412,7 @@ fn expand_pyre_methods(
                         let __pyre_built = #raw_fn;
                         let #built_slot_ident = ::pyre_object::gc_roots::shadow_stack_len();
                         let _ = ::pyre_object::gc_roots::pin_root(__pyre_built);
+                        #positional_apply
                         #kwonly_apply
                         let __pyre_wrapped = ::pyre_object::w_classmethod_new(
                             ::pyre_object::gc_roots::shadow_stack_get(#built_slot_ident),
@@ -4664,6 +4808,49 @@ mod tests {
         assert!(
             recv < unwrap,
             "receiver_mismatch must precede the first argument unwrap: {fastfunc}"
+        );
+    }
+
+    #[test]
+    fn positional_defaults_wrap_once_into_defs_w() {
+        let expanded = expand_fn(
+            "fn pair(a: i64, #[default(0i64)] b: i64, #[default(pyre_object::PY_NULL)] c: PyObjectRef) -> i64 { a }",
+        );
+        assert!(
+            expanded.contains("0i64"),
+            "wrapper keeps else {{ 0i64 }}: {expanded}"
+        );
+        let apply = fn_item_until_next(
+            &expanded,
+            "pair_pyre_apply_kwonly_defaults",
+            "pair_pyre_apply_kwonly_defaults_missing",
+        );
+        assert!(
+            apply.contains("into_py"),
+            "registration wraps b via PywrapKind::into_py: {apply}"
+        );
+        assert!(
+            apply.contains("0i64"),
+            "registration evaluates 0i64 once for b: {apply}"
+        );
+        let into_py_at = apply
+            .find("into_py")
+            .unwrap_or_else(|| panic!("missing into_py in {apply}"));
+        let zero_at = apply[into_py_at..]
+            .find("0i64")
+            .map(|rel| into_py_at + rel)
+            .unwrap_or_else(|| panic!("0i64 is not the into_py operand in {apply}"));
+        let c_null_at = apply
+            .find("PY_NULL")
+            .unwrap_or_else(|| panic!("registration leaves c as PY_NULL: {apply}"));
+        assert!(
+            zero_at < c_null_at,
+            "b is wrapped before c stays PY_NULL: {apply}"
+        );
+        let after_null = &apply[c_null_at..];
+        assert!(
+            !after_null.contains("into_py"),
+            "c is not passed through into_py: {apply}"
         );
     }
 

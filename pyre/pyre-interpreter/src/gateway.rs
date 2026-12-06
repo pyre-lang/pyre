@@ -3619,4 +3619,76 @@ mod tests {
             HOPELESS
         );
     }
+
+    /// `interp2app._getdefaults` stores wrapped positional defaults on
+    /// `Function.defs_w`. `_codecs.ascii_encode` wraps `w_str_new("strict")`;
+    /// `_codecs.encode`'s `Option` errors slot stays `PY_NULL`.
+    #[test]
+    fn ascii_encode_defs_w_holds_wrapped_strict_and_encode_keeps_null_errors() {
+        crate::typedef::init_typeobjects();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_dict_new());
+        crate::module::_codecs::init(pyre_object::gc_roots::shadow_stack_get(ns_slot))
+            .expect("_codecs init");
+        let ascii_encode = unsafe {
+            pyre_object::w_dict_getitem_str(
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                "ascii_encode",
+            )
+            .expect("_codecs.ascii_encode")
+        };
+        let ascii_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(ascii_encode);
+        let defs = unsafe {
+            crate::function::function_get_defaults(pyre_object::gc_roots::shadow_stack_get(
+                ascii_slot,
+            ))
+        };
+        let defs_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(defs);
+        assert!(unsafe {
+            pyre_object::is_tuple(pyre_object::gc_roots::shadow_stack_get(defs_slot))
+        });
+        assert_eq!(
+            unsafe { pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(defs_slot)) },
+            1
+        );
+        let errors = unsafe {
+            pyre_object::w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(defs_slot), 0)
+        }
+        .expect("ascii_encode errors default");
+        let errors_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(errors);
+        let expected = pyre_object::w_str_new("strict");
+        assert!(unsafe {
+            pyre_object::is_str(pyre_object::gc_roots::shadow_stack_get(errors_slot))
+        });
+        assert!(unsafe {
+            pyre_object::w_str_eq_w(
+                pyre_object::gc_roots::shadow_stack_get(errors_slot),
+                expected,
+            )
+        });
+
+        let encode = unsafe {
+            pyre_object::w_dict_getitem_str(
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                "encode",
+            )
+            .expect("_codecs.encode")
+        };
+        let encode_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(encode);
+        let encode_defs = unsafe {
+            crate::function::function_get_defaults(pyre_object::gc_roots::shadow_stack_get(
+                encode_slot,
+            ))
+        };
+        assert!(unsafe { pyre_object::is_tuple(encode_defs) });
+        assert_eq!(unsafe { pyre_object::w_tuple_len(encode_defs) }, 2);
+        let encode_errors =
+            unsafe { pyre_object::w_tuple_getitem(encode_defs, 1) }.unwrap_or(pyre_object::PY_NULL);
+        assert!(encode_errors.is_null());
+    }
 }
