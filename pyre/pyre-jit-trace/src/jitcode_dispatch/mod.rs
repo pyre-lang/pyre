@@ -5099,6 +5099,12 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
                         op.next_pc,
                     );
                     let inline_w_code = recursive_call_inline_w_code(ctx, jd_index, greens_r);
+                    // `perform_call(portal_code)` raises `ChangeFrame`;
+                    // `finishframe` / `make_result_of_lastop` write the dest.
+                    // An unlowered op aborts; it does not residualize
+                    // `recursive_call_*`.
+                    inline_call::keep_residual_recordings_across_suspend::<Sym>();
+                    inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
                     let walked = match inline_call::run_driver_portal_subwalk(
                         ctx,
                         op.pc,
@@ -5392,7 +5398,7 @@ fn recursive_call_inline_w_code<Sym: WalkSym>(
 /// `popframe` the nested portal `note_inline_subwalk_start` pushed, when it
 /// is still on `framestack`. `leave_portal_frame=False` is
 /// `opimpl_jit_merge_point`'s assembler-call arm.
-fn close_nested_recursive_portal(leave_portal_frame: bool) {
+pub(crate) fn close_nested_recursive_portal(leave_portal_frame: bool) {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return;
     };
@@ -5600,6 +5606,8 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
         op.next_pc,
     );
     pin.reload(&mut live);
+    inline_call::keep_residual_recordings_across_suspend::<Sym>();
+    inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
     let walked = match inline_call::run_recursive_portal_subwalk(
         ctx,
         op.pc,

@@ -5804,17 +5804,30 @@ pub(crate) fn try_walker_specialize_newtuple<Sym: WalkSym>(
     };
 
     let pre_body = ctx.trace_ctx.get_trace_position();
-    let mut produced = None;
-    let outcome = try_walker_orthodox_descent_ex(
+    let Some(prep) = prepare_orthodox_descent_with_return(
         ctx,
         op_pc,
+        &SPECIALISED_TUPLE2_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    // `makespecialisedtuple2` return is the BUILD_TUPLE dest
+    // (`make_result_of_lastop`). Dest-write so a nested helper that
+    // suspends does not replay the CALL.
+    let outcome = run_prepared_orthodox_descent_cut(
+        ctx,
+        op_pc,
+        prep,
         &[],
         &[(e0, c0), (e1, c1)],
         &[],
         dst,
         dst_bank,
         &SPECIALISED_TUPLE2_DESCENT,
-        Some(&mut produced),
+        None,
+        true,
+        true,
     )?;
     if !matches!(outcome, Some(DispatchOutcome::Continue)) {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_body);
@@ -5822,7 +5835,7 @@ pub(crate) fn try_walker_specialize_newtuple<Sym: WalkSym>(
     }
     // `setfield_gc` cached `value0` / `value1`. Stamp the pair when the walk
     // published no concrete, so a star-call unpack still sees this allocation.
-    let Some(tuple) = produced else {
+    let Some(tuple) = ctx.registers_r.get(dst) else {
         return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
     };
     if !matches!(
@@ -7412,6 +7425,7 @@ fn descend_named_cell_helper<Sym: WalkSym>(
         &[],
     );
     let (walk_outcome, _walk_start) = match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
             if abort_blackhole_latched() {
                 return Err(error);
@@ -7522,8 +7536,9 @@ pub(crate) fn try_walker_orthodox_unwrap_cell<Sym: WalkSym>(
     Ok(Some((result, result_obj)))
 }
 
-/// Walk `write_cell` for an in-place cell store.  Applies the helper
-/// afterwards so the walk's remaining concrete reads see the write.
+/// Walk `write_cell` for an in-place cell store. Dest-write consume
+/// journals the pre-walk payload and applies `write_cell` only when the
+/// helper body did not already store (`celldict.py write_cell`).
 /// A pointer store runs the cell's write barrier inside
 /// `celldict::write_cell`; an int store does not.
 ///
@@ -7548,6 +7563,9 @@ pub(crate) fn try_walker_orthodox_write_cell<Sym: WalkSym>(
     let Some(jc) = crate::jitcode_runtime::write_cell_jitcode() else {
         return Ok(false);
     };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(false);
+    }
     // Pin before `const_ref` / version-promote: both append to
     // `opencoder.py Trace._ops` and can minor-collect. Re-read the
     // forwarded cell, value, and namespace after every collecting call.
@@ -7569,6 +7587,41 @@ pub(crate) fn try_walker_orthodox_write_cell<Sym: WalkSym>(
     let cell_opref = ctx.trace_ctx.const_ref(stored as i64);
     let stored = pinned_obj(&stored_pin, stored);
     let new_value = pinned_obj(&value_pin, new_value);
+    let (before_int, before_obj, before_obj_pin) = unsafe {
+        if pyre_object::celldict::is_int_mutable_cell(stored) {
+            let cell = stored as *const pyre_object::celldict::IntMutableCell;
+            (Some((*cell).intvalue), None, None)
+        } else if pyre_object::celldict::is_object_mutable_cell(stored) {
+            let cell = stored as *const pyre_object::celldict::ObjectMutableCell;
+            let obj = (*cell).w_value;
+            (
+                None,
+                Some(obj),
+                residual_call::owner_root_if_gc(obj as usize),
+            )
+        } else {
+            (None, None, None)
+        }
+    };
+    let mut pending = Some(PendingHelperConsume::CellWrite {
+        stored,
+        stored_pin: residual_call::owner_root_if_gc(stored as usize),
+        new_value,
+        new_value_pin: residual_call::owner_root_if_gc(new_value as usize),
+        before_int,
+        before_obj,
+        before_obj_pin,
+    });
+    if subwalk_driver_is_active()
+        && let Some(sample) = pending.take()
+    {
+        park_pending_helper_consume::<Sym>(sample);
+    }
+    // `perform_call` / `finishframe` / `make_result_of_lastop` continue
+    // the STORE at the next pc. Journal dest-write consume is the
+    // caller's leftover (`pending_foriter_consume`).
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let saved_fbw_mode = ctx.fbw_mode.clone();
     ctx.fbw_mode.cell_store_helper_subwalk = true;
     let descended = descend_named_cell_helper(
@@ -7579,24 +7632,24 @@ pub(crate) fn try_walker_orthodox_write_cell<Sym: WalkSym>(
         &WRITE_CELL_DESCENT,
     );
     ctx.fbw_mode = saved_fbw_mode;
-    if descended?.is_none() {
-        return Ok(false);
+    match descended {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Err(error) => {
+            let _ = pending.take().or_else(take_pending_helper_consume::<Sym>);
+            return Err(error);
+        }
+        Ok(None) => {
+            let _ = pending.take().or_else(take_pending_helper_consume::<Sym>);
+            return Ok(false);
+        }
+        Ok(Some(_)) => {
+            let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
+            match pending {
+                Some(pending) => apply_pending_helper_consume(ctx, pending),
+                None => Ok(true),
+            }
+        }
     }
-    let stored = pinned_obj(&stored_pin, stored);
-    let new_value = pinned_obj(&value_pin, new_value);
-    if unsafe { pyre_object::celldict::is_int_mutable_cell(stored) } {
-        let cell = stored as *const pyre_object::celldict::IntMutableCell;
-        fbw_cell_store_journal_push(stored, unsafe { (*cell).intvalue });
-    } else if unsafe { pyre_object::celldict::is_object_mutable_cell(stored) } {
-        let cell = stored as *const pyre_object::celldict::ObjectMutableCell;
-        fbw_obj_cell_store_journal_push(stored, unsafe { (*cell).w_value });
-    }
-    let replaced = unsafe { pyre_object::celldict::write_cell(Some(stored), new_value) };
-    if replaced.is_some() {
-        return Ok(false);
-    }
-    ctx.clear_last_exc_value();
-    Ok(true)
 }
 
 /// intobject.py `_truediv` / `descr_truediv` after the `W_IntObject`
@@ -11088,9 +11141,11 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
     };
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    // The slot is session-wide: inside an `except` whose type expression
-    // reads the proxy, it holds the exception the match is about to test.
-    // `finish_inline_callee_return` clears it, so put it back after the walk.
+    // `finishframe` clears `last_exc_value`. A later `last_exc_value` /
+    // `reraise` / `goto_if_exception_mismatch` in this jitcode still
+    // reads the slot. `flatten.py generate_last_exc` emits those ops at
+    // the handler entry before any residual_call; until the portal
+    // lowering matches, put the slot back after this in-place walk.
     let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
     let pytype = <pyre_interpreter::pyframe::frame_locals_proxy::FrameLocalsProxy as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE;
     let proxy_typeobj = pyre_object::pyobject::get_instantiate(unsafe { &*pytype });
@@ -11112,8 +11167,7 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
     );
     // `perform_call` raises `ChangeFrame`; `finishframe` /
     // `make_result_of_lastop` write the dest and `_interpret` continues
-    // the caller after the call. Dest-write restores last_exc from
-    // `PendingSubReturn.exc_before`. The class/key boxes stay live, so
+    // the caller after the call. The class/key boxes stay live, so
     // this residual preamble is not cut at yield.
     keep_residual_recordings_across_suspend::<Sym>();
     resume_residual_caller_by_dest_write::<Sym>();
@@ -11222,8 +11276,8 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         return Ok(None);
     };
     // `try_walker_orthodox_list_setitem` is the STORE_SUBSCR sibling and
-    // does not apply to a `FrameLocalsProxy`; it also does not take this
-    // token (`take_completed_nested_subwalk` is its replay consume).
+    // does not apply to a `FrameLocalsProxy`. Both take this token after
+    // recognition (`pyjitpl.py` `do_residual_or_indirect_call`).
     if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     };
@@ -11260,7 +11314,6 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
     );
     // `perform_call` raises `ChangeFrame`; `finishframe` for a void
     // residual writes nothing and `_interpret` continues after the call.
-    // Dest-write restores last_exc from `PendingSubReturn.exc_before`.
     keep_residual_recordings_across_suspend::<Sym>();
     resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
@@ -11318,6 +11371,8 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         }
         _ => return Err(DispatchError::callee_inline_abort(op_pc, true)),
     }
+    // Same consume-before-call wall as getitem: `finishframe` cleared the
+    // slot and this jitcode may still read it.
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
     Ok(Some(()))
 }
@@ -16601,132 +16656,6 @@ fn list_append_capture_guard<Sym: WalkSym>(
     }
 }
 
-/// Trace position and journal watermarks from the first pass of a list-append
-/// residual that yielded its body to `SubWalkDriver`. Replay finishes the
-/// concrete append, or cuts back here when the body declines.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ListAppendSuspendBookmark {
-    pub(crate) pc: usize,
-    pub(crate) position: majit_metainterp::recorder::TracePosition,
-    pub(crate) promote_journal_before: usize,
-    pub(crate) len_before: usize,
-}
-
-thread_local! {
-    static LIST_APPEND_SUSPEND_BOOKMARK: std::cell::RefCell<Vec<ListAppendSuspendBookmark>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Take the list-append suspend bookmarks and leave the slot empty.
-pub(crate) fn take_list_append_suspend_bookmark() -> Vec<ListAppendSuspendBookmark> {
-    LIST_APPEND_SUSPEND_BOOKMARK.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
-}
-
-/// Replace the list-append suspend bookmarks.
-pub(crate) fn set_list_append_suspend_bookmark(bookmarks: Vec<ListAppendSuspendBookmark>) {
-    LIST_APPEND_SUSPEND_BOOKMARK.with(|slot| *slot.borrow_mut() = bookmarks);
-}
-
-fn begin_list_append_suspend_bookmark(
-    pc: usize,
-    position: majit_metainterp::recorder::TracePosition,
-    promote_journal_before: usize,
-    len_before: usize,
-) {
-    if !subwalk_driver_is_active() {
-        return;
-    }
-    LIST_APPEND_SUSPEND_BOOKMARK.with(|slot| {
-        slot.borrow_mut().push(ListAppendSuspendBookmark {
-            pc,
-            position,
-            promote_journal_before,
-            len_before,
-        });
-    });
-}
-
-fn end_list_append_suspend_bookmark(pc: usize) -> Option<ListAppendSuspendBookmark> {
-    LIST_APPEND_SUSPEND_BOOKMARK.with(|slot| {
-        let mut bookmarks = slot.borrow_mut();
-        if bookmarks.last().is_some_and(|bookmark| bookmark.pc == pc) {
-            bookmarks.pop()
-        } else {
-            None
-        }
-    })
-}
-
-/// Journal and apply the append once the descended body has been recorded.
-fn finish_recorded_list_append<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    walk_outcome: DispatchOutcome,
-    list: pyre_object::PyObjectRef,
-    value: pyre_object::PyObjectRef,
-    len_before: usize,
-) -> Result<(), DispatchError> {
-    match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
-            if finish_inline_callee_return(ctx, result).is_some() {
-                return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op_pc });
-            }
-        }
-        _ => return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op_pc }),
-    }
-    // The sub-walk records the store. Apply it once when the concrete list
-    // has not already grown (`w_list_append` still runs under the lock the
-    // wrapper held; the body walk does not).
-    fbw_list_journal_push_append(list, len_before);
-    if unsafe { pyre_object::w_list_len(list) } == len_before {
-        unsafe { pyre_object::w_list_append(list, value) };
-    }
-    Ok(())
-}
-
-/// `Ok(None)` is the first pass. `Ok(Some(true))` finished the concrete
-/// append after the body was recorded. `Ok(Some(false))` rolled a declined
-/// body back to the first pass's position.
-fn take_list_append_replay<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op: &DecodedOp,
-    list: pyre_object::PyObjectRef,
-    value: pyre_object::PyObjectRef,
-) -> Result<Option<bool>, DispatchError> {
-    let Some(done) = take_completed_nested_subwalk(ctx, op.pc) else {
-        return Ok(None);
-    };
-    let done = orthodox_helper_subwalk_result(done);
-    let bookmark = end_list_append_suspend_bookmark(op.pc);
-    match done {
-        Err(error) if list_append_resume_declines(&error) => {
-            if let Some(bookmark) = bookmark {
-                rollback_list_append_attempt(
-                    ctx,
-                    bookmark.position,
-                    list,
-                    bookmark.len_before,
-                    bookmark.promote_journal_before,
-                );
-            }
-            Ok(Some(false))
-        }
-        Err(error) => Err(error),
-        Ok(outcome) => {
-            let (len_before, list) = match &bookmark {
-                Some(bookmark) => {
-                    let list = fbw_append_promote_journal_at(bookmark.promote_journal_before)
-                        .unwrap_or(list);
-                    (bookmark.len_before, list)
-                }
-                None => (unsafe { pyre_object::w_list_len(list) }, list),
-            };
-            finish_recorded_list_append(ctx, op.pc, outcome, list, value, len_before)?;
-            Ok(Some(true))
-        }
-    }
-}
-
 pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -16772,15 +16701,8 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
     // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
     // resolver) and stays live for the enclosing full-body walk.
     let sym = unsafe { &*sym_ptr };
-
-    match take_list_append_replay(ctx, op, inner_self, value)? {
-        Some(true) => {
-            let none_ref = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-            write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', none_ref)?;
-            return Ok(Some(()));
-        }
-        Some(false) => return Ok(None),
-        None => {}
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
     }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
@@ -16842,17 +16764,26 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
         crate::descr::method_w_self_descr(),
     );
 
-    begin_list_append_suspend_bookmark(op.pc, pre_fold_pos, promote_journal_before, len_before);
     let commit_result = orthodox_list_append_commit(
-        ctx, op, sym, &sub_body, self_ref, value_op, inner_self, value, len_before,
+        ctx,
+        op,
+        sym,
+        &sub_body,
+        self_ref,
+        value_op,
+        inner_self,
+        value,
+        len_before,
+        promote_journal_before,
+        ListAppendCallDest::None {
+            caller_pc: op.pc,
+            dst,
+        },
     );
     match commit_result {
-        Ok(()) => {
-            end_list_append_suspend_bookmark(op.pc);
-        }
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Ok(()) => Ok(Some(())),
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
         Err(error) if list_append_resume_declines(&error) => {
-            end_list_append_suspend_bookmark(op.pc);
             if fbw_debug_abort_enabled() {
                 eprintln!("[decline-why] LIST-APPEND-SUBWALK {}", error.variant_name());
             }
@@ -16863,18 +16794,10 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
                 len_before,
                 promote_journal_before,
             );
-            return Ok(None);
+            Ok(None)
         }
-        Err(error) => {
-            end_list_append_suspend_bookmark(op.pc);
-            return Err(error);
-        }
+        Err(error) => Err(error),
     }
-
-    // The `list.append(x)` call's `None` return (the residual's Ref dst).
-    let none_ref = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-    write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', none_ref)?;
-    Ok(Some(()))
 }
 
 /// The substituted residual a re-routing arm hands back: the funcbox, a minted
@@ -17794,13 +17717,14 @@ pub(crate) fn pinned_obj(
 /// (`try_walker_orthodox_list_append_opcode`) forms.  Stamps the receiver
 /// concrete, pins the value's class (Integer/Float storage), publishes the
 /// single append-site resume coordinate, descends the real `w_list_append`
-/// body as a sub-jitcode walk recording its native array store, then journals + applies the concrete append.  `self_ref` is the receiver list OpRef the
-/// caller supplies (the bound method's `w_self` field, or the opcode's list
-/// operand); `sym` / `sub_body` are the pre-resolved resume source + callee
-/// body.  The caller writes any residual result (the method form's `None`; the
-/// opcode form is void).  Records IR unconditionally — a body sub-walk abort
-/// propagates as `DispatchError` (graceful interpreter fallback), never a wrong
-/// trace.
+/// body as a sub-jitcode walk recording its native array store, then
+/// journals the rewind. Dest write of `None` / the list / void is the
+/// consume (`MIFrame.make_result_of_lastop`). `self_ref` is the receiver
+/// list OpRef the caller supplies (the bound method's `w_self` field, or
+/// the opcode's list operand); `sym` / `sub_body` are the pre-resolved
+/// resume source + callee body. Records IR unconditionally — a body
+/// sub-walk abort propagates as `DispatchError` (graceful interpreter
+/// fallback), never a wrong trace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -17812,6 +17736,8 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     mut inner_self: pyre_object::PyObjectRef,
     mut value: pyre_object::PyObjectRef,
     len_before: usize,
+    promote_journal_before: usize,
+    dest: ListAppendCallDest,
 ) -> Result<(), DispatchError> {
     // The local is a copy of the receiver box (`RefFrontendOp` /
     // `getref_base`). Guards in the caller can minor-collect before this
@@ -17942,8 +17868,28 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // Nested in an active `SubWalkDriver` (list.__init__ descending
     // `proxy_list_append`), the yield would cut this prefix and restore a
     // heap cache that still names it. The append body reads those boxes.
+    // `perform_call` / `finishframe` / `make_result_of_lastop` continue
+    // the caller at the next pc; journal dest-write consume is the
+    // caller's leftover (`pending_foriter_consume`).
+    inner_self = live_box_ref(ctx, self_ref, inner_self);
+    value = live_box_ref(ctx, value_op, value);
+    let mut pending = Some(PendingHelperConsume::ListAppend {
+        list: inner_self,
+        list_pin: residual_call::owner_root_if_gc(inner_self as usize),
+        value,
+        value_pin: residual_call::owner_root_if_gc(value as usize),
+        len_before,
+        promote_journal_before,
+        dest,
+    });
+    if subwalk_driver_is_active()
+        && let Some(sample) = pending.take()
+    {
+        park_pending_helper_consume::<Sym>(sample);
+    }
     keep_residual_recordings_across_suspend::<Sym>();
-    let (walk_outcome, _walk_start) = run_orthodox_helper_subwalk(
+    resume_residual_caller_by_dest_write::<Sym>();
+    let walk = run_orthodox_helper_subwalk(
         ctx,
         op.pc,
         sym,
@@ -17954,7 +17900,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         &[self_ref, value_op],
         &[ConcreteValue::Ref(inner_self), ConcreteValue::Ref(value)],
         &[],
-    )?;
+    );
 
     // Reaching here means the body sub-walk completed without hitting an
     // un-lowered helper: the strategy switch folded over the concrete
@@ -17972,28 +17918,36 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // trace).  The descr-pool wiring above (strategy/header field descrs) is
     // exercised on the way in.
 
-    // Tracing is execution: apply the append + journal the rewind.  The
-    // journal entry is unconditional — it rewinds the receiver to
-    // `len_before` on an aborted walk, whichever side actually grew it.
-    //
-    // The sub-walk normally records the store as IR without touching the
-    // concrete list, so the append below is what applies it.  It is not
-    // guaranteed to: the per-strategy store the descended arm reaches
-    // (`W_ListObject::object_push`, `IntArray::push`, `FloatArray::push`) is a
-    // `residual_call`, and a residual whose funcptr resolves to a real address
-    // is EXECUTED by `try_execute_residual_call_via_executor_inner` rather than only
-    // recorded.  Those three carry runtime bindings, so on a target where the
-    // arm keeps them as residuals the sub-walk has already appended, and
-    // appending again puts the value in twice — one extra element per compiled
-    // append, which is how it surfaces (`len(keep)` 20048 for 20000
-    // iterations, a traceback name list with its last frame doubled).
-    // Re-read the length instead of assuming which side ran: it is the
-    // receiver's own state, so it answers for both.
-    // The helper sub-walk records ops and can minor-collect. The journal
-    // and the concrete append both dereference these objects.
-    inner_self = live_box_ref(ctx, self_ref, inner_self);
-    value = live_box_ref(ctx, value_op, value);
-    finish_recorded_list_append(ctx, op.pc, walk_outcome, inner_self, value, len_before)
+    // Tracing is execution: the body's `setarrayitem_gc` / `setfield_gc`
+    // (`W_ListObject.append`, `rlist.py ll_append`) is the store. Journal
+    // dest-write consume runs once (`make_result_of_lastop`). Re-read
+    // length in that consume so a residual that already executed the
+    // store is not applied twice (`len(keep)` 20048 for 20000 iterations).
+    let (walk_outcome, _walk_start) = match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Ok(pair) => pair,
+        Err(error) if list_append_resume_declines(&error) => {
+            let _ = pending.take().or_else(take_pending_helper_consume::<Sym>);
+            return Err(error);
+        }
+        Err(error) => {
+            let _ = pending.take().or_else(take_pending_helper_consume::<Sym>);
+            return Err(error);
+        }
+    };
+    match walk_outcome {
+        DispatchOutcome::SubReturn { result } => {
+            if finish_inline_callee_return(ctx, result).is_some() {
+                return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op.pc });
+            }
+        }
+        _ => return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op.pc }),
+    }
+    let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
+    if let Some(pending) = pending {
+        apply_pending_helper_consume(ctx, pending)?;
+    }
+    Ok(())
 }
 
 /// Descend the Integer- or Object-strategy `w_list_pop_end_inner` body for a
@@ -18059,6 +18013,9 @@ pub(crate) fn try_walker_orthodox_list_pop<Sym: WalkSym>(
         return Ok(None);
     };
     let sym = unsafe { &*sym_ptr };
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     // `walker_guard_bound_method` appends to `opencoder.py Trace._ops` and
     // can minor-collect; re-read the receiver and the popped item.
@@ -18242,7 +18199,31 @@ pub(crate) fn orthodox_list_pop_commit<Sym: WalkSym>(
     // then returns NULL as the CALL dest.
     let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, HelperReturn::Converted)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
-    let (walk_outcome, walk_start) = run_orthodox_helper_subwalk(
+    let walk_start = ctx.trace_ctx.get_trace_position();
+    let w_item = match popped {
+        PoppedTail::Int(raw_item) => pyre_object::w_int_new(raw_item),
+        PoppedTail::Object(_) => pyre_object::gc_roots::shadow_stack_get(
+            popped_slot.expect("an Object sample is pinned on entry"),
+        ),
+    };
+    let inner_self = pyre_object::gc_roots::shadow_stack_get(self_slot);
+    let mut pending = Some(PendingHelperConsume::ListPop {
+        list: inner_self,
+        list_pin: residual_call::owner_root_if_gc(inner_self as usize),
+        len_before,
+        w_item,
+        item_pin: residual_call::owner_root_if_gc(w_item as usize),
+        walk_start,
+        caller_pc: op.pc,
+    });
+    if subwalk_driver_is_active()
+        && let Some(sample) = pending.take()
+    {
+        park_pending_helper_consume::<Sym>(sample);
+    }
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
+    let walk = run_orthodox_helper_subwalk(
         ctx,
         op.pc,
         sym,
@@ -18253,7 +18234,15 @@ pub(crate) fn orthodox_list_pop_commit<Sym: WalkSym>(
         &[self_ref],
         &[ConcreteValue::Ref(inner_self)],
         &[],
-    )?;
+    );
+    let (walk_outcome, _) = match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = pending.take().or_else(take_pending_helper_consume::<Sym>);
+            return Err(error);
+        }
+    };
 
     let result = match walk_outcome {
         DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
@@ -18262,44 +18251,12 @@ pub(crate) fn orthodox_list_pop_commit<Sym: WalkSym>(
     };
     // The Integer arm commits `ll_list_int_set_len` before it boxes, so a guard
     // recorded after that store would resume at this CALL boundary and pop a
-    // second time. Today none is: the boxing call is short-circuited into
-    // `NewWithVtable` + `SetfieldGc`, and the Object arm boxes nothing. Decline
-    // rather than inherit that as an assumption — the caller cuts back to the
-    // generic residual, which pops exactly once.
-    //
-    // Declining is only safe while the receiver is untouched, so it takes the
-    // same length re-read the commit below does: on a target whose
-    // `ll_list_int_set_len` keeps a runtime binding, the sub-walk executed it
-    // for real rather than recording it, and cutting back to a residual that
-    // pops again is the very double-pop this fold already had to fix on the
-    // append side. In that case the store is a `call`, not a `setfield`, so
-    // the ordering read has nothing to say about it either.
-    let inner_self = pyre_object::gc_roots::shadow_stack_get(self_slot);
-    if unsafe { pyre_object::w_list_len(inner_self) } == len_before
-        && subwalk_guard_follows_store(ctx.trace_ctx, walk_start)
-    {
-        // This decline is an ordering verdict on the receiver, not a descent
-        // that reached an unlowered helper, so there is no symbolic address to
-        // carry.  Zero is unambiguous: a real symbolic hash always carries the
-        // `SYMBOLIC_FNADDR_BASE` tag.
-        return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
-            pc: op.pc,
-            symbolic: 0,
-        });
-    }
+    // second time. Consume re-checks after dest-write; failing then ends the
+    // walk rather than residualizing a list the body already shrunk.
     write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', result)?;
-
-    let w_item = match popped {
-        PoppedTail::Int(raw_item) => pyre_object::w_int_new(raw_item),
-        PoppedTail::Object(_) => pyre_object::gc_roots::shadow_stack_get(
-            popped_slot.expect("an Object sample is pinned on entry"),
-        ),
-    };
-    // `w_int_new` can collect.
-    let inner_self = pyre_object::gc_roots::shadow_stack_get(self_slot);
-    fbw_list_journal_push_pop_end(inner_self, len_before, w_item);
-    if unsafe { pyre_object::w_list_len(inner_self) } == len_before {
-        unsafe { pyre_object::w_list_pop_end(inner_self) };
+    let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
+    if let Some(pending) = pending {
+        apply_pending_helper_consume(ctx, pending)?;
     }
     Ok(())
 }
@@ -18351,11 +18308,8 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
     // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
     // resolver) and stays live for the enclosing full-body walk.
     let sym = unsafe { &*sym_ptr };
-
-    match take_list_append_replay(ctx, op, list, value)? {
-        Some(true) => return Ok(Some(())),
-        Some(false) => return Ok(None),
-        None => {}
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
     }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
@@ -18363,17 +18317,23 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
 
     // ── tentative commit ──
     // The receiver list OpRef + value OpRef are the residual's Ref operands.
-    begin_list_append_suspend_bookmark(op.pc, pre_fold_pos, promote_journal_before, len_before);
     let commit_result = orthodox_list_append_commit(
-        ctx, op, sym, &sub_body, r_args[0], r_args[1], list, value, len_before,
+        ctx,
+        op,
+        sym,
+        &sub_body,
+        r_args[0],
+        r_args[1],
+        list,
+        value,
+        len_before,
+        promote_journal_before,
+        ListAppendCallDest::Void,
     );
     match commit_result {
-        Ok(()) => {
-            end_list_append_suspend_bookmark(op.pc);
-        }
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Ok(()) => Ok(Some(())),
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
         Err(error) if list_append_resume_declines(&error) => {
-            end_list_append_suspend_bookmark(op.pc);
             if fbw_debug_abort_enabled() {
                 eprintln!("[decline-why] LIST-APPEND-SUBWALK {}", error.variant_name());
             }
@@ -18384,14 +18344,10 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
                 len_before,
                 promote_journal_before,
             );
-            return Ok(None);
+            Ok(None)
         }
-        Err(error) => {
-            end_list_append_suspend_bookmark(op.pc);
-            return Err(error);
-        }
+        Err(error) => Err(error),
     }
-    Ok(Some(()))
 }
 
 /// `frame_locals_proxy::proxy_list_append` form of the list-append descent.
@@ -18439,30 +18395,34 @@ pub(crate) fn try_walker_orthodox_proxy_list_append<Sym: WalkSym>(
     // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
     // resolver) and stays live for the enclosing full-body walk.
     let sym = unsafe { &*sym_ptr };
-
-    match take_list_append_replay(ctx, op, list, value)? {
-        Some(true) => {
-            write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', r_args[0])?;
-            return Ok(Some(()));
-        }
-        Some(false) => return Ok(None),
-        None => {}
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
     }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let promote_journal_before = fbw_append_promote_journal_len();
 
-    begin_list_append_suspend_bookmark(op.pc, pre_fold_pos, promote_journal_before, len_before);
     let commit_result = orthodox_list_append_commit(
-        ctx, op, sym, &sub_body, r_args[0], r_args[1], list, value, len_before,
+        ctx,
+        op,
+        sym,
+        &sub_body,
+        r_args[0],
+        r_args[1],
+        list,
+        value,
+        len_before,
+        promote_journal_before,
+        ListAppendCallDest::List {
+            caller_pc: op.pc,
+            dst,
+            list_op: r_args[0],
+        },
     );
     match commit_result {
-        Ok(()) => {
-            end_list_append_suspend_bookmark(op.pc);
-        }
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Ok(()) => Ok(Some(())),
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
         Err(error) if list_append_resume_declines(&error) => {
-            end_list_append_suspend_bookmark(op.pc);
             if fbw_debug_abort_enabled() {
                 eprintln!("[decline-why] LIST-APPEND-SUBWALK {}", error.variant_name());
             }
@@ -18473,16 +18433,10 @@ pub(crate) fn try_walker_orthodox_proxy_list_append<Sym: WalkSym>(
                 len_before,
                 promote_journal_before,
             );
-            return Ok(None);
+            Ok(None)
         }
-        Err(error) => {
-            end_list_append_suspend_bookmark(op.pc);
-            return Err(error);
-        }
+        Err(error) => Err(error),
     }
-    // The wrapper returns the same list it appended to.
-    write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', r_args[0])?;
-    Ok(Some(()))
 }
 
 fn canonical_kind_of_class(
@@ -20179,82 +20133,14 @@ fn orthodox_list_setitem_body_and_sym<Sym: WalkSym>(
     Some((sub_body, sym_ptr))
 }
 
-/// Journal and apply the store once the descended body has been recorded.
-///
-/// `pre_fold_pos` is the first-pass cut point. Replay after a nested yield
-/// leaves it `None`: `SubWalkDriver::drive` already cut a declined child,
-/// and a completed body must not drop the prefix
-/// [`keep_residual_recordings_across_suspend`] kept for the helper's boxes.
-fn finish_recorded_list_setitem<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    walk_outcome: Result<DispatchOutcome, DispatchError>,
-    list_op: OpRef,
-    value_op: OpRef,
-    index: i64,
-    pre_fold_pos: Option<majit_metainterp::recorder::TracePosition>,
-) -> Result<Option<()>, DispatchError> {
-    let decline = |ctx: &mut WalkContext<'_, '_, Sym>| {
-        fbw_store_journal_pop();
-        if let Some(pos) = pre_fold_pos {
-            ctx.trace_ctx.cut_trace_with_snapshots(pos);
-        }
-        Ok(None)
-    };
-    let walk_outcome = match walk_outcome {
-        Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
-            if abort_blackhole_latched() {
-                return Err(error);
-            }
-            if fbw_debug_abort_enabled() {
-                eprintln!("[decline-why] LIST-SETITEM-SUBWALK pc={pc}");
-            }
-            return decline(ctx);
-        }
-        Ok(outcome) => outcome,
-        // Nested in an active `SubWalkDriver`, `run_sub_jitcode_walk` yields
-        // the setitem body. Bumping here trips `drive`'s
-        // "sub-walk push occurred after a concrete effect" assert; the
-        // journal root stays for replay (`fbw_store_journal_root` does not
-        // bump). Same arm as `try_walker_orthodox_list_append`.
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
-        Err(error) => {
-            if fbw_debug_abort_enabled() {
-                eprintln!(
-                    "[decline-why] LIST-SETITEM-SUBWALK-ERR pc={op_pc} error={}",
-                    error.variant_name()
-                );
-            }
-            return Err(error);
-        }
-    };
-    match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
-            // `w_list_setitem_inner` returns bool; the opcode discards it.
-            let _ = result;
-        }
-        _ => return decline(ctx),
-    }
-
-    let (Some(_), Some(_)) = (
-        walker_concrete_ref_object(ctx, list_op),
-        walker_concrete_ref_object(ctx, value_op),
-    ) else {
-        return decline(ctx);
-    };
-    fbw_bump_executed_effect("store_journal");
-    // `execute_and_record` runs `executor.execute` then `_record_helper`.
-    // The lowered `list.{int,float,obj}_setitem` (`do_resizable_list_setitem`)
-    // is `setarrayitem_gc_via_heapcache` → `walker_execute_setarrayitem_gc`;
-    // a store that cannot run is `walker_gc_store_not_executed`, which
-    // declines the helper (`inline_subwalk`) instead of `SubReturn`.
-    let _ = index;
-    Ok(Some(()))
-}
-
 /// Descend `w_list_setitem_inner` the way `orthodox_list_append_commit`
 /// descends `w_list_append_inner`: pin class/strategy, unbox the index,
 /// walk the lock-free body, journal the displaced element.
+///
+/// The body's `setarrayitem_gc` (`W_ListObject.setitem`,
+/// `rlist.py ll_setitem_fast`) is the store. Dest-write consume is
+/// pops the journal root on decline (`fbw_store_journal_pop`) and counts
+/// the kept root on the executed-effect odometer on success.
 ///
 /// Returns `Ok(None)` when the body is missing or the walk hits an unlowered
 /// helper. The generic residual then serves the site.
@@ -20269,11 +20155,6 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
     sid: i64,
     index: i64,
 ) -> Result<Option<()>, DispatchError> {
-    // Replay after a nested yield: consume the completed `w_list_setitem_inner`
-    // body without re-pinning or re-journaling (`take_list_append_replay`).
-    if let Some(done) = take_completed_nested_subwalk(ctx, op_pc) {
-        return finish_recorded_list_setitem(ctx, op_pc, done, list_op, value_op, index, None);
-    }
     let Some((sub_body, sym_ptr)) = orthodox_list_setitem_body_and_sym(ctx) else {
         return Ok(None);
     };
@@ -20288,6 +20169,9 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
     ) else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     // The guards below grow the trace (`history.py` `record` → `_record_op`)
     // and can minor-collect. These copies are not boxes; pin them the way
     // `gct_fv_gc_malloc.push_roots` keeps a livevar across the allocation.
@@ -20354,13 +20238,21 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
     // Helper returns bool; STORE_SUBSCR dest is that return (opcode discards it).
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
+        fbw_store_journal_pop();
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
         return Ok(None);
     };
-    // Nested in an active `SubWalkDriver`, the yield would cut this prefix
-    // and restore a heap cache that still names it. The setitem body reads
-    // those boxes (`orthodox_list_append_commit`).
+    // `perform_call` / `finishframe` / `make_result_of_lastop` continue
+    // the STORE at the next pc. The consume pops the journal root on decline
+    // and counts it on success.
+    let mut pending = Some(PendingHelperConsume::ListSetitem);
+    if subwalk_driver_is_active()
+        && let Some(sample) = pending.take()
+    {
+        park_pending_helper_consume::<Sym>(sample);
+    }
     keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -20373,15 +20265,63 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         &[ConcreteValue::Ref(list_obj), ConcreteValue::Ref(value_obj)],
         &[],
     );
-    finish_recorded_list_setitem(
-        ctx,
-        op_pc,
-        walk.map(|(outcome, _)| outcome),
-        list_op,
-        value_op,
-        index,
-        Some(pre_fold_pos),
-    )
+    let pop_journal = |pending: &mut Option<PendingHelperConsume>| {
+        if let Some(consume) = pending.take().or_else(take_pending_helper_consume::<Sym>) {
+            fbw_helper_consume_apply_unsupported_cut(consume);
+        } else {
+            fbw_store_journal_pop();
+        }
+    };
+    let walk_outcome = match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Ok((outcome, _)) => outcome,
+        Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
+            if abort_blackhole_latched() {
+                let _ = pending.take().or_else(take_pending_helper_consume::<Sym>);
+                return Err(error);
+            }
+            if fbw_debug_abort_enabled() {
+                eprintln!("[decline-why] LIST-SETITEM-SUBWALK pc={pc}");
+            }
+            pop_journal(&mut pending);
+            ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+            return Ok(None);
+        }
+        Err(error) => {
+            let _ = pending.take().or_else(take_pending_helper_consume::<Sym>);
+            if fbw_debug_abort_enabled() {
+                eprintln!(
+                    "[decline-why] LIST-SETITEM-SUBWALK-ERR pc={op_pc} error={}",
+                    error.variant_name()
+                );
+            }
+            return Err(error);
+        }
+    };
+    match walk_outcome {
+        DispatchOutcome::SubReturn { result } => {
+            // `w_list_setitem_inner` returns bool; the opcode discards it.
+            let _ = result;
+        }
+        _ => {
+            pop_journal(&mut pending);
+            ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+            return Ok(None);
+        }
+    }
+    let (Some(_), Some(_)) = (
+        walker_concrete_ref_object(ctx, list_op),
+        walker_concrete_ref_object(ctx, value_op),
+    ) else {
+        pop_journal(&mut pending);
+        ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+        return Ok(None);
+    };
+    let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
+    if let Some(pending) = pending {
+        apply_pending_helper_consume(ctx, pending)?;
+    }
+    Ok(Some(()))
 }
 
 /// STORE_SUBSCR on an exact list with a non-negative in-bounds int index.

@@ -10255,15 +10255,15 @@ fn try_perform_call<Sym: WalkSym>(
     // its own frame. Installing it here made nested residual descents save
     // the caller's pc against the callee's unrelated bytecode.
     let exc_before = ctx.last_exc_value();
-    if dst_bank != 'v' {
-        // `perform_call` raises `ChangeFrame`; `finishframe` /
-        // `make_result_of_lastop` write the dest and `_interpret` continues
-        // the caller after the call. An unlowered op in that body aborts
-        // tracing (`pyjitpl.py MIFrame.perform_call`); it does not become
-        // a residual of the native function.
-        keep_residual_recordings_across_suspend::<Sym>();
-        resume_perform_call_caller_by_dest_write::<Sym>();
-    }
+    // `perform_call` raises `ChangeFrame`; `finishframe` /
+    // `make_result_of_lastop` write the dest (or skip it for `_v`) and
+    // `_interpret` continues the caller after the call. An unlowered op
+    // in that body aborts tracing (`pyjitpl.py MIFrame.perform_call`); it
+    // does not become a residual of the native function. Void
+    // `residual_call_*_v` is the same pair: `w_dict_store_checked_inner`
+    // `strategy.setitem` has no result register.
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_perform_call_caller_by_dest_write::<Sym>();
     let walk = run_codewriter_helper_inline_call(
         ctx,
         op_pc,

@@ -492,7 +492,6 @@ pub struct ParkedWalkTls {
     /// Raw pointer to the outer `SubWalkExchange`. Not a GC edge; the
     /// visitor in `walk_parked_walk_tls_stack` must not follow it.
     subwalk_driver: *mut (),
-    list_append_suspend_bookmark: Vec<super::ListAppendSuspendBookmark>,
 }
 
 thread_local! {
@@ -565,7 +564,6 @@ pub fn park_walk_tls() {
         // gives it its own MetaInterp and framestack; the outer `SubWalkDriver`
         // stays on the outer Rust stack.
         subwalk_driver: super::take_subwalk_driver(),
-        list_append_suspend_bookmark: super::take_list_append_suspend_bookmark(),
     };
     PARKED_WALK_TLS_STACK.with(|s| s.borrow_mut().push(parked));
 }
@@ -610,7 +608,6 @@ pub fn restore_walk_tls() {
     super::UNFLUSHED_ESCAPED_CALLEE.with(|c| c.set(parked.unflushed_escaped_callee));
     super::residual_call::restore_inline_frame_tls(parked.inline_frame);
     super::set_subwalk_driver(parked.subwalk_driver);
-    super::set_list_append_suspend_bookmark(parked.list_append_suspend_bookmark);
 }
 
 pub(crate) fn visit_inflight_foriter(
@@ -1496,6 +1493,11 @@ pub(crate) fn fbw_list_journal_push_append(list: pyre_object::PyObjectRef, lengt
     fbw_bump_executed_effect("list_append");
 }
 
+#[cfg(test)]
+pub(crate) fn fbw_list_journal_len() -> usize {
+    FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len())
+}
+
 /// The receiver a residual `jit_list_append` / in-place extend journals.
 ///
 /// `captured` is the copy taken before `execute_residual_call`. That call
@@ -2199,6 +2201,277 @@ pub(crate) struct ForiterPendingHelperConsume {
 impl ForiterPendingHelperConsume {
     fn iter_now(&self) -> pyre_object::PyObjectRef {
         pinned_obj(&self.iter_pin, self.iter)
+    }
+}
+
+/// Dest a list-append CALL still owes after the helper `finishframe`.
+/// Opcode form is void; method form writes `None`; proxy writes the list.
+pub(crate) enum ListAppendCallDest {
+    Void,
+    None {
+        caller_pc: usize,
+        dst: usize,
+    },
+    List {
+        caller_pc: usize,
+        dst: usize,
+        list_op: OpRef,
+    },
+}
+
+/// Caller-opcode bookkeeping after a dest-write helper `finishframe`.
+///
+/// The helper body's `setarrayitem_gc` / `setfield_gc` already applied the
+/// store (`listobject.py W_ListObject.append` / `setitem` / `pop`,
+/// `celldict.py write_cell`). This holds only the pyre journal and dest
+/// write the caller still owes (`pyjitpl.py MIFrame.make_result_of_lastop`).
+pub(crate) enum PendingHelperConsume {
+    /// `fbw_list_journal_push_append`. The body's stores already grew the
+    /// list; `w_list_append` runs only when the length is still `len_before`.
+    ListAppend {
+        list: pyre_object::PyObjectRef,
+        list_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+        value: pyre_object::PyObjectRef,
+        value_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+        len_before: usize,
+        promote_journal_before: usize,
+        dest: ListAppendCallDest,
+    },
+    /// STORE_SUBSCR list: journal root was pushed before the walk; decline
+    /// pops it. The body's `setarrayitem_gc` already bumped the odometer.
+    ListSetitem,
+    /// `fbw_list_journal_push_pop_end`. Dest is the helper result.
+    ListPop {
+        list: pyre_object::PyObjectRef,
+        list_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+        len_before: usize,
+        w_item: pyre_object::PyObjectRef,
+        item_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+        walk_start: majit_metainterp::recorder::TracePosition,
+        caller_pc: usize,
+    },
+    /// Cell journal + in-place `write_cell` when the helper did not store.
+    CellWrite {
+        stored: pyre_object::PyObjectRef,
+        stored_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+        new_value: pyre_object::PyObjectRef,
+        new_value_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+        before_int: Option<i64>,
+        before_obj: Option<pyre_object::PyObjectRef>,
+        before_obj_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+    },
+}
+
+impl PendingHelperConsume {
+    fn list_now(
+        pin: &Option<majit_gc::shadow_stack::OwnerRootGuard>,
+        copied: pyre_object::PyObjectRef,
+    ) -> pyre_object::PyObjectRef {
+        pinned_obj(pin, copied)
+    }
+
+    /// Promote-journal / unjournaled-append rewind after a dest-write decline.
+    /// `cut_trace` of the CALL is the driver's.
+    pub(crate) fn needs_heap_reset(&self) -> bool {
+        matches!(
+            self,
+            PendingHelperConsume::ListAppend { .. } | PendingHelperConsume::ListPop { .. }
+        )
+    }
+}
+
+/// Undo parked bookkeeping when a dest-write child declines to residual.
+/// The driver then cuts to the opcode start (`suspend_trace_position`).
+pub(crate) fn fbw_helper_consume_apply_unsupported_cut(consume: PendingHelperConsume) {
+    match consume {
+        PendingHelperConsume::ListAppend {
+            list,
+            list_pin,
+            value: _,
+            value_pin: _,
+            len_before,
+            promote_journal_before,
+            dest: _,
+        } => {
+            let list = PendingHelperConsume::list_now(&list_pin, list);
+            let promoted = fbw_append_promote_journal_len() > promote_journal_before;
+            while fbw_append_promote_journal_len() > promote_journal_before {
+                fbw_append_promote_journal_rollback_newest();
+            }
+            if !promoted && unsafe { pyre_object::w_list_len(list) } > len_before {
+                fbw_rewind_unjournaled_list_append(list, len_before);
+            }
+        }
+        PendingHelperConsume::ListSetitem => {
+            fbw_store_journal_pop();
+        }
+        PendingHelperConsume::ListPop { .. } | PendingHelperConsume::CellWrite { .. } => {}
+    }
+}
+
+/// Retire parked bookkeeping when the helper raised
+/// (`pyjitpl.py MetaInterp.finishframe_exception`): no dest write and no
+/// re-applied store. A store the body already executed before raising is
+/// journaled so an aborted walk still rewinds it.
+pub(crate) fn fbw_helper_consume_retire_after_raise(consume: PendingHelperConsume) {
+    match consume {
+        PendingHelperConsume::ListAppend {
+            list,
+            list_pin,
+            len_before,
+            ..
+        } => {
+            let list = PendingHelperConsume::list_now(&list_pin, list);
+            if unsafe { pyre_object::w_list_len(list) } > len_before {
+                fbw_list_journal_push_append(list, len_before);
+            }
+        }
+        // The pre-walk journal root already covers a store that ran. It
+        // stays journaled, so it counts on the executed-effect odometer.
+        PendingHelperConsume::ListSetitem => {
+            fbw_bump_executed_effect("store_journal");
+        }
+        PendingHelperConsume::ListPop {
+            list,
+            list_pin,
+            len_before,
+            w_item,
+            item_pin,
+            ..
+        } => {
+            let list = PendingHelperConsume::list_now(&list_pin, list);
+            let w_item = PendingHelperConsume::list_now(&item_pin, w_item);
+            if unsafe { pyre_object::w_list_len(list) } < len_before {
+                fbw_list_journal_push_pop_end(list, len_before, w_item);
+            }
+        }
+        PendingHelperConsume::CellWrite {
+            stored,
+            stored_pin,
+            before_int,
+            before_obj,
+            before_obj_pin,
+            ..
+        } => {
+            let stored = PendingHelperConsume::list_now(&stored_pin, stored);
+            if let Some(before) = before_int {
+                fbw_cell_store_journal_push(stored, before);
+            } else if let Some(before) = before_obj {
+                let before = PendingHelperConsume::list_now(&before_obj_pin, before);
+                fbw_obj_cell_store_journal_push(stored, before);
+            }
+        }
+    }
+}
+
+/// Run parked bookkeeping once the dest-write `finishframe` has written dest.
+///
+/// `Ok(false)`: `write_cell` replaced the cell, so the recorded in-place
+/// store does not describe the namespace any more.
+pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    consume: PendingHelperConsume,
+) -> Result<bool, DispatchError> {
+    match consume {
+        PendingHelperConsume::ListAppend {
+            list,
+            list_pin,
+            value,
+            value_pin,
+            len_before,
+            promote_journal_before: _,
+            dest,
+        } => {
+            let list = PendingHelperConsume::list_now(&list_pin, list);
+            let value = PendingHelperConsume::list_now(&value_pin, value);
+            fbw_list_journal_push_append(list, len_before);
+            if unsafe { pyre_object::w_list_len(list) } == len_before {
+                unsafe { pyre_object::w_list_append(list, value) };
+            }
+            match dest {
+                ListAppendCallDest::Void => {}
+                ListAppendCallDest::None { caller_pc, dst } => {
+                    let none_ref = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
+                    write_residual_call_result_to_dst(ctx, caller_pc, dst, 'r', none_ref)?;
+                }
+                ListAppendCallDest::List {
+                    caller_pc,
+                    dst,
+                    list_op,
+                } => {
+                    write_residual_call_result_to_dst(ctx, caller_pc, dst, 'r', list_op)?;
+                }
+            }
+            Ok(true)
+        }
+        PendingHelperConsume::ListSetitem => {
+            // `fbw_store_journal_root` pushed without bumping; the kept
+            // root is one journal entry on the executed-effect odometer.
+            fbw_bump_executed_effect("store_journal");
+            Ok(true)
+        }
+        PendingHelperConsume::ListPop {
+            list,
+            list_pin,
+            len_before,
+            w_item,
+            item_pin,
+            walk_start,
+            caller_pc,
+        } => {
+            let list = PendingHelperConsume::list_now(&list_pin, list);
+            let w_item = PendingHelperConsume::list_now(&item_pin, w_item);
+            if unsafe { pyre_object::w_list_len(list) } == len_before
+                && subwalk_guard_follows_store(ctx.trace_ctx, walk_start)
+            {
+                return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                    pc: caller_pc,
+                    symbolic: 0,
+                });
+            }
+            fbw_list_journal_push_pop_end(list, len_before, w_item);
+            if unsafe { pyre_object::w_list_len(list) } == len_before {
+                unsafe { pyre_object::w_list_pop_end(list) };
+            }
+            Ok(true)
+        }
+        PendingHelperConsume::CellWrite {
+            stored,
+            stored_pin,
+            new_value,
+            new_value_pin,
+            before_int,
+            before_obj,
+            before_obj_pin,
+        } => {
+            let stored = PendingHelperConsume::list_now(&stored_pin, stored);
+            let new_value = PendingHelperConsume::list_now(&new_value_pin, new_value);
+            let before_obj =
+                before_obj.map(|obj| PendingHelperConsume::list_now(&before_obj_pin, obj));
+            if let Some(before) = before_int {
+                fbw_cell_store_journal_push(stored, before);
+            } else if let Some(before) = before_obj {
+                fbw_obj_cell_store_journal_push(stored, before);
+            }
+            let already_stored = unsafe {
+                if let Some(before) = before_int {
+                    pyre_object::celldict::is_int_mutable_cell(stored)
+                        && (*(stored as *const pyre_object::celldict::IntMutableCell)).intvalue
+                            != before
+                } else if let Some(before) = before_obj {
+                    pyre_object::celldict::is_object_mutable_cell(stored)
+                        && (*(stored as *const pyre_object::celldict::ObjectMutableCell)).w_value
+                            != before
+                } else {
+                    false
+                }
+            };
+            if already_stored {
+                return Ok(true);
+            }
+            let replaced = unsafe { pyre_object::celldict::write_cell(Some(stored), new_value) };
+            Ok(replaced.is_none())
+        }
     }
 }
 

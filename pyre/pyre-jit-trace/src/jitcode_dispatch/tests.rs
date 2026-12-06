@@ -26998,9 +26998,10 @@ fn helper_dest_write_delivers_the_result_before_the_limit_check() {
 /// `_interpret` checks before the handler's first instruction. A nested
 /// call's `SubRaise` caught in this helper is that transition.
 ///
-/// Nested `inline_call_*` under a driver parks the child's `SubRaise` and
-/// residual-replays the CALL (`dispatch_inline_call_*` then `Continue`s to
-/// the handler). The walk-loop parked-completed signal is that check.
+/// Nested `inline_call_*` under a driver parks `pending_raise`
+/// (`resume_residual_caller_by_dest_write`) and continues at the CALL's
+/// `next_pc`. The dest-write apply scans `catch_exception` and checks at
+/// the handler.
 #[test]
 fn helper_caught_subraise_checks_the_limit_at_handler_entry() {
     let int_add = *insns_opname_to_byte()
@@ -27146,11 +27147,11 @@ fn helper_caught_subraise_checks_the_limit_at_handler_entry() {
     );
     assert_eq!(
         direct_after, direct_before,
-        "a nested SubRaise must residual-replay the CALL, not dest-write"
+        "SubRaise dest-write parks pending_raise, not pending_subreturn"
     );
-    assert!(
-        replay_after > replay_before,
-        "the nested SubRaise must residual-replay"
+    assert_eq!(
+        replay_after, replay_before,
+        "a nested inline_call SubRaise must dest-write, not residual-replay"
     );
     let innermost_pc = latched
         .as_ref()
@@ -27160,6 +27161,288 @@ fn helper_caught_subraise_checks_the_limit_at_handler_entry() {
         Some(handler),
         "finishframe_exception must latch at the handler; latch at CALL \
          ({innermost_pc:?}) means the check ran before the handler pc: {latched:?}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// Nested `inline_call_*` helper that hits `abort/` residualizes that CALL
+/// (`take_operator_residual_decline` / `do_residual_call`) instead of
+/// bumping `SUBWALK_CALL_REPLAY`.
+#[test]
+fn inline_call_nested_abort_residualizes_without_replay() {
+    let abort_byte = *insns_opname_to_byte()
+        .get("abort/")
+        .expect("`abort/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([abort_byte]));
+    let mut parent_code = vec![inline_byte, 0x08, 0x00, 0x02, 0x00, 0x01, 0x01, 0x00];
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "nested_abort_parent_helper",
+        parent_code.to_vec(),
+        [0_usize],
+        3,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "nested_abort_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        3,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 3,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 3,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+    ];
+    let regs_i = [a, b, a];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let result = walk(&caller_code, 0, &mut wc);
+    let (_direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Err(DispatchError::OrthodoxSubWalkTraceUnsupported { .. })
+                | Err(DispatchError::AbortMarkerReached { .. })
+                | Ok(_)
+        ),
+        "nested abort residualizes or surfaces the unlowered op: {result:?}"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "a dest-write inline_call decline must not bump SUBWALK_CALL_REPLAY"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// Nested `inline_call_*` `finishframe` dest-writes the helper's return box
+/// (`make_result_of_lastop`) and continues; `SUBWALK_CALL_REPLAY` stays put.
+#[test]
+fn inline_call_nested_int_return_dest_writes_helper_box() {
+    let int_ret = *insns_opname_to_byte()
+        .get("int_return/i")
+        .expect("`int_return/i` must be in insns table");
+    let inline_i = *insns_opname_to_byte()
+        .get("inline_call_ir_i/dIR>i")
+        .expect("`inline_call_ir_i/dIR>i` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([int_ret, 0x00]));
+    let mut parent_code = vec![inline_i, 0x08, 0x00, 0x02, 0x00, 0x01, 0x01, 0x00, 0x02];
+    parent_code.extend([int_ret, 0x02]);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "nested_int_return_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, 9],
+        3,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "nested_int_return_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        3,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 3,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 3,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_i, 0x07, 0x00, 0x02, 0x00, 0x01, 0x01, 0x00, 0x03, void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let c = dummy_int_add_box(&mut tc);
+    let d = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [
+        ConcreteValue::Int(11),
+        ConcreteValue::Int(22),
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+    ];
+    let regs_i = [a, b, c, d];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let result = walk(&caller_code, 0, &mut wc);
+    let dest = wc.registers_i.get(3);
+    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Ok((
+                DispatchOutcome::Terminate {
+                    finish_arg_type: Type::Void,
+                    ..
+                },
+                _
+            ))
+        ),
+        "dest-write must continue into void_return: {result:?}"
+    );
+    assert_eq!(
+        dest,
+        Some(a),
+        "the CALL dest must be the nested helper's returned box"
+    );
+    assert!(
+        direct_after > direct_before,
+        "nested inline_call SubReturn dest-writes (`SUBWALK_DIRECT_RESUME`)"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "nested inline_call SubReturn must not bump SUBWALK_CALL_REPLAY"
     );
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
@@ -27338,6 +27621,216 @@ fn dest_write_residual_subraise_jumps_to_caller_catch_exception() {
     reset_single_frame_blackhole();
 }
 
+/// Dest-write residual CALL whose helper returns NULL with a published
+/// exception: `promote_published_null_return_since` is
+/// `finishframe_exception` of that CALL. A `catch_exception` after the
+/// CALL is searched from `next_pc`; without one the raise leaves the
+/// frame.
+#[test]
+fn dest_write_published_null_raise_searches_caller_catch_exception() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_ir_i/iIRd>i")
+        .expect("`residual_call_ir_i/iIRd>i` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let ref_ret = *insns_opname_to_byte()
+        .get("ref_return/r")
+        .expect("`ref_return/r` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([ref_ret, 0]));
+    let live_byte = crate::state::op_live();
+    for with_handler in [true, false] {
+        // Same residual layout as `dest_write_residual_subraise_jumps_to_caller_catch_exception`
+        // (funcptr i0, I-list [i1, i2], empty R, descr 0, dst i3). The child
+        // `ref_return`s NULL in r0; dest bank does not matter once promote
+        // turns the return into `finishframe_exception`.
+        //
+        // `promote_published_null_return_since` records `GUARD_EXCEPTION`
+        // (`handle_possible_exception`). The trailing `-live-` must be a
+        // startpoint so `after_residual_guard_marker` / `can_decode_live_vars`
+        // can number that helper section (`helper_innermost_resume_frame`).
+        let mut parent_code = vec![residual_byte, 0, 2, 1, 2, 0, 0, 0, 3];
+        let live_pc = parent_code.len();
+        let live_off = crate::state::intern_liveness(&[], &[], &[]).expect("empty live window");
+        parent_code.push(live_byte);
+        parent_code.push((live_off & 0xff) as u8);
+        parent_code.push((live_off >> 8) as u8);
+        let mut startpoints = vec![0_usize, live_pc];
+        if with_handler {
+            let handler = parent_code.len() + 4;
+            parent_code.extend(catch_exception(handler));
+            assert_eq!(
+                parent_code.len(),
+                handler,
+                "handler follows catch_exception"
+            );
+            startpoints.push(handler);
+        }
+        parent_code.push(void_ret);
+        let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+        let suffix = if with_handler { "caught" } else { "uncaught" };
+        let parent_index = install_named_helper_jitcode(
+            &format!("dest_write_published_null_parent_{suffix}"),
+            parent_code.to_vec(),
+            startpoints,
+            4,
+            1,
+        );
+        let child_index = install_named_helper_jitcode(
+            &format!("dest_write_published_null_child_{suffix}"),
+            child_code.to_vec(),
+            [0_usize],
+            0,
+            1,
+        );
+        let child_body = SubJitCodeBody {
+            code: child_code,
+            num_regs_r: 1,
+            num_regs_i: 0,
+            num_regs_f: 0,
+            constants_i: &[],
+            constants_r: &[],
+            constants_f: &[],
+            jitcode_index: Some(child_index),
+        };
+        super::inline_call::arm_test_dest_write_published_null(parent_index, child_body.clone());
+        let parent_body = SubJitCodeBody {
+            code: parent_code,
+            num_regs_r: 1,
+            num_regs_i: 4,
+            num_regs_f: 0,
+            constants_i: &[],
+            constants_r: &[],
+            constants_f: &[],
+            jitcode_index: Some(parent_index),
+        };
+        let lookup = {
+            let parent_body = parent_body.clone();
+            let child_body = child_body.clone();
+            move |idx: usize| match idx {
+                7 => Some(parent_body.clone()),
+                8 => Some(child_body.clone()),
+                _ => None,
+            }
+        };
+        let caller_code = [
+            inline_byte,
+            0x07,
+            0x00,
+            0x02,
+            0x00,
+            0x01,
+            0x01,
+            0x00,
+            void_ret,
+        ];
+        let mut tc = fresh_trace_ctx();
+        let mut regs_r = distinct_const_refs(&mut tc, 4);
+        regs_r[0] = tc.const_ref(0);
+        tc.set_opref_concrete(regs_r[0], majit_ir::Value::Ref(majit_ir::GcRef(0)));
+        let a = dummy_int_add_box(&mut tc);
+        let b = dummy_int_add_box(&mut tc);
+        let mut concrete_i = [
+            ConcreteValue::Int(0),
+            ConcreteValue::Int(0),
+            ConcreteValue::Int(0),
+            ConcreteValue::Int(0),
+        ];
+        let regs_i = [a, b, a, a];
+        tc.clear_merge_points();
+        fbw_store_journal_reset();
+        reset_single_frame_blackhole();
+        let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+        descr_pool[7] = make_jitcode_descr(7);
+        descr_pool[8] = make_jitcode_descr(8);
+        let session = std::cell::RefCell::new(WalkSession::default());
+        // `GUARD_EXCEPTION` numbers a Python portal section outermost
+        // (`looked_inside_helper_resume_frames` / `consume_vable_info`).
+        let (python_index, python_w_code) = install_python_resume_w_code();
+        let mut python_frame = python_level(vec![numbered_helper_parent(python_index, 0)]);
+        python_frame.w_code = python_w_code;
+        session.borrow_mut().framestack.push(python_frame);
+        let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+        let mut wc = WalkContext {
+            frame_state: WalkFrameState::new(WalkFrameStateData {
+                callee_shadow: None,
+                concrete_registers_r: ([]).to_vec(),
+                outer_active_boxes: Vec::new(),
+                ..Default::default()
+            }),
+            inline_callee_consts: None,
+            fbw_mode: FbwWalkMode {
+                transparent_helper_subwalk: true,
+                transparent_helper_effects_at_entry: Some(0),
+                ..test_fbw_mode()
+            },
+            session: &session,
+            registers_r: &RegisterBank::new(regs_r.iter().copied()),
+            registers_i: &RegisterBank::new(regs_i.iter().copied()),
+            registers_f: &RegisterBank::default(),
+            concrete_registers_i: &mut concrete_i,
+            descr_refs: &descr_pool,
+            raw_descrs: RawDescrPool::Global,
+            is_authoritative_executor: true,
+            trace_ctx: &mut tc,
+            is_top_level: true,
+            sub_jitcode_lookup: &lookup,
+            entry_py_pc: EntryPyPc::Py(0),
+            outer_resume_marker_jit_pc: Some(0),
+            outer_jitcode_index: test_outer_resume_jitcode_index(),
+            pending_guard_snapshot_error: None,
+            live_before_jit_pc: usize::MAX,
+            live_after_jit_pc: usize::MAX,
+        };
+        fbw_finish_payload_reset();
+        let result = walk(&caller_code, 0, &mut wc);
+        let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+        drop(wc);
+        assert_eq!(
+            replay_after, replay_before,
+            "published-NULL dest-write must not re-dispatch the CALL (handler={with_handler})"
+        );
+        assert_eq!(
+            direct_after, direct_before,
+            "published-NULL dest-write parks pending_raise, not pending_subreturn \
+             (handler={with_handler})"
+        );
+        if with_handler {
+            assert!(
+                matches!(
+                    result,
+                    Ok((
+                        DispatchOutcome::Terminate {
+                            finish_arg_type: Type::Void,
+                            ..
+                        },
+                        _
+                    ))
+                ),
+                "caught published-NULL dest-write must reach the handler terminator: {result:?}"
+            );
+            assert!(
+                !fbw_finish_is_exception(),
+                "the handler's void_return must finish, not exit_frame_with_exception"
+            );
+        } else {
+            assert!(
+                fbw_finish_is_exception()
+                    || matches!(result, Ok((DispatchOutcome::SubRaise { .. }, _))),
+                "without a catch_exception the published-NULL raise must leave the frame: \
+                 {result:?} finish_is_exception={}",
+                fbw_finish_is_exception()
+            );
+        }
+        fbw_store_journal_reset();
+        reset_single_frame_blackhole();
+    }
+}
+
 /// Dest-write residual CALL whose opcode is void (`residual_call_*_v`) and
 /// whose child `SubReturn`s with no box: `finishframe` /
 /// `make_result_of_lastop` write nothing and `_interpret` continues at
@@ -27485,6 +27978,967 @@ fn dest_write_void_residual_subreturn_continues_at_next_pc() {
         direct_after > direct_before,
         "void dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
          {direct_before} → {direct_after}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// Void `try_perform_call` dest-write (`residual_call_*_v`): `PerformCall`
+/// `finishframe` skips the dest write and `_interpret` continues at
+/// `next_pc`. The CALL is not re-dispatched.
+#[test]
+fn dest_write_void_perform_call_continues_at_next_pc() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_v/iRd")
+        .expect("`residual_call_r_v/iRd` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([void_ret]));
+    let mut parent_code = vec![residual_byte, 0, 0, 0, 0];
+    let parent_next = parent_code.len();
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "dest_write_void_perform_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, parent_next],
+        2,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "dest_write_void_perform_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        0,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    super::inline_call::arm_test_dest_write_void_perform_call(parent_index, child_body.clone());
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 2,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
+    let regs_i = [a, b];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    fbw_finish_payload_reset();
+    let result = walk(&caller_code, 0, &mut wc);
+    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Ok((
+                DispatchOutcome::Terminate {
+                    finish_arg_type: Type::Void,
+                    ..
+                },
+                _
+            ))
+        ),
+        "void PerformCall dest-write must continue at next_pc into void_return: {result:?}"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "a dest-write void PerformCall must not re-dispatch the CALL"
+    );
+    assert!(
+        direct_after > direct_before,
+        "void PerformCall dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
+         {direct_before} → {direct_after}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// Portal `recursive_call_*` dest-write: `perform_call(portal_code)` /
+/// `finishframe` continues at `next_pc`. The CALL is not re-dispatched.
+#[test]
+fn dest_write_recursive_call_subreturn_continues_at_next_pc() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let rec_byte = *insns_opname_to_byte()
+        .get("recursive_call_v/iIRFIRF")
+        .expect("`recursive_call_v/iIRFIRF` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([void_ret]));
+    let mut parent_code = vec![rec_byte, 0, 0, 0, 0, 0, 0, 0];
+    let parent_next = parent_code.len();
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "dest_write_recursive_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, parent_next],
+        2,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "dest_write_recursive_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        0,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    super::inline_call::arm_test_dest_write_void_perform_call(parent_index, child_body.clone());
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 2,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
+    let regs_i = [a, b];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    fbw_finish_payload_reset();
+    let result = walk(&caller_code, 0, &mut wc);
+    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Ok((
+                DispatchOutcome::Terminate {
+                    finish_arg_type: Type::Void,
+                    ..
+                },
+                _
+            ))
+        ),
+        "recursive_call dest-write must continue at next_pc into void_return: {result:?}"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "a dest-write recursive_call must not re-dispatch the CALL"
+    );
+    assert!(
+        direct_after > direct_before,
+        "recursive_call dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
+         {direct_before} → {direct_after}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// Converted `__majit_wrap_type_isinstance` dest-write: the wrapper `W_Bool`
+/// is the CALL dest (`finish_inlined_bool` rewrites it). `finishframe` /
+/// `make_result_of_lastop` continue at `next_pc`. The CALL is not re-dispatched.
+#[test]
+fn dest_write_isinstance_converted_continues_at_next_pc() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("`residual_call_r_r/iRd>r` must be in insns table");
+    let ref_ret = *insns_opname_to_byte()
+        .get("ref_return/r")
+        .expect("`ref_return/r` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([ref_ret, 0]));
+    let mut parent_code = vec![residual_byte, 0, 0, 0, 0, 0];
+    let parent_next = parent_code.len();
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "dest_write_isinstance_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, parent_next],
+        2,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "dest_write_isinstance_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        0,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    super::inline_call::arm_test_dest_write_residual_subraise(parent_index, child_body.clone());
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 2,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
+    let regs_i = [a, b];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    fbw_finish_payload_reset();
+    let result = walk(&caller_code, 0, &mut wc);
+    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Ok((
+                DispatchOutcome::Terminate {
+                    finish_arg_type: Type::Void,
+                    ..
+                },
+                _
+            ))
+        ),
+        "isinstance dest-write must continue at next_pc into void_return: {result:?}"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "a dest-write isinstance wrapper must not re-dispatch the CALL"
+    );
+    assert!(
+        direct_after > direct_before,
+        "isinstance dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
+         {direct_before} → {direct_after}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// `makespecialisedtuple2` dest-write: the helper return is the BUILD_TUPLE
+/// dest (`make_result_of_lastop`). `_interpret` continues at `next_pc`.
+/// The CALL is not re-dispatched.
+#[test]
+fn dest_write_makespecialisedtuple2_continues_at_next_pc() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("`residual_call_r_r/iRd>r` must be in insns table");
+    let ref_ret = *insns_opname_to_byte()
+        .get("ref_return/r")
+        .expect("`ref_return/r` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([ref_ret, 0]));
+    let mut parent_code = vec![residual_byte, 0, 0, 0, 0, 0];
+    let parent_next = parent_code.len();
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "dest_write_tuple2_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, parent_next],
+        2,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "dest_write_tuple2_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        0,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    super::inline_call::arm_test_dest_write_residual_subraise(parent_index, child_body.clone());
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 2,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
+    let regs_i = [a, b];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    fbw_finish_payload_reset();
+    let result = walk(&caller_code, 0, &mut wc);
+    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Ok((
+                DispatchOutcome::Terminate {
+                    finish_arg_type: Type::Void,
+                    ..
+                },
+                _
+            ))
+        ),
+        "tuple2 dest-write must continue at next_pc into void_return: {result:?}"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "a dest-write makespecialisedtuple2 must not re-dispatch the CALL"
+    );
+    assert!(
+        direct_after > direct_before,
+        "tuple2 dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
+         {direct_before} → {direct_after}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// Void dest-write list append whose helper suspends: journal dest-write
+/// consume runs once (`fbw_list_journal_push_append` / maybe `w_list_append`)
+/// and `_interpret` continues at `next_pc`. The CALL is not re-dispatched.
+#[test]
+fn dest_write_void_list_append_consume_applies_once_and_continues_at_next_pc() {
+    let _clear = ClearKeepResidualNestedAbort;
+    use pyre_object::listobject::{w_list_can_append_without_realloc, w_list_len};
+    use pyre_object::{w_int_new, w_list_append};
+
+    fbw_store_journal_reset();
+    let list =
+        pyre_object::listobject::w_list_new(vec![w_int_new(10), w_int_new(20), w_int_new(30)]);
+    unsafe { w_list_append(list, w_int_new(40)) };
+    let len_before = unsafe { w_list_len(list) };
+    assert!(
+        unsafe { w_list_can_append_without_realloc(list) },
+        "post-grow list must have spare capacity for the in-place append"
+    );
+    let value = w_int_new(50);
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_v/iRd")
+        .expect("`residual_call_r_v/iRd` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([void_ret]));
+    let mut parent_code = vec![residual_byte, 0, 0, 0, 0];
+    let parent_next = parent_code.len();
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "dest_write_list_append_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, parent_next],
+        2,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "dest_write_list_append_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        0,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    super::inline_call::arm_test_dest_write_list_append_consume(
+        parent_index,
+        child_body.clone(),
+        PendingHelperConsume::ListAppend {
+            list,
+            list_pin: residual_call::owner_root_if_gc(list as usize),
+            value,
+            value_pin: residual_call::owner_root_if_gc(value as usize),
+            len_before,
+            promote_journal_before: 0,
+            dest: ListAppendCallDest::Void,
+        },
+    );
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 2,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
+    let regs_i = [a, b];
+    tc.clear_merge_points();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let journal_before = fbw_list_journal_len();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    fbw_finish_payload_reset();
+    let result = walk(&caller_code, 0, &mut wc);
+    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Ok((
+                DispatchOutcome::Terminate {
+                    finish_arg_type: Type::Void,
+                    ..
+                },
+                _
+            ))
+        ),
+        "void dest-write list append must continue at next_pc into void_return: {result:?}"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "a dest-write void list append must not re-dispatch the CALL"
+    );
+    assert!(
+        direct_after > direct_before,
+        "void dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
+         {direct_before} → {direct_after}"
+    );
+    assert_eq!(
+        fbw_list_journal_len(),
+        journal_before + 1,
+        "list-append dest-write consume journals once"
+    );
+    assert_eq!(
+        unsafe { w_list_len(list) },
+        len_before + 1,
+        "dummy helper did not store; consume applies w_list_append once"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
+/// Dest-write list append whose helper applied an unjournaled effect then
+/// declined (`OrthodoxSubWalkTraceUnsupported`): the executed-effect guard
+/// ends the walk. Re-dispatching the CALL would append twice.
+#[test]
+fn dest_write_list_append_decline_after_effect_ends_walk() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let _clear_abort = ClearTestHelperArm;
+    use pyre_object::listobject::w_list_len;
+    use pyre_object::{w_int_new, w_list_append};
+
+    fbw_store_journal_reset();
+    let list =
+        pyre_object::listobject::w_list_new(vec![w_int_new(10), w_int_new(20), w_int_new(30)]);
+    unsafe { w_list_append(list, w_int_new(40)) };
+    let len_before = unsafe { w_list_len(list) };
+    let value = w_int_new(50);
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_v/iRd")
+        .expect("`residual_call_r_v/iRd` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([void_ret]));
+    let mut parent_code = vec![residual_byte, 0, 0, 0, 0];
+    let parent_next = parent_code.len();
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "dest_write_list_append_decline_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, parent_next],
+        2,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "dest_write_list_append_decline_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        0,
+        1,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 1,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    super::inline_call::arm_test_dest_write_list_append_consume(
+        parent_index,
+        child_body.clone(),
+        PendingHelperConsume::ListAppend {
+            list,
+            list_pin: residual_call::owner_root_if_gc(list as usize),
+            value,
+            value_pin: residual_call::owner_root_if_gc(value as usize),
+            len_before,
+            promote_journal_before: 0,
+            dest: ListAppendCallDest::Void,
+        },
+    );
+    super::inline_call::arm_test_helper_unjournaled_then_abort(child_index, 0);
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 2,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
+    let regs_i = [a, b];
+    tc.clear_merge_points();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    fbw_finish_payload_reset();
+    let result = walk(&caller_code, 0, &mut wc);
+    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Err(DispatchError::OrthodoxSubWalkTraceUnsupported { .. })
+                | Err(DispatchError::UnexpectedVoidSubReturn { .. })
+        ),
+        "decline after an applied effect must end the walk: {result:?}"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "decline after an applied effect must not re-dispatch the CALL"
+    );
+    assert_eq!(
+        direct_after, direct_before,
+        "a dest-write decline must not park pending_subreturn"
+    );
+    assert_eq!(
+        unsafe { w_list_len(list) },
+        len_before,
+        "decline consume must not apply a second append"
     );
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
@@ -30249,6 +31703,10 @@ fn install_live_helper_jitcode(name: &str, live_i: &[u8], live_r: &[u8]) -> u32 
 }
 
 fn install_python_resume_jitcode() -> u32 {
+    install_python_resume_w_code().0
+}
+
+fn install_python_resume_w_code() -> (u32, usize) {
     use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
     let code = compile_exec("None").expect("test code should compile");
     let w_code = w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ();
@@ -30267,7 +31725,7 @@ fn install_python_resume_jitcode() -> u32 {
     pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![(0, 0)];
     let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
         as *const crate::state::JitCode;
-    unsafe { (*installed).index as u32 }
+    (unsafe { (*installed).index as u32 }, w_code as usize)
 }
 
 fn residual_call_refused_up_front_numbered_may_force(
