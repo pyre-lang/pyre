@@ -4574,17 +4574,32 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
     // codeless slot — a bridge callee's `w_code` is the live wrapper, and the
     // jitcode `newframe` was given is `InlineCalleeConsts.jitcode_index`.
     let (held_helper_parent, helper_level, stored_jitcode_index) = {
-        let session = ctx.session.borrow();
-        let helper_level = session.last_inline().is_some_and(|frame| frame.w_code == 0);
+        let (helper_level, helper_frames) = {
+            let session = ctx.session.borrow();
+            let helper_level = session.last_inline().is_some_and(|frame| frame.w_code == 0);
+            let helper_frames: Vec<(bool, usize, Vec<InlineParentFrame>)> = if helper_level {
+                session
+                    .framestack
+                    .iter()
+                    .rev()
+                    .map(|frame| (frame.is_portal, frame.w_code, frame.parents.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (helper_level, helper_frames)
+        };
+        // Session borrow ends before jitcode_index_names_python_code: that
+        // callee can reach a collection, and walk_session_roots borrows the
+        // session mutably.
         let mut held = None;
         let mut stored = None;
         if helper_level {
-            for frame in session.framestack.iter().rev() {
-                if frame.is_portal {
+            for (is_portal, w_code, parents) in helper_frames {
+                if is_portal {
                     break;
                 }
-                if let Some(parent) = frame
-                    .parents
+                if let Some(parent) = parents
                     .iter()
                     .rev()
                     .find(|parent| jitcode_index_names_python_code(parent.jitcode_index))
@@ -4593,7 +4608,7 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
                     stored = Some(parent.jitcode_index);
                     break;
                 }
-                if frame.w_code != 0 {
+                if w_code != 0 {
                     break;
                 }
             }
@@ -5230,20 +5245,26 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     bool, /* any_blocker */
     bool, /* trailing_blocker */
 ) {
-    let session = ctx.session.borrow();
-    let helper_level_count = session
-        .framestack
-        .iter()
-        .rev()
-        .take_while(|frame| frame.is_helper_level())
-        .count();
-    let split = parent_frames.len().saturating_sub(helper_level_count);
-    let levels: Vec<&InlineFrame> = session
-        .framestack
-        .iter()
-        .rev()
-        .take_while(|frame| frame.is_helper_level())
-        .collect();
+    let (split, helper_entry_array_lens) = {
+        let session = ctx.session.borrow();
+        let helper_level_count = session
+            .framestack
+            .iter()
+            .rev()
+            .take_while(|frame| frame.is_helper_level())
+            .count();
+        let split = parent_frames.len().saturating_sub(helper_level_count);
+        let helper_entry_array_lens: Vec<Option<usize>> = session
+            .framestack
+            .iter()
+            .rev()
+            .take_while(|frame| frame.is_helper_level())
+            .map(|level| level.helper_entry_array_len)
+            .collect();
+        (split, helper_entry_array_lens)
+    };
+    // Session borrow ends before helper_resume_reaches_blocker: that callee can
+    // reach a collection, and walk_session_roots borrows the session mutably.
     let mut sections_have_markers = true;
     let mut ancestor_blocker = false;
     let mut trailing_blocker = false;
@@ -5264,13 +5285,16 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
             }
         }
     }
-    for (frame, level) in parent_frames[split..].iter().zip(levels.iter().rev()) {
+    for (frame, helper_entry_array_len) in parent_frames[split..]
+        .iter()
+        .zip(helper_entry_array_lens.iter().rev())
+    {
         match frame.resume_marker_jit_pc {
             Some(pc) => {
                 if helper_resume_reaches_blocker(
                     frame.jitcode_index as usize,
                     pc,
-                    level.helper_entry_array_len,
+                    *helper_entry_array_len,
                 ) {
                     trailing_blocker = true;
                 }
