@@ -15010,19 +15010,41 @@ impl<'a> Transformer<'a> {
             args.first().and_then(|v| v.concretetype())
         };
         if let Some(list_ty) = list_ty.as_ref()
-            && let Some(kind) = crate::translator::rtyper::rrustvec::rust_vec_item_kind(list_ty)
             && let Some(item_ll) =
                 crate::translator::rtyper::rrustvec::rust_vec_item_lltype(list_ty)
         {
-            return self._handle_raw_resizable_list_call(
-                oopspec_name,
-                op,
-                args,
-                graph,
-                graph_name,
-                kind,
-                item_ll,
-            );
+            let kind = crate::translator::rtyper::rrustvec::rust_vec_item_kind(list_ty);
+            match list_oopspec_storage(oopspec_name) {
+                Some(ListOopspecStorage::HeaderOnly) => {
+                    return self._handle_raw_resizable_list_call(
+                        oopspec_name,
+                        op,
+                        args,
+                        graph,
+                        graph_name,
+                        kind,
+                        item_ll,
+                    );
+                }
+                Some(ListOopspecStorage::Striding) => {
+                    let Some(kind) = kind else {
+                        // Primitive item with no stride-dependent leaf (#2793).
+                        // Residualize; do not take the GcStruct/GcArray fork
+                        // or an Int leaf for a narrower item.
+                        return None;
+                    };
+                    return self._handle_raw_resizable_list_call(
+                        oopspec_name,
+                        op,
+                        args,
+                        graph,
+                        graph_name,
+                        Some(kind),
+                        item_ll,
+                    );
+                }
+                None => return None,
+            }
         }
         // jtransform.py `Transformer._handle_list_call`:
         //   resizable = isinstance(LIST, lltype.GcStruct)
@@ -16437,7 +16459,7 @@ impl<'a> Transformer<'a> {
         args: &[crate::flowspace::model::Variable],
         graph: &mut crate::model::FunctionGraph,
         graph_name: &str,
-        kind: majit_ir::rvec::VecItemKind,
+        kind: Option<majit_ir::rvec::VecItemKind>,
         item_ll: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
     ) -> Option<RewriteResult> {
         use crate::codewriter::type_state::ConcreteType;
@@ -16446,16 +16468,6 @@ impl<'a> Transformer<'a> {
             VecItemKind, vec_word_offset,
         };
         let word = crate::layout::target_word_size();
-        let item_ty = match kind {
-            VecItemKind::Float => ValueType::Float,
-            VecItemKind::Int | VecItemKind::Ref => ValueType::Int,
-        };
-        // `cpu.arraydescrof(Array(ITEM))`. `ITEM` is the header's
-        // `rust_vec_item_lltype` (`ARRAY.OF`); `descr.py` `get_type_flag`
-        // reads its signedness and `sizeof` (`symbolic.get_array_token`).
-        // The item leaf takes the length, and multiplies by that size inside.
-        let array = Some(rust_vec_item_array(item_ll));
-        let array_type_id = Some(rust_vec_item_array_type_id(item_ll));
         let mut ops: Vec<SpaceOperation> = Vec::new();
         let const_int = raw_list_const_int;
         let header_load =
@@ -16488,14 +16500,21 @@ impl<'a> Transformer<'a> {
             )
         };
         let detail = match oopspec_name {
-            // `do_resizable_list_len`: the length word.
-            "list.len" => {
+            // `do_resizable_list_len`: the length word. Header-only: any item.
+            "list.len" | "list.len_foldable" => {
                 let l = args.first()?;
                 header_load(graph, &mut ops, l, VEC_LEN_WORD, op.result.clone());
                 "list.len → raw_load_i(l, len)"
             }
             // `do_resizable_list_getitem`: the buffer word, then the item.
             "list.getitem" => {
+                let kind = kind?;
+                let item_ty = match kind {
+                    VecItemKind::Float => ValueType::Float,
+                    VecItemKind::Int | VecItemKind::Ref => ValueType::Int,
+                };
+                let array = Some(rust_vec_item_array(item_ll));
+                let array_type_id = Some(rust_vec_item_array_type_id(item_ll));
                 let [l, index] = args else {
                     return None;
                 };
@@ -16546,6 +16565,13 @@ impl<'a> Transformer<'a> {
             }
             // `do_resizable_list_setitem`: the buffer word, then the item.
             "list.setitem" => {
+                let kind = kind?;
+                let item_ty = match kind {
+                    VecItemKind::Float => ValueType::Float,
+                    VecItemKind::Int | VecItemKind::Ref => ValueType::Int,
+                };
+                let array = Some(rust_vec_item_array(item_ll));
+                let array_type_id = Some(rust_vec_item_array_type_id(item_ll));
                 let [l, index, item] = args else {
                     return None;
                 };
@@ -16599,6 +16625,7 @@ impl<'a> Transformer<'a> {
             // `OS_RAW_FREE` with the items pointer first. A raw header never
             // takes the GC `newlist_clear` arm.
             "newlist" | "newlist_hint" | "newlist_clear" => {
+                let kind = kind?;
                 let header = op.result.clone()?;
                 let size = const_int(graph, &mut ops, VEC_HEADER_WORDS * word);
                 // `_rewrite_raw_malloc`: `_handle_oopspec_call(op, args,
@@ -19025,6 +19052,29 @@ fn fixed_repeat_identity(
         array,
         clears: fixed_list_clears(&item),
     })
+}
+
+/// Whether a `list.*` / `newlist*` oopspec reads item storage (strides)
+/// or only the header (`jtransform.py` `do_resizable_list_len` reads
+/// length regardless of item width). Header-only ops transform for any
+/// RustVec item; striding ops on a leafless item residualize.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListOopspecStorage {
+    HeaderOnly,
+    Striding,
+}
+
+fn list_oopspec_storage(oopspec_name: &str) -> Option<ListOopspecStorage> {
+    match oopspec_name {
+        "list.len" | "list.len_foldable" => Some(ListOopspecStorage::HeaderOnly),
+        "list.getitem"
+        | "list.getitem_foldable"
+        | "list.setitem"
+        | "newlist"
+        | "newlist_hint"
+        | "newlist_clear" => Some(ListOopspecStorage::Striding),
+        _ => None,
+    }
 }
 
 /// `Ptr(Array)` GC array (`do_fixed_list_*` receiver, `jtransform.py`).
@@ -49490,10 +49540,11 @@ mod tests {
         }
     }
 
-    /// `_handle_raw_resizable_list_call` is reached only for a RustVec
-    /// header (`rust_vec_item_kind`). A raw items `Ptr(Array)` is not a
-    /// header, so `list.ll_arraycopy` is not swallowed there; it reaches
-    /// the GcStruct/GcArray assert.
+    /// `_handle_raw_resizable_list_call` is reached for a RustVec header
+    /// (`rust_vec_item_lltype`). Header-only oopspecs transform without a
+    /// native leaf; striding ops require `rust_vec_item_kind`. A raw items
+    /// `Ptr(Array)` is not a header, so `list.ll_arraycopy` is not swallowed
+    /// there; it reaches the GcStruct/GcArray assert.
     #[test]
     fn raw_items_ptr_array_is_not_a_rustvec_header() {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
@@ -51850,6 +51901,79 @@ mod tests {
                 assert_eq!(value, &item);
             }
         }
+    }
+
+    /// Header-only `list.len` transforms on a leafless Char item; a
+    /// striding `list.getitem` residualizes.
+    #[test]
+    fn handle_list_call_rust_vec_header_only_len_on_char_item() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::rrustvec::{rust_vec_item_kind, rust_vec_lltype};
+        use majit_ir::rvec::{VEC_LEN_WORD, vec_word_offset};
+        let word = crate::layout::target_word_size();
+        let mut graph = FunctionGraph::new("raw_list");
+        let l = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        l.set_concretetype(Some(rust_vec_lltype(&LowLevelType::Char)));
+        assert!(
+            rust_vec_item_kind(&l.concretetype().expect("header")).is_none(),
+            "Char has no native leaf"
+        );
+        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let op = SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::ConstInt(0),
+        };
+        let Some(RewriteResult::Replace(ops)) = transformer._handle_list_call(
+            "list.len",
+            &op,
+            std::slice::from_ref(&l),
+            &mut graph,
+            "raw_list",
+        ) else {
+            panic!("list.len on a Char-item RustVec must lower");
+        };
+        let [.., last] = ops.as_slice() else {
+            unreachable!()
+        };
+        let OpKind::RawLoad {
+            base,
+            offset,
+            item_ty,
+            itemsize,
+            ..
+        } = &last.kind
+        else {
+            panic!("expected RawLoad, got {:?}", last.kind);
+        };
+        assert_eq!(base, &l);
+        assert_eq!(
+            const_int_of(&ops, offset),
+            vec_word_offset(VEC_LEN_WORD, word) as i64
+        );
+        assert_eq!(*item_ty, ValueType::Int);
+        assert_eq!(*itemsize, word);
+        assert_eq!(last.result.as_ref(), Some(&result));
+
+        let got = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let op = SpaceOperation {
+            result: Some(got),
+            kind: OpKind::ConstInt(0),
+        };
+        assert!(
+            transformer
+                ._handle_list_call(
+                    "list.getitem",
+                    &op,
+                    &[l.clone(), index],
+                    &mut graph,
+                    "raw_list",
+                )
+                .is_none(),
+            "list.getitem on a Char-item RustVec residualizes"
+        );
     }
 
     /// `rust_vec_item_array_type_id` is the same key `array_type_id_of_lltype`

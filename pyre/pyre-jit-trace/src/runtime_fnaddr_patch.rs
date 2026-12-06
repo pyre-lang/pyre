@@ -182,11 +182,82 @@ fn runtime_vtable_addr(impl_key: &str, trait_leaf: &str) -> i64 {
         .unwrap_or_else(|| panic!("unresolved dyn impl vtable `{impl_key}` `{trait_leaf}`"))
 }
 
+fn insert_unique_memo_static_addr(map: &mut HashMap<String, i64>, name: String, addr: i64) {
+    if map.contains_key(&name) {
+        panic!("duplicate memo static addr name `{name}`");
+    }
+    map.insert(name, addr);
+}
+
+/// Runtime name → address map for pytypes, refs, and memo rows. Memo
+/// rows are keyed by their encoded pairing name; a second insert of
+/// that name panics rather than overwrite.
+fn runtime_static_addrs_from_tables(
+    pytypes: impl IntoIterator<Item = (String, i64)>,
+    refs: impl IntoIterator<Item = (String, i64)>,
+    memo: impl IntoIterator<Item = (String, i64)>,
+) -> HashMap<String, i64> {
+    let mut runtime_map = HashMap::new();
+    runtime_map.extend(pytypes);
+    runtime_map.extend(refs);
+    for (name, addr) in memo {
+        insert_unique_memo_static_addr(&mut runtime_map, name, addr);
+    }
+    runtime_map
+}
+
+fn production_runtime_static_addrs() -> HashMap<String, i64> {
+    runtime_static_addrs_from_tables(
+        pyre_interpreter::jit_static_pytype_addrs()
+            .into_iter()
+            .map(|(n, a)| (n.to_string(), a)),
+        pyre_interpreter::jit_static_ref_addrs()
+            .into_iter()
+            .map(|(n, a)| (n.to_string(), a)),
+        pyre_interpreter::jit_static_memo_addrs()
+            .into_iter()
+            .map(|(_, _, _, addr, name)| (name, addr)),
+    )
+}
+
+#[cfg(test)]
+fn pair_static_addr_correspondence(
+    runtime_map: &HashMap<String, i64>,
+    build_bindings: impl IntoIterator<Item = (String, i64)>,
+) -> HashMap<i64, i64> {
+    let mut correspondence = HashMap::new();
+    for (name, build_addr) in build_bindings {
+        if let Some(&runtime_addr) = runtime_map.get(&name) {
+            if build_addr != runtime_addr {
+                correspondence.insert(build_addr, runtime_addr);
+            }
+        }
+    }
+    correspondence
+}
+
+#[cfg(test)]
+fn unpaired_build_addrs(
+    runtime_names: impl IntoIterator<Item = String>,
+    build_bindings: impl IntoIterator<Item = (String, i64)>,
+) -> HashMap<i64, String> {
+    let runtime_names: std::collections::HashSet<String> = runtime_names.into_iter().collect();
+    let mut paired: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut unpaired: HashMap<i64, String> = HashMap::new();
+    for (name, build_addr) in build_bindings {
+        if runtime_names.contains(&name) {
+            paired.insert(build_addr);
+        } else {
+            unpaired.insert(build_addr, name);
+        }
+    }
+    unpaired.retain(|addr, _| !paired.contains(addr));
+    unpaired
+}
+
 fn runtime_static_addr_by_name(name: &str) -> Option<i64> {
-    static MAP: LazyLock<HashMap<&'static str, i64>> = LazyLock::new(|| {
-        let mut runtime_map: HashMap<&'static str, i64> = HashMap::new();
-        runtime_map.extend(pyre_interpreter::jit_static_pytype_addrs());
-        runtime_map.extend(pyre_interpreter::jit_static_ref_addrs());
+    static MAP: LazyLock<HashMap<String, i64>> = LazyLock::new(|| {
+        let mut runtime_map = production_runtime_static_addrs();
         insert_minted_exception_class_rows(&mut runtime_map);
         runtime_map
     });
@@ -198,16 +269,20 @@ fn runtime_static_addr_by_name(name: &str) -> Option<i64> {
 /// A name already published by the maps above panics. The pre-existing
 /// `extend` calls still overwrite one another; only a minted row refuses
 /// to replace a name. Two minted rows with one name panic the same way.
-fn insert_minted_exception_class_rows(map: &mut HashMap<&'static str, i64>) {
+fn insert_minted_exception_class_rows<K>(map: &mut HashMap<K, i64>)
+where
+    K: Eq + std::hash::Hash + From<&'static str>,
+{
     for row in crate::minted_exception_classes::MINTED_EXCEPTION_CLASSES {
-        if map.contains_key(row.name) {
+        let name = K::from(row.name);
+        if map.contains_key(&name) {
             panic!(
                 "minted exception class `{}` collides with an existing runtime static name",
                 row.name
             );
         }
         let addr = row.pytype as *const pyre_object::PyType as i64;
-        map.insert(row.name, addr);
+        map.insert(name, addr);
     }
 }
 
@@ -448,23 +523,12 @@ pub fn patch_static_addr_constants(jitcodes: &mut [Arc<JitCode>]) {
 
 #[cfg(test)]
 static STATIC_ADDR_CORRESPONDENCE: LazyLock<HashMap<i64, i64>> = LazyLock::new(|| {
-    let mut runtime_map: HashMap<&'static str, i64> = HashMap::new();
-    runtime_map.extend(pyre_interpreter::jit_static_pytype_addrs());
-    runtime_map.extend(pyre_interpreter::jit_static_ref_addrs());
-
-    let mut correspondence: HashMap<i64, i64> = HashMap::new();
-    for (name, build_addr) in build_time_pytype_bindings()
-        .into_iter()
-        .chain(build_time_ref_bindings())
-    {
-        if let Some(&runtime_addr) = runtime_map.get(name.as_str()) {
-            if build_addr != runtime_addr {
-                correspondence.insert(build_addr, runtime_addr);
-            }
-        }
-    }
-
-    correspondence
+    pair_static_addr_correspondence(
+        &production_runtime_static_addrs(),
+        build_time_pytype_bindings()
+            .into_iter()
+            .chain(build_time_ref_bindings()),
+    )
 });
 
 /// Build addresses whose name the runtime pool cannot re-pair, keyed by the
@@ -489,37 +553,31 @@ static STATIC_ADDR_CORRESPONDENCE: LazyLock<HashMap<i64, i64>> = LazyLock::new(|
 /// one address, and the constant then belongs to the name that re-pairs.
 #[cfg(test)]
 static UNPAIRED_BUILD_ADDRS: LazyLock<HashMap<i64, String>> = LazyLock::new(|| {
-    let mut runtime_names: std::collections::HashSet<&'static str> =
-        pyre_interpreter::jit_trace_fnaddrs()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-    runtime_names.extend(
-        pyre_interpreter::jit_static_pytype_addrs()
-            .into_iter()
-            .map(|(name, _)| name),
-    );
-    runtime_names.extend(
-        pyre_interpreter::jit_static_ref_addrs()
-            .into_iter()
-            .map(|(name, _)| name),
-    );
-
-    let mut paired: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    let mut unpaired: HashMap<i64, String> = HashMap::new();
-    for (name, build_addr) in build_time_fnaddr_bindings()
+    let runtime_names = pyre_interpreter::jit_trace_fnaddrs()
         .into_iter()
-        .chain(build_time_pytype_bindings())
-        .chain(build_time_ref_bindings())
-    {
-        if runtime_names.contains(name.as_str()) {
-            paired.insert(build_addr);
-        } else {
-            unpaired.insert(build_addr, name);
-        }
-    }
-    unpaired.retain(|addr, _| !paired.contains(addr));
-    unpaired
+        .map(|(name, _)| name.to_string())
+        .chain(
+            pyre_interpreter::jit_static_pytype_addrs()
+                .into_iter()
+                .map(|(name, _)| name.to_string()),
+        )
+        .chain(
+            pyre_interpreter::jit_static_ref_addrs()
+                .into_iter()
+                .map(|(name, _)| name.to_string()),
+        )
+        .chain(
+            pyre_interpreter::jit_static_memo_addrs()
+                .into_iter()
+                .map(|(_, _, _, _, name)| name),
+        );
+    unpaired_build_addrs(
+        runtime_names,
+        build_time_fnaddr_bindings()
+            .into_iter()
+            .chain(build_time_pytype_bindings())
+            .chain(build_time_ref_bindings()),
+    )
 });
 
 /// Take out the addresses no runtime name re-pairs, before anything reads them.
@@ -1370,6 +1428,61 @@ mod tests {
 
     fn sentinel(ordinal: i64) -> i64 {
         STR_CONST_SENTINEL_BASE | ordinal
+    }
+
+    fn fixture_memo_name(callee: &str, key: &str, arg: &'static str) -> String {
+        pyre_interpreter::encode_memo_row_name(callee, key, &[pyre_interpreter::MemoArg::Str(arg)])
+    }
+
+    #[test]
+    fn two_memo_rows_pair_by_encoded_name() {
+        let utf8 = fixture_memo_name("get", "fixture::CELL", "utf-8");
+        let latin = fixture_memo_name("get", "fixture::CELL", "latin-1");
+        assert_eq!(utf8, "c3:get|fixture::CELL(s5:utf-8)");
+        assert_eq!(latin, "c3:get|fixture::CELL(s7:latin-1)");
+        let runtime = runtime_static_addrs_from_tables(
+            [],
+            [("fixture::CELL".into(), 0xA0)],
+            [(utf8.clone(), 0x1111), (latin.clone(), 0x2222)],
+        );
+        assert_eq!(runtime.get("fixture::CELL"), Some(&0xA0));
+        assert_eq!(runtime.get(utf8.as_str()), Some(&0x1111));
+        assert_eq!(runtime.get(latin.as_str()), Some(&0x2222));
+        let correspondence = pair_static_addr_correspondence(
+            &runtime,
+            [
+                ("fixture::CELL".into(), 0xaaaa),
+                (utf8.clone(), 0xbbbb),
+                (latin.clone(), 0xcccc),
+            ],
+        );
+        assert_eq!(correspondence.get(&0xaaaa), Some(&0xA0));
+        assert_eq!(correspondence.get(&0xbbbb), Some(&0x1111));
+        assert_eq!(correspondence.get(&0xcccc), Some(&0x2222));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate memo static addr name `c3:get|fixture::CELL(s5:utf-8)`")]
+    fn duplicate_encoded_memo_name_panics() {
+        let name = fixture_memo_name("get", "fixture::CELL", "utf-8");
+        let _ = runtime_static_addrs_from_tables([], [], [(name.clone(), 0x1111), (name, 0x2222)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate memo static addr name `c3:get|fixture::CELL(s5:utf-8)`")]
+    fn encoded_memo_name_equal_to_refs_name_panics() {
+        let name = fixture_memo_name("get", "fixture::CELL", "utf-8");
+        let _ = runtime_static_addrs_from_tables([], [(name.clone(), 0x1111)], [(name, 0x2222)]);
+    }
+
+    #[test]
+    fn unpaired_memo_row_reports_encoded_name() {
+        let utf8 = fixture_memo_name("get", "fixture::CELL", "utf-8");
+        let latin = fixture_memo_name("get", "fixture::CELL", "latin-1");
+        let unpaired =
+            unpaired_build_addrs([utf8.clone()], [(utf8, 0x1111), (latin.clone(), 0x2222)]);
+        assert_eq!(unpaired.get(&0x2222), Some(&latin));
+        assert!(!unpaired.contains_key(&0x1111));
     }
 
     /// Build a fresh `Arc<JitCode>` whose body carries `descs` plus a

@@ -8515,17 +8515,15 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         // `rsiphash.py seed`: a prebuilt 16-byte secret. The Global is a
         // `OnceLock`; the refs row is the initialized `[u8; 16]`
         // `hash_secret` / `get_or_init` return (`bookkeeper.py
-        // immutablevalue` of that object).
+        // immutablevalue` of that object). Payload kind.
         (
             "builtins::HASH_SECRET",
             crate::builtins::hash_secret() as *const [u8; 16] as i64,
         ),
-        // `rlib/cache.py Cache.getorbuild` / `objectmodel.py specialize.memo`:
-        // a build-once value evaluated at translation time. The row is the
-        // same cell the interpreter reads (`PrebuiltText::get`).
+        // MemoTable receiver: the cell's own address (Identity kind).
         (
             "builtins::DEFAULT_ENCODING",
-            crate::builtins::DEFAULT_ENCODING.get(crate::builtins::DEFAULT_ENCODING_TEXT) as i64,
+            &crate::builtins::DEFAULT_ENCODING as *const _ as i64,
         ),
         // `rbigint.py` `class LimitHolder` / `HOLDER = LimitHolder()`.
         // Module global is a prebuilt constant (`flowcontext.py`
@@ -8579,6 +8577,87 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
     v.extend(jit_static_fnptrcell_addrs());
     v.extend(pyre_class_typeidcell_addrs());
     v
+}
+
+/// One constant argument of a `specialize:memo` MemoTable row
+/// (`specialize.py` `MemoTable(funcdesc, args, value)`). Encoder
+/// spellings are injective across kinds: `s<len>:<str>`, `i<decimal>`,
+/// `b0`/`b1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoArg {
+    Str(&'static str),
+    Int(i64),
+    Bool(bool),
+}
+
+/// Refs keys whose row value is the object's own address (Identity).
+/// Every other `jit_static_ref_addrs` row is Payload.
+pub fn jit_static_identity_ref_keys() -> &'static [&'static str] {
+    &["builtins::DEFAULT_ENCODING"]
+}
+
+/// Harvested `specialize:memo` hint key of [`crate::warn::PrebuiltText::get`].
+pub const PREBUILT_TEXT_GET_CALLEE: &str = "warn::PrebuiltText::get";
+
+/// Pairing/intern name of a MemoTable row:
+/// `c<len>:<callee>|{receiver}({args})`. Callee is length-prefixed so a
+/// path that contains `|` cannot collide. Each `MemoArg::Str(s)` is
+/// `s<byte length>:<s>`; `Int(n)` is `i{n}`; `Bool` is `b0`/`b1`. An
+/// empty args tuple is `c<len>:<callee>|{receiver}()`.
+pub fn encode_memo_row_name(callee: &str, key: &str, args: &[MemoArg]) -> String {
+    let mut out = String::with_capacity(callee.len() + key.len() + 16);
+    out.push('c');
+    out.push_str(&callee.len().to_string());
+    out.push(':');
+    out.push_str(callee);
+    out.push('|');
+    out.push_str(key);
+    out.push('(');
+    for (i, arg) in args.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        match arg {
+            MemoArg::Str(s) => {
+                out.push('s');
+                out.push_str(&s.len().to_string());
+                out.push(':');
+                out.push_str(s);
+            }
+            MemoArg::Int(n) => {
+                out.push('i');
+                out.push_str(&n.to_string());
+            }
+            MemoArg::Bool(true) => out.push_str("b1"),
+            MemoArg::Bool(false) => out.push_str("b0"),
+        }
+    }
+    out.push(')');
+    out
+}
+
+fn memo_static_addr(
+    callee: &'static str,
+    key: &'static str,
+    args: Vec<MemoArg>,
+    result: i64,
+) -> (&'static str, &'static str, Vec<MemoArg>, i64, String) {
+    let name = encode_memo_row_name(callee, key, &args);
+    (callee, key, args, result, name)
+}
+
+/// Precomputed `MemoTable` rows: `(callee hint key, receiver static
+/// key, constant key arguments, result address, encoded pairing name)`.
+/// The translator keys the `specialize:memo` fold on
+/// `(callee, receiver, args)` (`specialize.py` `memo` / `all_values`).
+/// The encoded name is the build→runtime pairing key.
+pub fn jit_static_memo_addrs() -> Vec<(&'static str, &'static str, Vec<MemoArg>, i64, String)> {
+    vec![memo_static_addr(
+        PREBUILT_TEXT_GET_CALLEE,
+        "builtins::DEFAULT_ENCODING",
+        vec![MemoArg::Str(crate::builtins::DEFAULT_ENCODING_TEXT)],
+        crate::builtins::DEFAULT_ENCODING.get(crate::builtins::DEFAULT_ENCODING_TEXT) as i64,
+    )]
 }
 
 /// Addresses of every `global_hook!` [`majit_gc::hook_cell::FnPtrCell`]
@@ -8702,15 +8781,17 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        dict_entries_insert_hashed_word, dict_entries_key_obj_at_word,
-        dict_entries_probe_hashed_word, dict_entries_probe_object_word, dyn_impl_vtable_for,
-        dyn_impl_vtables, finditem_str_named_word, handle_alloc_error_word_jit_abi,
+        MemoArg, PREBUILT_TEXT_GET_CALLEE, dict_entries_insert_hashed_word,
+        dict_entries_key_obj_at_word, dict_entries_probe_hashed_word,
+        dict_entries_probe_object_word, dyn_impl_vtable_for, dyn_impl_vtables,
+        encode_memo_row_name, finditem_str_named_word, handle_alloc_error_word_jit_abi,
         interned_residual_inst_path, is_abi_unsound_argument_residual, is_ascii_strategy_item_word,
         is_bytes_strategy_item_word, is_exact_type_word, is_float_strategy_item_word,
         is_list_write_barrier, is_plain_int1_word, is_pyframe_operand_stack_accessor,
-        is_rerunnable_bookkeeping_residual, jit_static_pytype_addrs, jit_static_ref_addrs,
-        jit_trace_fnaddrs, ll_list_ascii_resize_ge_word, ll_list_float_resize_ge_word,
-        ll_list_int_resize_ge_word, ll_list_obj_resize_ge_word, majit_stringbuilder_append_jit_abi,
+        is_rerunnable_bookkeeping_residual, jit_static_identity_ref_keys, jit_static_memo_addrs,
+        jit_static_pytype_addrs, jit_static_ref_addrs, jit_trace_fnaddrs,
+        ll_list_ascii_resize_ge_word, ll_list_float_resize_ge_word, ll_list_int_resize_ge_word,
+        ll_list_obj_resize_ge_word, majit_stringbuilder_append_jit_abi,
         majit_stringbuilder_build_jit_abi, module_dict_getdictvalue_no_unwrapping_pure_word,
         object_dict_getitem_str_hashed_word, object_dict_getitem_str_word, occupied_published_addr,
         pyframe_get_w_globals_word, pyframe_load_global_value_word, pyframe_load_name_value_word,
@@ -10706,12 +10787,86 @@ mod tests {
     }
 
     #[test]
-    fn jit_static_ref_addrs_covers_default_encoding() {
-        let bindings: HashMap<&'static str, i64> = jit_static_ref_addrs().into_iter().collect();
+    fn jit_static_memo_addrs_default_encoding_utf8() {
+        let row = jit_static_memo_addrs()
+            .into_iter()
+            .find(|(_, key, _, _, _)| *key == "builtins::DEFAULT_ENCODING")
+            .expect("builtins::DEFAULT_ENCODING memo row");
+        assert_eq!(row.0, PREBUILT_TEXT_GET_CALLEE);
+        assert_eq!(row.2, vec![MemoArg::Str("utf-8")]);
         assert_eq!(
-            bindings["builtins::DEFAULT_ENCODING"],
+            row.3,
             crate::builtins::DEFAULT_ENCODING.get(crate::builtins::DEFAULT_ENCODING_TEXT) as i64
         );
+        assert_eq!(
+            row.4,
+            encode_memo_row_name(
+                PREBUILT_TEXT_GET_CALLEE,
+                "builtins::DEFAULT_ENCODING",
+                &[MemoArg::Str("utf-8")]
+            )
+        );
+        let refs: HashMap<&'static str, i64> = jit_static_ref_addrs().into_iter().collect();
+        assert_eq!(
+            refs["builtins::DEFAULT_ENCODING"],
+            &crate::builtins::DEFAULT_ENCODING as *const _ as i64
+        );
+        assert!(jit_static_identity_ref_keys().contains(&"builtins::DEFAULT_ENCODING"));
+    }
+
+    #[test]
+    fn jit_static_memo_row_name_production_utf8() {
+        assert_eq!(
+            encode_memo_row_name(
+                PREBUILT_TEXT_GET_CALLEE,
+                "builtins::DEFAULT_ENCODING",
+                &[MemoArg::Str("utf-8")]
+            ),
+            format!(
+                "c{}:{PREBUILT_TEXT_GET_CALLEE}|builtins::DEFAULT_ENCODING(s5:utf-8)",
+                PREBUILT_TEXT_GET_CALLEE.len()
+            )
+        );
+    }
+
+    #[test]
+    fn jit_static_memo_row_name_empty_args() {
+        assert_eq!(
+            encode_memo_row_name("callee", "key", &[]),
+            "c6:callee|key()"
+        );
+    }
+
+    #[test]
+    fn jit_static_memo_row_name_is_injective_in_the_arg_tuple() {
+        let combined = encode_memo_row_name("callee", "key", &[MemoArg::Str("a,\"b)")]);
+        let split =
+            encode_memo_row_name("callee", "key", &[MemoArg::Str("a"), MemoArg::Str("\"b)")]);
+        assert_eq!(combined, "c6:callee|key(s5:a,\"b))");
+        assert_eq!(split, "c6:callee|key(s1:a,s3:\"b))");
+        assert_ne!(combined, split);
+        let comma_paren = encode_memo_row_name("callee", "key", &[MemoArg::Str("a,b)")]);
+        let split_paren =
+            encode_memo_row_name("callee", "key", &[MemoArg::Str("a"), MemoArg::Str("b)")]);
+        assert_eq!(comma_paren, "c6:callee|key(s4:a,b))");
+        assert_eq!(split_paren, "c6:callee|key(s1:a,s2:b))");
+        assert_ne!(comma_paren, split_paren);
+    }
+
+    #[test]
+    fn jit_static_memo_row_name_is_injective_across_arg_kinds_and_callee() {
+        let str_one = encode_memo_row_name("callee", "key", &[MemoArg::Str("1")]);
+        let int_one = encode_memo_row_name("callee", "key", &[MemoArg::Int(1)]);
+        let bool_true = encode_memo_row_name("callee", "key", &[MemoArg::Bool(true)]);
+        assert_eq!(str_one, "c6:callee|key(s1:1)");
+        assert_eq!(int_one, "c6:callee|key(i1)");
+        assert_eq!(bool_true, "c6:callee|key(b1)");
+        assert_ne!(str_one, int_one);
+        assert_ne!(str_one, bool_true);
+        assert_ne!(int_one, bool_true);
+        let other = encode_memo_row_name("other", "key", &[MemoArg::Str("1")]);
+        assert_eq!(other, "c5:other|key(s1:1)");
+        assert_ne!(str_one, other);
     }
 
     #[test]

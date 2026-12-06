@@ -1763,6 +1763,31 @@ fn real_main() {
     // `HostStaticAddrs::pytypes_by_struct`.
     let static_pytype_by_struct = pyre_interpreter::pyre_class_pytype_by_struct_addrs();
     let static_ref_addrs = pyre_interpreter::jit_static_ref_addrs();
+    let static_memo_addrs = pyre_interpreter::jit_static_memo_addrs();
+    let ref_kinds: Vec<(&str, majit_translate::StaticRefKind)> =
+        pyre_interpreter::jit_static_identity_ref_keys()
+            .iter()
+            .map(|key| (*key, majit_translate::StaticRefKind::Identity))
+            .collect();
+    let memo_arg_lists: Vec<Vec<majit_translate::MemoArg<'static>>> = static_memo_addrs
+        .iter()
+        .map(|(_, _, args, _, _)| {
+            args.iter()
+                .map(|arg| match arg {
+                    pyre_interpreter::MemoArg::Str(s) => majit_translate::MemoArg::Str(*s),
+                    pyre_interpreter::MemoArg::Int(n) => majit_translate::MemoArg::Int(*n),
+                    pyre_interpreter::MemoArg::Bool(b) => majit_translate::MemoArg::Bool(*b),
+                })
+                .collect()
+        })
+        .collect();
+    let memo_rows: Vec<majit_translate::MemoRow<'_>> = static_memo_addrs
+        .iter()
+        .zip(memo_arg_lists.iter())
+        .map(|((callee, key, _, result, name), args)| {
+            (*callee, *key, args.as_slice(), *result, name.as_str())
+        })
+        .collect();
     let static_int_values = pyre_interpreter::jit_static_int_values();
     let memo_host_call = specialize_memo_host_call();
     // This driver evaluator implements exactly Cache.getorbuild. The
@@ -1797,6 +1822,8 @@ fn real_main() {
         pytypes: &static_pytype_addrs,
         pytypes_by_struct: &static_pytype_by_struct,
         refs: &static_ref_addrs,
+        ref_kinds: &ref_kinds,
+        memo: &memo_rows,
         int_values: &static_int_values,
         error_carrier: PYRE_ERROR_CARRIER,
         // This interpreter mutates a scalar field through an ordinary
@@ -2584,10 +2611,24 @@ fn real_main() {
             bincode::serialize(&pytype_bindings_owned).unwrap(),
         )
         .unwrap();
-        let ref_bindings_owned: Vec<(String, i64)> = static_ref_addrs
+        let mut ref_bindings_owned: Vec<(String, i64)> = static_ref_addrs
             .iter()
             .map(|(n, a)| ((*n).to_string(), *a))
             .collect();
+        let mut seen_memo_names: Vec<&str> = Vec::new();
+        for (_, _, _, addr, name) in &static_memo_addrs {
+            if seen_memo_names.contains(&name.as_str()) {
+                panic!("duplicate encoded memo name `{name}`");
+            }
+            seen_memo_names.push(name.as_str());
+            if static_ref_addrs
+                .iter()
+                .any(|(key, _)| *key == name.as_str())
+            {
+                panic!("encoded memo name `{name}` is also a refs key");
+            }
+            ref_bindings_owned.push((name.clone(), *addr));
+        }
         std::fs::write(
             format!("{out_dir}/static_ref_bindings.bin"),
             bincode::serialize(&ref_bindings_owned).unwrap(),

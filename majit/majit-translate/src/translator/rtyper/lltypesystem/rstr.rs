@@ -8355,10 +8355,12 @@ pub(crate) fn build_ll_int_helper_graph(
         .into_ref(),
     ]);
 
-    let func = GraphFunc::new(
+    let mut func = GraphFunc::new(
         name.to_string(),
         Constant::new(ConstValue::Dict(Default::default())),
     );
+    // `rlib/jit.py elidable` sets `func._elidable_function_ = True`.
+    func._elidable_function_ = true;
     graph.func = Some(func.clone());
     Ok(helper_pygraph_from_graph(
         graph,
@@ -9720,10 +9722,12 @@ pub(crate) fn build_ll_startswith_helper_graph(
         .into_ref(),
     ]);
 
-    let func = GraphFunc::new(
+    let mut func = GraphFunc::new(
         name.to_string(),
         Constant::new(ConstValue::Dict(Default::default())),
     );
+    // `rlib/jit.py elidable` sets `func._elidable_function_ = True`.
+    func._elidable_function_ = true;
     graph.func = Some(func.clone());
     Ok(helper_pygraph_from_graph(
         graph,
@@ -10028,10 +10032,12 @@ pub(crate) fn build_ll_endswith_helper_graph(
         .into_ref(),
     ]);
 
-    let func = GraphFunc::new(
+    let mut func = GraphFunc::new(
         name.to_string(),
         Constant::new(ConstValue::Dict(Default::default())),
     );
+    // `rlib/jit.py elidable` sets `func._elidable_function_ = True`.
+    func._elidable_function_ = true;
     graph.func = Some(func.clone());
     Ok(helper_pygraph_from_graph(
         graph,
@@ -11173,7 +11179,13 @@ pub(crate) fn build_ll_rfind_char_helper_graph(
     name: &str,
     ptr_lltype: LowLevelType,
 ) -> Result<PyGraph, TyperError> {
-    build_ll_findlike_char_helper_graph(name, ptr_lltype, FindLikeFlavor::Reverse)
+    let mut py = build_ll_findlike_char_helper_graph(name, ptr_lltype, FindLikeFlavor::Reverse)?;
+    // `rlib/jit.py elidable` sets `func._elidable_function_ = True`.
+    py.func._elidable_function_ = true;
+    if let Some(func) = py.graph.borrow_mut().func.as_mut() {
+        func._elidable_function_ = true;
+    }
+    Ok(py)
 }
 
 /// Discriminator for [`build_ll_findlike_char_helper_graph`]: forward
@@ -12730,7 +12742,7 @@ pub(crate) fn build_ll_count_char_helper_graph(
         Constant::new(ConstValue::Dict(Default::default())),
     );
     graph.func = Some(func.clone());
-    Ok(helper_pygraph_from_graph(
+    let mut py = helper_pygraph_from_graph(
         graph,
         vec![
             "s".to_string(),
@@ -12739,7 +12751,13 @@ pub(crate) fn build_ll_count_char_helper_graph(
             "end".to_string(),
         ],
         func,
-    ))
+    );
+    // `rlib/jit.py elidable` sets `func._elidable_function_ = True`.
+    py.func._elidable_function_ = true;
+    if let Some(func) = py.graph.borrow_mut().func.as_mut() {
+        func._elidable_function_ = true;
+    }
+    Ok(py)
 }
 
 /// Synthesise the helper graph for `LLHelpers.ll_stritem_nonneg`
@@ -13555,10 +13573,12 @@ pub(crate) fn build_ll_string_casefold_helper_graph(
         .into_ref(),
     ]);
 
-    let func = GraphFunc::new(
+    let mut func = GraphFunc::new(
         name.to_string(),
         Constant::new(ConstValue::Dict(Default::default())),
     );
+    // `rlib/jit.py elidable` sets `func._elidable_function_ = True`.
+    func._elidable_function_ = true;
     graph.func = Some(func.clone());
     Ok(helper_pygraph_from_graph(
         graph,
@@ -13877,10 +13897,12 @@ pub(crate) fn build_ll_replace_chr_chr_helper_graph(
         .into_ref(),
     ]);
 
-    let func = GraphFunc::new(
+    let mut func = GraphFunc::new(
         name.to_string(),
         Constant::new(ConstValue::Dict(Default::default())),
     );
+    // `rlib/jit.py elidable` sets `func._elidable_function_ = True`.
+    func._elidable_function_ = true;
     graph.func = Some(func.clone());
     Ok(helper_pygraph_from_graph(
         graph,
@@ -15724,7 +15746,18 @@ mod tests {
     #[test]
     fn build_ll_int_synthesizes_base_checked_string_parser_cfg() {
         let helper = build_ll_int_helper_graph("ll_int", STRPTR.clone()).expect("ll_int helper");
+        assert!(
+            helper.func._elidable_function_,
+            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+        );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         {
             let startblock = inner.startblock.borrow();
@@ -16718,7 +16751,18 @@ mod tests {
     fn build_ll_startswith_synthesizes_length_check_then_loop_cfg_for_str() {
         let helper = build_ll_startswith_helper_graph("ll_startswith", STRPTR.clone())
             .expect("build_ll_startswith_helper_graph for STR");
+        assert!(
+            helper.func._elidable_function_,
+            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+        );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         fn pick_exit_target(
             block: &crate::flowspace::model::BlockRef,
@@ -16872,7 +16916,18 @@ mod tests {
     fn build_ll_endswith_synthesizes_offset_loop_cfg_for_str() {
         let helper = build_ll_endswith_helper_graph("ll_endswith", STRPTR.clone())
             .expect("build_ll_endswith_helper_graph for STR");
+        assert!(
+            helper.func._elidable_function_,
+            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+        );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         fn pick_exit_target(
             block: &crate::flowspace::model::BlockRef,
@@ -18045,7 +18100,18 @@ mod tests {
     fn build_ll_count_char_synthesizes_count_accumulator_loop_cfg_for_str() {
         let helper = build_ll_count_char_helper_graph("ll_count_char", STRPTR.clone())
             .expect("build_ll_count_char_helper_graph for STR");
+        assert!(
+            helper.func._elidable_function_,
+            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+        );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         fn pick_exit_target(
             block: &crate::flowspace::model::BlockRef,
@@ -18279,6 +18345,13 @@ mod tests {
             "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
         );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         fn pick_exit_target(
             block: &crate::flowspace::model::BlockRef,
@@ -18346,7 +18419,18 @@ mod tests {
     fn build_ll_rfind_char_synthesizes_reverse_loop_cfg_for_str() {
         let helper = build_ll_rfind_char_helper_graph("ll_rfind_char", STRPTR.clone())
             .expect("build_ll_rfind_char_helper_graph for STR");
+        assert!(
+            helper.func._elidable_function_,
+            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+        );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         fn pick_exit_target(
             block: &crate::flowspace::model::BlockRef,
@@ -18925,7 +19009,18 @@ mod tests {
             build_identity_char_helper_graph,
         )
         .expect("build ll_upper");
+        assert!(
+            helper.func._elidable_function_,
+            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+        );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         let startblock = inner.startblock.borrow();
         let start_ops: Vec<&str> = startblock
@@ -19021,7 +19116,18 @@ mod tests {
             LowLevelType::Char,
         )
         .expect("build ll_replace_chr_chr");
+        assert!(
+            helper.func._elidable_function_,
+            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+        );
         let inner = helper.graph.borrow();
+        assert!(
+            inner
+                .func
+                .as_ref()
+                .is_some_and(|func| func._elidable_function_),
+            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+        );
 
         let startblock = inner.startblock.borrow();
         let start_ops: Vec<&str> = startblock
