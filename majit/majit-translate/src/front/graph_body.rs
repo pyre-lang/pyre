@@ -586,7 +586,17 @@ impl ProvidedCrate {
             let declared = Rc::new(lowering.spec_header_graph(&spec));
             let (krate, tables, body) = (self.clone(), tables.clone(), spec.body.clone());
             let graph = LazyGraph::deferred(declared.clone(), move || {
-                let graph = krate.lowering(&tables, |lowering| lowering.build_spec_body(&body))?;
+                let graph = krate.lowering(&tables, |lowering| {
+                    let graph = lowering.build_spec_body(&body)?;
+                    let _ = lowering.drain_binding_graphs();
+                    if !body.bindings.is_all_one() {
+                        lowering
+                            .finished_binding_graph(body.fn_id, &body.bindings)
+                            .or(Some(graph))
+                    } else {
+                        Some(graph)
+                    }
+                })?;
                 tables.declare_all_queued();
                 let mut graph = stamp_declared(&stamp, graph, &declared);
                 // A spec that folded the const has no sentinel and stays
@@ -623,6 +633,13 @@ impl ProvidedCrate {
         let fd = self.llbc.fn_by_id(def_id)?;
         self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
             Ok(graph) => {
+                let _ = lowering.drain_binding_graphs();
+                let graph = lowering
+                    .finished_binding_graph(
+                        def_id,
+                        &crate::front::repr_binding::BindingKey::all_one(),
+                    )
+                    .unwrap_or(graph);
                 // The header stamp was taken before this body existed, so
                 // it cannot see an unresolved `TraitConst`. Same residual
                 // as `residualize_unresolved_trait_const`: `policy.py`
@@ -658,7 +675,7 @@ fn stamp_declared(
 
 /// The part of a graph its declaration fixes: identity, `FUNC.RESULT`,
 /// and the startblock's parameters with their declared types.
-fn declaration(
+pub(crate) fn declaration(
     graph: &FunctionGraph,
 ) -> (
     GraphKey,

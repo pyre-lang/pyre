@@ -4261,18 +4261,62 @@ impl<'l> CrateLowering<'l> {
     }
 
     /// Lower every declaration the filters admit, then every clause
-    /// specialization those bodies queued.
+    /// specialization those bodies queued. BindingKey callees are
+    /// scheduled during those lowers (`addpendingblock`); the worklist
+    /// drains afterwards and published graphs are the post-fixpoint
+    /// cache entries (`FunctionDesc.cachedgraph`).
     pub(crate) fn lower_all(
         &self,
         module_filter: Option<&std::collections::HashSet<String>>,
         function_filter: Option<&std::collections::HashSet<String>>,
     ) -> Vec<crate::front::semantic::SemanticFunction> {
-        let mut functions: Vec<_> = self
-            .llbc
-            .iter_local_fns()
-            .filter_map(|fd| self.lower_decl(fd, module_filter, function_filter))
-            .collect();
-        functions.extend(self.lower_specs());
+        let mut functions = Vec::new();
+        let mut cache_keys: Vec<(usize, u64, crate::front::repr_binding::BindingKey)> = Vec::new();
+        for fd in self.llbc.iter_local_fns() {
+            if let Some(function) = self.lower_decl(fd, module_filter, function_filter) {
+                cache_keys.push((
+                    functions.len(),
+                    fd.def_id,
+                    crate::front::repr_binding::BindingKey::all_one(),
+                ));
+                functions.push(function);
+            }
+        }
+        while let Some(req) = self.pop_spec() {
+            let fn_id = req.fn_id;
+            let bindings = req.bindings.clone();
+            if let Some(function) = self.lower_spec(req) {
+                if !bindings.is_all_one() {
+                    cache_keys.push((functions.len(), fn_id, bindings));
+                }
+                functions.push(function);
+            }
+        }
+        if let Err(error) = self.drain_binding_graphs() {
+            match error {
+                DeclBuildError::NoBody => {}
+                DeclBuildError::Lower { name, error } => {
+                    self.state
+                        .skipped
+                        .borrow_mut()
+                        .push((name, error.to_string()));
+                }
+            }
+        }
+        {
+            let mut cache = self.state.binding_graphs.borrow_mut();
+            for (idx, fn_id, key) in &cache_keys {
+                let Some(mut graph) = cache.take_finished_graph(*fn_id, key) else {
+                    continue;
+                };
+                // `FunctionDesc.cachedgraph` is the processblock graph.
+                // `GraphStamp::apply` copies the header onto it after
+                // drain (`stamp_declared` / `policy.py` look_inside_graph).
+                let hints = functions[*idx].hints.clone();
+                crate::front::llbc_hints::merge_hints_into_graph(&mut graph, &hints);
+                *functions[*idx].graph_mut() = graph;
+            }
+        }
         functions
     }
 
@@ -4630,20 +4674,12 @@ impl<'l> CrateLowering<'l> {
         // erroring out at program-build time.
         {
             let mut cache = self.state.binding_graphs.borrow_mut();
-            if cache
-                .get_mut(fd.def_id, &key)
+            if !cache
+                .get(fd.def_id, &key)
                 .is_some_and(|entry| entry.in_progress)
             {
-                return Err(DeclBuildError::Lower {
-                    name: instance_leaf(llbc, fd)
-                        .unwrap_or_else(|| decl_module_path_and_name(fd).1),
-                    error: LowerError::Unsupported(
-                        "all-One harvest re-entered an in-progress FunctionDesc._cache entry"
-                            .to_string(),
-                    ),
-                });
+                cache.insert_in_progress(fd.def_id, key.clone());
             }
-            cache.insert_in_progress(fd.def_id, key.clone());
         }
         let graph = match self.lower_decl_unstructured(fd, &body, key.clone()) {
             Ok(graph) => graph,
@@ -4655,15 +4691,12 @@ impl<'l> CrateLowering<'l> {
                 return Err(error);
             }
         };
-        let (return_binding, notify) = self.state.binding_graphs.borrow_mut().store_finished(
+        self.state.binding_graphs.borrow_mut().store_finished(
             fd.def_id,
             key,
             graph.return_binding.clone(),
             None,
         );
-        if !return_binding.is_one() {
-            self.reflow_notify_callers(notify)?;
-        }
         Ok(graph)
     }
 
@@ -4733,22 +4766,41 @@ impl<'l> CrateLowering<'l> {
         }
     }
 
-    fn reflow_notify_callers(
+    /// Post-fixpoint graph from `FunctionDesc.cachedgraph`.
+    pub(crate) fn finished_binding_graph(
         &self,
-        callers: Vec<(u64, crate::front::repr_binding::BindingKey)>,
-    ) -> Result<(), DeclBuildError> {
-        crate::front::repr_binding::reflow_binding_callers(
+        fn_id: u64,
+        key: &crate::front::repr_binding::BindingKey,
+    ) -> Option<crate::model::FunctionGraph> {
+        self.state
+            .binding_graphs
+            .borrow_mut()
+            .take_finished_graph(fn_id, key)
+    }
+
+    /// Drain the annotator worklist (`complete_pending_blocks`).
+    pub(crate) fn drain_binding_graphs(&self) -> Result<(), DeclBuildError> {
+        crate::front::repr_binding::drain_binding_worklist(
             &self.state.binding_graphs,
-            callers,
             |fn_id, bindings| {
-                let Some(fd) = self.llbc.fn_by_id(fn_id) else {
-                    return Err(DeclBuildError::Lower {
-                        name: format!("fn_id={fn_id}"),
-                        error: LowerError::Schema(format!("notify caller FunDecl {fn_id} missing")),
-                    });
-                };
-                let body = prepare_fun_decl_unstructured(self.llbc, fd, &self.state.always_inline)?;
-                self.lower_decl_unstructured(fd, &body, bindings)
+                let result = (|| {
+                    let Some(fd) = fun_decl_by_def_id(self.llbc, fn_id) else {
+                        return Err(DeclBuildError::Lower {
+                            name: format!("fn_id={fn_id}"),
+                            error: LowerError::Schema(format!("pending FunDecl {fn_id} missing")),
+                        });
+                    };
+                    let body =
+                        prepare_fun_decl_unstructured(self.llbc, fd, &self.state.always_inline)?;
+                    self.lower_decl_unstructured(fd, &body, bindings)
+                })();
+                if let Err(DeclBuildError::Lower { name, error }) = &result {
+                    self.state
+                        .skipped
+                        .borrow_mut()
+                        .push((name.clone(), error.to_string()));
+                }
+                result
             },
         )
     }
@@ -5011,6 +5063,10 @@ impl<'l> CrateLowering<'l> {
         if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier) {
             graph.return_type = Some("()".to_string());
         }
+        crate::front::repr_binding::apply_binding_key_to_graph_inputs(
+            &mut graph,
+            &spec.body.bindings,
+        );
         spec.header.graph_stamp().apply(graph)
     }
 
@@ -5056,7 +5112,12 @@ impl<'l> CrateLowering<'l> {
         // Graph names stay on `spec_segments` so `.jitstats` /
         // snapshots do not move. Call resolution uses `spec.segments`.
         let graph_name = spec_segments(llbc, fd, &spec.name).join("::");
+        // Non-generic BindingKey copies share the template body. A
+        // generic spec's substituted body is not the `(fn_id, BindingKey)`
+        // harvest template (`FunctionDesc.cachedgraph` also keys on the
+        // type instantiation).
         if !spec.bindings.is_all_one()
+            && !crate::front::clause_spec::decl_is_generic(fd)
             && let Some(cached) = self
                 .state
                 .binding_graphs
@@ -5106,26 +5167,12 @@ impl<'l> CrateLowering<'l> {
         };
         graph.name = graph_name;
         if !spec.bindings.is_all_one() {
-            let (return_binding, notify) = self.state.binding_graphs.borrow_mut().store_finished(
+            self.state.binding_graphs.borrow_mut().store_finished(
                 spec.fn_id,
                 spec.bindings.clone(),
                 graph.return_binding.clone(),
                 None,
             );
-            if !return_binding.is_one()
-                && let Err(error) = self.reflow_notify_callers(notify)
-            {
-                if record_skip {
-                    let msg = match error {
-                        DeclBuildError::NoBody => "notify reflow missing body".to_string(),
-                        DeclBuildError::Lower { name, error } => {
-                            format!("{name}: {error}")
-                        }
-                    };
-                    skipped.borrow_mut().push((spec.name.clone(), msg));
-                }
-                return None;
-            }
         }
         Some(graph)
     }
@@ -5145,8 +5192,8 @@ pub(crate) struct SpecBody {
     name: String,
     segments: Vec<String>,
     body: majit_charon_reader::ullbc::Unstructured,
-    fn_id: u64,
-    bindings: crate::front::repr_binding::BindingKey,
+    pub(crate) fn_id: u64,
+    pub(crate) bindings: crate::front::repr_binding::BindingKey,
 }
 
 impl DeclaredSpec {
@@ -5362,6 +5409,14 @@ pub(crate) enum DeclBuildError {
     NoBody,
     /// The body did not lower.
     Lower { name: String, error: LowerError },
+}
+
+/// FunDecl the annotator pending id names. Charon corpora index
+/// `fun_decls` by `def_id`; a fixture may store the same id at another
+/// slot, so a miss walks `iter_fun_decls`.
+fn fun_decl_by_def_id(llbc: &Llbc, fn_id: u64) -> Option<&FunDecl> {
+    llbc.fn_by_id(fn_id)
+        .or_else(|| llbc.iter_fun_decls().find(|fd| fd.def_id == fn_id))
 }
 
 /// Harvest-quality Unstructured body: identity rewrite, unreachable
@@ -10684,6 +10739,7 @@ pub(crate) fn lower_function_with_binding_cache(
     let struct_fields = lowering_struct_field_registry(&context);
     let binding_graphs =
         std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
+    let key = crate::front::repr_binding::BindingKey::all_one();
     let graph = crate::local_crates::with_local_crate_root(llbc.crate_name(), || {
         let jitdriver_receiver_roots =
             crate::codewriter::jtransform::default_jitdriver_receiver_roots();
@@ -10704,7 +10760,7 @@ pub(crate) fn lower_function_with_binding_cache(
             &RootStackState::new(llbc),
             &context.gc_root_effects,
             &context.func_hints,
-            crate::front::repr_binding::BindingKey::all_one(),
+            key,
             Some(&binding_graphs),
         )
     })?;
@@ -10912,6 +10968,16 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     });
     let accum = AccumulatorFacts::build(llbc, &u);
     let builder_mode = accum.has_builder;
+    if let Some(cache) = binding_graphs
+        && !cache
+            .borrow()
+            .get(fd.def_id, &input_bindings)
+            .is_some_and(|entry| entry.in_progress)
+    {
+        cache
+            .borrow_mut()
+            .insert_in_progress(fd.def_id, input_bindings.clone());
+    }
     let graph = lower_unstructured_with_static_addrs_and_attrs(
         llbc,
         fd,
@@ -10920,7 +10986,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         jitdriver_receiver_roots,
         struct_field_attrs,
         struct_fields,
-        struct_layouts,
+        struct_layouts.clone(),
         dont_look_inside,
         specialize_memo,
         &std::collections::HashSet::new(),
@@ -10938,15 +11004,53 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         None,
         Some(gc_root_effects),
         func_hints,
-        input_bindings,
+        input_bindings.clone(),
         binding_graphs,
     )?;
-    // Whole-program lowering stamps the header (`graph_stamp`) after the
-    // body. This single-decl entry is the same funcobj; GraphKey occupancy
-    // is `scope_owner_identity`.
-    Ok(graph
+    let graph = graph
         .with_funcobj_identity(scope_owner_identity(llbc, fd))
-        .with_fun_decl_id(fd.def_id))
+        .with_fun_decl_id(fd.def_id);
+    let Some(cache) = binding_graphs else {
+        return Ok(graph);
+    };
+    cache.borrow_mut().store_finished(
+        fd.def_id,
+        input_bindings.clone(),
+        graph.return_binding.clone(),
+        Some(graph),
+    );
+    let empty_oopspec = std::collections::HashSet::new();
+    crate::front::repr_binding::drain_binding_worklist(cache, |fn_id, bindings| {
+        let callee = fun_decl_by_def_id(llbc, fn_id)
+            .ok_or_else(|| LowerError::Schema(format!("pending FunDecl {fn_id} missing")))?;
+        lower_fun_decl_for_bindings(
+            llbc,
+            callee,
+            static_addrs,
+            jitdriver_receiver_roots,
+            struct_field_attrs,
+            struct_fields,
+            struct_layouts.clone(),
+            dont_look_inside,
+            specialize_memo,
+            tombstoned_leaves,
+            gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+            Some(gc_root_effects),
+            func_hints,
+            bindings,
+            Some(cache),
+            None,
+            None,
+            None,
+            &empty_oopspec,
+        )
+    })?;
+    Ok(cache
+        .borrow_mut()
+        .take_finished_graph(fd.def_id, &input_bindings)
+        .expect("root graph is stored after drain"))
 }
 
 #[path = "shadow_stack_erase.rs"]

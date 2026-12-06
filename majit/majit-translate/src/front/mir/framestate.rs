@@ -31,6 +31,8 @@ type InteriorColumn = Vec<(u32, SlotRepr)>;
 #[derive(Clone)]
 pub(in crate::front::mir) enum SlotRepr {
     NonInterior,
+    /// `s_ImpossibleValue` on this slot (`SomeImpossibleValue`).
+    Impossible,
     Interior(Rc<FieldInteriorRepr>),
     ScalarAddress(ScalarAddressKind),
 }
@@ -43,6 +45,8 @@ pub(in crate::front::mir) enum InteriorMerge {
     /// No predecessor has contributed this slot yet (`PackedLocalRow`
     /// / a loop-header seed).
     Unseen,
+    /// `s_ImpossibleValue`: a predecessor contributed bottom.
+    Impossible,
     /// A predecessor contributed a non-interior binding.
     NonInterior,
     /// A predecessor contributed this field-only interior.
@@ -62,6 +66,7 @@ pub(in crate::front::mir) fn merge_field_interior(
 ) -> Result<InteriorMerge, ()> {
     match (acc, incoming) {
         (InteriorMerge::Unseen, other) | (other, InteriorMerge::Unseen) => Ok(other),
+        (InteriorMerge::Impossible, other) | (other, InteriorMerge::Impossible) => Ok(other),
         (InteriorMerge::NonInterior, InteriorMerge::NonInterior) => Ok(InteriorMerge::NonInterior),
         (InteriorMerge::Interior(a), InteriorMerge::Interior(b)) if a.dict_key == b.dict_key => {
             Ok(InteriorMerge::Interior(a))
@@ -77,6 +82,7 @@ pub(in crate::front::mir) fn local_interior_merge(slot: Option<&LocalValue>) -> 
     match slot {
         Some(LocalValue::FieldInterior(_, repr)) => InteriorMerge::Interior(repr.clone()),
         Some(LocalValue::ScalarAddress(_, kind)) => InteriorMerge::ScalarAddress(*kind),
+        Some(LocalValue::Impossible(_)) => InteriorMerge::Impossible,
         Some(_) => InteriorMerge::NonInterior,
         None => InteriorMerge::Unseen,
     }
@@ -97,6 +103,9 @@ pub(in crate::front::mir) fn overlay_interiors(
             }
             SlotRepr::ScalarAddress(kind) => {
                 row[idx] = Some(LocalValue::ScalarAddress(word, *kind));
+            }
+            SlotRepr::Impossible => {
+                row[idx] = Some(LocalValue::Impossible(word));
             }
             SlotRepr::NonInterior => {}
         }
@@ -121,6 +130,7 @@ fn snapshot_interiors(
                 Some(LocalValue::ScalarAddress(_, kind)) => {
                     Some((i as u32, SlotRepr::ScalarAddress(*kind)))
                 }
+                Some(LocalValue::Impossible(_)) => Some((i as u32, SlotRepr::Impossible)),
                 _ => None,
             }
         })
@@ -149,6 +159,7 @@ fn slot_merge_from(
         Ok(at) => match &interiors[at].1 {
             SlotRepr::Interior(repr) => InteriorMerge::Interior(repr.clone()),
             SlotRepr::ScalarAddress(kind) => InteriorMerge::ScalarAddress(*kind),
+            SlotRepr::Impossible => InteriorMerge::Impossible,
             SlotRepr::NonInterior => InteriorMerge::NonInterior,
         },
         Err(_) => absence,
@@ -188,6 +199,9 @@ impl PackedLocalRow {
                 }
                 LocalValue::ScalarAddress(_, kind) => {
                     interiors.push((i as u32, SlotRepr::ScalarAddress(*kind)));
+                }
+                LocalValue::Impossible(_) => {
+                    interiors.push((i as u32, SlotRepr::Impossible));
                 }
                 _ => interiors.push((i as u32, SlotRepr::NonInterior)),
             }
@@ -238,6 +252,9 @@ impl PackedLocalRow {
         interiors_remove(&mut self.interiors, slot as u32);
         match merged {
             InteriorMerge::Unseen => {}
+            InteriorMerge::Impossible => {
+                interiors_insert(&mut self.interiors, slot as u32, SlotRepr::Impossible);
+            }
             InteriorMerge::NonInterior => {
                 interiors_insert(&mut self.interiors, slot as u32, SlotRepr::NonInterior);
             }
@@ -266,6 +283,10 @@ impl PackedLocalRow {
 #[derive(Clone)]
 pub(in crate::front::mir) enum LocalValue {
     One(crate::flowspace::model::Variable),
+    /// `s_ImpossibleValue`: a Call dest whose callee has not reached a
+    /// return yet. The word exists so a provisional graph can lower;
+    /// joins treat it as the identity of union.
+    Impossible(crate::flowspace::model::Variable),
     /// Parent GC pointer with field-only `InteriorPtrRepr` offsets.
     /// `Rc` is shared among copies, overlays, and merges of one binding.
     /// Not interned per key (unlike `RPythonTyper.getrepr`'s `reprs` cache);
@@ -303,6 +324,7 @@ impl LocalValue {
     ) -> Result<crate::flowspace::model::Variable, LowerError> {
         match self {
             LocalValue::One(var)
+            | LocalValue::Impossible(var)
             | LocalValue::FieldInterior(var, _)
             | LocalValue::ScalarAddress(var, _)
             | LocalValue::ItemAddr(var) => Ok(var.clone()),
@@ -329,6 +351,7 @@ impl LocalValue {
             LocalValue::Pair(ptr, len, _, _) => Ok((ptr.clone(), len.clone())),
             LocalValue::SliceIter { index, items, .. } => Ok((index.clone(), items.clone())),
             LocalValue::One(_)
+            | LocalValue::Impossible(_)
             | LocalValue::FieldInterior(_, _)
             | LocalValue::ScalarAddress(_, _)
             | LocalValue::ItemAddr(_) => Err(LowerError::Unsupported(
@@ -343,6 +366,7 @@ impl LocalValue {
     pub(in crate::front::mir) fn link_word(&self) -> crate::flowspace::model::Variable {
         match self {
             LocalValue::One(var)
+            | LocalValue::Impossible(var)
             | LocalValue::FieldInterior(var, _)
             | LocalValue::ScalarAddress(var, _)
             | LocalValue::Pair(var, _, _, _)
@@ -355,6 +379,7 @@ impl LocalValue {
     pub(in crate::front::mir) fn words(&self) -> Vec<crate::flowspace::model::Variable> {
         match self {
             LocalValue::One(var)
+            | LocalValue::Impossible(var)
             | LocalValue::FieldInterior(var, _)
             | LocalValue::ScalarAddress(var, _)
             | LocalValue::ItemAddr(var) => {
@@ -386,6 +411,7 @@ impl LocalValue {
         };
         match self {
             LocalValue::One(var)
+            | LocalValue::Impossible(var)
             | LocalValue::FieldInterior(var, _)
             | LocalValue::ScalarAddress(var, _)
             | LocalValue::ItemAddr(var) => map_word(var),
@@ -575,6 +601,7 @@ impl PackedFrameState {
             match merge_field_interior(self.slot_merge(slot), other.slot_merge(slot)) {
                 Ok(InteriorMerge::Unseen) => {}
                 Ok(InteriorMerge::NonInterior) => {}
+                Ok(InteriorMerge::Impossible) => out.push((slot as u32, SlotRepr::Impossible)),
                 Ok(InteriorMerge::Interior(repr)) => {
                     out.push((slot as u32, SlotRepr::Interior(repr)))
                 }
@@ -602,6 +629,7 @@ impl PackedFrameState {
                         out.push((slot as u32, SlotRepr::NonInterior));
                     }
                 }
+                Ok(InteriorMerge::Impossible) => out.push((slot as u32, SlotRepr::Impossible)),
                 Ok(InteriorMerge::Interior(repr)) => {
                     out.push((slot as u32, SlotRepr::Interior(repr)))
                 }

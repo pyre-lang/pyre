@@ -105,15 +105,6 @@ impl BindingKey {
         self.params.iter().all(|p| matches!(p, ParamBinding::One))
     }
 
-    /// Field-only `InteriorPtrRepr` instantiation (`specialize_argtype` of
-    /// a parentptrtype argument). ScalarAddress-only keys keep today's
-    /// harvest leaf and `dest_scalar_address_kind`.
-    pub(crate) fn has_field_interior(&self) -> bool {
-        self.params
-            .iter()
-            .any(|p| matches!(p, ParamBinding::FieldInterior(_)))
-    }
-
     pub(crate) fn from_params(params: impl IntoIterator<Item = ParamBinding>) -> Self {
         let mut params: Vec<_> = params.into_iter().collect();
         while matches!(params.last(), Some(ParamBinding::One)) {
@@ -131,6 +122,41 @@ impl BindingKey {
             .get(local - 1)
             .cloned()
             .unwrap_or(ParamBinding::One)
+    }
+
+    pub(crate) fn params(&self) -> &[ParamBinding] {
+        &self.params
+    }
+}
+
+/// Rewrite startblock Input ops to the bound Reprs (`callparse.getrinputs`).
+/// FieldInterior formals are `parentptrtype` (`InteriorPtrRepr.lowleveltype`).
+pub(crate) fn apply_binding_key_to_graph_inputs(graph: &mut FunctionGraph, key: &BindingKey) {
+    if key.is_all_one() {
+        return;
+    }
+    let start = graph.startblock;
+    let inputargs = graph.block(start).inputargs.clone();
+    for (i, param) in key.params().iter().enumerate() {
+        let ParamBinding::FieldInterior(dict_key) = param else {
+            continue;
+        };
+        let Some(var) = inputargs.get(i) else {
+            continue;
+        };
+        let class_root = dict_key.owner_fallback.clone();
+        for op in &mut graph.block_mut(start).operations {
+            if op.result.as_ref() != Some(var) {
+                continue;
+            }
+            if let crate::model::OpKind::Input {
+                ty, class_root: cr, ..
+            } = &mut op.kind
+            {
+                *ty = crate::model::ValueType::Ref(Some(class_root.clone()));
+                *cr = Some(class_root.clone());
+            }
+        }
     }
 }
 
@@ -198,29 +224,28 @@ pub(crate) struct BindingCacheEntry {
     pub graph: Option<FunctionGraph>,
     pub return_binding: GraphReturnBinding,
     pub in_progress: bool,
-    /// Callers that read the seed `One` (`RPythonAnnotator.notify`).
+    /// Callers that read this return binding (`RPythonAnnotator.notify`).
     pub notify: Vec<(u64, BindingKey)>,
 }
 
-/// `FunctionDesc.cachedgraph` keyed by `(fn_id, BindingKey)`.
+/// `FunctionDesc.cachedgraph` keyed by `(fn_id, BindingKey)`, plus the
+/// annotator pending worklist (`addpendingblock` / `genpendingblocks`).
 #[derive(Default)]
 pub(crate) struct BindingGraphCache {
     entries: std::collections::HashMap<(u64, BindingKey), BindingCacheEntry>,
+    pending: Vec<(u64, BindingKey)>,
 }
 
 impl BindingGraphCache {
     pub(crate) fn new() -> Self {
         Self {
             entries: std::collections::HashMap::new(),
+            pending: Vec::new(),
         }
     }
 
-    pub(crate) fn get_mut(
-        &mut self,
-        fn_id: u64,
-        bindings: &BindingKey,
-    ) -> Option<&mut BindingCacheEntry> {
-        self.entries.get_mut(&(fn_id, bindings.clone()))
+    pub(crate) fn get(&self, fn_id: u64, bindings: &BindingKey) -> Option<&BindingCacheEntry> {
+        self.entries.get(&(fn_id, bindings.clone()))
     }
 
     pub(crate) fn insert_in_progress(&mut self, fn_id: u64, bindings: BindingKey) {
@@ -228,7 +253,7 @@ impl BindingGraphCache {
             (fn_id, bindings),
             BindingCacheEntry {
                 graph: None,
-                return_binding: GraphReturnBinding::One,
+                return_binding: GraphReturnBinding::Impossible,
                 in_progress: true,
                 notify: Vec::new(),
             },
@@ -265,21 +290,59 @@ impl BindingGraphCache {
             .is_some_and(|entry| !entry.in_progress)
     }
 
+    /// `RPythonAnnotator.notify`: every call that read this return
+    /// binding, including a finished hit (`recursivecall` always records
+    /// `whence`).
+    pub(crate) fn register_notify(
+        &mut self,
+        fn_id: u64,
+        bindings: &BindingKey,
+        caller: (u64, BindingKey),
+    ) {
+        let Some(entry) = self.entries.get_mut(&(fn_id, bindings.clone())) else {
+            return;
+        };
+        if !entry.notify.iter().any(|seen| seen == &caller) {
+            entry.notify.push(caller);
+        }
+    }
+
+    /// `addpendingblock` / `schedulependingblock`.
+    pub(crate) fn enqueue_pending(&mut self, fn_id: u64, bindings: BindingKey) {
+        if !self
+            .pending
+            .iter()
+            .any(|(id, key)| *id == fn_id && key == &bindings)
+        {
+            self.pending.push((fn_id, bindings));
+        }
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Option<(u64, BindingKey)> {
+        self.pending.pop()
+    }
+
+    pub(crate) fn remove_pending(&mut self, fn_id: u64, bindings: &BindingKey) {
+        self.pending
+            .retain(|(id, key)| *id != fn_id || key != bindings);
+    }
+
     /// Drop a failed in-progress entry so a later site is a miss.
     pub(crate) fn abandon(&mut self, fn_id: u64, bindings: &BindingKey) {
         self.entries.remove(&(fn_id, bindings.clone()));
+        self.remove_pending(fn_id, bindings);
     }
 
     /// Clear a finished entry and mark it in-progress for whole-graph re-lower
-    /// (`reflowfromposition`). False when the entry is still on the stack.
+    /// (`reflowfromposition`). Keeps `return_binding` (the current
+    /// annotation) and `notify`. False when the entry is still on the
+    /// stack: the caller re-queues it (`reflowpendingblock`).
     pub(crate) fn invalidate_for_reflow(&mut self, fn_id: u64, bindings: &BindingKey) -> bool {
         match self.entries.get_mut(&(fn_id, bindings.clone())) {
             Some(entry) if entry.in_progress => false,
             Some(entry) => {
                 entry.graph = None;
                 entry.in_progress = true;
-                entry.return_binding = GraphReturnBinding::One;
-                entry.notify.clear();
                 true
             }
             None => {
@@ -289,35 +352,41 @@ impl BindingGraphCache {
         }
     }
 
+    /// Store a finished graph. Keep `notify`. When the return binding
+    /// changed, enqueue notified callers for iterative reflow.
     pub(crate) fn store_finished(
         &mut self,
         fn_id: u64,
         bindings: BindingKey,
         return_binding: GraphReturnBinding,
         graph: Option<FunctionGraph>,
-    ) -> (GraphReturnBinding, Vec<(u64, BindingKey)>) {
-        let notify = if let Some(entry) = self.entries.get_mut(&(fn_id, bindings.clone())) {
-            entry.graph = graph;
-            entry.return_binding = return_binding.clone();
-            entry.in_progress = false;
-            std::mem::take(&mut entry.notify)
-        } else {
-            self.entries.insert(
-                (fn_id, bindings.clone()),
-                BindingCacheEntry {
-                    return_binding: return_binding.clone(),
-                    graph,
-                    in_progress: false,
-                    notify: Vec::new(),
-                },
-            );
-            Vec::new()
-        };
-        let notify = notify
-            .into_iter()
-            .filter(|(id, key)| *id != fn_id || key != &bindings)
-            .collect();
-        (return_binding, notify)
+    ) -> GraphReturnBinding {
+        let (changed, notify) =
+            if let Some(entry) = self.entries.get_mut(&(fn_id, bindings.clone())) {
+                let changed = entry.return_binding != return_binding;
+                entry.graph = graph;
+                entry.return_binding = return_binding.clone();
+                entry.in_progress = false;
+                (changed, entry.notify.clone())
+            } else {
+                self.entries.insert(
+                    (fn_id, bindings.clone()),
+                    BindingCacheEntry {
+                        return_binding: return_binding.clone(),
+                        graph,
+                        in_progress: false,
+                        notify: Vec::new(),
+                    },
+                );
+                (return_binding != GraphReturnBinding::Impossible, Vec::new())
+            };
+        self.remove_pending(fn_id, &bindings);
+        if changed {
+            for (caller_id, caller_key) in notify {
+                self.enqueue_pending(caller_id, caller_key);
+            }
+        }
+        return_binding
     }
 
     #[cfg(test)]
@@ -332,40 +401,49 @@ impl BindingGraphCache {
     }
 }
 
-/// Invalidate, rebuild, store, and recurse `notify` callers
-/// (`reflowfromposition` / `reflowpendingblock`). The rebuild closure
-/// is the only context difference: nested `Lowering` uses
-/// `lower_callee_for_bindings`; harvest `CrateLowering` uses the
-/// harvest body-prep plus `lower_decl_unstructured`.
-pub(crate) fn reflow_binding_callers<E>(
+/// Drain the annotator worklist (`complete_pending_blocks`). `processblock`
+/// is not called recursively: a miss only enqueues, and a changed return
+/// binding re-queues notify callers (`reflowfromposition`). An in-progress
+/// entry is the current `processblock`; `invalidate_for_reflow` leaves it
+/// and the notify enqueue runs after it finishes (`reflowpendingblock`).
+pub(crate) fn drain_binding_worklist<E>(
     cache: &std::cell::RefCell<BindingGraphCache>,
-    callers: Vec<(u64, BindingKey)>,
     mut rebuild: impl FnMut(u64, BindingKey) -> Result<FunctionGraph, E>,
 ) -> Result<(), E> {
-    let mut pending = callers;
-    while let Some((fn_id, bindings)) = pending.pop() {
+    loop {
+        let Some((fn_id, bindings)) = cache.borrow_mut().take_pending() else {
+            return Ok(());
+        };
         {
             let mut cache = cache.borrow_mut();
-            if !cache.invalidate_for_reflow(fn_id, &bindings) {
-                continue;
+            match cache.get(fn_id, &bindings) {
+                Some(entry) if entry.in_progress && entry.graph.is_none() => {}
+                Some(entry) if entry.graph.is_some() => {
+                    let _ = cache.invalidate_for_reflow(fn_id, &bindings);
+                }
+                _ => {
+                    if cache.get(fn_id, &bindings).is_none() {
+                        cache.insert_in_progress(fn_id, bindings.clone());
+                    }
+                }
             }
         }
         let graph = match rebuild(fn_id, bindings.clone()) {
             Ok(graph) => graph,
-            Err(err) => {
+            Err(_) => {
+                // `find_all_graphs`: a processblock that does not
+                // produce a graph is residual. The caller already
+                // holds `s_ImpossibleValue` (`recursivecall`) and is
+                // not aborted (`complete_pending_blocks`).
                 cache.borrow_mut().abandon(fn_id, &bindings);
-                return Err(err);
+                continue;
             }
         };
-        let (return_binding, more) = cache.borrow_mut().store_finished(
+        cache.borrow_mut().store_finished(
             fn_id,
             bindings,
             graph.return_binding.clone(),
             Some(graph),
         );
-        if !return_binding.is_one() {
-            pending.extend(more);
-        }
     }
-    Ok(())
 }

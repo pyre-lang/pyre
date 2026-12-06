@@ -969,6 +969,7 @@ impl<'a> Lowering<'a> {
             };
             let bound = match value {
                 LocalValue::One(v)
+                | LocalValue::Impossible(v)
                 | LocalValue::FieldInterior(v, _)
                 | LocalValue::ScalarAddress(v, _)
                 | LocalValue::ItemAddr(v) => v,
