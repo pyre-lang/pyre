@@ -556,8 +556,8 @@ fn expr_is_py_null(expr: &syn::Expr) -> bool {
 }
 
 /// Types with a `PywrapKind` impl: rust scalars, `&str` / `String`, and
-/// `PyObjectRef` (passthrough). Newtypes such as `PyIndexCInt` stay
-/// unwrapped until that impl exists.
+/// `PyObjectRef` (passthrough). A gateway alias is classified through
+/// [`positional_default_wrap_ty`] so this sees the binding type.
 fn pywrap_kind_covers(ty: &Type) -> bool {
     let ty = unwrap_type_group(ty);
     if type_is_py_object_ref(ty) {
@@ -583,6 +583,21 @@ fn pywrap_kind_covers(ty: &Type) -> bool {
     )
 }
 
+/// Binding type `interp2app._getdefaults` wraps via `space.wrap`. A
+/// `typed_alias` name (`PyIndexCInt`, `PyCUInt`, …) resolves to that
+/// binding so a bare `#[default(0)]` infers as `i32` rather than as
+/// the alias, which has no `PywrapKind` impl.
+fn positional_default_wrap_ty(ty: &Type) -> Type {
+    let ty = unwrap_type_group(ty);
+    if let Type::Path(p) = ty
+        && let Some(seg) = p.path.segments.last()
+        && let Some(binding) = typed_alias_binding_ty(&seg.ident.to_string())
+    {
+        return syn::parse2(binding).expect("alias binding ty parses");
+    }
+    ty.clone()
+}
+
 fn classify_positional_default_slot(
     ty: &Type,
     default: Option<&proc_macro2::TokenStream>,
@@ -590,11 +605,15 @@ fn classify_positional_default_slot(
     let Some(expr) = default else {
         return PositionalDefaultSlot::Null;
     };
-    if default_expr_is_py_null(expr) || !pywrap_kind_covers(ty) {
+    if default_expr_is_py_null(expr) {
+        return PositionalDefaultSlot::Null;
+    }
+    let ty = positional_default_wrap_ty(ty);
+    if !pywrap_kind_covers(&ty) {
         return PositionalDefaultSlot::Null;
     }
     PositionalDefaultSlot::Wrap {
-        ty: ty.clone(),
+        ty,
         expr: expr.clone(),
     }
 }
@@ -4851,6 +4870,41 @@ mod tests {
         assert!(
             !after_null.contains("into_py"),
             "c is not passed through into_py: {apply}"
+        );
+    }
+
+    #[test]
+    fn alias_positional_default_wraps_binding_ty_into_defs_w() {
+        let expanded =
+            expand_fn("fn compress(#[default(9i32)] level: PyIndexCInt) -> i32 { level }");
+        assert!(
+            expanded.contains("9i32"),
+            "wrapper keeps else {{ 9i32 }}: {expanded}"
+        );
+        let apply = fn_item_until_next(
+            &expanded,
+            "compress_pyre_apply_kwonly_defaults",
+            "compress_pyre_apply_kwonly_defaults_missing",
+        );
+        assert!(
+            apply.contains("PywrapKind"),
+            "registration names PywrapKind: {apply}"
+        );
+        assert!(
+            apply.contains("into_py"),
+            "registration wraps level via PywrapKind::into_py: {apply}"
+        );
+        assert!(
+            apply.contains("< i32 as"),
+            "registration wraps as i32 so 9i32 infers as the binding type: {apply}"
+        );
+        assert!(
+            apply.contains("9i32"),
+            "registration evaluates 9i32 once for level: {apply}"
+        );
+        assert!(
+            !apply.contains("PY_NULL"),
+            "alias default is not left as PY_NULL: {apply}"
         );
     }
 
