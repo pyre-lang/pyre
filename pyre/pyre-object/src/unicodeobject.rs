@@ -576,14 +576,12 @@ pub unsafe fn w_str_slice_codepoints(
 /// w_other._utf8, self._len() + w_other._len())`.
 ///
 /// The `+` is `ll_strconcat` (`@jit.oopspec('stroruni.concat')`); the
-/// wrap is `space.newutf8`.  `#[dont_look_inside]` stays on this fused
-/// helper: the walker records the split (`getfield _utf8` +
-/// `jit_ll_strconcat` + `w_str_from_storage`) so vstring can virtualize
-/// the payload `STR`.
+/// wrap is `space.newutf8`.  Look-inside, as `descr_add` is: the trace
+/// records the `_utf8` reads, the `OS_STR_CONCAT` call and the `newutf8`
+/// wrap, so vstring virtualizes the payload `STR`.
 ///
 /// # Safety
 /// `a` and `b` must point to valid `W_UnicodeObject`s.
-#[majit_macros::dont_look_inside]
 pub unsafe fn w_str_concat(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
     // `W_UnicodeObject(self._utf8 + w_other._utf8, self._len() + w_other._len())`.
     // The lengths are read first: `ll_strconcat` can collect, and neither
