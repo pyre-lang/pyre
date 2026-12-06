@@ -7023,6 +7023,13 @@ pub(crate) fn derive_subject_inputcells(
                         cells.push(projected);
                         continue;
                     }
+                    // Instantiated `ArcInner<T>` / thin `Arc<T>` intern as
+                    // `SomePtr` above. The unsuffixed template has no `T`
+                    // (`Impossible`); do not mint a ClassDef for getattr.
+                    if crate::front::mir::is_refcount_header_or_thin_handle_path(&root) {
+                        cells.push(projected);
+                        continue;
+                    }
                     // `lookup_fields` drops a `<…>` suffix and reads the
                     // harvested template rows. A `RangeInclusive<i64>`
                     // receiver is that instantiation's class
@@ -7088,6 +7095,14 @@ pub(crate) fn derive_subject_inputcells(
                         // `getinstancerepr` (SomeInstance).
                         if let Some(cell) = bk.raw_struct_ptr_annotation(root) {
                             cells.push(cell);
+                            continue;
+                        }
+                        // `RootScope` is the save_point int word. SomeInstance
+                        // here stamped GcRef onto `&self` while FUNC.ARGS of
+                        // `pin_roots` is Int (`history.py` `getkind` of a raw
+                        // `Ptr` / `llmemory.Address`).
+                        if crate::front::mir::is_root_scope_class_root(root) {
+                            cells.push(crate::annotator::model::s_int());
                             continue;
                         }
                         let cd = match interned {
@@ -7177,6 +7192,10 @@ pub(crate) fn derive_subject_inputcells(
                 }
                 if let Some(cell) = bk.raw_struct_ptr_annotation(root) {
                     cells.push(cell);
+                    continue;
+                }
+                if crate::front::mir::is_root_scope_class_root(root) {
+                    cells.push(crate::annotator::model::s_int());
                     continue;
                 }
             }

@@ -5595,7 +5595,7 @@ fn w_globals_stamped_codes() -> &'static parking_lot::Mutex<std::collections::Ha
 /// `#[dont_look_inside]` (`@jit.dont_look_inside`, `rlib/jit.py`): opaque
 /// to the JIT as `cond_call_gc_wb`'s barrier slow path is.
 #[majit_macros::dont_look_inside]
-fn register_w_globals_stamped_code(obj: PyObjectRef) {
+pub(crate) fn register_w_globals_stamped_code(obj: PyObjectRef) {
     // A managed PyCode's own custom trace owns this edge.  Only bootstrap
     // wrappers outside the collector need the compatibility registry; making
     // every managed code's globals an independent root would turn

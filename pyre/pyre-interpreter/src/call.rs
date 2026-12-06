@@ -698,6 +698,423 @@ pub fn genentry_body_result_for(w_gen: PyObjectRef) -> Option<Result<PyObjectRef
     }
 }
 
+/// jd3 (`listobject.py` `_do_extend_jitdriver`) merge-point hook.
+/// `strategy_type` is the `ListStrategy` discriminant (upstream
+/// `type(w_list.strategy)`); `greenkey` is `iterator_greenkey`; `w_iterator`
+/// and `w_list` are the pinned reds; `i` is the loop-carried append count;
+/// `root_base` is the pinned iterator-slot Int red.
+type ListExtendMergeFn = fn(
+    strategy_type: i64,
+    greenkey: PyObjectRef,
+    w_iterator: PyObjectRef,
+    w_list: PyObjectRef,
+    i: i64,
+    root_base: i64,
+);
+majit_gc::oncelock_fn_static!(static LIST_EXTEND_MERGE_HOOK: OnceLock<ListExtendMergeFn>);
+
+pub fn register_list_extend_merge_hook(f: ListExtendMergeFn) {
+    let _ = LIST_EXTEND_MERGE_HOOK.set(f);
+}
+
+/// Called from `ListExtendJitDriver::jit_merge_point`. No-op until the JIT
+/// installs the hook.
+#[inline]
+pub fn list_extend_merge_point(
+    strategy_type: i64,
+    greenkey: PyObjectRef,
+    w_iterator: PyObjectRef,
+    w_list: PyObjectRef,
+    i: i64,
+    root_base: i64,
+) {
+    if let Some(f) = LIST_EXTEND_MERGE_HOOK.get() {
+        f(strategy_type, greenkey, w_iterator, w_list, i, root_base);
+    }
+}
+
+thread_local! {
+    /// `DoneWithThisFrameInt` analogue for jd3. 0 = fall through into the
+    /// drain body; 1 = compiled append-count parked in [`LIST_EXTEND_COMPILED_I`];
+    /// 2 = compiled exception parked in [`LIST_EXTEND_COMPILED_EXC`]
+    /// (`warmspot.py` `handle_jitexception` / `ExitFrameWithExceptionRef`).
+    static LIST_EXTEND_COMPILED_KIND: Cell<i64> = const { Cell::new(0) };
+    /// Append count parked when [`LIST_EXTEND_COMPILED_KIND`] is 1.
+    static LIST_EXTEND_COMPILED_I: Cell<i64> = const { Cell::new(0) };
+    /// Exception parked when [`LIST_EXTEND_COMPILED_KIND`] is 2.
+    static LIST_EXTEND_COMPILED_EXC: Cell<i64> = const { Cell::new(0) };
+}
+
+/// `warmspot.py` `handle_jitexception` `DoneWithThisFrameInt`: the compiled
+/// `_do_extend_from_iterable` drain finished and returns `i`.
+pub fn park_list_extend_done(i: i64) {
+    LIST_EXTEND_COMPILED_KIND.with(|c| c.set(1));
+    LIST_EXTEND_COMPILED_I.with(|c| c.set(i));
+    LIST_EXTEND_COMPILED_EXC.with(|c| c.set(0));
+}
+
+/// `warmspot.py` `handle_jitexception` `ExitFrameWithExceptionRef`.
+pub fn park_list_extend_err(mut err: crate::PyError) {
+    LIST_EXTEND_COMPILED_KIND.with(|c| c.set(2));
+    LIST_EXTEND_COMPILED_I.with(|c| c.set(0));
+    LIST_EXTEND_COMPILED_EXC.with(|c| c.set(err.to_exc_object() as i64));
+}
+
+/// Int kind parked by a compiled jd3 enter. Clears the slot.
+///
+/// `dont_look_inside`: TLS `.with` is leftover-Unknown to the annotator.
+/// `extern "C"` so `jit_fnaddr.rs` `cp0!` can publish the word ABI.
+#[majit_macros::dont_look_inside]
+pub extern "C" fn list_extend_compiled_kind() -> i64 {
+    LIST_EXTEND_COMPILED_KIND.with(|slot| {
+        let kind = slot.get();
+        slot.set(0);
+        kind
+    })
+}
+
+/// Append count parked when [`list_extend_compiled_kind`] was 1. Clears the slot.
+#[majit_macros::dont_look_inside]
+pub extern "C" fn list_extend_compiled_i() -> i64 {
+    LIST_EXTEND_COMPILED_I.with(|slot| {
+        let i = slot.get();
+        slot.set(0);
+        i
+    })
+}
+
+/// Exception parked when [`list_extend_compiled_kind`] was 2. Clears the
+/// exception slot. `dont_look_inside` so the portal loop has no
+/// `Result<(), PyError>` shell.
+#[majit_macros::dont_look_inside]
+pub fn list_extend_compiled_take_err() -> crate::PyError {
+    let word = LIST_EXTEND_COMPILED_EXC.with(|slot| {
+        let word = slot.get();
+        slot.set(0);
+        word
+    });
+    unsafe { crate::PyError::from_exc_object(word as PyObjectRef) }
+}
+
+/// Shadow-stack root walker for the parked jd3 exception. The object is
+/// reachable from nothing else between the merge-point hook and the
+/// portal's kind check, and compilation in the hook can collect.
+pub fn walk_list_extend_compiled_exc(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    LIST_EXTEND_COMPILED_EXC.with(|slot| unsafe {
+        crate::eval::walk_raw_exception_cell_area(slot as *const _, visitor)
+    });
+}
+
+/// Address of this thread's parked-exception cell, for the per-mutator
+/// `PyFrameRootArea` (`rthread.py` `_trace_tlref`).
+pub(crate) fn capture_list_extend_compiled_exc_area() -> *const Cell<i64> {
+    LIST_EXTEND_COMPILED_EXC.with(|slot| slot as *const _)
+}
+
+/// `warmspot.py rewrite_jit_merge_point` for `_do_extend_jitdriver`.
+type ListExtendPortalRunnerFn =
+    fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<i64, crate::PyError>;
+majit_gc::oncelock_fn_static!(static LIST_EXTEND_PORTAL_RUNNER_HOOK: OnceLock<ListExtendPortalRunnerFn>);
+
+pub fn register_list_extend_portal_runner_hook(f: ListExtendPortalRunnerFn) {
+    let _ = LIST_EXTEND_PORTAL_RUNNER_HOOK.set(f);
+}
+
+/// `warmspot.py ll_portal_runner` for `_do_extend_jitdriver`. Falls back to
+/// [`crate::type_methods::list_extend_portal`] when the JIT has not installed
+/// a runner.
+#[inline]
+pub fn list_extend_portal_runner(
+    greenkey: PyObjectRef,
+    w_iterator: PyObjectRef,
+    w_list: PyObjectRef,
+) -> Result<i64, crate::PyError> {
+    match LIST_EXTEND_PORTAL_RUNNER_HOOK.get() {
+        Some(f) => f(greenkey, w_iterator, w_list),
+        None => crate::type_methods::list_extend_portal(greenkey, w_iterator, w_list),
+    }
+}
+
+/// jd4 (`functional.py` `filter_jitdriver`) merge-point hook.
+/// `reverse` is the Int green (0 for `filter`, 1 for `filterfalse`);
+/// `callable_greenkey` is `_try_fetch_pycode` or `type(predicate)`;
+/// `greenkey` is `iterator_greenkey`; `w_iterable` and `w_predicate` are
+/// the pinned reds; `root_base` is the pinned iterator-slot Int red.
+///
+/// The hook still returns `Option<PyResult>` (`DoneWithThisFrameRef` /
+/// `ExitFrameWithExceptionRef` in `warmspot.py` `ll_portal_runner`). The
+/// marker itself is Void (`rlib/jit.py`
+/// `ext_enter_leave_marker_compute_result_annotation` → `s_None`;
+/// `extregistry.py` `hop.genop('jit_marker', ..., resulttype=lltype.Void)`),
+/// so [`filter_merge_point`] parks the Option and the portal reads it as
+/// an Int kind after the marker. An Option result on the marker inside
+/// the portal loop is leftover-Unknown to the rtyper.
+type FilterMergeFn = fn(
+    reverse: i64,
+    callable_greenkey: PyObjectRef,
+    greenkey: PyObjectRef,
+    w_iterable: PyObjectRef,
+    w_predicate: PyObjectRef,
+    root_base: i64,
+) -> Option<Result<PyObjectRef, crate::PyError>>;
+majit_gc::oncelock_fn_static!(static FILTER_MERGE_HOOK: OnceLock<FilterMergeFn>);
+
+pub fn register_filter_merge_hook(f: FilterMergeFn) {
+    let _ = FILTER_MERGE_HOOK.set(f);
+}
+
+thread_local! {
+    /// `DoneWithThisFrameRef` analogue for jd4. 0 = fall through into the
+    /// skip body; 1 = compiled match parked in [`FILTER_COMPILED_OBJ`];
+    /// 2 = compiled exception parked in [`FILTER_COMPILED_OBJ`]
+    /// (`warmspot.py` `ExitFrameWithExceptionRef`).
+    static FILTER_COMPILED_KIND: Cell<i64> = const { Cell::new(0) };
+    /// Matching object parked when [`FILTER_COMPILED_KIND`] is 1.
+    static FILTER_COMPILED_OBJ: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Called from `FilterJitDriver::jit_merge_point`. Void, matching RPython
+/// `jit_marker`. The JIT hook's Option is parked for
+/// [`filter_compiled_kind`] / [`filter_compiled_obj`].
+///
+/// `dont_look_inside`: the TLS `.with` reads have no extractable graph
+/// (`stack_check.rs` `TL_JIT_PENDING_EXCEPTION`).
+#[inline]
+#[majit_macros::dont_look_inside]
+pub fn filter_merge_point(
+    reverse: i64,
+    callable_greenkey: PyObjectRef,
+    greenkey: PyObjectRef,
+    w_iterable: PyObjectRef,
+    w_predicate: PyObjectRef,
+    root_base: i64,
+) {
+    let parked = FILTER_MERGE_HOOK.get().and_then(|f| {
+        f(
+            reverse,
+            callable_greenkey,
+            greenkey,
+            w_iterable,
+            w_predicate,
+            root_base,
+        )
+    });
+    match parked {
+        None => {
+            FILTER_COMPILED_KIND.with(|c| c.set(0));
+            FILTER_COMPILED_OBJ.with(|c| c.set(0));
+        }
+        Some(Ok(obj)) => {
+            FILTER_COMPILED_KIND.with(|c| c.set(1));
+            FILTER_COMPILED_OBJ.with(|c| c.set(obj as i64));
+        }
+        Some(Err(mut err)) => {
+            FILTER_COMPILED_KIND.with(|c| c.set(2));
+            FILTER_COMPILED_OBJ.with(|c| c.set(err.to_exc_object() as i64));
+        }
+    }
+}
+
+/// Int kind parked by [`filter_merge_point`]. Clears the slot.
+///
+/// `dont_look_inside`: TLS `.with` is leftover-Unknown to the annotator.
+/// `extern "C"` so `jit_fnaddr.rs` `cp0!` can publish the word ABI.
+#[majit_macros::dont_look_inside]
+pub extern "C" fn filter_compiled_kind() -> i64 {
+    FILTER_COMPILED_KIND.with(|slot| {
+        let kind = slot.get();
+        slot.set(0);
+        kind
+    })
+}
+
+/// Matching object parked when [`filter_compiled_kind`] was 1. Clears the slot.
+#[majit_macros::dont_look_inside]
+pub extern "C" fn filter_compiled_obj() -> PyObjectRef {
+    FILTER_COMPILED_OBJ.with(|slot| {
+        let obj = slot.get();
+        slot.set(0);
+        obj as PyObjectRef
+    })
+}
+
+/// Exception parked when [`filter_compiled_kind`] was 2. Clears the object
+/// slot. `dont_look_inside` so the portal loop has no `Result<(), PyError>`
+/// shell (`unpackiterable` host-boundary `drain_jit_pending_exception`).
+#[majit_macros::dont_look_inside]
+pub fn filter_compiled_take_err() -> crate::PyError {
+    unsafe { crate::PyError::from_exc_object(filter_compiled_obj()) }
+}
+
+/// Shadow-stack root walker for the parked jd4 match. The object is
+/// reachable from nothing else between the merge-point hook and the
+/// portal's kind check, and compilation in the hook can collect.
+pub fn walk_filter_compiled_obj(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    FILTER_COMPILED_OBJ.with(|slot| unsafe {
+        crate::eval::walk_raw_exception_cell_area(slot as *const _, visitor)
+    });
+}
+
+/// Address of this thread's parked-match cell, for the per-mutator
+/// `PyFrameRootArea` (`rthread.py` `_trace_tlref`).
+pub(crate) fn capture_filter_compiled_area() -> *const Cell<i64> {
+    FILTER_COMPILED_OBJ.with(|slot| slot as *const _)
+}
+
+/// `warmspot.py rewrite_jit_merge_point` for `filter_jitdriver`.
+type FilterPortalRunnerFn = fn(
+    i64,
+    PyObjectRef,
+    PyObjectRef,
+    PyObjectRef,
+    PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError>;
+majit_gc::oncelock_fn_static!(static FILTER_PORTAL_RUNNER_HOOK: OnceLock<FilterPortalRunnerFn>);
+
+pub fn register_filter_portal_runner_hook(f: FilterPortalRunnerFn) {
+    let _ = FILTER_PORTAL_RUNNER_HOOK.set(f);
+}
+
+/// `warmspot.py ll_portal_runner` for `filter_jitdriver`. Falls back to
+/// [`crate::filter_jitdriver_portal`] when the JIT has not installed a runner.
+#[inline]
+pub fn filter_portal_runner(
+    reverse: i64,
+    callable_greenkey: PyObjectRef,
+    greenkey: PyObjectRef,
+    w_iterable: PyObjectRef,
+    w_predicate: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    match FILTER_PORTAL_RUNNER_HOOK.get() {
+        Some(f) => f(
+            reverse,
+            callable_greenkey,
+            greenkey,
+            w_iterable,
+            w_predicate,
+        ),
+        None => crate::filter_jitdriver_portal(
+            reverse,
+            callable_greenkey,
+            greenkey,
+            w_iterable,
+            w_predicate,
+        ),
+    }
+}
+
+/// jd6 (`generator.py` `unpack_into`) merge-point hook.
+/// `pycode` is the green; `w_gen` and `w_list` are the pinned reds;
+/// `root_base` is the pinned generator-slot Int red.
+type UnpackIntoMergeFn =
+    fn(pycode: PyObjectRef, w_gen: PyObjectRef, w_list: PyObjectRef, root_base: i64);
+majit_gc::oncelock_fn_static!(static UNPACK_INTO_MERGE_HOOK: OnceLock<UnpackIntoMergeFn>);
+
+pub fn register_unpack_into_merge_hook(f: UnpackIntoMergeFn) {
+    let _ = UNPACK_INTO_MERGE_HOOK.set(f);
+}
+
+thread_local! {
+    /// `DoneWithThisFrameVoid` analogue for jd6. 0 = fall through into the
+    /// drain body; 1 = compiled drain finished; 2 = compiled exception
+    /// parked in [`UNPACK_INTO_COMPILED_EXC`]
+    /// (`warmspot.py` `handle_jitexception` / `ExitFrameWithExceptionRef`).
+    static UNPACK_INTO_COMPILED_KIND: Cell<i64> = const { Cell::new(0) };
+    /// Exception parked when [`UNPACK_INTO_COMPILED_KIND`] is 2.
+    static UNPACK_INTO_COMPILED_EXC: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Called from `UnpackIntoJitDriver::jit_merge_point`. No-op until the JIT
+/// installs the hook.
+#[inline]
+pub fn unpack_into_merge_point(
+    pycode: PyObjectRef,
+    w_gen: PyObjectRef,
+    w_list: PyObjectRef,
+    root_base: i64,
+) {
+    if let Some(f) = UNPACK_INTO_MERGE_HOOK.get() {
+        f(pycode, w_gen, w_list, root_base);
+    }
+}
+
+/// `warmspot.py` `handle_jitexception` `DoneWithThisFrameVoid`: the compiled
+/// `unpack_into_w` drain finished.
+pub fn park_unpack_into_done() {
+    UNPACK_INTO_COMPILED_KIND.with(|c| c.set(1));
+    UNPACK_INTO_COMPILED_EXC.with(|c| c.set(0));
+}
+
+/// `warmspot.py` `handle_jitexception` `ExitFrameWithExceptionRef`.
+pub fn park_unpack_into_err(mut err: crate::PyError) {
+    UNPACK_INTO_COMPILED_KIND.with(|c| c.set(2));
+    UNPACK_INTO_COMPILED_EXC.with(|c| c.set(err.to_exc_object() as i64));
+}
+
+/// Int kind parked by a compiled jd6 enter. Clears the slot.
+///
+/// `dont_look_inside`: TLS `.with` is leftover-Unknown to the annotator.
+/// `extern "C"` so `jit_fnaddr.rs` `cp0!` can publish the word ABI.
+#[majit_macros::dont_look_inside]
+pub extern "C" fn unpack_into_compiled_kind() -> i64 {
+    UNPACK_INTO_COMPILED_KIND.with(|slot| {
+        let kind = slot.get();
+        slot.set(0);
+        kind
+    })
+}
+
+/// Exception parked when [`unpack_into_compiled_kind`] was 2. Clears the
+/// exception slot. `dont_look_inside` so the portal loop has no
+/// `Result<(), PyError>` shell.
+#[majit_macros::dont_look_inside]
+pub fn unpack_into_compiled_take_err() -> crate::PyError {
+    let word = UNPACK_INTO_COMPILED_EXC.with(|slot| {
+        let word = slot.get();
+        slot.set(0);
+        word
+    });
+    unsafe { crate::PyError::from_exc_object(word as PyObjectRef) }
+}
+
+/// Shadow-stack root walker for the parked jd6 exception. The object is
+/// reachable from nothing else between the merge-point hook and the
+/// portal's kind check, and compilation in the hook can collect.
+pub fn walk_unpack_into_compiled_exc(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    UNPACK_INTO_COMPILED_EXC.with(|slot| unsafe {
+        crate::eval::walk_raw_exception_cell_area(slot as *const _, visitor)
+    });
+}
+
+/// Address of this thread's parked-exception cell, for the per-mutator
+/// `PyFrameRootArea` (`rthread.py` `_trace_tlref`).
+pub(crate) fn capture_unpack_into_compiled_exc_area() -> *const Cell<i64> {
+    UNPACK_INTO_COMPILED_EXC.with(|slot| slot as *const _)
+}
+
+/// `warmspot.py rewrite_jit_merge_point` for `unpack_into`.
+type UnpackIntoPortalRunnerFn =
+    fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<(), crate::PyError>;
+majit_gc::oncelock_fn_static!(static UNPACK_INTO_PORTAL_RUNNER_HOOK: OnceLock<UnpackIntoPortalRunnerFn>);
+
+pub fn register_unpack_into_portal_runner_hook(f: UnpackIntoPortalRunnerFn) {
+    let _ = UNPACK_INTO_PORTAL_RUNNER_HOOK.set(f);
+}
+
+/// `warmspot.py ll_portal_runner` for `unpack_into`. Falls back to
+/// [`crate::unpack_into_w_portal`] when the JIT has not installed a runner.
+#[inline]
+pub fn unpack_into_w_portal_runner(
+    pycode: PyObjectRef,
+    w_gen: PyObjectRef,
+    w_list: PyObjectRef,
+) -> Result<(), crate::PyError> {
+    match UNPACK_INTO_PORTAL_RUNNER_HOOK.get() {
+        Some(f) => f(pycode, w_gen, w_list),
+        None => crate::unpack_into_w_portal(pycode, w_gen, w_list),
+    }
+}
+
 /// `warmspot.py rewrite_jit_merge_point`: the original portal graph ends in
 /// `return portal_runner(*args)`. pyre-interpreter cannot import pyre-jit, so
 /// the JIT registers the runner at boot. Without a hook the split portal
@@ -4906,13 +5323,6 @@ pub fn call_function_impl_result(
     // entry roots but not this native view, so the override arms rebuild it
     // from the roots before dispatching, as the `user_call_slot` arm does.
     let arg_count = args.len();
-    let reloaded_args = || {
-        let mut reloaded = Vec::with_capacity(arg_count);
-        for i in 0..arg_count {
-            reloaded.push(_roots.get(root_base + 1 + i));
-        }
-        reloaded
-    };
 
     unsafe {
         if pyre_object::is_method(callable) {
@@ -4963,10 +5373,19 @@ pub fn call_function_impl_result(
         // PyPy: typeobject.py descr_call → lookup __new__, call, then __init__
         if pyre_object::is_type(callable) {
             if let Some(bound) = metaclass_call_override(callable)? {
-                return call_function_impl_result(bound, &reloaded_args());
+                let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+                for i in 0..arg_count {
+                    current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+                }
+                return call_function_impl_result(bound, &current_args);
             }
             // The override lookup can collect: dispatch from the roots.
-            return type_descr_call_impl(_roots.get(root_base), &reloaded_args(), &[], &[]);
+            let current_callable = _roots.get(root_base);
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            return type_descr_call_impl(current_callable, &current_args, &[], &[]);
         }
         // staticmethod → unwrap and call the wrapped function
         // PyPy: function.py StaticMethod.descr_staticmethod__call__
@@ -4975,10 +5394,18 @@ pub fn call_function_impl_result(
             return call_function_impl_result(func, args);
         }
         if let Some(bound) = staticmethod_call_override(callable)? {
-            return call_function_impl_result(bound, &reloaded_args());
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            return call_function_impl_result(bound, &current_args);
         }
         if let Some(bound) = classmethod_call_override(_roots.get(root_base))? {
-            return call_function_impl_result(bound, &reloaded_args());
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            return call_function_impl_result(bound, &current_args);
         }
         // ClassMethod has no descr_call (function.py; CPython 3.14
         // `PyClassMethod_Type.tp_call = 0`), so a raw wrapper falls through
@@ -4990,7 +5417,11 @@ pub fn call_function_impl_result(
         let callable = _roots.get(root_base);
         if pyre_object::is_generic_alias(callable) {
             let origin = pyre_object::w_generic_alias_get_origin(callable);
-            let result = call_function_impl_result(origin, &reloaded_args())?;
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            let result = call_function_impl_result(origin, &current_args)?;
             let result_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(result);
             set_orig_class(
@@ -5024,6 +5455,55 @@ pub fn call_function_impl_result(
         }
     }
     Err(not_callable_error(_roots.get(root_base)))
+}
+
+/// `baseobjspace.py call_function` specialized at `nargs == 1`.
+///
+/// RPython specialises `*args_w` per call-site arity (`len(args_w)` is
+/// constant in each specialised graph), so that graph has no loop and
+/// `policy.py look_inside_graph` keeps it in the candidate set. The
+/// slice form [`call_function_impl_result`] carries `for i in 0..args.len()`
+/// and is residual (`contains_loop`). `_filter_jitdriver` calls
+/// `space.call_function(w_predicate, w_obj)` — this is that specialised
+/// graph.
+///
+/// Speedhack arms match `call_function` at `nargs < 5`: `_Method` then
+/// `Function.funccall`. Everything else falls through to the residual
+/// unspecialised dispatcher.
+///
+/// `unroll_safe`: RPython's specialised graph stores the two incoming
+/// refs as unrolled `gc_push_roots` writes. rustc may inline
+/// `RootScope.pin_roots` of that two-word slice as a two-iteration
+/// loop; the hint is `policy.py look_inside_graph` clearing
+/// `contains_loop` for the same stores.
+#[majit_macros::unroll_safe]
+pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let root_base = _roots.pin_roots(&[w_func, w_arg]);
+    crate::stack_check::drain_jit_pending_exception()?;
+    let w_func = _roots.get(root_base);
+    let w_arg = _roots.get(root_base + 1);
+    unsafe {
+        if pyre_object::is_method(w_func) {
+            let func = pyre_object::w_method_get_func(w_func);
+            if crate::is_function_carrier(func) {
+                let w_self = pyre_object::w_method_get_self(w_func);
+                let receiver = if !w_self.is_null() {
+                    w_self
+                } else {
+                    pyre_object::w_method_get_class(w_func)
+                };
+                if receiver.is_null() {
+                    return crate::function::funccall_result(func, &[w_arg]);
+                }
+                return crate::function::funccall_result(func, &[receiver, w_arg]);
+            }
+        }
+        if crate::is_function_carrier(w_func) {
+            return crate::function::funccall_result(w_func, &[w_arg]);
+        }
+    }
+    call_function_impl_result(w_func, &[w_arg])
 }
 
 /// CPython: typeobject.c calculate_metaclass
@@ -5230,52 +5710,14 @@ pub fn type_call_instantiate_with_kwargs(
     type_descr_call_impl(w_type, args, keyword_names_w, keywords_w)
 }
 
-/// Shadow-stack slots for `descr_call`'s `self` and `__args__`.
+/// Reload a rooted range into a `Vec`.
 ///
-/// Publish then one `normalize_roots` so a collection cannot run between
-/// slices (`gc_roots::pin_roots`). `#[inline(never)]` keeps the item loops
-/// out of [`type_descr_call_impl`]'s graph. Rooting helper with no
-/// upstream counterpart; `dont_look_inside` keeps it residual.
-struct DescrCallLivevars {
-    type_slot: usize,
-    args_base: usize,
-    args_len: usize,
-    names_base: usize,
-    values_base: usize,
-    nkw: usize,
-}
-
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-fn pin_descr_call_livevars(
-    w_type: PyObjectRef,
-    args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-) -> DescrCallLivevars {
-    debug_assert_eq!(keyword_names_w.len(), keywords_w.len());
-    let type_slot = pyre_object::gc_roots::publish_roots(&[w_type]);
-    let args_len = args.len();
-    let nkw = keyword_names_w.len();
-    let args_base = pyre_object::gc_roots::publish_roots(args);
-    let names_base = pyre_object::gc_roots::publish_roots(keyword_names_w);
-    let values_base = pyre_object::gc_roots::publish_roots(keywords_w);
-    pyre_object::gc_roots::normalize_roots(type_slot, 1 + args_len + nkw + nkw);
-    DescrCallLivevars {
-        type_slot,
-        args_base,
-        args_len,
-        names_base,
-        values_base,
-        nkw,
-    }
-}
-
-/// Reload a rooted slice. `#[inline(never)]` so the copy stays out of
-/// [`type_descr_call_impl`]. Rooting copy with no upstream counterpart;
-/// `dont_look_inside` keeps it residual.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
+/// `gctransform` / `shadowstack.py` `pop_roots` reloads livevars as one
+/// generated block; `shadow_stack_copy_range` is that bulk copy. No
+/// upstream function. `W_TypeObject.descr_call` forwards one traced
+/// `Arguments` `__args__`; these slices are copies, so they are re-read
+/// after a collecting call. Convergence is carrying `__args__` as that
+/// traced object.
 fn rooted_object_slice(base: usize, len: usize) -> Vec<PyObjectRef> {
     let mut items = vec![pyre_object::PY_NULL; len];
     pyre_object::gc_roots::shadow_stack_copy_range(base, &mut items);
@@ -5288,6 +5730,12 @@ fn rooted_object_slice(base: usize, len: usize) -> Vec<PyObjectRef> {
 /// `space.get`, `space.call_obj_args`, `isinstance_w`, skip `__init__` only
 /// for one-argument `type(x)`, `space.lookup('__init__')`,
 /// `get_and_call_args`, `check_init_returned_none`, return the instance.
+///
+/// Incoming slices are not a traced `Arguments` (`descr_call` forwards
+/// `__args__`). Pin with `RootScope::publish` then `RootScope::normalize`
+/// (`gc_roots::pin_roots`). Reload after collecting calls through
+/// `rooted_object_slice` (`shadowstack.py` `pop_roots`). Convergence is
+/// carrying `__args__` as that traced object.
 fn type_descr_call_impl(
     w_type: PyObjectRef,
     args: &[PyObjectRef],
@@ -5295,19 +5743,25 @@ fn type_descr_call_impl(
     keywords_w: &[PyObjectRef],
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let live = pin_descr_call_livevars(w_type, args, keyword_names_w, keywords_w);
-    let current_type = || pyre_object::gc_roots::shadow_stack_get(live.type_slot);
+    debug_assert_eq!(keyword_names_w.len(), keywords_w.len());
+    let type_slot = _roots.publish(&[w_type]);
+    let args_len = args.len();
+    let nkw = keyword_names_w.len();
+    let args_base = _roots.publish(args);
+    let names_base = _roots.publish(keyword_names_w);
+    let values_base = _roots.publish(keywords_w);
+    _roots.normalize(type_slot, 1 + args_len + nkw + nkw);
 
     // typeobject.py `W_TypeObject.descr_call`: `promote(self)`.
-    let _ = majit_metainterp::jit::promote(current_type());
+    let _ = majit_metainterp::jit::promote(_roots.get(type_slot));
 
     // One-argument `type(x)` is `type_call` / `type_vectorcall`, not
     // `type.__new__` (`type_descr_new` requires three arguments). Moving
     // the shortcut past `__new__` would raise `type.__new__() takes exactly
     // 3 arguments`.
-    if std::ptr::eq(current_type(), crate::typedef::w_type()) {
-        let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-        if let Some(result) = type_call_special_case(current_type(), &pinned_args, live.nkw > 0) {
+    if std::ptr::eq(_roots.get(type_slot), crate::typedef::w_type()) {
+        let pinned_args = rooted_object_slice(args_base, args_len);
+        if let Some(result) = type_call_special_case(_roots.get(type_slot), &pinned_args, nkw > 0) {
             return result;
         }
     }
@@ -5315,27 +5769,29 @@ fn type_descr_call_impl(
     // `Py_tp_vectorcall` on a C-extension class answers `Type(...)` ahead of
     // `__new__` / `__init__`. `descr_call` has no equivalent; dropping this
     // would change those types.
-    if type_declares_vectorcall(current_type()) {
-        let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-        let names = rooted_object_slice(live.names_base, live.nkw);
-        let values = rooted_object_slice(live.values_base, live.nkw);
-        if let Some(result) = type_call_vectorcall(current_type(), &pinned_args, &names, &values) {
+    if type_declares_vectorcall(_roots.get(type_slot)) {
+        let pinned_args = rooted_object_slice(args_base, args_len);
+        let names = rooted_object_slice(names_base, nkw);
+        let values = rooted_object_slice(values_base, nkw);
+        if let Some(result) =
+            type_call_vectorcall(_roots.get(type_slot), &pinned_args, &names, &values)
+        {
             return result;
         }
     }
 
-    if live.nkw > 0 && type_constructor_rejects_keywords(current_type()) {
-        return Err(type_constructor_keyword_error(current_type()));
+    if nkw > 0 && type_constructor_rejects_keywords(_roots.get(type_slot)) {
+        return Err(type_constructor_keyword_error(_roots.get(type_slot)));
     }
 
-    check_type_instantiable(current_type())?;
+    check_type_instantiable(_roots.get(type_slot))?;
 
     // typeobject.py `lookup_where('__new__')`; the value half is
     // `lookup_in_type`. Missing descriptor: `cannot create '%N' instances`.
     let Some(new_descr) =
-        (unsafe { crate::baseobjspace::lookup_in_type(current_type(), "__new__") })
+        (unsafe { crate::baseobjspace::lookup_in_type(_roots.get(type_slot), "__new__") })
     else {
-        return Err(cannot_create_instances_error(current_type()));
+        return Err(cannot_create_instances_error(_roots.get(type_slot)));
     };
 
     // typeobject.py: `w_newfunc = space.get(w_newdescr, space.w_None, w_type=self)`.
@@ -5344,15 +5800,16 @@ fn type_descr_call_impl(
     let new_fn = descr_call_get(
         pyre_object::gc_roots::shadow_stack_get(new_descr_slot),
         pyre_object::PY_NULL,
-        current_type(),
+        _roots.get(type_slot),
     )?
     .unwrap_or_else(|| pyre_object::gc_roots::shadow_stack_get(new_descr_slot));
 
     // typeobject.py: `w_newobject = space.call_obj_args(w_newfunc, self, __args__)`.
-    let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-    let names = rooted_object_slice(live.names_base, live.nkw);
-    let values = rooted_object_slice(live.values_base, live.nkw);
-    let instance = descr_call_call_obj_args(new_fn, current_type(), &pinned_args, &names, &values)?;
+    let pinned_args = rooted_object_slice(args_base, args_len);
+    let names = rooted_object_slice(names_base, nkw);
+    let values = rooted_object_slice(values_base, nkw);
+    let instance =
+        descr_call_call_obj_args(new_fn, _roots.get(type_slot), &pinned_args, &names, &values)?;
     let instance_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(instance);
 
@@ -5360,15 +5817,15 @@ fn type_descr_call_impl(
     let call_init = unsafe {
         crate::baseobjspace::isinstance_w(
             pyre_object::gc_roots::shadow_stack_get(instance_slot),
-            current_type(),
+            _roots.get(type_slot),
         )
     };
 
     // Skip `__init__` only for one-argument `type(x)` with no keywords.
     if call_init
-        && !(std::ptr::eq(current_type(), crate::typedef::w_type())
-            && live.nkw == 0
-            && live.args_len == 1)
+        && !(std::ptr::eq(_roots.get(type_slot), crate::typedef::w_type())
+            && nkw == 0
+            && args_len == 1)
         && let Some(init_descr) = unsafe {
             crate::baseobjspace::lookup(
                 pyre_object::gc_roots::shadow_stack_get(instance_slot),
@@ -5376,9 +5833,9 @@ fn type_descr_call_impl(
             )
         }
     {
-        let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-        let names = rooted_object_slice(live.names_base, live.nkw);
-        let values = rooted_object_slice(live.values_base, live.nkw);
+        let pinned_args = rooted_object_slice(args_base, args_len);
+        let names = rooted_object_slice(names_base, nkw);
+        let values = rooted_object_slice(values_base, nkw);
         let init_result = descr_call_get_and_call_args(
             init_descr,
             pyre_object::gc_roots::shadow_stack_get(instance_slot),
@@ -5450,8 +5907,8 @@ fn descr_call_call_obj_args(
 /// `space.call_args(w_impl, args)` half of `get_and_call_args`.
 /// `Arguments.with_kw` is `argument.py Arguments.__init__` and copies the
 /// lists; pin the callable and the slices so `call_args` never sees a
-/// pre-collection pointer.
-#[majit_macros::dont_look_inside]
+/// pre-collection pointer. Like `ObjSpace.call_args`, this call remains
+/// look-inside; its `PyResult` and argument slices have no native word ABI.
 fn descr_call_invoke(
     callable: PyObjectRef,
     pos: &[PyObjectRef],
@@ -5916,6 +6373,8 @@ fn call_metaclass_with_kwargs(
 
 /// Pack excess positional args into *args tuple, add empty **kwargs dict.
 /// PyPy: `argument.py` `_match_signature` varargs/varkeywords packing.
+/// `argument.py _match_signature` is `@jit.unroll_safe`.
+#[majit_macros::unroll_safe]
 pub fn pack_varargs(code: &crate::CodeObject, args: Vec<PyObjectRef>) -> Vec<PyObjectRef> {
     let nparams = (code.arg_count + code.kwonlyarg_count) as usize;
     let has_varargs = code.flags.contains(crate::CodeFlags::VARARGS);

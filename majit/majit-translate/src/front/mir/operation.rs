@@ -7372,16 +7372,16 @@ impl<'a> Lowering<'a> {
                 if self.tyref_is_niche_option_ptr(&place.ty) {
                     let option_ty = clone_tyref(&place.ty);
                     let mut base = self.resolve_place(mir_bb, place)?;
-                    // GCREF payload: Discriminant is `ptr_nonzero`
-                    // (`lltype.py` `SomePtr.bool`). `is_(SomePtr, ConstNone)`
-                    // folds (`SomePtr.can_be_none` is False;
-                    // `binaryop.py` `is__default`), so
-                    // `transform.py` `transform_dead_code` would cut the
-                    // None arm. Do not flip `can_be_none`.
-                    // `llannotation.py` `lltype_to_annotation` of GCREF
-                    // is SomePtr; `rnone.py` `rtype_is_None` is
-                    // `ptr_iszero`. `is_null` of GCREF already uses
-                    // `eq(bool(p), False)`.
+                    // GCREF payload: the flow op is `bool` (`lltype.py`
+                    // `SomePtr.bool`, rtyped by `rptr.py`
+                    // `PtrRepr.rtype_bool` to `ptr_nonzero`).
+                    // `is_(SomePtr, ConstNone)` folds
+                    // (`SomePtr.can_be_none` is False; `binaryop.py`
+                    // `is__default`), so `transform.py`
+                    // `transform_dead_code` would cut the None arm. Do
+                    // not flip `can_be_none`. The operand is typed
+                    // GCREF so the legacy `bool` lowering reads a ref
+                    // register, not the int bank.
                     if crate::front::result_exc::tyref_option_payload(&option_ty, self.llbc)
                         .is_some_and(|payload| {
                             tyref_is_gcref_spelling(&payload, self.llbc)
@@ -7390,6 +7390,14 @@ impl<'a> Lowering<'a> {
                                 )
                         })
                     {
+                        if !matches!(
+                            crate::model::FunctionGraph::concretetype_of(&base),
+                            crate::model::ConcreteType::GcRef
+                        ) {
+                            base.set_concretetype(Some(
+                                crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+                            ));
+                        }
                         let bb_id = self.emit_bb(mir_bb);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
@@ -10209,6 +10217,21 @@ impl<'a> Lowering<'a> {
         let classdef_less =
             adt_node_class_root_identity(owner_node, self.llbc, self.tombstoned_leaves).is_none();
         if classdef_less {
+            // A GC intern field is a pointer the container holds
+            // (`InstanceRepr.getfield`), not `rewrite_op_getsubstruct`.
+            // Offset 0 of that field is the parent address, so
+            // `&(*tuple).0` of a boxed Result would alias the Tuple as
+            // the Result (`cast_ptr_to_int` of a GC pointer).
+            if container_declared_gc(
+                &place.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                self.immutable_fields,
+                &self.raw_alloc_flavor_structs,
+            ) == Some(true)
+            {
+                return None;
+            }
             let field_idx = field_projection_index(payload)?;
             let subst = adt_node_type_subst(owner_node, self.llbc);
             let subst = subst_bind_projected_field(
@@ -12029,6 +12052,10 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
 
+        if tyref_is_host_tagged_option_of_raw_ptr(dest_ty, self.llbc) {
+            emit_tagged_raw_option_field_writes(&mut self.graph, bb_id, base, field, value)?;
+            return Ok(());
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -15021,6 +15048,8 @@ impl<'a> Lowering<'a> {
                         || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty),
                     dyn_fat: declared_ty.is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
                         || crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&field_ty),
+                    tagged_raw_option: declared_ty
+                        .is_some_and(|ty| tyref_is_host_tagged_option_of_raw_ptr(ty, self.llbc)),
                     raw_u8: declared_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
                         || field_ty == "*mut u8"
                         || field_ty == "*const u8",

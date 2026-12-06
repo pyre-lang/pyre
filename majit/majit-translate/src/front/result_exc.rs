@@ -2716,20 +2716,27 @@ fn lower_result_exc_returns_inner(
         // call otherwise. RootScope closes (`drop_in_place` or the named
         // `root_scope_close_word` residual) are re-emitted at the raise site
         // rather than left in a tail the rewrite bypasses.
+        // `Ok(false)` is a memory Result: some op on the forwarding path
+        // reads a shell alias (`&mut` passed to a call, a FieldRead, …).
+        // Payload-substituting the ctor would drop those ops' view of the
+        // aggregate; leave it materialised and split the return.
+        let mut memory_result = false;
         let (forward_err, root_scope_closes): (Option<String>, Vec<OpKind>) = if is_err {
             match root_scope_closes_to_returnblock(graph, bi, &ctor_var) {
                 Ok(closes) => (None, closes),
                 Err(e) => (Some(format!("Err shell: {e}")), Vec::new()),
             }
         } else {
-            (
-                verify_forwards_to_returnblock_general(graph, bi, &ctor_var)
-                    .err()
-                    .map(|e| format!("Ok shell: {e}")),
-                Vec::new(),
-            )
+            match verify_forwards_to_returnblock_general(graph, bi, &ctor_var) {
+                Ok(true) => (None, Vec::new()),
+                Ok(false) => {
+                    memory_result = true;
+                    (None, Vec::new())
+                }
+                Err(e) => (Some(format!("Ok shell: {e}")), Vec::new()),
+            }
         };
-        let forwards_ok = forward_err.is_none();
+        let forwards_ok = forward_err.is_none() && !memory_result;
         if !well_formed_return || !forwards_ok {
             // Leaving the ctor materialised is sound only when it is a
             // consumed intermediate that never returns — its value must NOT
@@ -2743,6 +2750,32 @@ fn lower_result_exc_returns_inner(
             // object.  Decline the whole callee (fail-safe → residual call)
             // rather than emit that partial, unsound rewrite.
             if shell_reaches_returnblock(graph, bi, &ctor_var) {
+                // `ExecutionContext.leave` keeps the Result in a local,
+                // passes `&mut` of it to calls, then returns that local.
+                // `exceptiontransform.py` `transform_completely` splits the
+                // local. A payload substitution at the ctor would drop the
+                // calls' view of the aggregate, so the ctor stays and
+                // [`unwrap_forwarded_carrier_returns`] splits the return.
+                if memory_result
+                    || matches!(
+                        verify_forwards_to_returnblock_general(graph, bi, &ctor_var),
+                        Ok(false)
+                    )
+                {
+                    crate::decline::record_reason(
+                        RESULT_EXC_CALLEE_GATE,
+                        "site-skipped-memory-result",
+                        &format!(
+                            "{}: block {bi} {} shell is a memory Result \
+                             (read by an op on the forwarding path); \
+                             the return splits on its discriminant",
+                            graph.name,
+                            if is_err { "Err" } else { "Ok" },
+                        ),
+                        &graph.name,
+                    );
+                    continue;
+                }
                 // Name the condition(s) that actually fired.  The guard is a
                 // disjunction, so both can hold; join whichever did.
                 let shell_use = (!well_formed_return).then(|| {
@@ -3595,9 +3628,12 @@ fn unwrap_forwarded_carrier_returns(
 /// The carrier-`Result` spelling stored in `var`, when `var` is a
 /// forwarded container payload rather than a value this pass built.
 ///
-/// `Call` results are not shells: a tail-forward the caller rule already
-/// narrowed is `T`, and a cast is a call. `Result::Ok` / `Result::Err`
-/// `__pos_0` reads are the payload, not the shell.
+/// Ordinary `Call` results are not shells: a tail-forward the caller rule
+/// already narrowed is `T`, and a cast is a call. A `Result::Ok` /
+/// `Result::Err` ctor that this pass left materialised — a memory Result
+/// whose alias an op on the forwarding path still reads — *is* the shell.
+/// `Result::Ok` / `Result::Err` `__pos_0` reads are the payload, not the
+/// shell.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -3627,6 +3663,7 @@ fn forwarded_shell_base(
             OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
                 forwarded_shell_base(graph, block, operand, spec, ok_payloads, seen)
             }
+            OpKind::Call { target, .. } => result_ctor_carrier_spelling(target, spec),
             _ => None,
         };
     }
@@ -3685,6 +3722,20 @@ fn container_payload_result_base(owner: &str, spec: crate::ErrorCarrierSpec<'_>)
     let args = generic_args_body(head)?;
     let first = split_top_level_args(args).into_iter().next()?;
     carrier_result_spelling(first, spec)
+}
+
+/// Instantiated `Result<{args}>` of a `Result::Ok` / `Result::Err` ctor,
+/// when that ctor's error type is this carrier. Shape-driven: the ctor
+/// kind and the owner spelling, not a callee name.
+fn result_ctor_carrier_spelling(
+    target: &CallTarget,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> Option<String> {
+    result_ctor_kind(target)?;
+    let CallTarget::SyntheticTransparentCtor { owner_path, .. } = target else {
+        return None;
+    };
+    carrier_result_spelling(&owner_path.join("::"), spec)
 }
 
 fn carrier_result_spelling(ty: &str, spec: crate::ErrorCarrierSpec<'_>) -> Option<String> {
@@ -4300,16 +4351,24 @@ pub(crate) fn op_operand_vars(kind: &OpKind) -> Vec<Variable> {
     }
 }
 
-/// Verify `var`, produced in `from_block`, reaches `returnblock` purely
-/// as a forwarding link arg — never read by an operation, never used as
-/// an `exitswitch` operand — along every path it takes.
+/// Verify `var`, produced in `from_block`, reaches `returnblock` as a
+/// forwarding link arg along every path it takes.
 ///
-/// Intermediate blocks may carry unrelated operations and conditional
-/// exits: as long as none of them touch the tracked value, it is threaded
-/// untouched through inputarg aliases to `returnblock`, so the producer's
-/// `Ok`-payload substitution / `Err` raise stays sound regardless of the
-/// surrounding control flow (the `Ok` rewrite only edits the producer's
-/// exit, and `set_raise_values` redirects the whole producer block).
+/// `Ok(true)` is a pure forward: no operation reads an alias, and the
+/// alias never drives an `exitswitch`. Intermediate blocks may carry
+/// unrelated operations and conditional exits. The producer's `Ok`-payload
+/// substitution / `Err` raise stays sound (`set_raise_values` redirects
+/// the whole producer block).
+///
+/// `Ok(false)` is a memory Result: some operation on the forwarding path
+/// reads a shell alias — a borrow passed to a call, a FieldRead, a later
+/// FieldWrite. The Result lives in memory across those ops;
+/// `ExecutionContext.leave` is this shape. Payload-substituting the ctor
+/// would drop the ops' view of the aggregate, so the caller leaves the
+/// ctor materialised and splits the return on its discriminant.
+///
+/// The producer block's own `__discriminant` / `__pos_0` FieldWrites are
+/// the ctor, not a forwarding-path read.
 ///
 /// Worklist over `(block, alias)` states — `alias` is the inputarg the
 /// tracked value binds to on entry to `block`.  Bounded by the number of
@@ -4324,31 +4383,26 @@ fn verify_forwards_to_returnblock_general(
     graph: &FunctionGraph,
     from_block: usize,
     var: &Variable,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut seen: std::collections::HashSet<(usize, Variable)> = std::collections::HashSet::new();
     let mut work: Vec<(usize, Variable)> = vec![(from_block, var.clone())];
     let mut reached_return = false;
+    let mut memory_result = false;
     while let Some((cur, v)) = work.pop() {
         if !seen.insert((cur, v.clone())) {
             continue;
         }
         let block = &graph.blocks[cur];
-        // The producer block keeps the ctor + `__pos_0` write that
-        // legitimately read `var`; every other block must thread the alias
-        // untouched — an operation reading it would inspect or re-derive
-        // the value en route, so deleting the shell would be unsound.
-        if cur != from_block {
-            for op in &block.operations {
-                if op_operand_vars(&op.kind).iter().any(|o| o == &v) {
-                    return Err(format!(
-                        "{}: Result shell alias is read by an operation in \
-                         block {cur} on the forwarding path — not a pure \
-                         forward (op: {})",
-                        graph.name,
-                        truncated_kind(&op.kind),
-                    ));
-                }
+        for op in &block.operations {
+            if !op_operand_vars(&op.kind).iter().any(|o| o == &v) {
+                continue;
             }
+            if cur == from_block
+                && matches!(&op.kind, OpKind::FieldWrite { base, .. } if *base == v)
+            {
+                continue;
+            }
+            memory_result = true;
         }
         // The value steering control flow is the call-site discriminant
         // switch shape (handled by the caller rule), not a return forward.
@@ -4406,7 +4460,7 @@ fn verify_forwards_to_returnblock_general(
             graph.name
         ));
     }
-    Ok(())
+    Ok(!memory_result)
 }
 
 /// Whether the Result shell `var` produced in `from_block` reaches
@@ -5243,6 +5297,54 @@ pub(crate) fn option_spelling_payload(ty: &str) -> Option<&str> {
     rest.strip_suffix('>')
 }
 
+/// Host `Option` of a thin raw pointer to a named ADT: rustc keeps a
+/// tag (`*mut T` has no null niche), two words. Overlay SSA is still the
+/// nullable payload pointer. Scalar / VOIDP / pointer-to-pointer payloads
+/// stay tagged Options in SSA and are not this shape.
+pub(crate) fn option_of_thin_raw_ptr_spelling(ty: &str) -> bool {
+    let Some(payload) = option_spelling_payload(ty) else {
+        return false;
+    };
+    let payload = payload.trim();
+    if crate::fat_ptr_layout::spelling_is_fat_ptr(payload) {
+        return false;
+    }
+    if payload.starts_with("*mut *") || payload.starts_with("*const *") {
+        return false;
+    }
+    let leaf = payload.rsplit("::").next().unwrap_or(payload);
+    if leaf == "PyObjectRef" {
+        return true;
+    }
+    let Some(pointee) = payload
+        .strip_prefix("*mut ")
+        .or_else(|| payload.strip_prefix("*const "))
+    else {
+        return false;
+    };
+    let pointee_leaf = pointee.trim().rsplit("::").next().unwrap_or(pointee.trim());
+    !matches!(
+        pointee_leaf,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "c_void"
+            | "c_char"
+            | "()"
+            | "u128"
+            | "i128"
+    )
+}
+
 /// Leaf equality after a path prefix, with identical generic arguments.
 pub(crate) fn same_type_spelling(a: &str, b: &str) -> bool {
     if a == b {
@@ -5360,6 +5462,31 @@ mod uninhabited_atom_tests {
             Some("*const Infallible")
         );
         assert_eq!(option_spelling_payload("Vec<Infallible>"), None);
+    }
+
+    #[test]
+    fn option_of_thin_raw_ptr_spelling_matches_host_tagged_adt_payload() {
+        use super::option_of_thin_raw_ptr_spelling;
+        for ty in [
+            "Option<*mut PyObject>",
+            "core::option::Option<*mut object::PyObject>",
+            "option::Option<*mut PyObject>",
+            "Option<PyObjectRef>",
+            "core::option::Option<PyObjectRef>",
+        ] {
+            assert!(option_of_thin_raw_ptr_spelling(ty), "{ty}");
+        }
+        for ty in [
+            "Option<&PyObject>",
+            "Option<Vec<ObjectRef>>",
+            "Option<*mut u8>",
+            "Option<*mut *mut c_void>",
+            "core::option::Option<*mut dyn AsyncActionOps>",
+            "Option<*const [u8]>",
+            "String",
+        ] {
+            assert!(!option_of_thin_raw_ptr_spelling(ty), "{ty}");
+        }
     }
 }
 
@@ -10121,6 +10248,19 @@ fn catch_and_rewrap_with(
             &msg,
             &graph.name,
         );
+        // Collapse could not project `T` into the match. rustc still
+        // niches `Result<NonNull, E>` so `Ok(x)` is the shell pointer;
+        // `transform_completely` keeps `T` off that shell. Rewrite the
+        // leftover identity uses onto `Ok.__pos_0`.
+        rewrite_rebuilt_shell_niche_as_payload(
+            graph,
+            orig.target.0,
+            &orig.args,
+            r,
+            payload_ty,
+            suffix,
+            ok_vsid,
+        );
     }
     // `guessexception` makes the raising op last; a MutRef.value
     // FieldRead `lower_call` left after the call is a pop_roots
@@ -10129,6 +10269,167 @@ fn catch_and_rewrap_with(
         split_ops_after_raising(graph, a, idx);
     }
     Ok(())
+}
+
+/// Recast / non-Result store of a leftover rebuilt shell is rustc's niche
+/// identity for `Ok(x)`. The memory Result stores the Ok tag at offset 0,
+/// so that pointer is not `T` (`transform_completely` carries `T` on the
+/// normal edge).
+fn rewrite_rebuilt_shell_niche_as_payload(
+    graph: &mut FunctionGraph,
+    start: usize,
+    orig_args: &[LinkArg],
+    r: &Variable,
+    payload_ty: &ValueType,
+    suffix: &str,
+    ok_vsid: Option<majit_ir::descr::StructId>,
+) {
+    if matches!(payload_ty, ValueType::Void) {
+        return;
+    }
+    if start >= graph.blocks.len() {
+        return;
+    }
+    let mut in_i = 0usize;
+    for arg in orig_args {
+        match arg {
+            LinkArg::Const(_) => {}
+            LinkArg::Value(v) => {
+                if v == r
+                    && let Some(bound) = graph.blocks[start].inputargs.get(in_i).cloned()
+                {
+                    rewrite_shell_niche_from(graph, start, bound, payload_ty, suffix, ok_vsid);
+                }
+                in_i += 1;
+            }
+        }
+    }
+}
+
+fn rewrite_shell_niche_from(
+    graph: &mut FunctionGraph,
+    mut block: usize,
+    mut bound: Variable,
+    payload_ty: &ValueType,
+    suffix: &str,
+    ok_vsid: Option<majit_ir::descr::StructId>,
+) {
+    let mut seen = Vec::new();
+    loop {
+        if seen.iter().any(|&have| have == block) {
+            return;
+        }
+        seen.push(block);
+        rewrite_shell_niche_in_block(graph, block, &bound, payload_ty, suffix, ok_vsid);
+        let link = {
+            let body = &graph.blocks[block];
+            if body.exits.len() != 1 || body.exitswitch.is_some() {
+                return;
+            }
+            let link = body.exits[0].clone();
+            if link.target == graph.exceptblock || link.target == graph.returnblock {
+                return;
+            }
+            link
+        };
+        let Some(next) = forward_alias(graph, &bound, &link) else {
+            return;
+        };
+        bound = next;
+        block = link.target.0;
+    }
+}
+
+fn recast_root_is_result(kind: &OpKind) -> bool {
+    crate::model::cast_instance_root(kind).is_some_and(|root| {
+        owner_is_result_enum(root)
+            || owner_is_result_variant(root, "Ok")
+            || owner_is_result_variant(root, "Err")
+    })
+}
+
+fn owner_carries_result_value(owner: &str) -> bool {
+    owner_is_result_enum(owner)
+        || owner_is_result_variant(owner, "Ok")
+        || owner_is_result_variant(owner, "Err")
+        || owner.contains("Result<")
+}
+
+fn is_niche_recast_of_shell(kind: &OpKind, shell: &Variable) -> bool {
+    if !is_recast_narrow(kind) || recast_root_is_result(kind) {
+        return false;
+    }
+    let OpKind::Call { args, .. } = kind else {
+        return false;
+    };
+    args.first().and_then(LinkArg::as_variable) == Some(shell)
+}
+
+fn is_niche_store_of_shell(kind: &OpKind, shell: &Variable) -> bool {
+    let OpKind::FieldWrite { field, value, .. } = kind else {
+        return false;
+    };
+    let LinkArg::Value(v) = value else {
+        return false;
+    };
+    if v != shell {
+        return false;
+    }
+    match field.owner_root.as_deref() {
+        Some(owner) => !owner_carries_result_value(owner),
+        None => false,
+    }
+}
+
+fn rewrite_shell_niche_in_block(
+    graph: &mut FunctionGraph,
+    block: usize,
+    shell: &Variable,
+    payload_ty: &ValueType,
+    suffix: &str,
+    ok_vsid: Option<majit_ir::descr::StructId>,
+) {
+    let mut uses = Vec::new();
+    for (i, op) in graph.blocks[block].operations.iter().enumerate() {
+        if is_niche_recast_of_shell(&op.kind, shell) || is_niche_store_of_shell(&op.kind, shell) {
+            uses.push(i);
+        }
+    }
+    let Some(&insert_at) = uses.iter().min() else {
+        return;
+    };
+    let owner = format!("core::result::Result{suffix}::Ok");
+    let payload = graph.alloc_value_var();
+    graph.blocks[block].operations.insert(
+        insert_at,
+        SpaceOperation {
+            result: Some(payload.clone()),
+            kind: OpKind::FieldRead {
+                base: shell.clone(),
+                field: FieldDescriptor::new("__pos_0", Some(owner.clone())).with_owner_id(
+                    ok_vsid.or_else(|| {
+                        crate::front::option_variant::struct_id_from_enum_owner_spelling(&owner)
+                    }),
+                ),
+                ty: payload_ty.clone(),
+                pure: true,
+            },
+        },
+    );
+    for i in uses {
+        let i = if i >= insert_at { i + 1 } else { i };
+        match &mut graph.blocks[block].operations[i].kind {
+            OpKind::Call { args, .. } => {
+                if let Some(arg) = args.first_mut() {
+                    *arg = LinkArg::Value(payload.clone());
+                }
+            }
+            OpKind::FieldWrite { value, .. } => {
+                *value = LinkArg::Value(payload.clone());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Remaining `jit_bigint_toint` sites: catch-and-rewrap with OverflowError.
@@ -15724,7 +16025,14 @@ fn verify_break_arm_is_reraise(
     let mut recognized = vec![pos0_idx, from_residual_idx];
     recognized.extend(bridge);
     assert_block_pure_besides(graph, e_block, &recognized, "break arm", name)?;
-    verify_forwards_to_returnblock_general(graph, e_block, &residual_result)
+    match verify_forwards_to_returnblock_general(graph, e_block, &residual_result) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "{name}: break arm Result shell alias is read by an operation \
+             on the forwarding path — not a pure reraise"
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// Narrow the declared result type of the operation producing `r` in
@@ -15930,6 +16238,12 @@ fn producer_is_exc_ctor(graph: &FunctionGraph, var: &Variable) -> bool {
 
 /// `__pos_0` write on a shell ctor in `block`, when it names a
 /// `Result` / `ControlFlow` payload.
+///
+/// `positional_ctor_field_value_type` paints an aggregate field
+/// `Ref(None)`. The stored operand is `T` (`exceptiontransform`
+/// carries that kind on the normal edge). A classdef-less `Ref` read
+/// of the field unions with a reminted callee whose `result_ty` is
+/// `T`.
 fn shell_field_write(
     graph: &FunctionGraph,
     block: usize,
@@ -15940,12 +16254,86 @@ fn shell_field_write(
         .iter()
         .find_map(|op| match &op.kind {
             OpKind::FieldWrite {
-                base, field, ty, ..
-            } if base == shell && field.name == "__pos_0" && projects_exc_shell(field) => {
-                Some((field.clone(), ty.clone()))
-            }
+                base,
+                field,
+                ty,
+                value,
+                ..
+            } if base == shell && field.name == "__pos_0" && projects_exc_shell(field) => Some((
+                field.clone(),
+                named_payload_kind(ty.clone(), stored_value_type(graph, value)),
+            )),
             _ => None,
         })
+}
+
+/// Prefer a named `Ok` payload kind over the aggregate `Ref(None)` paint.
+fn named_payload_kind(declared: ValueType, payload: Option<ValueType>) -> ValueType {
+    match (&declared, payload) {
+        (ValueType::Ref(None), Some(ty))
+            if !matches!(ty, ValueType::Ref(None) | ValueType::Unknown) =>
+        {
+            ty
+        }
+        _ => declared,
+    }
+}
+
+fn stored_value_type(graph: &FunctionGraph, stored: &LinkArg) -> Option<ValueType> {
+    match stored {
+        LinkArg::Value(var) => variable_value_type(graph, var),
+        LinkArg::Const(constant) => constant_value_type(constant),
+    }
+}
+
+fn variable_value_type(graph: &FunctionGraph, var: &Variable) -> Option<ValueType> {
+    let mut current = var.clone();
+    for _ in 0..8 {
+        let kind = producing_op(graph, &current)?;
+        if let Some(ty) = producer_value_type(kind)
+            && !matches!(ty, ValueType::Unknown)
+        {
+            return Some(ty);
+        }
+        current = producer_alias(kind)?;
+    }
+    None
+}
+
+fn producer_value_type(kind: &OpKind) -> Option<ValueType> {
+    match kind {
+        OpKind::Input { ty, .. }
+        | OpKind::Call { result_ty: ty, .. }
+        | OpKind::IndirectCall { result_ty: ty, .. }
+        | OpKind::BinOp { result_ty: ty, .. }
+        | OpKind::UnaryOp { result_ty: ty, .. }
+        | OpKind::FieldRead { ty, .. } => Some(ty.clone()),
+        OpKind::ConstInt(_)
+        | OpKind::ConstUInt(_)
+        | OpKind::ConstInt128(_)
+        | OpKind::ConstUInt128(_) => Some(ValueType::Int),
+        OpKind::ConstBool(_) => Some(ValueType::Bool),
+        OpKind::ConstFloat(_) => Some(ValueType::Float),
+        OpKind::ConstStr(_) => Some(ValueType::Str),
+        OpKind::ConstNone => Some(ValueType::Void),
+        OpKind::ConstRef(_) | OpKind::ConstRefNull => Some(ValueType::Ref(None)),
+        _ => None,
+    }
+}
+
+fn constant_value_type(constant: &crate::flowspace::model::Constant) -> Option<ValueType> {
+    match &constant.value {
+        crate::flowspace::model::ConstValue::Int(_)
+        | crate::flowspace::model::ConstValue::UInt(_)
+        | crate::flowspace::model::ConstValue::Int128(_)
+        | crate::flowspace::model::ConstValue::UInt128(_) => Some(ValueType::Int),
+        crate::flowspace::model::ConstValue::Float(_) => Some(ValueType::Float),
+        crate::flowspace::model::ConstValue::ByteStr(_)
+        | crate::flowspace::model::ConstValue::UniStr(_) => Some(ValueType::Str),
+        crate::flowspace::model::ConstValue::Bool(_) => Some(ValueType::Bool),
+        crate::flowspace::model::ConstValue::None => Some(ValueType::Void),
+        _ => None,
+    }
 }
 
 fn inputarg_used_outside_pos0(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
@@ -16072,6 +16460,32 @@ struct AdjustPlan {
     exit_index: usize,
     remint: Option<(usize, Variable, ValueType)>,
     projections: Vec<SlotProjection>,
+}
+
+fn unique_merge_payload_ty(diamonds: &[DiamondPlan], adjusts: &[AdjustPlan]) -> Option<ValueType> {
+    let mut found: Option<ValueType> = None;
+    let mut consider = |ty: &ValueType| -> bool {
+        match &found {
+            None => {
+                found = Some(ty.clone());
+                true
+            }
+            Some(prev) => prev == ty,
+        }
+    };
+    for plan in diamonds {
+        if !consider(&plan.payload_ty) {
+            return None;
+        }
+    }
+    for plan in adjusts {
+        if let Some((_, _, ty)) = &plan.remint
+            && !consider(ty)
+        {
+            return None;
+        }
+    }
+    found
 }
 
 enum SlotAction {
@@ -16557,6 +16971,7 @@ fn project_sibling_ctor_shells(
     carried: &Variable,
     minted: &[Vec<usize>],
 ) -> Result<(), String> {
+    let carried_ty = variable_value_type(graph, carried);
     let mut plans: Vec<(usize, usize, Vec<SlotProjection>)> = Vec::new();
     for (bi, block) in graph.blocks.iter().enumerate() {
         if bi == origin {
@@ -16597,7 +17012,8 @@ fn project_sibling_ctor_shells(
                 }
                 projections.push(SlotProjection {
                     pos: *pos,
-                    field: shell_field_write(graph, bi, value),
+                    field: shell_field_write(graph, bi, value)
+                        .map(|(field, ty)| (field, named_payload_kind(ty, carried_ty.clone()))),
                 });
             }
             if !projections.is_empty() {
@@ -16873,6 +17289,20 @@ fn rewire_merged_target(
                 remint,
                 projections,
             });
+        }
+    }
+
+    // Sibling `Ok` FieldWrite is the aggregate `Ref(None)` paint. The
+    // reminted / diamond payload is `T`; the projection that merges
+    // with it has to name that kind (`exceptiontransform` carries `T`
+    // on the normal edge).
+    if let Some(payload_ty) = unique_merge_payload_ty(&diamonds, &adjusts) {
+        for plan in &mut adjusts {
+            for proj in &mut plan.projections {
+                if let Some((_, ty)) = &mut proj.field {
+                    *ty = named_payload_kind(ty.clone(), Some(payload_ty.clone()));
+                }
+            }
         }
     }
 
@@ -18737,6 +19167,84 @@ mod static_result_shell_tests {
             field_read_owners(&graph, "__discriminant")
                 .contains(&"Result<*mut PyObject,PyError>".to_string())
         );
+        assert!(graph.blocks.iter().any(|block| {
+            block
+                .exits
+                .iter()
+                .any(|link| link.target == graph.exceptblock)
+        }));
+    }
+
+    /// A Result local whose alias is an operand of a call on the way to
+    /// `returnblock` is a memory Result (`ExecutionContext.leave` keeps
+    /// the exit value across those calls). The ctor stays materialised;
+    /// the return splits on its discriminant.
+    #[test]
+    fn result_shell_read_by_a_call_on_the_forward_path_splits_at_return() {
+        let mut graph = FunctionGraph::new("memory_result_shell");
+        let entry = graph.startblock;
+        let payload = graph
+            .push_op_var(entry, OpKind::ConstInt(7), true)
+            .expect("payload");
+        let shell = push_ok_ctor(&mut graph, entry, payload);
+        let (mid, mid_in) = graph.create_block_with_arg_vars(1);
+        let alias = mid_in[0].clone();
+        graph.set_goto(entry, mid, vec![shell.clone()]);
+        graph
+            .push_op_var(
+                mid,
+                OpKind::Call {
+                    target: CallTarget::function_path(["host", "touch"]),
+                    args: crate::model::call_args(vec![alias.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("touch");
+        graph
+            .push_op_var(
+                mid,
+                OpKind::Call {
+                    target: CallTarget::function_path(["host", "store"]),
+                    args: crate::model::call_args(vec![alias.clone()]),
+                    result_ty: ValueType::Void,
+                },
+                true,
+            )
+            .expect("store");
+        graph.set_return(mid, Some(alias.clone()));
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("memory Result return splits"),
+            1
+        );
+        assert!(
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("touch")
+                )
+            }),
+            "the forwarding-path call remains"
+        );
+        assert!(
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call { target, .. } if result_ctor_kind(target) == Some(false)
+                )
+            }),
+            "the Ok ctor stays materialised"
+        );
+        let inst = "Result<*mut PyObject,PyError>";
+        assert!(field_read_owners(&graph, "__discriminant").contains(&inst.to_string()));
+        assert!(field_read_owners(&graph, "__pos_0").contains(&format!("{inst}::Ok")));
+        assert!(field_read_owners(&graph, "__pos_0").contains(&format!("{inst}::Err")));
+        assert!(!return_link_values(&graph).contains(&shell));
+        assert!(!return_link_values(&graph).contains(&alias));
         assert!(graph.blocks.iter().any(|block| {
             block
                 .exits
@@ -21586,6 +22094,148 @@ mod rebuilt_shell_collapse_tests {
                 "exception-edge block contains a FieldWrite"
             );
         }
+    }
+
+    /// Block expression `r: Result<GcRef, E>` from two match arms, then
+    /// `match r { Ok(x) => (other.map(|_| x), x), Err(e) => … }`. rustc
+    /// niches `x` as the Result pointer and builds `|_| x` before the
+    /// disc of `other`. Collapse declines; the capture must store `T`.
+    #[test]
+    fn map_closure_capture_of_a_rebuilt_shell_stores_the_ok_payload() {
+        let mut graph = FunctionGraph::new("map_capture_shell");
+        let a = graph.startblock;
+        let other = graph.alloc_value_var();
+        let r = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call");
+        let (match_id, match_args) = graph.create_block_with_arg_vars(2);
+        let other_in = match_args[0].clone();
+        let r_in = match_args[1].clone();
+        let recast = graph
+            .push_op_var(
+                match_id,
+                crate::model::cast_instance_call("pyobject::PyObject", r_in.clone()),
+                true,
+            )
+            .expect("recast");
+        let env = graph
+            .push_op_var(
+                match_id,
+                OpKind::New {
+                    owner: "map_capture_closure".into(),
+                    owner_id: None,
+                },
+                true,
+            )
+            .expect("env");
+        graph.blocks[match_id.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: env.clone(),
+                field: FieldDescriptor::new("__pos_0", Some("map_capture_closure".into())),
+                value: LinkArg::Value(recast.clone()),
+                ty: ValueType::Ref(Some("pyobject::PyObject".into())),
+            },
+        });
+        let disc = graph
+            .push_op_var(
+                match_id,
+                OpKind::FieldRead {
+                    base: other_in,
+                    field: disc_owner(),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_id, ok_args) = graph.create_block_with_arg_vars(1);
+        graph.set_return(ok_id, Some(ok_args[0].clone()));
+        let (err_id, _) = graph.create_block_with_arg_vars(0);
+        graph.set_return(err_id, None);
+        graph.block_mut(match_id).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(match_id).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(env)],
+                ok_id,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                Vec::new(),
+                err_id,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        graph.set_goto(a, match_id, vec![other, r.clone()]);
+        catch_and_rewrap(
+            &mut graph,
+            a.0,
+            &r,
+            "<*mut PyObject,PyError>",
+            &ValueType::Ref(Some("pyobject::PyObject".into())),
+            None,
+            None,
+        )
+        .expect("rewrap");
+        assert!(
+            shell_ctors(&graph) >= 2,
+            "collapse declines so the rebuilt shells stay"
+        );
+        let recast_operand = graph.blocks[match_id.0]
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Call { args, .. } if is_recast_narrow(&op.kind) => {
+                    args.first().and_then(LinkArg::as_variable).cloned()
+                }
+                _ => None,
+            })
+            .expect("match still recasts onto T");
+        let OpKind::FieldRead { base, field, .. } =
+            producing_op(&graph, &recast_operand).expect("recast operand has a producer")
+        else {
+            panic!("recast operand is not a FieldRead, got {recast_operand:?}");
+        };
+        assert_eq!(field.name, "__pos_0");
+        assert!(
+            field
+                .owner_root
+                .as_deref()
+                .is_some_and(|owner| owner.ends_with("::Ok")),
+            "payload read owner is Ok, got {:?}",
+            field.owner_root
+        );
+        assert_eq!(
+            base, &r_in,
+            "payload is read from the rebuilt shell, not a different SSA"
+        );
+        let stored = graph.blocks[match_id.0]
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, value, .. }
+                    if field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|owner| owner == "map_capture_closure") =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .expect("closure capture remains");
+        assert!(
+            !matches!(&stored, LinkArg::Value(v) if v == &r_in),
+            "closure env must not store the Result shell"
+        );
     }
 }
 
@@ -25935,7 +26585,9 @@ mod merged_continue_tests {
                     Some("core::result::Result<i64,PyError>::Ok".into()),
                 ),
                 value: LinkArg::Value(payload),
-                ty: ValueType::Int,
+                // Aggregate paint (`positional_ctor_field_value_type`).
+                // The projection must recover `T` = Int.
+                ty: ValueType::Ref(None),
             },
             false,
         );
@@ -26117,6 +26769,19 @@ mod merged_continue_tests {
                 })
             })
             .expect("literal Ok projection");
+        assert!(
+            split.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldRead {
+                        field,
+                        ty: ValueType::Int,
+                        ..
+                    } if field.name == "__pos_0"
+                )
+            }),
+            "Ok payload projection is T, not the aggregate Ref"
+        );
         assert!(
             split.exits.iter().all(|link| {
                 link.args.iter().all(|arg| match arg {

@@ -110,8 +110,10 @@
 //!     become `IndirectCall`, and the residue — `unsafe fn` pointers and
 //!     `dyn` receivers the vtable arm could not resolve — uses synthetic
 //!     `Call(__dyn_call)`.
-//!   - `Drop` — pass-through `Goto` (JIT does not model destructor
-//!     semantics).
+//!   - `Drop` — glue whose body (or the `Drop::drop` it calls) does
+//!     `get` then `pop_to` of one receiver field is that call
+//!     (`execute_frame` `finally: executioncontext.leave`); other glue
+//!     stays pass-through `Goto`.
 //!   - `Assert` — strip and forward to the success target.
 //!
 //! ### Constants
@@ -6258,6 +6260,35 @@ fn field_decl_name(index: usize, field: &FieldDecl) -> String {
         .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(index))
 }
 
+/// Discriminant + payload rows of a host-tagged `Option<*mut T>` field.
+fn tagged_raw_option_field_rows(
+    index: usize,
+    field: &FieldDecl,
+    fname: &str,
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<Vec<crate::front::semantic::FieldRow>> {
+    let payload_ty = tyref_tagged_raw_option_payload_spelling(ty, llbc)?;
+    let disc = tagged_raw_option_disc_field_name(fname);
+    Some(vec![
+        crate::front::semantic::FieldRow::named(disc, "isize"),
+        field_decl_row(index, field, payload_ty),
+    ])
+}
+
+fn record_tagged_raw_option_field_offsets(
+    field_offsets: &mut crate::front::semantic::ExactFieldMap,
+    fname: &str,
+    off: u64,
+) {
+    let word = crate::layout::target_word_size() as u64;
+    let disc = tagged_raw_option_disc_field_name(fname);
+    field_offsets.insert(disc.clone(), off);
+    field_offsets.set_type_size(&disc, word);
+    field_offsets.insert(fname.to_string(), off + word);
+    field_offsets.set_type_size(fname, word);
+}
+
 /// `IntArray::as_slice` / `FloatArray::as_slice` items-view spelling
 /// (`rlist.py` `GcArray(Signed)` / `GcArray(Float)`). The wrapper's
 /// ITEM is recovered here (`numeric_array_slice_view_owner`), not by
@@ -6566,6 +6597,8 @@ fn exact_layout_from_charon(
             let words = crate::vec_layout::slice_probe();
             field_offsets.insert(pair_len_field_name(&fname), off + words.len_offset as u64);
             field_offsets.insert(fname, off + words.ptr_offset as u64);
+        } else if tyref_is_host_tagged_option_of_raw_ptr(&f.ty, llbc) {
+            record_tagged_raw_option_field_offsets(&mut field_offsets, &fname, off);
         } else {
             record_declared_field_size(&mut field_offsets, &fname, &f.ty, llbc);
             field_offsets.insert(fname, off);
@@ -6808,6 +6841,9 @@ fn alias_instance_field_rows(
                     crate::front::semantic::FieldRow::named(len, "usize"),
                 ];
             }
+            if let Some(rows) = tagged_raw_option_field_rows(i, f, &fname, &f.ty, llbc) {
+                return rows;
+            }
             vec![field_row_from_decl(
                 i,
                 f,
@@ -6992,18 +7028,24 @@ fn note_raw_word_owner(
     immutable_fields: &ImmutableFieldsTable,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) {
+    let name = td.item_meta.name_path();
     let mut stack = Vec::new();
-    if !adt_def_is_raw_storage(
-        td.def_id,
-        llbc,
-        gc_struct_ids,
-        immutable_fields,
-        raw_alloc_flavor_structs,
-        &mut stack,
-    ) {
+    // `RootScope` is the `save_point` address word (`history.py` `getkind`
+    // of a raw `Ptr` / `llmemory.Address`). A depending crate sees an
+    // Opaque copy, and PhantomData can look like a second field, so the
+    // storage walk may miss it; the name is the residual ABI.
+    if !gc_root_scope_type_path(&name)
+        && !adt_def_is_raw_storage(
+            td.def_id,
+            llbc,
+            gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+            &mut stack,
+        )
+    {
         return;
     }
-    let name = td.item_meta.name_path();
     let leaf = name
         .rsplit("::")
         .next()
@@ -7790,6 +7832,13 @@ fn struct_decl_field_attr_rows(
                     (len, ValueType::Unsigned),
                 ];
             }
+            if tyref_is_host_tagged_option_of_raw_ptr(ty, llbc) {
+                let disc = tagged_raw_option_disc_field_name(fname);
+                return vec![
+                    (disc, ValueType::Int),
+                    (fname.clone(), ValueType::Ref(None)),
+                ];
+            }
             let handle_ty = if handle_field_index == Some(i) {
                 handle_attr.clone()
             } else {
@@ -8033,6 +8082,10 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 field_decl_row(i, f, "usize"),
                                 crate::front::semantic::FieldRow::named(len, "usize"),
                             ];
+                        }
+                        if let Some(rows) = tagged_raw_option_field_rows(i, f, &fname, &f.ty, llbc)
+                        {
+                            return rows;
                         }
                         let layout = match (handle_field_index == Some(i), handle_payload.as_ref())
                         {
@@ -10658,6 +10711,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
 mod shadow_stack_erase;
 pub use shadow_stack_erase::census as shadow_stack_erase_census;
 pub use shadow_stack_erase::erase_named as shadow_stack_erase_named;
+pub(crate) use shadow_stack_erase::retype_paired_raw_owned_root_guard_fields;
 pub use shadow_stack_erase::{
     discover_depth_neutral_fns, discover_stack_fn_effects, discover_stack_leaves_above_fns,
     discover_stack_param_slots_fns, discover_stack_returns_index_fns, discover_stack_sensitive_fns,
@@ -10740,8 +10794,8 @@ pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
 pub(crate) use self::gcroot::{
     OWNER_ROOT_DECLARED_PATH, ROOT_SCOPE_CLOSE, RootStackAnalyzer,
     harvest_root_stack_touching_paths_with, harvest_scope_owning_identities_with,
-    is_root_scope_drop_glue_call, is_rust_vec_free_call, is_shadow_stack_bracket_close,
-    is_slice_buffer_free_call, owner_root_type_path,
+    is_root_scope_class_root, is_root_scope_drop_glue_call, is_rust_vec_free_call,
+    is_shadow_stack_bracket_close, is_slice_buffer_free_call, owner_root_type_path,
 };
 pub use self::gcroot::{
     PublishedStructBody, PublishedStructField, RootStackState, apply_published_structs,
@@ -10761,14 +10815,16 @@ pub(crate) use self::lltype::{
     host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
     is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
-    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
+    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_refcount_header_instantiation,
+    is_refcount_header_or_thin_handle_path, is_rstr_str_family_spelling,
     is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling, is_str_family_class_root,
     is_str_length_field_class_root, is_str_oopspec_class_root,
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
-    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
-    seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, type_decl_ref_adt_id,
-    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
+    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
+    refcount_header_struct_ptr_annotation, same_nominal_adt, seed_program_exception_class_hints,
+    stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation,
+    type_arg_is_concrete, type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics,
+    tyref_is_fat_dyn, unichr_call,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -10783,7 +10839,10 @@ pub(crate) use self::removeassert::bind_array_view_len_in_block;
 pub(crate) use self::strformat::{
     interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string,
 };
-pub(crate) use self::views::{fat_part_concretetype, fat_part_value_type, pair_len_field_name};
+pub(crate) use self::views::{
+    fat_part_concretetype, fat_part_value_type, pair_len_field_name,
+    tagged_raw_option_disc_field_name,
+};
 
 /// Graphs that pass a pointer to `OwnerRootGuard` (or to an aggregate that
 /// contains one) into a callee that stays residual. Each row is

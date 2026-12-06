@@ -8477,6 +8477,12 @@ impl CallControl {
         if let Some(hit) = self.interior_ptr_fielddescrof(owner_root, field_name) {
             return Some(hit);
         }
+        // `rclass.InstanceRepr._get_field` walks `rbase` after `cast_pointer`,
+        // so `cpu.fielddescrof` is keyed on the BASE STRUCT.
+        let (owner_root, owner_id) = crate::codewriter::assembler::fielddescrof_enum_base_owner(
+            self, field_name, owner_root, owner_id,
+        );
+        let owner_root = owner_root.as_str();
         let fields = self.struct_fields.fields.get(owner_root).or_else(|| {
             // `Entry<K,V>` reuses the template rows. Other `<…>` owners
             // keep their own registration; falling back there numbers a
@@ -12616,8 +12622,16 @@ impl CallControl {
     /// `call.py getcalldescr` reads `FUNC.RESULT`, including the pointee's
     /// `_gckind`. A frontend `ref` token also needs its declared class root
     /// to distinguish a raw Struct pointer from a GC reference.
+    /// Look-inside aggregate graphs leave `return_type` unstamped
+    /// (`func_result_kind` follows the CFG) while `residual_return_type`
+    /// still holds the FUNC.RESULT token; fall back the same way
+    /// [`Self::declared_result_argclass`] does so a Void-stamped dest
+    /// (`rpbc.py SingleFrozenPBCRepr`) still sees the native Ref RESULT.
     fn declared_graph_result_type(&self, graph: &FunctionGraph) -> Option<Type> {
-        let declared = graph.return_type.as_ref()?;
+        let declared = graph
+            .return_type
+            .as_ref()
+            .or(graph.residual_return_type.as_ref())?;
         self.declared_graph_result_type_of(graph, declared)
     }
 
@@ -13082,10 +13096,11 @@ fn calldescr_type_of_value_type(
             if crate::front::llbc_hints::alloc_flavor_raw_contains(
                 raw_alloc_flavor_structs,
                 name,
-            ) =>
+            ) || crate::front::mir::is_root_scope_class_root(name) =>
         {
             // `history.getkind` of a raw `Ptr` is int (`rclass.py getgcflavor`).
-            // Front stays `Ref(Some(flavor))`.
+            // Front stays `Ref(Some(flavor))`. `RootScope` is the same
+            // save_point address word (`llmemory.Address`).
             Some(Type::Int)
         }
         // `Str` / `StringBuilder` are GC pointers (`getkind` → `'ref'`).
@@ -15660,6 +15675,15 @@ impl CallControl {
         if hinted(|f| f.close_stack) {
             return true;
         }
+        if crate::model::is_unknown_indirect_call_path(spelled)
+            || crate::model::is_unknown_indirect_call_path(path)
+        {
+            // CollectAnalyzer.top_result (`graphanalyze.py` `indirect_call`
+            // with graphs=None). Other analyzers still walk `__dyn_call` as
+            // an external graphless call until it lowers to
+            // `IndirectCall(graphs=None)`.
+            return true;
+        }
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
             None => {
@@ -15750,6 +15774,11 @@ impl CallControl {
                         // a recurse / graphless `canmallocgc` mark.
                         OpKind::Call { target, .. }
                             if is_lltype_malloc_varsize_clear_target(target) =>
+                        {
+                            break 'walk true;
+                        }
+                        OpKind::Call { target, .. }
+                            if crate::model::is_unknown_indirect_call_target(target) =>
                         {
                             break 'walk true;
                         }
@@ -16075,10 +16104,12 @@ impl CallControl {
                     // call.py `getcalldescr`: RESULT != FUNC.RESULT raises.
                     // `return_type` stays `None` for ordinary aggregate fns
                     // (`front::mir` leaves the Charon `TyRef::Deduplicated`
-                    // unresolved). That absence is not `lltype.Void`; treating
-                    // it as Void panics `compare_slot_rest` (call result `Ref`,
-                    // stamp missing). Unit and scalar stamps, when present,
-                    // are checked.
+                    // unresolved). `declared_graph_result_type` then reads
+                    // `residual_return_type` (`FUNC.RESULT`). Absence of
+                    // both is not `lltype.Void`; treating that as Void
+                    // panics `compare_slot_rest` (call result `Ref`, stamp
+                    // missing). Unit, scalar, and residual stamps, when
+                    // present, are checked.
                     // `Result<T, E>` is the success type `T` (`FUNC.RESULT`).
                     if let Some(expected_result) = self.declared_graph_result_type(&graph)
                         && result_type != expected_result
@@ -16110,11 +16141,12 @@ impl CallControl {
                              kinds {arg_types:?}",
                         );
                     }
-                    // Same conditional as the Direct arm: an unstamped
-                    // `return_type` is not `FUNC.RESULT`. Ordinary aggregate
-                    // graphs and the prebuilt eval hook (`register_eval_override`,
-                    // `plain_eval_fn_addr`) stay unstamped; mapping that
-                    // absence to `Void` disagrees with the call's `Ref`.
+                    // Same conditional as the Direct arm: absence of both
+                    // `return_type` and `residual_return_type` is not
+                    // `FUNC.RESULT`. Ordinary aggregate graphs and the
+                    // prebuilt eval hook (`register_eval_override`,
+                    // `plain_eval_fn_addr`) stay unstamped on
+                    // `return_type`; the residual token is FUNC.RESULT.
                     if let Some(expected_result) = self.declared_graph_result_type(&witness_graph)
                         && result_type != expected_result
                     {
@@ -18854,6 +18886,20 @@ pub(crate) fn get_type_flag_known(
         // `Option<Never>` / `Option<Infallible>` is Void;
         // `Option<*const T>` keeps FLAG_POINTER (`get_type_flag`).
         s if type_str_leaf_is_void_zst(s) => (ArrayFlag::Void, majit_ir::value::Type::Void, 0),
+        // Host `Option<*mut T>` of a thin ADT pointer is a tagged two-word
+        // enum. Unqualified `Option<` stays the one-word overlay
+        // (`FrameAnchor` is spelled `Option<*mut PyFrame>`). Qualified
+        // `core::option::Option<*mut T>` missed that arm and became a
+        // 16-byte Int store of one pointer word.
+        s if crate::front::result_exc::option_of_thin_raw_ptr_spelling(s)
+            && !s.starts_with("Option<") =>
+        {
+            (
+                ArrayFlag::Struct,
+                majit_ir::value::Type::Int,
+                2 * crate::layout::target_word_size(),
+            )
+        }
         // RPython: isinstance(TYPE, lltype.Ptr) and TYPE.TO._gckind == 'gc' → FLAG_POINTER
         s if s.starts_with('&')
             || s.starts_with("Box<")
@@ -31026,6 +31072,11 @@ mod tests {
         cc.register_function_graph(path.clone(), graph);
         assert_eq!(cc.declared_result_argclass(&path), Some('r'));
         assert_eq!(cc.calldescr_abi_for_path(&path), Some("ww>w".into()));
+        assert_eq!(
+            cc.declared_result_type_for_target(&CallTarget::function_path(["str_repeat"])),
+            Some(Type::Ref),
+            "unstamped return_type still publishes residual FUNC.RESULT"
+        );
 
         let none_path = CallPath::from_segments(["unstamped_no_result"]);
         cc.register_function_graph(none_path.clone(), simple_graph("unstamped_no_result"));
@@ -32439,6 +32490,65 @@ mod tests {
             "effectinfo.py:417-418 — the same allocation answers \
              `RandomEffectsAnalyzer` False, so an elidable caller stays legal"
         );
+    }
+
+    /// A graph that residualizes `Call(__dyn_call)` is CollectAnalyzer
+    /// top (`graphanalyze.py` `indirect_call` graphs=None) with no
+    /// `canmallocgc` mark, and RandomEffectsAnalyzer still answers False.
+    #[test]
+    fn a_graph_that_residualizes_unknown_indirect_collects_without_random_effects() {
+        let holder = CallPath::from_segments(["holder"]);
+        let mut graph = FunctionGraph::new("holder");
+        let start = graph.startblock;
+        graph.blocks[start.0]
+            .operations
+            .push(direct_call_op(CallTarget::function_path([
+                crate::model::UNKNOWN_INDIRECT_CALL,
+            ])));
+        graph.set_return(start, None);
+
+        let mut cc = CallControl::new();
+        cc.register_function_graph(holder.clone(), graph);
+
+        assert!(
+            cc.analyze_can_collect(&holder, &mut CallTracker::new(), &mut new_analyzed_calls()),
+            "CollectAnalyzer.top_result for unknown-target indirect_call"
+        );
+        assert!(
+            !cc.analyze_random_effects(&holder, &mut CallTracker::new(), &mut new_analyzed_calls()),
+            "RandomEffectsAnalyzer still walks `__dyn_call` as an external graphless call"
+        );
+
+        let placeholder = CallPath::from_segments([crate::model::UNKNOWN_INDIRECT_CALL]);
+        assert!(
+            cc.analyze_can_collect(
+                &placeholder,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "the placeholder path itself is CollectAnalyzer top"
+        );
+        assert!(
+            !cc.analyze_random_effects(
+                &placeholder,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "the placeholder path is not RandomEffects"
+        );
+
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["holder"])),
+            Vec::new(),
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert!(descr.extra_info.can_collect);
+        assert_ne!(descr.extra_info.extraeffect, ExtraEffect::RandomEffects);
     }
 
     /// A registered funcobj whose build produced no graph is
@@ -34836,6 +34946,36 @@ mod tests {
         let (ptr_flag, ptr_ty, _) = get_type_flag("Option<*const Infallible>", &empty);
         assert_eq!(ptr_flag, ArrayFlag::Pointer);
         assert_eq!(ptr_ty, Type::Ref);
+    }
+
+    /// Unqualified `Option<*mut T>` stays the one-word overlay. Qualified
+    /// `core::option::Option<*mut T>` is the host-tagged two-word enum.
+    #[test]
+    fn get_type_flag_qualified_option_of_thin_raw_ptr_is_two_word_struct() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let overlay = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(
+            get_type_flag_known("Option<*mut PyObject>", &empty),
+            Some(overlay)
+        );
+        assert_eq!(
+            get_type_flag_known("Option<Vec<ObjectRef>>", &empty),
+            Some(overlay)
+        );
+        let tagged = (ArrayFlag::Struct, Type::Int, 2 * word);
+        assert_eq!(
+            get_type_flag_known("core::option::Option<*mut PyObject>", &empty),
+            Some(tagged)
+        );
+        assert_eq!(
+            get_type_flag_known("option::Option<*mut object::PyObject>", &empty),
+            Some(tagged)
+        );
+        assert!(get_type_flag_known("core::option::Option<*mut u8>", &empty).is_none());
     }
 
     /// A one-word-item Vec field is `Ptr(Struct(raw) "RustVec")`

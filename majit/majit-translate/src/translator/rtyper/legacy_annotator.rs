@@ -1418,10 +1418,13 @@ fn someinstance_fieldread_incoming(
         .and_then(|root| bookkeeper?.classdef_for_known_struct_root(root))
         .filter(|owner| owner.borrow().issubclass(classdef));
     let lookup_classdef = field_classdef.as_ref().unwrap_or(classdef);
-    let s = ClassDef::s_getattr(lookup_classdef, &field.name, &inst.flags).ok()?;
-    if matches!(s, SomeValue::Impossible) {
-        return None;
-    }
+    // `classdesc.py` `ClassDef.about_attribute` is the read-only
+    // interface (`s_value` of the owner attr, Impossible → None).
+    // `s_getattr` would `locate_attribute` / `generalize_attr` on the
+    // shared ClassDef after two-phase rtype has already fixed the
+    // graph (`annrpython.py` `fixed_graphs`). Skip Incoming when the
+    // attr is absent or Impossible so FORCE / Field.ty stay in force.
+    let s = ClassDef::about_attribute(lookup_classdef, &field.name)?;
     // `rewrite_op_getfield` kind is the field's lltype
     // (`rclass.py` / `jtransform.py`). getattr of a raw handle
     // (`*mut c_void` / HKEY) is a classdef-less Instance; overlaying

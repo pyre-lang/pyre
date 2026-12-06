@@ -73,7 +73,10 @@ pub(super) fn drop_glue_effect(
 }
 
 /// The call's first argument is a borrow of a non-argument, non-pointer
-/// local aggregate with no projection.
+/// local aggregate with no projection, or a pointer uniquely produced by
+/// a Call whose first argument is a borrow of a local `FrameBox`
+/// (`frame_box`: the handle is the frame GCREF livevar, and
+/// `gctransform/framework.py` roots it).
 pub(super) fn slot_is_local_aggregate(
     body: &Unstructured,
     llbc: &Llbc,
@@ -606,6 +609,14 @@ fn follow_to_local_aggregate(
                 && ty_is_pointer(dest_ty, llbc)
                 && follow_to_local_aggregate(next, body, llbc, defs, depth + 1, visiting)
         }
+        // Unique Call dest of a pointer type whose receiver is a
+        // `FrameBox`: the handle is the frame word (`frame_box`), so the
+        // pointer read out of it is that livevar. Follow the receiver; an
+        // argument or heap-held handle still fails
+        // `ends_at_local_aggregate`.
+        None => unique_pointer_call_first_arg(body, llbc, l).is_some_and(|first| {
+            follow_to_local_aggregate(&first, body, llbc, defs, depth + 1, visiting)
+        }),
         _ => false,
     };
     visiting.pop();
@@ -650,6 +661,44 @@ fn unique_assign_rvalue<'a>(
         if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
             && matches!(call.dest.kind, PlaceKind::Local(l) if l as usize == local)
         {
+            return None;
+        }
+    }
+    found
+}
+
+/// First argument of the unique Call that defines `local`, when that Call's
+/// destination is a pointer. `unique_assign_rvalue` returns `None` for a
+/// Call dest. Only a `FrameBox` receiver qualifies: any other callee may
+/// return a pointer unrelated to its argument.
+fn unique_pointer_call_first_arg(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+) -> Option<Operand> {
+    let forward = super::forward_reachable_mask(llbc, body);
+    let mut found = None;
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward.get(bb_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            continue;
+        };
+        if !matches!(call.dest.kind, PlaceKind::Local(l) if l as usize == local) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        if !ty_is_pointer(&call.dest.ty, llbc) {
+            return None;
+        }
+        found = call.args.first().cloned().filter(|first| {
+            super::operand_tyref(first)
+                .is_some_and(|ty| super::frame_box::tyref_is_frame_box(ty, llbc))
+        });
+        if found.is_none() {
             return None;
         }
     }
@@ -888,6 +937,7 @@ fn rvalue_mark_used(rv: &Rvalue, only: &mut [bool]) {
 mod tests {
     use super::*;
     use majit_charon_reader::Llbc;
+    use majit_charon_reader::ullbc::TermKind;
 
     fn span() -> serde_json::Value {
         serde_json::json!({
@@ -939,6 +989,10 @@ mod tests {
 
     fn i64_ty() -> serde_json::Value {
         serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+    }
+
+    fn i64_mut_ptr_ty() -> serde_json::Value {
+        serde_json::json!({"RawPtr": [i64_ty(), "Mut"]})
     }
 
     fn local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
@@ -1006,6 +1060,56 @@ mod tests {
                 "args": [{"Move": place_local(operand_local, ty)}]
             },
             "dest": place_local(0, &unit),
+            "target": target,
+            "on_unwind": 0
+        }})
+    }
+
+    fn call_add_root_of(
+        operand_local: u64,
+        ty: &serde_json::Value,
+        target: u64,
+    ) -> serde_json::Value {
+        let bool_ty = bool_ty();
+        serde_json::json!({"Call": {
+            "call": {
+                "func": {"Regular": {
+                    "kind": {"Fun": 1},
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }},
+                "args": [{"Move": place_local(operand_local, ty)}]
+            },
+            "dest": place_local(1, &bool_ty),
+            "target": target,
+            "on_unwind": 0
+        }})
+    }
+
+    fn call_ptr_of(
+        operand_local: u64,
+        ty: &serde_json::Value,
+        dest_local: u64,
+        target: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({"Call": {
+            "call": {
+                "func": {"Regular": {
+                    "kind": {"Fun": 3},
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }},
+                "args": [{"Move": place_local(operand_local, ty)}]
+            },
+            "dest": place_local(dest_local, ty),
             "target": target,
             "on_unwind": 0
         }})
@@ -1345,5 +1449,63 @@ mod tests {
             vec![],
         );
         assert_eq!(effect, None);
+    }
+
+    /// A pointer returned by an opaque callee is not its argument: only a
+    /// `FrameBox` receiver makes the Call dest the local handle.
+    #[test]
+    fn pointer_call_dest_of_non_frame_box_receiver_is_not_local_aggregate() {
+        let i64_ty = i64_ty();
+        let ptr_ty = i64_mut_ptr_ty();
+        let as_ptr = serde_json::json!({
+            "def_id": 3,
+            "item_meta": item_meta(&["fixture", "as_ptr"], false),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [ptr_ty.clone()],
+                "output": ptr_ty.clone()
+            },
+            "body": "Opaque"
+        });
+        let llbc = wrapper_llbc_with_funs(
+            vec![local(2, &i64_ty), local(3, &ptr_ty), local(4, &ptr_ty)],
+            vec![
+                block(
+                    vec![stmt(serde_json::json!({"Assign": [
+                        place_local(4, &ptr_ty),
+                        {"RawPtr": {
+                            "place": place_local(2, &i64_ty),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }}
+                    ]}))],
+                    call_ptr_of(4, &ptr_ty, 3, 1),
+                ),
+                block(vec![], call_add_root_of(3, &ptr_ty, 2)),
+                block(vec![], serde_json::json!("Return")),
+            ],
+            vec![],
+            vec![as_ptr],
+        );
+        let body = llbc
+            .fn_by_id(0)
+            .and_then(|fd| fd.unstructured())
+            .expect("wrapper body");
+        let mut found = false;
+        for (mir_bb, bb) in body.body().iter().enumerate() {
+            let Ok(TermKind::Call { call, .. }) = bb.term_ref(&llbc) else {
+                continue;
+            };
+            if call_fun_id(call) != Some(1) {
+                continue;
+            }
+            let first = call.args.first().expect("add-root first arg");
+            assert!(
+                !slot_is_local_aggregate(&body, &llbc, mir_bb, first),
+                "an opaque pointer Call dest must not follow its receiver"
+            );
+            found = true;
+        }
+        assert!(found, "fixture must call try_gc_add_root");
     }
 }

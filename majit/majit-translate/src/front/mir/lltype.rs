@@ -3366,6 +3366,88 @@ pub(in crate::front::mir) fn tyref_is_raw_value(
     )
 }
 
+/// Class-root spelling of a by-value or borrowed `RootScope`.
+///
+/// Name is the fact: PhantomData on the defining crate can look like a
+/// second field, and a depending crate may see Opaque / a published copy.
+/// The residual ABI is one `save_point` word either way
+/// (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+pub(in crate::front::mir) fn tyref_rootscope_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let src = tyref_shared_borrow_rootscope_pointee(ty, llbc).unwrap_or_else(|| ty.clone());
+    let root = tyref_node(&src, llbc)
+        .and_then(|n| strip_ty_indirections(n, llbc))
+        .and_then(|n| adt_node_class_root_with(n, llbc, tombstoned))?;
+    super::gcroot::is_root_scope_class_root(&root).then_some(root)
+}
+
+/// `RootScope` is one `save_point` word (`history.py` `getkind` of a
+/// `Ptr` whose `TO._gckind == 'raw'` is int; `llmemory.Address` is the
+/// same bank). Residual `push_roots` must not occupy a JITFRAME GCREF slot.
+pub(in crate::front::mir) fn tyref_is_rootscope_word(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    _gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    tyref_shared_borrow_rootscope_pointee(ty, llbc).is_none()
+        && tyref_rootscope_class_root(ty, llbc, tombstoned).is_some()
+}
+
+/// `&RootScope` is the save_point word: `Rvalue::Ref` is identity on a
+/// one-word raw ADT, so a `fn f(&self)` method receives the int
+/// (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+///
+/// Peels one `Ref` only (`&` / `&mut`), matching
+/// [`tyref_is_borrowed_fieldless_enum_free`]. `*const RootScope` stays an
+/// address other code may compare.
+pub(in crate::front::mir) fn tyref_is_borrowed_rootscope_word(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    _gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    tyref_shared_borrow_rootscope_pointee(ty, llbc).is_some()
+        && tyref_rootscope_class_root(ty, llbc, tombstoned).is_some()
+}
+
+fn tyref_shared_borrow_rootscope_pointee(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let mut v: &serde_json::Value = match ty {
+        TyRef::Inline { value: (_, v) } | TyRef::Other(v) => v,
+        TyRef::Dedup { id } => llbc.dedup_body(*id)?,
+    };
+    let mut peeled_ref = false;
+    loop {
+        let obj = v.as_object()?;
+        if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            v = llbc.dedup_body(id)?;
+            continue;
+        }
+        if let Some(arr) = obj.get("Value").and_then(serde_json::Value::as_array)
+            && arr.len() == 2
+        {
+            v = &arr[1];
+            continue;
+        }
+        if obj.get("RawPtr").is_some() {
+            return None;
+        }
+        if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
+            if peeled_ref {
+                return None;
+            }
+            peeled_ref = true;
+            v = arr.get(1)?;
+            continue;
+        }
+        break;
+    }
+    peeled_ref.then(|| TyRef::Other(v.clone().into()))
+}
+
 pub(in crate::front::mir) fn field_ty_is_raw_word(
     ty: &TyRef,
     llbc: &Llbc,
@@ -3669,7 +3751,8 @@ pub(in crate::front::mir) fn operand_is_declared_raw(
 /// true for a one-word pointer. A flavor-raw pointee (`rclass.py
 /// getgcflavor`) stays a front `Ref`: `crosses_raw_ref` must not emit
 /// `cast_ptr_to_int` for it. A borrow of a storage-raw struct
-/// (`rffi.py` `CStruct`) stays `Ref`.
+/// (`rffi.py` `CStruct`) stays `Ref`. `&RootScope` is Int through the
+/// identity-borrow arm of [`tyref_to_value_type_with`], not here.
 pub(in crate::front::mir) fn ty_is_raw_address(
     ty: &TyRef,
     llbc: &Llbc,
@@ -3730,10 +3813,12 @@ pub(in crate::front::mir) fn ty_is_raw_address(
             return true;
         }
         // `&mut Enum` / `&Enum` of raw storage is one address word. A raw
-        // struct borrow stays `Ref`. A fieldless enum is the tag integer
-        // (`type_decl_is_fieldless_enum`); `Rvalue::Ref` is the identity
-        // on that word, so the borrow is not an address (`rclass.py` has
-        // no `cast_pointer` of an int).
+        // struct borrow stays `Ref` here; `&RootScope` is Int via
+        // [`tyref_is_borrowed_rootscope_word`] so `RootScope::get` is
+        // `[Int, Int]` called with `[Int, Int]`.
+        // A fieldless enum is the tag integer (`type_decl_is_fieldless_enum`);
+        // `Rvalue::Ref` is the identity on that word, so the borrow is not
+        // an address (`rclass.py` has no `cast_pointer` of an int).
         if is_borrow
             && borrowed_pointee_is_raw_enum(pointee, llbc, gc_struct_ids, raw_alloc_flavor_structs)
         {
@@ -4342,6 +4427,12 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
         raw_alloc_flavor_structs,
     ) {
         return ValueType::Ref(Some(root));
+    }
+    // `RootScope.save_point` is the shadow-stack depth word
+    // (`shadowstack.py` `root_stack_top`). `history.py` `getkind` of a
+    // raw `Ptr` / `llmemory.Address` is int.
+    if tyref_is_rootscope_word(ty, llbc, tombstoned, gc_struct_ids) {
+        return ValueType::Int;
     }
     ValueType::Ref(None)
 }
@@ -6241,6 +6332,22 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
             ) {
                 return Some(format!("raw:{root}"));
             }
+            // `RootScope` / `&RootScope` is already Int from
+            // `tyref_to_value_type_with`. Name the owner so the stub
+            // keeps it; kind stays int.
+            if (tyref_is_rootscope_word(kind_src, llbc, no_tombstoned_leaves(), gc_struct_ids)
+                || tyref_is_borrowed_rootscope_word(
+                    kind_src,
+                    llbc,
+                    no_tombstoned_leaves(),
+                    gc_struct_ids,
+                ))
+                && let Some(root) = tyref_node(kind_src, llbc)
+                    .and_then(|node| strip_ty_indirections(node, llbc))
+                    .and_then(|node| adt_node_class_root_with(node, llbc, no_tombstoned_leaves()))
+            {
+                return Some(format!("raw:{root}"));
+            }
             // `getcalldescr` reads FUNC.RESULT; `get_call_descr` takes
             // `symbolic.get_size(RESULT)`. Stamp the precise scalar
             // (`rffi.INT` is I32), not a collapsed i64.
@@ -6400,6 +6507,16 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     // would mint a ClassDef (`bookkeeper.py` `getuniqueclassdef`).
     if let Some(root) = gcarray_item_ptr_return_class_root(ty, llbc, gc_struct_ids) {
         return Some(root);
+    }
+    // Instantiated `ArcInner<T>` / `RcBox<T>` / `RcInner<T>` behind one
+    // pointer word, or a thin `Arc<T>` / `Rc<T>` handle (`lltype.py`
+    // `Struct`). Stamp the header `<T>` spelling so residual `"ref"`
+    // intern's `llannotation.py` `lltype_to_annotation` of `Ptr(STRUCT)`
+    // (`declared_return_annotation` / `project_struct_field_type`).
+    // A failed `<T>` stamp must not fall through to the unsuffixed
+    // ClassDef (`adt_node_class_root_with`).
+    if tyref_is_refcount_header_or_thin_handle(ty, llbc) {
+        return refcount_header_ptr_return_class_root(ty, llbc, tombstoned);
     }
     // Intern residual of `*mut T` / `*const T` / `NonNull<T>` onto a
     // declared non-GC ADT. Stamp `*mut {root}` so
@@ -8825,6 +8942,24 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
             }
             continue;
         }
+        if tyref_is_host_tagged_option_of_raw_ptr(&field_ty, llbc) {
+            let disc = tagged_raw_option_disc_field_name(&name);
+            leaves.push(InlineLeaf {
+                field: FieldDescriptor::new(disc, Some(owner_root.clone()))
+                    .with_owner_id(Some(owner_id))
+                    .with_base_is_deref(false),
+                super_path: String::new(),
+                ty: ValueType::Int,
+            });
+            leaves.push(InlineLeaf {
+                field: FieldDescriptor::new(name, Some(owner_root.clone()))
+                    .with_owner_id(Some(owner_id))
+                    .with_base_is_deref(false),
+                super_path: String::new(),
+                ty: ValueType::Ref(None),
+            });
+            continue;
+        }
         if let Some(nested) = tyref_by_value_struct_decl(
             &field_ty,
             llbc,
@@ -10125,6 +10260,14 @@ fn one_word_handle_field_spelling(
     let field = fields.get(index)?;
     let concrete =
         substitute_spill_typevars(&field.ty, node, llbc).unwrap_or_else(|| clone_tyref(&field.ty));
+    // Preserve the declared header owner when erasing the one-word handle.
+    // `lltype.Ptr.TO` is the pointee's TYPE, including template arguments;
+    // the general AST renderer below keeps only its leaf name.
+    if let Some(header) = instantiated_struct_item_spelling(&concrete, llbc, tombstoned)
+        && is_refcount_header_template(majit_ir::descr::strip_generic_args(&header).as_ref())
+    {
+        return Some(format!("*mut {header}"));
+    }
     Some(format!("*mut {}", tyref_to_ast_string(&concrete, llbc)))
 }
 
@@ -13461,6 +13604,60 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
     }
 }
 
+/// Host `Option<*mut T>` of a thin raw pointer: rustc stores a tag word
+/// plus the payload (`*mut T` has no null niche), while overlay SSA is
+/// still the nullable pointer (`tyref_is_niche_option`). A struct field
+/// of this type flattens to `{field}.__discriminant` at +0 and `{field}`
+/// at +word. `Option<&T>` / `Option<NonNull<T>>` stay one niched word.
+pub(in crate::front::mir) fn tyref_is_host_tagged_option_of_raw_ptr(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> bool {
+    if !tyref_is_niche_option(ty, llbc) {
+        return false;
+    }
+    if tyref_enum_layout_is_pointer_niche(ty, llbc) {
+        return false;
+    }
+    if frame_anchor::tyref_is_option_of_anchor(ty, llbc) {
+        return false;
+    }
+    let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc) else {
+        return false;
+    };
+    let Some(node) = tyref_node(&payload, llbc) else {
+        return false;
+    };
+    let Some(node) = type_node_peel_aliases(node, llbc) else {
+        return false;
+    };
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    if !node
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("RawPtr"))
+    {
+        return false;
+    }
+    let spelling = charon_type_value_to_ast_string(node, llbc, 0);
+    !crate::fat_ptr_layout::spelling_is_fat_ptr(&spelling)
+}
+
+/// Payload pointer spelling of [`tyref_is_host_tagged_option_of_raw_ptr`].
+pub(in crate::front::mir) fn tyref_tagged_raw_option_payload_spelling(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<String> {
+    if !tyref_is_host_tagged_option_of_raw_ptr(ty, llbc) {
+        return None;
+    }
+    let payload = crate::front::result_exc::tyref_option_payload(ty, llbc)?;
+    let node = tyref_node(&payload, llbc)?;
+    let node = type_node_peel_aliases(node, llbc)?;
+    Some(charon_type_value_to_ast_string(node, llbc, 0))
+}
+
 /// Shared `&[u8]` / `*const [u8]` / `Option<&[u8]>`: the W3 window.
 pub(in crate::front::mir) fn tyref_is_u8_window(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_is_shared_u8_slice(ty, llbc) || tyref_is_option_of_shared_u8_slice(ty, llbc)
@@ -15112,6 +15309,10 @@ pub(in crate::front::mir) fn tyref_mut_ref_pointee(ty: &TyRef, llbc: &Llbc) -> O
 /// `InteriorPtrRepr` on the live `FieldInterior` (`rptr.py`
 /// `InteriorPtrRepr.__init__`); this predicate still names `&mut T` of
 /// a GC payload, including `&mut *mut T` when `*mut T` is that payload.
+///
+/// `*mut GCREF` / `&mut GCREF` is a pointer to a GCREF *slot*:
+/// `classify_gc_mut_ref_arg` wraps that argument as the cell
+/// (`collect_and_reserve` traces `*root`).
 pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     ty: &TyRef,
     llbc: &Llbc,
@@ -15120,16 +15321,38 @@ pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
-    tyref_mut_ref_pointee(ty, llbc).and_then(|pointee| {
-        mut_ref_cell_root_of(
-            &pointee,
-            llbc,
-            tombstoned,
-            gc_struct_ids,
-            raw_alloc_flavor_structs,
-            struct_fields,
-        )
-    })
+    tyref_mut_ref_pointee(ty, llbc)
+        .and_then(|pointee| {
+            mut_ref_cell_root_of(
+                &pointee,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+        })
+        .or_else(|| tyref_gcref_slot_cell_root(ty, llbc))
+}
+
+/// One pointer onto a GCREF word: `*mut GCREF`, `&mut GCREF`. The word
+/// lives in the cell's `value` field; a residual that takes the slot
+/// receives the cell (`collect_and_reserve` traces `*root`). The GCREF
+/// spelling itself (`tyref_is_gcref_spelling`) is the payload, not the
+/// slot.
+pub(in crate::front::mir) fn tyref_gcref_slot_cell_root(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    if tyref_is_gcref_spelling(ty, llbc) {
+        return None;
+    }
+    let node = tyref_node(ty, llbc)?;
+    let pointee = one_level_pointer_pointee(node, llbc)?;
+    if !fn_ptr_pointee_is_gcref(pointee, llbc) {
+        return None;
+    }
+    Some(format!(
+        "MutRef<{}>",
+        tyref_to_ast_string(&TyRef::Other(pointee.clone().into()), llbc)
+    ))
 }
 
 pub(in crate::front::mir) fn tyref_is_type_var(ty: &TyRef, llbc: &Llbc) -> bool {
@@ -17047,24 +17270,31 @@ pub(in crate::front::mir) fn charon_fn_ptr_to_ast_string(
 }
 
 /// Resolve a `TraitType [traitref, assoc, generics]` projection through the
-/// trait's unique impl, rendering the bound concrete type.
+/// selected impl, rendering the bound concrete type.
 ///
 /// `traitref` names the trait via `trait_decl_ref.id`
 /// (possibly behind `Value`/`Deduplicated` / `skip_binder` indirections);
 /// `assoc` selects the associated item (an index in current Charon
-/// output).  Returns `None` — keeping the caller's `??TraitType`
-/// fallback — when the trait id cannot be recovered, when zero or
-/// more than one impl of the trait exists in this LLBC (a multi-impl
-/// projection is genuinely instantiation-dependent), or when the
-/// unique impl carries no binding for the selected item.
+/// output).  A unique impl of the trait, a `TraitImpl` ref, or the
+/// single impl whose `impl_trait` generics unify with this projection's
+/// predicate (`getuniqueclassdef`) supplies the binding; a generic
+/// impl's own type parameters are substituted into that binding.
+/// Returns `None` — keeping the caller's `??TraitType` fallback — when
+/// the trait id cannot be recovered, when zero or more than one impl
+/// applies, or when the selected impl carries no binding for the item.
 pub(in crate::front::mir) fn resolve_trait_assoc_type(
     traitref: &serde_json::Value,
     assoc: &serde_json::Value,
     llbc: &Llbc,
     depth: usize,
 ) -> Option<String> {
-    let value = resolve_trait_assoc_type_value(traitref, assoc, llbc)?;
-    Some(charon_type_value_to_ast_string(value, llbc, depth + 1))
+    let (value, subst) = resolve_trait_assoc_binding(traitref, assoc, llbc)?;
+    if subst.is_empty() {
+        return Some(charon_type_value_to_ast_string(value, llbc, depth + 1));
+    }
+    let mut value = value.clone();
+    crate::front::clause_spec::substitute_type_vars(&mut value, llbc, &subst, &[]);
+    Some(charon_type_value_to_ast_string(&value, llbc, depth + 1))
 }
 
 /// Peel a trait associated-type projection to the type the trait's unique
@@ -17148,6 +17378,14 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
     assoc: &serde_json::Value,
     llbc: &'a Llbc,
 ) -> Option<&'a serde_json::Value> {
+    Some(resolve_trait_assoc_binding(traitref, assoc, llbc)?.0)
+}
+
+fn resolve_trait_assoc_binding<'a>(
+    traitref: &serde_json::Value,
+    assoc: &serde_json::Value,
+    llbc: &'a Llbc,
+) -> Option<(&'a serde_json::Value, Vec<serde_json::Value>)> {
     // A spec copy's clause substitution leaves a concrete `TraitImpl`
     // ref. That impl's `types[]` binding wins; `unique_trait_assoc_value`
     // is only the fallback when the ref is not an impl or the impl has
@@ -17155,14 +17393,16 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
     if let Some(impl_id) = traitref_impl_id(traitref, llbc, 0)
         && let Some(value) = trait_impl_assoc_value(llbc, impl_id, assoc)
     {
-        return Some(value);
+        return Some((value, Vec::new()));
     }
     let trait_id = traitref_decl_id(traitref, llbc, 0)?;
     // One index per LLBC: the same projection is rendered once per
     // instantiation, and scanning every impl each time is quadratic in
     // the crate.
-    llbc.unique_trait_assoc_value(trait_id, assoc)
-        .or_else(|| assoc_value_for_matching_impl(llbc, traitref, trait_id, assoc))
+    if let Some(value) = llbc.unique_trait_assoc_value(trait_id, assoc) {
+        return Some((value, Vec::new()));
+    }
+    assoc_binding_for_matching_impl(llbc, traitref, trait_id, assoc)
 }
 
 /// When several impls of the trait exist, the projection's own
@@ -17170,16 +17410,18 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
 /// match. Unique-impl lookup is instantiation-dependent for a
 /// multi-impl trait; the predicate is the declared Self / args of this
 /// use, so the bound associated type is that instantiation's payload
-/// (`getuniqueclassdef`). Zero or several matches stay unresolved.
-fn assoc_value_for_matching_impl<'a>(
+/// (`getuniqueclassdef`). A fully substituted impl wins over a generic
+/// one that unifies; zero or several matches in the same bucket stay
+/// unresolved.
+fn assoc_binding_for_matching_impl<'a>(
     llbc: &'a Llbc,
     traitref: &serde_json::Value,
     trait_id: u64,
     assoc: &serde_json::Value,
-) -> Option<&'a serde_json::Value> {
+) -> Option<(&'a serde_json::Value, Vec<serde_json::Value>)> {
     let pred = crate::front::clause_spec::trait_decl_pred(traitref_unwrap(traitref, llbc, 0)?)?;
-    let pred_types = pred
-        .get("generics")?
+    let pred_generics = pred.get("generics")?;
+    let pred_types = pred_generics
         .get("types")
         .and_then(serde_json::Value::as_array)?;
     if pred_types.is_empty() {
@@ -17191,10 +17433,19 @@ fn assoc_value_for_matching_impl<'a>(
     {
         return None;
     }
-    let mut found = None;
+    let pred_consts = pred_generics
+        .get("const_generics")
+        .and_then(serde_json::Value::as_array);
+    let mut exact = None;
+    let mut exact_n = 0usize;
+    let mut generic = None;
+    let mut generic_n = 0usize;
     for (i, row) in llbc.trait_impl_rows_of(trait_id) {
-        let Some(impl_types) = row
-            .pointer("/impl_trait/generics/types")
+        let Some(impl_generics) = row.get("impl_trait").and_then(|t| t.get("generics")) else {
+            continue;
+        };
+        let Some(impl_types) = impl_generics
+            .get("types")
             .and_then(serde_json::Value::as_array)
         else {
             continue;
@@ -17202,22 +17453,90 @@ fn assoc_value_for_matching_impl<'a>(
         if impl_types.len() != pred_types.len() {
             continue;
         }
-        if !impl_types
+        let Some(value) = trait_row_assoc_value(llbc.trait_impl_types(i), assoc) else {
+            continue;
+        };
+        if impl_types
             .iter()
             .zip(pred_types.iter())
             .all(|(left, right)| tyexpr_same(left, right, llbc))
         {
+            exact_n += 1;
+            exact = Some((value, Vec::new()));
             continue;
         }
-        let Some(value) = trait_row_assoc_value(llbc.trait_impl_types(i), assoc) else {
+        if !impl_types
+            .iter()
+            .any(|ty| assoc_impl_pattern_is_open(ty, llbc))
+        {
             continue;
-        };
-        if found.is_some() {
-            return None;
         }
-        found = Some(value);
+        let mut subst = Vec::new();
+        let mut const_subst = Vec::new();
+        if !unify_generic_type_lists(
+            Some(impl_types),
+            Some(pred_types),
+            &mut subst,
+            &mut const_subst,
+            llbc,
+        ) {
+            continue;
+        }
+        let impl_consts = impl_generics
+            .get("const_generics")
+            .and_then(serde_json::Value::as_array);
+        if !unify_const_generic_lists(impl_consts, pred_consts, &mut const_subst) {
+            continue;
+        }
+        let types = subst
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        generic_n += 1;
+        generic = Some((value, types));
     }
-    found
+    if exact_n == 1 {
+        return exact;
+    }
+    if exact_n > 1 {
+        return None;
+    }
+    if generic_n == 1 {
+        return generic;
+    }
+    None
+}
+
+/// True when `ty` still names an impl type parameter: a depth-0
+/// `TypeVar`, including one nested under a constructor (`Vec<T>`).
+fn assoc_impl_pattern_is_open(ty: &serde_json::Value, llbc: &Llbc) -> bool {
+    assoc_impl_pattern_is_open_at(ty, llbc, 0)
+}
+
+fn assoc_impl_pattern_is_open_at(ty: &serde_json::Value, llbc: &Llbc, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let ty = strip_ty_indirections(ty, llbc).unwrap_or(ty);
+    if depth0_typevar_index(ty).is_some() {
+        return true;
+    }
+    if let Some(types) = ty
+        .get("Adt")
+        .and_then(|adt| adt.get("generics"))
+        .and_then(|generics| generics.get("types"))
+        .and_then(serde_json::Value::as_array)
+    {
+        return types
+            .iter()
+            .any(|inner| assoc_impl_pattern_is_open_at(inner, llbc, depth + 1));
+    }
+    if let Some(pref) = ty.get("Ref") {
+        let (inner, _) = ref_inner_and_kind(pref);
+        return inner.is_some_and(|inner| assoc_impl_pattern_is_open_at(inner, llbc, depth + 1));
+    }
+    false
 }
 
 fn tyexpr_same(left: &serde_json::Value, right: &serde_json::Value, llbc: &Llbc) -> bool {
@@ -19233,7 +19552,28 @@ pub(in crate::front::mir) fn instantiated_struct_item_spelling(
     }
     let adt = struct_node.as_object()?.get("Adt")?.as_object()?;
     let identity = class_identity_spelling(td.item_meta.name_path_str(), tombstoned);
-    let args = render_adt_type_args(adt, llbc, 0, tombstoned);
+    let mut args = render_adt_type_args(adt, llbc, 0, tombstoned);
+    // A header's inlined data has T's actual Struct TYPE (`lltype.py`
+    // Struct._flds). Keep that declaration's owner: an enum variant can
+    // share its leaf without being the same type.
+    if is_refcount_header_template(&type_decl_unsuffixed_identity(td))
+        && let Some(first) = args.first_mut()
+        && let Some(arg) = type_decl_ref_generics(adt, llbc)
+            .and_then(|g| g.get("types"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|types| types.first())
+        && let Some(arg_node) =
+            strip_ty_indirections(arg, llbc).and_then(|node| type_node_peel_aliases(node, llbc))
+        && let Some(arg_td) = adt_node_def_id(arg_node).and_then(|id| llbc.type_by_id(id))
+        && matches!(arg_td.kind, TypeDeclKind::Struct(_))
+    {
+        let suffix = majit_ir::descr::generic_args_span(first).unwrap_or("");
+        *first = format!(
+            "{}{}",
+            class_identity_spelling(arg_td.item_meta.name_path_str(), tombstoned),
+            suffix
+        );
+    }
     if args.is_empty() {
         adt_node_class_root_identity(struct_node, llbc, tombstoned).or(Some(identity))
     } else {
@@ -19383,6 +19723,279 @@ pub(crate) fn gcarray_item_struct_ptr_annotation(
     gcarray_item_struct_ptr_lltype(reg, item).map(lltype_to_annotation)
 }
 
+/// Thin Arc/Rc header template (`alloc::sync::ArcInner` /
+/// `alloc::rc::{RcBox,RcInner}` and crate-stripped spellings).
+/// `{strong, weak, data: T}` is `lltype.py` `Struct`. A user type whose
+/// last segment is `ArcInner` is not this family.
+fn is_refcount_header_template(template: &str) -> bool {
+    matches!(
+        template,
+        "alloc::sync::ArcInner"
+            | "sync::ArcInner"
+            | "alloc::rc::RcBox"
+            | "rc::RcBox"
+            | "alloc::rc::RcInner"
+            | "rc::RcInner"
+    )
+}
+
+fn is_thin_arc_template(template: &str) -> bool {
+    matches!(template, "alloc::sync::Arc" | "sync::Arc")
+}
+
+fn is_thin_rc_template(template: &str) -> bool {
+    matches!(template, "alloc::rc::Rc" | "rc::Rc")
+}
+
+fn refcount_header_family_template(name: &str) -> Option<String> {
+    let template = majit_ir::descr::strip_generic_args(name.trim());
+    (is_refcount_header_template(template.as_ref())
+        || is_thin_arc_template(template.as_ref())
+        || is_thin_rc_template(template.as_ref()))
+    .then(|| template.into_owned())
+}
+
+/// FunDecl owner of a refcount header or thin Arc/Rc handle. Inherent
+/// / trait methods on that owner are `FunctionPath` (`rpbc.py`
+/// `FunctionsPBCRepr` → `direct_call`); `SomePtr.getattr` is fields.
+/// The unsuffixed template is the same family: it has no concrete `T`
+/// and must not intern a ClassDef (`data` stays `??TypeVar`).
+/// `&T` / `*mut T` / `NonNull<T>` of that family is the same pointer
+/// (`lltype.py` `SomePtr`); a leftover `&` used to intern ClassDef.
+pub(crate) fn is_refcount_header_or_thin_handle_path(name: &str) -> bool {
+    let t = name.trim();
+    refcount_header_family_template(t).is_some()
+        || crate::annotator::bookkeeper::peel_one_pointer(t)
+            .is_some_and(|inner| refcount_header_family_template(&inner).is_some())
+}
+
+/// The declared handle pointer determines its header TYPE. Preserve the
+/// header's argument list; an allocator argument belongs to Arc/Rc only.
+fn refcount_header_intern_item(
+    reg: &crate::front::StructFieldRegistry,
+    spelling: &str,
+) -> Option<String> {
+    let spelling = spelling.trim();
+    let pointee;
+    let t = if refcount_header_family_template(spelling).is_some() {
+        spelling
+    } else {
+        pointee = crate::annotator::bookkeeper::peel_one_pointer(spelling)?;
+        if !is_refcount_header_template(majit_ir::descr::strip_generic_args(&pointee).as_ref()) {
+            return None;
+        }
+        &pointee
+    };
+    if t.contains("??") {
+        return None;
+    }
+    majit_ir::descr::generic_args_span(t)?;
+    let template = majit_ir::descr::strip_generic_args(t);
+    if is_refcount_header_template(template.as_ref()) {
+        return Some(t.to_string());
+    }
+    if !is_thin_arc_template(template.as_ref()) && !is_thin_rc_template(template.as_ref()) {
+        return None;
+    }
+    let ptr = reg
+        .intern_field_rows(t)?
+        .iter()
+        .find(|row| row.name == "ptr")?;
+    let ptr_ty = substitute_typevar_markers(&ptr.ty, &spelling_type_args(t));
+    let header = crate::annotator::bookkeeper::peel_one_pointer(&ptr_ty)?;
+    let template = majit_ir::descr::strip_generic_args(&header);
+    (is_refcount_header_template(template.as_ref())
+        && majit_ir::descr::generic_args_span(&header).is_some()
+        && !header.contains("??"))
+    .then_some(header)
+}
+
+/// Instantiated refcount header or thin Arc/Rc handle (`ArcInner<T>` /
+/// `Arc<T>` / `RcBox<T>` / `Rc<T>`). The unsuffixed template has no
+/// concrete `T` and is not this intern.
+pub(crate) fn is_refcount_header_instantiation(spelling: &str) -> bool {
+    let t = crate::front::typestr::peel_pointer_prefix(spelling).unwrap_or(spelling);
+    majit_ir::descr::generic_args_span(t).is_some()
+        && !t.contains("??")
+        && is_refcount_header_or_thin_handle_path(t)
+}
+
+/// `lltype.Ptr(STRUCT)` of an instantiated refcount header
+/// (`ArcInner<T>` / `RcBox<T>` / `RcInner<T>`; `lltype.py` `Struct`).
+/// A thin `Arc<T>` / `Rc<T>` handle intern's the same pointer.
+/// Registry rows, keep the `<T>` intern name, substitute TypeVar,
+/// wrap Ptr. `data: T` is the inlined nested Struct (`_ptr._expose` /
+/// getsubstruct). An unsubstituted `??TypeVar#N` field fails closed.
+pub(crate) fn refcount_header_struct_ptr_lltype(
+    reg: &crate::front::StructFieldRegistry,
+    item: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget};
+
+    let header = refcount_header_intern_item(reg, item)?;
+    let mut visited = std::collections::HashSet::new();
+    let LowLevelType::Struct(st) = intern_refcount_header_struct(reg, &header, &mut visited)?
+    else {
+        return None;
+    };
+    Some(LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Struct(*st),
+    })))
+}
+
+fn intern_refcount_header_struct(
+    reg: &crate::front::StructFieldRegistry,
+    item: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Struct};
+    let name = reg.resolved_owner_key(item)?;
+    let intern_name = match majit_ir::descr::generic_args_span(item) {
+        Some(span) if !span.contains("??") => format!("{name}{span}"),
+        _ => return None,
+    };
+    if !visited.insert(intern_name.clone()) {
+        return None;
+    }
+    let out = (|| {
+        let rows = reg.intern_field_rows(item)?;
+        if rows.is_empty() {
+            return None;
+        }
+        let args = spelling_type_args(item);
+        let mut fields = Vec::with_capacity(rows.len());
+        for row in rows {
+            let ty = substitute_typevar_markers(&row.ty, &args);
+            if spelling_is_unsubstituted_typevar(&ty) {
+                return None;
+            }
+            let ll = refcount_header_field_lltype(reg, &ty, visited)?;
+            fields.push((row.name.clone(), ll));
+        }
+        Some(LowLevelType::Struct(Box::new(Struct::registry_fields(
+            &intern_name,
+            fields,
+            GcKind::Raw,
+        ))))
+    })();
+    visited.remove(&intern_name);
+    out
+}
+
+/// Header field intern: scalars, leftover `atomic::Atomic*` integers,
+/// pointer words via [`field_row_lltype`], by-value `data: T` as the
+/// nested Struct (`getsubstruct`). Fail closed on a missing type.
+fn refcount_header_field_lltype(
+    reg: &crate::front::StructFieldRegistry,
+    ty: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    let t = ty.trim();
+    if spelling_is_unsubstituted_typevar(t) {
+        return None;
+    }
+    if let Some(ll) = crate::annotator::bookkeeper::scalar_lltype(t) {
+        return Some(ll);
+    }
+    if let Some(ll) = leftover_atomic_integer_lltype(t) {
+        return Some(ll);
+    }
+    if crate::front::typestr::peel_pointer_prefix(t).is_some() {
+        return field_row_lltype(reg, t, visited);
+    }
+    if reg.intern_field_rows(t).is_some() {
+        return raw_struct_array_item_lltype(reg, t, visited);
+    }
+    None
+}
+
+/// `llannotation.py` `lltype_to_annotation` of
+/// [`refcount_header_struct_ptr_lltype`].
+pub(crate) fn refcount_header_struct_ptr_annotation(
+    reg: &crate::front::StructFieldRegistry,
+    item: &str,
+) -> Option<crate::annotator::model::SomeValue> {
+    use crate::translator::rtyper::llannotation::lltype_to_annotation;
+    refcount_header_struct_ptr_lltype(reg, item).map(lltype_to_annotation)
+}
+
+/// Instantiated intern key of a refcount header behind one pointer
+/// word (`&ArcInner<T>`), or a by-value thin `Arc<T>` / `Rc<T>` handle.
+/// Stamp the header `<T>` spelling so residual `"ref"` intern's
+/// `llannotation.py` `lltype_to_annotation` of `Ptr(STRUCT)`. A span
+/// that still contains `??` fails closed.
+fn tyref_is_refcount_header_or_thin_handle(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let Some(node) = type_node_peel_aliases(node, llbc) else {
+        return false;
+    };
+    let node = match one_level_pointer_pointee(node, llbc) {
+        Some(pointee) => match strip_ty_wrappers(pointee, llbc)
+            .and_then(|pointee| type_node_peel_aliases(pointee, llbc))
+        {
+            Some(node) => node,
+            None => return false,
+        },
+        None => node,
+    };
+    let Some(td) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
+        return false;
+    };
+    matches!(td.kind, TypeDeclKind::Struct(_))
+        && is_refcount_header_or_thin_handle_path(&type_decl_unsuffixed_identity(td))
+}
+
+pub(in crate::front::mir) fn refcount_header_ptr_return_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let node = type_node_peel_aliases(node, llbc)?;
+    let node = match one_level_pointer_pointee(node, llbc) {
+        Some(pointee) => type_node_peel_aliases(strip_ty_wrappers(pointee, llbc)?, llbc)?,
+        None => node,
+    };
+    let def_id = adt_node_def_id(node)?;
+    let td = llbc.type_by_id(def_id)?;
+    let TypeDeclKind::Struct(fields) = &td.kind else {
+        return None;
+    };
+    let identity = type_decl_unsuffixed_identity(td);
+    if is_refcount_header_template(&identity) {
+        let spelling = instantiated_struct_item_spelling(ty, llbc, tombstoned)?;
+        return is_refcount_header_instantiation(&spelling).then_some(spelling);
+    }
+    if !(is_thin_arc_template(&identity) || is_thin_rc_template(&identity)) {
+        return None;
+    }
+    let ptr = fields
+        .iter()
+        .find(|field| field.name.as_deref() == Some("ptr"))?;
+    // Only a one-word handle is the header pointer. A non-ZST allocator
+    // adds storage to the handle and cannot be erased to that pointer.
+    for field in fields {
+        if std::ptr::eq(field, ptr) {
+            continue;
+        }
+        let concrete = substitute_spill_typevars(&field.ty, node, llbc)
+            .unwrap_or_else(|| clone_tyref(&field.ty));
+        if !tyref_is_void_zst(&concrete, llbc) {
+            return None;
+        }
+    }
+    let concrete_ptr = substitute_spill_typevars(&ptr.ty, node, llbc)?;
+    let header = instantiated_struct_item_spelling(&concrete_ptr, llbc, tombstoned)?;
+    let template = majit_ir::descr::strip_generic_args(&header);
+    (is_refcount_header_template(template.as_ref()) && is_refcount_header_instantiation(&header))
+        .then_some(header)
+}
+
 /// `InteriorPtrRepr.lowleveltype` of a source-level reference to a scanned
 /// array element. The parent ARRAY belongs to its TYPE, not a ClassDef field.
 pub(in crate::front::mir) fn gcarray_item_pointer_concretetype(
@@ -19478,6 +20091,26 @@ fn raw_struct_array_item_lltype_inner(
     })();
     visited.remove(&intern_name);
     out
+}
+
+/// Harvest leftover `atomic::AtomicUsize` / `AtomicU64` / `AtomicIsize`
+/// spelling (`tyref_to_field_layout_string_with` peels the inner scalar).
+/// Only `atomic::` paths, so a user class of the same leaf is not stolen.
+fn leftover_atomic_integer_lltype(
+    ty: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    let t = ty.trim();
+    let (owner, leaf) = t.rsplit_once("::")?;
+    if owner != "core::sync::atomic" && owner != "sync::atomic" {
+        return None;
+    }
+    let inner = match leaf {
+        "AtomicUsize" => "usize",
+        "AtomicU64" => "u64",
+        "AtomicIsize" => "isize",
+        _ => return None,
+    };
+    crate::annotator::bookkeeper::scalar_lltype(inner)
 }
 
 pub(in crate::front::mir) fn field_row_lltype(

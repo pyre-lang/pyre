@@ -1628,7 +1628,11 @@ impl ExecutionContext {
             return;
         }
         pyre_object::gc_hook::try_gc_write_barrier(frame as pyre_object::gc_hook::GCREF);
-        majit_gc::bh_probe_note_store(frame as usize, crate::pyframe::PYFRAME_F_BACKREF_OFFSET, 1);
+        majit_gc::bh_probe_note_gc_store(
+            frame as pyre_object::gc_hook::GCREF,
+            crate::pyframe::PYFRAME_F_BACKREF_OFFSET,
+            1,
+        );
         unsafe {
             (*frame).f_backref = self.topframeref;
         }

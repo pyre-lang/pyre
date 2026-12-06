@@ -1020,6 +1020,9 @@ const RECOGNIZED_JITDRIVER_RECEIVER_ROOTS: &[&str] = &[
     "UnpackIterableJitDriver",
     "GeneratorEntryJitDriver",
     "TupleHashJitDriver",
+    "ListExtendJitDriver",
+    "FilterJitDriver",
+    "UnpackIntoJitDriver",
 ];
 
 /// The null-pointer builtins `HostEnv::bootstrap` registers
@@ -1607,14 +1610,24 @@ fn drop_guarded_gc_write_barriers(graph: &mut FunctionGraph) {
     }
     drops.sort_by(|a, b| b.cmp(a));
     for (bi, oi) in drops {
-        let is_void_list_wb = match &graph.blocks[bi].operations[oi].kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => is_list_write_barrier_path(segments),
-            _ => false,
-        };
-        if is_void_list_wb {
+        // `lloperation.py` `gc_writebarrier` / `rewrite.py` `gen_write_barrier`
+        // are void (`COND_CALL_GC_WB`). `list_write_barrier` is the same.
+        // A leftover Bool dest becomes `ConstBool(true)` so a reader of that
+        // dest stays defined; a void call is just removed.
+        let op = &graph.blocks[bi].operations[oi];
+        let is_void = op.result.is_none()
+            || match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    result_ty,
+                    ..
+                } => is_list_write_barrier_path(segments) || matches!(result_ty, ValueType::Void),
+                OpKind::CallResidual {
+                    result_kind: 'v', ..
+                } => true,
+                _ => false,
+            };
+        if is_void {
             graph.blocks[bi].operations.remove(oi);
         } else {
             graph.blocks[bi].operations[oi].kind = OpKind::ConstBool(true);
@@ -3665,6 +3678,13 @@ fn rust_vec_header_substruct_offset(
 /// for `_gckind == 'raw'`. The interior address does not depend on the
 /// field's `get_type_flag`: a FLAG_POINTER `String` slot is still a
 /// substructure address when `taken_by_address` is set.
+///
+/// A positional Tuple intern is `rtuple.py` `TUPLE_TYPE` (`Ptr(GcStruct)`).
+/// `StructLayout::from_type_strings` still spells that layout `_gckind`
+/// `'raw'`, so a `taken_by_address` item would otherwise become
+/// `cast_ptr_to_int` of the Tuple (`rewrite_raw_substruct_address` of
+/// offset 0). The item is a pointer the Tuple holds
+/// (`TupleRepr.getitem` / `InstanceRepr.getfield`).
 fn raw_field_layout_offset(
     field: &FieldDescriptor,
     cc: Option<&crate::call::CallControl>,
@@ -3672,8 +3692,11 @@ fn raw_field_layout_offset(
     if field.vec_part.is_some() {
         return None;
     }
-    let cc = cc?;
     let owner = field.owner_root.as_deref()?;
+    if majit_ir::descr::positional_shape_id(owner).is_some() {
+        return None;
+    }
+    let cc = cc?;
     if let Some(layout) = cc.struct_layout_for(owner)
         && let Some(row) = layout.fields.iter().find(|row| row.name == field.name)
     {
@@ -3923,6 +3946,7 @@ impl<'a> Transformer<'a> {
     /// `copygraph(graph, shallowvars=True)` and `Transformer.transform`
     /// rewrites that object.
     pub fn transform_owned(&mut self, graph: FunctionGraph) -> GraphTransformResult {
+        crate::translator::rtyper::cutover::stamp_rootscope_int_bank(&graph);
         if let Some(cc) = self.callcontrol.as_deref_mut() {
             self.analysis_cache = std::mem::take(&mut cc.analysis_cache);
         }
@@ -6000,10 +6024,11 @@ impl<'a> Transformer<'a> {
     /// the call to the declared void so the residual_call emits a `_v`
     /// opname with no result slot.  Emitting the `Ref` slot would hand GC a
     /// register holding the void call's garbage.  The declared-void shell
-    /// case, a declared int-bank `RESULT` under a frontend `Ref` token, and
-    /// a declared raw `Ptr` (`history.py` `getkind` `'int'`) /
-    /// `llmemory.GCREF` whose frontend dest disagrees are rewritten; other
-    /// calls keep `result_ty`.
+    /// case, a declared int-bank `RESULT` under a frontend `Ref` token, a
+    /// declared raw `Ptr` (`history.py` `getkind` `'int'`), and a
+    /// `llmemory.GCREF` / instance whose dest was Void-stamped
+    /// (`rpbc.py SingleFrozenPBCRepr.lowleveltype = Void`) while
+    /// `FUNC.RESULT` stayed Ref are rewritten; other calls keep `result_ty`.
     ///
     /// `declared` is `FUNC.RESULT` of the called function's lltype
     /// (`call.py getcalldescr` for `direct_call` and `indirect_call`
@@ -6039,15 +6064,26 @@ impl<'a> Transformer<'a> {
             // (`w_code_get_ptr`). Without this, `flatten.py` `make_return`
             // `int_return`s while the caller encodes `inline_call_*_r`.
             ValueType::Int
+        } else if declared == Some(majit_ir::value::Type::Ref) && resolved_kind == 'v' {
+            // Dual of the GCREF/int arm: `call.py RESULT == FUNC.RESULT`
+            // is Ref (native word return) while the dest was Void
+            // (`rpbc.py SingleFrozenPBCRepr`). Encoding `_v` /
+            // `NO_RETURN_REG` discards that word before a later Ref
+            // actual (`NON_VOID_ARGS`) can consume it. A true erased
+            // FrozenPBC callee has declared Void, so this arm does
+            // not match and the dest stays Void.
+            ValueType::Ref(None)
         } else {
             result_ty.clone()
         }
     }
 
-    /// `call.py RESULT == FUNC.RESULT`: a `llmemory.GCREF` dest that
-    /// [`Self::effective_call_result_ty`] rewrote to Ref must not stay in
-    /// the int bank from a front `*mut` word
-    /// (`stamp_unknown_results_from_declared_ty`).
+    /// `call.py RESULT == FUNC.RESULT`: a dest that
+    /// [`Self::effective_call_result_ty`] rewrote to Ref must not stay
+    /// Signed/Unknown (`stamp_unknown_results_from_declared_ty` of a
+    /// front `*mut` word) or Void (`SingleFrozenPBCRepr`).
+    /// `rewrite_call` reads `getkind(op.result.concretetype)` for the
+    /// opcode suffix; a leftover Void dest still emits `_v`.
     fn stamp_gcref_func_result(
         &self,
         declared: Option<majit_ir::value::Type>,
@@ -6061,7 +6097,8 @@ impl<'a> Transformer<'a> {
         };
         match FunctionGraph::concretetype_of(var) {
             crate::codewriter::type_state::ConcreteType::Signed
-            | crate::codewriter::type_state::ConcreteType::Unknown => {
+            | crate::codewriter::type_state::ConcreteType::Unknown
+            | crate::codewriter::type_state::ConcreteType::Void => {
                 FunctionGraph::set_concretetype_of_inline(
                     var,
                     crate::codewriter::type_state::ConcreteType::GcRef,
@@ -24531,6 +24568,79 @@ mod tests {
             raw_taken_by_address_offset(&field, Some(&CallControl::new())),
             None
         );
+        assert_eq!(
+            raw_field_layout_offset(&field, Some(&CallControl::new())),
+            None,
+            "synthesized Tuple layout is not a raw getsubstruct owner"
+        );
+    }
+
+    /// `&tuple.0` of a `TUPLE_TYPE` intern is `TupleRepr.getitem`
+    /// (`getfield` of the item pointer). Offset 0 of the synthesized
+    /// raw layout would `cast_ptr_to_int` the Tuple itself.
+    #[test]
+    fn positional_tuple_item_borrow_keeps_getfield_of_gc_tuple() {
+        use crate::call::CallControl;
+        use crate::model::FieldDescriptor;
+
+        let owner = "Tuple<core::result::Result<*mut u8,i64>,*mut u8>";
+        assert!(majit_ir::descr::positional_shape_id(owner).is_some());
+        let field = FieldDescriptor::new("__pos_0", Some(owner.into())).with_taken_by_address(true);
+        let mut cc = CallControl::new();
+        assert_eq!(raw_field_layout_offset(&field, Some(&cc)), None);
+
+        let mut graph = FunctionGraph::new("borrow_tuple_item");
+        let tup =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.push_inputarg_var(graph.startblock, tup.clone());
+        let item = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: tup,
+                    field,
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(item));
+
+        let out = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = out
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .collect();
+        let item = ops.iter().find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0" => op.result.clone(),
+            _ => None,
+        });
+        assert!(
+            item.is_some(),
+            "Tuple item borrow stays getfield; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| match &op.kind {
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => false,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => false,
+                _ => true,
+            }),
+            "offset 0 of a Tuple intern must not cast_ptr_to_int; ops={ops:?}"
+        );
+        let item = item.expect("item");
+        assert_ne!(
+            crate::model::FunctionGraph::concretetype_of(&item),
+            crate::codewriter::type_state::ConcreteType::Signed,
+            "the item pointer stays a GC reference; ops={ops:?}"
+        );
     }
 
     /// `&code.obj_name` on a flavor-raw `CodeObject` is
@@ -37286,6 +37396,23 @@ mod tests {
             jit_marker_key_from_target(&tuplehash_merge, &default_jitdriver_receiver_roots()),
             Some(JitMarkerKey::JitMergePoint)
         );
+        let list_extend_merge =
+            CallTarget::method("jit_merge_point", Some("ListExtendJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&list_extend_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
+        let filter_merge = CallTarget::method("jit_merge_point", Some("FilterJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&filter_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
+        let unpack_into_merge =
+            CallTarget::method("jit_merge_point", Some("UnpackIntoJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&unpack_into_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
 
         let merge = CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into()));
         assert_eq!(
@@ -43242,7 +43369,7 @@ mod tests {
         OpKind::Call {
             target: CallTarget::function_path(["pyre_object", "gc_hook", leaf]),
             args: crate::model::call_args(vec![obj.clone()]),
-            result_ty: ValueType::Bool,
+            result_ty: ValueType::Void,
         }
     }
 
@@ -43269,7 +43396,7 @@ mod tests {
                 "try_gc_write_barrier_from_array",
             ]),
             args: crate::model::call_args(vec![obj.clone(), index.clone()]),
-            result_ty: ValueType::Bool,
+            result_ty: ValueType::Void,
         }
     }
 
@@ -43308,8 +43435,8 @@ mod tests {
         graph.push_op_var(entry, wb_store(&obj, &stored), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let ops = &graph.blocks[entry.0].operations;
-        assert!(matches!(ops[0].kind, OpKind::ConstBool(true)));
-        assert!(matches!(ops[1].kind, OpKind::FieldWrite { .. }));
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0].kind, OpKind::FieldWrite { .. }));
     }
 
     /// `rewrite.py gen_write_barrier`: the barrier belongs to the store,
@@ -43324,8 +43451,8 @@ mod tests {
         graph.push_op_var(entry, wb_call(&obj, "try_gc_write_barrier"), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let ops = &graph.blocks[entry.0].operations;
+        assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0].kind, OpKind::FieldWrite { .. }));
-        assert!(matches!(ops[1].kind, OpKind::ConstBool(true)));
     }
 
     /// A barrier whose argument has no neighbouring GC store in its block
@@ -43514,14 +43641,14 @@ mod tests {
             kind: OpKind::Call {
                 target: target.clone(),
                 args: crate::model::call_args(vec![obj.clone()]),
-                result_ty: ValueType::Bool,
+                result_ty: ValueType::Void,
             },
         };
         match transformer.rewrite_op_direct_call(
             &op,
             &target,
             std::slice::from_ref(&obj),
-            &ValueType::Bool,
+            &ValueType::Void,
             "wb_before_move",
             &mut graph,
         ) {
@@ -43554,8 +43681,9 @@ mod tests {
         graph.push_op_var(entry, wb_store(&list, &stored), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let ops = &graph.blocks[entry.0].operations;
-        assert!(matches!(ops[1].kind, OpKind::ConstBool(true)));
-        assert!(matches!(ops[2].kind, OpKind::FieldWrite { .. }));
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(ops[0].kind, OpKind::UnaryOp { .. }));
+        assert!(matches!(ops[1].kind, OpKind::FieldWrite { .. }));
     }
 
     /// `jtransform.py _handle_list_call` rewrites `list.int_set_items` to
@@ -43610,8 +43738,8 @@ mod tests {
         graph.blocks[entry.0].operations[1] = ops.into_iter().next().unwrap();
         drop_guarded_gc_write_barriers(&mut graph);
         let kinds = &graph.blocks[entry.0].operations;
-        assert!(matches!(kinds[0].kind, OpKind::ConstBool(true)));
-        assert!(matches!(kinds[1].kind, OpKind::FieldWrite { .. }));
+        assert_eq!(kinds.len(), 1);
+        assert!(matches!(kinds[0].kind, OpKind::FieldWrite { .. }));
     }
 
     /// `jtransform.py handle_residual_call` rewrites a `dont_look_inside`
@@ -43643,13 +43771,13 @@ mod tests {
                 funcptr: CallFuncPtr::Value(fnaddr),
                 descriptor: CallDescriptor::from_signature(
                     &[majit_ir::value::Type::Ref],
-                    majit_ir::value::Type::Int,
+                    majit_ir::value::Type::Void,
                     EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
                 ),
                 args_i: vec![],
                 args_r: vec![obj.clone()],
                 args_f: vec![],
-                result_kind: 'i',
+                result_kind: 'v',
                 indirect_targets: None,
             },
             false,
@@ -43658,14 +43786,10 @@ mod tests {
         graph.push_op_var(entry, wb_store(&obj, &stored), false);
         drop_guarded_gc_write_barriers(&mut graph);
         let kinds = &graph.blocks[entry.0].operations;
+        assert_eq!(kinds.len(), 3);
         assert!(matches!(kinds[0].kind, OpKind::ConstFnAddr { .. }));
-        assert!(
-            matches!(kinds[1].kind, OpKind::ConstBool(true)),
-            "residual barrier stayed {:?}",
-            kinds[1].kind
-        );
-        assert!(matches!(kinds[2].kind, OpKind::Live { .. }));
-        assert!(matches!(kinds[3].kind, OpKind::FieldWrite { .. }));
+        assert!(matches!(kinds[1].kind, OpKind::Live { .. }));
+        assert!(matches!(kinds[2].kind, OpKind::FieldWrite { .. }));
     }
 
     fn residual_wb(
@@ -43676,13 +43800,13 @@ mod tests {
             funcptr: CallFuncPtr::Value(fnaddr),
             descriptor: CallDescriptor::from_signature(
                 &[majit_ir::value::Type::Ref],
-                majit_ir::value::Type::Int,
+                majit_ir::value::Type::Void,
                 EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
             ),
             args_i: vec![],
             args_r: vec![obj.clone()],
             args_f: vec![],
-            result_kind: 'i',
+            result_kind: 'v',
             indirect_targets: None,
         }
     }
@@ -43703,10 +43827,7 @@ mod tests {
         graph.push_op_var(store_block, wb_store(&obj, &stored), false);
         graph.set_goto(entry, store_block, vec![]);
         drop_guarded_gc_write_barriers(&mut graph);
-        assert!(matches!(
-            graph.blocks[entry.0].operations[0].kind,
-            OpKind::ConstBool(true)
-        ));
+        assert!(graph.blocks[entry.0].operations.is_empty());
         assert!(matches!(
             graph.blocks[store_block.0].operations[0].kind,
             OpKind::FieldWrite { .. }
@@ -43740,13 +43861,9 @@ mod tests {
         graph.set_goto(entry, store_block, vec![]);
         drop_guarded_gc_write_barriers(&mut graph);
         let kinds = &graph.blocks[entry.0].operations;
+        assert_eq!(kinds.len(), 2);
         assert!(matches!(kinds[0].kind, OpKind::ConstFnAddr { .. }));
-        assert!(
-            matches!(kinds[1].kind, OpKind::ConstBool(true)),
-            "residual barrier stayed {:?}",
-            kinds[1].kind
-        );
-        assert!(matches!(kinds[2].kind, OpKind::Live { .. }));
+        assert!(matches!(kinds[1].kind, OpKind::Live { .. }));
         assert!(matches!(
             graph.blocks[store_block.0].operations[0].kind,
             OpKind::FieldWrite { .. }
@@ -43779,10 +43896,7 @@ mod tests {
             vec![normal, except],
         );
         drop_guarded_gc_write_barriers(&mut graph);
-        assert!(matches!(
-            graph.blocks[entry.0].operations[0].kind,
-            OpKind::ConstBool(true)
-        ));
+        assert!(graph.blocks[entry.0].operations.is_empty());
     }
 
     /// A bool switch is not a unique fall-through: the store on one arm is
@@ -46707,6 +46821,290 @@ mod tests {
             ConcreteType::Signed,
             "flavor-raw Ref(Some) call dest is int-banked"
         );
+    }
+
+    /// `call.py RESULT == FUNC.RESULT`: a unique FrozenPBC dest is Void
+    /// (`rpbc.py SingleFrozenPBCRepr`) while the callee's declared RESULT
+    /// is still Ref. Honor that RESULT so `rewrite_call` emits `_r`
+    /// rather than `_v` / `NO_RETURN_REG`.
+    #[test]
+    fn declared_ref_void_dest_uses_func_result() {
+        use majit_ir::value::Type;
+
+        let config = GraphTransformConfig::default();
+        let transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("cached_base_exception");
+        let dest = graph.alloc_value_var_with_type(ConcreteType::Void);
+        assert_eq!(
+            transformer.effective_call_result_ty(Some(Type::Ref), Some(&dest), &ValueType::Void),
+            ValueType::Ref(None)
+        );
+        transformer.stamp_gcref_func_result(Some(Type::Ref), Some(&dest));
+        assert_eq!(FunctionGraph::concretetype_of(&dest), ConcreteType::GcRef);
+
+        let kept = graph.alloc_value_var_with_type(ConcreteType::Void);
+        assert_eq!(
+            transformer.effective_call_result_ty(Some(Type::Void), Some(&kept), &ValueType::Void),
+            ValueType::Void
+        );
+        transformer.stamp_gcref_func_result(Some(Type::Void), Some(&kept));
+        assert_eq!(
+            FunctionGraph::concretetype_of(&kept),
+            ConcreteType::Void,
+            "true erased FrozenPBC FUNC.RESULT stays Void"
+        );
+    }
+
+    /// Producer `object_space` (`FUNC.RESULT` Ref, dest Void) then
+    /// consumer `w_base_exception` (`FUNC.ARGS` Ref). The producer
+    /// result register is the consumer receiver; no ConstRefAddr.
+    #[test]
+    fn declared_ref_void_producer_result_feeds_ref_consumer_receiver() {
+        use crate::call::CallControl;
+
+        let mut producer = FunctionGraph::new("object_space").with_return_type("ObjSpace");
+        producer.set_return(producer.startblock, None);
+
+        let mut consumer = FunctionGraph::new("w_base_exception");
+        let self_var = consumer.alloc_value_var();
+        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
+        consumer.push_op_with_result_var(
+            consumer.startblock,
+            OpKind::Input {
+                name: "self".to_string(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            self_var,
+        );
+        consumer.set_return(consumer.startblock, None);
+
+        let mut cc = CallControl::new();
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["object_space"]),
+            producer,
+        );
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["w_base_exception"]),
+            consumer.with_return_type("W_Root"),
+        );
+        cc.find_all_graphs_for_tests();
+
+        let mut caller = FunctionGraph::new("cached_base_exception");
+        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["object_space"]),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Void,
+            },
+            space.clone(),
+        );
+        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["w_base_exception"]),
+                args: crate::model::call_args(vec![space.clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+            exc.clone(),
+        );
+        caller.set_return(caller.startblock, Some(exc));
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        let ops = &transformed.graph.block(caller.startblock).operations;
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+            "receiver comes from the producer result, not a materialized constant: {ops:?}"
+        );
+        let inlines: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InlineCall {
+                    jitcode,
+                    args_r,
+                    result_kind,
+                    arg_classes,
+                    ..
+                } => Some((
+                    jitcode.0.name.as_str(),
+                    args_r.clone(),
+                    *result_kind,
+                    arg_classes.clone(),
+                    op.result.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
+        assert_eq!(inlines[0].0, "object_space");
+        assert!(inlines[0].1.is_empty(), "object_space takes no args");
+        assert_eq!(
+            inlines[0].2, 'r',
+            "declared Ref RESULT encodes a result register, not NO_RETURN_REG"
+        );
+        assert_eq!(inlines[0].4, Some(space.clone()));
+        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
+        assert_eq!(inlines[1].0, "w_base_exception");
+        assert_eq!(inlines[1].1, vec![space.clone()]);
+        assert_eq!(inlines[1].2, 'r');
+        assert_eq!(inlines[1].3, "r");
+    }
+
+    /// Look-inside producer with unstamped `return_type` still carries
+    /// FUNC.RESULT on `residual_return_type`. That token must restamp a
+    /// Void dest so the consumer's Ref actual is the producer result.
+    #[test]
+    fn residual_ref_void_producer_result_feeds_ref_consumer_receiver() {
+        use crate::call::CallControl;
+
+        let mut producer = FunctionGraph::new("object_space");
+        producer.set_return(producer.startblock, None);
+        producer.residual_return_type = Some("ref".into());
+
+        let mut consumer = FunctionGraph::new("w_base_exception");
+        let self_var = consumer.alloc_value_var();
+        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
+        consumer.push_op_with_result_var(
+            consumer.startblock,
+            OpKind::Input {
+                name: "self".to_string(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            self_var,
+        );
+        consumer.set_return(consumer.startblock, None);
+
+        let mut cc = CallControl::new();
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["object_space"]),
+            producer,
+        );
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["w_base_exception"]),
+            consumer.with_return_type("W_Root"),
+        );
+        cc.find_all_graphs_for_tests();
+
+        let mut caller = FunctionGraph::new("cached_base_exception");
+        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["object_space"]),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Void,
+            },
+            space.clone(),
+        );
+        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["w_base_exception"]),
+                args: crate::model::call_args(vec![space.clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+            exc.clone(),
+        );
+        caller.set_return(caller.startblock, Some(exc));
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        let ops = &transformed.graph.block(caller.startblock).operations;
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+            "receiver comes from the producer result, not a materialized constant: {ops:?}"
+        );
+        let inlines: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InlineCall {
+                    jitcode,
+                    args_r,
+                    result_kind,
+                    arg_classes,
+                    ..
+                } => Some((
+                    jitcode.0.name.as_str(),
+                    args_r.clone(),
+                    *result_kind,
+                    arg_classes.clone(),
+                    op.result.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
+        assert_eq!(inlines[0].0, "object_space");
+        assert!(inlines[0].1.is_empty(), "object_space takes no args");
+        assert_eq!(
+            inlines[0].2, 'r',
+            "residual Ref FUNC.RESULT encodes a result register, not NO_RETURN_REG"
+        );
+        assert_eq!(inlines[0].4, Some(space.clone()));
+        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
+        assert_eq!(inlines[1].0, "w_base_exception");
+        assert_eq!(inlines[1].1, vec![space.clone()]);
+        assert_eq!(inlines[1].2, 'r');
+        assert_eq!(inlines[1].3, "r");
+    }
+
+    /// A result-less call stays `_v` even when the callee declares Ref
+    /// (`rewrite_call` / `getkind(Void)` of no dest).
+    #[test]
+    fn unused_declared_ref_result_stays_void_opcode() {
+        use crate::call::CallControl;
+
+        let mut producer = FunctionGraph::new("object_space").with_return_type("ObjSpace");
+        producer.set_return(producer.startblock, None);
+        let mut cc = CallControl::new();
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["object_space"]),
+            producer,
+        );
+        cc.find_all_graphs_for_tests();
+
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        let mut graph = FunctionGraph::new("unused_object_space");
+        let target = CallTarget::function_path(["object_space"]);
+        let result_ty = ValueType::Void;
+        let op = SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![]),
+                result_ty: result_ty.clone(),
+            },
+        };
+        let RewriteResult::Replace(ops) = transformer.rewrite_op_direct_call(
+            &op,
+            &target,
+            &[],
+            &result_ty,
+            "unused_object_space",
+            &mut graph,
+        ) else {
+            panic!("expected Replace");
+        };
+        let result_kind = ops.iter().find_map(|op| match &op.kind {
+            OpKind::InlineCall { result_kind, .. } => Some(*result_kind),
+            _ => None,
+        });
+        assert_eq!(result_kind, Some('v'));
     }
 
     /// `rewrite_op_hint` `promote=True`: `'%s_guard_value' % getkind(v.concretetype)`.

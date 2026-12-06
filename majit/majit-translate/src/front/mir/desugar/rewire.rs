@@ -419,6 +419,9 @@ pub(in crate::front::mir) struct AggregateField {
     /// vtable as a prebuilt constant. The dest type of an `Unsize` to
     /// `dyn` decides this shape (`tyref_is_fat_dyn`).
     pub(in crate::front::mir) dyn_fat: bool,
+    /// Host-tagged `Option<*mut T>` field: store `{disc, payload}` as
+    /// `{field}.__discriminant` at +0 and `{field}` at +word.
+    pub(in crate::front::mir) tagged_raw_option: bool,
     /// Declared field type is `*mut u8` / `*const u8` (`rffi.py` `CCHARP`).
     pub(in crate::front::mir) raw_u8: bool,
     /// Declared value type is `ValueType::Str` (`Ptr(STR)`). A by-value
@@ -591,25 +594,36 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
         let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+        let field_desc = crate::model::FieldDescriptor {
+            name: field.name.clone(),
+            owner_root: Some(field_owner),
+            owner_id: field_owner_id,
+            // Built by value: the store is not a dereference of a
+            // live container (`base_is_local_aggregate`).
+            base_is_deref: Some(false),
+            taken_by_address: false,
+            inline_vec: false,
+            vec_part: None,
+            owner_declared_gc: None,
+            owner_typeptr_hint: false,
+            host_index: None,
+            scalar_word: None,
+        };
+        if field.tagged_raw_option {
+            emit_tagged_raw_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
                 base: res.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: field.name.clone(),
-                    owner_root: Some(field_owner),
-                    owner_id: field_owner_id,
-                    // Built by value: the store is not a dereference of a
-                    // live container (`base_is_local_aggregate`).
-                    base_is_deref: Some(false),
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: field_desc,
                 value: crate::model::LinkArg::Value(value),
                 ty,
             },
@@ -639,31 +653,98 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
         let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+        let field_desc = crate::model::FieldDescriptor {
+            name: field.name.clone(),
+            owner_root: Some(field_owner),
+            owner_id: field_owner_id,
+            // Built by value: the store is not a dereference of a
+            // live container (`base_is_local_aggregate`).
+            base_is_deref: Some(false),
+            taken_by_address: false,
+            inline_vec: false,
+            vec_part: None,
+            owner_declared_gc: None,
+            owner_typeptr_hint: false,
+            host_index: None,
+            scalar_word: None,
+        };
+        if field.tagged_raw_option {
+            emit_tagged_raw_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
                 base: res.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: field.name.clone(),
-                    owner_root: Some(field_owner),
-                    owner_id: field_owner_id,
-                    // Built by value: the store is not a dereference of a
-                    // live container (`base_is_local_aggregate`).
-                    base_is_deref: Some(false),
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: field_desc,
                 value: crate::model::LinkArg::Value(value),
                 ty,
             },
         });
     }
     Ok(res)
+}
+
+/// Write a host-tagged `Option<*mut T>` field as two word stores: the
+/// discriminant at `{field}.__discriminant` and the overlay pointer under
+/// the original name. `None` is disc 0 plus a null payload.
+pub(in crate::front::mir) fn emit_tagged_raw_option_field_writes(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    base: Variable,
+    field: crate::model::FieldDescriptor,
+    value: crate::model::LinkArg,
+) -> Result<(), LowerError> {
+    let payload = materialize_tagged_raw_option_payload(graph, block, value)?;
+    let disc = graph.alloc_value_var();
+    graph.push_niche_is_some(block, payload.clone(), None, None, disc.clone());
+    let mut disc_field = field.clone();
+    disc_field.name = tagged_raw_option_disc_field_name(&field.name);
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base: base.clone(),
+            field: disc_field,
+            value: crate::model::LinkArg::Value(disc),
+            ty: ValueType::Int,
+        },
+    });
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base,
+            field,
+            value: crate::model::LinkArg::Value(payload),
+            ty: ValueType::Ref(None),
+        },
+    });
+    Ok(())
+}
+
+fn materialize_tagged_raw_option_payload(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    value: crate::model::LinkArg,
+) -> Result<Variable, LowerError> {
+    match value {
+        crate::model::LinkArg::Value(v) => Ok(v),
+        crate::model::LinkArg::Const(constant) => match &constant.value {
+            crate::flowspace::model::ConstValue::None
+            | crate::flowspace::model::ConstValue::Int(0)
+            | crate::flowspace::model::ConstValue::UInt(0) => Ok(graph
+                .push_op_var(block, OpKind::ConstNone, true)
+                .expect("ConstNone")),
+            _ => Err(LowerError::Unsupported(
+                "tagged raw Option field store of a non-null constant".to_string(),
+            )),
+        },
+    }
 }
 
 /// Operand of a mix-level store into a harvested low-level struct field
@@ -2470,6 +2551,44 @@ pub(in crate::front::mir) fn emit_payload_read(
     if field_is_raw_u8 {
         stamp_as_ccharp(&payload);
     }
+    payload
+}
+
+/// Address of a tagged Option `Some` payload (`Option::as_ref` /
+/// `as_mut` → `Option<&T>`). `rewrite_op_getsubstruct` is
+/// `int_add(ptr, offsetof)` for `_gckind == raw`; `owner_declared_gc =
+/// Some(false)` is the same raw owner `mark_place_address_of` records
+/// for `BorrowAddress::RawEnumField`.
+pub(in crate::front::mir) fn emit_payload_addr(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    recv: Variable,
+    owner: &str,
+    owner_id: Option<majit_ir::descr::StructId>,
+    ty: ValueType,
+) -> Variable {
+    let payload = graph.alloc_value_var();
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: Some(payload.clone()),
+        kind: OpKind::FieldRead {
+            base: recv,
+            field: FieldDescriptor {
+                name: "__pos_0".to_string(),
+                owner_root: Some(owner.to_string()),
+                owner_id,
+                base_is_deref: None,
+                taken_by_address: true,
+                inline_vec: false,
+                vec_part: None,
+                owner_declared_gc: Some(false),
+                owner_typeptr_hint: false,
+                host_index: None,
+                scalar_word: None,
+            },
+            ty,
+            pure: true,
+        },
+    });
     payload
 }
 

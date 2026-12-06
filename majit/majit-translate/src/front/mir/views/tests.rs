@@ -375,6 +375,84 @@ fn signed_byte_vec_as_ptr_converts_the_header_and_wraps_ccharp() {
     }
 }
 
+/// `Vec<&str>::new()` (`fill_user_function_args` `missing_positional` /
+/// `missing_kwonly`) is `ll_vec_newemptylist_r`: the item is a one-word
+/// STR view, so the constructor is the Ref-bank empty header, not a
+/// residual `vec::Vec::new`.
+#[test]
+fn str_view_item_vec_new_retargets_to_the_vec_helper() {
+    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let str_ref = serde_json::json!({
+        "Ref": ["Erased", {"Adt": {"builtin": "Str"}}, "Shared"]
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![str_ref])}
+    });
+    let vec_decl = {
+        let name: Vec<serde_json::Value> = ["alloc", "vec", "Vec"]
+            .iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect();
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": {
+                "name": name,
+                "span": {"data": {
+                    "file_id": 0,
+                    "beg": {"line": 1, "col": 0},
+                    "end": {"line": 1, "col": 1}
+                }},
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [], "inline": null, "rename": null, "public": true
+                },
+                "is_local": false
+            },
+            "kind": {"Struct": []}
+        })
+    };
+    let llbc = std_extern_call_fixture_with_types(
+        "vec_str_new",
+        &["alloc", "vec", "<Impl>", "new"],
+        &[],
+        vec_ty,
+        vec![vec_decl],
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "vec_str_new").expect("lower Vec<&str>::new");
+    let expected: Vec<String> = vec_helper_path(VecOp::NewEmpty, VecItemKind::Ref)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if *segments == expected
+        )),
+        "Vec::new on Vec<&str> must call {expected:?}; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments == &["vec".to_string(), "Vec".to_string(), "new".to_string()]
+        )),
+        "Vec::new on Vec<&str> must not stay residual vec::Vec::new; ops={ops:?}"
+    );
+}
+
 /// `code.varnames.len()` and `code.localspluskinds[i]` share one field
 /// read. Each use gets its own fat-pointer word; the shared read is
 /// not a `Vec` component and is not rewritten in place.
