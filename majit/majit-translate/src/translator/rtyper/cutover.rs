@@ -5948,8 +5948,11 @@ fn declared_source_graph_func(
 /// stdlib is pulled into the lifted call tree; the analog is to declare
 /// these foreign paths external here.  Each entry mirrors a
 /// `register_external(function, args, result)` declaration: a callee
-/// path, the call-site arity, and the result lltype the residual call
-/// produces.
+/// path, argument names, the argument `LowLevelType`s
+/// (`extfunc.py` `register_external` `args` /
+/// `ExtFuncEntry.signature_args` / `ExternalFunctionRepr.get_funcptr`),
+/// and the result lltype. `None` argument types leave
+/// `declared_funcptr_type` unset.
 ///
 /// The entries are recurring foreign paths the prepass reaches on cold /
 /// opaque plumbing branches whose declared result lltype is faithful to
@@ -5983,7 +5986,7 @@ fn declared_source_graph_func(
 ///
 /// Generic `T` leaves whose result is independent of `T` live in
 /// [`FIXED_RESULT_ARGTYPE_EXTERNALS`].
-const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
+const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, LowLevelType)] = &[
     // `mem::size_of::<T>() -> usize`.  A concrete-type call is folded to a
     // `ConstUInt` in the front end (`Lowering::lower_call` /
     // `size_align_const_uint`); the residual reaching the rtyper is the
@@ -5993,59 +5996,86 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     // carries rustc's folded constant, so no residual call runs.  Both
     // spellings: the FunDecl name resolves `core`, the call site may write the
     // `std` re-export.
-    (&["core", "mem", "size_of"], &[], LowLevelType::Unsigned),
-    (&["std", "mem", "size_of"], &[], LowLevelType::Unsigned),
+    (
+        &["core", "mem", "size_of"],
+        &[],
+        Some(&[]),
+        LowLevelType::Unsigned,
+    ),
+    (
+        &["std", "mem", "size_of"],
+        &[],
+        Some(&[]),
+        LowLevelType::Unsigned,
+    ),
     // `handle_alloc_error(layout) -> !` aborts on OOM; it never returns and
     // its result is never consumed. The divergence is carried by the CFG, so
     // a Void stub lets the alloc helpers lift while the residual call aborts.
+    // `Layout` has no named primitive lltype.
     (
         &["alloc", "alloc", "handle_alloc_error"],
         &["layout"],
+        None,
         LowLevelType::Void,
     ),
+    // `store`/`swap` take `Ordering`; that fieldless enum has no named
+    // primitive lltype here.
     (
         &["sync", "atomic", "AtomicBool", "store"],
         &["self", "val", "order"],
+        None,
         LowLevelType::Void,
     ),
     (
         &["sync", "atomic", "AtomicU8", "store"],
         &["self", "val", "order"],
+        None,
         LowLevelType::Void,
     ),
     // `Cell::get(&self) -> T` copies the cell.  The residual is the scalar
     // load; census uses are `Cell<i32>` (`cerrno` alt-errno), so `Signed`.
-    (&["cell", "Cell", "get"], &["self"], LowLevelType::Signed),
+    (
+        &["cell", "Cell", "get"],
+        &["self"],
+        Some(&[LowLevelType::Address]),
+        LowLevelType::Signed,
+    ),
     // `AtomicUsize` is layout-transparent over `usize`; `new(v)` yields that
     // inner unsigned word.
     (
         &["sync", "atomic", "AtomicUsize", "new"],
         &["v"],
+        Some(&[LowLevelType::Unsigned]),
         LowLevelType::Unsigned,
     ),
     (
         &["sync", "atomic", "AtomicUsize", "swap"],
         &["self", "val", "order"],
+        None,
         LowLevelType::Unsigned,
     ),
     (
         &["sync", "atomic", "AtomicUsize", "store"],
         &["self", "val", "order"],
+        None,
         LowLevelType::Void,
     ),
     (
         &["sync", "atomic", "AtomicI64", "new"],
         &["v"],
+        Some(&[LowLevelType::Signed]),
         LowLevelType::Signed,
     ),
     (
         &["core", "f64", "<Impl>", "is_infinite"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Bool,
     ),
     (
         &["core", "slice", "<Impl>", "is_empty"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Bool,
     ),
     // `<[T]>::contains(&self, x: &T) -> bool` scans the slice for an element
@@ -6056,16 +6086,19 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["core", "slice", "<Impl>", "contains"],
         &["self", "x"],
+        Some(&[LowLevelType::Address, LowLevelType::Address]),
         LowLevelType::Bool,
     ),
     (
         &["std", "f64", "<Impl>", "floor"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Float,
     ),
     (
         &["std", "f64", "<Impl>", "ceil"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Float,
     ),
     // Fractional part. `complex_richcompare` uses it to test that a
@@ -6074,37 +6107,49 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["std", "f64", "<Impl>", "fract"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Float,
     ),
     (
         &["core", "f64", "<Impl>", "fract"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Float,
     ),
     (
         &["std", "f64", "<Impl>", "powf"],
         &["self", "n"],
+        Some(&[LowLevelType::Float, LowLevelType::Float]),
         LowLevelType::Float,
     ),
     (
         &["core", "f64", "<Impl>", "to_bits"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Signed,
     ),
     (
         &["core", "f64", "<Impl>", "abs"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Float,
     ),
     (
         &["core", "f64", "<Impl>", "is_nan"],
         &["self"],
+        Some(&[LowLevelType::Float]),
         LowLevelType::Bool,
     ),
-    (&["core", "f64", "<Impl>", "NAN"], &[], LowLevelType::Float),
+    (
+        &["core", "f64", "<Impl>", "NAN"],
+        &[],
+        Some(&[]),
+        LowLevelType::Float,
+    ),
     (
         &["core", "f64", "<Impl>", "INFINITY"],
         &[],
+        Some(&[]),
         LowLevelType::Float,
     ),
     // `Vec::set_len(&mut self, new_len)` is a foreign leaf (Charon does
@@ -6113,6 +6158,7 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["vec", "Vec", "set_len"],
         &["self", "new_len"],
+        Some(&[LowLevelType::Address, LowLevelType::Unsigned]),
         LowLevelType::Void,
     ),
     // `String::push_str(&mut self, s)` / `String::push(&mut self, ch)`
@@ -6121,11 +6167,13 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["string", "String", "push_str"],
         &["self", "s"],
+        Some(&[LowLevelType::Address, LowLevelType::Address]),
         LowLevelType::Void,
     ),
     (
         &["string", "String", "push"],
         &["self", "ch"],
+        Some(&[LowLevelType::Address, LowLevelType::UniChar]),
         LowLevelType::Void,
     ),
     // `std::time::Instant` / `Duration` are host timer ADTs. RPython
@@ -6134,50 +6182,64 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     // (`__fn_const`) handed to `OnceLock::get_or_init`; the fn-const
     // materializer needs a registered callee (`extfuncregistry.py`
     // `_register`). Opaque Instant/Duration values are `llmemory.Address`.
-    (&["time", "Instant", "now"], &[], LowLevelType::Address),
+    (
+        &["time", "Instant", "now"],
+        &[],
+        Some(&[]),
+        LowLevelType::Address,
+    ),
     (
         &["std", "time", "Instant", "now"],
         &[],
+        Some(&[]),
         LowLevelType::Address,
     ),
     (
         &["time", "Instant", "elapsed"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Address,
     ),
     (
         &["std", "time", "Instant", "elapsed"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Address,
     ),
     (
         &["time", "Duration", "as_secs"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Unsigned,
     ),
     (
         &["time", "Duration", "subsec_nanos"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Unsigned,
     ),
     (
         &["time", "Duration", "as_secs_f64"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Float,
     ),
     (
         &["std", "time", "Duration", "as_secs"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Unsigned,
     ),
     (
         &["std", "time", "Duration", "subsec_nanos"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Unsigned,
     ),
     (
         &["std", "time", "Duration", "as_secs_f64"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Float,
     ),
     // `std::sync::once_lock::OnceLock` / `core::sync::once_lock::OnceLock`
@@ -6185,31 +6247,37 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["sync", "once_lock", "OnceLock", "new"],
         &[],
+        Some(&[]),
         LowLevelType::Address,
     ),
     (
         &["sync", "once_lock", "OnceLock", "get_or_init"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
     (
         &["core", "sync", "once_lock", "OnceLock", "new"],
         &[],
+        Some(&[]),
         LowLevelType::Address,
     ),
     (
         &["core", "sync", "once_lock", "OnceLock", "get_or_init"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
     (
         &["std", "sync", "once_lock", "OnceLock", "new"],
         &[],
+        Some(&[]),
         LowLevelType::Address,
     ),
     (
         &["std", "sync", "once_lock", "OnceLock", "get_or_init"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
     // `<[T]>::get_mut` of a non-scalar element stays residual
@@ -6218,38 +6286,46 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["core", "slice", "<Impl>", "get_mut"],
         &["self", "index"],
+        Some(&[LowLevelType::Address, LowLevelType::Unsigned]),
         LowLevelType::Address,
     ),
     (
         &["alloc", "slice", "<Impl>", "get_mut"],
         &["self", "index"],
+        Some(&[LowLevelType::Address, LowLevelType::Unsigned]),
         LowLevelType::Address,
     ),
     // `Iterator::find` is a foreign adapter (`iter_adapter.rs` leaves
     // `FilterMap` / `Iter::position` residual). Opaque Option niche.
+    // `f` is a callback; no named `FuncType`.
     (
         &["core", "iter", "traits", "iterator", "Iterator", "find"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
     (
         &["iter", "traits", "iterator", "Iterator", "find"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
     (
         &["slice", "iter", "Iter", "find"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
     (
         &["core", "slice", "iter", "Iter", "find"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
     (
         &["slice", "iter", "Iterator", "find"],
         &["self", "f"],
+        None,
         LowLevelType::Address,
     ),
 ];
@@ -6323,30 +6399,35 @@ const NO_EFFECT_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
 /// residualizes the real call. `set_gc_interp` arms a breaker bit;
 /// `load` reads the breaker word; `slot_from_cached` is the shadow-stack
 /// slot handle.
-const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
+const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, LowLevelType)] = &[
     (
         &["majit_ir", "eval_breaker_word", "set_gc_interp"],
         &[],
+        Some(&[]),
         LowLevelType::Void,
     ),
     (
         &["majit_ir", "eval_breaker_word", "load"],
         &[],
+        Some(&[]),
         LowLevelType::Unsigned,
     ),
     (
         &["majit_gc", "shadow_stack", "slot_from_cached"],
         &["raw"],
+        Some(&[LowLevelType::Unsigned]),
         LowLevelType::Address,
     ),
     (
         &["majit_gc", "shadow_stack", "cache_root_stack_slot"],
         &["cached"],
+        Some(&[LowLevelType::Address]),
         LowLevelType::Void,
     ),
     (
         &["majit_gc", "shadow_stack", "shadow_stack_slot"],
         &[],
+        Some(&[]),
         LowLevelType::Address,
     ),
     // `exceptiontransform.py` `rpyexc_occurred`: an opaque Bool-returning
@@ -6355,22 +6436,26 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["majit_gc", "gc_alloc_failed_pending"],
         &[],
+        Some(&[]),
         LowLevelType::Bool,
     ),
     (
         &["gc_hook", "gc_alloc_failed_pending"],
         &[],
+        Some(&[]),
         LowLevelType::Bool,
     ),
     (
         &["pyre_object", "gc_hook", "gc_alloc_failed_pending"],
         &[],
+        Some(&[]),
         LowLevelType::Bool,
     ),
     // `OnceLock<fn(...)>` for the `sys.exc_info` JIT-direct helper.
     (
         &["pyre_interpreter", "function", "SYS_EXC_INFO_DIRECT_FN"],
         &[],
+        Some(&[]),
         LowLevelType::Address,
     ),
 ];
@@ -6401,24 +6486,33 @@ pub(crate) fn register_no_effect_externals(registry: &CallRegistry) {
 
 /// Register the [`RUNTIME_RESIDUAL_EXTERNALS`] table into `registry`.
 pub(crate) fn register_runtime_residual_externals(registry: &CallRegistry) {
-    for (segments, argnames, return_lltype) in RUNTIME_RESIDUAL_EXTERNALS {
-        register_opaque_external(registry, segments, argnames, return_lltype.clone());
+    for (segments, argnames, arg_lltypes, return_lltype) in RUNTIME_RESIDUAL_EXTERNALS {
+        register_opaque_external(
+            registry,
+            segments,
+            argnames,
+            *arg_lltypes,
+            return_lltype.clone(),
+        );
     }
     // `GcAllocOutcome::{allocated_or_abort, allocated_or_raise}` return
     // `Option<GCREF>`. The residual successful payload is `llmemory.GCREF`
     // ("similar to Address but GC-aware"), so `_rewrite_cmp_ptrs` keeps
     // `ptr_iszero`. The frontend may spell the enum type as the sole path
-    // prefix.
+    // prefix. `self` is the payload-carrying enum Instance; no named
+    // primitive lltype, so `declared_funcptr_type` stays unset.
     register_opaque_external(
         registry,
         &["GcAllocOutcome", "allocated_or_abort"],
         &["self", "payload_size"],
+        None,
         crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
     );
     register_opaque_external(
         registry,
         &["GcAllocOutcome", "allocated_or_raise"],
         &["self"],
+        None,
         crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
     );
     // `sys_exc_info_code` loads the process-global BuiltinCode pointer
@@ -6432,6 +6526,7 @@ pub(crate) fn register_runtime_residual_externals(registry: &CallRegistry) {
         registry,
         &["pyre_interpreter", "function", "sys_exc_info_code"],
         &[],
+        Some(&[]),
         crate::translator::rtyper::rclass::OBJECTPTR.clone(),
         sys_exc_info_result,
     );
@@ -6485,22 +6580,37 @@ fn register_residual_signature_external(
 /// Register one opaque external through the annotator-only stub carrier.
 /// The caller retains ownership of which table or synthetic path declares
 /// the external; this helper keeps their registration semantics identical.
+///
+/// `arg_lltypes` is `register_external`'s `args` after
+/// `annotation` / `getrepr` (`extfunc.py` `ExtFuncEntry.signature_args`,
+/// `ExternalFunctionRepr.get_funcptr`). `None` leaves
+/// `declared_funcptr_type` unset: argument count does not establish
+/// argument type.
 fn register_opaque_external(
     registry: &CallRegistry,
     segments: &[&str],
     argnames: &[&str],
+    arg_lltypes: Option<&[LowLevelType]>,
     return_lltype: LowLevelType,
 ) {
     let Some(s_result) = default_someshell_for_lltype(&return_lltype) else {
         return;
     };
-    register_opaque_external_shell(registry, segments, argnames, return_lltype, s_result);
+    register_opaque_external_shell(
+        registry,
+        segments,
+        argnames,
+        arg_lltypes,
+        return_lltype,
+        s_result,
+    );
 }
 
 fn register_opaque_external_shell(
     registry: &CallRegistry,
     segments: &[&str],
     argnames: &[&str],
+    arg_lltypes: Option<&[LowLevelType]>,
     return_lltype: LowLevelType,
     s_result: crate::annotator::model::SomeValue,
 ) {
@@ -6517,19 +6627,13 @@ fn register_opaque_external_shell(
     let key = FunctionPathKey::from_segments(segments.iter().map(|s| s.to_string()));
     // `getfunctionptr` / rtimer.py `ReadTimestampEntry`: a bodyless
     // external's fn-const needs the declared `FuncType` because the
-    // stub graph has no concretetypes. Fill it when missing; do not
-    // overwrite a harvested signature `seed_declared_funcptr_type`
-    // already projected. Pending counts as empty
-    // (`built_source_template`).
-    let declared_ft = crate::translator::rtyper::lltypesystem::lltype::FuncType {
-        args: argnames.iter().map(|_| LowLevelType::Address).collect(),
-        result: return_lltype.clone(),
-    };
+    // stub graph has no concretetypes. Fill it from `arg_lltypes` when
+    // missing; do not overwrite a harvested signature
+    // `seed_declared_funcptr_type` already projected. Pending counts as
+    // empty (`built_source_template`).
     if alias_existing_lookup(registry, &key) {
         if let Some(entry) = registry.lookup_registered(&key) {
-            if entry.declared_funcptr_type().is_none() {
-                entry.set_declared_funcptr_type(declared_ft);
-            }
+            seed_opaque_declared_funcptr_type(&entry, argnames, arg_lltypes, &return_lltype);
             if entry
                 .function_desc
                 .borrow()
@@ -6543,7 +6647,31 @@ fn register_opaque_external_shell(
     }
     let entry = registry.get_or_register(key, signature);
     entry.install_external_stub(stub_pygraph, s_result);
-    entry.set_declared_funcptr_type(declared_ft);
+    seed_opaque_declared_funcptr_type(&entry, argnames, arg_lltypes, &return_lltype);
+}
+
+/// Publish `declared_funcptr_type` from named `signature_args`.
+///
+/// `None` is the fail-closed slot (`FunctionEntry.declared_funcptr_type`)
+/// when the caller cannot name every argument's lltype.
+fn seed_opaque_declared_funcptr_type(
+    entry: &FunctionEntry,
+    argnames: &[&str],
+    arg_lltypes: Option<&[LowLevelType]>,
+    return_lltype: &LowLevelType,
+) {
+    let Some(arg_lltypes) = arg_lltypes else {
+        return;
+    };
+    debug_assert_eq!(
+        arg_lltypes.len(),
+        argnames.len(),
+        "register_external signature_args arity"
+    );
+    if arg_lltypes.len() != argnames.len() {
+        return;
+    }
+    seed_stub_declared_funcptr_type(entry, arg_lltypes, None, Some(return_lltype));
 }
 
 /// Register a bodyless foreign external with `specialize:argtype(i)`.
@@ -6652,10 +6780,14 @@ fn register_opaque_external_argtype_with_result(
 /// it and therefore sends the original `Call(__deref_write)` through
 /// `handle_residual_call`, preserving the store as a carried side effect.
 pub(crate) fn register_deref_write_external(registry: &CallRegistry) {
+    // `value` is the stored payload of whatever pointee the MIR store
+    // wrote; no single lltype names every store. Leave
+    // `declared_funcptr_type` unset.
     register_opaque_external(
         registry,
         &["__deref_write"],
         &["ptr", "value"],
+        None,
         LowLevelType::Void,
     );
 }
@@ -6664,16 +6796,23 @@ pub(crate) fn register_deref_write_external(registry: &CallRegistry) {
 /// `majit_metainterp::jit`. That crate has no extracted bodies, so each
 /// path is declared to the annotator with its upstream result type; the
 /// codewriter keeps the original call for `jtransform._handle_jit_call`.
-const JIT_OOPSPEC_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[(
+const JIT_OOPSPEC_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, LowLevelType)] = &[(
     &["majit_metainterp", "jit", "current_trace_length"],
     &[],
+    Some(&[]),
     LowLevelType::Signed,
 )];
 
 /// Register [`JIT_OOPSPEC_EXTERNALS`] into `registry`.
 pub(crate) fn register_jit_oopspec_externals(registry: &CallRegistry) {
-    for (segments, argnames, return_lltype) in JIT_OOPSPEC_EXTERNALS {
-        register_opaque_external(registry, segments, argnames, return_lltype.clone());
+    for (segments, argnames, arg_lltypes, return_lltype) in JIT_OOPSPEC_EXTERNALS {
+        register_opaque_external(
+            registry,
+            segments,
+            argnames,
+            *arg_lltypes,
+            return_lltype.clone(),
+        );
     }
 }
 
@@ -6689,10 +6828,12 @@ fn register_saturating_arith_externals(registry: &CallRegistry) {
             ("int", LowLevelType::Signed),
             ("r_uint", LowLevelType::Unsigned),
         ] {
+            let args = [return_lltype.clone(), return_lltype.clone()];
             register_opaque_external(
                 registry,
                 &["core", "num", "<Impl>", knowntype, leaf],
                 &["self", "rhs"],
+                Some(&args),
                 return_lltype,
             );
         }
@@ -6714,8 +6855,14 @@ fn register_saturating_arith_externals(registry: &CallRegistry) {
 /// through its fnaddr lowering (these foreign stubs are never present in
 /// `CallControl::function_graphs`, so they never compile into JITCode).
 pub(crate) fn register_foreign_stdlib_externals(registry: &CallRegistry) {
-    for (segments, argnames, return_lltype) in FOREIGN_STDLIB_EXTERNALS {
-        register_opaque_external(registry, segments, argnames, return_lltype.clone());
+    for (segments, argnames, arg_lltypes, return_lltype) in FOREIGN_STDLIB_EXTERNALS {
+        register_opaque_external(
+            registry,
+            segments,
+            argnames,
+            *arg_lltypes,
+            return_lltype.clone(),
+        );
     }
     for (segments, argnames, argtype_index, return_lltype) in FIXED_RESULT_ARGTYPE_EXTERNALS {
         register_opaque_external_argtype_with_result(
@@ -6739,6 +6886,7 @@ pub(crate) fn register_foreign_stdlib_externals(registry: &CallRegistry) {
         registry,
         &["alloc", "slice", "<Impl>", "to_vec"],
         &["self"],
+        Some(&[LowLevelType::Address]),
         (*crate::translator::rtyper::lltypesystem::lltype::GCREF).clone(),
     );
     // A one-word destination is `ll_copy` (`rlist.py`). The rtyper emits
@@ -6762,9 +6910,9 @@ pub(crate) fn register_foreign_stdlib_externals(registry: &CallRegistry) {
 pub(crate) fn register_ll_math_llexternals(registry: &CallRegistry) {
     use crate::translator::rtyper::lltypesystem::module::ll_math::F64_METHOD_LLEXTERNALS;
     for row in F64_METHOD_LLEXTERNALS {
-        let argnames: &[&str] = match row.arity {
-            1 => &["x"],
-            2 => &["x", "y"],
+        let (argnames, arg_lltypes): (&[&str], &[LowLevelType]) = match row.arity {
+            1 => (&["x"], &[LowLevelType::Float]),
+            2 => (&["x", "y"], &[LowLevelType::Float, LowLevelType::Float]),
             arity => panic!(
                 "F64_METHOD_LLEXTERNALS[{}]: llexternal arity must be 1 or 2, got {arity}",
                 row.method
@@ -6774,6 +6922,7 @@ pub(crate) fn register_ll_math_llexternals(registry: &CallRegistry) {
             registry,
             &["ll_math", row.name],
             argnames,
+            Some(arg_lltypes),
             LowLevelType::Float,
         );
     }
@@ -6803,7 +6952,13 @@ pub(crate) fn register_atomic_load_llexternals(
         let argname_storage: Vec<String> = (0..row.arity()).map(|i| format!("arg{i}")).collect();
         let argnames: Vec<&str> = argname_storage.iter().map(String::as_str).collect();
         let segments: Vec<&str> = row.segments.iter().map(String::as_str).collect();
-        register_opaque_external(registry, &segments, &argnames, row.result.clone());
+        register_opaque_external(
+            registry,
+            &segments,
+            &argnames,
+            Some(&row.arg_lltypes),
+            row.result.clone(),
+        );
     }
 }
 
@@ -26671,10 +26826,12 @@ mod tests {
         use crate::translator::rtyper::call_registry::CallRegistry;
 
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let obj_ll = crate::translator::rtyper::rclass::OBJECTPTR.clone();
         register_opaque_external(
             &registry,
             &["pyobject", "is_none"],
             &["obj"],
+            Some(std::slice::from_ref(&obj_ll)),
             LowLevelType::Bool,
         );
         let entry = registry
@@ -27329,7 +27486,7 @@ mod tests {
     fn foreign_stdlib_externals_has_no_duplicate_key() {
         let mut seen = HashSet::new();
         let mut duplicates = Vec::new();
-        for (segments, _, _) in FOREIGN_STDLIB_EXTERNALS {
+        for (segments, _, _, _) in FOREIGN_STDLIB_EXTERNALS {
             if !seen.insert(*segments) {
                 duplicates.push(*segments);
             }
@@ -28262,6 +28419,7 @@ mod tests {
             &registry,
             &["mutex", "Mutex", "lock"],
             &["self"],
+            None,
             LowLevelType::Void,
         );
         let identity = crate::parse::CallPath::from_segments([
@@ -28344,7 +28502,13 @@ mod tests {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::translator::rtyper::call_registry::CallRegistry;
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_opaque_external(&registry, &["parent", "f"], &["x"], LowLevelType::Signed);
+        register_opaque_external(
+            &registry,
+            &["parent", "f"],
+            &["x"],
+            None,
+            LowLevelType::Signed,
+        );
         let parent2 = crate::parse::CallPath::from_segments(["c", "parent#2", "f"]);
         let parent3 = crate::parse::CallPath::from_segments(["c", "parent#3", "f"]);
         let harvest = vec!["parent".to_string(), "f".to_string()];
@@ -28408,6 +28572,7 @@ mod tests {
                 "add_memory_pressure",
             ],
             &["estimate"],
+            None,
             LowLevelType::Void,
         );
         let pypy_key = FunctionPathKey::from(&pypy);
@@ -28460,7 +28625,13 @@ mod tests {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::translator::rtyper::call_registry::CallRegistry;
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_opaque_external(&registry, &["host_mod", "f"], &["x"], LowLevelType::Signed);
+        register_opaque_external(
+            &registry,
+            &["host_mod", "f"],
+            &["x"],
+            None,
+            LowLevelType::Signed,
+        );
         let host_key = FunctionPathKey::from_segments(["host_mod", "f"]);
         registry.alias(FunctionPathKey::from_segments(["f"]), &host_key);
         let local = crate::parse::CallPath::from_segments(["local_mod", "f"]);
@@ -28489,7 +28660,7 @@ mod tests {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::translator::rtyper::call_registry::CallRegistry;
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_opaque_external(&registry, &["f"], &["x"], LowLevelType::Signed);
+        register_opaque_external(&registry, &["f"], &["x"], None, LowLevelType::Signed);
         let other = crate::parse::CallPath::from_segments(["c", "parent#2", "g"]);
         registry
             .lookup_registered(&FunctionPathKey::from_segments(["f"]))
@@ -28539,7 +28710,7 @@ mod tests {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::translator::rtyper::call_registry::CallRegistry;
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_opaque_external(&registry, &["f"], &["x"], LowLevelType::Signed);
+        register_opaque_external(&registry, &["f"], &["x"], None, LowLevelType::Signed);
         let local = crate::parse::CallPath::from_segments(["local_mod", "f"]);
         let harvest = vec!["local_mod".to_string(), "f".to_string()];
         alias_fun_decl_identities_onto_registered_display(
@@ -28986,6 +29157,11 @@ mod tests {
             floor.function_desc.borrow().signature.argnames,
             ["x".to_string()]
         );
+        let floor_ft = floor
+            .declared_funcptr_type()
+            .expect("floor declares FuncType from register_external args");
+        assert_eq!(floor_ft.args, vec![LowLevelType::Float]);
+        assert_eq!(floor_ft.result, LowLevelType::Float);
         for row in F64_METHOD_LLEXTERNALS {
             let entry = registry
                 .lookup(&FunctionPathKey::from_segments(["ll_math", row.name]))
@@ -29034,6 +29210,123 @@ mod tests {
         assert_eq!(
             hypot.function_desc.borrow().signature.argnames,
             ["x".to_string(), "y".to_string()]
+        );
+        let hypot_ft = hypot
+            .declared_funcptr_type()
+            .expect("hypot declares FuncType from register_external args");
+        assert_eq!(
+            hypot_ft.args,
+            vec![LowLevelType::Float, LowLevelType::Float]
+        );
+        assert_eq!(hypot_ft.result, LowLevelType::Float);
+    }
+
+    /// `register_external` `args` name each argument's lltype
+    /// (`ExtFuncEntry.signature_args`). An all-`Address` `FuncType` is
+    /// published only when every argument really is `Address`.
+    #[test]
+    fn opaque_external_functype_args_are_named_lltypes() {
+        use crate::translator::rtyper::lltypesystem::module::ll_math::F64_METHOD_LLEXTERNALS;
+
+        let registry = CallRegistry::new(std::rc::Rc::new(
+            crate::annotator::bookkeeper::Bookkeeper::new(),
+        ));
+        register_foreign_stdlib_externals(&registry);
+        register_ll_math_llexternals(&registry);
+        register_runtime_residual_externals(&registry);
+        register_jit_oopspec_externals(&registry);
+        register_deref_write_external(&registry);
+
+        let mut offenders = Vec::new();
+        let check =
+            |segments: &[&str], named: Option<&[LowLevelType]>, offenders: &mut Vec<String>| {
+                let entry = registry
+                    .lookup(&FunctionPathKey::from_segments(segments.iter().copied()))
+                    .unwrap_or_else(|| panic!("{segments:?} must register"));
+                match (named, entry.declared_funcptr_type()) {
+                    (Some(named_args), Some(ft)) => {
+                        assert_eq!(ft.args, named_args, "{segments:?}");
+                    }
+                    (Some(named_args), None) => {
+                        offenders.push(format!(
+                            "{segments:?}: missing FuncType, expected args {named_args:?}"
+                        ));
+                    }
+                    (None, Some(ft))
+                        if !ft.args.is_empty()
+                            && ft.args.iter().all(|t| matches!(t, LowLevelType::Address)) =>
+                    {
+                        offenders.push(format!(
+                            "{segments:?}: unpublished args but FuncType is all-Address {:?}",
+                            ft.args
+                        ));
+                    }
+                    (None, _) => {}
+                }
+            };
+
+        for (segments, _, arg_lltypes, _) in FOREIGN_STDLIB_EXTERNALS {
+            check(segments, *arg_lltypes, &mut offenders);
+        }
+        for (segments, _, arg_lltypes, _) in RUNTIME_RESIDUAL_EXTERNALS {
+            check(segments, *arg_lltypes, &mut offenders);
+        }
+        for (segments, _, arg_lltypes, _) in JIT_OOPSPEC_EXTERNALS {
+            check(segments, *arg_lltypes, &mut offenders);
+        }
+        check(
+            &["alloc", "slice", "<Impl>", "to_vec"],
+            Some(&[LowLevelType::Address]),
+            &mut offenders,
+        );
+        check(
+            &["GcAllocOutcome", "allocated_or_abort"],
+            None,
+            &mut offenders,
+        );
+        check(
+            &["GcAllocOutcome", "allocated_or_raise"],
+            None,
+            &mut offenders,
+        );
+        check(&["__deref_write"], None, &mut offenders);
+        check(
+            &["pyre_interpreter", "function", "sys_exc_info_code"],
+            Some(&[]),
+            &mut offenders,
+        );
+
+        for row in F64_METHOD_LLEXTERNALS {
+            match row.arity {
+                1 => check(
+                    &["ll_math", row.name],
+                    Some(&[LowLevelType::Float]),
+                    &mut offenders,
+                ),
+                2 => check(
+                    &["ll_math", row.name],
+                    Some(&[LowLevelType::Float, LowLevelType::Float]),
+                    &mut offenders,
+                ),
+                arity => panic!("{}: arity {arity}", row.name),
+            }
+        }
+        for leaf in crate::translator::rtyper::call_registry::CORE_NUM_SATURATING_ARITH_LEAVES {
+            check(
+                &["core", "num", "<Impl>", "int", leaf],
+                Some(&[LowLevelType::Signed, LowLevelType::Signed]),
+                &mut offenders,
+            );
+            check(
+                &["core", "num", "<Impl>", "r_uint", leaf],
+                Some(&[LowLevelType::Unsigned, LowLevelType::Unsigned]),
+                &mut offenders,
+            );
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "all-Address FuncType without named Address args: {offenders:?}"
         );
     }
 
