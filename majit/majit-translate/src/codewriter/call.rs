@@ -4601,8 +4601,11 @@ impl StoreCore {
     /// funcobj (`for_impl_method`, Charon's `<Impl>`, unique-impl
     /// `[trait_root, leaf]`) in that case.
     ///
-    /// A colliding inherent already occupies `for_impl_method(self_ty)`
-    /// and is a different pyobj — skip only that spelling.
+    /// A colliding inherent of the same (owner, name) is a different
+    /// pyobj (`bookkeeper.py Bookkeeper.getdesc`). Charon's `<Impl>`
+    /// token is not injective on that pair, nor are `for_impl_method`
+    /// and the unsplit `[owner, leaf]` hint. Skip every alias spelling;
+    /// only `trait_impl_identity_path` names the trait-impl funcobj.
     /// `names_funcobj` never builds. An unregistered spelling is added;
     /// a registered trait-impl spelling is rebound onto this funcobj
     /// even when `lookup_impl_method` gave it a distinct GraphKey.
@@ -4612,7 +4615,7 @@ impl StoreCore {
         module_path: &str,
         identity: &str,
         name: &str,
-        skip_for_impl_method: bool,
+        has_colliding_inherent: bool,
         trait_root: Option<&str>,
     ) {
         let identity_owner = match self_ty_root {
@@ -4628,29 +4631,13 @@ impl StoreCore {
             module_path,
             identity,
             name,
-            skip_for_impl_method,
+            has_colliding_inherent,
             trait_root,
         );
-        let colliding_inherent = |alias: &CallPath| -> bool {
-            skip_for_impl_method
-                && self_ty_root.is_some_and(|owner| {
-                    let leaf = owner.rsplit("::").next().unwrap_or(owner);
-                    *alias == CallPath::for_impl_method(owner, name)
-                        || *alias == CallPath::from_segments([owner, name])
-                        || {
-                            leaf != owner
-                                && (*alias == CallPath::for_impl_method(leaf, name)
-                                    || *alias == CallPath::from_segments([leaf, name]))
-                        }
-                })
-        };
         let existing = if self.names_funcobj(&identity_path) {
             identity_path.clone()
         } else {
-            match aliases
-                .iter()
-                .find(|alias| self.names_funcobj(alias) && !colliding_inherent(alias))
-            {
+            match aliases.iter().find(|alias| self.names_funcobj(alias)) {
                 Some(alias) => alias.clone(),
                 None => return,
             }
@@ -4663,14 +4650,11 @@ impl StoreCore {
             if alias == existing || alias == identity_path || is_access_directly_path(&alias) {
                 continue;
             }
-            if colliding_inherent(&alias) {
-                continue;
-            }
             // Same GraphKey is this funcobj already. A different GraphKey
             // is still this trait-impl when `lookup_impl_method` stamped a
             // Charon `source_identity` distinct from the header's identity
             // (`bookkeeper.py Bookkeeper.getdesc`). Rebind onto `existing`.
-            // Colliding inherents are skipped above; AccessDirect copies
+            // Colliding inherents empty `aliases` above; AccessDirect copies
             // are skipped by `is_access_directly_path`.
             self.share_path(alias, &existing);
         }
@@ -4678,14 +4662,16 @@ impl StoreCore {
 
     /// Alias proposals of one trait-impl funcobj, each tagged with that
     /// funcobj's GraphKey (`bookkeeper.py Bookkeeper.getdesc`). Empty when
-    /// the identity (or a same-funcobj alias) is not in the store.
+    /// the identity (or a same-funcobj alias) is not in the store, and
+    /// empty of extra aliases when a colliding inherent occupies the
+    /// same (owner, name).
     pub(crate) fn collect_trait_impl_alias_proposals(
         &self,
         self_ty_root: Option<&str>,
         module_path: &str,
         identity: &str,
         name: &str,
-        skip_for_impl_method: bool,
+        has_colliding_inherent: bool,
         trait_root: Option<&str>,
     ) -> Vec<(CallPath, GraphKey)> {
         let identity_owner = match self_ty_root {
@@ -4701,29 +4687,13 @@ impl StoreCore {
             module_path,
             identity,
             name,
-            skip_for_impl_method,
+            has_colliding_inherent,
             trait_root,
         );
-        let colliding_inherent = |alias: &CallPath| -> bool {
-            skip_for_impl_method
-                && self_ty_root.is_some_and(|owner| {
-                    let leaf = owner.rsplit("::").next().unwrap_or(owner);
-                    *alias == CallPath::for_impl_method(owner, name)
-                        || *alias == CallPath::from_segments([owner, name])
-                        || {
-                            leaf != owner
-                                && (*alias == CallPath::for_impl_method(leaf, name)
-                                    || *alias == CallPath::from_segments([leaf, name]))
-                        }
-                })
-        };
         let existing = if self.names_funcobj(&identity_path) {
             identity_path.clone()
         } else {
-            match aliases
-                .iter()
-                .find(|alias| self.names_funcobj(alias) && !colliding_inherent(alias))
-            {
+            match aliases.iter().find(|alias| self.names_funcobj(alias)) {
                 Some(alias) => alias.clone(),
                 None => return Vec::new(),
             }
@@ -4736,11 +4706,7 @@ impl StoreCore {
         // Ambiguous extra aliases stay unbound (`Bookkeeper.getdesc`).
         aliases
             .into_iter()
-            .filter(|path| {
-                *path != identity_path
-                    && !is_access_directly_path(path)
-                    && !colliding_inherent(path)
-            })
+            .filter(|path| *path != identity_path && !is_access_directly_path(path))
             .map(|path| (path, key.clone()))
             .collect()
     }
@@ -4789,34 +4755,36 @@ impl StoreCore {
 /// Spellings of one trait-impl funcobj besides `trait_impl_identity_path`.
 /// Charon's `name_path()` is `{module}::<Impl>::{leaf}`; `for_impl_method`
 /// splits the ADT owner. Unique-impl `[trait_root, leaf]` is the
-/// `CallKind::Trait` direct path. With an inherent collision,
-/// `skip_for_impl_method` proposes neither the split `for_impl_method`
-/// owner spelling nor the unsplit `[owner, name]` spelling
-/// (`CallControl.graphs_from`).
+/// `CallKind::Trait` direct path. With an inherent collision of the
+/// same (owner, name), every alias is non-injective — Charon's `<Impl>`
+/// token included — so this list is empty; only
+/// `trait_impl_identity_path` names the trait-impl funcobj
+/// (`bookkeeper.py Bookkeeper.getdesc`).
 ///
 /// A leading `crate::` / local crate root is not a stored spelling:
 /// `GraphStore::key_for` strips it at lookup (`bookkeeper.py
 /// Bookkeeper.getdesc`). Guessing one spelling per `local_crate_roots()`
-/// entry registered `pyre_object::<module>::f` for a function that lives
-/// in `pyre_interpreter`.
+/// entry registered a crate-prefixed module path for a function that
+/// lives in another local crate.
 pub(crate) fn trait_impl_funcobj_alias_paths(
     self_ty_root: Option<&str>,
     module_path: &str,
     identity: &str,
     name: &str,
-    skip_for_impl_method: bool,
+    has_colliding_inherent: bool,
     trait_root: Option<&str>,
 ) -> Vec<CallPath> {
+    if has_colliding_inherent {
+        return Vec::new();
+    }
     let mut paths = Vec::new();
     if let Some(owner) = self_ty_root {
-        if !skip_for_impl_method {
-            paths.push(CallPath::for_impl_method(owner, name));
-        }
-        if !skip_for_impl_method && (owner.contains("::") || owner.contains('.')) {
+        paths.push(CallPath::for_impl_method(owner, name));
+        if owner.contains("::") || owner.contains('.') {
             paths.push(CallPath::from_segments([owner, name]));
         }
         let leaf = owner.rsplit("::").next().unwrap_or(owner);
-        if leaf != owner && !skip_for_impl_method {
+        if leaf != owner {
             paths.push(CallPath::for_impl_method(leaf, name));
         }
     }
@@ -21347,9 +21315,10 @@ mod tests {
         );
     }
 
-    /// A colliding inherent already occupies `for_impl_method(self_ty)`
-    /// (`CallControl.graphs_from`). Skip only that spelling; Charon's
-    /// `<Impl>` token of the trait-impl still aliases the identity.
+    /// A colliding inherent of the same (owner, name) is a different
+    /// pyobj (`bookkeeper.py Bookkeeper.getdesc`). Every non-injective
+    /// spelling stays off the trait impl, including Charon's `<Impl>`
+    /// token; only the identity path names the trait-impl GraphKey.
     #[test]
     fn share_trait_impl_funcobj_aliases_leaves_colliding_inherent_alone() {
         let identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(
@@ -21366,6 +21335,7 @@ mod tests {
         let mut store = GraphStore::new();
         store.insert(identity.clone(), trait_graph);
         store.insert(inherent.clone(), inherent_graph);
+        let identity_key = store.key_for(&identity);
         store.share_trait_impl_funcobj_aliases(
             Some("eval::PyFrame"),
             "eval::<Impl>",
@@ -21374,15 +21344,108 @@ mod tests {
             true,
             Some("SharedOpcodeHandler"),
         );
+        assert_eq!(
+            store.key_for(&identity),
+            identity_key,
+            "identity path must keep the trait-impl GraphKey"
+        );
         assert_ne!(
             store.key_for(&inherent),
             store.key_for(&identity),
             "colliding inherent must keep its own GraphKey"
         );
+        assert!(
+            store.key_for(&charon).is_none(),
+            "Charon <Impl> token must not bind onto the trait impl"
+        );
+    }
+
+    /// The Charon `<Impl>` token of a colliding inherent is that
+    /// inherent's `name_path` spelling. Sharing must not rebind it onto
+    /// the trait impl (`bookkeeper.py Bookkeeper.getdesc`).
+    #[test]
+    fn share_trait_impl_funcobj_aliases_leaves_charon_impl_token_on_colliding_inherent() {
+        let identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(
+            "eval::PyFrame",
+            "SharedOpcodeHandler for PyFrame",
+            "anchor",
+        ));
+        let charon = CallPath::from_segments(["eval", "<Impl>", "anchor"]);
+        let inherent = CallPath::for_impl_method("eval::PyFrame", "anchor");
+        let mut trait_graph = FunctionGraph::new("anchor");
+        trait_graph.source_identity = Some("trait-anchor".into());
+        let mut inherent_graph = FunctionGraph::new("anchor");
+        inherent_graph.source_identity = Some("inherent-anchor".into());
+        let mut store = GraphStore::new();
+        store.insert(identity.clone(), trait_graph);
+        store.insert(inherent.clone(), inherent_graph.clone());
+        store.insert(charon.clone(), inherent_graph);
+        let inherent_key = store.key_for(&inherent);
+        let identity_key = store.key_for(&identity);
         assert_eq!(
             store.key_for(&charon),
+            inherent_key,
+            "fixture: Charon <Impl> token names the inherent"
+        );
+        store.share_trait_impl_funcobj_aliases(
+            Some("eval::PyFrame"),
+            "eval::<Impl>",
+            "SharedOpcodeHandler for PyFrame",
+            "anchor",
+            true,
+            Some("SharedOpcodeHandler"),
+        );
+        assert_eq!(
+            store.key_for(&charon),
+            inherent_key,
+            "Charon <Impl> token must stay on the colliding inherent"
+        );
+        assert_eq!(
             store.key_for(&identity),
-            "Charon <Impl> token must still share the identity GraphKey"
+            identity_key,
+            "identity path must keep the trait-impl GraphKey"
+        );
+        assert_ne!(
+            store.key_for(&charon),
+            store.key_for(&identity),
+            "Charon <Impl> token must not share the trait-impl GraphKey"
+        );
+    }
+
+    /// A colliding inherent's Charon `<Impl>` token is not an alias
+    /// proposal of the trait impl (`bookkeeper.py Bookkeeper.getdesc`).
+    #[test]
+    fn collect_trait_impl_alias_proposals_skips_charon_impl_token_when_colliding() {
+        let identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(
+            "eval::PyFrame",
+            "SharedOpcodeHandler for PyFrame",
+            "anchor",
+        ));
+        let charon = CallPath::from_segments(["eval", "<Impl>", "anchor"]);
+        let inherent = CallPath::for_impl_method("eval::PyFrame", "anchor");
+        let mut trait_graph = FunctionGraph::new("anchor");
+        trait_graph.source_identity = Some("trait-anchor".into());
+        let mut inherent_graph = FunctionGraph::new("anchor");
+        inherent_graph.source_identity = Some("inherent-anchor".into());
+        let mut store = GraphStore::new();
+        store.insert(identity.clone(), trait_graph);
+        store.insert(inherent.clone(), inherent_graph.clone());
+        store.insert(charon.clone(), inherent_graph);
+        let proposals = store.collect_trait_impl_alias_proposals(
+            Some("eval::PyFrame"),
+            "eval::<Impl>",
+            "SharedOpcodeHandler for PyFrame",
+            "anchor",
+            true,
+            Some("SharedOpcodeHandler"),
+        );
+        assert!(
+            proposals.iter().all(|(path, _)| *path != charon),
+            "Charon <Impl> token must not be proposed: {proposals:?}"
+        );
+        assert!(
+            proposals.is_empty(),
+            "colliding inherent leaves only the identity path: {proposals:?}"
         );
     }
 
@@ -21445,7 +21508,7 @@ mod tests {
 
     /// An inherent occupying both the split `for_impl_method` spelling
     /// and the unsplit `[owner, name]` spelling is a different funcobj.
-    /// `skip_for_impl_method` must not rebind either (`CallControl.graphs_from`).
+    /// `has_colliding_inherent` must not rebind either (`CallControl.graphs_from`).
     #[test]
     fn trait_impl_alias_skips_unsplit_inherent_spelling() {
         let identity = CallPath::from_segments(crate::front::mir::trait_impl_identity_path(

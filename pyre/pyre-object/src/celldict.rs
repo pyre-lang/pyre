@@ -1384,14 +1384,6 @@ impl ModuleDictStrategy {
         storage.values().map(|v| unsafe { unwrap_cell(*v) })
     }
 
-    /// The name in slot `index`, or `None` past the end and for a tombstone.
-    ///
-    /// `getiterkeys` walks the whole map; a dict view's integer cursor wants
-    /// one entry, so ask the storage directly.
-    pub fn nth_key<'a>(&self, storage: &'a ModuleDictStorage, index: usize) -> Option<&'a str> {
-        storage.get_slot(index).map(|(k, _)| k.as_str())
-    }
-
     /// The first live entry slot at or after `from` — `_ll_dictnext`
     /// (`rordereddict.py`).  A name deleted from a module leaves a
     /// tombstone, so a walk steps over the holes rather than counting.
@@ -1404,7 +1396,7 @@ impl ModuleDictStrategy {
         storage.prev_valid_slot(before)
     }
 
-    /// [`Self::nth_key`]'s value half, unwrapped the way `getitervalues`
+    /// The value in slot `index`, unwrapped the way `getitervalues`
     /// unwraps (`celldict.py values`).
     pub fn nth_unwrapped_value(
         &self,

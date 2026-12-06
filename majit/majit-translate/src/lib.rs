@@ -4199,19 +4199,42 @@ fn analyze_pipeline_from_module_paths(
     drop(canonical_inherent_methods);
     drop(mir_graph_lookup);
     prof.mark("  concrete-trait + inherent method registration");
+    // Permanent census: a trait-impl whose (self_ty_root, name) matches
+    // an inherent is a different pyobj (`bookkeeper.py Bookkeeper.getdesc`).
+    // Charon's `<Impl>` token is not injective on that pair.
+    if crate::translator::rtyper::cutover::rtyper_verbose_enabled() {
+        for func in &program.functions {
+            let Some(identity) = func.trait_impl_identity.as_deref() else {
+                continue;
+            };
+            let Some(owner) = func.self_ty_root.as_deref() else {
+                continue;
+            };
+            if !inherent_method_keys.contains(&(owner.to_string(), func.name.clone())) {
+                continue;
+            }
+            let trait_label = func.trait_root.as_deref().unwrap_or(identity);
+            let identity_path =
+                crate::front::mir::trait_impl_identity_path(owner, identity, &func.name).join("::");
+            eprintln!(
+                "[MAJIT_FRONT inherent-trait collision] {owner}::{} trait={trait_label} identity={identity_path}",
+                func.name
+            );
+        }
+    }
     // `warmspot.py check_access_directly_sanity`: every spelling of one
     // trait-impl funcobj shares one GraphKey (`bookkeeper.py
     // Bookkeeper.getdesc`). Charon's `<Impl>` token, `for_impl_method`,
     // and the unsplit owner hint are those spellings. Pass 1 skips
     // declared graphs, so `describe_declared_funcobj` reuses via
     // `existing_graphstore_entry` only when GraphStore aliases them.
-    // A colliding inherent already occupies `for_impl_method(self_ty)`
-    // and is a different pyobj — skip only that spelling.
+    // A colliding inherent of the same (owner, name) is a different
+    // pyobj — skip every alias spelling; only the identity path stays.
     for func in &program.functions {
         let Some(identity) = func.trait_impl_identity.as_deref() else {
             continue;
         };
-        let skip_for_impl_method = func.self_ty_root.as_ref().is_some_and(|owner| {
+        let has_colliding_inherent = func.self_ty_root.as_ref().is_some_and(|owner| {
             inherent_method_keys.contains(&(owner.clone(), func.name.clone()))
         });
         call_control
@@ -4221,7 +4244,7 @@ fn analyze_pipeline_from_module_paths(
                 &func.module_path,
                 identity,
                 &func.name,
-                skip_for_impl_method,
+                has_colliding_inherent,
                 func.trait_root.as_deref(),
             );
     }
@@ -4231,7 +4254,7 @@ fn analyze_pipeline_from_module_paths(
             let Some(identity) = func.trait_impl_identity.as_deref() else {
                 continue;
             };
-            let skip_for_impl_method = func.self_ty_root.as_ref().is_some_and(|owner| {
+            let has_colliding_inherent = func.self_ty_root.as_ref().is_some_and(|owner| {
                 inherent_method_keys.contains(&(owner.clone(), func.name.clone()))
             });
             proposals.extend(
@@ -4242,7 +4265,7 @@ fn analyze_pipeline_from_module_paths(
                         &func.module_path,
                         identity,
                         &func.name,
-                        skip_for_impl_method,
+                        has_colliding_inherent,
                         func.trait_root.as_deref(),
                     ),
             );

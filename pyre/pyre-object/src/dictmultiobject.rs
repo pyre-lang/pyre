@@ -6322,7 +6322,7 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
         let mut n = 0usize;
         let mut slot = 0usize;
         while let Some(i) = strategy.next_entry_slot(storage, slot) {
-            let name = strategy.nth_key(storage, i).unwrap();
+            let name = storage.get_slot(i).map(|(k, _)| k.as_str()).unwrap();
             let _ = roots.pin_root(crate::celldict::_wrapkey(name));
             n += 1;
             slot = i + 1;
@@ -6369,8 +6369,10 @@ pub unsafe fn w_module_dict_nth_key_inner(obj: PyObjectRef, index: usize) -> PyO
             None => PY_NULL,
         };
     }
-    let strategy = &*w_module_dict_get_strategy(obj());
-    let Some(key) = strategy.nth_key(w_module_dict_module_storage(obj()), index) else {
+    let Some(key) = w_module_dict_module_storage(obj())
+        .get_slot(index)
+        .map(|(k, _)| k.as_str())
+    else {
         return PY_NULL;
     };
     crate::celldict::_wrapkey(key)
