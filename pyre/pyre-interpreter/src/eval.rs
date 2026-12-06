@@ -134,12 +134,18 @@ pub fn current_frame() -> *mut PyFrame {
     CURRENT_FRAME.with(|current| current.get())
 }
 
+/// Swap the per-thread `CURRENT_FRAME` slot to `frame` and return the
+/// previous value. Same residual boundary as `current_frame` /
+/// `install_current_frame_tls_only`; the thread_local `.with` has no
+/// extractable graph.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn swap_current_frame(frame: *mut PyFrame) -> *mut PyFrame {
+    CURRENT_FRAME.with(|current| current.replace(frame))
+}
+
 pub fn install_current_frame(frame: &mut PyFrame) -> CurrentFrameGuard {
-    let previous = CURRENT_FRAME.with(|current| {
-        let previous = current.get();
-        current.set(frame as *mut PyFrame);
-        previous
-    });
+    let previous = swap_current_frame(frame as *mut PyFrame);
     // executioncontext.py `enter()` parity: link the frame into the
     // topframeref/f_backref chain so walkers (GC roots, sys._getframe)
     // can iterate all active frames. `eval_frame_plain_with_resume` calls
@@ -226,11 +232,7 @@ pub fn install_current_frame(frame: &mut PyFrame) -> CurrentFrameGuard {
 #[inline(never)]
 #[majit_macros::dont_look_inside]
 pub fn install_current_frame_tls_only(frame: &mut PyFrame) -> CurrentFrameGuard {
-    let previous = CURRENT_FRAME.with(|current| {
-        let previous = current.get();
-        current.set(frame as *mut PyFrame);
-        previous
-    });
+    let previous = swap_current_frame(frame as *mut PyFrame);
     push_current_frame_previous_root(previous, std::ptr::null_mut(), std::ptr::null_mut())
 }
 

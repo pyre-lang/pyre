@@ -483,7 +483,7 @@ impl W_TextIOWrapper {
     /// the text0 + utf-8 strict-encode checks, so the only remaining step is
     /// the dev-mode error-handler name lookup.
     fn io_check_errors(errors: &str) -> Result<(), crate::PyError> {
-        if crate::importing::dev_mode_flag() {
+        if crate::module::sys::get_flag("dev_mode")? != 0 {
             crate::module::_codecs::validate_error_handler(errors)?;
         }
         Ok(())
@@ -1432,11 +1432,6 @@ impl W_TextIOWrapper {
         // `__index__` is accepted here — and a `__bool__` that raises ends
         // the call before `self->ok = 0`, leaving a stream that was already
         // open still open.
-        let unspecified = if crate::importing::utf8_mode_flag() != 0 {
-            "utf-8"
-        } else {
-            "locale"
-        };
         // A heap-type subclass (`StdIOBuffer(TextIOWrapper)`) is nursery-born.
         // `checked_text0` / `is_true` / codec lookup each allocate; pin the
         // wrapper and every argument and reload `self` after those calls
@@ -1457,6 +1452,13 @@ impl W_TextIOWrapper {
         newline = _roots.get(args_base + 3);
         line_buffering = _roots.get(args_base + 4);
         write_through = _roots.get(args_base + 5);
+        let unspecified = if pyre_object::with_roots!(buffer, encoding, errors, line_buffering, newline, write_through => crate::module::sys::get_flag("utf8_mode"))?
+            != 0
+        {
+            "utf-8"
+        } else {
+            "locale"
+        };
         let encoding_text = pyre_object::with_roots!(buffer, encoding, errors, line_buffering, newline, write_through => Self::checked_text0(encoding, unspecified, "encoding"))?;
         if !unsafe { pyre_object::is_none(newline) || pyre_object::is_str(newline) } {
             return Err(crate::PyError::type_error("illegal newline type"));
@@ -1479,10 +1481,13 @@ impl W_TextIOWrapper {
         // itself - so the warning that argument's absence carries is raised
         // here, at this frame.  [3.15-spec] No trailing period, as in
         // `textio.c _io_TextIOWrapper___init___impl`; see `text_encoding`.
-        if unsafe { pyre_object::is_none(encoding) }
-            && crate::importing::warn_default_encoding_flag()
-        {
-            pyre_object::with_roots!(buffer, errors, newline => crate::warn::warn_category("'encoding' argument not specified", "EncodingWarning", 1))?;
+        if unsafe { pyre_object::is_none(encoding) } {
+            let warn = pyre_object::with_roots!(buffer, errors, newline => {
+                crate::module::sys::get_flag("warn_default_encoding")
+            })?;
+            if warn != 0 {
+                pyre_object::with_roots!(buffer, errors, newline => crate::warn::warn_category("'encoding' argument not specified", "EncodingWarning", 1))?;
+            }
         }
         let errors = pyre_object::with_roots!(buffer, newline => Self::checked_text0(errors, "strict", "errors"))?;
         pyre_object::with_roots!(buffer, newline => Self::io_check_errors(&errors))?;

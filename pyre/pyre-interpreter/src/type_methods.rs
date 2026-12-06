@@ -4863,11 +4863,17 @@ pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
         let w = reload(2);
         if w.is_null() { None } else { Some(w) }
     };
-    let errors = str_arg("errors", errors_arg, "strict")?;
-    Ok(pyre_object::w_bytes_from_bytes(&encode_object(
+    let errors_omitted = errors_arg.is_none();
+    let errors_buf = str_arg("errors", errors_arg, "strict")?;
+    let errors = if errors_omitted {
+        None
+    } else {
+        Some(errors_buf.as_str())
+    };
+    Ok(pyre_object::w_bytes_from_bytes(&encode_object_with_errors(
         reload(0),
         &encoding,
-        &errors,
+        errors,
     )?))
 }
 
@@ -4878,10 +4884,19 @@ pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
 /// handlers.  The whole path reads the surrogate-aware WTF-8 view, so a
 /// lone surrogate is routed to the error handler rather than crashing.
 pub fn encode_object(
-    mut w_object: PyObjectRef,
+    w_object: PyObjectRef,
     encoding: &str,
     errors: &str,
 ) -> Result<Vec<u8>, crate::PyError> {
+    encode_object_with_errors(w_object, encoding, Some(errors))
+}
+
+fn encode_object_with_errors(
+    mut w_object: PyObjectRef,
+    encoding: &str,
+    errors: Option<&str>,
+) -> Result<Vec<u8>, crate::PyError> {
+    let errors_s = errors.unwrap_or("strict");
     // The name is matched with case folded and `_` read as `-`.  Every caller
     // inside the runtime, and `str.encode`'s own default, already spells it
     // that way, so the rewrite is the exception and only it pays for a buffer
@@ -4896,30 +4911,32 @@ pub fn encode_object(
     } else {
         encoding
     };
-    if crate::importing::dev_mode_flag()
-        && matches!(
-            enc_lower,
-            "utf-8"
-                | "utf8"
-                | "u8"
-                | "ascii"
-                | "us-ascii"
-                | "646"
-                | "latin-1"
-                | "latin1"
-                | "iso-8859-1"
-                | "8859"
-                | "raw-unicode-escape"
-                | "utf-16"
-                | "utf-16-le"
-                | "utf-16-be"
-                | "utf-32"
-                | "utf-32-le"
-                | "utf-32-be"
-        )
+    if matches!(
+        enc_lower,
+        "utf-8"
+            | "utf8"
+            | "u8"
+            | "ascii"
+            | "us-ascii"
+            | "646"
+            | "latin-1"
+            | "latin1"
+            | "iso-8859-1"
+            | "8859"
+            | "raw-unicode-escape"
+            | "utf-16"
+            | "utf-16-le"
+            | "utf-16-be"
+            | "utf-32"
+            | "utf-32-le"
+            | "utf-32-be"
+    ) && !matches!(
+        errors_s,
+        "strict" | "ignore" | "replace" | "surrogateescape" | "surrogatepass"
+    ) && pyre_object::with_roots!(w_object => crate::module::sys::get_flag("dev_mode"))? != 0
     {
         pyre_object::with_roots!(w_object =>
-            crate::module::_codecs::validate_error_handler(errors)
+            crate::module::_codecs::validate_error_handler(errors_s)
         )?;
     }
     // Name the encoder before reading the string.  `encode_text` hands
@@ -4931,11 +4948,11 @@ pub fn encode_object(
     };
     let s = unsafe { w_str_get_wtf8(w_object) }.to_wtf8_buf();
     match builtin {
-        BuiltinEncoder::Utf8 => encode_utf8_with_errors(&s, w_object, errors),
-        BuiltinEncoder::Ascii => crate::codec_engine::encode_ascii(&s, w_object, errors),
-        BuiltinEncoder::Latin1 => crate::codec_engine::encode_latin1(&s, w_object, errors),
+        BuiltinEncoder::Utf8 => encode_utf8_with_errors(&s, w_object, errors_s),
+        BuiltinEncoder::Ascii => crate::codec_engine::encode_ascii(&s, w_object, errors_s),
+        BuiltinEncoder::Latin1 => crate::codec_engine::encode_latin1(&s, w_object, errors_s),
         BuiltinEncoder::RawUnicodeEscape => Ok(encode_raw_unicode_escape(&s)),
-        BuiltinEncoder::Utf16Or32(form) => encode_utf16_32(&s, form, w_object, errors),
+        BuiltinEncoder::Utf16Or32(form) => encode_utf16_32(&s, form, w_object, errors_s),
     }
 }
 

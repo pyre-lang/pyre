@@ -1119,7 +1119,7 @@ pub(crate) fn codec_encode_or_decode(
 pub(crate) fn encode_text_codec(
     w_obj: PyObjectRef,
     encoding: &str,
-    errors: &str,
+    errors: Option<&str>,
 ) -> Result<PyObjectRef, crate::PyError> {
     // Rooted for the same window as `decode_text_codec` / `codec_encode_or_decode`:
     // the lookup runs Python, so `w_obj` has to come back off the slot, not the
@@ -1132,13 +1132,21 @@ pub(crate) fn encode_text_codec(
     // it back rather than indexing the word the lookup answered.
     let info_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(lookup_text_codec("encode", encoding)?);
-    if crate::importing::dev_mode_flag() {
-        validate_error_handler(errors)?;
+    if let Some(handler) = errors
+        && crate::module::sys::get_flag("dev_mode")? != 0
+    {
+        validate_error_handler(handler)?;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let w_codec_info = pyre_object::gc_roots::shadow_stack_get(info_slot);
     let w_encfunc = unsafe { pyre_object::w_tuple_getitem(w_codec_info, 0).unwrap_or_else(w_none) };
-    let w_retval = call_codec(w_encfunc, w_obj, "encoding", encoding, Some(errors))?;
+    let w_retval = call_codec(
+        w_encfunc,
+        w_obj,
+        "encoding",
+        encoding,
+        Some(errors.unwrap_or("strict")),
+    )?;
     if !unsafe { pyre_object::bytesobject::is_bytes_like(w_retval) } {
         // The name is the Python-visible one: `ob_type` names the storage
         // layout, which a plain class shares with `object` and a `str` or
@@ -1154,7 +1162,7 @@ pub(crate) fn encode_text_codec(
 pub(crate) fn decode_text_codec(
     w_obj: PyObjectRef,
     encoding: &str,
-    errors: &str,
+    errors: Option<&str>,
 ) -> Result<PyObjectRef, crate::PyError> {
     // The lookup runs Python: an uncached name imports its `encodings` module
     // and calls every registered search function.  Callers reach here with a
@@ -1170,13 +1178,21 @@ pub(crate) fn decode_text_codec(
     // it back rather than indexing the word the lookup answered.
     let info_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(lookup_text_codec("decode", encoding)?);
-    if crate::importing::dev_mode_flag() {
-        validate_error_handler(errors)?;
+    if let Some(handler) = errors
+        && crate::module::sys::get_flag("dev_mode")? != 0
+    {
+        validate_error_handler(handler)?;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let w_codec_info = pyre_object::gc_roots::shadow_stack_get(info_slot);
     let w_decfunc = unsafe { pyre_object::w_tuple_getitem(w_codec_info, 1).unwrap_or_else(w_none) };
-    let w_retval = call_codec(w_decfunc, w_obj, "decoding", encoding, Some(errors))?;
+    let w_retval = call_codec(
+        w_decfunc,
+        w_obj,
+        "decoding",
+        encoding,
+        Some(errors.unwrap_or("strict")),
+    )?;
     if !unsafe { pyre_object::is_str(w_retval) } {
         // The name is the Python-visible one: `ob_type` names the storage
         // layout, which a plain class shares with `object` and a `str` or

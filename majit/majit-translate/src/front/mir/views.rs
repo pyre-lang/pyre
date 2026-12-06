@@ -8860,6 +8860,31 @@ pub(in crate::front::mir) fn rust_vec_std_leaf(segments: &[String]) -> Option<&s
     matches.then(|| segments[idx[n - 1]].as_str())
 }
 
+/// Whether `desugar/call.rs` lowers this std `Vec` call to an rlist op
+/// (`rlist.py` hl ops `newlist` / `len` / `getitem` / `append`) because
+/// [`tyref_rust_vec_item_kind`] is `None`.
+///
+/// The leaves are `new` (`is_alloc_vec_new_segments` retargets onto
+/// `vec::Vec::new`), `push` (`spec_segments` / `is_vec_push_segments` →
+/// `append`), `len` (`is_container_len` → `__len`), and `index`
+/// (`is_vec_index_call` / `vec_inherent_index_segments` → `getitem`).
+pub(in crate::front) fn list_family_vec_call_is_lowered(
+    segments: &[String],
+    vec_ty: Option<&TyRef>,
+    llbc: &Llbc,
+) -> bool {
+    let Some(leaf) = rust_vec_std_leaf(segments) else {
+        return false;
+    };
+    if !matches!(leaf, "new" | "push" | "len" | "index") {
+        return false;
+    }
+    let Some(ty) = vec_ty else {
+        return false;
+    };
+    tyref_is_vec_value(ty, llbc) && tyref_rust_vec_item_kind(ty, llbc).is_none()
+}
+
 /// Which whole-buffer view of a `Vec` a callee is.
 ///
 /// `deref` / `as_slice` borrow the items; `deref_mut` / `as_mut_slice`
@@ -8916,7 +8941,7 @@ pub(in crate::front::mir) fn rust_vec_clone_path(path: &str) -> bool {
 }
 
 /// Split `path` on `::` outside `<...>`.
-fn path_segments_respecting_angles(path: &str) -> Vec<String> {
+pub(in crate::front::mir) fn path_segments_respecting_angles(path: &str) -> Vec<String> {
     let bytes = path.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;

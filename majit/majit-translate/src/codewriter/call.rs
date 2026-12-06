@@ -7289,11 +7289,13 @@ impl CallControl {
     }
 
     /// One ARRAY identity for `get_array_descr` / `get_interiorfield_descr`.
-    /// Interned OF if it is a concrete `get_ll_dict` instantiation; else
-    /// `owner_id` as `REALARRAY.OF` when that instantiation has a layout;
-    /// else compact dump; else `owner_root`; else a non-template interned
-    /// OF. Template-stride identities remain only for unspecialized
-    /// generic `RDict` graphs that have no concrete ARRAY.
+    /// Interned OF if it is a concrete instantiation; else the dump (its
+    /// own spelling, container kind kept) when its element is a concrete
+    /// instantiation; else `owner_id`'s `REALARRAY.OF` when that
+    /// instantiation has a layout; else `owner_root`; else a non-template
+    /// interned OF; else a known-struct dump; template fallbacks last.
+    /// `get_array_descr` keys the cache by the ARRAY type;
+    /// `get_interiorfield_descr` derives the field owner from `REALARRAY.OF`.
     fn interiorfield_canonical_array_identity(
         &self,
         interned_of_struct: Option<&str>,
@@ -7308,18 +7310,18 @@ impl CallControl {
                 None => gcarray_of_elem(interned_of_struct.unwrap()),
             });
         }
+        if let Some(dump) = dump {
+            let dump_elem = self.dump_array_elem_name(dump);
+            if spelling_is_concrete_instantiation(&dump_elem) {
+                return Some(compact_type_spelling(dump));
+            }
+        }
         if let Some(sid) = owner_id
             && self.struct_layout_for_id(sid).is_some()
             && let Some(spelling) = self.spelling_for_struct_id(sid)
             && spelling_is_concrete_instantiation(&spelling)
         {
             return Some(gcarray_of_elem(&spelling));
-        }
-        if let Some(dump) = dump {
-            let dump_elem = self.dump_array_elem_name(dump);
-            if spelling_is_concrete_instantiation(&dump_elem) {
-                return Some(gcarray_of_elem(&dump_elem));
-            }
         }
         if let Some(root) = owner_root {
             let compact = compact_type_spelling(root);
@@ -7338,7 +7340,7 @@ impl CallControl {
         if let Some(dump) = dump {
             let dump_elem = self.dump_array_elem_name(dump);
             if !self.is_generic_type_decl_template(&dump_elem) && self.is_known_struct(&dump_elem) {
-                return Some(gcarray_of_elem(&dump_elem));
+                return Some(compact_type_spelling(dump));
             }
         }
         // Unspecialized generic `RDict` graphs (`entry_valid`) have no
@@ -29187,6 +29189,75 @@ mod tests {
             ifd.array_descr().cache_key(),
             majit_ir::descr::path_hash(&dump_atid),
         );
+    }
+
+    /// `get_array_descr` keys `_cache_array[ARRAY]`. A `Vec<T>` dump and a
+    /// `GcArray<T>` dump keep their container kind; rebuilding both as
+    /// `GcArray<elem>` would share one identity while `nolength` / base
+    /// offsets differ.
+    #[test]
+    fn interiorfield_identity_keeps_dump_container_kind() {
+        let elem = "dump_kind_ifield::Point<A>";
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(std::collections::HashSet::from([elem.to_string()]));
+        let vec_dump = format!("Vec<{elem}>");
+        let gc_dump = format!("GcArray<{elem}>");
+        let vec_id =
+            cc.interiorfield_canonical_array_identity(None, None, Some(&vec_dump), None, None);
+        let gc_id =
+            cc.interiorfield_canonical_array_identity(None, None, Some(&gc_dump), None, None);
+        assert_eq!(vec_id.as_deref(), Some(vec_dump.as_str()));
+        assert_eq!(gc_id.as_deref(), Some(gc_dump.as_str()));
+        assert_ne!(vec_id, gc_id);
+    }
+
+    /// Instantiated dump ARRAY wins over `owner_id` as `REALARRAY.OF`
+    /// (`get_array_descr` keys the ARRAY itself; `get_interiorfield_descr`
+    /// reads `REALARRAY.OF` from that ARRAY).
+    #[test]
+    fn interiorfield_identity_prefers_instantiated_dump_over_owner_hint() {
+        let template = "dump_over_owner_ifield::Entry";
+        let elem_a = format!("{template}<A>");
+        let elem_b = format!("{template}<B>");
+        let dump = format!("GcArray<{elem_a}>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let sid_a = template_sid.instantiate("<A>");
+        let sid_b = template_sid.instantiate("<B>");
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (elem_a.clone(), Some(sid_a)),
+                (elem_b.clone(), Some(sid_b)),
+            ]));
+        let rows = [("x".into(), "i64".into())];
+        let names =
+            std::collections::HashSet::from([template.to_string(), elem_a.clone(), elem_b.clone()]);
+        let layout_b = StructLayout::from_type_strings(
+            &rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(template.to_string(), rows.to_vec());
+        fields.fields.insert(elem_a.clone(), rows.to_vec());
+        fields.fields.insert(elem_b.clone(), rows.to_vec());
+        cc.set_struct_fields(fields);
+        cc.set_struct_layout(sid_b, layout_b);
+        let identity = cc.interiorfield_canonical_array_identity(
+            Some(template),
+            None,
+            Some(&dump),
+            Some(sid_b),
+            None,
+        );
+        assert_eq!(identity.as_deref(), Some(dump.as_str()));
+        assert_ne!(identity, Some(format!("GcArray<{elem_b}>")));
     }
 
     /// `get_interiorfield_descr` reads `REALARRAY.OF`. An interned

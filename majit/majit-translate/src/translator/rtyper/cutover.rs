@@ -6321,12 +6321,18 @@ const NO_EFFECT_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
 /// `extfunc.py register_external` / `@jit.dont_look_inside`: the annotator
 /// sees an opaque stub so the caller graph can finish, and the codewriter
 /// residualizes the real call. `set_gc_interp` arms a breaker bit;
-/// `slot_from_cached` is the shadow-stack slot handle.
+/// `load` reads the breaker word; `slot_from_cached` is the shadow-stack
+/// slot handle.
 const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["majit_ir", "eval_breaker_word", "set_gc_interp"],
         &[],
         LowLevelType::Void,
+    ),
+    (
+        &["majit_ir", "eval_breaker_word", "load"],
+        &[],
+        LowLevelType::Unsigned,
     ),
     (
         &["majit_gc", "shadow_stack", "slot_from_cached"],
@@ -26473,6 +26479,61 @@ mod tests {
         );
     }
 
+    /// `residual_return_annotation(None)` is unknown, not unit. A
+    /// ResidualStubSpec whose FUNC.RESULT token is missing is skipped
+    /// (`register_unsafe_fn_stubs` `continue`s with no registry key).
+    /// The production `majit_gc::bh_probe_note_store` probe returns `()`;
+    /// stamp `"()"` so the residual shells as `s_None`.
+    #[test]
+    fn register_unsafe_fn_stubs_unit_token_registers_bh_probe_note_store() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+
+        let segments = ["majit_gc".to_string(), "bh_probe_note_store".to_string()];
+        let signature = Signature::new(
+            vec!["obj".to_string(), "offset".to_string(), "site".to_string()],
+            None,
+            None,
+        );
+        let missing = vec![(
+            segments.to_vec(),
+            signature.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )];
+        let registry_missing = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_unsafe_fn_stubs(&registry_missing, &missing, None, &[]);
+        assert!(
+            registry_missing
+                .lookup(&FunctionPathKey::from_segments(segments.clone()))
+                .is_none(),
+            "a missing FUNC.RESULT token must not mint a CallRegistry key"
+        );
+
+        let specs = vec![(
+            segments.to_vec(),
+            signature,
+            Some("()".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )];
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_unsafe_fn_stubs(&registry, &specs, None, &[]);
+        let entry = registry
+            .lookup(&FunctionPathKey::from_segments(segments))
+            .expect("() FUNC.RESULT must register the probe");
+        assert!(
+            matches!(stub_link_result(&entry), SomeValue::None_(_)),
+            "unit residual shells as s_None"
+        );
+    }
+
     /// `register_external` residual: an `unsafe fn` the JIT never looks
     /// inside. The fallback `GraphFunc::new` (no GraphStore funcobj) still
     /// carries `_jit_look_inside_ = False`.
@@ -26684,6 +26745,7 @@ mod tests {
         register_runtime_residual_externals(&registry);
         for segments in [
             ["majit_ir", "eval_breaker_word", "set_gc_interp"].as_slice(),
+            ["majit_ir", "eval_breaker_word", "load"].as_slice(),
             ["majit_gc", "shadow_stack", "slot_from_cached"].as_slice(),
             ["majit_gc", "shadow_stack", "cache_root_stack_slot"].as_slice(),
             ["majit_gc", "shadow_stack", "shadow_stack_slot"].as_slice(),
@@ -26703,6 +26765,15 @@ mod tests {
                     .collect::<Vec<_>>()
             ),
             "set_gc_interp arms a breaker bit; jtransform must residualize it"
+        );
+        assert!(
+            !is_no_effect_external(
+                &["majit_ir", "eval_breaker_word", "load"]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>()
+            ),
+            "load reads the breaker word; jtransform must residualize it"
         );
     }
 

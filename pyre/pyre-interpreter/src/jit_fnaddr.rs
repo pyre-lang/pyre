@@ -4109,8 +4109,9 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     // The same shape over four more runtime-mutable cells:
     // `_io::unsupported_operation_type` reads the `UNSUPPORTED_OPERATION_TYPE`
     // `OnceLock` the `_io` module init stamps with its module-local
-    // `UnsupportedOperation` class, `eval::current_frame` the `CURRENT_FRAME`
-    // thread-local `install_current_frame` moves, the two `display::repr_*`
+    // `UnsupportedOperation` class, `eval::current_frame` /
+    // `eval::swap_current_frame` the `CURRENT_FRAME` thread-local
+    // `install_current_frame` moves, the two `display::repr_*`
     // twins the execution-context mid-repr set (the
     // `note_eval_activation_{enter,exit}` twin shape), and `autoflusher_add`
     // the process-global `AUTOFLUSHER` handle table owned by the object space.
@@ -4125,6 +4126,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::eval::current_frame",
         "pyre_interpreter::current_frame",
         crate::eval::current_frame,
+    );
+    pa1!(
+        &mut entries,
+        "pyre_interpreter::eval::swap_current_frame",
+        "pyre_interpreter::swap_current_frame",
+        crate::eval::swap_current_frame,
     );
     pa1!(
         &mut entries,
@@ -8327,6 +8334,27 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "rbigint::HOLDER",
             &majit_rlib::rbigint::HOLDER as *const _ as i64,
         ),
+        // `rbigint.py` `NULLRBIGINT` / `ONERBIGINT` /
+        // `ONENEGATIVERBIGINT` / `FIVERBIGINT` (`Bookkeeper.immutablevalue`).
+        // Each Global is a `OnceLock<usize>`; the refs row is the immortal
+        // GC payload address / `get_or_init` return, matching
+        // `OBJECT_DICT_STRATEGY_REF`.
+        (
+            "rbigint::NULLRBIGINT",
+            majit_rlib::rbigint::nullrbigint_payload() as i64,
+        ),
+        (
+            "rbigint::ONERBIGINT",
+            majit_rlib::rbigint::onerbigint_payload() as i64,
+        ),
+        (
+            "rbigint::ONENEGATIVERBIGINT",
+            majit_rlib::rbigint::onenegativerbigint_payload() as i64,
+        ),
+        (
+            "rbigint::FIVERBIGINT",
+            majit_rlib::rbigint::fiverbigint_payload() as i64,
+        ),
     ];
     // PREBUILT `space.fromcache(K)` instances (`cache.py Cache.getorbuild`
     // `specialize:memo`, `bookkeeper.py Bookkeeper.immutablevalue`).
@@ -10431,6 +10459,22 @@ mod tests {
         assert_eq!(
             bindings["rbigint::HOLDER"],
             &majit_rlib::rbigint::HOLDER as *const _ as i64
+        );
+        assert_eq!(
+            bindings["rbigint::NULLRBIGINT"],
+            majit_rlib::rbigint::nullrbigint_payload() as i64
+        );
+        assert_eq!(
+            bindings["rbigint::ONERBIGINT"],
+            majit_rlib::rbigint::onerbigint_payload() as i64
+        );
+        assert_eq!(
+            bindings["rbigint::ONENEGATIVERBIGINT"],
+            majit_rlib::rbigint::onenegativerbigint_payload() as i64
+        );
+        assert_eq!(
+            bindings["rbigint::FIVERBIGINT"],
+            majit_rlib::rbigint::fiverbigint_payload() as i64
         );
     }
 

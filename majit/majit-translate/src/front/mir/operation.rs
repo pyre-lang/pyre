@@ -4244,6 +4244,34 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// List-row root a TypedItemsBlock pointer is recast onto at a store,
+    /// or `None` when the published row is not a list spelling or the
+    /// declared field is not a raw `TypedItemsBlock` pointer.
+    ///
+    /// `FixedSizeListRepr` (`rlist.py`) has `lowleveltype` `Ptr(GcArray(ITEM))`
+    /// (`get_itemarray_lowleveltype`); the ll-level block crosses back to
+    /// the list at the attribute boundary, like the reader-side cast.
+    /// `rbigint.__init__` (`rbigint.py`) calls `make_sure_not_resized` on
+    /// `_digits`, so that field is this never-resized list.
+    pub(in crate::front::mir) fn list_row_typed_items_store_root(
+        &self,
+        owner_root: &str,
+        field_name: &str,
+        declared_ty: Option<&TyRef>,
+    ) -> Option<String> {
+        let row = self.struct_fields?.field_type(owner_root, field_name)?;
+        if !majit_ir::descr::is_list_container_spelling(row) {
+            return None;
+        }
+        let ty = declared_ty?;
+        let pointee = tyref_peel_one_raw_ptr_node(ty, self.llbc)?;
+        let pointee_spelling = charon_type_value_to_ast_string(pointee, self.llbc, 0);
+        if !type_spelling_is_typed_items_block(&pointee_spelling) {
+            return None;
+        }
+        Some(row.to_string())
+    }
+
     /// Class root of a registered-GC pointer field (`PyObjectRef` /
     /// `*mut PyObject`). `None` for flavor-raw overlays (`MapNode`),
     /// GCREF erasure, list/tuple/string owners (`rlist` / `rtuple` /
@@ -5320,6 +5348,34 @@ impl<'a> Lowering<'a> {
                             self.materialize_int_cast(mir_bb, src_w, dst_w, arg.clone())
                     {
                         return Ok(lowered);
+                    }
+                    // `rbigint.py` `_widen_digit` / `_unsigned_widen_digit`
+                    // are `rffi.cast(LONG_TYPE, x)` / `rffi.cast(ULONG_TYPE, x)`
+                    // (`LONG_TYPE = rffi.__INT128_T`,
+                    // `ULONG_TYPE = rffi.__UINT128_T`). `rffi.py` `cast` is
+                    // `ll2ctypes.force_cast`; the analyzer returns
+                    // `lltype_to_annotation(SignedLongLongLong /
+                    // UnsignedLongLongLong)`. Rust `as` into i128/u128 has
+                    // the same C-cast semantics (sign-extend a signed source,
+                    // zero-extend an unsigned one). `int_cast_action`
+                    // returns None when `dst_bits > 64`, so the operand
+                    // would otherwise alias and keep its signed `int`
+                    // annotation. Const operands have no place width and
+                    // fold elsewhere.
+                    if let Some((src_bits, _)) = src_width
+                        && src_bits <= 64
+                        && let Some((128, dst_unsigned)) = self.literal_int_width(dest_ty)
+                    {
+                        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+                        let (restype, result_ty) = if dst_unsigned {
+                            (LowLevelType::UnsignedLongLongLong, ValueType::UInt128)
+                        } else {
+                            (LowLevelType::SignedLongLongLong, ValueType::Int128)
+                        };
+                        let res = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        return Ok((Some(rffi_cast_kind(restype, arg, result_ty)), res));
                     }
                     // Signedness-flipping int cast (`w_tuple_len(obj) as i64`)
                     // — aliasing keeps the source `r_uint` annotation on the
@@ -11717,7 +11773,15 @@ impl<'a> Lowering<'a> {
                         kind,
                     )?;
                 } else if item_word.is_none() {
-                    value = self.narrow_typed_ref_field_value(bb_id, value, Some(dest_ty));
+                    if let Some(root) = self.list_row_typed_items_store_root(
+                        &owner_root,
+                        &field_name,
+                        Some(dest_ty),
+                    ) {
+                        value = self.narrow_value_to_instance_root(bb_id, value, &root);
+                    } else {
+                        value = self.narrow_typed_ref_field_value(bb_id, value, Some(dest_ty));
+                    }
                 }
                 // `PyError.0 = pin_root(...)`: the declared field
                 // is `PyObjectRef`, the class row is the inner
@@ -14856,6 +14920,8 @@ impl<'a> Lowering<'a> {
                 let field_owner = owner_root.as_deref().unwrap_or(result_owner.as_str());
                 let harvested_llptr =
                     declared_ty.and_then(|ty| self.harvested_llptr_kind(field_owner, ty));
+                let list_store_root =
+                    self.list_row_typed_items_store_root(field_owner, &name, declared_ty);
                 AggregateField {
                     name,
                     void,
@@ -14863,8 +14929,8 @@ impl<'a> Lowering<'a> {
                     narrow_root: if harvested_llptr.is_some() {
                         None
                     } else {
-                        handle_store_root
-                            .clone()
+                        list_store_root
+                            .or_else(|| handle_store_root.clone())
                             .or_else(|| self.error_carrier_inner_class_root(dest_ty))
                             .or_else(|| self.typed_ref_field_narrow_root(declared_ty))
                     },

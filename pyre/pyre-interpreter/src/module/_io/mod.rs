@@ -1857,7 +1857,7 @@ pub(crate) fn text_encoding(
     // not.  Measured on 3.15.0 under `-X warn_default_encoding -W error`:
     // `io.text_encoding(None)` raises
     // `EncodingWarning("'encoding' argument not specified")`.
-    if crate::importing::warn_default_encoding_flag() {
+    if crate::module::sys::get_flag("warn_default_encoding")? != 0 {
         crate::warn::warn_category(
             "'encoding' argument not specified",
             "EncodingWarning",
@@ -1865,7 +1865,7 @@ pub(crate) fn text_encoding(
         )?;
     }
     Ok(w_str_new_managed(
-        if crate::importing::utf8_mode_flag() != 0 {
+        if crate::module::sys::get_flag("utf8_mode")? != 0 {
             "utf-8"
         } else {
             "locale"

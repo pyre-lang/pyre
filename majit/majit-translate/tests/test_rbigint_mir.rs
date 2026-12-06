@@ -923,7 +923,7 @@ fn rbigint_inherent_constructors_keep_their_owner_and_graph() {
         );
     }
     for name in [
-        "prebuilt",
+        "from_prebuilt_payload",
         "zero",
         "one",
         "negative_one",

@@ -626,7 +626,8 @@ pub(super) fn unresolved_escape(call: &CallPayload, llbc: &Llbc) -> bool {
 /// are not escapes. A core `Option` body that this front end lowers is
 /// not residual (`callee_stays_residual` is false when the unstructured
 /// body is present). `core::array::from_fn` that this front end lowers
-/// to `[f(0), …, f(N-1)]` is not residual.
+/// to `[f(0), …, f(N-1)]` is not residual. A list-family std `Vec` op
+/// that the front lowers to an rlist op is not residual.
 pub(super) fn residual_escape(
     call: &CallPayload,
     llbc: &Llbc,
@@ -636,6 +637,18 @@ pub(super) fn residual_escape(
         return None;
     }
     if super::desugar::std_call::array_from_fn_plan(call, llbc).is_some() {
+        return None;
+    }
+    let segments = super::path_segments_respecting_angles(&callee_name(call, llbc));
+    let vec_ty = if super::tyref_is_vec_value(&call.dest.ty, llbc) {
+        Some(&call.dest.ty)
+    } else {
+        call.args
+            .first()
+            .and_then(operand_tyref)
+            .filter(|ty| super::tyref_is_vec_value(ty, llbc))
+    };
+    if super::list_family_vec_call_is_lowered(&segments, vec_ty, llbc) {
         return None;
     }
     let arg_exposes = call
@@ -707,8 +720,28 @@ mod tests {
         serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}})
     }
 
+    fn i64_ty() -> serde_json::Value {
+        serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+    }
+
     fn unit_ty() -> serde_json::Value {
         serde_json::json!({"Tuple": []})
+    }
+
+    fn vec_type_decl(id: u64) -> serde_json::Value {
+        type_decl_struct(id, &["alloc", "vec", "Vec"], vec![])
+    }
+
+    fn pair_item() -> serde_json::Value {
+        serde_json::json!({"Tuple": [i64_ty(), root_adt()]})
+    }
+
+    fn list_family_vec_ty() -> serde_json::Value {
+        named_adt(1, vec![pair_item()])
+    }
+
+    fn one_word_i64_vec_ty() -> serde_json::Value {
+        named_adt(1, vec![i64_ty()])
     }
 
     fn root_adt() -> serde_json::Value {
@@ -968,6 +1001,72 @@ mod tests {
             )],
         );
         assert_eq!(residual_escape(&by_value_arg, &lowered, &empty), None);
+    }
+
+    /// A list-family `Vec` of `(i64, RBigIntGcRoot)` `new` / `push` / `len`
+    /// (and `index`) is the rlist op `desugar/call.rs` already emits, so it
+    /// is not an escape. A bodyless non-`Vec` callee still is. A `Vec` of
+    /// one-word items is unaffected.
+    #[test]
+    fn residual_escape_allows_lowered_list_family_vec_ops() {
+        let empty = HashSet::new();
+        let vec_ty = list_family_vec_ty();
+        let pair = pair_item();
+        for (leaf, arg, dest) in [
+            ("new", usize_ty(), vec_ty.clone()),
+            ("push", vec_ty.clone(), unit_ty()),
+            ("len", shared_ref(vec_ty.clone()), usize_ty()),
+            ("index", shared_ref(vec_ty.clone()), shared_ref(pair)),
+        ] {
+            let llbc = llbc_with_types(
+                "fixture",
+                vec![root_type_decl(), vec_type_decl(1)],
+                vec![residual_fun(
+                    0,
+                    &["alloc", "vec", "<Impl>", leaf],
+                    vec![arg.clone()],
+                    dest.clone(),
+                )],
+            );
+            let call = call_payload(0, arg, dest);
+            assert_eq!(
+                residual_escape(&call, &llbc, &empty),
+                None,
+                "list-family Vec::{leaf} is not an escape"
+            );
+        }
+
+        let non_vec = llbc_with_types(
+            "fixture",
+            vec![root_type_decl(), vec_type_decl(1)],
+            vec![residual_fun(
+                0,
+                &["fixture", "take_root"],
+                vec![root_adt()],
+                unit_ty(),
+            )],
+        );
+        let by_value_arg = call_payload(0, root_adt(), unit_ty());
+        assert_eq!(
+            residual_escape(&by_value_arg, &non_vec, &empty).as_deref(),
+            Some("fixture::take_root")
+        );
+
+        let one_word = llbc_with_types(
+            "fixture",
+            vec![root_type_decl(), vec_type_decl(1)],
+            vec![residual_fun(
+                0,
+                &["alloc", "vec", "<Impl>", "new"],
+                vec![root_adt()],
+                one_word_i64_vec_ty(),
+            )],
+        );
+        let one_word_new = call_payload(0, root_adt(), one_word_i64_vec_ty());
+        assert_eq!(
+            residual_escape(&one_word_new, &one_word, &empty).as_deref(),
+            Some("alloc::vec::<Impl>::new")
+        );
     }
 
     /// A handle reachable only through a pointer still declines a residual

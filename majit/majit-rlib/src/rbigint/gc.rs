@@ -169,6 +169,16 @@ impl majit_gc::GcType for RBigInt {
     const SIZE: usize = RBIGINT_PAYLOAD_SIZE;
 }
 
+/// Immortal GC payload for a translated prebuilt `rbigint`
+/// (`init_gc_object_immortal`).
+///
+/// `rbigint.py` `NULLRBIGINT` / `ONERBIGINT` / `ONENEGATIVERBIGINT` /
+/// `FIVERBIGINT` are module-level prebuilt instances
+/// (`Bookkeeper.immutablevalue`).
+pub(super) fn alloc_prebuilt_rbigint(value: RBigInt) -> *mut RBigInt {
+    majit_gc::header::alloc_with_gc_header_immortal(value, rbigint_gc_type_id())
+}
+
 /// Return the translated prebuilt object's immortal payload address when
 /// `value` already aliases one of its digit arrays. Identity of the digit
 /// slot, not numeric equality, is intentional: upstream has a few internal

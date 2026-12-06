@@ -28082,6 +28082,52 @@ where
     (result, exchange.operator_residual_pc)
 }
 
+/// Install a dummy sub-walk exchange whose next `take_completed_nested_subwalk`
+/// at `caller_pc` yields `outcome`. Used to replay a nested portal merge
+/// (`SubLoopCalleeCallAssembler`) without walking the portal body.
+#[cfg(test)]
+pub(crate) fn with_test_completed_nested_subwalk<F, R>(
+    caller_pc: usize,
+    outcome: DispatchOutcome,
+    f: F,
+) -> R
+where
+    F: FnOnce() -> R,
+{
+    let mut exchange = SubWalkExchange::<crate::state::PyreSym> {
+        pending: None,
+        completed: vec![CompletedSubWalk {
+            parent_id: 0,
+            caller_pc,
+            result: Ok(outcome),
+            class_of_last_exc_is_const: false,
+            generator_resume: None,
+            frame_pin: None,
+            send_ex_caller_parent: None,
+        }],
+        completed_cursor: 0,
+        active_frame_id: 0,
+        next_frame_id: 1,
+        step_trace_position: None,
+        step_effect_count: 0,
+        step_heap_writing: 0,
+        step_unjournaled: false,
+        cut_residual_preamble: false,
+        residual_step: false,
+        ancestor_frames: std::ptr::null(),
+        ancestor_len: 0,
+        active_caller_pc: 0,
+        active_registers_r: std::ptr::null(),
+        step_send_ex_caller: None,
+        step_protocol_cont: None,
+        operator_residual_pc: None,
+        resume_residual_by_dest_write: ResidualDestWrite::No,
+        pending_foriter_consume: None,
+    };
+    let _driver = SubWalkDriverGuard::install(&mut exchange);
+    f()
+}
+
 /// Consume a parked generator-resume `SubReturn` for `pc`.
 ///
 /// CALL_ASSEMBLER results stay for [`run_sub_jitcode_walk_from`]. A

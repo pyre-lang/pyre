@@ -24636,7 +24636,7 @@ pub(crate) fn position_after_send(frame: &mut crate::pyframe::PyFrame) -> Result
     let code = frame.code();
     let last_instr = frame.last_instr.max(0) as usize;
     let mut completion_target = None;
-    for pc in 0..=last_instr {
+    for pc in 0..last_instr + 1 {
         let Some((instruction, op_arg)) = crate::pyopcode::decode_instruction_at(code, pc) else {
             continue;
         };

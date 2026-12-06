@@ -5168,10 +5168,11 @@ impl PyFrame {
             if !src.is_null() {
                 let items = (*src).as_slice();
                 let dst = &mut *array;
-                for (i, &value) in items.iter().take(n).enumerate() {
+                let n = items.len().min(n);
+                for i in 0..n {
                     // `setarrayitem_gc`: the dest may be an old-gen spill
                     // (`FrameLocalsArrayAllocation::OldGenGc`).
-                    dst.set_ref(i, value);
+                    dst.set_ref(i, items[i]);
                 }
             }
             remember_frame_locals_array(array);

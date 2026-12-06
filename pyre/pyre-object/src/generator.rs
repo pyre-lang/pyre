@@ -137,108 +137,84 @@ impl crate::lltype::GcType for GeneratorIterator {
     const SIZE: usize = W_GENERATOR_OBJECT_SIZE;
 }
 
-fn w_generator_or_coroutine_new(
-    frame_ptr: crate::gc_hook::GCREF,
-    pycode: PyObjectRef,
-    kind: GeneratorKind,
-) -> PyObjectRef {
-    let _roots = crate::gc_roots::push_roots();
-    let pycode_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(pycode);
-    let frame_owned = !frame_ptr.is_null() && crate::gc_hook::try_gc_owns_object(frame_ptr);
-    // A static pin: an unmanaged frame's slot holds null.
-    let frame_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(if frame_owned {
-        frame_ptr as PyObjectRef
-    } else {
-        PY_NULL
-    });
-    let (ob_type, w_class) = match kind {
-        GeneratorKind::Generator => (
-            &GENERATOR_TYPE as *const PyType,
-            get_instantiate(&GENERATOR_TYPE),
-        ),
-        GeneratorKind::Coroutine => (
-            &COROUTINE_TYPE as *const PyType,
-            get_instantiate(&COROUTINE_TYPE),
-        ),
-        GeneratorKind::AsyncGenerator => (
-            &ASYNC_GENERATOR_TYPE as *const PyType,
-            get_instantiate(&ASYNC_GENERATOR_TYPE),
-        ),
-    };
-    let pycode = crate::gc_roots::shadow_stack_get(pycode_slot);
-    let frame_ptr = if frame_owned {
-        crate::gc_roots::shadow_stack_get(frame_slot) as crate::gc_hook::GCREF
-    } else {
-        frame_ptr
-    };
-    let value = GeneratorIterator {
-        ob: PyObject { ob_type, w_class },
-        frame_ptr,
-        pycode,
-        started: false,
-        exhausted: false,
-        running: false,
-        name: PY_NULL,
-        qualname: PY_NULL,
-        cr_origin: if kind == GeneratorKind::Coroutine {
-            crate::w_none()
-        } else {
-            PY_NULL
-        },
-        warned_unawaited: false,
-        saved_exc_value: PY_NULL,
-        previous_gen_or_coroutine: PY_NULL,
-        hooks_inited: false,
-        ag_running: false,
-        w_finalizer: PY_NULL,
-        lifeline: PY_NULL,
-    };
-    // A generator must be GC-managed, not immortal `malloc_typed`: the
-    // collector never reaches an immortal object, so the registered
-    // `generator_object_custom_trace` (which walks the SUSPENDED frame's
-    // locals/cells/valuestack via `walk_suspended_generator_frame`) would
-    // never run, and a value live only across a `yield` would be reclaimed by
-    // a major collection — resuming the generator then dereferences freed
-    // memory. Same `malloc_fixedsize` bump as `w_exception_new_empty_impl`.
-    // `generator_object_custom_trace` already forwards `frame_ptr` as a
-    // GCREF when the frame is GC-owned. Fall back to immortal only when
-    // the GC is not installed.
-    let raw =
-        crate::gc_hook::try_gc_alloc_nursery_raw(W_GENERATOR_GC_TYPE_ID, W_GENERATOR_OBJECT_SIZE);
-    if !raw.is_null() {
-        unsafe {
-            std::ptr::write(raw as *mut GeneratorIterator, value);
+/// `generator.py` `GeneratorIterator` / `Coroutine` / `AsyncGenerator` and
+/// `PyFrame.initialize_as_generator` instantiate each class directly. Each
+/// constructor allocates its own class so the header is a constant
+/// (`fuse_boxing_alloc` → `NewWithVtable`).
+macro_rules! define_generator_ctor {
+    ($fn_name:ident, $TYPE:ident, $cr_origin:expr) => {
+        pub fn $fn_name(frame_ptr: crate::gc_hook::GCREF, pycode: PyObjectRef) -> PyObjectRef {
+            let _roots = crate::gc_roots::push_roots();
+            let pycode_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(pycode);
+            let frame_owned = !frame_ptr.is_null() && crate::gc_hook::try_gc_owns_object(frame_ptr);
+            // A static pin: an unmanaged frame's slot holds null.
+            let frame_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(if frame_owned {
+                frame_ptr as PyObjectRef
+            } else {
+                PY_NULL
+            });
+            let pycode = crate::gc_roots::shadow_stack_get(pycode_slot);
+            let frame_ptr = if frame_owned {
+                crate::gc_roots::shadow_stack_get(frame_slot) as crate::gc_hook::GCREF
+            } else {
+                frame_ptr
+            };
+            let value = GeneratorIterator {
+                ob: PyObject {
+                    ob_type: &$TYPE as *const PyType,
+                    w_class: get_instantiate(&$TYPE),
+                },
+                frame_ptr,
+                pycode,
+                started: false,
+                exhausted: false,
+                running: false,
+                name: PY_NULL,
+                qualname: PY_NULL,
+                cr_origin: $cr_origin,
+                warned_unawaited: false,
+                saved_exc_value: PY_NULL,
+                previous_gen_or_coroutine: PY_NULL,
+                hooks_inited: false,
+                ag_running: false,
+                w_finalizer: PY_NULL,
+                lifeline: PY_NULL,
+            };
+            // A generator must be GC-managed, not immortal `malloc_typed`: the
+            // collector never reaches an immortal object, so the registered
+            // `generator_object_custom_trace` (which walks the SUSPENDED frame's
+            // locals/cells/valuestack via `walk_suspended_generator_frame`) would
+            // never run, and a value live only across a `yield` would be reclaimed by
+            // a major collection — resuming the generator then dereferences freed
+            // memory. Same `malloc_fixedsize` bump as `w_exception_new_empty_impl`.
+            // `generator_object_custom_trace` already forwards `frame_ptr` as a
+            // GCREF when the frame is GC-owned. Fall back to immortal only when
+            // the GC is not installed.
+            let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
+                W_GENERATOR_GC_TYPE_ID,
+                W_GENERATOR_OBJECT_SIZE,
+            );
+            if !raw.is_null() {
+                unsafe {
+                    std::ptr::write(raw as *mut GeneratorIterator, value);
+                }
+                crate::gc_hook::try_gc_write_barrier(raw);
+                return raw as PyObjectRef;
+            }
+            if crate::gc_hook::gc_alloc_failed_pending() {
+                PY_NULL
+            } else {
+                crate::lltype::malloc_typed(value) as PyObjectRef
+            }
         }
-        crate::gc_hook::try_gc_write_barrier(raw);
-        return raw as PyObjectRef;
-    }
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        PY_NULL
-    } else {
-        crate::lltype::malloc_typed(value) as PyObjectRef
-    }
+    };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GeneratorKind {
-    Generator,
-    Coroutine,
-    AsyncGenerator,
-}
-
-pub fn w_generator_new(frame_ptr: crate::gc_hook::GCREF, pycode: PyObjectRef) -> PyObjectRef {
-    w_generator_or_coroutine_new(frame_ptr, pycode, GeneratorKind::Generator)
-}
-
-pub fn w_coroutine_new(frame_ptr: crate::gc_hook::GCREF, pycode: PyObjectRef) -> PyObjectRef {
-    w_generator_or_coroutine_new(frame_ptr, pycode, GeneratorKind::Coroutine)
-}
-
-pub fn w_async_generator_new(frame_ptr: crate::gc_hook::GCREF, pycode: PyObjectRef) -> PyObjectRef {
-    w_generator_or_coroutine_new(frame_ptr, pycode, GeneratorKind::AsyncGenerator)
-}
+define_generator_ctor!(w_generator_new, GENERATOR_TYPE, PY_NULL);
+define_generator_ctor!(w_coroutine_new, COROUTINE_TYPE, crate::w_none());
+define_generator_ctor!(w_async_generator_new, ASYNC_GENERATOR_TYPE, PY_NULL);
 
 pub fn w_coroutine_wrapper_new(coroutine: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();

@@ -196,46 +196,83 @@ unsafe fn fill_digit_block(block: *mut TypedItemsBlock, digits: &[Digit]) {
 pub const NULLDIGIT: Digit = 0;
 pub const ONEDIGIT: Digit = 1;
 
-// rbigint.py / 3560.  The translated module owns these objects
-// process-globally; every zero/one result aliases the corresponding immutable
-// prebuilt digit array instead of allocating another GcArray(Signed).
+// rbigint.py `NULLRBIGINT` / `ONERBIGINT` / `ONENEGATIVERBIGINT` /
+// `FIVERBIGINT` (`Bookkeeper.immutablevalue`). The translated module owns
+// these objects process-globally; every zero/one result aliases the
+// corresponding immutable prebuilt digit array instead of allocating another
+// GcArray(Signed).
 //
-// Store stable raw RBigInt addresses in OnceLock<usize>, following pyre's
-// existing process-global immortal-object convention.  The payload boxes
-// themselves never move; their `_digits` slots are visited by
-// `walk_rbigint_cache_digit_slots`, just like RPython's translated prebuilt
-// root graph.  Do not make these TLS: PyPy has one module-global owner.
-static NULLRBIGINT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static ONERBIGINT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static ONENEGATIVERBIGINT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static FIVERBIGINT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-/// The four owners above, in the order [`PREBUILT_DIGITS`] indexes them.
-fn prebuilt_slots() -> [&'static std::sync::OnceLock<usize>; 4] {
-    [&NULLRBIGINT, &ONERBIGINT, &ONENEGATIVERBIGINT, &FIVERBIGINT]
-}
+// Each static is a `OnceLock<usize>` of an immortal GC payload address. The
+// accessor body is `*STATIC.get_or_init`, so the front folds a refs-row
+// `Global` plus `get_or_init` to `ConstRefAddr`. Do not make these TLS:
+// PyPy has one module-global owner.
 
 /// Digit-array identity of each prebuilt, held together and readable without
 /// touching the objects themselves.
 ///
 /// A source line upstream spells `return NULLRBIGINT` — it hands back the
-/// module-global object, and nothing is rediscovered. pyre's `RBigInt` is a
+/// module-global object, and nothing is rediscovered. The host `RBigInt` is a
 /// by-value handle that only becomes a heap object at the boxing step, so the
 /// boxing step is where that identity has to be recovered, on every allocation,
 /// almost always answering "not a prebuilt".
 ///
-/// `prebuilt` gives each of the four its own one-element digit array, so that
-/// answer is decided by the digit pointer alone. Keeping the four pointers in
-/// one array makes the common case four plain loads out of a single cache line,
-/// instead of four `OnceLock` state words each followed by a dereference into a
-/// separately allocated payload. A candidate match still reads the object, so
-/// the test stays exactly as exact as it was.
+/// Each prebuilt accessor gives its object its own one-element digit array, so
+/// that answer is decided by the digit pointer alone. Keeping the four pointers
+/// in one array makes the common case four plain loads out of a single cache
+/// line, instead of four `OnceLock` state words each followed by a dereference
+/// into a separately allocated payload. A candidate match still reads the
+/// object, so the test stays exactly as exact as it was.
 static PREBUILT_DIGITS: [std::sync::atomic::AtomicUsize; 4] = [
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
 ];
+
+macro_rules! define_prebuilt_rbigint {
+    ($cell:ident, $accessor:ident, $index:expr, $digit:expr, $sign:expr) => {
+        static $cell: ::std::sync::OnceLock<usize> = ::std::sync::OnceLock::new();
+        /// Immortal GC payload address of this module-global prebuilt
+        /// (`rbigint.py` `NULLRBIGINT` / `ONERBIGINT` /
+        /// `ONENEGATIVERBIGINT` / `FIVERBIGINT`, `Bookkeeper.immutablevalue`).
+        #[inline]
+        pub fn $accessor() -> usize {
+            *$cell.get_or_init(|| {
+                let block = unsafe { Digits::prebuilt($digit) };
+                let value = RBigInt {
+                    _digits: block,
+                    _size: $sign,
+                };
+                let raw = gc::alloc_prebuilt_rbigint(value) as usize;
+                // Publish the digit identity only once the object it names
+                // exists; `prebuilt_payload_pointer` matches on this word
+                // and then reads the object through the owner slot.
+                PREBUILT_DIGITS[$index].store(block as usize, std::sync::atomic::Ordering::Release);
+                raw
+            })
+        }
+    };
+}
+
+define_prebuilt_rbigint!(NULLRBIGINT, nullrbigint_payload, 0, NULLDIGIT, 0);
+define_prebuilt_rbigint!(ONERBIGINT, onerbigint_payload, 1, ONEDIGIT, 1);
+define_prebuilt_rbigint!(
+    ONENEGATIVERBIGINT,
+    onenegativerbigint_payload,
+    2,
+    ONEDIGIT,
+    -1
+);
+define_prebuilt_rbigint!(FIVERBIGINT, fiverbigint_payload, 3, 5, 1);
+
+/// The four owners above, in the order [`PREBUILT_DIGITS`] indexes them.
+///
+/// Native boxing identity recovery (`prebuilt_payload_pointer`) and the
+/// collector root walk read this table. Traced graphs name each prebuilt
+/// through its accessor instead.
+fn prebuilt_slots() -> [&'static std::sync::OnceLock<usize>; 4] {
+    [&NULLRBIGINT, &ONERBIGINT, &ONENEGATIVERBIGINT, &FIVERBIGINT]
+}
 
 fn _check_digits(digits: &[Digit]) {
     for &digit in digits {
@@ -600,35 +637,23 @@ impl RBigInt {
         self.clone()
     }
 
+    /// Host spelling of an RPython `return NULLRBIGINT` assignment.
+    ///
+    /// Source translation aliases the immortal payload address; the host
+    /// needs a shallow owned handle.
     #[inline]
-    fn prebuilt(index: usize, digit: Digit, sign: i64) -> Self {
-        let raw = *prebuilt_slots()[index].get_or_init(|| {
-            let block = unsafe { Digits::prebuilt(digit) };
-            let value = Self {
-                _digits: block,
-                _size: sign,
-            };
-            let raw = Box::into_raw(Box::new(value)) as usize;
-            // Publish the digit identity only once the object it names exists;
-            // `prebuilt_payload_pointer` matches on this word and then reads
-            // the object through the owner slot.
-            PREBUILT_DIGITS[index].store(block as usize, std::sync::atomic::Ordering::Release);
-            raw
-        }) as *const Self;
-        // RPython assignment returns the process-global rbigint itself. The
-        // host needs a shallow owned handle; source translation aliases the
-        // exact immortal payload address instead of allocating a clone.
-        unsafe { (&*raw).translated_alias() }
+    fn from_prebuilt_payload(addr: usize) -> Self {
+        unsafe { (&*(addr as *const Self)).translated_alias() }
     }
 
     #[inline]
     fn negative_one() -> Self {
-        Self::prebuilt(2, ONEDIGIT, -1)
+        Self::from_prebuilt_payload(onenegativerbigint_payload())
     }
 
     #[inline]
     fn five() -> Self {
-        Self::prebuilt(3, 5, 1)
+        Self::from_prebuilt_payload(fiverbigint_payload())
     }
 
     /// rbigint.py `__init__(digits=NULLDIGITS, sign=0, size=0)`.
@@ -786,12 +811,12 @@ impl RBigInt {
 
     #[inline]
     pub fn zero() -> Self {
-        Self::prebuilt(0, NULLDIGIT, 0)
+        Self::from_prebuilt_payload(nullrbigint_payload())
     }
 
     #[inline]
     pub fn one() -> Self {
-        Self::prebuilt(1, ONEDIGIT, 1)
+        Self::from_prebuilt_payload(onerbigint_payload())
     }
 
     #[inline]
@@ -5580,7 +5605,9 @@ pub const BASE_MAX: [Digit; 37] = [
     3379220508056640625,
     4738381338321616896,
 ];
-pub const DEC_MAX: Digit = digits_max_for_base(10);
+/// rbigint.py `DEC_MAX = digits_max_for_base(10)`, evaluated: the annotator sees the
+/// prebuilt int, not the call.
+pub const DEC_MAX: Digit = 1_000_000_000_000_000_000;
 
 /// rbigint.py `_decimalstr_to_bigint`.
 fn _decimalstr_to_bigint(s: &str, start: i64, lim: i64) -> RBigInt {
@@ -6044,6 +6071,7 @@ mod tests {
     #[test]
     fn base_max_is_digits_max_for_base_table() {
         assert_eq!(BASE_MAX, make_base_max());
+        assert_eq!(DEC_MAX, digits_max_for_base(10));
         assert_eq!(DEC_MAX, BASE_MAX[10]); // rbigint.py `assert DEC_MAX == BASE_MAX[10]`
     }
 
@@ -6093,6 +6121,20 @@ mod tests {
         let five_a = RBigInt::five();
         let five_b = RBigInt::five();
         assert_eq!(five_a._digits, five_b._digits);
+
+        for addr in [
+            nullrbigint_payload(),
+            onerbigint_payload(),
+            onenegativerbigint_payload(),
+            fiverbigint_payload(),
+        ] {
+            assert!(majit_gc::header::is_immortal_header_payload(addr));
+            unsafe {
+                let hdr = majit_gc::header::header_of(addr);
+                assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
+                assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS));
+            }
+        }
 
         let magnitude = RBigInt::one().lshift(200).unwrap().int_add(17);
         let negative = magnitude.neg();

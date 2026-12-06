@@ -5067,12 +5067,13 @@ unsafe fn listview_bytes_of(
             return None;
         }
         let storage = unsafe { crate::dictmultiobject::w_dict_bytes_storage(obj) };
-        return Some(
-            storage
-                .keys()
-                .map(|key| key.0 as *const crate::bytesobject::BytesBlock)
-                .collect(),
-        );
+        // rordereddict.py `ll_dict_keys` / dictmultiobject.py
+        // `BytesDictStrategy.listview_bytes` build the key list by appending.
+        let mut keys = Vec::with_capacity(storage.len());
+        for key in storage.keys() {
+            keys.push(key.0 as *const crate::bytesobject::BytesBlock);
+        }
+        return Some(keys);
     }
     None
 }

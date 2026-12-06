@@ -5369,7 +5369,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 if !crate::importing::host::os::isatty(fd) {
                     return Ok(pyre_object::w_none());
                 }
-                if crate::importing::utf8_mode_flag() != 0 {
+                if crate::module::sys::get_flag("utf8_mode")? != 0 {
                     return Ok(pyre_object::w_str_new_managed("utf-8"));
                 }
                 #[cfg(all(

@@ -30517,7 +30517,24 @@ pub(crate) fn descr_decode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
 /// development mode the whole check is skipped; the two exempt lists are the
 /// names whose lookup it declines to pay for, and it matches them unnormalized.
 fn unicode_check_encoding_errors(encoding: &str, errors: &str) -> Result<(), crate::PyError> {
-    if !crate::importing::dev_mode_flag() {
+    // unicodeobject.py decode_object: flag read only off the fast path.
+    if matches!(
+        encoding,
+        "utf-8"
+            | "utf8"
+            | "ascii"
+            | "latin-1"
+            | "latin1"
+            | "iso-8859-1"
+            | "8859"
+            | "raw-unicode-escape"
+    ) && matches!(
+        errors,
+        "strict" | "ignore" | "replace" | "surrogateescape" | "surrogatepass"
+    ) {
+        return Ok(());
+    }
+    if crate::module::sys::get_flag("dev_mode")? == 0 {
         return Ok(());
     }
     if !matches!(encoding, "utf-8" | "utf8" | "ascii") {
@@ -30574,7 +30591,8 @@ pub fn decode_bytes_to_wtf8(
                 result?
             } else {
                 let w_data = pyre_object::bytesobject::w_bytes_from_bytes(data);
-                let w_text = crate::module::_codecs::decode_text_codec(w_data, encoding, err_mode)?;
+                let w_text =
+                    crate::module::_codecs::decode_text_codec(w_data, encoding, Some(err_mode))?;
                 unsafe { pyre_object::w_str_get_wtf8(w_text) }.to_wtf8_buf()
             }
         }

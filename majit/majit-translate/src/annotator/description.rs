@@ -1734,16 +1734,21 @@ pub(crate) fn copy_or_mint_unique_graph(
 }
 
 /// `flowspace/model.py` `checkgraph` defines vars from inputargs then
-/// op results, then uses link.args. A bodyless external
-/// (`register_external` / `SomeExternalFunction.call`) startblock
-/// link arg is the declared-result Variable, not an inputarg.
-/// `cachedgraph` with a non-None key copies or mints that stub
-/// (`description.py` `FunctionDesc.cachedgraph`). Define each
-/// undefined link arg as a `same_as` result so checkgraph accepts
-/// the copy. Empty-args `same_as` is unknown to
-/// `OpKind::from_opname`; `annrpython.py` `flowin` skips and keeps
-/// the pre-annotation. `s_ImpossibleValue` fills a `copyvar`-dropped
-/// annotation so `unionof(s_ImpossibleValue, X) is X`.
+/// op results, then for each exit link `definevar`s
+/// `link.last_exception` / `link.last_exc_value`
+/// (`definevar(v, only_in_link=link)`) before using `link.args`. A
+/// bodyless external (`register_external` /
+/// `SomeExternalFunction.call`) startblock link arg is the
+/// declared-result Variable, not an inputarg. `cachedgraph` with a
+/// non-None key copies or mints that stub (`description.py`
+/// `FunctionDesc.cachedgraph`). Define each undefined link arg as a
+/// `same_as` result so checkgraph accepts the copy. On a `canraise`
+/// startblock the `same_as` is inserted before the last operation so
+/// `Block.raising_op` stays `operations[-1]`. Empty-args `same_as` is
+/// unknown to `OpKind::from_opname`; `annrpython.py` `flowin` skips
+/// and keeps the pre-annotation. `s_ImpossibleValue` fills a
+/// `copyvar`-dropped annotation so `unionof(s_ImpossibleValue, X)
+/// is X`.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity; interior mutation is excluded"
@@ -1768,7 +1773,11 @@ fn define_undefined_startblock_link_args(graph: &PyGraph) {
             }
         }
         for link in &b.exits {
-            for arg in &link.borrow().args {
+            let link = link.borrow();
+            for v in link.getextravars() {
+                defined.insert(v);
+            }
+            for arg in &link.args {
                 let Some(Hlvalue::Variable(v)) = arg else {
                     continue;
                 };
@@ -1782,15 +1791,20 @@ fn define_undefined_startblock_link_args(graph: &PyGraph) {
         return;
     }
     let mut b = start.borrow_mut();
+    let mut insert_at = if b.canraise() {
+        b.operations.len().saturating_sub(1)
+    } else {
+        b.operations.len()
+    };
     for v in to_define {
         if v.annotation.borrow().is_none() {
             *v.annotation.borrow_mut() = Some(Rc::new(SomeValue::Impossible));
         }
-        b.operations.push(SpaceOperation::new(
-            "same_as",
-            Vec::new(),
-            Hlvalue::Variable(v),
-        ));
+        b.operations.insert(
+            insert_at,
+            SpaceOperation::new("same_as", Vec::new(), Hlvalue::Variable(v)),
+        );
+        insert_at += 1;
     }
 }
 
@@ -3498,6 +3512,7 @@ mod tests {
     };
     use crate::annotator::signature::TypeMarker;
     use crate::flowspace::argument::CallShape;
+    use crate::flowspace::model::Hlvalue;
     use rustpython_compiler::{Mode, compile as rp_compile};
     use rustpython_compiler_core::bytecode::ConstantData;
 
@@ -4164,6 +4179,99 @@ mod tests {
             ops >= 1,
             "later key must keep the lifted body's operations, got {ops}"
         );
+    }
+
+    fn canraise_startblock_pygraph(normal_arg: Option<Hlvalue>) -> Rc<PyGraph> {
+        use crate::flowspace::model::{
+            Block, BlockRefExt, FunctionGraph, GraphFunc, Link, SpaceOperation, Variable,
+            c_last_exception,
+        };
+
+        let startblock = Block::shared(vec![]);
+        let func = GraphFunc::new(
+            "canraise",
+            Constant::new(ConstValue::Dict(Default::default())),
+        );
+        let mut graph_inner = FunctionGraph::new("canraise", startblock.clone());
+        graph_inner.func = Some(func.clone());
+        let op_result = Hlvalue::Variable(Variable::named("res"));
+        startblock.borrow_mut().operations.push(SpaceOperation::new(
+            "call",
+            vec![],
+            op_result.clone(),
+        ));
+        startblock.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
+        let normal = Rc::new(RefCell::new(Link::new(
+            vec![normal_arg.unwrap_or(op_result)],
+            Some(graph_inner.returnblock.clone()),
+            None,
+        )));
+        let last_exception = Hlvalue::Variable(Variable::named("last_exception"));
+        let last_exc_value = Hlvalue::Variable(Variable::named("last_exc_value"));
+        let exceptional = Rc::new(RefCell::new(Link::new(
+            vec![last_exception.clone(), last_exc_value.clone()],
+            Some(graph_inner.exceptblock.clone()),
+            Some(Hlvalue::Constant(Constant::new(ConstValue::builtin(
+                "Exception",
+            )))),
+        )));
+        exceptional
+            .borrow_mut()
+            .extravars(Some(last_exception), Some(last_exc_value));
+        startblock.closeblock(vec![normal, exceptional]);
+        Rc::new(PyGraph {
+            graph: Rc::new(RefCell::new(graph_inner)),
+            func,
+            signature: RefCell::new(int_sig(&[])),
+            defaults: RefCell::new(Some(Vec::new())),
+            access_directly: std::cell::Cell::new(false),
+        })
+    }
+
+    /// `checkgraph` `definevar`s `link.last_exception` /
+    /// `link.last_exc_value` before using `link.args`. Those extravars
+    /// must not become `same_as` results on a canraise startblock, or
+    /// `raising_op` would be `same_as`.
+    #[test]
+    fn define_undefined_startblock_link_args_does_not_same_as_exception_extravars() {
+        let graph = canraise_startblock_pygraph(None);
+        define_undefined_startblock_link_args(&graph);
+        let start = graph.graph.borrow().startblock.clone();
+        let b = start.borrow();
+        let opnames: Vec<&str> = b.operations.iter().map(|op| op.opname.as_str()).collect();
+        assert!(
+            opnames.iter().all(|name| *name != "same_as"),
+            "exception-link extravars must not become same_as, got {opnames:?}"
+        );
+        assert_eq!(
+            b.operations.last().map(|op| op.opname.as_str()),
+            Some("call")
+        );
+        assert!(b.canraise());
+        assert_eq!(b.raising_op().map(|op| op.opname.as_str()), Some("call"));
+    }
+
+    /// A genuinely undefined normal-link arg on a canraise startblock
+    /// still needs a `same_as`, inserted before the raising operation
+    /// so `Block.raising_op` stays `operations[-1]`.
+    #[test]
+    fn define_undefined_startblock_link_args_inserts_same_as_before_raising_op() {
+        use crate::flowspace::model::{Hlvalue, Variable};
+
+        let undefined = Variable::named("undefined");
+        let graph = canraise_startblock_pygraph(Some(Hlvalue::Variable(undefined.clone())));
+        define_undefined_startblock_link_args(&graph);
+        let start = graph.graph.borrow().startblock.clone();
+        let b = start.borrow();
+        assert_eq!(b.operations.len(), 2);
+        assert_eq!(b.operations[0].opname, "same_as");
+        assert_eq!(b.operations[1].opname, "call");
+        match &b.operations[0].result {
+            Hlvalue::Variable(v) => assert_eq!(v, &undefined),
+            other => panic!("same_as result must be the undefined link arg, got {other:?}"),
+        }
+        assert!(b.canraise());
+        assert_eq!(b.raising_op().map(|op| op.opname.as_str()), Some("call"));
     }
 
     /// The per-key stub's return annotation is the External slot's

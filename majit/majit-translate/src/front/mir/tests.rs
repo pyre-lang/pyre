@@ -25244,6 +25244,14 @@ pub(in crate::front::mir) fn u64_ty() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}})
 }
 
+pub(in crate::front::mir) fn u128_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U128"}}})
+}
+
+pub(in crate::front::mir) fn i128_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I128"}}})
+}
+
 pub(in crate::front::mir) fn i32_ty() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Signed": "I32"}}})
 }
@@ -26517,6 +26525,83 @@ fn scalar_same_width_signedness_cast_emits_convert_from_to_ops() {
             && !graph_has_unary_op(&i32_as_i64, "cast_uint_to_int"),
         "i32 as i64 keeps the widening alias; graph={}",
         i32_as_i64.dump()
+    );
+}
+
+fn rffi_cast_restype(
+    graph: &crate::model::FunctionGraph,
+) -> Option<(
+    &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    &ValueType,
+)> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                result_ty,
+            } if segments.as_slice() == ["rpython", "rtyper", "lltypesystem", "rffi", "cast"] => {
+                match args.first() {
+                    Some(LinkArg::Const(c)) => match &c.value {
+                        crate::flowspace::model::ConstValue::LowLevelType(ty) => {
+                            Some((ty.as_ref(), result_ty))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+}
+
+/// `i64 as u128` / `u64 as i128` are `rbigint.py` `_unsigned_widen_digit` /
+/// `_widen_digit`: `rffi.cast(ULONG_TYPE / LONG_TYPE, x)`.
+#[test]
+fn scalar_widen_into_128_emits_rffi_cast() {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let i64_as_u128 = crate::test_support::lower_function(
+        &scalar_int_cast_fixture("i64_as_u128", i64_ty(), u128_ty()),
+        "i64_as_u128",
+    )
+    .expect("lower i64 as u128");
+    let (restype, result_ty) = rffi_cast_restype(&i64_as_u128)
+        .unwrap_or_else(|| panic!("i64 as u128 emits rffi.cast; graph={}", i64_as_u128.dump()));
+    assert_eq!(
+        *result_ty,
+        ValueType::UInt128,
+        "i64 as u128 result is UInt128; graph={}",
+        i64_as_u128.dump()
+    );
+    assert_eq!(
+        *restype,
+        LowLevelType::UnsignedLongLongLong,
+        "i64 as u128 is rffi.cast(UnsignedLongLongLong); graph={}",
+        i64_as_u128.dump()
+    );
+
+    let u64_as_i128 = crate::test_support::lower_function(
+        &scalar_int_cast_fixture("u64_as_i128", u64_ty(), i128_ty()),
+        "u64_as_i128",
+    )
+    .expect("lower u64 as i128");
+    let (restype, result_ty) = rffi_cast_restype(&u64_as_i128)
+        .unwrap_or_else(|| panic!("u64 as i128 emits rffi.cast; graph={}", u64_as_i128.dump()));
+    assert_eq!(
+        *result_ty,
+        ValueType::Int128,
+        "u64 as i128 result is Int128; graph={}",
+        u64_as_i128.dump()
+    );
+    assert_eq!(
+        *restype,
+        LowLevelType::SignedLongLongLong,
+        "u64 as i128 is rffi.cast(SignedLongLongLong); graph={}",
+        u64_as_i128.dump()
     );
 }
 
@@ -37799,6 +37884,78 @@ fn rbigint_digits_still_folds_capacity_length_view() {
         "rbigint digits (capacity-length view) must still fold to the \
              items-block header, leaving no residual from_raw_parts"
     );
+}
+
+/// `with_size` stores the allocated items-block into `_digits` through
+/// `cast_instance` onto the published list row (`[i64]`), so setattr
+/// sees SomeList rather than SomePtr(GcArray). Loads the majit-rlib
+/// LLBC, ignored.
+#[test]
+#[ignore]
+fn rbigint_digits_store_casts_block_to_list_row() {
+    use crate::model::{LinkArg, OpKind};
+    let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "rbigint::<Impl>::with_size")
+        .or_else(|_| crate::test_support::lower_function(llbc, "with_size"))
+        .expect("lower with_size");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .collect();
+    let producer = |var: &crate::flowspace::model::Variable| {
+        ops.iter()
+            .copied()
+            .find(|op| op.result.as_ref() == Some(var))
+    };
+    let unwrap_same_as = |mut var: crate::flowspace::model::Variable| {
+        for _ in 0..16 {
+            let Some(op) = producer(&var) else {
+                break;
+            };
+            match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" || name == "cast_pointer" => {
+                    var = operand.clone();
+                }
+                _ => break,
+            }
+        }
+        var
+    };
+    let mut stores = Vec::new();
+    for op in &ops {
+        match &op.kind {
+            OpKind::FieldWrite { field, value, .. } if field.name == "_digits" => {
+                stores.push(value.clone());
+            }
+            OpKind::InteriorFieldWrite { field, value, .. } if field.name == "_digits" => {
+                stores.push(value.clone());
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !stores.is_empty(),
+        "with_size must store _digits; graph={graph:#?}"
+    );
+    for stored in &stores {
+        let LinkArg::Value(var) = stored else {
+            panic!("_digits store is not a Variable: {stored:?}; graph={graph:#?}");
+        };
+        let var = unwrap_same_as(var.clone());
+        let Some(op) = producer(&var) else {
+            panic!("_digits store {var:?} has no producer; graph={graph:#?}");
+        };
+        assert_eq!(
+            crate::model::cast_instance_root(&op.kind),
+            Some("[i64]"),
+            "_digits store must be cast_instance onto the list row; producer={:?}; graph={graph:#?}",
+            op.kind
+        );
+    }
 }
 
 /// `rbuilder.py ll_grow_by` spells its growth as three `ovfcheck`s under
