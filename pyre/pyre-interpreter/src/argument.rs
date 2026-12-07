@@ -2500,12 +2500,16 @@ fn collect_keyword_args_vec(
     w_kwds: PyObjectRef,
     kwds_mapping: &[isize],
 ) -> CollectKeywordArgsOutcome {
+    // Publish the dictionary and both lists before one `normalize_roots`
+    // (`ShadowStackFrameworkGCTransformer.push_roots` writes the whole
+    // livevar set before the safepoint).
+    let nkw = keyword_names_w.len();
     let _roots = pyre_object::gc_roots::push_roots();
-    let kwds_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_kwds);
-    let names_base = pyre_object::gc_roots::pin_roots(keyword_names_w);
-    let values_base = pyre_object::gc_roots::pin_roots(keywords_w);
-    for i in 0..keyword_names_w.len() {
+    let kwds_slot = pyre_object::gc_roots::publish_roots(&[w_kwds]);
+    let names_base = pyre_object::gc_roots::publish_roots(keyword_names_w);
+    let values_base = pyre_object::gc_roots::publish_roots(keywords_w);
+    pyre_object::gc_roots::normalize_roots(kwds_slot, 1 + nkw + keywords_w.len());
+    for i in 0..nkw {
         if kwds_mapping.contains(&(i as isize)) {
             continue;
         }

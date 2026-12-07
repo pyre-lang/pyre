@@ -1609,10 +1609,12 @@ pub unsafe fn builtin_code_call(
     // for the body.
     let n = args.len();
     let roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = roots.base();
-    let _ = roots.pin_root(obj);
+    // `ShadowStackFrameworkGCTransformer.push_roots` writes the whole
+    // livevar set before the safepoint: publish `obj` and `args` as one
+    // run, then normalize once.
+    let obj_slot = roots.publish(&[obj]);
     let args_base = roots.publish(args);
-    roots.normalize(args_base, n);
+    roots.normalize(obj_slot, 1 + n);
     let mut live_args = Vec::with_capacity(n);
     for i in 0..n {
         live_args.push(roots.get(args_base + i));
