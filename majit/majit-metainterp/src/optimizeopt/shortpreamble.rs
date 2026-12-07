@@ -692,7 +692,7 @@ impl ShortBoxes {
         self.add_potential_op(
             self.lookup_label_arg(&res),
             res,
-            (**op).clone(),
+            OpRc::clone(op),
             PreambleOpKind::Pure,
         );
     }
@@ -703,7 +703,7 @@ impl ShortBoxes {
     /// a constant, route to `const_short_boxes` (RPython:
     /// `if isinstance(op, Const): self.const_short_boxes.append(HeapOp(op, getfield_op))`).
     /// Otherwise it joins `potential_ops` as a heap candidate.
-    pub fn add_heap_op(&mut self, res: majit_ir::operand::Operand, op: Op) {
+    pub fn add_heap_op(&mut self, res: majit_ir::operand::Operand, op: OpRc) {
         let result = op.pos().get();
         if res.is_constant() || self.known_constants.contains(&result) {
             // shortpreamble.py: const_short_boxes.append(HeapOp(...))
@@ -711,7 +711,7 @@ impl ShortBoxes {
             self.const_short_boxes.push(PreambleOp {
                 source_op: None,
                 res,
-                op: OpRc::new(op),
+                op,
                 kind: PreambleOpKind::Heap,
                 label_arg_idx,
                 invented_name: false,
@@ -729,7 +729,7 @@ impl ShortBoxes {
         self.add_potential_op(
             self.lookup_label_arg(&res),
             res,
-            (**op).clone(),
+            OpRc::clone(op),
             PreambleOpKind::LoopInvariant,
         );
     }
@@ -1096,7 +1096,7 @@ impl ShortBoxes {
         &mut self,
         label_arg_idx: Option<usize>,
         res: majit_ir::operand::Operand,
-        op: Op,
+        op: OpRc,
         kind: PreambleOpKind,
     ) {
         let result = op.pos().get();
@@ -1106,7 +1106,7 @@ impl ShortBoxes {
         let pop = PreambleOp {
             source_op: None,
             res: key.clone(),
-            op: OpRc::new(op),
+            op,
             kind,
             label_arg_idx,
             invented_name: false,
@@ -4057,7 +4057,7 @@ mod tests {
         heap.pos().set(OpRef::int_op(21));
         let heap_rc = OpRc::new(heap.clone());
         let heap_res = Operand::from_bound_op(&heap_rc);
-        sb.add_heap_op(heap_res, heap);
+        sb.add_heap_op(heap_res, heap_rc);
         let produced = sb.produced_ops(&mut __ctx);
         // 3 ShortInputArgs (one per label arg) + the pure and heap ops.
         let non_input: Vec<_> = produced
@@ -4139,14 +4139,14 @@ mod tests {
             majit_ir::make_field_descr(0, 8, majit_ir::Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(OpRef::int_op(10));
-        sb.add_potential_op(None, res10.clone(), heap, PreambleOpKind::Heap);
+        sb.add_potential_op(None, res10.clone(), OpRc::new(heap), PreambleOpKind::Heap);
 
         let pure = Op::new(OpCode::IntAdd, &[b30.clone(), b31.clone()]);
         pure.pos().set(OpRef::int_op(10));
         // Second add wraps the first value in CompoundOp (shortpreamble.py
         // add_potential_op). produced_ops must flatten both after the
         // wrap moves `prev` instead of cloning it.
-        sb.add_potential_op(None, res10.clone(), pure, PreambleOpKind::Pure);
+        sb.add_potential_op(None, res10.clone(), OpRc::new(pure), PreambleOpKind::Pure);
 
         let produced = sb.produced_ops(&mut __ctx);
         // 2 ShortInputArgs (30, 31) + the compound@10 (Pure chosen + Heap alias).
@@ -4218,7 +4218,7 @@ mod tests {
             majit_ir::make_field_descr(0, 8, majit_ir::Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(OpRef::int_op(10));
-        sb.add_potential_op(None, res10.clone(), heap, PreambleOpKind::Heap);
+        sb.add_potential_op(None, res10.clone(), OpRc::new(heap), PreambleOpKind::Heap);
         let count_before = sb
             .potential_ops
             .values()
@@ -4227,7 +4227,7 @@ mod tests {
 
         let pure = Op::new(OpCode::IntAdd, &[rop(Type::Int, 30), rop(Type::Int, 30)]);
         pure.pos().set(OpRef::int_op(10));
-        sb.add_potential_op(None, res10, pure, PreambleOpKind::Pure);
+        sb.add_potential_op(None, res10, OpRc::new(pure), PreambleOpKind::Pure);
         let count_after = sb
             .potential_ops
             .values()
@@ -4258,15 +4258,20 @@ mod tests {
             majit_ir::make_field_descr(0, 8, majit_ir::Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(OpRef::int_op(20));
-        sb.add_potential_op(None, res20.clone(), heap, PreambleOpKind::Heap);
+        sb.add_potential_op(None, res20.clone(), OpRc::new(heap), PreambleOpKind::Heap);
 
         let loopinv = Op::new(OpCode::CallI, &[b30.clone()]);
         loopinv.pos().set(OpRef::int_op(20));
-        sb.add_potential_op(None, res20.clone(), loopinv, PreambleOpKind::LoopInvariant);
+        sb.add_potential_op(
+            None,
+            res20.clone(),
+            OpRc::new(loopinv),
+            PreambleOpKind::LoopInvariant,
+        );
 
         let pure = Op::new(OpCode::IntAdd, &[b30.clone(), b31.clone()]);
         pure.pos().set(OpRef::int_op(20));
-        sb.add_potential_op(None, res20.clone(), pure, PreambleOpKind::Pure);
+        sb.add_potential_op(None, res20.clone(), OpRc::new(pure), PreambleOpKind::Pure);
 
         let produced = sb.produced_ops(&mut __ctx);
         // 2 ShortInputArgs (30, 31) + the compound@20 (Pure chosen + 2 aliases).
@@ -4314,7 +4319,7 @@ mod tests {
             majit_ir::make_field_descr(0, 8, majit_ir::Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(OpRef::int_op(10));
-        sb.add_heap_op(b10.clone(), heap);
+        sb.add_heap_op(b10.clone(), OpRc::new(heap));
 
         let produced = sb.produced_ops(&mut ctx);
 
@@ -4358,7 +4363,7 @@ mod tests {
         );
         heap.pos().set(constant);
         let const_box = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
-        sb.add_heap_op(const_box.clone(), heap);
+        sb.add_heap_op(const_box.clone(), OpRc::new(heap));
 
         let produced = sb.produced_ops(&mut ctx);
         let produced_const = sb.produced_const_ops(&mut ctx);
@@ -4396,7 +4401,7 @@ mod tests {
         let heap = Op::new(OpCode::GetfieldGcI, &[struct_arg.clone()]);
         heap.pos().set(constant);
         let const_box = Operand::const_from_value_in(Value::Int(7), &ctx.arena);
-        sb.add_heap_op(const_box, heap);
+        sb.add_heap_op(const_box, OpRc::new(heap));
 
         let produced = sb.produced_ops(&mut ctx);
         let produced_const = sb.produced_const_ops(&mut ctx);
@@ -4575,7 +4580,7 @@ mod tests {
 
         let ovf = Op::new(OpCode::IntAddOvf, &[b30.clone(), b31.clone()]);
         ovf.pos().set(OpRef::int_op(10));
-        sb.add_potential_op(None, res10.clone(), ovf, PreambleOpKind::Pure);
+        sb.add_potential_op(None, res10.clone(), OpRc::new(ovf), PreambleOpKind::Pure);
 
         let produced = sb.produced_ops(&mut __ctx);
         let short_inputargs = sb.create_short_inputargs(&[b30.clone(), b31.clone()]);
@@ -4631,11 +4636,11 @@ mod tests {
             majit_ir::make_field_descr(0, 8, majit_ir::Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(OpRef::int_op(20));
-        sb.add_potential_op(None, res20.clone(), heap, PreambleOpKind::Heap);
+        sb.add_potential_op(None, res20.clone(), OpRc::new(heap), PreambleOpKind::Heap);
 
         let pure = Op::new(OpCode::IntAdd, &[b30.clone(), b31.clone()]);
         pure.pos().set(OpRef::int_op(20));
-        sb.add_potential_op(None, res20.clone(), pure, PreambleOpKind::Pure);
+        sb.add_potential_op(None, res20.clone(), OpRc::new(pure), PreambleOpKind::Pure);
 
         let produced = sb.produced_ops(&mut __ctx);
         let (alias_result, alias_res) = produced
@@ -4874,8 +4879,8 @@ mod tests {
 
         let mut sb = ShortBoxes::with_label_args(&[i0.clone()]);
         sb.add_short_input_arg(&mut ctx, i0.clone());
-        sb.add_potential_op(None, call_res, call, PreambleOpKind::Pure);
-        sb.add_potential_op(None, getfield_res, getfield, PreambleOpKind::Heap);
+        sb.add_potential_op(None, call_res, call_rc, PreambleOpKind::Pure);
+        sb.add_potential_op(None, getfield_res, getfield_rc, PreambleOpKind::Heap);
         let produced = sb.produced_ops(&mut ctx);
         let call_prod = produced
             .iter()

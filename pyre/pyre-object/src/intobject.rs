@@ -12,6 +12,7 @@ use crate::pyobject::*;
 /// Layout: `[ob_header: PyObject { ob_type, w_class } | intval: i64]`
 /// The JIT reads `intval` via `GetfieldGcI` at `INT_INTVAL_OFFSET`.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("intval")]
 pub struct W_IntObject {
     pub ob_header: PyObject,
     pub intval: i64,

@@ -7,6 +7,7 @@ use crate::pyobject::*;
 /// Layout: `[ob_header: PyObject { ob_type, w_class } | floatval: f64]`
 /// The JIT reads `floatval` via `GetfieldGcF` at `FLOAT_FLOATVAL_OFFSET`.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("floatval")]
 pub struct W_FloatObject {
     pub ob_header: PyObject,
     pub floatval: f64,

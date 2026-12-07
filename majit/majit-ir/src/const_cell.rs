@@ -208,6 +208,17 @@ impl ConstRc {
         w & !CONST_ARENA_SLOT
     }
 
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    pub(crate) fn is_arena_slot(this: &Self) -> bool {
+        // SAFETY: the handle keeps the inner alive.
+        let w = unsafe { this.ptr.as_ref().strong.get() };
+        #[cfg(debug_assertions)]
+        if w == RELEASED_STRONG {
+            return false;
+        }
+        w & CONST_ARENA_SLOT != 0
+    }
+
     pub(crate) fn stored(&self) -> WideStored {
         #[cfg(debug_assertions)]
         Self::debug_assert_live(Self::as_ptr(self));

@@ -1792,6 +1792,7 @@ impl Trace {
         let index = self.max_num_inputargs;
         debug_assert!(self.inputargs.last().is_none_or(|prev| prev.index < index));
         let ia = InputArg::from_type_rc(tp, index);
+        self.arena.adopt_inputarg(&ia);
         self.inputargs.push(ia);
         if let Some(v) = value {
             self.set_concrete_at(index, v);
@@ -2004,6 +2005,7 @@ impl Trace {
                 if self.inputargs[i].get_value().is_none() {
                     let ia = InputArg::from_type_rc(kind, num);
                     ia.set_value(value);
+                    self.arena.adopt_inputarg(&ia);
                     self.inputargs[i] = ia;
                 } else {
                     debug_assert_eq!(self.inputargs[i].get_value(), Some(value));
@@ -2012,6 +2014,7 @@ impl Trace {
             Err(i) => {
                 let ia = InputArg::from_type_rc(kind, num);
                 ia.set_value(value);
+                self.arena.adopt_inputarg(&ia);
                 self.inputargs.insert(i, ia);
             }
         }

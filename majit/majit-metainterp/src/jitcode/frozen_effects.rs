@@ -6,7 +6,7 @@
 //! before any call or field is consumed. The recipes are setup input, not a
 //! runtime side table; only the descriptors themselves retain the stamps.
 
-use majit_ir::descr::{DescrRef, FieldDescr, LLType, gc_cache};
+use majit_ir::descr::{DescrRef, FieldDescr, FieldlessShell, LLType, gc_cache};
 use majit_ir::effectinfo::{DescrMintEntry, DescrMintSpec, DescrSetMember};
 
 pub(super) fn publish_mints(entries: &[DescrMintEntry]) {
@@ -91,7 +91,16 @@ fn mint_field(
         );
         return Some(existing.clone());
     }
-    gc.get_size_descr(key.clone(), *struct_size, 0, false);
+    // descr.py get_size_descr assigns all_fielddescrs in the same call.
+    // Reached only for a STRUCT no opcode names: the frozen effect recipe
+    // carries no STRUCT layout, so this mint stays a fieldless shell.
+    gc.get_size_descr_fieldless(
+        key.clone(),
+        *struct_size,
+        0,
+        false,
+        FieldlessShell::EffectOnlyStruct,
+    );
     Some(gc.get_field_descr(
         key,
         name,

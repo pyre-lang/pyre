@@ -917,10 +917,10 @@ where
             res.pos().set(src.pos().get());
         }
         let res = OpRc::new_in(&self.arena, res);
-        if !is_void_result {
-            // opencoder.py caches (and so keeps) only value ops.
-            self.arena.adopt_op(&res);
-        }
+        // opencoder.py caches only value ops; the compile arena still
+        // holds void ops named by the residual / exported op list
+        // (`unroll.py export_state` `partial_trace.operations`).
+        self.arena.adopt_op(&res);
         // opencoder.py `self._cache[self._index] = res` — cache
         // the fresh op OBJECT itself so later references resolve to the
         // same identity.
@@ -1392,10 +1392,12 @@ impl<'a> Iterator for ByteTraceIter<'a> {
         // fresh op IS the cached box object, so a later TAGBOX arg binds
         // to this exact `Rc` (`from_bound_op` → `Operand::Op`).
         let op: majit_ir::OpRc = OpRc::new_in(&self.arena, op);
+        // opencoder.py caches only value ops; the compile arena still
+        // holds void ops named by the residual / exported op list
+        // (`unroll.py export_state` `partial_trace.operations`).
+        self.arena.adopt_op(&op);
         // opencoder.py combine_uint — cache non-void result at `_index`, bump.
         if ty != Type::Void {
-            // opencoder.py caches (and so keeps) only value ops.
-            self.arena.adopt_op(&op);
             let slot = self._index as usize;
             if slot >= self._cache.len() {
                 self._cache.resize(slot + 1, None);
@@ -4062,13 +4064,8 @@ mod tests {
         while let Some(op) = iter.next() {
             yielded.push(op);
         }
-        let value_ops: Vec<_> = yielded
-            .iter()
-            .filter(|op| op.opcode.result_type() != Type::Void)
-            .cloned()
-            .collect();
-        assert_eq!(arena.op_count(), value_ops.len());
-        for op in &value_ops {
+        assert_eq!(arena.op_count(), yielded.len());
+        for op in &yielded {
             assert!(arena.holds_op(op));
         }
         for ia in &iter.inputargs {

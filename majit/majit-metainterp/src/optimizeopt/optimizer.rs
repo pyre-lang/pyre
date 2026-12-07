@@ -2987,6 +2987,21 @@ impl Optimizer {
             self.trace_inputargs =
                 crate::history::test_support::trace_inputargs_from_ops(ops, &types);
         }
+        #[cfg(test)]
+        {
+            // Fixture boxes enter this compile here (`history.py`
+            // `TreeLoop.inputargs`). Host-minted `rooted_inputarg_operand`
+            // / `OpRc::new` helpers have no arena at the mint site.
+            for op in ops {
+                self.arena.adopt_op(op);
+            }
+            self.arena.adopt_args_of(ops);
+            for operand in &self.trace_inputargs {
+                if let Some(ia) = operand.bound_inputarg() {
+                    self.arena.adopt_inputarg(&ia);
+                }
+            }
+        }
         self.imported_label_args = None;
         self.terminal_op = None;
         // RPython parity: each optimizer run is a fresh Optimizer instance.
@@ -4619,6 +4634,9 @@ impl Optimizer {
                 &ctx.quasi_immutable_deps,
             );
             state.patchguardop = self.patchguardop.clone();
+            #[cfg(any(debug_assertions, feature = "jit-audits"))]
+            state.audit_exported_graph("export_bridge");
+            // unexercised by the arena audit; walk kept
             state.adopt_exported_graph();
             self.exported_loop_state = Some(state);
             // unroll.py:234-236 returns `self._newoperations` whole, so the
@@ -5129,7 +5147,8 @@ impl Optimizer {
         ctx: &mut OptContext,
         reuse: bool,
     ) -> Result<(), crate::optimize::InvalidLoop> {
-        let created = OpRc::new(op);
+        let created = OpRc::new_in(&ctx.arena, op);
+        ctx.arena.adopt_op(&created);
         // `Replace` mints a second object. Link the walked-in producer to it
         // before emission (`replace_op_with`).
         OptContext::link_replaced_producer(replaced, &created);

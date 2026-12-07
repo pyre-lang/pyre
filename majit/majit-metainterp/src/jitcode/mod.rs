@@ -1186,6 +1186,7 @@ impl JitCode {
     /// process-global `GLOBAL_BUILD_DESCR_POOL` (RPython's single shared
     /// `Assembler.descrs`).  A populated per-jitcode slot always wins, so the
     /// runtime path stays byte-identical to a direct `exec.descrs` read.
+    #[inline]
     pub fn descr_at(&self, index: usize) -> Option<&RuntimeBhDescr> {
         if let Some(entry) = self.exec.descrs.get(index) {
             return Some(entry);

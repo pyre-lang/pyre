@@ -67,9 +67,11 @@ fn note_allocated(bytes: usize) {
             Ordering::Relaxed,
         ) {
             Ok(_) => {
-                TICKS.fetch_add(ticks, Ordering::Relaxed);
-                for _ in 0..ticks {
-                    crate::invoke_after_minor_collection_hook();
+                if ticks != 0 {
+                    TICKS.fetch_add(ticks, Ordering::Relaxed);
+                    for _ in 0..ticks {
+                        crate::invoke_after_minor_collection_hook();
+                    }
                 }
                 return;
             }

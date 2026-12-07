@@ -8594,13 +8594,13 @@ mod tests {
                     parent,
                     ..
                 }) => {
-                    assert_eq!(owner, "FrameDebugData");
+                    assert_eq!(owner, "pyframe::FrameDebugData");
                     assert!(
                         name.ends_with("w_f_trace"),
                         "display name should end with the field key, got {name}"
                     );
                     let parent = parent.as_ref().expect("w_f_trace carries its SizeDescr");
-                    assert_eq!(parent.owner, "FrameDebugData");
+                    assert_eq!(parent.owner, "pyframe::FrameDebugData");
                     assert_ne!(parent.type_id, 0, "headerless STRUCT still has a cache key");
                 }
                 other => panic!("expected BhDescr::Field, got {other:?}"),

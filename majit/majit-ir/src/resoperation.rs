@@ -1619,6 +1619,16 @@ impl OpRc {
         w & !ARENA_SLOT
     }
 
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    pub(crate) fn is_arena_slot(this: &Self) -> bool {
+        let w = unsafe { this.ptr.as_ref().strong.get() };
+        #[cfg(debug_assertions)]
+        if w == RELEASED_STRONG {
+            return false;
+        }
+        w & ARENA_SLOT != 0
+    }
+
     pub fn into_raw(this: Self) -> *const Op {
         let p = Self::as_ptr(&this);
         std::mem::forget(this);
@@ -2198,24 +2208,47 @@ static OVERFLOW_POS: parking_lot::Mutex<Vec<OpRef>> = parking_lot::Mutex::new(Ve
 
 /// Full fail-arg type lists that do not fit in [`GuardExtra::types`].
 /// Entries are leaked slices so `fail_arg_types` can return them after
-/// the lock drops.
-static FAIL_ARG_TYPES_OVERFLOW: parking_lot::Mutex<Vec<&'static [Type]>> =
-    parking_lot::Mutex::new(Vec::new());
+/// the lock drops. `by_content` holds slab indexes sorted by slice
+/// contents so equal lists share one index.
+struct FailArgTypesOverflow {
+    slab: Vec<&'static [Type]>,
+    by_content: Vec<u32>,
+}
+
+static FAIL_ARG_TYPES_OVERFLOW: parking_lot::Mutex<FailArgTypesOverflow> =
+    parking_lot::Mutex::new(FailArgTypesOverflow {
+        slab: Vec::new(),
+        by_content: Vec::new(),
+    });
 
 const FAIL_ARG_TYPES_INLINE: usize = 4;
 const FAIL_ARG_TYPES_HEAP: i8 = -2;
 
+fn cmp_fail_arg_types(a: &[Type], b: &[Type]) -> std::cmp::Ordering {
+    a.iter().map(|t| *t as u8).cmp(b.iter().map(|t| *t as u8))
+}
+
 fn intern_fail_arg_types(types: &[Type]) -> u32 {
-    let leaked: &'static [Type] = Box::leak(types.to_vec().into_boxed_slice());
-    let mut slab = FAIL_ARG_TYPES_OVERFLOW.lock();
-    let idx = u32::try_from(slab.len()).expect("fail-arg types overflow slab exhausted");
-    slab.push(leaked);
-    idx
+    let mut tbl = FAIL_ARG_TYPES_OVERFLOW.lock();
+    match tbl
+        .by_content
+        .binary_search_by(|&i| cmp_fail_arg_types(tbl.slab[i as usize], types))
+    {
+        Ok(pos) => tbl.by_content[pos],
+        Err(pos) => {
+            let leaked: &'static [Type] = Box::leak(types.to_vec().into_boxed_slice());
+            let idx =
+                u32::try_from(tbl.slab.len()).expect("fail-arg types overflow slab exhausted");
+            tbl.slab.push(leaked);
+            tbl.by_content.insert(pos, idx);
+            idx
+        }
+    }
 }
 
 fn overflow_fail_arg_types(idx: u32) -> &'static [Type] {
-    let slab = FAIL_ARG_TYPES_OVERFLOW.lock();
-    slab[idx as usize]
+    let tbl = FAIL_ARG_TYPES_OVERFLOW.lock();
+    tbl.slab[idx as usize]
 }
 
 const STAMP_UNSET: u64 = 0;
@@ -6400,6 +6433,40 @@ mod tests {
         ];
         guard.set_fail_arg_types(types.clone());
         assert_eq!(guard.get_fail_arg_types(), Some(types));
+    }
+
+    #[test]
+    fn intern_fail_arg_types_shares_equal_overflow_lists() {
+        let six = vec![
+            Type::Int,
+            Type::Ref,
+            Type::Float,
+            Type::Int,
+            Type::Ref,
+            Type::Float,
+        ];
+        let other = vec![
+            Type::Int,
+            Type::Ref,
+            Type::Float,
+            Type::Int,
+            Type::Ref,
+            Type::Int,
+        ];
+        let g1 = Op::new(OpCode::GuardTrue, &[]);
+        let g2 = Op::new(OpCode::GuardFalse, &[]);
+        let g3 = Op::new(OpCode::GuardClass, &[]);
+        g1.set_fail_arg_types(six.clone());
+        g2.set_fail_arg_types(six.clone());
+        g3.set_fail_arg_types(other.clone());
+        let i1 = intern_fail_arg_types(&six);
+        let i2 = intern_fail_arg_types(&six);
+        let i3 = intern_fail_arg_types(&other);
+        assert_eq!(i1, i2);
+        assert_ne!(i1, i3);
+        assert_eq!(g1.get_fail_arg_types(), Some(six.clone()));
+        assert_eq!(g2.get_fail_arg_types(), Some(six));
+        assert_eq!(g3.get_fail_arg_types(), Some(other));
     }
 
     #[test]

@@ -2969,6 +2969,7 @@ impl OptContext {
     /// Append an emitted op (`optimizer.py Optimizer._emit_operation`
     /// `_newoperations.append(op)`).
     pub(crate) fn push_new_operation(&mut self, op: majit_ir::OpRc) {
+        self.arena.adopt_op(&op);
         self.new_operations.push(op);
     }
 
@@ -6860,17 +6861,15 @@ impl OptContext {
         op.store_final_boxes(liveboxes.iter().cloned());
         memo.recycle_ordered_liveboxes(liveboxes);
         let final_operands = op.guard_fail_args().unwrap_or(&[]);
-        let logical_rd_locs: majit_ir::RdLocs = final_operands
-            .iter()
-            .enumerate()
-            .map(|(index, operand)| {
+        let logical_rd_locs = majit_ir::RdLocs::from_exact_iter(
+            final_operands.iter().enumerate().map(|(index, operand)| {
                 if operand.is_none() {
                     0xFFFF
                 } else {
                     u16::try_from(index).expect("resume failarg position must fit in rd_locs")
                 }
-            })
-            .collect();
+            }),
+        );
         if crate::callee_rca_enabled() {
             let final_oprefs: Vec<_> = final_operands
                 .iter()

@@ -43,7 +43,8 @@ fn sort_array_index_entries_untranslated<T>(entries: &mut [(i64, T)]) {
 }
 
 use majit_ir::{
-    DescrRef, IndexMapExt, OopSpecIndex, Op, OpCode, OpRc, Value, descr::descr_identity,
+    CompileArena, DescrRef, IndexMapExt, OopSpecIndex, Op, OpCode, OpRc, Value,
+    descr::descr_identity,
 };
 use std::sync::Arc;
 
@@ -423,7 +424,9 @@ impl CachedField {
                 .unwrap_or(OpCode::GetfieldGcI);
             let op = Op::with_descr(opcode, &[structbox_box.clone()], descr.clone());
             op.pos().set(cached_val);
-            sb.add_heap_op(cached_box, op);
+            let op_rc = OpRc::new_in(&ctx.arena, op);
+            ctx.arena.adopt_op(&op_rc);
+            sb.add_heap_op(cached_box, op_rc);
         }
     }
 }
@@ -647,7 +650,9 @@ impl ArrayCachedItem {
             let idx_b = Operand::const_in(majit_ir::Const::Int(self.index), &ctx.arena);
             let op = Op::with_descr(opcode, &[arraybox_box.clone(), idx_b], descr.clone());
             op.pos().set(cached_val);
-            sb.add_heap_op(cached_box, op);
+            let op_rc = OpRc::new_in(&ctx.arena, op);
+            ctx.arena.adopt_op(&op_rc);
+            sb.add_heap_op(cached_box, op_rc);
         }
     }
 }
@@ -1061,36 +1066,23 @@ impl OptHeapState {
 
     /// Compute the `PtrInfo._fields` slot for a field descriptor.
     ///
-    /// RPython uses `descr.get_index()` only for `info._fields[index]`
-    /// (`info.py`).  In majit this is `FieldDescr::index_in_parent`
-    /// when a parent SizeDescr is available; older/simple descriptors fall
-    /// back to their `Descr::index()`.
+    /// Upstream `info.py AbstractStructPtrInfo` indexes
+    /// `self._fields[fielddescr.get_index()]`. `descr.py get_field_descr`
+    /// cannot produce a descr that is not its parent's listed entry, so
+    /// `get_index()` is the position of that same object in
+    /// `parent.all_fielddescrs`.
     ///
-    /// "A parent is available" is not the same question as "this number is a
-    /// position in that parent's list".  A header word carries no position at
-    /// all — the positional census skips it by name (`heaptracker.py:64-66`),
-    /// so the mint hands it the placeholder `0` and documents that consumers
-    /// resolve it through `FieldDescr::is_w_class()` instead.  A parent that
-    /// publishes an empty `all_fielddescrs` has no positions to hand out
-    /// either.  Both reach here as slot `0`, and slot `0` is a REAL slot: the
-    /// one the parent's first enumerated field occupies.  A `Ref` header read
-    /// then answers out of the entry an `Int` field of the same object filled,
-    /// which is what `make_equal_to`'s `Box.type` invariant fires on.
+    /// Header words (`is_typeptr` / `is_w_class`) sit in a band of their own:
+    /// they resolve through no field list (`OptVirtualize` folds `is_typeptr`
+    /// from `known_class` and `is_w_class` from the virtual's class identity),
+    /// and an offset alone would not separate a header word from an unplaced
+    /// field naming the same word.
     ///
-    /// So use the position only where the parent's list actually holds this
-    /// field at it.  A field that list does not place carries no position, and
-    /// the descr's own `index()` is not one either: every `VirtualizableInfo`
-    /// field descriptor is minted with index `0`, so answering with it puts
-    /// the vable's array-pointer read on the same slot as the vable token
-    /// store, and the read comes back with the token.  Key those by offset in
-    /// a band of their own instead.
-    ///
-    /// The header words are answered before all of that, in a band of their
-    /// own.  They resolve through no field list at all -- `OptVirtualize`
-    /// folds `is_typeptr` from `known_class` and `is_w_class` from the
-    /// virtual's class identity -- and an offset alone would not separate a
-    /// header word from an unplaced field naming the same word, so the two
-    /// bands stay apart.
+    /// A listed descr is the object at `fields[index_in_parent]`; that
+    /// identity is the slot. Anything else — a parentless mint, a field the
+    /// list does not place — has no slot number, and `Descr::index()` is not
+    /// one either (`VirtualizableInfo` field descriptors are minted with
+    /// index `0`). Key those by offset in the unslotted band.
     pub(crate) fn field_slot_index(descr: &DescrRef) -> u32 {
         let Some(field_descr) = descr.as_field_descr() else {
             return descr.index();
@@ -1098,23 +1090,21 @@ impl OptHeapState {
         if field_descr.is_typeptr() || field_descr.is_w_class() {
             return Self::header_field_slot(field_descr);
         }
-        // One walk of the parent list. `parent_list_slot` already searched it;
-        // re-fetching the row and cloning the `DescrRef` just to confirm the
-        // same `slot_holds_field` answer is the same work twice.
         if let Some(parent) = field_descr.get_parent_descr()
             && let Some(size) = parent.as_size_descr()
         {
             let fields = size.all_fielddescrs();
             let minted = field_descr.index_in_parent();
-            if fields.get(minted).is_some_and(|slot| {
-                crate::optimizeopt::virtualize::slot_holds_field(slot.as_ref(), field_descr)
-            }) {
+            // The list entry at the descr's own index is the descr itself in the
+            // common case (`descr.py get_field_descr` caches one object per
+            // (STRUCT, fieldname)); identity needs no field comparison.
+            if let Some(slot) = fields.get(minted)
+                && std::ptr::addr_eq(
+                    std::sync::Arc::as_ptr(slot),
+                    field_descr as *const dyn majit_ir::FieldDescr,
+                )
+            {
                 return minted as u32;
-            }
-            if let Some(i) = fields.iter().position(|slot| {
-                crate::optimizeopt::virtualize::slot_holds_field(slot.as_ref(), field_descr)
-            }) {
-                return i as u32;
             }
         }
         // The parent places this field nowhere, so there is no slot number
@@ -1126,6 +1116,14 @@ impl OptHeapState {
         // Offset is the identity such a field does carry, so key it by
         // that: descriptors naming the same word alias, descriptors naming
         // different words never do.
+        debug_assert!(
+            !field_descr
+                .get_parent_descr()
+                .and_then(|p| p.as_size_descr())
+                .is_some_and(|s| s.is_fieldless_shell()),
+            "field {} reached the optimizer under a fieldless SizeDescr (descr.py get_size_descr assigns all_fielddescrs before returning)",
+            field_descr.field_key(),
+        );
         Self::UNSLOTTED_FIELD_SLOT_BASE + field_descr.offset() as u32
     }
 
@@ -1906,11 +1904,12 @@ impl OptHeapState {
     /// `heap.py self.postponed_op = op` keeps the op object itself.
     /// A previous pass's Replace mints once and `replace_op_with`s the
     /// walked-in producer onto it (`pure.py postponed_received_nextop`).
-    fn postpone_held_op(op: &Op, op_rc: &OpRc) -> OpRc {
+    fn postpone_held_op(op: &Op, op_rc: &OpRc, arena: &CompileArena) -> OpRc {
         if std::ptr::eq(op, op_rc.as_ref()) {
             op_rc.clone()
         } else {
-            let created = OpRc::new(op.clone());
+            let created = OpRc::new_in(arena, op.clone());
+            arena.adopt_op(&created);
             OptContext::link_replaced_producer(op_rc, &created);
             created
         }
@@ -3623,7 +3622,7 @@ impl OptHeapState {
                     }
                     self.emit_extra(opt, postponed, ctx);
                 }
-                self.postponed_op = Some(Self::postpone_held_op(op, op_rc));
+                self.postponed_op = Some(Self::postpone_held_op(op, op_rc, &ctx.arena));
                 OptimizationResult::Remove
             }
 
@@ -3897,10 +3896,10 @@ impl OptHeapState {
             OptimizationResult::Emit(emit_op)
                 if emit_op.opcode.is_comparison() || emit_op.opcode.is_ovf() =>
             {
-                Some(Self::postpone_held_op(emit_op, op_rc))
+                Some(Self::postpone_held_op(emit_op, op_rc, &ctx.arena))
             }
             OptimizationResult::PassOn if op.opcode.is_comparison() || op.opcode.is_ovf() => {
-                Some(Self::postpone_held_op(op, op_rc))
+                Some(Self::postpone_held_op(op, op_rc, &ctx.arena))
             }
             _ => None,
         };
@@ -4733,6 +4732,14 @@ mod tests {
         parent
     }
 
+    /// `all_fielddescrs[parent_idx]` of a fresh STRUCT: the descr object
+    /// `descr.py get_field_descr` returns for that slot.
+    fn listed_row(parent_idx: u32) -> DescrRef {
+        let parent = listed_parent_descr();
+        parent.as_size_descr().expect("SizeDescr").all_fielddescrs()[parent_idx as usize].clone()
+            as DescrRef
+    }
+
     /// `descr.py FieldDescr.repr_of_descr` does not follow `parent_descr`.
     /// A derived Debug would walk `ListedSizeDescr.all_fielddescrs` back here.
     struct ParentIndexedDescr {
@@ -4767,7 +4774,7 @@ mod tests {
 
     impl FieldDescr for ParentIndexedDescr {
         fn get_parent_descr(&self) -> Option<&DescrRef> {
-            Some(self.parent.get_or_init(listed_parent_descr))
+            self.parent.get()
         }
 
         fn offset(&self) -> usize {
@@ -4848,10 +4855,7 @@ mod tests {
         let header: DescrRef = Arc::new(HeaderWordDescr {
             parent: std::sync::OnceLock::new(),
         });
-        let first_enumerated: DescrRef = Arc::new(ParentIndexedDescr {
-            parent_idx: 0,
-            parent: std::sync::OnceLock::new(),
-        });
+        let first_enumerated: DescrRef = listed_row(0);
 
         assert_eq!(header.as_field_descr().unwrap().index_in_parent(), 0);
         assert_eq!(
@@ -5197,14 +5201,8 @@ mod tests {
 
     #[test]
     fn field_cache_is_keyed_by_descr_identity_not_field_slot() {
-        let descr_a: DescrRef = Arc::new(ParentIndexedDescr {
-            parent_idx: 1,
-            parent: std::sync::OnceLock::new(),
-        });
-        let descr_b: DescrRef = Arc::new(ParentIndexedDescr {
-            parent_idx: 1,
-            parent: std::sync::OnceLock::new(),
-        });
+        let descr_a: DescrRef = listed_row(1);
+        let descr_b: DescrRef = listed_row(1);
 
         assert_eq!(OptHeap::field_slot_index(&descr_a), 1);
         assert_eq!(OptHeap::field_slot_index(&descr_b), 1);
@@ -5680,10 +5678,7 @@ mod tests {
     /// `StructPtrInfo` for at `optimizer.py init_fields`.
     #[test]
     fn getfield_read_after_read_folds_through_a_parented_descr() {
-        let d: DescrRef = Arc::new(ParentIndexedDescr {
-            parent_idx: 7,
-            parent: std::sync::OnceLock::new(),
-        });
+        let d: DescrRef = listed_row(7);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::GetfieldGcR,
@@ -5716,14 +5711,8 @@ mod tests {
     /// store is visible to the read-back and the pair can cancel.
     #[test]
     fn getfield_folds_across_an_intervening_read_of_its_own_result() {
-        let d_ec: DescrRef = Arc::new(ParentIndexedDescr {
-            parent_idx: 7,
-            parent: std::sync::OnceLock::new(),
-        });
-        let d_tf: DescrRef = Arc::new(ParentIndexedDescr {
-            parent_idx: 0,
-            parent: std::sync::OnceLock::new(),
-        });
+        let d_ec: DescrRef = listed_row(7);
+        let d_tf: DescrRef = listed_row(0);
         let p0 = rooted_inputarg_operand(Type::Ref, 100);
         let stored = rooted_inputarg_operand(Type::Ref, 101);
         // `assign_positions` numbers ops by index, so op 0's result is RefOp(0).
@@ -5756,10 +5745,7 @@ mod tests {
     /// Drive two identical `getfield_gc_r`s at a receiver that already carries
     /// a given `PtrInfo`, and report whether the second folded.
     fn second_getfield_folds_with_receiver_info(seed: crate::optimizeopt::info::PtrInfo) -> bool {
-        let d: DescrRef = Arc::new(ParentIndexedDescr {
-            parent_idx: 7,
-            parent: std::sync::OnceLock::new(),
-        });
+        let d: DescrRef = listed_row(7);
         let heap = OptHeap::new();
         let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref]);
         let p0_box = bound_arg(OpRef::input_arg_typed(0, Type::Ref));

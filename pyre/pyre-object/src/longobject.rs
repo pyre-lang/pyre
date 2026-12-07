@@ -15,6 +15,7 @@ use crate::pyobject::*;
 /// The `value` pointer references an immutable `rbigint` payload, usually
 /// GC-managed and occasionally leaked via `malloc_raw` before GC init.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("value")]
 pub struct W_LongObject {
     pub ob_header: PyObject,
     pub value: *mut BigInt,

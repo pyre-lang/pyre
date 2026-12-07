@@ -33,6 +33,7 @@ use std::sync::atomic::AtomicI64;
 /// `value0` / `value1` are unboxed integers, not `W_IntObject`
 /// pointers — the specialisation skips the int box entirely.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("value0", "value1")]
 pub struct W_SpecialisedTupleObject_ii {
     pub ob_header: PyObject,
     /// CPython 3.14 tuple hash cache; `TUPLE_HASH_UNSET` until computed.
@@ -44,6 +45,7 @@ pub struct W_SpecialisedTupleObject_ii {
 /// Specialised tuple holding two raw `f64` values
 /// (`Cls_ff = make_specialised_class((float, float))`).
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("value0", "value1")]
 pub struct W_SpecialisedTupleObject_ff {
     pub ob_header: PyObject,
     /// CPython 3.14 tuple hash cache; `TUPLE_HASH_UNSET` until computed.
@@ -55,6 +57,7 @@ pub struct W_SpecialisedTupleObject_ff {
 /// Specialised tuple holding two `PyObjectRef` values
 /// (`Cls_oo = make_specialised_class((object, object))`).
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("value0", "value1")]
 pub struct W_SpecialisedTupleObject_oo {
     pub ob_header: PyObject,
     /// CPython 3.14 tuple hash cache; `TUPLE_HASH_UNSET` until computed.

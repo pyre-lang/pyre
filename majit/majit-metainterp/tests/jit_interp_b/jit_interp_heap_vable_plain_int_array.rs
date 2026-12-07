@@ -179,11 +179,12 @@ fn generated_heap_vable_info_interns_parent_size_descr_in_gc_cache() {
         .as_ref()
         .expect("finalize_arc sets parent SizeDescr");
     assert!(std::sync::Arc::ptr_eq(parent, parent_again));
-    let cached = majit_ir::descr::gc_cache().lock().get_size_descr(
+    let cached = majit_ir::descr::gc_cache().lock().get_size_descr_fieldless(
         majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(std::any::type_name::<Frame>())),
         std::mem::size_of::<Frame>(),
         0,
         false,
+        majit_ir::descr::FieldlessShell::NoFields,
     );
     assert!(std::sync::Arc::ptr_eq(parent, &cached));
 }

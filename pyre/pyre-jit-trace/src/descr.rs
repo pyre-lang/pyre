@@ -1103,6 +1103,161 @@ fn build_object_descr_group_with_extra_gc_edges(
     )
 }
 
+/// Number of leading shipped rows that are the inherited `PyObject`
+/// header leaf. `heaptracker.py all_fielddescrs` lists that leaf as
+/// `get_field_descr(gccache, PARENT, name)`, the parent STRUCT's own
+/// FieldDescr, so the group lists `shared_pyobject_w_class_descr()` in
+/// its place. `None` when a headered record does not open with it.
+fn shipped_header_rows(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    headerless: bool,
+) -> Option<usize> {
+    if headerless {
+        return Some(0);
+    }
+    let row = spec.all_fielddescrs.first()?;
+    (row.offset == pyre_object::pyobject::W_CLASS_OFFSET
+        && row.field_type == Type::Ref
+        && row.field_size == WORD
+        && row.index_in_parent == 0)
+        .then_some(1)
+}
+
+/// Rows of `spec` for the declared `payload`, in declared order, when
+/// every declared field names a shipped row of the same geometry and
+/// purity. `None` keeps the declaration as the STRUCT's producer.
+fn shipped_rows_for_declaration(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    obj_size: usize,
+    payload: &[(&'static str, usize, usize, Type, bool, bool, bool)],
+) -> Option<Vec<usize>> {
+    if spec.size != obj_size {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(payload.len());
+    for &(field_key, offset, field_size, field_type, signed, immutable, quasi) in payload {
+        let j = spec.all_fielddescrs.iter().position(|row| {
+            packed_field_intern_key(row) == field_key || row.field_key() == field_key
+        })?;
+        if rows.contains(&j) {
+            return None;
+        }
+        let row = &spec.all_fielddescrs[j];
+        if row.offset != offset
+            || row.field_size != field_size
+            || row.field_type != field_type
+            || row.field_flag != runtime_array_flag(field_type, signed)
+            || row.is_immutable != immutable
+            || row.is_quasi_immutable != quasi
+        {
+            return None;
+        }
+        rows.push(j);
+    }
+    // `publish_borrowed_struct_layout_inner` requires an inlined parent
+    // field to keep `index_in_parent() == leading.len() + i`. Those descrs
+    // are this group's `field_descrs`, so a reordered payload (shipped
+    // slots not a contiguous run) poisons the child mint.
+    if rows.windows(2).any(|pair| pair[1] != pair[0] + 1) {
+        return None;
+    }
+    Some(rows)
+}
+
+/// `make_simple_descr_group_keyed_with_headerless` whose list is the
+/// shipped STRUCT record when it agrees with `declared`.
+fn make_declared_simple_group(
+    index: u32,
+    size: usize,
+    type_id: u32,
+    cache_key: u64,
+    vtable: usize,
+    is_gc_managed: bool,
+    headerless: bool,
+    is_immutable: bool,
+    declared: &[majit_ir::descr::SimpleFieldDescrSpec],
+    extra_gc_fielddescrs: &[Arc<dyn FieldDescr>],
+) -> majit_ir::descr::SimpleDescrGroup {
+    let agreed = majit_ir::descr::struct_layout_absent(cache_key)
+        .then(|| crate::jitcode_runtime::packed_parent_layout_for(cache_key))
+        .flatten()
+        .and_then(|spec| {
+            if spec.size != size
+                || spec.is_gc_managed != is_gc_managed
+                || spec.headerless != headerless
+            {
+                return None;
+            }
+            let mut rows = Vec::with_capacity(declared.len());
+            for decl in declared {
+                let j = spec.all_fielddescrs.iter().position(|row| {
+                    packed_field_intern_key(row) == decl.field_key
+                        || row.field_key() == decl.field_key
+                })?;
+                if rows.contains(&j) {
+                    return None;
+                }
+                let row = &spec.all_fielddescrs[j];
+                if row.offset != decl.offset
+                    || row.field_size != decl.field_size
+                    || row.field_type != decl.field_type
+                    || row.field_flag != decl.flag
+                    || row.is_immutable != decl.is_immutable
+                    || row.is_quasi_immutable != decl.is_quasi_immutable
+                {
+                    return None;
+                }
+                rows.push(j);
+            }
+            Some((spec, rows))
+        });
+    if let Some((spec, rows)) = agreed {
+        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec
+            .all_fielddescrs
+            .iter()
+            .map(simple_field_spec_from_bh)
+            .collect();
+        for (d, &j) in rows.iter().enumerate() {
+            specs[j].index = declared[d].index;
+            specs[j].is_class_word = declared[d].is_class_word;
+            specs[j].virtualizable = declared[d].virtualizable;
+            specs[j].load_is_acquire = declared[d].load_is_acquire;
+            specs[j].store_is_release = declared[d].store_is_release;
+        }
+        let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+            index,
+            size,
+            type_id,
+            cache_key,
+            vtable,
+            is_gc_managed,
+            headerless,
+            is_immutable,
+            &specs,
+            extra_gc_fielddescrs,
+        );
+        return majit_ir::descr::SimpleDescrGroup {
+            size_descr: group.size_descr,
+            field_descrs: rows
+                .iter()
+                .map(|&j| group.field_descrs[j].clone())
+                .collect(),
+        };
+    }
+    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        index,
+        size,
+        type_id,
+        cache_key,
+        vtable,
+        is_gc_managed,
+        headerless,
+        is_immutable,
+        declared,
+        extra_gc_fielddescrs,
+    )
+}
+
 /// [`build_object_descr_group_with_extra_gc_edges`] for a struct whose first
 /// field is another object struct (`base: W_BaseException`).
 ///
@@ -1137,6 +1292,79 @@ fn build_object_descr_group_inlining_parent(
         simple_name
     };
     let (_, cache_key) = majit_ir::descr::struct_key_from_owner_or_name(spelling, "");
+    let payload: Vec<_> = fields
+        .iter()
+        .copied()
+        .filter(|&(_, offset, ..)| headerless || offset != pyre_object::pyobject::W_CLASS_OFFSET)
+        .collect();
+    if inlined_parent.is_empty()
+        && majit_ir::descr::struct_layout_absent(cache_key)
+        && let Some(spec) = crate::jitcode_runtime::packed_parent_layout_for(cache_key)
+        && let Some(rows) = shipped_rows_for_declaration(&spec, obj_size, &payload)
+        && let Some(header_rows) = shipped_header_rows(&spec, headerless)
+        && rows.iter().all(|&j| j >= header_rows)
+    {
+        // The header rows are listed as the parent STRUCT's descr
+        // (`leading` in `get_size_descr_listed`), which adds their count
+        // back onto every `index_in_parent` below.
+        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec.all_fielddescrs
+            [header_rows..]
+            .iter()
+            .map(simple_field_spec_from_bh)
+            .collect();
+        for s in &mut specs {
+            s.index_in_parent -= header_rows;
+        }
+        for (d, &j) in rows.iter().enumerate() {
+            let s = &mut specs[j - header_rows];
+            s.index = field_indices.get(d).copied().unwrap_or(u32::MAX);
+            s.is_class_word = Some(false);
+        }
+        let mut gc_edges: Vec<Arc<dyn FieldDescr>> = Vec::new();
+        if header_rows != 0 {
+            gc_edges.push(inherited_w_class_gc_edge());
+        }
+        gc_edges.extend(extra_gc_edges.iter().cloned());
+        // Owned-spec arm passes `false`; stage-0 census did not print
+        // `BhSizeSpec.is_immutable`, and no flipped STRUCT was named as
+        // an immutable SizeDescr. Pass `false` as today.
+        let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
+            SIZE_DESCR_TAG | (obj_size as u32 & 0x0FFF_FFFF),
+            obj_size,
+            type_id,
+            cache_key,
+            vtable,
+            true,
+            headerless,
+            false,
+            &specs,
+            &gc_edges,
+            &[],
+        );
+        let field_descrs = rows
+            .iter()
+            .map(|&j| group.field_descrs[j - header_rows].clone())
+            .collect();
+        let size_descr = group.size_descr;
+        if !simple_name.is_empty() {
+            let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(simple_name));
+            majit_ir::descr_registry::register_keyed_size(
+                key,
+                size_descr.clone() as majit_ir::DescrRef,
+            );
+        }
+        if !def_path.is_empty() && def_path != simple_name {
+            let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(def_path));
+            majit_ir::descr_registry::register_keyed_size(
+                key,
+                size_descr.clone() as majit_ir::DescrRef,
+            );
+        }
+        return PyreObjectDescrGroup {
+            size_descr,
+            field_descrs,
+        };
+    }
     // descr.py `get_field_descr` fills `cache[STRUCT][fieldname]` when the
     // name is requested. An absent STRUCT publishes the static field key
     // directly; the owned-spec path below is the second publication.
@@ -1144,13 +1372,6 @@ fn build_object_descr_group_inlining_parent(
         // Same drop as the owned-spec path below: the inherited header
         // leaf is prepended from `(PyObject, w_class)`, not minted under
         // this STRUCT (`heaptracker.all_fielddescrs`).
-        let payload: Vec<_> = fields
-            .iter()
-            .copied()
-            .filter(|&(_, offset, ..)| {
-                headerless || offset != pyre_object::pyobject::W_CLASS_OFFSET
-            })
-            .collect();
         let borrowed: Vec<majit_ir::descr::BorrowedField> = payload
             .iter()
             .enumerate()
@@ -1229,11 +1450,6 @@ fn build_object_descr_group_inlining_parent(
     // The inherited header leaf is prepended from `(PyObject, w_class)`,
     // not minted under this STRUCT. Drop a spec that names those bytes so
     // the outer list contains one descr object for the nested field.
-    let payload: Vec<_> = fields
-        .iter()
-        .copied()
-        .filter(|&(_, offset, ..)| headerless || offset != pyre_object::pyobject::W_CLASS_OFFSET)
-        .collect();
     let specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = payload
         .iter()
         .enumerate()
@@ -1740,10 +1956,10 @@ static W_UNICODE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| 
 });
 
 /// `W_BytesObject`, laid out the same way as [`W_UNICODE_DESCR_GROUP`]: a
-/// pointer to the heap byte buffer plus a precomputed length.  `len` is
-/// immutable because bytes is, so a length read hoists out of a loop the way
-/// `bytesobject.py`'s `strlen(self._value)` does once the receiver's class is
-/// pinned.
+/// pointer to the heap byte buffer plus a precomputed length.  `data` is
+/// `_value` (`bytesobject.py W_BytesObject._immutable_fields_`). `len` is
+/// `len(_value)` (`strlen(self._value)`), written only at construction, so
+/// it is an immutable derived value of that listed field.
 ///
 /// The group exists so `bytes_len_descr()` mints its FieldDescr with a live
 /// `parent_descr`, which `protect_speculative_field` asks for the expected
@@ -4402,7 +4618,13 @@ fn register_shared_pyobject_w_class_in(
     let size = std::mem::size_of::<pyre_object::pyobject::PyObject>();
     for name in names {
         let key = LLType::Struct(path_hash(name));
-        let parent = gc.get_size_descr(key.clone(), size, 0, false);
+        let parent = gc.get_size_descr_fieldless(
+            key.clone(),
+            size,
+            0,
+            false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
+        );
         // `descr.py get_size_descr` assigns
         // `heaptracker.all_fielddescrs(STRUCT)` onto the SizeDescr it
         // mints; `typeptr` (`ob_type`) is skipped, which leaves `w_class`
@@ -5272,7 +5494,7 @@ static W_TYPE_OBJECT_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
         } else {
             vec![inherited_w_class_gc_edge()]
         };
-        let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        let group = make_declared_simple_group(
             u32::MAX,
             core::mem::size_of::<W_TypeObject>(),
             type_id,
@@ -5538,7 +5760,7 @@ static MODULE_DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGr
         // false once the tid is published (`build_gc`); a still-zero tid cannot
         // name the header, so `GUARD_GC_TYPE` must not fire against type_id 0.
         let headerless = type_id == 0;
-        majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        make_declared_simple_group(
             u32::MAX,
             core::mem::size_of::<ModuleDictStrategy>(),
             type_id,
@@ -5715,7 +5937,7 @@ static DICT_STRATEGY_REF_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup
         let cache_key = majit_ir::descr::path_hash("dictmultiobject::DictStrategyRef");
         let type_id = pyre_object::dictmultiobject::dict_strategy_ref_gc_type_id();
         let headerless = type_id == 0;
-        majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        make_declared_simple_group(
             u32::MAX,
             core::mem::size_of::<DictStrategyRef>(),
             type_id,
@@ -5815,7 +6037,7 @@ fn make_mapdict_quasi_descr_group(
             2,
         ),
     ];
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         size,
         0,
@@ -6050,7 +6272,7 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
             5,
         ),
     ];
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         core::mem::size_of::<CachedAttributeHolder>(),
         0,
@@ -6285,7 +6507,7 @@ static W_PROPERTY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = Laz
     let cache_key = majit_ir::descr::path_hash("descriptor::W_Property");
     let type_id = pyre_object::descriptor::W_PROPERTY_GC_TYPE_ID;
     let headerless = type_id == 0;
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         core::mem::size_of::<W_Property>(),
         type_id,
@@ -8469,7 +8691,8 @@ pub fn frame_debug_data_hidden_operationerr_descr() -> DescrRef {
 
 /// `len(bytes)` returns the byte count.  `bytesobject.py` reads it as
 /// `len(self._value)` on the RPython string; pyre precomputes it into
-/// `W_BytesObject.len`, so the same answer is one immutable field read.
+/// `W_BytesObject.len` (`len(_value)`), so the same answer is one
+/// immutable field read.
 pub fn bytes_len_descr() -> DescrRef {
     field_descr_from_group(&W_BYTES_DESCR_GROUP, 1)
 }
@@ -10148,7 +10371,7 @@ static EC_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::n
     } else {
         published
     };
-    let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    let group = make_declared_simple_group(
         u32::MAX,
         pyre_interpreter::EC_SIZE,
         type_id,
@@ -10284,7 +10507,7 @@ static GIL_READY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = Lazy
     // A cache_key of 0 never occupies that slot, so `stamp_effect_info_descr`
     // cannot find the quasi field `gil.py` `GILThreadLocals.gil_ready` already is.
     let cache_key = majit_ir::descr::path_hash("gil_ready::GilReadyState");
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         std::mem::size_of::<GilReadyState>(),
         0,
@@ -10656,11 +10879,12 @@ mod tests {
             gc._cache_gcstruct2vtable.get(&key).map(|(vt, _)| *vt),
             Some(descr.pytype_ptr as usize),
         );
-        let parent = gc.get_size_descr(
+        let parent = gc.get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(key),
             descr.object_size,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         );
         let sd = parent.as_size_descr().expect("SizeDescr");
         assert!(
@@ -10690,17 +10914,19 @@ mod tests {
         let int_vtable = &pyre_object::celldict::INT_MUTABLE_CELL_TYPE as *const _ as usize;
         let obj_vtable = &pyre_object::celldict::OBJECT_MUTABLE_CELL_TYPE as *const _ as usize;
         let mut gc = majit_ir::descr::gc_cache().lock();
-        let int_parent = gc.get_size_descr(
+        let int_parent = gc.get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(int_key),
             pyre_object::celldict::W_INT_MUTABLE_CELL_OBJECT_SIZE,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         );
-        let obj_parent = gc.get_size_descr(
+        let obj_parent = gc.get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(obj_key),
             pyre_object::celldict::W_OBJECT_MUTABLE_CELL_OBJECT_SIZE,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         );
         drop(gc);
 
@@ -11322,6 +11548,93 @@ mod tests {
         );
     }
 
+    /// Stage 0: `intobject::W_IntObject` is not all-`same` (`intval` status
+    /// `immutable`). First all-`same` STRUCT is `error::PyErrorObject`.
+    #[test]
+    fn a_flipped_group_lists_every_shipped_field_at_its_own_index() {
+        let _ = &*PYERROR_DESCR_GROUP;
+        let key = majit_ir::descr::struct_key_from_owner_or_name("error::PyErrorObject", "").1;
+        let spec = crate::jitcode_runtime::packed_parent_layout_for(key)
+            .expect("error::PyErrorObject has a shipped record");
+        let size = PYERROR_DESCR_GROUP.size_descr.as_ref();
+        let listed = SizeDescr::all_fielddescrs(size);
+        assert_eq!(listed.len(), spec.all_fielddescrs.len());
+        for (i, fd) in listed.iter().enumerate() {
+            assert_eq!(fd.index_in_parent(), i);
+        }
+        // Declared tuple count after the W_CLASS_OFFSET filter: 14 payload
+        // rows. The static lists a trailing `w_class` that the builder drops.
+        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 14);
+        let named = field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "kind");
+        let listed_kind = listed
+            .iter()
+            .find(|fd| fd.field_key() == "kind")
+            .cloned()
+            .expect("kind listed");
+        assert!(std::sync::Arc::ptr_eq(&named, &(listed_kind as DescrRef)));
+    }
+
+    /// `heaptracker.py all_fielddescrs` lists the inherited header as
+    /// `get_field_descr(gccache, PARENT, name)`. A headered record that
+    /// opens on that leaf contributes one leading row; a headerless
+    /// record contributes none; a headered record that opens on a
+    /// payload field is not this shape.
+    #[test]
+    fn shipped_header_rows_names_the_leading_class_word() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_jitcode::jitcode::{BhFieldSpec, BhSizeSpec};
+
+        let class_word = BhFieldSpec {
+            index: 0,
+            field_key: "w_class".into(),
+            name: "PyObject.w_class".into(),
+            offset: W_CLASS_OFFSET,
+            field_size: WORD,
+            field_type: Type::Ref,
+            field_flag: ArrayFlag::Pointer,
+            is_field_signed: false,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: 0,
+            is_class_word: Some(true),
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let intval = BhFieldSpec {
+            index: 1,
+            field_key: "intval".into(),
+            name: "W_IntObject.intval".into(),
+            offset: 16,
+            field_size: 8,
+            field_type: Type::Int,
+            field_flag: ArrayFlag::Signed,
+            is_field_signed: true,
+            is_immutable: true,
+            is_quasi_immutable: false,
+            index_in_parent: 1,
+            is_class_word: Some(false),
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let spec = BhSizeSpec {
+            size: 24,
+            type_id: 0,
+            vtable: 0,
+            owner: String::new(),
+            is_gc_managed: true,
+            headerless: false,
+            is_immutable: false,
+            all_fielddescrs: vec![class_word.clone(), intval.clone()],
+        };
+        assert_eq!(shipped_header_rows(&spec, false), Some(1));
+        assert_eq!(shipped_header_rows(&spec, true), Some(0));
+        let payload_first = BhSizeSpec {
+            all_fielddescrs: vec![intval],
+            ..spec
+        };
+        assert_eq!(shipped_header_rows(&payload_first, false), None);
+    }
+
     /// Every layout's class word is the inherited `PyObject` header slot, and
     /// both accessors must name that one field.
     ///
@@ -11400,7 +11713,15 @@ mod tests {
                     fd.field_name(),
                     fd.offset(),
                 )),
-                Some(_) => {}
+                Some(fd) => {
+                    let shared: Arc<dyn FieldDescr> = shared_pyobject_w_class_descr();
+                    if !std::sync::Arc::ptr_eq(fd, &shared) {
+                        violations.push(format!(
+                            "{label}: class word is `{}`, not the shared PyObject header descr",
+                            fd.field_name(),
+                        ));
+                    }
+                }
             }
 
             // (b) the positional answer indexes that same field.
@@ -13178,7 +13499,13 @@ mod tests {
         let type_id: u64 = 0xf1b1_5000_f0b0_0001;
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(LLType::Struct(type_id), 16, 0, false)
+            gc.get_size_descr_fieldless(
+                LLType::Struct(type_id),
+                16,
+                0,
+                false,
+                majit_ir::descr::FieldlessShell::HostGroupPending,
+            )
         };
         assert!(
             shell
@@ -13236,7 +13563,13 @@ mod tests {
         let type_id: u64 = 0xf1b1_5000_f0b0_00d1;
         let foreign = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(LLType::Struct(type_id), 72, 0x1000, false)
+            gc.get_size_descr_fieldless(
+                LLType::Struct(type_id),
+                72,
+                0x1000,
+                false,
+                majit_ir::descr::FieldlessShell::HostGroupPending,
+            )
         };
         assert_eq!(
             foreign.as_size_descr().expect("foreign SizeDescr").size(),
@@ -17565,6 +17898,387 @@ pub(crate) fn force_all_declared_groups() {
     std::sync::LazyLock::force(&MODULE_USER_LAYOUT_DESCR_GROUPS);
 }
 
+/// Last `::` segment of a STRUCT spelling. A name with no `::` is itself.
+fn census_last_path_segment(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+/// Owner string a packed record carries, or the display-name prefix the
+/// codewriter wrote as `bh_field_name(owner, field)` when `BhSizeSpec.owner`
+/// is empty (`bh_size_spec_for` stores `String::new()`).
+fn census_packed_layout_owner(spec: &majit_jitcode::jitcode::BhSizeSpec) -> &str {
+    if !spec.owner.is_empty() {
+        return spec.owner.as_str();
+    }
+    for field in &spec.all_fielddescrs {
+        if let Some((prefix, _)) = field.name.rsplit_once('.')
+            && !prefix.is_empty()
+        {
+            return prefix;
+        }
+    }
+    ""
+}
+
+/// Which hasher of `spelling` yields `want`, in the order `bh_size_type_id`
+/// consults: `path_hash`, then `path_hash_for_gc_kind` (gc / raw), then
+/// `struct_id_for_name`. `path_hash_for_gc_kind(s, true)` is `path_hash(s)`.
+fn census_hash_reproduces(spelling: &str, want: u64) -> Option<&'static str> {
+    if majit_ir::descr::path_hash(spelling) == want {
+        Some("path_hash")
+    } else if majit_ir::descr::path_hash_for_gc_kind(spelling, true) == want {
+        Some("path_hash_for_gc_kind(gc=true)")
+    } else if majit_ir::descr::path_hash_for_gc_kind(spelling, false) == want {
+        Some("path_hash_for_gc_kind(gc=false)")
+    } else if majit_ir::descr::struct_id_for_name(spelling).is_some_and(|id| id.as_u64() == want) {
+        Some("struct_id_for_name")
+    } else {
+        None
+    }
+}
+
+/// Spellings hashed outside [`DECLARED_GROUPS`] / dual-publish last segments.
+///
+/// `register_shared_pyobject_w_class_in` hashes the three `PyObject` names.
+/// `build_bare_gcstruct_descr_group` hashes `stringbuilder` / `stringpiece` /
+/// `rlist.LIST`. `FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR` hashes
+/// `pyframe::FrameDebugData.gc`. `PYTRACEBACK_DESCR_GROUP` keys
+/// `cache_key_name` `"PyTraceback"` (`struct_key_from_owner_or_name`).
+const CENSUS_EXTRA_SPELLINGS: &[&str] = &[
+    "PyObject",
+    "pyobject::PyObject",
+    "pyre_object::pyobject::PyObject",
+    "stringbuilder",
+    "stringpiece",
+    "rlist.LIST",
+    "pyframe::FrameDebugData.gc",
+    "FrameDebugData",
+    "PyTraceback",
+    "pytraceback::PyTraceback",
+];
+
+fn census_try_spelling(spelling: &str, key: u64, found: &mut String, fallback: &mut String) {
+    if !found.is_empty() {
+        return;
+    }
+    if majit_ir::descr::path_hash(spelling) == key {
+        found.push_str(spelling);
+        return;
+    }
+    if fallback.is_empty() && census_hash_reproduces(spelling, key).is_some() {
+        fallback.push_str(spelling);
+    }
+}
+
+/// Recover the string the declared side hashed for `key`.
+///
+/// Groups store only the `path_hash` / `struct_key_from_owner_or_name` u64
+/// (`descr.py get_size_descr` keys on the lltype STRUCT object). Recompute
+/// from the spellings those producers hash: [`DECLARED_GROUPS`] def-path and
+/// dual-published last segment, [`CENSUS_EXTRA_SPELLINGS`], crate-stripped
+/// `#[pyre_class]` paths, then a field display-name prefix.
+fn census_spelling_for_key(key: u64, field_names: &[String], class_paths: &[&str]) -> String {
+    let mut found = String::new();
+    let mut fallback = String::new();
+    for (def_path, _) in DECLARED_GROUPS {
+        census_try_spelling(def_path, key, &mut found, &mut fallback);
+        if let Some((_, leaf)) = def_path.rsplit_once("::") {
+            census_try_spelling(leaf, key, &mut found, &mut fallback);
+        }
+    }
+    for spelling in CENSUS_EXTRA_SPELLINGS {
+        census_try_spelling(spelling, key, &mut found, &mut fallback);
+    }
+    for path in class_paths {
+        census_try_spelling(path, key, &mut found, &mut fallback);
+        let stripped = match path.split_once("::") {
+            Some((_, rest)) => rest,
+            None => path,
+        };
+        if stripped != *path {
+            census_try_spelling(stripped, key, &mut found, &mut fallback);
+        }
+        let leaf = census_last_path_segment(stripped);
+        if leaf != stripped {
+            census_try_spelling(leaf, key, &mut found, &mut fallback);
+        }
+    }
+    for name in field_names {
+        if let Some((prefix, _)) = name.rsplit_once('.') {
+            census_try_spelling(prefix, key, &mut found, &mut fallback);
+        }
+    }
+    if !found.is_empty() {
+        found
+    } else if !fallback.is_empty() {
+        fallback
+    } else {
+        "?".to_string()
+    }
+}
+
+/// Env-gated census of declared STRUCTs against `descr_layouts.bin`.
+///
+/// `descr.py get_size_descr` is the one producer per STRUCT. This print
+/// names every declared cache row and whether a shipped record of the
+/// same key exists, before `publish_packed_parent_layouts` walks the
+/// packed table.
+pub(crate) fn declared_group_census(packed: &[u8]) {
+    let mut records = Vec::new();
+    let mut rest = packed;
+    while !rest.is_empty() {
+        let (spec, consumed) = majit_jitcode::jitcode::BhSizeSpec::unpack_from(rest);
+        rest = &rest[consumed..];
+        records.push(spec);
+    }
+
+    struct DeclaredField {
+        field_key: String,
+        field_name: String,
+        offset: usize,
+        field_size: usize,
+        field_type: Type,
+        field_flag: majit_ir::descr::ArrayFlag,
+        is_immutable: bool,
+        is_quasi_immutable: bool,
+        index_in_parent: usize,
+        is_header: bool,
+    }
+    struct DeclaredRow {
+        key: u64,
+        size: usize,
+        vtable: usize,
+        headerless: bool,
+        fields: Vec<DeclaredField>,
+    }
+
+    let mut class_paths: Vec<&str> = Vec::new();
+    pyre_object::lltype::for_each_class_descriptor(|descr| {
+        class_paths.push(descr.struct_path);
+    });
+
+    let snapshot: Vec<DeclaredRow> = {
+        let gc = majit_ir::descr::gc_cache().lock();
+        let mut rows = Vec::new();
+        for (lltype, size_ref) in &gc._cache_size {
+            let majit_ir::descr::LLType::Struct(key) = *lltype else {
+                continue;
+            };
+            let Ok(size) = majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(
+                size_ref.clone(),
+            ) else {
+                continue;
+            };
+            let fields = SizeDescr::all_fielddescrs(size.as_ref())
+                .iter()
+                .map(|fd| DeclaredField {
+                    field_key: fd.field_key().to_string(),
+                    field_name: fd.field_name().to_string(),
+                    offset: fd.offset(),
+                    field_size: fd.field_size(),
+                    field_type: fd.field_type(),
+                    field_flag: fd.field_flag(),
+                    is_immutable: fd.is_immutable(),
+                    is_quasi_immutable: fd.is_quasi_immutable(),
+                    index_in_parent: fd.index_in_parent(),
+                    is_header: fd.is_w_class() || fd.is_typeptr(),
+                })
+                .collect();
+            rows.push(DeclaredRow {
+                key,
+                size: size.size(),
+                vtable: size.vtable(),
+                headerless: size.headerless(),
+                fields,
+            });
+        }
+        rows
+    };
+
+    for row in &snapshot {
+        let matching: Vec<&majit_jitcode::jitcode::BhSizeSpec> = records
+            .iter()
+            .filter(|spec| spec.type_id == row.key)
+            .collect();
+        let owner = matching
+            .first()
+            .map(|spec| spec.owner.as_str())
+            .unwrap_or("?");
+        let packed_n = matching
+            .first()
+            .map(|spec| spec.all_fielddescrs.len().to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let identical = matching.windows(2).all(|pair| {
+            pair[0].size == pair[1].size
+                && pair[0].all_fielddescrs.len() == pair[1].all_fielddescrs.len()
+                && pair[0]
+                    .all_fielddescrs
+                    .iter()
+                    .zip(&pair[1].all_fielddescrs)
+                    .all(|(left, right)| {
+                        left.field_key() == right.field_key()
+                            && left.offset == right.offset
+                            && left.field_size == right.field_size
+                            && left.field_type == right.field_type
+                    })
+        });
+        let field_names: Vec<String> = row
+            .fields
+            .iter()
+            .filter(|field| !field.is_header)
+            .map(|field| field.field_name.clone())
+            .collect();
+        let spelling = census_spelling_for_key(row.key, &field_names, &class_paths);
+        eprintln!(
+            "[declared-census] struct key={:#x} owner={} declared={} packed={} records={} identical={} vtable={} headerless={} spelling={}",
+            row.key,
+            owner,
+            row.fields.len(),
+            packed_n,
+            matching.len(),
+            identical,
+            u8::from(row.vtable != 0),
+            row.headerless,
+            spelling,
+        );
+
+        let first = matching.first().copied();
+        if let Some(spec) = first {
+            for (j, packed_field) in spec.all_fielddescrs.iter().enumerate() {
+                eprintln!(
+                    "[declared-census] packed key={:#x} slot={} name={} offset={} size={} type={:?} flag={:?} imm={} quasi={} class_word={:?}",
+                    row.key,
+                    j,
+                    packed_field.field_key(),
+                    packed_field.offset,
+                    packed_field.field_size,
+                    packed_field.field_type,
+                    packed_field.field_flag,
+                    packed_field.is_immutable,
+                    packed_field.is_quasi_immutable,
+                    packed_field.is_class_word,
+                );
+            }
+        }
+        for (decl_slot, field) in row.fields.iter().enumerate() {
+            if field.is_header {
+                continue;
+            }
+            let packed_slot = first.and_then(|spec| {
+                spec.all_fielddescrs.iter().position(|packed_field| {
+                    packed_field_intern_key(packed_field) == field.field_key
+                        || packed_field.field_key() == field.field_key
+                })
+            });
+            let status = match (first, packed_slot) {
+                (None, _) | (_, None) => "absent",
+                (Some(spec), Some(j)) => {
+                    let packed_field = &spec.all_fielddescrs[j];
+                    if packed_field.offset != field.offset {
+                        "offset"
+                    } else if packed_field.field_size != field.field_size {
+                        "size"
+                    } else if packed_field.field_type != field.field_type {
+                        "type"
+                    } else if packed_field.field_flag != field.field_flag {
+                        "flag"
+                    } else if packed_field.is_immutable != field.is_immutable {
+                        "immutable"
+                    } else if packed_field.is_quasi_immutable != field.is_quasi_immutable {
+                        "quasi"
+                    } else {
+                        "same"
+                    }
+                }
+            };
+            let packed_slot_text = packed_slot
+                .map(|j| j.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            eprintln!(
+                "[declared-census] field key={:#x} name={} status={} decl_slot={} packed_slot={}",
+                row.key, field.field_key, status, decl_slot, packed_slot_text,
+            );
+            eprintln!(
+                "[declared-census] decl key={:#x} slot={} name={} offset={} size={} type={:?} flag={:?} imm={} quasi={}",
+                row.key,
+                decl_slot,
+                field.field_key,
+                field.offset,
+                field.field_size,
+                field.field_type,
+                field.field_flag,
+                field.is_immutable,
+                field.is_quasi_immutable,
+            );
+        }
+
+        if let Some(spec) = first {
+            let packed_only = spec
+                .all_fielddescrs
+                .iter()
+                .filter(|packed_field| {
+                    let intern_key = packed_field_intern_key(packed_field);
+                    let packed_key = packed_field.field_key();
+                    !row.fields
+                        .iter()
+                        .any(|field| intern_key == field.field_key || packed_key == field.field_key)
+                })
+                .count();
+            eprintln!(
+                "[declared-census] extra key={:#x} packed_only={}",
+                row.key, packed_only,
+            );
+        }
+
+        let source = if let Some(spec) = first {
+            let shipped = row
+                .fields
+                .iter()
+                .filter(|field| !field.is_header)
+                .all(|field| {
+                    spec.all_fielddescrs.iter().position(|packed_field| {
+                        packed_field_intern_key(packed_field) == field.field_key
+                            || packed_field.field_key() == field.field_key
+                    }) == Some(field.index_in_parent)
+                });
+            if shipped { "shipped" } else { "declared" }
+        } else {
+            "declared"
+        };
+        eprintln!(
+            "[declared-census] producer key={:#x} listed={} source={}",
+            row.key,
+            row.fields.len(),
+            source,
+        );
+
+        if matching.is_empty() {
+            let decl_leaf = census_last_path_segment(&spelling);
+            let mut printed = 0usize;
+            for spec in &records {
+                if printed >= 3 {
+                    break;
+                }
+                let rec_owner = census_packed_layout_owner(spec);
+                let rec_leaf = census_last_path_segment(rec_owner);
+                if spelling == "?" || decl_leaf.is_empty() || rec_leaf != decl_leaf {
+                    continue;
+                }
+                eprintln!(
+                    "[declared-census] cand key={:#x} rec_type_id={:#x} rec_owner={} rec_gc={} rec_size={} decl_size={}",
+                    row.key, spec.type_id, rec_owner, spec.is_gc_managed, spec.size, row.size,
+                );
+                let via = census_hash_reproduces(rec_owner, spec.type_id).unwrap_or("none");
+                eprintln!(
+                    "[declared-census] cand_hash key={:#x} rec_type_id={:#x} rec_owner={} via={} spelling={}",
+                    row.key, spec.type_id, rec_owner, via, rec_owner,
+                );
+                printed += 1;
+            }
+        }
+    }
+}
+
 /// `descr.py` `get_size_descr` / `get_field_descr` return the cached descr.
 /// `force_declared_group` already published this STRUCT, so rebuilding it
 /// from the serialized spec would clone every field name and mint a second
@@ -20030,7 +20744,13 @@ fn mint_field(
     // `descr.py fielddescr.parent_descr = get_size_descr(gccache, STRUCT,
     // vtable)`; the analyzer has no vtable surface, so 0 — a runtime publish
     // that carries one wins the slot either way.
-    let _parent = gc.get_size_descr(struct_key.clone(), *struct_size, 0, false);
+    let _parent = gc.get_size_descr_fieldless(
+        struct_key.clone(),
+        *struct_size,
+        0,
+        false,
+        majit_ir::descr::FieldlessShell::HostGroupPending,
+    );
     Some(gc.get_field_descr(
         struct_key,
         field_name,

@@ -9,7 +9,7 @@ use majit_ir::operand::Operand;
 ///
 /// When the same pure operation is seen again with the same arguments,
 /// the cached result is returned instead of recomputing.
-use majit_ir::{Op, OpCode, OpRc, OpRef, Value};
+use majit_ir::{CompileArena, Op, OpCode, OpRc, OpRef, Value};
 
 use crate::optimizeopt::info::{PreambleOp, PtrInfoExt};
 use crate::optimizeopt::{OptContext, Optimization, OptimizationResult};
@@ -1102,11 +1102,12 @@ fn lookup_call_pure_result(
 /// (`Cow::Borrowed`), so `op` is that producer. A `Replace` result owns a
 /// new `Op`; mint it the way the optimizer does for `Replace`
 /// (`replace_op_with` / `link_replaced_producer`).
-fn postponed_received_nextop(op: &Op, op_rc: &OpRc) -> OpRc {
+fn postponed_received_nextop(op: &Op, op_rc: &OpRc, arena: &CompileArena) -> OpRc {
     if std::ptr::eq(op, op_rc.as_ref()) {
         op_rc.clone()
     } else {
-        let created = OpRc::new(op.clone());
+        let created = OpRc::new_in(arena, op.clone());
+        arena.adopt_op(&created);
         OptContext::link_replaced_producer(op_rc, &created);
         created
     }
@@ -1177,7 +1178,7 @@ fn propagate_shared(
     let ovf = postponed.is_some();
     let nextop = postponed
         .is_some()
-        .then(|| postponed_received_nextop(op, op_rc));
+        .then(|| postponed_received_nextop(op, op_rc, &ctx.arena));
     let content: &Op = match postponed.as_ref() {
         Some(p) => p,
         None => op,
@@ -2479,10 +2480,10 @@ mod tests {
             ],
         ));
         let replacement = Op::new(OpCode::FloatNeg, std::slice::from_ref(&original.arg(0)));
-        let nextop = postponed_received_nextop(&replacement, &original);
+        let nextop = postponed_received_nextop(&replacement, &original, &arena);
         assert_eq!(nextop.opcode, OpCode::FloatNeg);
         assert!(!OpRc::ptr_eq(&nextop, &original));
-        let same = postponed_received_nextop(original.as_ref(), &original);
+        let same = postponed_received_nextop(original.as_ref(), &original, &arena);
         assert!(OpRc::ptr_eq(&same, &original));
     }
 

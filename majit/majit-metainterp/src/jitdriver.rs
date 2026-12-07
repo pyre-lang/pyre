@@ -8595,6 +8595,8 @@ impl<S: JitState> JitDriver<S> {
                 .borrow_mut()
                 .state_field_layout = self.state_field_layout.clone();
         }
+        let vinfo = self.meta.virtualizable_info();
+        let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo);
         let cpu = self.meta.blackhole_cpu();
         let jitdrivers_sd = bh_jitdrivers_sd(&self.meta.staticdata);
         let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
@@ -8613,9 +8615,7 @@ impl<S: JitState> JitDriver<S> {
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
                 Some(&self.meta.staticdata.virtualref_info as &dyn crate::resume::VRefInfo),
-                self.meta
-                    .virtualizable_info()
-                    .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
+                vinfo.map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
                 None,
                 all_virtuals,
                 allocator,
@@ -8623,7 +8623,6 @@ impl<S: JitState> JitDriver<S> {
             )
         };
         {
-            let seed_vinfo_ptr = seed_deopt_vinfo_ptr(self.meta.virtualizable_info());
             if !seed_vinfo_ptr.is_null() {
                 let mut current = Some(&mut *bh);
                 while let Some(frame) = current {

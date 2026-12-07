@@ -20815,11 +20815,11 @@ fn resolve_fail_locs_and_stamp(
         if !(fd.is_resume_guard() || fd.is_resume_guard_copied()) {
             continue;
         }
-        let rd_locs: majit_ir::RdLocs = info
-            .fail_locs
-            .iter()
-            .map(|&loc| u16::try_from(loc).expect("failarg frame location must fit rd_locs"))
-            .collect();
+        let rd_locs = majit_ir::RdLocs::from_exact_iter(
+            info.fail_locs
+                .iter()
+                .map(|&loc| u16::try_from(loc).expect("failarg frame location must fit rd_locs")),
+        );
         fd.set_rd_locs(rd_locs);
     }
 }

@@ -931,6 +931,80 @@ impl VirtualizableInfo {
         self.has_vable_token
     }
 
+    /// The `get_field_descr` rows `build_descriptors` asks VTYPE for, in
+    /// ascending offset (`lltype.Struct._names` order).
+    pub fn field_specs(&self, owner: &str) -> Vec<majit_ir::descr::SimpleFieldDescrSpec> {
+        let spec = |field_key: &str,
+                    offset: usize,
+                    field_size: usize,
+                    field_type: Type,
+                    flag: majit_ir::ArrayFlag| {
+            majit_ir::descr::SimpleFieldDescrSpec {
+                index: u32::MAX,
+                field_key: field_key.to_string(),
+                name: format!("{owner}.{field_key}"),
+                offset,
+                field_size,
+                field_type,
+                is_immutable: false,
+                is_quasi_immutable: false,
+                flag,
+                virtualizable: false,
+                index_in_parent: 0,
+                is_class_word: Some(false),
+                load_is_acquire: false,
+                store_is_release: false,
+            }
+        };
+        let mut specs = Vec::new();
+        if self.has_vable_token() {
+            specs.push(spec(
+                "vable_token",
+                self.token_offset,
+                item_size_for_type(Type::Ref),
+                Type::Ref,
+                majit_ir::ArrayFlag::Pointer,
+            ));
+        }
+        for field in &self.static_fields {
+            let flag = if field.field_type == Type::Int && !field.field_signed {
+                majit_ir::ArrayFlag::Unsigned
+            } else {
+                majit_ir::ArrayFlag::from_field_type(field.field_type)
+            };
+            specs.push(spec(
+                &field.name,
+                field.offset,
+                field.field_size,
+                field.field_type,
+                flag,
+            ));
+        }
+        for array in &self.array_fields {
+            specs.push(spec(
+                &array.name,
+                array.field_offset,
+                std::mem::size_of::<usize>(),
+                Type::Ref,
+                majit_ir::ArrayFlag::Pointer,
+            ));
+        }
+        specs.sort_by_key(|row| row.offset);
+        if let Some(pair) = specs
+            .windows(2)
+            .find(|pair| pair[0].offset == pair[1].offset)
+        {
+            panic!(
+                "VirtualizableInfo::field_specs: two rows share offset {} ({} and {})",
+                pair[0].offset, pair[0].field_key, pair[1].field_key
+            );
+        }
+        for (index, row) in specs.iter_mut().enumerate() {
+            row.index_in_parent = index;
+        }
+        specs
+    }
+
     /// Set token to TOKEN_TRACING_RESCALL before a residual call.
     ///
     /// The token tells the runtime that JIT tracing is active and a

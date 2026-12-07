@@ -226,6 +226,7 @@ pub unsafe fn bytes_block_chars(block: *const BytesBlock) -> &'static [u8] {
 /// [`BytesBlock`] is that `STR`. Same object layout as W_BytearrayObject
 /// but without setitem/extend.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("data", "len")]
 pub struct W_BytesObject {
     pub ob_header: PyObject,
     pub data: *const BytesBlock,

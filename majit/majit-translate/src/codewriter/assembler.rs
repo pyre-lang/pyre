@@ -6421,7 +6421,7 @@ fn bh_uses_instance_layout(owner: &str, owner_id: Option<majit_ir::descr::Struct
     }
 }
 
-fn bh_size_spec_for(
+pub(crate) fn bh_size_spec_for(
     cc: &CallControl,
     owner: &str,
     owner_id: Option<majit_ir::descr::StructId>,

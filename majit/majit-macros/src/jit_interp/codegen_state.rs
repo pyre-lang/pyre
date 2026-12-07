@@ -89,18 +89,43 @@ pub(crate) fn vable_interned_array_descr_tokens(
 /// `cpu.sizeof(VTYPE)` → `descr.py get_size_descr(gccache, STRUCT)`.
 /// No `jit_struct!` / `path_hash_stripped_crate` producer keys a generated
 /// heap Frame or stack state; identity is `path_hash(type_name::<T>())`.
-/// Assumes `__gc` is in scope.
+/// Assumes `__info` and `__gc` are in scope.
+///
+/// The list is the fields the `#[jit_interp]` declaration names, not every
+/// field of the Rust struct; a proc macro cannot see a foreign struct's
+/// definition. Undeclared fields have no descr on any path, so no reader
+/// can ask for their slot.
 fn interned_size_descr_tokens(ty: &impl quote::ToTokens) -> TokenStream {
-    quote! {
-        __gc.get_size_descr(
-            majit_ir::descr::LLType::Struct(
-                majit_ir::descr::path_hash(::std::any::type_name::<#ty>()),
-            ),
-            ::std::mem::size_of::<#ty>(),
-            0,
-            false,
-        )
-    }
+    quote! {{
+        let __name = ::std::any::type_name::<#ty>();
+        let __specs = __info.field_specs(__name);
+        if __specs.is_empty() {
+            __gc.get_size_descr_fieldless(
+                majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(__name)),
+                ::std::mem::size_of::<#ty>(),
+                0,
+                false,
+                majit_ir::descr::FieldlessShell::NoFields,
+            )
+        } else {
+            let __listed: majit_ir::descr::DescrRef = __gc
+                .get_size_descr_listed(
+                    u32::MAX,
+                    ::std::mem::size_of::<#ty>(),
+                    0,
+                    majit_ir::descr::path_hash(__name),
+                    0,
+                    true,
+                    false,
+                    false,
+                    &__specs,
+                    &[],
+                    &[],
+                )
+                .size_descr;
+            __listed
+        }
+    }}
 }
 
 pub(crate) fn vable_array_add_tokens(
@@ -227,7 +252,8 @@ fn heap_frame_virtualizable_methods(
             #(#field_adds)*
             let mut __gc = majit_ir::descr::gc_cache().lock();
             #(#array_adds)*
-            Some(__info.finalize_arc(#size_descr))
+            let __size_descr = #size_descr;
+            Some(__info.finalize_arc(__size_descr))
         }
 
         fn virtualizable_heap_ptr(
@@ -1788,7 +1814,8 @@ fn generate_state_fields_jit_state(
                 #(#scalar_field_parts)*
                 #(#virt_array_field_parts)*
                 let mut __gc = majit_ir::descr::gc_cache().lock();
-                Some(__info.finalize_arc(#size_descr))
+                let __size_descr = #size_descr;
+                Some(__info.finalize_arc(__size_descr))
             }
 
             fn virtualizable_heap_ptr(

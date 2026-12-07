@@ -7,6 +7,7 @@ use crate::pyobject::*;
 /// Layout: `[ob_header: PyObject { ob_type, w_class } | real: f64 | imag: f64]`
 /// Mirrors `Objects/complexobject.c`'s `Py_complex cval { double real; double imag }`.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("real", "imag")]
 pub struct W_ComplexObject {
     pub ob_header: PyObject,
     pub real: f64,

@@ -396,13 +396,18 @@ fn forget_optimization_info<T: OptimizationInfoItem>(items: &[T]) {
     }
 }
 
-/// `history.py` `Const` objects in `ResOp.args` stay reachable after
-/// `compile.py` `forget_optimization_info` clears `_forwarded`. `Operand` is
-/// `Copy` and names an `OP_CONST` cell without a count, so the compile
-/// arena must adopt those cells (`CompileArena::adopt_closure`) before
-/// the slot drops.
-fn adopt_ops_constants(arena: &majit_ir::CompileArena, ops: &[OpRc]) {
-    arena.adopt_args_of(ops);
+/// Gated producer-held audit for a compiled op list (`CompileArena::audit_args_held`).
+/// Release builds are empty. Unexercised sites keep `CompileArena::adopt_args_of`
+/// at the call site (`history.py` Const cells named by `Operand` after
+/// `compile.py` `forget_optimization_info`).
+#[inline(always)]
+fn audit_ops_held(arena: &majit_ir::CompileArena, site: &'static str, ops: &[OpRc]) {
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    arena.audit_args_held(site, ops);
+    #[cfg(not(any(debug_assertions, feature = "jit-audits")))]
+    {
+        let _ = (arena, site, ops);
+    }
 }
 
 trait OptimizationInfoItem {
@@ -2083,6 +2088,7 @@ fn remap_densified(replacements: &crate::FxIndexMap<OpRef, Operand>, operand: &O
 fn densify_root_loop_inputargs(
     args: &[OpRef],
     ops: &[majit_ir::OpRc],
+    arena: &majit_ir::CompileArena,
 ) -> (Vec<InputArgRc>, Vec<majit_ir::OpRc>) {
     let mut replacements: crate::FxIndexMap<OpRef, majit_ir::operand::Operand> =
         crate::FxIndexMap::default();
@@ -2099,7 +2105,11 @@ fn densify_root_loop_inputargs(
                     opref
                 ),
             };
-            let dense = InputArgRc::new(InputArg::from_type(tp, position as u32));
+            // compile.py `loop.inputargs = start_state.renamed_inputargs`
+            // is a Box rebind, not a second object. The dense payload is
+            // still a fresh InputArg here; keep it on this compile's arena.
+            let dense = InputArg::from_type_rc(tp, position as u32);
+            arena.adopt_inputarg(&dense);
             replacements.insert(opref, Operand::from_bound_inputarg(&dense));
             dense
         })
@@ -2114,7 +2124,8 @@ fn densify_root_loop_inputargs(
         for operand in op.args_slice() {
             args.push(remap_densified(&replacements, operand));
         }
-        let cloned = OpRc::new(op.copy_and_change(op.opcode, Some(&args), None));
+        let cloned = OpRc::new_in(arena, op.copy_and_change(op.opcode, Some(&args), None));
+        arena.adopt_op(&cloned);
         if let Some(failargs) = op.guard_fail_args() {
             let mut mapped = majit_ir::resoperation::OpArgVec::new();
             for operand in failargs.iter() {
@@ -9954,6 +9965,10 @@ impl<M: Clone> MetaInterp<M> {
         // then dropped, so `ExportedState.adopt_exported_graph` saw released
         // Ops (`unroll.py export_state` `runtime_boxes`).
         let mut trace = recorder.to_tree_loop();
+        // `unroll.py export_state` `runtime_boxes` are these jumpargs. Capture
+        // the recorder arena before `cut_trace_from` mints a suffix arena
+        // (`opencoder.py` `CutTrace`) and drops the source TreeLoop.
+        let jumparg_arena = Rc::clone(&trace.arena);
         let (snapshot_recorder, _recorder_keepalive) = if number_from_recorder {
             (Some(recorder), None)
         } else {
@@ -10107,6 +10122,14 @@ impl<M: Clone> MetaInterp<M> {
         let prior_front_target_tokens: Vec<std::sync::Arc<crate::history::TargetToken>> =
             Vec::new();
         let mut unroll_opt = crate::optimizeopt::unroll::UnrollOptimizer::new();
+        // Residual compiled ops still name recorder boxes (`history.py`
+        // `TreeLoop.inputargs`, `opencoder.py` `Trace.get_iter` identity).
+        // `UnrollOptimizer::new` mints a fresh compile arena; parent the
+        // older trace arena so those boxes stay in the keepalive DAG.
+        unroll_opt.compile_arena.add_parent(&trace.arena);
+        // Jumpargs named by `runtime_boxes` stay on `jumparg_arena` when a
+        // cut replaced `trace.arena` (`compile.py` `trace.cut_trace_from`).
+        unroll_opt.compile_arena.add_parent(&jumparg_arena);
         unroll_opt.enable_opts = enable_opts.clone();
         unroll_opt.supports_efficient_uint_mul_high =
             self.backend.supports_efficient_uint_mul_high();
@@ -10412,7 +10435,7 @@ impl<M: Clone> MetaInterp<M> {
                                 }
                                 retried_without_unroll = true;
                                 constants = retry_constants;
-                                unroll_opt.compile_arena.adopt_all_from(&simple_opt.arena);
+                                unroll_opt.compile_arena.add_parent(&simple_opt.arena);
                                 let ni = simple_opt.final_num_inputs();
                                 let deps = std::mem::take(&mut simple_opt.quasi_immutable_deps);
                                 // Return descrs to unroll_opt so take_back_all_descrs
@@ -10479,7 +10502,9 @@ impl<M: Clone> MetaInterp<M> {
                 // convert at this (vec_all-gated) boundary.
                 // `Op::clone` resets `_forwarded`; adopt Const cells first
                 // so the copied `OP_CONST` args stay alive (`history.py` Const).
-                adopt_ops_constants(&unroll_opt.compile_arena, &optimized_ops);
+                audit_ops_held(&unroll_opt.compile_arena, "loop_vec", &optimized_ops);
+                // unexercised by the arena audit; walk kept
+                unroll_opt.compile_arena.adopt_args_of(&optimized_ops);
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
                 let vec_arena = Rc::clone(&unroll_opt.compile_arena);
                 crate::optimizeopt::vector::apply_loop_vectorization(
@@ -10563,7 +10588,8 @@ impl<M: Clone> MetaInterp<M> {
         let _keep_pre_dense;
         let (root_inputargs, mut optimized_ops) = match renamed_root_args {
             Some(args) => {
-                let densified = densify_root_loop_inputargs(&args, &optimized_ops);
+                let densified =
+                    densify_root_loop_inputargs(&args, &optimized_ops, &unroll_opt.compile_arena);
                 // Unmatched densify args still name the pre-copy producers.
                 _keep_pre_dense = optimized_ops;
                 densified
@@ -10868,7 +10894,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&unroll_opt.compile_arena, &compiled_ops);
+        audit_ops_held(&unroll_opt.compile_arena, "loop", &compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -11827,7 +11853,7 @@ impl<M: Clone> MetaInterp<M> {
         // producers are adopted so this arena is a superset of the
         // exported graph. Phase 2 later adopts it via imported_state.
         let retrace_iter_arena = CompileArena::new();
-        retrace_iter_arena.adopt_all_from(&partial.arena);
+        retrace_iter_arena.add_parent(&partial.arena);
         let (
             green_key,
             driver_descriptor,
@@ -11932,6 +11958,10 @@ impl<M: Clone> MetaInterp<M> {
             // Decode snapshots and copy `FrontendSlot.concrete` while
             // `walk_active_trace_refs` still forwards this recorder.
             let parked_trace = self.compile_tracing.as_mut().unwrap().snapshot_tree_loop();
+            // `unroll.py export_state` `runtime_boxes` are jumpargs on this
+            // recorder arena. Parent it before `cut_trace_from` replaces
+            // `trace.arena` (`opencoder.py` `CutTrace`).
+            retrace_iter_arena.add_parent(&parked_trace.arena);
             let ctx = self.compile_tracing.take().unwrap();
             let runtime_boxes: Vec<Operand> = jump_args
                 .iter()
@@ -12033,6 +12063,9 @@ impl<M: Clone> MetaInterp<M> {
             .max_retrace_guards();
         let (enable_opts, pureop_historylength) = self.snapshot_compiling_opt_params();
         let mut unroll_opt = crate::optimizeopt::unroll::UnrollOptimizer::new();
+        // Residual retrace ops still name recorder boxes (`history.py`
+        // `TreeLoop.inputargs`, `opencoder.py` `Trace.get_iter` identity).
+        unroll_opt.compile_arena.add_parent(&trace.arena);
         unroll_opt.enable_opts = enable_opts;
         unroll_opt.supports_efficient_uint_mul_high =
             self.backend.supports_efficient_uint_mul_high();
@@ -12334,7 +12367,9 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&unroll_opt.compile_arena, &combined_ops);
+        audit_ops_held(&unroll_opt.compile_arena, "retrace", &combined_ops);
+        // unexercised by the arena audit; walk kept
+        unroll_opt.compile_arena.adopt_args_of(&combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -12599,7 +12634,9 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py:589-599 `debug_start("jit-backend") +
         // profiler.start_backend() ... try: do_compile_bridge ... finally:
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
-        adopt_ops_constants(&unroll_opt.compile_arena, &combined_ops);
+        audit_ops_held(&unroll_opt.compile_arena, "retrace_bridge", &combined_ops);
+        // unexercised by the arena audit; walk kept
+        unroll_opt.compile_arena.adopt_args_of(&combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
@@ -13462,7 +13499,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&optimizer.arena, &optimized_ops);
+        audit_ops_held(&optimizer.arena, "finish", &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -13902,7 +13939,9 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&optimizer.arena, &compiled_ops);
+        audit_ops_held(&optimizer.arena, "simple_loop", &compiled_ops);
+        // unexercised by the arena audit; walk kept
+        optimizer.arena.adopt_args_of(&compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -16341,7 +16380,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&optimizer.arena, &optimized_ops);
+        audit_ops_held(&optimizer.arena, "entry_bridge", &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&entry_inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -17096,7 +17135,7 @@ impl<M: Clone> MetaInterp<M> {
             // profiler.start_backend() ... try: do_compile_bridge ...
             // finally: ... profiler.end_backend() +
             // debug_stop("jit-backend")`.
-            adopt_ops_constants(&optimizer.arena, &optimized_ops);
+            audit_ops_held(&optimizer.arena, "bridge", &optimized_ops);
             forget_optimization_info(&optimized_ops);
             forget_optimization_info(bridge_inputargs);
             // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
@@ -33702,7 +33741,7 @@ mod tests {
                 .map(|a| majit_ir::operand::Operand::bound_from_opref_in(a, &arena))
                 .collect(),
         );
-        let (inputargs, ops) = densify_root_loop_inputargs(&renamed, &[guard]);
+        let (inputargs, ops) = densify_root_loop_inputargs(&renamed, &[guard], &arena);
         assert_eq!(
             inputargs.iter().map(|arg| arg.opref()).collect::<Vec<_>>(),
             vec![
@@ -38158,6 +38197,8 @@ mod tests {
         );
         assert_eq!(prepared.inputargs[1].get_value(), Some(Value::Int(22)));
         let mut unroll_opt = crate::optimizeopt::unroll::UnrollOptimizer::new();
+        unroll_opt.compile_arena.add_parent(&rec.arena);
+        unroll_opt.compile_arena.add_parent(&arena);
         unroll_opt.trace_inputargs = prepared
             .inputargs
             .iter()

@@ -549,16 +549,29 @@ impl OptVirtualize {
                 PtrInfo::VirtualStruct(v) => Some(v.descr.clone()),
                 _ => None,
             });
-        let field_idx = parent_list_slot_in(owner.as_ref(), field_descr);
+        // virtualize.py optimize_SETFIELD_GC / optimize_GETFIELD_GC_I test
+        // `opinfo is not None and opinfo.is_virtual()` before any field work.
+        let struct_is_virtual = struct_box
+            .as_ref()
+            .and_then(Operand::ptr_info)
+            .is_some_and(|info| info.is_virtual());
+        let field_idx = if struct_is_virtual {
+            parent_list_slot_in(owner.as_ref(), field_descr)
+        } else {
+            0
+        };
         let is_typeptr = field_descr.is_typeptr();
         // Pre-extract constant value before mutable borrow of ptr_info.
         // Class pointer may be stored as Value::Int OR Value::Ref.
-        let value_as_constant: Option<usize> =
+        let value_as_constant: Option<usize> = if struct_is_virtual {
             ctx.get_constant_box(op.arg_ref(1)).and_then(|v| match v {
                 majit_ir::Value::Int(i) => Some(i as usize),
                 majit_ir::Value::Ref(gc) => Some(gc.as_usize()),
                 _ => None,
-            });
+            })
+        } else {
+            None
+        };
 
         // RPython virtualize.py:200-202: virtual SetfieldGc always updates
         // the field, even for imported virtual heads. Body computation must
@@ -734,7 +747,17 @@ impl OptVirtualize {
                 PtrInfo::VirtualStruct(v) => Some(v.descr.clone()),
                 _ => None,
             });
-        let field_idx = parent_list_slot_in(owner.as_ref(), field_descr);
+        // virtualize.py optimize_SETFIELD_GC / optimize_GETFIELD_GC_I test
+        // `opinfo is not None and opinfo.is_virtual()` before any field work.
+        let struct_is_virtual = struct_box
+            .as_ref()
+            .and_then(Operand::ptr_info)
+            .is_some_and(|info| info.is_virtual());
+        let field_idx = if struct_is_virtual {
+            parent_list_slot_in(owner.as_ref(), field_descr)
+        } else {
+            0
+        };
         let is_typeptr = field_descr.is_typeptr();
         let is_raw_op = matches!(
             op.opcode,
@@ -2380,6 +2403,12 @@ pub(crate) fn slot_in_field_list(
     fields: &[Arc<dyn FieldDescr>],
     field: &dyn FieldDescr,
 ) -> Option<u32> {
+    let minted = field.index_in_parent();
+    if let Some(slot) = fields.get(minted)
+        && std::ptr::addr_eq(Arc::as_ptr(slot), field as *const dyn FieldDescr)
+    {
+        return Some(minted as u32);
+    }
     if let Some(i) = fields.iter().position(|slot| {
         slot.index() == field.index()
             && slot.offset() == field.offset()
@@ -2388,7 +2417,6 @@ pub(crate) fn slot_in_field_list(
     }) {
         return Some(i as u32);
     }
-    let minted = field.index_in_parent();
     if fields
         .get(minted)
         .is_some_and(|slot| slot_holds_field(slot.as_ref(), field))

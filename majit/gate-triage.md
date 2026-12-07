@@ -14,6 +14,7 @@ cover the condition they diagnose.
 
 | gate | default | purpose and retirement condition |
 |---|---|---|
+| `MAJIT_ARENA_AUDIT_SITES` | OFF | Prints `[arena-audit] site=` at each `audit_closure_held` / `audit_args_held` call (`compile_arena.rs` `note_audit_site`); remove when the parent-held compile-arena closure audit is covered by ordinary tests. |
 | `MAJIT_CALLEE_CENSUS` | OFF | Reports resolved and unresolved translation callees; remove when every supported callee is classified. |
 | `MAJIT_CALLEE_CENSUS_ROWS` | value | Limits rows printed by `MAJIT_CALLEE_CENSUS`; remove with that census. |
 | `MAJIT_CALLEE_RCA` | OFF | Reports metainterpreter callee-resolution decisions; remove when those decisions are covered by focused tests. |

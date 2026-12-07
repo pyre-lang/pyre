@@ -2021,11 +2021,12 @@ mod tests {
         desc: &majit_jitcode::jitcode::PrebuiltInstanceConstDescriptor,
     ) -> majit_ir::descr::DescrRef {
         // descr.py get_size_descr cache[STRUCT].
-        majit_ir::descr::gc_cache().lock().get_size_descr(
+        majit_ir::descr::gc_cache().lock().get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(desc.type_id),
             desc.size,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         )
     }
 
@@ -2237,11 +2238,12 @@ mod tests {
     #[should_panic(expected = "foreign allocation layout")]
     fn materialize_prebuilt_instance_consts_panics_on_foreign_allocation_layout() {
         let type_id = majit_ir::descr::path_hash("c1i::ForeignLayoutEmpty");
-        let _ = majit_ir::descr::gc_cache().lock().get_size_descr(
+        let _ = majit_ir::descr::gc_cache().lock().get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(type_id),
             16,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         );
         let desc = prebuilt_instance_desc(0, 0, type_id, false);
         // Collector-less materialize takes the raw branch and does not call

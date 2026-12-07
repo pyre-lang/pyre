@@ -85,8 +85,16 @@ impl EmbeddedJitCodeTable {
         effect_mints: &[majit_ir::effectinfo::DescrMintEntry],
     ) -> &'static Self {
         for descr in &descrs {
-            if matches!(descr, CanonicalBhDescr::Field { .. }) {
-                crate::pyjitpl::dispatch::field_descr_ref_from_bh(descr);
+            match descr {
+                CanonicalBhDescr::Field { .. } => {
+                    crate::pyjitpl::dispatch::field_descr_ref_from_bh(descr);
+                }
+                CanonicalBhDescr::Size {
+                    all_fielddescrs, ..
+                } if !all_fielddescrs.is_empty() => {
+                    crate::pyjitpl::dispatch::size_descr_ref_from_bh(descr);
+                }
+                _ => {}
             }
         }
         super::frozen_effects::publish_mints(effect_mints);

@@ -942,28 +942,34 @@ impl BlackholeInterpreter {
         self.init_register_files_from_runtime_jitcode(jitcode);
         self.reset_position_state(position);
         if crate::bh_debug_enabled() {
-            let code = &self.jitcode.code;
-            let dest = position
-                .checked_sub(1)
-                .and_then(|i| code.get(i).copied())
-                .unwrap_or(0xff);
-            let start = position.saturating_sub(12);
-            let result_kind = self
-                .jitcode
-                .try_body()
-                .and_then(|body| body.resulttypes.as_ref())
-                .and_then(|types| types.get(&position).copied());
-            eprintln!(
-                "[bh-setpos] jitcode={:?} index={:?} position={position} code_len={} num_regs=({},{},{}) dest_byte={dest} resulttypes={result_kind:?} bytes[{start}..{position}]={:?}",
-                self.jitcode.name,
-                self.jitcode.try_index(),
-                self.jitcode.code.len(),
-                self.jitcode.num_regs_i(),
-                self.jitcode.num_regs_r(),
-                self.jitcode.num_regs_f(),
-                code.get(start..position.min(code.len())).unwrap_or(&[]),
-            );
+            self.trace_setposition(position);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_setposition(&self, position: usize) {
+        let code = &self.jitcode.code;
+        let dest = position
+            .checked_sub(1)
+            .and_then(|i| code.get(i).copied())
+            .unwrap_or(0xff);
+        let start = position.saturating_sub(12);
+        let result_kind = self
+            .jitcode
+            .try_body()
+            .and_then(|body| body.resulttypes.as_ref())
+            .and_then(|types| types.get(&position).copied());
+        eprintln!(
+            "[bh-setpos] jitcode={:?} index={:?} position={position} code_len={} num_regs=({},{},{}) dest_byte={dest} resulttypes={result_kind:?} bytes[{start}..{position}]={:?}",
+            self.jitcode.name,
+            self.jitcode.try_index(),
+            self.jitcode.code.len(),
+            self.jitcode.num_regs_i(),
+            self.jitcode.num_regs_r(),
+            self.jitcode.num_regs_f(),
+            code.get(start..position.min(code.len())).unwrap_or(&[]),
+        );
     }
 
     /// blackhole.py `get_portal_runner(jdindex)`.
@@ -1344,6 +1350,15 @@ impl BlackholeInterpreter {
     /// Returns Ok(exc) where exc is the exception to propagate to caller (0 = none),
     /// or Err(JitException) for JIT-level control flow exits.
     pub fn resume_mainloop(&mut self, current_exc: i64) -> Result<i64, JitException> {
+        let explicit_roots = self.chain_needs_run_rooting();
+        self.resume_mainloop_in_chain(current_exc, explicit_roots)
+    }
+
+    pub(crate) fn resume_mainloop_in_chain(
+        &mut self,
+        current_exc: i64,
+        explicit_roots: bool,
+    ) -> Result<i64, JitException> {
         // blackhole.py:1614-1618
         // If there is a current exception, raise it now
         // (it may be caught by a catch_operation in this frame)
@@ -1364,7 +1379,7 @@ impl BlackholeInterpreter {
         // blackhole.py `_resume_mainloop` does not catch
         // ContinueRunningNormally; it propagates out to `_run_forever`
         // and then to `handle_jitexception` (warmspot.py).
-        match self.run() {
+        match self.run_with_rooting(explicit_roots) {
             BhRunOutcome::ContinueRunningNormally(args) => {
                 return Err(JitException::ContinueRunningNormally(args));
             }
@@ -1385,13 +1400,7 @@ impl BlackholeInterpreter {
         }
 
         if self.aborted {
-            if self.bail_residual.is_none() {
-                self.bail_residual = Some(format!(
-                    "blackhole abort in {} at {}",
-                    self.jitcode.name(),
-                    self.last_opcode_position
-                ));
-            }
+            self.note_abort_residual();
             // No upstream counterpart — see `JitException::BailToInterpreter`.
             // The abort leaves this frame unfinished at every level, so it
             // propagates instead of being absorbed: `Ok(0)` would have popped
@@ -1441,6 +1450,18 @@ impl BlackholeInterpreter {
 
         // blackhole.py:1645 — return no exception
         Ok(0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_abort_residual(&mut self) {
+        if self.bail_residual.is_none() {
+            self.bail_residual = Some(format!(
+                "blackhole abort in {} at {}",
+                self.jitcode.name(),
+                self.last_opcode_position
+            ));
+        }
     }
 
     // -- Bytecode reading helpers (matching MIFrame.next_u8/next_u16) --
@@ -1861,6 +1882,14 @@ impl BlackholeInterpreter {
     /// Whether `run` must walk the caller chain to install register /
     /// virtualizable roots. False when every frame is already registered
     /// and no heap virtualizable (`has_vable_token`) is attached.
+    ///
+    /// Pooled interpreters are registered for life (`acquire_interp`).
+    /// `seed_deopt_vinfo_ptr` still stamps a no-token state-field
+    /// `VirtualizableInfo` on every regex frame, and the vable register
+    /// scan below then walks the whole chain on every `run()` — O(frames²)
+    /// `gc_owns_object` probes per character, against a vtype that is
+    /// never a `NodeRec`. Skip that walk when every frame is already
+    /// rooted and no heap virtualizable is present.
     fn chain_needs_run_rooting(&self) -> bool {
         let mut frame = Some(self);
         while let Some(f) = frame {
@@ -1888,17 +1917,18 @@ impl BlackholeInterpreter {
     /// Returns `Some(args)` for `ContinueRunningNormally` (RPython: raise
     /// jitexc.ContinueRunningNormally propagates through run→_run_forever).
     pub fn run(&mut self) -> BhRunOutcome {
+        let explicit_roots = self.chain_needs_run_rooting();
+        self.run_with_rooting(explicit_roots)
+    }
+
+    /// `run` with the chain-rooting answer supplied by the caller.
+    /// `_run_forever` asks once for the whole chain: a suffix of a chain
+    /// that needs no explicit roots needs none either.
+    fn run_with_rooting(&mut self, explicit_roots: bool) -> BhRunOutcome {
         // rlib/jit.py we_are_jitted: true during tracing and blackholing.
         let _jitted = crate::JittedGuard::enter();
         let _bh_phase = majit_gc::BhProbePhase::enter("blackhole");
-        // Pooled interpreters are registered for life (`acquire_interp`).
-        // `seed_deopt_vinfo_ptr` still stamps a no-token state-field
-        // `VirtualizableInfo` on every regex frame, and the vable register
-        // scan below then walks the whole chain on every `run()` — O(frames²)
-        // `gc_owns_object` probes per character, against a vtype that is
-        // never a `NodeRec`. Skip that walk when every frame is already
-        // rooted and no heap virtualizable is present.
-        if !self.chain_needs_run_rooting() {
+        if !explicit_roots {
             return self.run_after_rooting();
         }
         self.run_with_explicit_roots()
@@ -3995,6 +4025,10 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
     // (`acquire_interp_new`); every interpreter `_run_forever` drives comes
     // from `acquire_interp`.
     debug_assert!(bh.rooted, "_run_forever on an interpreter outside the pool");
+    // The chain only shrinks inside this loop (`nextblackholeinterp.take()`
+    // and the portal frame `handle_jitexception` returns are both members
+    // of it), so the answer for the whole chain covers every later level.
+    let explicit_roots = bh.chain_needs_run_rooting();
     loop {
         // executioncontext.py enter: publish this level's frame as
         // `ec.topframeref` before its residuals run (pyjitpl multi-frame
@@ -4004,7 +4038,8 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
             on_enter_level(bh.virtualizable_ptr);
         }
         // blackhole.py:1754-1755
-        match bh.resume_mainloop(bh.pending_exc) {
+        debug_assert!(explicit_roots || !bh.chain_needs_run_rooting());
+        match bh.resume_mainloop_in_chain(bh.pending_exc, explicit_roots) {
             Ok(exc) => {
                 bh.pending_exc = exc;
             }
@@ -15089,18 +15124,38 @@ fn handler_setlistitem_gc_f(
 /// the opcode: the callee is owned by an `Arc` in this frame's jitcode pool or
 /// in the process-global pool (a back edge's target is kept alive by its
 /// caller), and neither changes while the handler runs.
+///
+/// `blackhole.py` `_get_method` argcode `'j'` is one indexed load
+/// `self.descrs[index]` plus `assert isinstance(value, JitCode)`. An executing
+/// `j` back edge names a callee that is alive: the owning edge in the jitcode
+/// table holds it — the same invariant `RuntimeBhDescr::as_jitcode_exec`
+/// documents. That helper still returns `None` for a dead back edge; this
+/// path does not consult it.
+#[inline(always)]
 fn read_inline_call_jitcode(
     bh: &BlackholeInterpreter,
     code: &[u8],
     p: usize,
 ) -> (usize, *const JitCode, usize) {
     let idx = (code[p] as usize) | ((code[p + 1] as usize) << 8);
-    let jitcode = bh
-        .jitcode
-        .descr_at(idx)
-        .and_then(crate::jitcode::RuntimeBhDescr::as_jitcode_exec)
-        .unwrap_or_else(|| panic!("inline_call: descrs[{idx}] is not a JitCode entry"));
-    (idx, jitcode as *const JitCode, p + 2)
+    let jitcode = match bh.jitcode.descr_at(idx) {
+        Some(jitcode::RuntimeBhDescr::JitCode(arc)) => std::sync::Arc::as_ptr(arc),
+        Some(jitcode::RuntimeBhDescr::JitCodeBackEdge(weak)) => {
+            debug_assert!(
+                weak.strong_count() != 0,
+                "executing j back edge names a live callee; the owning edge in the jitcode table holds it",
+            );
+            weak.as_ptr()
+        }
+        _ => read_inline_call_jitcode_not_jitcode(idx),
+    };
+    (idx, jitcode, p + 2)
+}
+
+#[cold]
+#[inline(never)]
+fn read_inline_call_jitcode_not_jitcode(idx: usize) -> *const JitCode {
+    panic!("inline_call: descrs[{idx}] is not a JitCode entry");
 }
 
 /// Whether `fnaddr` is a `symbolic_fnaddr_for_path` hash rather than a real

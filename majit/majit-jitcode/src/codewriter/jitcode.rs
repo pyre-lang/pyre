@@ -2366,6 +2366,29 @@ impl BhFieldSpec {
         }
     }
 
+    /// The `get_field_descr` arguments this serialized row stands for.
+    pub fn simple_field_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
+        majit_ir::descr::SimpleFieldDescrSpec {
+            index: self.index,
+            field_key: self.field_key().to_string(),
+            // Carry the producer's declaration through unchanged, `None` included:
+            // a spec that declared nothing leaves the question to the name
+            // fallback rather than arriving as a declaration of the guess.
+            is_class_word: self.is_class_word,
+            name: self.name.clone(),
+            offset: self.offset,
+            field_size: self.field_size,
+            field_type: self.field_type,
+            is_immutable: self.is_immutable,
+            is_quasi_immutable: self.is_quasi_immutable,
+            flag: self.field_flag,
+            virtualizable: false,
+            index_in_parent: self.index_in_parent,
+            load_is_acquire: self.load_is_acquire,
+            store_is_release: self.store_is_release,
+        }
+    }
+
     /// Whether two serialized field rows describe the same PyPy
     /// `FieldDescr` layout.  `GcCache.get_field_descr` keys the descriptor
     /// by `(STRUCT, fieldname)`; its synthesized `name` is only the printable

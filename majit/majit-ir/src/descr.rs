@@ -675,7 +675,7 @@ fn simple_size_needs_mint_tid(sd: &SimpleSizeDescr) -> bool {
         && sd.cache_key() != 0
         && !sd.collector_tid_is_fixed()
         && !simple_size_carries_collector_tid(sd)
-        && !(sd.fieldless_shell_mint && sd.all_fielddescrs().is_empty())
+        && !sd.is_fieldless_shell()
 }
 
 /// Descriptor-cache identity for a named low-level struct.
@@ -2604,12 +2604,13 @@ impl GcCache {
     /// TypeLayoutBuilder.get_type_id`). A fieldless shell waits for
     /// `heaptracker.all_fielddescrs`. A registered collector tid from
     /// `_cache_gcstruct2vtable` is the vtable object's TypeIdCell.
-    pub fn get_size_descr(
+    pub fn get_size_descr_fieldless(
         &mut self,
         key: LLType,
         size: usize,
         vtable: usize,
         immutable_flag: bool,
+        why: FieldlessShell,
     ) -> DescrRef {
         // descr.py:108-109: cache hit
         if let Some(descr) = self._cache_size.get(&key) {
@@ -2642,7 +2643,7 @@ impl GcCache {
         if cache_key != 0 {
             sd.set_cache_key(cache_key);
         }
-        sd.mark_fieldless_shell_mint();
+        sd.mark_fieldless_shell(why);
         FIELD_MINT
             .fieldless_size_shell_mints
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4188,7 +4189,7 @@ impl GcCache {
                 .get(&key)
                 .and_then(|old| old.as_any())
                 .and_then(|old| old.downcast_ref::<SimpleSizeDescr>())
-                .is_some_and(|old| old.fieldless_shell_mint)
+                .is_some_and(|old| old.fieldless_shell.is_some())
                 && descr
                     .as_size_descr()
                     .is_some_and(|sd| !sd.all_fielddescrs().is_empty());
@@ -5529,9 +5530,7 @@ pub struct RdLocs {
 
 impl RdLocs {
     pub fn new() -> Self {
-        Self {
-            inner: std::sync::Arc::from([]),
-        }
+        Self::default()
     }
 
     pub fn from_vec(v: Vec<u16>) -> Self {
@@ -6368,6 +6367,12 @@ pub trait SizeDescr: Descr {
     /// builder; the default is empty.
     fn all_fielddescrs(&self) -> &[Arc<dyn FieldDescr>] {
         &[]
+    }
+
+    /// A `get_size_descr` entry whose `heaptracker.all_fielddescrs` list was
+    /// never assigned.
+    fn is_fieldless_shell(&self) -> bool {
+        false
     }
 
     /// descr.py `self.gc_fielddescrs = gc_fielddescrs`, populated by
@@ -7959,6 +7964,19 @@ mod simple_field_descr_purity_tests {
     }
 }
 
+/// Why a `get_size_descr` mint carries no `heaptracker.all_fielddescrs` list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldlessShell {
+    /// The STRUCT has no non-Void leaf.
+    NoFields,
+    /// A STRUCT named only by an effect recipe; the recipe carries no layout.
+    EffectOnlyStruct,
+    /// No `StructLayout` exists for the STRUCT.
+    LayoutUnknown,
+    /// A host group publishes the list afterwards through `register_keyed_size`.
+    HostGroupPending,
+}
+
 /// Simple concrete SizeDescr.
 #[derive(Debug)]
 pub struct SimpleSizeDescr {
@@ -7978,9 +7996,9 @@ pub struct SimpleSizeDescr {
     /// landing on a different cache slot and breaking round-trip
     /// identity).
     cache_key: u64,
-    /// Census marker for a fieldless shell minted by `get_size_descr` before
-    /// any producer published the struct's positional field list.
-    fieldless_shell_mint: bool,
+    /// Census marker for a fieldless shell minted by `get_size_descr_fieldless`
+    /// before any producer published the struct's positional field list.
+    fieldless_shell: Option<FieldlessShell>,
     /// descr.py: SizeDescr.immutable_flag
     pub is_immutable: bool,
     vtable: usize,
@@ -8032,7 +8050,7 @@ impl Clone for SimpleSizeDescr {
             size: self.size,
             type_id: AtomicU32::new(self.type_id.load(Ordering::Relaxed)),
             cache_key: self.cache_key,
-            fieldless_shell_mint: self.fieldless_shell_mint,
+            fieldless_shell: self.fieldless_shell,
             is_immutable: self.is_immutable,
             vtable: self.vtable,
             is_gc_managed: self.is_gc_managed,
@@ -8074,7 +8092,7 @@ impl SimpleSizeDescr {
             size,
             type_id: AtomicU32::new(type_id),
             cache_key: 0,
-            fieldless_shell_mint: false,
+            fieldless_shell: None,
             is_immutable: false,
             vtable: 0,
             is_gc_managed: true,
@@ -8096,7 +8114,7 @@ impl SimpleSizeDescr {
             size,
             type_id: AtomicU32::new(type_id),
             cache_key: 0,
-            fieldless_shell_mint: false,
+            fieldless_shell: None,
             is_immutable: false,
             vtable,
             is_gc_managed: true,
@@ -8119,8 +8137,12 @@ impl SimpleSizeDescr {
         self.cache_key = key;
     }
 
-    fn mark_fieldless_shell_mint(&mut self) {
-        self.fieldless_shell_mint = true;
+    fn mark_fieldless_shell(&mut self, why: FieldlessShell) {
+        self.fieldless_shell = Some(why);
+    }
+
+    pub fn fieldless_reason(&self) -> Option<FieldlessShell> {
+        self.fieldless_shell
     }
 
     /// descr.py writes `sizedescr.all_fielddescrs = all_fielddescrs` onto
@@ -8264,6 +8286,9 @@ impl SizeDescr for SimpleSizeDescr {
                 .get()
                 .map_or(&[], Vec::as_slice)
         }
+    }
+    fn is_fieldless_shell(&self) -> bool {
+        self.fieldless_shell.is_some() && self.all_fielddescrs().is_empty()
     }
     fn gc_fielddescrs(&self) -> &[Arc<dyn FieldDescr>] {
         if !self.gc_fielddescrs.is_empty() {
@@ -8442,6 +8467,218 @@ fn share_struct_collector_tid(cached: &SimpleSizeDescr, built: &SimpleSizeDescr)
     }
 }
 
+impl GcCache {
+    /// descr.py get_size_descr with its `heaptracker.all_fielddescrs`
+    /// assignment: mints (or hits) `cache[STRUCT]` and every listed
+    /// `cache[STRUCT][fieldname]` under one borrow of the cache.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The argument order is the stable JIT IR/descriptor or generated-interpreter ABI shape; grouping it into a Rust-only options object would obscure opcode-field correspondence and macro call-site parity"
+    )]
+    pub fn get_size_descr_listed(
+        &mut self,
+        index: u32,
+        size: usize,
+        type_id: u32,
+        cache_key: u64,
+        vtable: usize,
+        is_gc_managed: bool,
+        headerless: bool,
+        is_immutable: bool,
+        field_specs: &[SimpleFieldDescrSpec],
+        extra_gc_fielddescrs: &[Arc<dyn FieldDescr>],
+        inlined_parent: &[Arc<SimpleFieldDescr>],
+    ) -> SimpleDescrGroup {
+        debug_assert!(
+            cache_key != 0,
+            "get_field_descr must not intern under STRUCT key 0"
+        );
+        let cache_key = if cache_key == 0 {
+            let display = field_specs.first().map(|s| s.name.as_str()).unwrap_or("");
+            struct_key_from_owner_or_name("", display).1
+        } else {
+            cache_key
+        };
+        let struct_key = LLType::struct_key(cache_key);
+        // Before `get_field_descr` below can normalise anything: the producer's own
+        // `index_in_parent` against the position it hands the field in.
+        census_spec_positions(field_specs);
+        // `descr.py get_field_descr` asks `get_vtable_for_gcstruct` before
+        // `get_size_descr`. Analyzer / BhDescr reconstruction pass vtable=0
+        // and a truncated cache-key tid; inject the registered object shape
+        // so the SizeDescr is born `is_object()` with the collector tid.
+        let (vtable, type_id) = self.object_shape_for_struct(cache_key, vtable, type_id);
+        // `heaptracker.py all_fielddescrs` recurses into an inlined
+        // `lltype.Struct` and extends the outer list with
+        // `get_field_descr(gccache, INNER, name)`. The class word is that
+        // leaf, so a headered group puts it at `all_fielddescrs[0]`. Any
+        // other extra edge is a traced pointer the positional list does not
+        // number (`vable_token`); it stays gc-only. Headerless layouts keep
+        // every extra edge gc-only.
+        let mut leading: Vec<Arc<dyn FieldDescr>> = Vec::new();
+        let mut gc_only: Vec<Arc<dyn FieldDescr>> = Vec::new();
+        for fd in extra_gc_fielddescrs {
+            if heaptracker_skips_listed_field(fd.as_ref()) {
+                continue;
+            }
+            if !headerless && fd.is_w_class() {
+                leading.push(fd.clone());
+            } else {
+                gc_only.push(fd.clone());
+            }
+        }
+        let leading_len = leading.len() + inlined_parent.len();
+        debug_assert!(
+            inlined_parent
+                .iter()
+                .enumerate()
+                .all(|(i, fd)| fd.index_in_parent() == leading.len() + i),
+            "an inlined parent field keeps its parent index"
+        );
+        // descr.py — cache-or-mint each FieldDescr by
+        // `(STRUCT, fieldname)` before freezing this producer's positional list.
+        let own_field_descrs: Vec<Arc<SimpleFieldDescr>> = field_specs
+            .iter()
+            .map(|spec| {
+                self.get_field_descr_declaring(
+                    struct_key.clone(),
+                    &spec.field_key,
+                    Some(spec.name.as_str()),
+                    spec.offset,
+                    spec.field_size,
+                    spec.field_type,
+                    spec.is_immutable,
+                    spec.is_quasi_immutable,
+                    spec.flag,
+                    spec.index,
+                    spec.virtualizable,
+                    // `Some` because `SimpleFieldDescrSpec.index_in_parent` is a
+                    // plain `usize` and CANNOT express the absence, not because
+                    // every spec resolved a slot: the spec factories in
+                    // `pyre-jit-trace/src/descr.rs` write literal `index_in_parent:
+                    // 0` at a dozen sites. So on this path `unresolved_claimed` is
+                    // an upper bound and `unresolved_placeholder` a lower one. The
+                    // bound is exact only for callers that hand the `Option` in
+                    // themselves — the deserialized-`BhDescr::Field` path.
+                    Some(spec.index_in_parent + leading_len),
+                    spec.is_class_word,
+                    spec.load_is_acquire,
+                    spec.store_is_release,
+                )
+            })
+            .collect();
+        let field_descrs: Vec<Arc<SimpleFieldDescr>> = inlined_parent
+            .iter()
+            .chain(own_field_descrs.iter())
+            .cloned()
+            .collect();
+        let mut all_fielddescrs: Vec<Arc<dyn FieldDescr>> = leading.to_vec();
+        all_fielddescrs.extend(
+            field_descrs
+                .iter()
+                .cloned()
+                .map(|field_descr| field_descr as Arc<dyn FieldDescr>),
+        );
+        let mut sd = SimpleSizeDescr::with_vtable(index, size, type_id, vtable);
+        sd.set_cache_key(cache_key);
+        sd.set_gc_managed(is_gc_managed);
+        sd.set_headerless(headerless);
+        // descr.py get_size_descr: SizeDescr(size, vtable, is_immutable) in one mint.
+        sd.is_immutable = is_immutable;
+        let mut sd = sd.with_all_fielddescrs(all_fielddescrs);
+        for fd in &gc_only {
+            sd = sd.with_extra_gc_fielddescr(fd.clone());
+        }
+        let size_descr = Arc::new(sd);
+        let size_ref = size_descr.clone() as DescrRef;
+        self.register_keyed_size(struct_key.clone(), size_ref);
+        // `descr.py get_size_descr` returns `cache[STRUCT]`, the one SizeDescr.
+        // The Arc just minted loses when the slot already holds the stamped
+        // owner; handing the loser back gives `NewWithVtable` a descr whose
+        // tid is still the truncated cache key.
+        let parent = self
+            ._cache_size
+            .get(&struct_key)
+            .cloned()
+            .unwrap_or_else(|| size_descr.clone() as DescrRef);
+        // descr.py — each shared field reports the current cached SizeDescr.
+        for fd in &own_field_descrs {
+            fd.set_parent_descr(&parent);
+        }
+        // The cache keeps one SizeDescr per struct key. Several classes share
+        // one layout (`W_ExceptionExtended`) and therefore one key, and each
+        // class has its own typeptr. Handing back the cached owner would stamp
+        // the first class's vtable onto every later `new_with_vtable`; the
+        // optimizer then proves `guard_class` against the live typeptr always
+        // fails (`rewrite.py optimize_GUARD_CLASS`). The allocation keeps the
+        // vtable it asked for, but `all_fielddescrs` is the cached ranking
+        // (`descr.py get_size_descr` is one field list per STRUCT;
+        // `heaptracker.all_fielddescrs` and `get_fielddescr_index_in` are one
+        // walk).
+        //
+        // Compare that full positional list, not `field_specs` alone. The
+        // leading class-word extra_gc leaf is `all_fielddescrs[0]`
+        // (`heaptracker.py` typeptr is skipped and the class word is the
+        // first numbered field); `field_specs` starts at the payload, so an
+        // equal-offset-bag check against cache[STRUCT] fails for every
+        // headered object STRUCT and the arm below would return the first
+        // class's descr.
+        let built = size_descr;
+        let incoming_offsets: Vec<usize> = built
+            .all_fielddescrs()
+            .iter()
+            .map(|field| field.offset())
+            .collect();
+        let size_descr = match try_downcast_arc::<SimpleSizeDescr>(parent) {
+            Ok(cached)
+                if vtable != 0
+                    && cached.vtable() != vtable
+                    && size_descr_same_struct_layout(&*cached, size, &incoming_offsets) =>
+            {
+                let fields = cached.all_fielddescrs().to_vec();
+                // `init_size_descr` stores one `get_type_id` on every SizeDescr
+                // of that TYPE. This clone keeps the allocation's typeptr, but
+                // it is still that STRUCT, so it carries the cached collector
+                // tid rather than the truncated cache key it was minted with.
+                let built = if fields.is_empty() {
+                    built
+                } else {
+                    Arc::new((*built).clone().with_all_fielddescrs(fields))
+                };
+                share_struct_collector_tid(&cached, &built);
+                built
+            }
+            // `size_descr_agrees_with_spec` is true for two different class
+            // typeptrs of the same size (`W_ExceptionExtended` shares one
+            // STRUCT). That is cache[STRUCT] identity, not the SizeDescr
+            // `new_with_vtable` must carry: only a matching typeptr, or a
+            // fieldless `get_size_descr` shell, may reuse the cached Arc.
+            Ok(cached)
+                if (cached.vtable() == vtable
+                    || (cached.all_fielddescrs().is_empty() && cached.vtable() == 0))
+                    && (size_descr_agrees_with_spec(&*cached, size, vtable)
+                        || size_descr_same_struct_layout(&*cached, size, &incoming_offsets)) =>
+            {
+                cached
+            }
+            // Incoming vtable 0 vs a published object vtable: keep the
+            // allocation's typeptr slot and take `init_size_descr`'s tid
+            // from cache[STRUCT] when the positional lists name one layout.
+            Ok(cached) => {
+                if size_descr_same_struct_layout(&*cached, size, &incoming_offsets) {
+                    adopt_cached_collector_tid(&built, &cached);
+                }
+                built
+            }
+            Err(_) => built,
+        };
+        SimpleDescrGroup {
+            size_descr,
+            field_descrs,
+        }
+    }
+}
+
 /// [`make_simple_descr_group_keyed_with_headerless`] for a STRUCT whose first
 /// field is an inlined parent STRUCT.
 ///
@@ -8468,194 +8705,19 @@ pub fn make_simple_descr_group_keyed_with_inlined_parent(
     extra_gc_fielddescrs: &[Arc<dyn FieldDescr>],
     inlined_parent: &[Arc<SimpleFieldDescr>],
 ) -> SimpleDescrGroup {
-    debug_assert!(
-        cache_key != 0,
-        "get_field_descr must not intern under STRUCT key 0"
-    );
-    let cache_key = if cache_key == 0 {
-        let display = field_specs.first().map(|s| s.name.as_str()).unwrap_or("");
-        struct_key_from_owner_or_name("", display).1
-    } else {
-        cache_key
-    };
-    let struct_key = LLType::struct_key(cache_key);
-    // Before `get_field_descr` below can normalise anything: the producer's own
-    // `index_in_parent` against the position it hands the field in.
-    census_spec_positions(field_specs);
-    let mut gc = gc_cache().lock();
-    // `descr.py get_field_descr` asks `get_vtable_for_gcstruct` before
-    // `get_size_descr`. Analyzer / BhDescr reconstruction pass vtable=0
-    // and a truncated cache-key tid; inject the registered object shape
-    // so the SizeDescr is born `is_object()` with the collector tid.
-    let (vtable, type_id) = gc.object_shape_for_struct(cache_key, vtable, type_id);
-    // `heaptracker.py all_fielddescrs` recurses into an inlined
-    // `lltype.Struct` and extends the outer list with
-    // `get_field_descr(gccache, INNER, name)`. The class word is that
-    // leaf, so a headered group puts it at `all_fielddescrs[0]`. Any
-    // other extra edge is a traced pointer the positional list does not
-    // number (`vable_token`); it stays gc-only. Headerless layouts keep
-    // every extra edge gc-only.
-    let mut leading: Vec<Arc<dyn FieldDescr>> = Vec::new();
-    let mut gc_only: Vec<Arc<dyn FieldDescr>> = Vec::new();
-    for fd in extra_gc_fielddescrs {
-        if heaptracker_skips_listed_field(fd.as_ref()) {
-            continue;
-        }
-        if !headerless && fd.is_w_class() {
-            leading.push(fd.clone());
-        } else {
-            gc_only.push(fd.clone());
-        }
-    }
-    let leading_len = leading.len() + inlined_parent.len();
-    debug_assert!(
-        inlined_parent
-            .iter()
-            .enumerate()
-            .all(|(i, fd)| fd.index_in_parent() == leading.len() + i),
-        "an inlined parent field keeps its parent index"
-    );
-    // descr.py — cache-or-mint each FieldDescr by
-    // `(STRUCT, fieldname)` before freezing this producer's positional list.
-    let own_field_descrs: Vec<Arc<SimpleFieldDescr>> = field_specs
-        .iter()
-        .map(|spec| {
-            gc.get_field_descr_declaring(
-                struct_key.clone(),
-                &spec.field_key,
-                Some(spec.name.as_str()),
-                spec.offset,
-                spec.field_size,
-                spec.field_type,
-                spec.is_immutable,
-                spec.is_quasi_immutable,
-                spec.flag,
-                spec.index,
-                spec.virtualizable,
-                // `Some` because `SimpleFieldDescrSpec.index_in_parent` is a
-                // plain `usize` and CANNOT express the absence, not because
-                // every spec resolved a slot: the spec factories in
-                // `pyre-jit-trace/src/descr.rs` write literal `index_in_parent:
-                // 0` at a dozen sites. So on this path `unresolved_claimed` is
-                // an upper bound and `unresolved_placeholder` a lower one. The
-                // bound is exact only for callers that hand the `Option` in
-                // themselves — the deserialized-`BhDescr::Field` path.
-                Some(spec.index_in_parent + leading_len),
-                spec.is_class_word,
-                spec.load_is_acquire,
-                spec.store_is_release,
-            )
-        })
-        .collect();
-    let field_descrs: Vec<Arc<SimpleFieldDescr>> = inlined_parent
-        .iter()
-        .chain(own_field_descrs.iter())
-        .cloned()
-        .collect();
-    let mut all_fielddescrs: Vec<Arc<dyn FieldDescr>> = leading.to_vec();
-    all_fielddescrs.extend(
-        field_descrs
-            .iter()
-            .cloned()
-            .map(|field_descr| field_descr as Arc<dyn FieldDescr>),
-    );
-    let mut sd = SimpleSizeDescr::with_vtable(index, size, type_id, vtable);
-    sd.set_cache_key(cache_key);
-    sd.set_gc_managed(is_gc_managed);
-    sd.set_headerless(headerless);
-    // descr.py get_size_descr: SizeDescr(size, vtable, is_immutable) in one mint.
-    sd.is_immutable = is_immutable;
-    let mut sd = sd.with_all_fielddescrs(all_fielddescrs);
-    for fd in &gc_only {
-        sd = sd.with_extra_gc_fielddescr(fd.clone());
-    }
-    let size_descr = Arc::new(sd);
-    let size_ref = size_descr.clone() as DescrRef;
-    gc.register_keyed_size(struct_key.clone(), size_ref);
-    // `descr.py get_size_descr` returns `cache[STRUCT]`, the one SizeDescr.
-    // The Arc just minted loses when the slot already holds the stamped
-    // owner; handing the loser back gives `NewWithVtable` a descr whose
-    // tid is still the truncated cache key.
-    let parent = gc
-        ._cache_size
-        .get(&struct_key)
-        .cloned()
-        .unwrap_or_else(|| size_descr.clone() as DescrRef);
-    // descr.py — each shared field reports the current cached SizeDescr.
-    for fd in &own_field_descrs {
-        fd.set_parent_descr(&parent);
-    }
-    // The cache keeps one SizeDescr per struct key. Several classes share
-    // one layout (`W_ExceptionExtended`) and therefore one key, and each
-    // class has its own typeptr. Handing back the cached owner would stamp
-    // the first class's vtable onto every later `new_with_vtable`; the
-    // optimizer then proves `guard_class` against the live typeptr always
-    // fails (`rewrite.py optimize_GUARD_CLASS`). The allocation keeps the
-    // vtable it asked for, but `all_fielddescrs` is the cached ranking
-    // (`descr.py get_size_descr` is one field list per STRUCT;
-    // `heaptracker.all_fielddescrs` and `get_fielddescr_index_in` are one
-    // walk).
-    //
-    // Compare that full positional list, not `field_specs` alone. The
-    // leading class-word extra_gc leaf is `all_fielddescrs[0]`
-    // (`heaptracker.py` typeptr is skipped and the class word is the
-    // first numbered field); `field_specs` starts at the payload, so an
-    // equal-offset-bag check against cache[STRUCT] fails for every
-    // headered object STRUCT and the arm below would return the first
-    // class's descr.
-    let built = size_descr;
-    let incoming_offsets: Vec<usize> = built
-        .all_fielddescrs()
-        .iter()
-        .map(|field| field.offset())
-        .collect();
-    let size_descr = match try_downcast_arc::<SimpleSizeDescr>(parent) {
-        Ok(cached)
-            if vtable != 0
-                && cached.vtable() != vtable
-                && size_descr_same_struct_layout(&*cached, size, &incoming_offsets) =>
-        {
-            let fields = cached.all_fielddescrs().to_vec();
-            // `init_size_descr` stores one `get_type_id` on every SizeDescr
-            // of that TYPE. This clone keeps the allocation's typeptr, but
-            // it is still that STRUCT, so it carries the cached collector
-            // tid rather than the truncated cache key it was minted with.
-            let built = if fields.is_empty() {
-                built
-            } else {
-                Arc::new((*built).clone().with_all_fielddescrs(fields))
-            };
-            share_struct_collector_tid(&cached, &built);
-            built
-        }
-        // `size_descr_agrees_with_spec` is true for two different class
-        // typeptrs of the same size (`W_ExceptionExtended` shares one
-        // STRUCT). That is cache[STRUCT] identity, not the SizeDescr
-        // `new_with_vtable` must carry: only a matching typeptr, or a
-        // fieldless `get_size_descr` shell, may reuse the cached Arc.
-        Ok(cached)
-            if (cached.vtable() == vtable
-                || (cached.all_fielddescrs().is_empty() && cached.vtable() == 0))
-                && (size_descr_agrees_with_spec(&*cached, size, vtable)
-                    || size_descr_same_struct_layout(&*cached, size, &incoming_offsets)) =>
-        {
-            cached
-        }
-        // Incoming vtable 0 vs a published object vtable: keep the
-        // allocation's typeptr slot and take `init_size_descr`'s tid
-        // from cache[STRUCT] when the positional lists name one layout.
-        Ok(cached) => {
-            if size_descr_same_struct_layout(&*cached, size, &incoming_offsets) {
-                adopt_cached_collector_tid(&built, &cached);
-            }
-            built
-        }
-        Err(_) => built,
-    };
-    SimpleDescrGroup {
-        size_descr,
-        field_descrs,
-    }
+    gc_cache().lock().get_size_descr_listed(
+        index,
+        size,
+        type_id,
+        cache_key,
+        vtable,
+        is_gc_managed,
+        headerless,
+        is_immutable,
+        field_specs,
+        extra_gc_fielddescrs,
+        inlined_parent,
+    )
 }
 
 /// One field whose display name already lives for the process.
@@ -9861,7 +9923,13 @@ fn incminimark_hdr_struct_key() -> LLType {
 pub fn vtable_field_descr(cache: &mut GcCache) -> DescrRef {
     let key = rclass_object_struct_key();
     let word = std::mem::size_of::<usize>();
-    cache.get_size_descr(key.clone(), word, 0, false);
+    cache.get_size_descr_fieldless(
+        key.clone(),
+        word,
+        0,
+        false,
+        FieldlessShell::HostGroupPending,
+    );
     cache.get_field_descr(
         key,
         "typeptr",
@@ -9919,7 +9987,13 @@ pub fn vtable_field_descr(cache: &mut GcCache) -> DescrRef {
 pub fn tid_field_descr(cache: &mut GcCache) -> DescrRef {
     let key = incminimark_hdr_struct_key();
     let word = std::mem::size_of::<usize>();
-    let parent = cache.get_size_descr(key.clone(), word, 0, false);
+    let parent = cache.get_size_descr_fieldless(
+        key.clone(),
+        word,
+        0,
+        false,
+        FieldlessShell::HostGroupPending,
+    );
     let tid = cache.get_field_descr(
         key,
         "tid",
@@ -10330,7 +10404,7 @@ mod register_keyed_size_authority_tests {
         let mut gc = GcCache::new();
         gc.set_collector_tid_register(Some(test_mint_struct_tid), None);
         let key = LLType::Struct(0xaaaabbbbccccddd1);
-        let shell = gc.get_size_descr(key, 24, 0, false);
+        let shell = gc.get_size_descr_fieldless(key, 24, 0, false, FieldlessShell::NoFields);
         assert_eq!(
             shell.as_size_descr().expect("SizeDescr").type_id(),
             0,
@@ -10878,7 +10952,13 @@ mod register_keyed_size_authority_tests {
         let cache_key = 0x08fc_660a_deff_3a2e_u64;
         let _shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(LLType::struct_key(cache_key), 48, 0, false)
+            gc.get_size_descr_fieldless(
+                LLType::struct_key(cache_key),
+                48,
+                0,
+                false,
+                FieldlessShell::NoFields,
+            )
         };
         let class = make_simple_descr_group_keyed_with_headerless(
             7,
@@ -11883,7 +11963,7 @@ mod register_keyed_size_authority_tests {
         let cache_key = 0x1_0000_0c11_u64;
         let key = LLType::Struct(cache_key);
         gc.register_gcstruct_vtable(cache_key, 0xabc0, 263);
-        let descr = gc.get_size_descr(key, 64, 0, false);
+        let descr = gc.get_size_descr_fieldless(key, 64, 0, false, FieldlessShell::NoFields);
         let sd = descr.as_size_descr().expect("SizeDescr");
         assert!(sd.is_object());
         assert_eq!(sd.vtable(), 0xabc0);
@@ -12311,7 +12391,7 @@ mod tests {
         let key = LLType::Struct(0xf1b1_5000_f0b0_0002);
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(key.clone(), 16, 0, false)
+            gc.get_size_descr_fieldless(key.clone(), 16, 0, false, FieldlessShell::NoFields)
         };
         assert!(
             shell
@@ -12340,11 +12420,74 @@ mod tests {
     }
 
     #[test]
+    fn get_size_descr_listed_assigns_the_list_in_the_same_call() {
+        const KEY: u64 = 0xEC01_0A00_0C06_0001;
+        let spec = |field_key: &str, offset: usize, index_in_parent: usize| SimpleFieldDescrSpec {
+            index: u32::MAX,
+            field_key: field_key.to_string(),
+            name: format!("Listed.{field_key}"),
+            offset,
+            field_size: 8,
+            field_type: Type::Int,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            flag: ArrayFlag::Signed,
+            virtualizable: false,
+            index_in_parent,
+            is_class_word: Some(false),
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let specs = [spec("a", 0, 0), spec("b", 8, 1), spec("c", 16, 2)];
+        let mut gc = gc_cache().lock();
+        let group = gc.get_size_descr_listed(
+            u32::MAX,
+            24,
+            0,
+            KEY,
+            0,
+            true,
+            false,
+            false,
+            &specs,
+            &[],
+            &[],
+        );
+        let size_descr = group.size_descr;
+        let listed = size_descr.all_fielddescrs();
+        assert_eq!(listed.len(), 3);
+        assert!(!size_descr.is_fieldless_shell());
+        let cached = gc
+            ._cache_field
+            .get(&LLType::struct_key(KEY))
+            .expect("_cache_field[STRUCT]");
+        let size_ref: DescrRef = size_descr.clone();
+        for (i, row) in specs.iter().enumerate() {
+            let interned = cached
+                .get(&row.field_key)
+                .expect("cache[STRUCT][fieldname]");
+            let interned_dyn: Arc<dyn FieldDescr> = interned.clone();
+            assert!(
+                Arc::ptr_eq(&listed[i], &interned_dyn),
+                "listed row {i} is cache[STRUCT][fieldname]"
+            );
+            assert_eq!(listed[i].index_in_parent(), i);
+            let parent = listed[i]
+                .get_parent_descr()
+                .expect("listed field has parent SizeDescr");
+            assert!(
+                Arc::ptr_eq(parent, &size_ref),
+                "listed row {i} parent is the returned SizeDescr"
+            );
+        }
+    }
+
+    #[test]
     fn register_keyed_size_does_not_assign_a_different_size_onto_a_shell() {
         let key = LLType::Struct(0xf1b1_5000_f0b0_0004);
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(key.clone(), 16, 0, false)
+            gc.get_size_descr_fieldless(key.clone(), 16, 0, false, FieldlessShell::NoFields)
         };
         let foreign: DescrRef = Arc::new(
             SimpleSizeDescr::new(u32::MAX, 72, 0).with_all_fielddescrs(vec![
@@ -12392,7 +12535,7 @@ mod tests {
         let key = LLType::Struct(0xaaaabbbbccccdddd);
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(key.clone(), 24, 0, false)
+            gc.get_size_descr_fieldless(key.clone(), 24, 0, false, FieldlessShell::NoFields)
         };
         assert_eq!(
             shell
@@ -13751,7 +13894,13 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         let key = LLType::Struct(path_hash("rclass.OBJECT"));
         let word = std::mem::size_of::<usize>();
-        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let parent = cache.get_size_descr_fieldless(
+            key.clone(),
+            word,
+            0,
+            false,
+            FieldlessShell::HostGroupPending,
+        );
         let direct = cache.get_field_descr(
             key,
             "typeptr",
@@ -13789,7 +13938,13 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         let key = LLType::Struct(path_hash("incminimark.HDR"));
         let word = std::mem::size_of::<usize>();
-        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let parent = cache.get_size_descr_fieldless(
+            key.clone(),
+            word,
+            0,
+            false,
+            FieldlessShell::HostGroupPending,
+        );
         let direct = cache.get_field_descr(
             key,
             "tid",

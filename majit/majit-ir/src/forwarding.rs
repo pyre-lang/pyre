@@ -527,6 +527,7 @@ fn is_lifetime_other(w: u64) -> bool {
 #[repr(align(16))]
 struct OtherInfoHeap(OpInfo);
 
+#[inline(always)]
 pub(crate) fn pack_forwarded(v: Forwarded) -> u64 {
     match v {
         Forwarded::None => 0,
@@ -631,6 +632,7 @@ fn pack_info(info: OpInfo) -> u64 {
     }
 }
 
+#[inline(always)]
 pub(crate) fn unpack_forwarded(w: u64) -> Forwarded {
     if w == 0 {
         return Forwarded::None;
@@ -723,6 +725,7 @@ pub(crate) fn classify_packed_forwarded(w: u64) -> PackedForwarded {
     }
 }
 
+#[inline(always)]
 pub(crate) fn drop_packed_forwarded(w: u64) {
     if w == 0 {
         return;

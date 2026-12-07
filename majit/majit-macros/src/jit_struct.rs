@@ -55,32 +55,30 @@ pub(crate) fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
         .map(|f| f.ident.as_ref().unwrap().to_string())
         .collect();
 
-    let field_registrations = fields.named.iter().enumerate().map(|(idx, field)| {
+    let field_specs = fields.named.iter().map(|field| {
         let fname = field.ident.as_ref().unwrap();
         let fname_str = fname.to_string();
+        let idx = fielddescr_index_in(&field_names, &fname_str);
         let fty = &field.ty;
         let (ir_type_tok, flag_tok) = classify_field_type(fty);
         quote! {
-                    let _ = gc_cache.get_field_descr(
-                        __majit_key.clone(),
-                        #fname_str,
-                        None,
-                        ::std::mem::offset_of!(Self, #fname),
-                        ::std::mem::size_of::<#fty>(),
-                        #ir_type_tok,
-                        false,
-                        false,
-                        #flag_tok,
-                        u32::MAX,
-                        false,
-                        // The declaration order of the struct's own named fields — a
-                        // position this macro computes, never an unresolved claim.
-                        Some(#idx),
-                        false,
-
-                        false,
-        );
-                }
+            ::majit_ir::descr::SimpleFieldDescrSpec {
+                index: u32::MAX,
+                field_key: #fname_str.to_string(),
+                name: ::std::format!("T{}.{}", __majit_type_id, #fname_str),
+                offset: ::std::mem::offset_of!(Self, #fname),
+                field_size: ::std::mem::size_of::<#fty>(),
+                field_type: #ir_type_tok,
+                is_immutable: false,
+                is_quasi_immutable: false,
+                flag: #flag_tok,
+                virtualizable: false,
+                index_in_parent: #idx,
+                is_class_word: None,
+                load_is_acquire: false,
+                store_is_release: false,
+            }
+        }
     });
 
     quote! {
@@ -129,18 +127,45 @@ pub(crate) fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 gc_cache: &mut ::majit_ir::descr::GcCache,
             ) -> ::majit_ir::descr::DescrRef {
                 let __majit_type_id = Self::__majit_type_id();
-                let __majit_key = ::majit_ir::descr::LLType::struct_key(__majit_type_id);
-                let __majit_size_descr = gc_cache.get_size_descr(
-                    __majit_key.clone(),
-                    ::std::mem::size_of::<Self>(),
-                    0,
-                    false,
-                );
-                #( #field_registrations )*
+                let __majit_specs = [ #( #field_specs ),* ];
+                let __majit_size_descr: ::majit_ir::descr::DescrRef = gc_cache
+                    .get_size_descr_listed(
+                        u32::MAX,
+                        ::std::mem::size_of::<Self>(),
+                        0,
+                        __majit_type_id,
+                        0,
+                        true,
+                        false,
+                        false,
+                        &__majit_specs,
+                        &[],
+                        &[],
+                    )
+                    .size_descr;
                 __majit_size_descr
             }
         }
     }
+}
+
+/// `heaptracker.get_fielddescr_index_in`: walk `STRUCT._names`, skip
+/// `typeptr` without incrementing (`dealt otherwise`), and increment for
+/// every other field including `c__pad*`. Upstream also skips `lltype.Void`;
+/// the field-type classifier has no analogue, so only `typeptr` is skipped.
+/// Nested inlined structs are not visible at proc-macro time.
+fn fielddescr_index_in(names: &[String], fieldname: &str) -> usize {
+    let mut cur_index = 0usize;
+    for name in names {
+        if name == "typeptr" {
+            continue;
+        }
+        if name == fieldname {
+            return cur_index;
+        }
+        cur_index += 1;
+    }
+    cur_index
 }
 
 /// Classify a Rust field type into (IR Type, ArrayFlag).

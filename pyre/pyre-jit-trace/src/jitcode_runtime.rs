@@ -1405,12 +1405,13 @@ fn descr_count() -> usize {
     descrs_index().kinds.len()
 }
 
+const DESCR_LAYOUTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
+
 fn descr_layout_offsets() -> &'static [u32] {
     static OFFSETS: OnceLock<Box<[u32]>> = OnceLock::new();
     OFFSETS.get_or_init(|| {
         const INDEX_BYTES: &[u8] =
             include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts_index.bin"));
-        const BODY_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
         let offsets: Vec<u32> = bincode::deserialize(INDEX_BYTES).unwrap_or_else(|e| {
             panic!(
                 "pyre-jit-trace: failed to deserialize descr_layouts_index.bin \
@@ -1420,14 +1421,13 @@ fn descr_layout_offsets() -> &'static [u32] {
         });
         assert!(!offsets.is_empty());
         assert_eq!(offsets.first().copied(), Some(0));
-        assert_eq!(offsets.last().copied(), Some(BODY_BYTES.len() as u32));
+        assert_eq!(offsets.last().copied(), Some(DESCR_LAYOUTS.len() as u32));
         assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
         offsets.into_boxed_slice()
     })
 }
 
 fn descr_layout_at(index: usize) -> std::sync::Arc<majit_jitcode::jitcode::BhSizeSpec> {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
     let offsets = descr_layout_offsets();
     let start = offsets[index] as usize;
     let end = offsets[index + 1] as usize;
@@ -1444,7 +1444,8 @@ fn descr_layout_at(index: usize) -> std::sync::Arc<majit_jitcode::jitcode::BhSiz
     // what the canonical-owner rule above is for, and against the startup-RSS
     // work that motivated it.  Share the canonical object through
     // `_cache_size`, not through this decoder.
-    let (spec, consumed) = majit_jitcode::jitcode::BhSizeSpec::unpack_from(&BYTES[start..end]);
+    let (spec, consumed) =
+        majit_jitcode::jitcode::BhSizeSpec::unpack_from(&DESCR_LAYOUTS[start..end]);
     assert_eq!(
         consumed,
         end - start,
@@ -1461,13 +1462,41 @@ fn descr_layout_at(index: usize) -> std::sync::Arc<majit_jitcode::jitcode::BhSiz
 /// needs one parent; kind-0 startup does not call it.
 #[cfg(test)]
 fn for_each_packed_parent_layout(mut visit: impl FnMut(majit_jitcode::jitcode::BhSizeSpec)) {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
-    let mut rest = BYTES;
+    let mut rest = DESCR_LAYOUTS;
     while !rest.is_empty() {
         let (spec, consumed) = majit_jitcode::jitcode::BhSizeSpec::unpack_from(rest);
         rest = &rest[consumed..];
         visit(spec);
     }
+}
+
+/// The shipped STRUCT record `descr.py get_size_descr` would read
+/// `heaptracker.all_fielddescrs` from, by cache key.
+pub(crate) fn packed_parent_layout_for(type_id: u64) -> Option<majit_jitcode::jitcode::BhSizeSpec> {
+    if type_id == 0 {
+        return None;
+    }
+    static INDEX: OnceLock<Box<[(u64, u32)]>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut rows: Vec<(u64, u32)> = Vec::new();
+        let mut offset = 0u32;
+        let mut rest = DESCR_LAYOUTS;
+        while !rest.is_empty() {
+            let (id, _) = majit_jitcode::jitcode::BhSizeSpec::peek_header(rest);
+            let len = majit_jitcode::jitcode::BhSizeSpec::skip_record(rest) as u32;
+            if id != 0 {
+                rows.push((id, offset));
+            }
+            offset += len;
+            rest = &rest[len as usize..];
+        }
+        rows.sort_unstable();
+        rows.dedup_by(|later, earlier| later.0 == earlier.0);
+        rows.into_boxed_slice()
+    });
+    let pos = index.binary_search_by_key(&type_id, |row| row.0).ok()?;
+    let byte_offset = index[pos].1 as usize;
+    Some(majit_jitcode::jitcode::BhSizeSpec::unpack_from(&DESCR_LAYOUTS[byte_offset..]).0)
 }
 
 /// Publish each packed parent once.
@@ -1476,9 +1505,11 @@ fn for_each_packed_parent_layout(mut visit: impl FnMut(majit_jitcode::jitcode::B
 /// size lists the same fields, skip the name bytes (`pyjitpl.py`
 /// `finish_setup_descrs` numbers stored rows; it does not rebuild them).
 fn publish_packed_parent_layouts() {
-    const BYTES: &'static [u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
     // `descr.py` `get_size_descr` sees groups translation already built.
     crate::descr::force_all_declared_groups();
+    if std::env::var_os("PYRE_DECLARED_GROUP_CENSUS").is_some() {
+        crate::descr::declared_group_census(DESCR_LAYOUTS);
+    }
     // Rows `get_size_descr` already returned. Later records of the same
     // layout compare this table instead of locking `GcCache` again.
     let mut known = crate::descr::kind0_vtable_field_counts();
@@ -1486,7 +1517,7 @@ fn publish_packed_parent_layouts() {
     // A publish below inserts the id so a later record of that STRUCT
     // takes `publish_kind0_parent_layout`, matching the cache after the mint.
     let mut present = crate::descr::kind0_present_struct_ids();
-    let mut rest: &'static [u8] = BYTES;
+    let mut rest: &'static [u8] = DESCR_LAYOUTS;
     while !rest.is_empty() {
         let (type_id, nfields) = majit_jitcode::jitcode::BhSizeSpec::peek_header(rest);
         // `kind0_vtable_field_counts` is the one `get_size_descr` pass.
@@ -2290,9 +2321,8 @@ fn register_array_layout(
 /// as `descr_set_absent` rising off zero.
 /// Type id of the packed parent at `index` in `descr_layouts.bin`.
 fn descr_layout_type_id(index: usize) -> u64 {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
     let start = descr_layout_offsets()[index] as usize;
-    majit_jitcode::jitcode::BhSizeSpec::peek_header(&BYTES[start..]).0
+    majit_jitcode::jitcode::BhSizeSpec::peek_header(&DESCR_LAYOUTS[start..]).0
 }
 
 /// `descr.py` `get_field_descr`: mint the opcode Field into
@@ -2326,8 +2356,7 @@ fn publish_kind0_field(struct_id: u64, field_name: &str) {
 /// leftover field named only by EffectInfo still lives there when no
 /// opcode Field slot carries it.
 fn intern_leftover_packed_field(struct_id: u64, _field_name: &str) {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
-    let mut rest: &[u8] = BYTES;
+    let mut rest: &[u8] = DESCR_LAYOUTS;
     while !rest.is_empty() {
         let (type_id, _) = majit_jitcode::jitcode::BhSizeSpec::peek_header(rest);
         if type_id != struct_id {
@@ -4424,7 +4453,13 @@ mod tests {
         let mut cache = majit_ir::descr::GcCache::new();
         cache.set_collector_tid_register(Some(stamp_struct_a), Some(stamp_array));
         let key = majit_ir::descr::LLType::Struct(cache_key);
-        let descr = cache.get_size_descr(key.clone(), 8, 0, false);
+        let descr = cache.get_size_descr_fieldless(
+            key.clone(),
+            8,
+            0,
+            false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
+        );
         assert_eq!(
             descr.as_size_descr().unwrap().type_id(),
             0,
@@ -4469,7 +4504,13 @@ mod tests {
         let mut cache2 = majit_ir::descr::GcCache::new();
         cache2.set_collector_tid_register(Some(stamp_struct_b), Some(stamp_array));
         let key2 = majit_ir::descr::LLType::Struct(0x1234_5678_9abc_def6);
-        let descr2 = cache2.get_size_descr(key2.clone(), 8, 0, false);
+        let descr2 = cache2.get_size_descr_fieldless(
+            key2.clone(),
+            8,
+            0,
+            false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
+        );
         let populated2: majit_ir::DescrRef = std::sync::Arc::new(
             majit_ir::descr::SimpleSizeDescr::new(u32::MAX, 8, 0)
                 .with_all_fielddescrs(ref_fields()),
@@ -4570,6 +4611,31 @@ mod tests {
                 &crate::descr::int_intval_descr()
             ));
         }
+    }
+
+    #[test]
+    fn packed_parent_layout_for_returns_the_first_record_of_a_key() {
+        let mut first = None;
+        let mut present = Vec::new();
+        for_each_packed_parent_layout(|spec| {
+            if spec.type_id != 0 {
+                present.push(spec.type_id);
+                if first.is_none() {
+                    first = Some(spec);
+                }
+            }
+        });
+        let spec = first.expect("descr_layouts.bin has a nonzero type_id");
+        let got = packed_parent_layout_for(spec.type_id).expect("indexed");
+        assert_eq!(got.size, spec.size);
+        assert_eq!(got.all_fielddescrs.len(), spec.all_fielddescrs.len());
+        assert!(packed_parent_layout_for(0).is_none());
+        present.sort_unstable();
+        present.dedup();
+        let missing = (1u64..)
+            .find(|key| present.binary_search(key).is_err())
+            .expect("a type_id absent from every record");
+        assert!(packed_parent_layout_for(missing).is_none());
     }
 
     /// Re-run a collector-installing test in its own process.

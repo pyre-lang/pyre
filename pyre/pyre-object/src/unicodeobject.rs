@@ -169,8 +169,10 @@ pub unsafe fn utf8_payload_wtf8(value: *const UnicodeValueStorage) -> &'static W
 /// codepoint count (`_length`, `bh_unicodelen`).
 ///
 /// `unicodeobject.py W_UnicodeObject._immutable_fields_ = ['_utf8',
-/// '_length']` — `value` is `_utf8`, `len` is `_length`.
-#[majit_macros::jit_immutable_fields("value", "len")]
+/// '_length']` — `value` is `_utf8`, `len` is `_length`.  `byte_len` is
+/// `len(_utf8)`, written only at construction, so it is an immutable
+/// derived value of `_utf8`.
+#[majit_macros::jit_immutable_fields("value", "len", "byte_len")]
 #[repr(C)]
 pub struct W_UnicodeObject {
     pub ob_header: PyObject,

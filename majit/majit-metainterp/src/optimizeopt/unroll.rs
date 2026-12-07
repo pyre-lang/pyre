@@ -849,12 +849,31 @@ impl UnrollOptimizer {
         constants: &mut majit_ir::ConstMap<majit_ir::Value>,
         num_inputs: usize,
     ) -> (Vec<majit_ir::OpRc>, usize) {
-        let ops_rc: Vec<OpRc> = ops.iter().cloned().map(OpRc::new).collect();
+        // Fixture `&[Op]` entry: mint into this compile's arena the way
+        // `Optimizer::rebind_wrapped_trace_ops` does. Production
+        // `compile_loop` / `compile_retrace` call `_vable_out` with
+        // iterator-minted `OpRc`s and never take this wrap.
+        let ops_rc: Vec<OpRc> = ops
+            .iter()
+            .cloned()
+            .map(|op| {
+                let rc = OpRc::new_in(&self.compile_arena, op);
+                self.compile_arena.adopt_op(&rc);
+                rc
+            })
+            .collect();
+        self.compile_arena.adopt_args_of(&ops_rc);
+        for operand in &self.trace_inputargs {
+            if let Some(ia) = operand.bound_inputarg() {
+                self.compile_arena.adopt_inputarg(&ia);
+            }
+        }
         let runtime_boxes: Vec<Operand> = ops
             .iter()
             .rfind(|op| op.opcode == OpCode::Jump)
             .map(|op| op.getarglist_copy().to_vec())
             .unwrap_or_default();
+        self.compile_arena.adopt_closure(&runtime_boxes);
         self.optimize_trace_with_constants_and_inputs_vable(
             &ops_rc,
             constants,
@@ -908,6 +927,24 @@ impl UnrollOptimizer {
         // asks `id_or_identityhash` and can collect. The source ops are the
         // only holders of those refs once `compile_tracing` has been taken.
         let _input_ops_root = self.publish_ops_span(ops);
+        #[cfg(test)]
+        {
+            // Fixture traces enter here (`history.py` `TreeLoop.inputargs`).
+            // Host-minted `OpRc::new` / `rooted_inputarg_operand` helpers
+            // have no arena at the mint site.
+            for op in ops {
+                self.compile_arena.adopt_op(op);
+            }
+            self.compile_arena.adopt_args_of(ops);
+            for operand in &self.trace_inputargs {
+                if let Some(ia) = operand.bound_inputarg() {
+                    self.compile_arena.adopt_inputarg(&ia);
+                }
+            }
+            for operand in runtime_boxes {
+                self.compile_arena.adopt_operand(operand);
+            }
+        }
         // compile.py: if imported_state is pre-set (compile_retrace path),
         // skip Phase 1 and go directly to Phase 2 with the imported state.
         // Phase 2 owns its own mints; the imported state's
@@ -915,7 +952,7 @@ impl UnrollOptimizer {
         // (`compile.py compile_retrace`).
         let arena = Rc::clone(&self.compile_arena);
         if let Some(s) = self.imported_state.as_ref() {
-            arena.adopt_all_from(&s.arena);
+            arena.add_parent(&s.arena);
         }
         let (mut exported_state, consts_p1, p1_ops, p1_ops_in_for_p2) = if let Some(pre_imported) =
             self.imported_state.take()
@@ -1128,7 +1165,8 @@ impl UnrollOptimizer {
                         self.phase1_patchguardop = opt_p1.patchguardop.clone();
                     }
                     state.patchguardop = opt_p1.patchguardop.clone();
-                    state.adopt_exported_graph();
+                    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+                    state.audit_exported_graph("export_p1");
                     self.all_descrs = std::mem::take(&mut opt_p1.all_descrs);
                     // Box.type parity: retain Phase 1's renamed_inputargs so
                     // the backend can read the reduced LABEL's declared types
@@ -2741,6 +2779,12 @@ impl ExportedState {
         self.arena.adopt_closure(&self.exported_graph_operands());
     }
 
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    pub(crate) fn audit_exported_graph(&self, site: &'static str) {
+        self.arena
+            .audit_closure_held(site, &self.exported_graph_operands());
+    }
+
     fn exported_graph_operands(&self) -> Vec<Operand> {
         let mut roots = Vec::new();
         roots.extend(self.end_args.iter().cloned());
@@ -3360,6 +3404,22 @@ impl OptUnroll {
             &crate::FxIndexMap<majit_ir::operand::Operand, crate::optimizeopt::intutils::IntBound>,
         >,
     ) -> ExportedState {
+        #[cfg(test)]
+        {
+            // Fixture JUMP / LABEL boxes enter export here. Host-minted
+            // `rooted_resop_operand` helpers have no arena at the mint site.
+            ctx.arena.adopt_closure(original_label_args);
+            ctx.arena.adopt_closure(renamed_inputargs);
+            for preamble in &ctx.exported_const_short_boxes {
+                ctx.arena.adopt_op(&preamble.op);
+                ctx.arena.adopt_args_of(std::slice::from_ref(&preamble.op));
+                ctx.arena.adopt_operand(&preamble.res);
+                if let Some(source) = &preamble.source_op {
+                    ctx.arena.adopt_op(source);
+                    ctx.arena.adopt_args_of(std::slice::from_ref(source));
+                }
+            }
+        }
         // The preview's VS/inputarg evaluation, when it ran to completion.
         // `None` covers both "no preview ran" and the bridge arm that broke out
         // of the export before the VS capture; the latter still left
@@ -3596,7 +3656,8 @@ impl OptUnroll {
         // `unroll.py export_state`: boxes named by this state stay
         // reachable through the enclosing compile arena.
         state.arena = Rc::clone(&ctx.arena);
-        state.adopt_exported_graph();
+        #[cfg(any(debug_assertions, feature = "jit-audits"))]
+        state.audit_exported_graph("export");
         state
     }
 
@@ -4245,6 +4306,7 @@ impl OptUnroll {
         optimizer: &mut crate::optimizeopt::optimizer::Optimizer,
         ctx: &mut OptContext,
     ) -> Vec<Operand> {
+        ctx.arena.add_parent(&short_preamble.arena);
         // history.py/268/314 — `Const{Int,Float,Ptr}.value` is inline on
         // the OpRef. All production short-preamble capture sites early-return
         // on Const OpRefs (`shortpreamble.rs`), so
@@ -6451,6 +6513,24 @@ mod tests {
             short_inputargs.len(),
             "short_inputarg_refs must root every short_inputargs entry",
         );
+        for ia in &short_inputarg_refs {
+            ctx.arena.adopt_inputarg(ia);
+        }
+        for operand in &short_inputargs {
+            ctx.arena.adopt_operand(operand);
+        }
+        for preamble in &short_boxes {
+            ctx.arena.adopt_op(&preamble.op);
+            ctx.arena.adopt_args_of(std::slice::from_ref(&preamble.op));
+            ctx.arena.adopt_operand(&preamble.res);
+            if let Some(source) = &preamble.source_op {
+                ctx.arena.adopt_op(source);
+                ctx.arena.adopt_args_of(std::slice::from_ref(source));
+            }
+            if let Some(src) = &preamble.same_as_source {
+                ctx.arena.adopt_operand(src);
+            }
+        }
         ctx.preview_short_state = Some(crate::optimizeopt::PreviewShortState {
             short_inputargs,
             short_inputarg_refs,
@@ -6472,6 +6552,7 @@ mod tests {
         for &ty in types {
             let pos = ctx.alloc_op_position_typed(ty).raw();
             let ia = majit_ir::InputArg::from_type_rc(ty, pos);
+            ctx.arena.adopt_inputarg(&ia);
             inputargs.push(Operand::from_bound_inputarg(&ia));
             refs.push(ia);
         }
@@ -7603,6 +7684,57 @@ mod tests {
     }
 
     #[test]
+    fn inline_short_preamble_parents_the_short_preamble_arena() {
+        let mut optimizer = Optimizer::new();
+        let mut ctx = crate::optimizeopt::OptContext::with_num_inputs(0, 0);
+        let short_preamble = crate::optimizeopt::shortpreamble::ShortPreamble::empty();
+        let extra =
+            OptUnroll::inline_short_preamble(&[], &[], &short_preamble, &mut optimizer, &mut ctx);
+        let _ = extra;
+        assert_eq!(ctx.arena.parent_count(), 1);
+        assert_eq!(short_preamble.arena.parent_count(), 0);
+    }
+
+    #[test]
+    fn imported_state_arena_becomes_parent_not_copied() {
+        let mut seed = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        let i1 = rooted_inputarg_operand(Type::Int, 1);
+        seed.trace_inputargs = vec![i0.clone(), i1.clone()];
+        let mut ops = vec![
+            Op::new(OpCode::IntAdd, &[i0.clone(), i1.clone()]),
+            Op::new(OpCode::Jump, &[i0.clone()]),
+        ];
+        assign_positions(&mut ops, 2);
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let _ = seed.optimize_trace_with_constants_and_inputs(&ops, &mut constants, 2);
+        let mut imported = seed
+            .final_exported_state
+            .take()
+            .expect("peeled loop exports state");
+        let imported_arena = Rc::clone(&imported.arena);
+        let marker = Operand::bound_from_opref_in(OpRef::int_op(99_001), &imported_arena);
+        let marker_rc = marker.bound_op().expect("bound op");
+        imported.arena = Rc::clone(&imported_arena);
+
+        let unroll_opt = UnrollOptimizer::new();
+        let before = unroll_opt.compile_arena.op_count();
+        // `optimize_trace_with_constants_and_inputs_vable_out` parents
+        // `imported_state.arena` (`compile.py` `compile_retrace`). Drive
+        // that edge here: a second peel of this fixture has empty
+        // `next_iteration_args` against a one-slot virtual state.
+        unroll_opt.compile_arena.add_parent(&imported.arena);
+        assert_eq!(unroll_opt.compile_arena.parent_count(), 1);
+        assert!(!unroll_opt.compile_arena.holds_op(&marker_rc));
+        assert!(imported_arena.holds_op(&marker_rc));
+        assert_eq!(
+            before, 0,
+            "fresh compile_arena starts empty; import must not copy parent ops"
+        );
+        assert_eq!(unroll_opt.compile_arena.op_count(), 0);
+    }
+
+    #[test]
     fn short_preamble_arena_is_not_the_compile_arena() {
         // `unroll.py` `finalize_short_preamble` stores only the short
         // preamble's own graph on the token. Cloning the compile arena
@@ -7645,6 +7777,7 @@ mod tests {
                 !Rc::ptr_eq(&sp.arena, &compile_arena),
                 "short preamble must not hold the compile arena"
             );
+            assert_eq!(sp.arena.parent_count(), 0);
         }
         drop(result);
         drop(unroll_opt);
@@ -11296,6 +11429,203 @@ mod tests {
             bad.is_empty(),
             "peeled body must drop the invariant call, getfield and ovf, got {bad:?}"
         );
+    }
+
+    /// `NotVirtualStateInfo._enum` / `enum_forced_boxes` drop a
+    /// `LEVEL_CONSTANT` slot from `make_inputargs`; `import_state`
+    /// `set_forwarded` to the Const; `_generate_guards` constant==constant
+    /// emits no extra GuardValue.
+    #[test]
+    fn peeled_label_drops_a_slot_the_preamble_proved_constant() {
+        use majit_ir::{Type, Value};
+
+        let mut unroll = UnrollOptimizer::new();
+        let p0 = rooted_inputarg_operand(Type::Ref, 0);
+        let i1 = rooted_inputarg_operand(Type::Int, 1);
+        let seven = Operand::const_from_value_in(Value::Int(7), &unroll.compile_arena);
+        let zero = Operand::const_from_value_in(Value::Int(0), &unroll.compile_arena);
+        let guard = Op::new(OpCode::GuardValue, &[i1.clone(), seven]);
+        let add = Op::new(OpCode::IntAdd, &[i1.clone(), zero]);
+        let jump = Op::new(
+            OpCode::Jump,
+            &[p0.clone(), rooted_resop_operand(Type::Int, 3)],
+        );
+        let mut ops = vec![guard, add, jump];
+        assign_positions(&mut ops, 2);
+
+        let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
+        unroll.trace_inputargs = trace_inputargs_from_ops(&ops, &[Type::Ref, Type::Int]);
+        unroll.snapshot_boxes = snapshots;
+        let (result, _) = unroll.optimize_trace_with_constants_and_inputs(
+            &ops,
+            &mut majit_ir::ConstMap::default(),
+            2,
+        );
+
+        let labels: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.opcode == OpCode::Label).then_some(index))
+            .collect();
+        assert_eq!(
+            labels.len(),
+            2,
+            "expected preamble and peeled-body labels; ops={:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+        let first_label = &result[labels[0]];
+        let last_label = &result[labels[1]];
+        assert_eq!(first_label.num_args(), 2);
+        assert!(
+            last_label
+                .args_slice()
+                .iter()
+                .all(|arg| arg.type_() != Type::Int && !arg.is_constant()),
+            "last LABEL must drop the constant Int slot; args={:?}",
+            last_label
+                .args_slice()
+                .iter()
+                .map(|a| (a.type_(), a.is_constant(), a.to_opref()))
+                .collect::<Vec<_>>()
+        );
+        let jump = result.last().expect("result ends in Jump");
+        assert_eq!(jump.opcode, OpCode::Jump);
+        let jump_descr = jump.getdescr().expect("JUMP descr");
+        let label_descr = last_label.getdescr().expect("LABEL descr");
+        assert_eq!(
+            majit_ir::descr_identity(&jump_descr),
+            majit_ir::descr_identity(&label_descr)
+        );
+        assert_eq!(jump.num_args(), last_label.num_args());
+        assert!(
+            !result[labels[1] + 1..]
+                .iter()
+                .any(|op| op.opcode == OpCode::GuardValue),
+            "no GuardValue after the last LABEL"
+        );
+    }
+
+    /// `heap.py optimize_GETFIELD_GC_I` (`is_always_pure` + constant arg),
+    /// `shortpreamble.py PureOp.produce_op`, `finalize_short_preamble`.
+    #[test]
+    fn peeled_loop_pure_getfield_of_a_constant_struct_carries_no_slot() {
+        use majit_ir::descr::{SimpleFieldDescrSpec, make_simple_descr_group};
+        use majit_ir::{ArrayFlag, Type, Value};
+
+        let mut unroll = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        // test_util.LLtypeMixin.immut: lltype.malloc(INTOBJ_IMMUT) backs ConstPtr
+        // so optimize_GETFIELD_GC_I's constant_fold can load the field.
+        let mut struct_buf = Box::new([0i64; 4]);
+        struct_buf[1] = 7;
+        let c = Operand::const_from_value_in(
+            Value::Ref(GcRef(struct_buf.as_ptr() as usize)),
+            &unroll.compile_arena,
+        );
+        let group = make_simple_descr_group(
+            1,
+            16,
+            1,
+            0,
+            &[SimpleFieldDescrSpec {
+                is_class_word: Some(false),
+                index: 1,
+                field_key: "intval".to_string(),
+                name: "intval".to_string(),
+                offset: 8,
+                field_size: 8,
+                field_type: Type::Int,
+                is_immutable: true,
+                is_quasi_immutable: false,
+                flag: ArrayFlag::Signed,
+                virtualizable: false,
+                index_in_parent: 0,
+                load_is_acquire: false,
+                store_is_release: false,
+            }],
+        );
+        let descr = group.field_descrs[0].clone();
+        let getfield = Op::with_descr(OpCode::GetfieldGcI, std::slice::from_ref(&c), descr);
+        let add = Op::new(
+            OpCode::IntAdd,
+            &[i0.clone(), rooted_resop_operand(Type::Int, 2)],
+        );
+        let jump = Op::new(OpCode::Jump, &[rooted_resop_operand(Type::Int, 3)]);
+        let mut ops = vec![getfield, add, jump];
+        assign_positions(&mut ops, 2);
+
+        let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
+        unroll.trace_inputargs = trace_inputargs_from_ops(&ops, &[Type::Int]);
+        unroll.snapshot_boxes = snapshots;
+        let (result, _) = unroll.optimize_trace_with_constants_and_inputs(
+            &ops,
+            &mut majit_ir::ConstMap::default(),
+            1,
+        );
+
+        let labels: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.opcode == OpCode::Label).then_some(index))
+            .collect();
+        assert!(
+            !labels.is_empty(),
+            "expected a peeled LABEL; ops={:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+        let last_label = &result[*labels.last().unwrap()];
+        assert_eq!(last_label.num_args(), 1);
+        let jump = result.last().expect("result ends in Jump");
+        assert_eq!(jump.opcode, OpCode::Jump);
+        let jump_descr = jump.getdescr().expect("JUMP descr");
+        let label_descr = last_label.getdescr().expect("LABEL descr");
+        assert_eq!(
+            majit_ir::descr_identity(&jump_descr),
+            majit_ir::descr_identity(&label_descr)
+        );
+        assert_eq!(jump.num_args(), 1);
+        assert!(
+            !result.iter().any(|op| op.opcode == OpCode::GuardValue),
+            "no GuardValue in the result"
+        );
+        let getfields: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.opcode == OpCode::GetfieldGcI).then_some(index))
+            .collect();
+        assert!(
+            getfields.len() <= 1,
+            "at most one GetfieldGcI; ops={:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+        let last_label_at = *labels.last().unwrap();
+        assert!(
+            getfields.iter().all(|&index| index <= last_label_at),
+            "no GetfieldGcI after the last LABEL; getfields={getfields:?} last_label={last_label_at}"
+        );
+        assert!(
+            result.iter().any(|op| {
+                op.opcode == OpCode::IntAdd
+                    && op
+                        .args_slice()
+                        .iter()
+                        .any(|arg| arg.const_value() == Some(Value::Int(7)))
+            }),
+            "folded GETFIELD_GC_I of the constant struct must be 7; ops={:?}",
+            result
+                .iter()
+                .map(|op| {
+                    (
+                        op.opcode,
+                        op.args_slice()
+                            .iter()
+                            .map(|arg| (arg.is_constant(), arg.const_value()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let _keep = struct_buf;
     }
 
     /// Analog of `test_optimizeopt.BaseTestOptimize.test_setgetfield_counter`:

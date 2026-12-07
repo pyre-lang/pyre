@@ -204,13 +204,14 @@ fn generated_vable_info_interns_array_and_size_descrs_in_gc_cache() {
         &fregs_cached
     ));
 
-    let size_cached = majit_ir::descr::gc_cache().lock().get_size_descr(
+    let size_cached = majit_ir::descr::gc_cache().lock().get_size_descr_fieldless(
         majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(
             std::any::type_name::<Machine>(),
         )),
         size_of::<Machine>(),
         0,
         false,
+        majit_ir::descr::FieldlessShell::NoFields,
     );
     assert!(std::sync::Arc::ptr_eq(parent, &size_cached));
 }

@@ -398,6 +398,7 @@ under measurement.
 | `PYRE_GC_STRESS_CHILD` | OFF | the gc_stress harness's per-test child-process marker (`pyre/pyre-jit/tests/gc_stress.rs`): unset, the parent re-execs that test; set, this process is the child and runs the case on its worker thread. Not a product switch |
 | `PYRE_STAMP_GC_CHILD` | OFF | the GC tid-stamping tests' one-test child-process marker (`pyre/pyre-jit-trace/src/jitcode_runtime.rs` `run_stamp_test_in_child`): unset, the parent re-execs the named test with `--exact --test-threads=1`; set to that test's name, this process is the child and runs its body with no collector installed yet. Not a product switch |
 | `PYRE_MINTED_GC_CHILD` | OFF | the minted-exception-class tests' one-test child-process marker (`pyre/pyre-jit-trace/src/minted_exception_classes.rs` `run_in_child`): unset, the parent re-execs the named collecting test with `--exact --test-threads=1`; set to that test's name, this process is the child and runs its body. Not a product switch |
+| `PYRE_DECLARED_GROUP_CENSUS` | OFF | prints, once per process after `publish_packed_parent_layouts` forces the declared descr groups, each declared STRUCT's field list next to its `descr_layouts.bin` record under the same key (per-field first differing attribute, shipped-only fields, which source produced the listed `all_fielddescrs`); retire when no declared group mints its own field list and every STRUCT takes the shipped `heaptracker.all_fielddescrs` list |
 
 ## Summary
 

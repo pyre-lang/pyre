@@ -1,5 +1,9 @@
 use std::cell::RefCell;
+#[cfg(any(debug_assertions, feature = "jit-audits"))]
+use std::panic::Location;
 use std::rc::Rc;
+#[cfg(any(debug_assertions, feature = "jit-audits"))]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::const_cell::{ConstChunkCursor, ConstRc, store_wide};
 use crate::forwarding::Forwarded;
@@ -14,6 +18,9 @@ use crate::resoperation::OpRc;
 #[cfg(debug_assertions)]
 use crate::value::InputArg;
 use crate::value::{GcRef, InputArgRc, Value};
+
+#[cfg(any(debug_assertions, feature = "jit-audits"))]
+static NEXT_ARENA_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Per-compile keepalive for iterator-minted `Op` / `InputArg` payloads.
 ///
@@ -33,10 +40,18 @@ pub struct CompileArena {
     op_cursor: crate::resoperation::OpChunkCursor,
     const_cursor: ConstChunkCursor,
     int_bound_cursor: IntBoundChunkCursor,
+    parents: RefCell<Vec<Rc<CompileArena>>>,
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    id: u32,
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    origin: &'static Location<'static>,
 }
 
 impl CompileArena {
+    #[track_caller]
     pub fn new() -> Rc<Self> {
+        #[cfg(any(debug_assertions, feature = "jit-audits"))]
+        let origin = Location::caller();
         Rc::new(Self {
             ops: RefCell::new(Vec::new()),
             inputargs: RefCell::new(Vec::new()),
@@ -44,7 +59,42 @@ impl CompileArena {
             op_cursor: crate::resoperation::OpChunkCursor::new(),
             const_cursor: ConstChunkCursor::new(),
             int_bound_cursor: IntBoundChunkCursor::new(),
+            parents: RefCell::new(Vec::new()),
+            #[cfg(any(debug_assertions, feature = "jit-audits"))]
+            id: NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed),
+            #[cfg(any(debug_assertions, feature = "jit-audits"))]
+            origin,
         })
+    }
+
+    /// Record `parent` as an ancestor of this arena.
+    ///
+    /// An edge always points from a newer arena to an older one; leaf
+    /// (token/backend-owned) arenas never call it.
+    pub fn add_parent(&self, parent: &Rc<CompileArena>) {
+        if std::ptr::eq(self, Rc::as_ptr(parent)) {
+            return;
+        }
+        if self.parents.borrow().iter().any(|p| Rc::ptr_eq(p, parent)) {
+            return;
+        }
+        assert!(
+            !parent.has_ancestor(self),
+            "CompileArena::add_parent would close an Rc cycle"
+        );
+        self.parents.borrow_mut().push(Rc::clone(parent));
+    }
+
+    fn has_ancestor(&self, target: &CompileArena) -> bool {
+        self.parents
+            .borrow()
+            .iter()
+            .any(|p| std::ptr::eq(Rc::as_ptr(p), target) || p.has_ancestor(target))
+    }
+
+    #[doc(hidden)]
+    pub fn parent_count(&self) -> usize {
+        self.parents.borrow().len()
     }
 
     pub(crate) fn op_cursor(&self) -> &crate::resoperation::OpChunkCursor {
@@ -166,16 +216,7 @@ impl CompileArena {
             if held.binary_search(&addr).is_err() {
                 self.adopt_operand(&operand);
             }
-            if let Some(op) = operand.bound_op() {
-                stack.extend(op.args_slice().iter().cloned());
-                if let Some(fail_args) = op.getfailargs() {
-                    stack.extend(fail_args.iter().cloned());
-                }
-            }
-            push_forwarded_box(&mut stack, &operand);
-            if let Some(borrow) = operand.ptr_info() {
-                borrow.for_each_box(&mut |child| stack.push(child.clone()));
-            }
+            push_producer_edges(&mut stack, &operand);
         }
     }
 
@@ -190,19 +231,6 @@ impl CompileArena {
             }
         }
         self.adopt_closure(&roots);
-    }
-
-    /// Adopt every op, inputarg, and const `other` holds.
-    pub fn adopt_all_from(&self, other: &CompileArena) {
-        if std::ptr::eq(self, other) {
-            return;
-        }
-        let ops = other.ops.borrow().clone();
-        let inputargs = other.inputargs.borrow().clone();
-        let consts = other.consts.borrow().clone();
-        self.ops.borrow_mut().extend(ops);
-        self.inputargs.borrow_mut().extend(inputargs);
-        self.consts.borrow_mut().extend(consts);
     }
 
     pub fn op_count(&self) -> usize {
@@ -220,35 +248,66 @@ impl CompileArena {
             .any(|a| InputArgRc::ptr_eq(a, ia))
     }
 
-    /// Sorted `OpRc::as_ptr` view of the keepalive list. Debug audit
-    /// lookup is `binary_search`; `holds_op` stays the linear unit-test
-    /// probe and is not used in the walk.
+    /// Sorted `OpRc::as_ptr` view of the keepalive list of this arena
+    /// and its ancestors (`add_parent`). Debug audit lookup is
+    /// `binary_search`; `holds_op` stays the linear unit-test probe
+    /// and is not used in the walk.
     #[cfg(debug_assertions)]
     pub fn op_ptr_snapshot(&self) -> Vec<*const Op> {
-        let mut v: Vec<*const Op> = self.ops.borrow().iter().map(OpRc::as_ptr).collect();
+        let mut v = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_op_ptrs(&mut v, &mut visited);
         v.sort_unstable();
         v
+    }
+
+    #[cfg(debug_assertions)]
+    fn collect_op_ptrs(&self, out: &mut Vec<*const Op>, visited: &mut Vec<*const CompileArena>) {
+        let me = self as *const CompileArena;
+        if visited.contains(&me) {
+            return;
+        }
+        visited.push(me);
+        out.extend(self.ops.borrow().iter().map(OpRc::as_ptr));
+        for p in self.parents.borrow().iter() {
+            p.collect_op_ptrs(out, visited);
+        }
     }
 
     /// Sorted `InputArgRc::as_ptr` twin of [`Self::op_ptr_snapshot`].
     #[cfg(debug_assertions)]
     pub fn inputarg_ptr_snapshot(&self) -> Vec<*const InputArg> {
-        let mut v: Vec<*const InputArg> = self
-            .inputargs
-            .borrow()
-            .iter()
-            .map(InputArgRc::as_ptr)
-            .collect();
+        let mut v = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_inputarg_ptrs(&mut v, &mut visited);
         v.sort_unstable();
         v
+    }
+
+    #[cfg(debug_assertions)]
+    fn collect_inputarg_ptrs(
+        &self,
+        out: &mut Vec<*const InputArg>,
+        visited: &mut Vec<*const CompileArena>,
+    ) {
+        let me = self as *const CompileArena;
+        if visited.contains(&me) {
+            return;
+        }
+        visited.push(me);
+        out.extend(self.inputargs.borrow().iter().map(InputArgRc::as_ptr));
+        for p in self.parents.borrow().iter() {
+            p.collect_inputarg_ptrs(out, visited);
+        }
     }
 
     /// Walk every optimizer-emitted op's `ResOp._args` / `GuardResOp._fail_args`
     /// / `_forwarded` (`Forwarded::Op` / `Forwarded::InputArg`) plus one hop of
     /// each arg producer's `_forwarded`. A reachable `Op` / `InputArg` box must
-    /// sit in this arena, in `ops`, in `extra_ops` (`OptContext.live_synthetics`),
-    /// or in the `InputArg` boxes bound on `inputargs` (`OptContext.inputargs`).
-    /// `Const` / `Operand::None` are skipped. Lookup is sorted-ptr `binary_search`.
+    /// sit in this arena or an ancestor, in `ops`, in `extra_ops`
+    /// (`OptContext.live_synthetics`), or in the `InputArg` boxes bound on
+    /// `inputargs` (`OptContext.inputargs`). `Const` / `Operand::None` are
+    /// skipped. Lookup is sorted-ptr `binary_search`.
     #[cfg(debug_assertions)]
     pub fn audit_reachable(&self, ops: &[OpRc], extra_ops: &[OpRc], inputargs: &[Operand]) {
         let mut op_snap = self.op_ptr_snapshot();
@@ -285,6 +344,126 @@ impl CompileArena {
             }
         }
     }
+
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    fn collect_held(&self, out: &mut Vec<usize>, visited: &mut Vec<*const CompileArena>) {
+        let me = self as *const CompileArena;
+        if visited.contains(&me) {
+            return;
+        }
+        visited.push(me);
+        out.extend(self.ops.borrow().iter().map(|rc| OpRc::as_ptr(rc) as usize));
+        out.extend(
+            self.inputargs
+                .borrow()
+                .iter()
+                .map(|ia| InputArgRc::as_ptr(ia) as usize),
+        );
+        out.extend(
+            self.consts
+                .borrow()
+                .iter()
+                .map(|c| ConstRc::as_ptr(c) as usize),
+        );
+        for p in self.parents.borrow().iter() {
+            p.collect_held(out, visited);
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    fn ancestor_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let mut visited = Vec::new();
+        self.push_ancestor_ids(&mut ids, &mut visited);
+        ids
+    }
+
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    fn push_ancestor_ids(&self, ids: &mut Vec<u32>, visited: &mut Vec<*const CompileArena>) {
+        let me = self as *const CompileArena;
+        if visited.contains(&me) {
+            return;
+        }
+        visited.push(me);
+        for p in self.parents.borrow().iter() {
+            ids.push(p.id);
+            p.push_ancestor_ids(ids, visited);
+        }
+    }
+
+    /// Same edges as `adopt_closure`; adopts nothing; panics listing unheld producers.
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    pub fn audit_closure_held<'a>(
+        &self,
+        site: &'static str,
+        roots: impl IntoIterator<Item = &'a Operand>,
+    ) {
+        note_audit_site(site);
+        self.audit_closure_from_roots(site, roots);
+    }
+
+    /// Roots exactly as `adopt_args_of`.
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    pub fn audit_args_held(&self, site: &'static str, ops: &[OpRc]) {
+        note_audit_site(site);
+        let mut roots: Vec<Operand> = Vec::new();
+        for op in ops {
+            roots.extend(op.args_slice().iter().cloned());
+            if let Some(fail_args) = op.guard_fail_args() {
+                roots.extend(fail_args.iter().cloned());
+            }
+        }
+        self.audit_closure_from_roots(site, &roots);
+    }
+
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    fn audit_closure_from_roots<'a>(
+        &self,
+        site: &'static str,
+        roots: impl IntoIterator<Item = &'a Operand>,
+    ) {
+        let mut held = Vec::new();
+        self.collect_held(&mut held, &mut Vec::new());
+        held.sort_unstable();
+        let mut stack: Vec<Operand> = roots.into_iter().cloned().collect();
+        let mut seen: Vec<usize> = Vec::new();
+        let mut unheld: Vec<String> = Vec::new();
+        while let Some(operand) = stack.pop() {
+            if operand.is_none() || operand.is_small_int() || operand.is_null_ref() {
+                continue;
+            }
+            if let Some(cell) = operand.const_handle() {
+                let addr = ConstRc::as_ptr(&cell) as usize;
+                if let Err(i) = seen.binary_search(&addr) {
+                    seen.insert(i, addr);
+                    if held.binary_search(&addr).is_err() {
+                        unheld.push(describe_const(&cell));
+                    }
+                }
+                continue;
+            }
+            let Some(addr) = producer_addr(&operand) else {
+                continue;
+            };
+            match seen.binary_search(&addr) {
+                Ok(_) => continue,
+                Err(i) => seen.insert(i, addr),
+            }
+            if held.binary_search(&addr).is_err() {
+                unheld.push(describe_producer(&operand));
+            }
+            push_producer_edges(&mut stack, &operand);
+        }
+        assert!(
+            unheld.is_empty(),
+            "arena closure audit [{site}] arena #{} ({}) ancestors {:?}: {} unheld:\n{}",
+            self.id,
+            self.origin,
+            self.ancestor_ids(),
+            unheld.len(),
+            unheld.join("\n")
+        );
+    }
 }
 
 fn producer_addr(operand: &Operand) -> Option<usize> {
@@ -303,6 +482,52 @@ fn push_forwarded_box(stack: &mut Vec<Operand>, operand: &Operand) {
         Forwarded::InputArg(target) => stack.push(Operand::from_bound_inputarg(&target)),
         _ => {}
     }
+}
+
+fn push_producer_edges(stack: &mut Vec<Operand>, operand: &Operand) {
+    if let Some(op) = operand.bound_op() {
+        stack.extend(op.args_slice().iter().cloned());
+        if let Some(fail_args) = op.getfailargs() {
+            stack.extend(fail_args.iter().cloned());
+        }
+    }
+    push_forwarded_box(stack, operand);
+    if let Some(borrow) = operand.ptr_info() {
+        borrow.for_each_box(&mut |child| stack.push(child.clone()));
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "jit-audits"))]
+fn note_audit_site(site: &'static str) {
+    if std::env::var_os("MAJIT_ARENA_AUDIT_SITES").is_some() {
+        eprintln!("[arena-audit] site={site}");
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "jit-audits"))]
+fn describe_producer(operand: &Operand) -> String {
+    if let Some(op) = operand.bound_op() {
+        let mint = if OpRc::is_arena_slot(&op) {
+            "arena-slot"
+        } else {
+            "host-minted"
+        };
+        format!("Op opcode={:?} pos={:?} {mint}", op.opcode, op.pos().get())
+    } else if let Some(ia) = operand.bound_inputarg() {
+        format!("InputArg index={} host-minted", ia.index)
+    } else {
+        "unknown producer".to_string()
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "jit-audits"))]
+fn describe_const(cell: &ConstRc) -> String {
+    let mint = if ConstRc::is_arena_slot(cell) {
+        "arena-slot"
+    } else {
+        "host-minted"
+    };
+    format!("Const value={:?} {mint}", cell.value())
 }
 
 #[cfg(debug_assertions)]
@@ -505,14 +730,14 @@ mod tests {
     }
 
     #[test]
-    fn adopt_all_from_and_adopt_closure_keep_wide_cells() {
+    fn add_parent_and_adopt_closure_keep_wide_cells() {
         let source = CompileArena::new();
         let int = source.mint_const(crate::value::Value::Int(i64::MAX));
         let float = source.mint_const(crate::value::Value::Float(-0.0));
         let pref = source.mint_const(crate::value::Value::Ref(crate::value::GcRef(0x5000)));
         let void = source.mint_const(crate::value::Value::Void);
         let dest = CompileArena::new();
-        dest.adopt_all_from(&source);
+        dest.add_parent(&source);
         drop(source);
         assert_eq!(int.const_value(), Some(crate::value::Value::Int(i64::MAX)));
         assert_eq!(float.const_value(), Some(crate::value::Value::Float(-0.0)));
@@ -530,6 +755,161 @@ mod tests {
         drop(producer_source);
         drop(op);
         assert_eq!(inner.const_value(), Some(crate::value::Value::Float(2.5)));
+    }
+
+    #[test]
+    fn add_parent_keeps_parent_boxes_after_external_handles_drop() {
+        let dest = CompileArena::new();
+        let operand = {
+            let source = CompileArena::new();
+            let operand = source.mint_const(crate::value::Value::Float(3.5));
+            dest.add_parent(&source);
+            operand
+        };
+        assert_eq!(operand.const_value(), Some(crate::value::Value::Float(3.5)));
+    }
+
+    #[test]
+    fn add_parent_ignores_self_and_duplicates() {
+        let arena = CompileArena::new();
+        arena.add_parent(&arena);
+        assert_eq!(arena.parent_count(), 0);
+        let parent = CompileArena::new();
+        arena.add_parent(&parent);
+        arena.add_parent(&parent);
+        assert_eq!(arena.parent_count(), 1);
+    }
+
+    #[test]
+    fn add_parent_rejects_ancestor_cycle() {
+        fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        }
+
+        let a = CompileArena::new();
+        let b = CompileArena::new();
+        a.add_parent(&b);
+        let two = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.add_parent(&a);
+        }))
+        .expect_err("A→B then B→A must panic");
+        assert!(
+            panic_message(two).contains("Rc cycle"),
+            "two-arena cycle must mention Rc cycle"
+        );
+
+        let a = CompileArena::new();
+        let b = CompileArena::new();
+        let c = CompileArena::new();
+        a.add_parent(&b);
+        b.add_parent(&c);
+        let three = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.add_parent(&a);
+        }))
+        .expect_err("A→B→C then C→A must panic");
+        assert!(
+            panic_message(three).contains("Rc cycle"),
+            "three-arena cycle must mention Rc cycle"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn audit_reachable_accepts_parent_held_producers() {
+        let parent = CompileArena::new();
+        let child = CompileArena::new();
+        let parent_held = Operand::bound_from_opref_in(OpRef::int_op(1), &parent);
+        let child_op = OpRc::new(Op::new(OpCode::SameAsI, std::slice::from_ref(&parent_held)));
+        child.add_parent(&parent);
+        child.audit_reachable(&[child_op], &[], &[]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "is not arena-owned")]
+    fn audit_reachable_panics_on_foreign_arena_producer() {
+        let parent = CompileArena::new();
+        let child = CompileArena::new();
+        let parent_held = Operand::bound_from_opref_in(OpRef::int_op(1), &parent);
+        let child_op = OpRc::new(Op::new(OpCode::SameAsI, std::slice::from_ref(&parent_held)));
+        child.audit_reachable(&[child_op], &[], &[]);
+    }
+
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    #[test]
+    fn audit_closure_held_accepts_self_and_ancestor_producers() {
+        let parent = CompileArena::new();
+        let child = CompileArena::new();
+        let ancestor = Operand::bound_from_opref_in(OpRef::int_op(1), &parent);
+        let own = Operand::bound_from_opref_in(OpRef::int_op(2), &child);
+        child.add_parent(&parent);
+        child.audit_closure_held("self_and_ancestor", [&ancestor, &own]);
+    }
+
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    #[test]
+    #[should_panic(expected = "unheld")]
+    fn audit_closure_held_panics_on_foreign_arena_producer() {
+        let dest = CompileArena::new();
+        let source = CompileArena::new();
+        let foreign = Operand::bound_from_opref_in(OpRef::int_op(1), &source);
+        dest.audit_closure_held("foreign", std::iter::once(&foreign));
+    }
+
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    #[test]
+    #[should_panic(expected = "unheld")]
+    fn audit_closure_held_follows_forwarded_and_ptr_info_edges() {
+        let arena = CompileArena::new();
+        let source = CompileArena::new();
+        let descr = make_size_descr(16);
+
+        let unheld = Operand::bound_from_opref_in(OpRef::int_op(1), &source);
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(2), &arena);
+        let mut info = PtrInfo::virtual_obj(descr, None);
+        info.setfield(0, unheld);
+        mid.set_forwarded_info(OpInfo::ptr(info));
+
+        let outer = Operand::bound_from_opref_in(OpRef::int_op(3), &arena);
+        let mid_rc = mid.bound_op().expect("bound op");
+        outer.set_forwarded_op(&mid_rc);
+        arena.audit_closure_held("forwarded_ptr_info", std::iter::once(&outer));
+    }
+
+    #[test]
+    fn parented_arena_drop_releases_chunks() {
+        let n = crate::const_cell::const_chunk_capacity() * 3 + 11;
+        let first = {
+            let parent = CompileArena::new();
+            let child = CompileArena::new();
+            for i in 0..n {
+                let _ = parent.mint_const(crate::value::Value::Float(i as f64 + 0.5));
+            }
+            child.add_parent(&parent);
+            let chunks = parent.const_cursor().chunks_allocated();
+            assert!(
+                chunks >= 3,
+                "expected several chunks, got {chunks} for {n} constants"
+            );
+            assert_eq!(parent.const_count(), n);
+            chunks
+        };
+        let second = {
+            let parent = CompileArena::new();
+            let child = CompileArena::new();
+            for i in 0..n {
+                let _ = parent.mint_const(crate::value::Value::Float(i as f64 + 0.25));
+            }
+            child.add_parent(&parent);
+            let chunks = parent.const_cursor().chunks_allocated();
+            assert_eq!(parent.const_count(), n);
+            chunks
+        };
+        assert_eq!(first, second);
     }
 
     #[test]

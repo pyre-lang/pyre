@@ -1106,6 +1106,33 @@ mod jit_struct {
         assert_eq!(wide.field_flag(), ArrayFlag::Float);
         assert!(wide.is_float_field());
     }
+
+    #[jit_struct]
+    struct TypeptrThenValues {
+        typeptr: usize,
+        value: i64,
+        next: i64,
+    }
+
+    /// `heaptracker.get_fielddescr_index_in` skips `typeptr` without
+    /// incrementing, so payload fields number from 0. `all_fielddescrs`
+    /// omits `typeptr` and keeps those same indices.
+    #[test]
+    fn typeptr_is_skipped_in_index_in_parent() {
+        let mut gc = GcCache::new();
+        let size = TypeptrThenValues::__majit_register_descrs(&mut gc);
+        let key = LLType::struct_key(TypeptrThenValues::__majit_type_id());
+        let field_cache = gc._cache_field.get(&key).expect("field cache entry");
+
+        let value_fd = field_cache.get("value").unwrap().as_field_descr().unwrap();
+        assert_eq!(value_fd.index_in_parent(), 0);
+
+        let next_fd = field_cache.get("next").unwrap().as_field_descr().unwrap();
+        assert_eq!(next_fd.index_in_parent(), 1);
+
+        let size_sd = size.as_size_descr().expect("SizeDescr");
+        assert_eq!(size_sd.all_fielddescrs().len(), 2);
+    }
 }
 
 mod helper_fnaddr_registry {
