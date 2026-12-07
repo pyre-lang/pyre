@@ -801,7 +801,7 @@ pub fn compile_with_codegen_warnings_and_module(
             &source,
             filename,
             location.line.max(0) as usize,
-            (location.col + 1).max(0) as usize,
+            (i64::from(location.col) + 1).max(0) as usize,
             &message,
             pyre_object::gc_roots::shadow_stack_get(module_slot),
         )
@@ -895,7 +895,7 @@ pub fn compile_ast_with_codegen_warnings_and_module(
             source,
             filename,
             location.line.max(0) as usize,
-            (location.col + 1).max(0) as usize,
+            (i64::from(location.col) + 1).max(0) as usize,
             &message,
             pyre_object::gc_roots::shadow_stack_get(module_slot),
         )
