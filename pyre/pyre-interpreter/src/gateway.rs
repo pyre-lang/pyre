@@ -990,8 +990,10 @@ pub struct BuiltinCode {
     /// Variadic / keyword-only / more-than-4 signatures use
     /// HOPELESS (0x400). Defaults do not disqualify
     /// (`BuiltinCode.__init__` `make_fastfunc`). Signature positional-only
-    /// names do not disqualify; the unwrap-spec `#[posonly]` marker
-    /// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is decided by the macro.
+    /// names do not disqualify; the unwrap-spec `__posonly__` marker
+    /// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `#[posonly]` on the
+    /// macro path and `builtin_code_new_with_signature_posonly_marker` on
+    /// the hand-registration path.
     pub fast_natural_arity: u16,
     /// gateway.py `BuiltinCode.sig` — the argument `Signature`
     /// (named params, `*args`/`**kwargs`, kw-only tail) used to bind
@@ -1228,9 +1230,11 @@ pub fn with_module(module: &'static str, func: PyObjectRef) -> PyObjectRef {
 /// arguments also records that count as `fast_natural_arity`
 /// (`BuiltinCode0`..`BuiltinCode4`), so an exact positional call takes
 /// `fastcall_N`.  Defaults do not disqualify.  Signature positional-only
-/// names do not disqualify; the unwrap-spec `#[posonly]` marker
-/// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is decided by the macro.
-/// Any other call still binds through the signature.
+/// names do not disqualify; the unwrap-spec `__posonly__` marker
+/// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `#[posonly]` on the
+/// macro path and [`builtin_code_new_with_signature_posonly_marker`] on
+/// the hand-registration path.  Any other call still binds through the
+/// signature.
 pub fn builtin_code_new_with_signature(
     name: &'static str,
     func: BuiltinCodeFn,
@@ -1248,6 +1252,22 @@ pub fn builtin_code_new_with_signature(
     };
     let sig: *const Signature = Box::into_raw(Box::new(signature));
     builtin_code_new_full(name, func, docstring, arity, sig)
+}
+
+/// Hand-registration twin of [`builtin_code_new_with_signature`] for a
+/// builtin whose unwrap spec carries `__posonly__`.
+/// `UnwrapSpec_FastFunc_Unwrap.visit_posonly` raises `FastFuncNotSupported`,
+/// so `fast_natural_arity` stays `HOPELESS` and the call binds through
+/// `Arguments`. Signature positional-only names (a method receiver) stay on
+/// [`builtin_code_new_with_signature`].
+pub fn builtin_code_new_with_signature_posonly_marker(
+    name: &'static str,
+    func: BuiltinCodeFn,
+    docstring: Option<&'static str>,
+    signature: Signature,
+) -> PyObjectRef {
+    let sig: *const Signature = Box::into_raw(Box::new(signature));
+    builtin_code_new_full(name, func, docstring, HOPELESS, sig)
 }
 
 /// Check if an object is a built-in function.
@@ -2499,6 +2519,39 @@ pub fn make_builtin_function_with_signature(
     ))
 }
 
+/// [`make_builtin_function_with_signature`] for a hand-registered builtin
+/// whose unwrap spec carries `__posonly__`.
+/// `UnwrapSpec_FastFunc_Unwrap.visit_posonly` raises `FastFuncNotSupported`,
+/// so `fast_natural_arity` is `HOPELESS`.
+pub fn make_builtin_function_with_signature_posonly_marker(
+    name: &'static str,
+    func: BuiltinCodeFn,
+    signature: Signature,
+) -> PyObjectRef {
+    let code = builtin_code_new_with_signature_posonly_marker(name, func, None, signature);
+    with_registered_kwonly_defaults(crate::function_new_with_fixed_code(
+        code as *const (),
+        name.to_string(),
+        pyre_object::PY_NULL,
+    ))
+}
+
+/// Module-level twin of [`make_builtin_function_with_signature_posonly_marker`]
+/// (`function_new_builtin`, so storing the result on a class does not
+/// synthesize a bound method).
+pub fn make_module_builtin_function_with_signature_posonly_marker(
+    name: &'static str,
+    func: BuiltinCodeFn,
+    signature: Signature,
+) -> PyObjectRef {
+    let code = builtin_code_new_with_signature_posonly_marker(name, func, None, signature);
+    with_registered_kwonly_defaults(crate::function_new_builtin(
+        code as *const (),
+        name.to_string(),
+        pyre_object::PY_NULL,
+    ))
+}
+
 /// `make_builtin_function`, optionally carrying a `Signature`.  `Some`
 /// routes through `make_builtin_function_with_signature` (keyword-aware
 /// binding); `None` falls back to the positional-only constructor.
@@ -3590,6 +3643,30 @@ mod tests {
         let sig = unsafe { builtin_code_get_signature(code) }.expect("str.split Signature");
         assert_eq!(arity, sig.num_argnames() as u16);
         assert_ne!(arity, HOPELESS);
+    }
+
+    /// `operation.py id(space, w_object, __posonly__=None)` is
+    /// hand-registered through
+    /// `builtin_code_new_with_signature_posonly_marker`.
+    /// `UnwrapSpec_FastFunc_Unwrap.visit_posonly` keeps the arity
+    /// `HOPELESS`.
+    #[test]
+    fn id_posonly_unwrap_marker_is_hopeless() {
+        crate::typedef::init_typeobjects();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_dict_new());
+        crate::builtins::install_default_builtins(pyre_object::gc_roots::shadow_stack_get(ns_slot));
+        let id_fn = unsafe {
+            pyre_object::w_dict_getitem_str(pyre_object::gc_roots::shadow_stack_get(ns_slot), "id")
+        }
+        .expect("id");
+        let code = unsafe { crate::function::getcode(id_fn) };
+        assert!(unsafe { is_builtin_code(code) });
+        assert_eq!(
+            unsafe { builtin_code_get_fast_natural_arity(code) },
+            HOPELESS
+        );
     }
 
     /// `_struct.unpack_from` is a `#[pyre_function]` with a `#[posonly]`

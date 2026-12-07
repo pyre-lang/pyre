@@ -8663,7 +8663,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             }
         }
 
-        // interp_posix.py `sched_getaffinity` / `sched_setaffinity`. The mask
+        // interp_posix.py `sched_getaffinity` / `sched_setaffinity`
+        // (`__posonly__`; UnwrapSpec_FastFunc_Unwrap.visit_posonly). The mask
         // is `rposix.CPU_MASK_P` (`CArrayPtr(rffi.ULONG)`). Neither retries
         // EINTR. `rposix.c_sched_getaffinity` / `c_sched_setaffinity` release
         // the GIL and save errno.
@@ -8675,7 +8676,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             crate::__pyre_put_new!(
                 ns_slot,
                 "sched_getaffinity",
-                crate::make_builtin_function_with_arity(
+                crate::gateway::make_builtin_function_with_signature_posonly_marker(
                     "sched_getaffinity",
                     |args| {
                         const CPU_MASK_BITS: usize = core::mem::size_of::<libc::c_ulong>() * 8;
@@ -8731,14 +8732,14 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                             ncpus *= 2;
                         }
                     },
-                    1,
+                    crate::gateway::Signature::new(vec!["pid"], None, None, 0, 1),
                 )
             );
 
             crate::__pyre_put_new!(
                 ns_slot,
                 "sched_setaffinity",
-                crate::make_builtin_function_with_arity(
+                crate::gateway::make_builtin_function_with_signature_posonly_marker(
                     "sched_setaffinity",
                     |args| {
                         const CPU_MASK_BITS: usize = core::mem::size_of::<libc::c_ulong>() * 8;
@@ -8811,7 +8812,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                         }
                         Ok(pyre_object::w_none())
                     },
-                    2,
+                    crate::gateway::Signature::new(vec!["pid", "mask"], None, None, 0, 2),
                 )
             );
         }

@@ -385,7 +385,9 @@ fn init_compress_type(ns: PyObjectRef) {
         pyre_interpreter::__pyre_put_new!(
             ns_slot,
             "compress",
-            pyre_interpreter::make_builtin_function_with_arity(
+            // interp_zlib.py `Compress.compress(self, space, data, __posonly__=None)`.
+            // UnwrapSpec_FastFunc_Unwrap.visit_posonly.
+            pyre_interpreter::gateway::make_builtin_function_with_signature_posonly_marker(
                 "compress",
                 |args| {
                     if args.len() < 2 {
@@ -407,7 +409,7 @@ fn init_compress_type(ns: PyObjectRef) {
                     let out = c.compress(&data).map_err(zlib_error)?;
                     Ok(bytesobject::w_bytes_from_bytes(&out))
                 },
-                2,
+                pyre_interpreter::Signature::new(vec!["self", "data"], None, None, 0, 2),
             )
         )
     };
@@ -691,10 +693,10 @@ fn init_decompress_type(ns: PyObjectRef) {
         ns_slot,
         "decompress",
         pyre_interpreter::function_set_null_positional_defaults(
-            pyre_interpreter::make_builtin_function_maybe_sig(
+            pyre_interpreter::gateway::make_builtin_function_with_signature_posonly_marker(
                 "decompress",
                 decompress_decompress,
-                Some(decompress_sig),
+                decompress_sig,
             ),
             1,
         )
@@ -1320,5 +1322,28 @@ mod tests {
             );
             assert!(!unsafe { pyre_object::w_type_is_heaptype(ty) });
         }
+    }
+
+    /// interp_zlib.py `Decompress.decompress(self, space, data, __posonly__=None,
+    /// max_length=0)` is hand-registered through
+    /// `builtin_code_new_with_signature_posonly_marker`.
+    /// `UnwrapSpec_FastFunc_Unwrap.visit_posonly` keeps the arity `HOPELESS`.
+    #[test]
+    fn decompress_posonly_unwrap_marker_is_hopeless() {
+        pyre_interpreter::typedef::init_typeobjects();
+        let ty = decompress_type();
+        let decompress = unsafe {
+            pyre_object::w_dict_getitem_str(
+                pyre_object::w_type_get_dict_ptr(ty) as PyObjectRef,
+                "decompress",
+            )
+        }
+        .expect("Decompress.decompress");
+        let code = unsafe { pyre_interpreter::getcode(decompress) };
+        assert!(unsafe { pyre_interpreter::is_builtin_code(code) });
+        assert_eq!(
+            unsafe { pyre_interpreter::builtin_code_get_fast_natural_arity(code) },
+            pyre_interpreter::HOPELESS
+        );
     }
 }
