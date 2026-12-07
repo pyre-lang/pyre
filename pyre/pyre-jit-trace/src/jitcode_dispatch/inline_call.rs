@@ -3257,6 +3257,12 @@ impl DependencyTracker {
             self.result[r]
         }
     }
+
+    /// Whether `g`'s dependency holds a cycle.
+    pub(crate) fn is_cyclic(&mut self, g: usize) -> bool {
+        let r = self.find(g);
+        self.cyclic[r]
+    }
 }
 
 /// `graphanalyze.py` `GraphAnalyzer.analyze_direct_call`.
@@ -3301,10 +3307,16 @@ fn analyze_direct_call(
             }
         }
     }
-    // Upstream `GraphAnalyzer.analyze_direct_call` returns the local result,
-    // equivalent only for a pure join. This summary is path-sensitive, so
-    // the closed cached join is the answer a caller must see.
-    tracker.get_cached_result(jitcode_index)
+    // `GraphAnalyzer.analyze_direct_call` returns the local result. Inside a
+    // cycle the local result was computed against a partial stub of its own
+    // dependency, and this summary records order (a blocker after an
+    // effect), which the plain join loses, so a cyclic member answers with
+    // the closed dependency result (`close_over_cycle`).
+    if tracker.is_cyclic(jitcode_index) {
+        tracker.get_cached_result(jitcode_index)
+    } else {
+        local
+    }
 }
 
 fn walk_descent_body(
@@ -3342,11 +3354,14 @@ fn walk_with_entry_facts(
     entry_array_lengths: &[(usize, usize)],
     tracker: &mut DependencyTracker,
 ) -> DescentBlockerSummary {
-    // A trampoline cycle with entry facts is not a dependency member;
-    // declining is the sound answer (the old stub answered
-    // `{may_execute_effect: true, no blocker}`).
+    // A trampoline that re-enters itself with entry facts answers with the
+    // body's fact-free summary: entry facts only narrow the walk, so that
+    // summary covers this occurrence, and recursion alone does not make the
+    // body unavailable (`pyjitpl.py` `MetaInterp.perform_call` enters the
+    // callee frame). The fact-free walk is a dependency member, so its own
+    // cycles go through the tracker.
     if tracker.entry_stack.contains(&idx) {
-        return body_not_walked();
+        return analyze_direct_call(idx, tracker);
     }
     tracker.entry_stack.push(idx);
     let summary = walk_descent_body(idx, entry_array_lengths, tracker);

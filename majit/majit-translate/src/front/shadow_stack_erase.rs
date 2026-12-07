@@ -5761,7 +5761,7 @@ fn stack_walk(
                         copy_field_maps(l, dest, &mut field_indices, &mut field_params);
                     }
                 }
-                Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
+                Rvalue::Use(op @ (Operand::Copy(src) | Operand::Move(src)), _) => {
                     let mut param_from = None;
                     let mut index_from = None;
                     let mut fields_from = None;
@@ -5776,6 +5776,18 @@ fn stack_walk(
                         if let Some(d) = guards.get(&l).copied() {
                             let entry = guards.entry(dest).or_insert(d);
                             *entry = entry.join(d);
+                        }
+                        // A guard moved into another local (the return place included)
+                        // is owned there; the Return rule skips a guard in local 0,
+                        // which the caller drops.
+                        if matches!(op, Operand::Move(_)) {
+                            if let Some(pos) = open.iter().position(|&x| x == l) {
+                                if dest != l && open.contains(&dest) {
+                                    open.remove(pos);
+                                } else {
+                                    open[pos] = dest;
+                                }
+                            }
                         }
                         param_from = params.get(&l).copied();
                         fields_from = Some(l);
@@ -6093,10 +6105,20 @@ fn stack_walk(
                     }
                     None => {
                         if let Some(local) = mem_drop_scope_local(call, llbc) {
-                            if let Some(d) = guards.get(&local).copied().or_else(|| {
-                                aliases.get(&local).and_then(|g| guards.get(g).copied())
-                            }) {
-                                depth = d;
+                            let guard = if guards.contains_key(&local) {
+                                Some(local)
+                            } else {
+                                aliases
+                                    .get(&local)
+                                    .copied()
+                                    .filter(|g| guards.contains_key(g))
+                            };
+                            if let Some(g) = guard {
+                                depth = guards[&g];
+                                // `mem::drop(guard)` is the guard's Drop
+                                // (`ShadowStackFrameworkGCTransformer.pop_roots`):
+                                // it is no longer open on this path.
+                                close_guard(&mut open, g);
                             }
                         }
                         if !call_is_anchor_identity(call, llbc) {
@@ -8086,6 +8108,55 @@ mod tests {
         assert!(
             walk.effect().leaves_above,
             "bracketless pin on one arm must be leaves_above: {}",
+            walk.effect().describe()
+        );
+    }
+
+    /// Open, pin, `mem::drop(guard)`, then a bracketless pin: closing the
+    /// guard must not excuse the later publish at Return.
+    #[test]
+    fn harvest_mem_drop_closes_guard_before_return() {
+        let llbc = stack_ops_llbc_with_callee();
+        let copy = |i| json!({"Read": place(i)});
+        let body = body_of(
+            5,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb(call_fun(4, vec![copy(0)], 2, 2)),
+                bb(call_fun(12, vec![json!({"Move": place(1)})], 3, 3)),
+                bb(call_fun(4, vec![copy(0)], 4, 4)),
+                bb(json!("Return")),
+            ],
+        );
+        let walk = stack_walk(&body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            walk.effect().leaves_above,
+            "mem::drop(guard) must not excuse a later bracketless pin: {}",
+            walk.effect().describe()
+        );
+    }
+
+    /// Open, pin, `_0 = move A`, Return: the caller now owns the guard, so
+    /// Return must not rewind the published slots.
+    #[test]
+    fn harvest_guard_moved_to_return_place_does_not_rewind() {
+        let llbc = stack_ops_llbc();
+        let copy = |i| json!({"Read": place(i)});
+        let body = body_of(
+            3,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb(call_fun(4, vec![copy(0)], 2, 2)),
+                bb_stmts(
+                    vec![assign_local(0, json!({"Use": [{"Move": place(1)}, "Yes"]}))],
+                    json!("Return"),
+                ),
+            ],
+        );
+        let walk = stack_walk(&body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            walk.effect().leaves_above,
+            "a guard moved to the return place must stay published: {}",
             walk.effect().describe()
         );
     }
