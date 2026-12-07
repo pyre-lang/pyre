@@ -15,11 +15,14 @@ use crate::front::repr_binding::FieldInteriorDictKey;
 
 /// `binding(graph.getreturnvar())` after `recursivecall`, interned as the
 /// Repr `bindingrepr` would have produced. Graph-owned like `return_type`.
-/// Default `One` is today's harvest graph.
+/// Default `One` is today's harvest graph. `Impossible` is
+/// `s_ImpossibleValue`: the in-progress seed and the identity of union.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum GraphReturnBinding {
     #[default]
     One,
+    /// `s_ImpossibleValue`: no return has been annotated yet.
+    Impossible,
     ScalarAddressRaw,
     ScalarAddressInterior,
     FieldInterior(FieldInteriorDictKey),
@@ -28,6 +31,20 @@ pub enum GraphReturnBinding {
 impl GraphReturnBinding {
     pub fn is_one(&self) -> bool {
         matches!(self, Self::One)
+    }
+
+    pub fn is_impossible(&self) -> bool {
+        matches!(self, Self::Impossible)
+    }
+
+    /// `pairtype(SomeImpossibleValue, SomeObject).union`. Equal Reprs keep
+    /// the Repr; unequal Reprs fail (`SomePtr.union` / `convert_from_to`).
+    pub fn union(self, other: Self) -> Result<Self, ()> {
+        match (self, other) {
+            (Self::Impossible, x) | (x, Self::Impossible) => Ok(x),
+            (a, b) if a == b => Ok(a),
+            _ => Err(()),
+        }
     }
 }
 

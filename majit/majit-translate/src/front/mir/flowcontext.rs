@@ -836,6 +836,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     pub(in crate::front::mir) input_bindings: BindingKey,
     /// FunDecl id of this graph (`notify` caller identity).
     pub(in crate::front::mir) fn_id: u64,
+    /// Specialize leaf of this graph (`FunctionDesc.cachedgraph` key).
+    /// Harvest all-One is empty; a spec copy is `spec_leaf`.
+    pub(in crate::front::mir) cache_leaf: String,
     /// `FunctionDesc.cachedgraph` for this lowering session.
     pub(in crate::front::mir) binding_graphs:
         Option<&'a std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
@@ -2700,6 +2703,7 @@ impl<'a> Lowering<'a> {
             gc_root_only_dropped: None,
             input_bindings,
             fn_id: 0,
+            cache_leaf: String::new(),
             binding_graphs,
             struct_field_attrs,
             func_hints,
@@ -2730,6 +2734,7 @@ impl<'a> Lowering<'a> {
                     else {
                         continue;
                     };
+                    self.rewrite_scalar_address_input(&var);
                     if let Some(slot) = self.local_var.get_mut(local) {
                         *slot = Some(LocalValue::ScalarAddress(var, kind));
                     }
@@ -2769,6 +2774,25 @@ impl<'a> Lowering<'a> {
                 *cr = Some(class_root.clone());
             }
         }
+    }
+
+    /// ScalarAddress formals are the address word (`PtrRepr.lowleveltype`).
+    fn rewrite_scalar_address_input(&mut self, var: &Variable) {
+        for op in &mut self.graph.block_mut(self.graph.startblock).operations {
+            if op.result.as_ref() != Some(var) {
+                continue;
+            }
+            if let OpKind::Input {
+                ty, class_root: cr, ..
+            } = &mut op.kind
+            {
+                let (word_ty, word_cr) =
+                    crate::front::repr_binding::scalar_address_word_type(ty.clone(), cr.clone());
+                *ty = word_ty;
+                *cr = word_cr;
+            }
+        }
+        crate::front::repr_binding::stamp_scalar_address_word(var);
     }
 
     /// Rebuild interned `InteriorPtrRepr` from the dict key (`getrepr`).
@@ -2848,6 +2872,7 @@ impl<'a> Lowering<'a> {
             InteriorMerge::Unseen | InteriorMerge::NonInterior => {
                 crate::model::GraphReturnBinding::One
             }
+            InteriorMerge::Impossible => crate::model::GraphReturnBinding::Impossible,
             InteriorMerge::ScalarAddress(ScalarAddressKind::Raw) => {
                 crate::model::GraphReturnBinding::ScalarAddressRaw
             }
@@ -2860,27 +2885,34 @@ impl<'a> Lowering<'a> {
         };
     }
 
-    pub(in crate::front::mir) fn param_binding_of_local(&self, local: usize) -> ParamBinding {
+    pub(in crate::front::mir) fn param_binding_of_local(
+        &self,
+        local: usize,
+    ) -> Result<ParamBinding, LowerError> {
         match self.local_var.get(local).and_then(Option::as_ref) {
             Some(LocalValue::FieldInterior(_, repr)) => {
-                ParamBinding::FieldInterior(repr.dict_key.clone())
+                Ok(ParamBinding::FieldInterior(repr.dict_key.clone()))
             }
-            Some(LocalValue::ScalarAddress(_, kind)) => ParamBinding::ScalarAddress(*kind),
-            _ => ParamBinding::One,
+            Some(LocalValue::ScalarAddress(_, kind)) => Ok(ParamBinding::ScalarAddress(*kind)),
+            _ => Ok(ParamBinding::One),
         }
     }
 
     pub(in crate::front::mir) fn binding_key_of_call_args(
         &self,
         arg_locals: &[Option<usize>],
-    ) -> BindingKey {
-        BindingKey::from_params(arg_locals.iter().map(|loc| {
-            loc.map(|local| self.param_binding_of_local(local))
-                .unwrap_or(ParamBinding::One)
-        }))
+    ) -> Result<BindingKey, LowerError> {
+        let mut params = Vec::with_capacity(arg_locals.len());
+        for loc in arg_locals {
+            params.push(match loc {
+                Some(local) => self.param_binding_of_local(*local)?,
+                None => ParamBinding::One,
+            });
+        }
+        Ok(BindingKey::from_params(params))
     }
 
-    pub(in crate::front::mir) fn rewrite_look_inside_field_interior_args(
+    pub(in crate::front::mir) fn rewrite_look_inside_binding_args(
         &self,
         mir_bb: usize,
         args: &mut Vec<crate::model::LinkArg>,
@@ -2890,16 +2922,20 @@ impl<'a> Lowering<'a> {
             let Some(local) = *local else {
                 continue;
             };
-            if !matches!(
-                self.param_binding_of_local(local),
-                ParamBinding::FieldInterior(_)
-            ) {
-                continue;
-            }
             let Some(slot) = args.get_mut(i) else {
                 continue;
             };
-            *slot = self.defined_local(mir_bb, local)?.into();
+            match self.param_binding_of_local(local)? {
+                ParamBinding::One => {}
+                ParamBinding::ScalarAddress(_) => {
+                    let word = self.defined_local(mir_bb, local)?;
+                    crate::front::repr_binding::stamp_scalar_address_word(&word);
+                    *slot = word.into();
+                }
+                ParamBinding::FieldInterior(_) => {
+                    *slot = self.defined_local(mir_bb, local)?.into();
+                }
+            }
         }
         Ok(())
     }
@@ -2919,6 +2955,7 @@ impl<'a> Lowering<'a> {
     ) -> Result<LocalValue, LowerError> {
         match binding {
             crate::model::GraphReturnBinding::One => Ok(LocalValue::One(result_var)),
+            crate::model::GraphReturnBinding::Impossible => Ok(LocalValue::Impossible(result_var)),
             crate::model::GraphReturnBinding::ScalarAddressRaw => Ok(LocalValue::ScalarAddress(
                 result_var,
                 ScalarAddressKind::Raw,
@@ -2934,118 +2971,47 @@ impl<'a> Lowering<'a> {
     }
 
     /// `FunctionDesc.cachedgraph` + `recursivecall` at a look-inside Call.
-    /// `None` is no graph: lowering failed, so the call is not a
-    /// look-inside into a graph. `find_all_graphs` residualizes a missing
-    /// graph (`func.graph.is_none()`). `s_ImpossibleValue` (`One`) is only
-    /// the in-progress seed.
+    /// A miss only schedules (`addpendingblock`); `processblock` is not
+    /// called recursively. The current `return_binding` is returned
+    /// (`s_ImpossibleValue` until the callee finishes). `None` is no
+    /// graph (`find_all_graphs` residualizes `func.graph.is_none()`).
     pub(in crate::front::mir) fn ensure_cached_graph(
         &self,
         fd: &FunDecl,
         bindings: &BindingKey,
+        generics: Option<&serde_json::Value>,
     ) -> Result<Option<crate::model::GraphReturnBinding>, LowerError> {
         let Some(cache) = self.binding_graphs else {
             return Err(LowerError::Unsupported(
                 "look-inside BindingKey Call without FunctionDesc._cache".to_string(),
             ));
         };
-        let fn_id = fd.def_id;
-        {
-            let mut cache = cache.borrow_mut();
-            if let Some(entry) = cache.get_mut(fn_id, bindings) {
-                if !entry.in_progress {
-                    return Ok(Some(entry.return_binding.clone()));
-                }
-                if entry.in_progress {
-                    // Mutual recursion: `RPythonAnnotator.recursivecall`
-                    // seeds `s_ImpossibleValue` (`One`) and records the
-                    // caller on `notify`. `reflowfromposition` re-lowers
-                    // those callers when the finished return is not One.
-                    let caller = (self.fn_id, self.input_bindings.clone());
-                    if !entry.notify.iter().any(|seen| seen == &caller) {
-                        entry.notify.push(caller);
-                    }
-                    return Ok(Some(crate::model::GraphReturnBinding::One));
-                }
-            }
-            cache.insert_in_progress(fn_id, bindings.clone());
-        }
-        let graph = match self.lower_callee_for_bindings(fd, bindings.clone()) {
-            Ok(graph) => graph,
-            Err(_) => {
-                cache.borrow_mut().abandon(fn_id, bindings);
-                return Ok(None);
-            }
-        };
-        let (return_binding, notify) = cache.borrow_mut().store_finished(
-            fn_id,
-            bindings.clone(),
-            graph.return_binding.clone(),
-            Some(graph),
-        );
-        if !return_binding.is_one() {
-            self.reflow_notify_callers(notify)?;
-        }
-        Ok(Some(return_binding))
-    }
-
-    /// Whole-graph re-lower of `notify` callers (`reflowpendingblock`).
-    pub(in crate::front::mir) fn reflow_notify_callers(
-        &self,
-        callers: Vec<(u64, BindingKey)>,
-    ) -> Result<(), LowerError> {
-        let Some(cache) = self.binding_graphs else {
-            return Ok(());
-        };
-        crate::front::repr_binding::reflow_binding_callers(cache, callers, |fn_id, bindings| {
-            let Some(fd) = self.llbc.fn_by_id(fn_id) else {
-                return Err(LowerError::Schema(format!(
-                    "notify caller FunDecl {fn_id} missing"
-                )));
-            };
-            self.lower_callee_for_bindings(fd, bindings)
-        })
-    }
-
-    fn lower_callee_for_bindings(
-        &self,
-        fd: &FunDecl,
-        bindings: BindingKey,
-    ) -> Result<FunctionGraph, LowerError> {
-        let Some(cache) = self.binding_graphs else {
-            return Err(LowerError::Unsupported(
-                "BindingGraphCache missing for nested FunDecl".to_string(),
-            ));
-        };
-        let Some(struct_fields) = self.struct_fields else {
-            return Err(LowerError::Unsupported(
-                "nested FunDecl lower needs struct_fields".to_string(),
-            ));
-        };
-        let empty_attrs = std::collections::HashMap::new();
-        let empty_hints = std::collections::HashMap::new();
-        super::lower_fun_decl_for_bindings(
-            self.llbc,
+        let (key, spec) = crate::front::clause_spec::binding_cache_identity(
             fd,
-            self.static_addrs,
-            self.jitdriver_receiver_roots,
-            self.struct_field_attrs.unwrap_or(&empty_attrs),
-            struct_fields,
-            self.struct_layouts.clone(),
-            self.dont_look_inside,
-            self.specialize_memo,
-            self.tombstoned_leaves,
-            self.gc_struct_ids,
-            self.immutable_fields,
-            &self.raw_alloc_flavor_structs,
-            self.gc_root_effects,
-            self.func_hints.unwrap_or(&empty_hints),
-            bindings,
-            Some(cache),
-            self.spec,
-            self.value_type_by_id,
-            self.cross_crate,
-            self.oopspec_fns.program(),
-        )
+            self.llbc,
+            bindings.clone(),
+            generics,
+        );
+        let caller = crate::front::repr_binding::BindingCacheKey {
+            fn_id: self.fn_id,
+            leaf: self.cache_leaf.clone(),
+            bindings: self.input_bindings.clone(),
+        };
+        let mut cache = cache.borrow_mut();
+        if cache.get(&key).is_some_and(|entry| entry.failed) {
+            cache.register_notify(&key, caller);
+            return Ok(None);
+        }
+        if cache.get(&key).is_none() {
+            cache.insert_in_progress(key.clone(), spec);
+            cache.enqueue_pending(key.clone());
+        }
+        cache.register_notify(&key, caller);
+        let return_binding = cache
+            .get(&key)
+            .map(|entry| entry.return_binding.clone())
+            .unwrap_or(crate::model::GraphReturnBinding::Impossible);
+        Ok(Some(return_binding))
     }
 
     /// `tyref_to_value_type_with` over this lowering's sets, memoised per hash-cons id.
@@ -3344,6 +3310,7 @@ impl<'a> Lowering<'a> {
             let var = match slot {
                 Some(
                     LocalValue::One(var)
+                    | LocalValue::Impossible(var)
                     | LocalValue::FieldInterior(var, _)
                     | LocalValue::ScalarAddress(var, _)
                     | LocalValue::ItemAddr(var),
@@ -5394,6 +5361,15 @@ impl<'a> Lowering<'a> {
                 }
                 self.free_bound_cells(mir_bb)?;
                 if is_unit_type(&self.body.locals.locals[0].ty, self.llbc) {
+                    self.return_merge = merge_field_interior(
+                        std::mem::replace(&mut self.return_merge, InteriorMerge::Unseen),
+                        InteriorMerge::NonInterior,
+                    )
+                    .map_err(|_| {
+                        LowerError::Unsupported(
+                            "return bindings disagree (convert_from_to)".to_string(),
+                        )
+                    })?;
                     self.graph.set_return(bb_id, None);
                     return Ok(());
                 }
@@ -5414,13 +5390,10 @@ impl<'a> Lowering<'a> {
                     return Ok(());
                 }
                 if self.is_scalar_address_local(0) {
-                    let ret = self
-                        .scalar_address_escape_value(mir_bb, 0)?
-                        .ok_or_else(|| {
-                            LowerError::Unsupported(format!(
-                                "bb{mir_bb}: scalar-address return lost its pointee"
-                            ))
-                        })?;
+                    // The returned word is the address (`InteriorPtrRepr`
+                    // `RETURN_VALUE` / a raw `&T` pointer). A dereference
+                    // is an explicit op at the use, not at the return.
+                    let ret = self.defined_local(mir_bb, 0)?;
                     self.graph.set_return(bb_id, Some(ret));
                     return Ok(());
                 }

@@ -18761,17 +18761,6 @@ fn raw_scalar_ptr_cast_beside_mut_bool_spill_lowers() {
     let graph = super::lower_function(&llbc, "cast_beside_bool")
         .unwrap_or_else(|err| panic!("lower cast_beside_bool: {err}"));
     let ops = graph_ops(&graph);
-    let mallocs: Vec<_> = ops
-        .iter()
-        .filter(|op| matches!(op.kind, OpKind::RawMalloc { .. }))
-        .collect();
-    assert_eq!(
-        mallocs.len(),
-        1,
-        "one raw spill for &mut bool\n{:?}",
-        ops.iter().map(|op| &op.kind).collect::<Vec<_>>()
-    );
-    let ptr = mallocs[0].result.as_ref().expect("RawMalloc result");
     let sink_call = ops
         .iter()
         .find_map(|op| match &op.kind {
@@ -18779,25 +18768,24 @@ fn raw_scalar_ptr_cast_beside_mut_bool_spill_lowers() {
                 if matches!(
                     target,
                     CallTarget::FunctionPath { segments, .. }
-                        if segments.last().map(String::as_str) == Some("sink_pair")
+                        if call_leaf_is(segments.last().map(String::as_str), "sink_pair")
                 ) =>
             {
                 Some(args)
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("missing sink_pair"));
+        .unwrap_or_else(|| panic!("missing sink_pair; ops={ops:?}"));
     let call_arg = |index: usize| {
         sink_call
             .get(index)
             .and_then(LinkArg::as_variable)
             .unwrap_or_else(|| panic!("call arg {index} is not a variable"))
     };
-    assert_eq!(call_arg(1), ptr, "bool out-parameter is the spill");
     assert_ne!(
         call_arg(0),
-        ptr,
-        "the .cast() argument stays off the bool spill"
+        call_arg(1),
+        "the .cast() argument stays off the bool word; ops={ops:?}"
     );
 }
 
@@ -53737,40 +53725,6 @@ fn interior_index_mut_opaque(
     })
 }
 
-fn interior_call_with_types(
-    fun: u64,
-    args: Vec<serde_json::Value>,
-    dest: serde_json::Value,
-    target: u64,
-    unwind: u64,
-    types: Vec<serde_json::Value>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "span": interior_span(),
-        "kind": {
-            "Call": {
-                "call": {
-                    "func": {
-                        "Regular": {
-                            "kind": {"Fun": fun},
-                            "generics": {
-                                "regions": [],
-                                "types": types,
-                                "const_generics": [],
-                                "trait_refs": []
-                            }
-                        }
-                    },
-                    "args": args
-                },
-                "dest": dest,
-                "target": target,
-                "on_unwind": unwind
-            }
-        }
-    })
-}
-
 fn interior_layout(size: u64, offsets: &[u64], transparent: bool) -> serde_json::Value {
     serde_json::json!([{
         "key": "fixture-target",
@@ -54026,6 +53980,17 @@ fn interior_call(
     target: u64,
     unwind: u64,
 ) -> serde_json::Value {
+    interior_call_with_types(fun, args, dest, target, unwind, vec![])
+}
+
+fn interior_call_with_types(
+    fun: u64,
+    args: Vec<serde_json::Value>,
+    dest: serde_json::Value,
+    target: u64,
+    unwind: u64,
+    types: Vec<serde_json::Value>,
+) -> serde_json::Value {
     serde_json::json!({
         "span": interior_span(),
         "kind": {
@@ -54036,7 +54001,7 @@ fn interior_call(
                             "kind": {"Fun": fun},
                             "generics": {
                                 "regions": [],
-                                "types": [],
+                                "types": types,
                                 "const_generics": [],
                                 "trait_refs": []
                             }
@@ -60207,23 +60172,13 @@ fn raw_borrow_of_transparent_field_is_slot_address() {
 }
 
 /// `&mut *p` of `p: *mut Wrap(i64)` is a ScalarAddress binding; a
-/// value use (return of `q`) loads the pointee. `*q` is a RawLoad.
+/// return of `q` is the address word. `*q` is a RawLoad.
 #[test]
 fn mut_deref_reborrow_of_transparent_wrapper_ptr_is_address() {
-    let returned = wrap_ptr_reborrow_graph(false, false);
-    assert_deref_after_reborrow_is_raw_load(
-        &returned,
-        "return of `&mut *p` of *mut Wrap(i64) loads the pointee",
+    assert_reborrow_is_address(
+        &wrap_ptr_reborrow_graph(false, false),
+        "return of `&mut *p` of *mut Wrap(i64)",
     );
-    let p = returned
-        .block(returned.startblock)
-        .inputargs
-        .first()
-        .expect("p is the first inputarg");
-    let ops = graph_ops(&returned);
-    let loaded = raw_load_of(&ops, p).expect("return of q RawLoads p");
-    let ret = returned_word(&returned).expect("startblock returns the loaded pointee");
-    assert_eq!(ret, loaded, "return of q is the loaded Wrap word");
     assert_deref_after_reborrow_is_raw_load(
         &wrap_ptr_reborrow_graph(false, true),
         "*q after &mut *p of *mut Wrap(i64)",
@@ -61400,6 +61355,152 @@ fn bump_mut_i64_fun() -> serde_json::Value {
     )
 }
 
+fn generic_id_fun(def_id: u64) -> serde_json::Value {
+    let tv = generic_entry_typevar(0);
+    let mut fd = interior_fun(
+        def_id,
+        "id",
+        1,
+        vec![tv.clone()],
+        tv.clone(),
+        vec![
+            interior_local(0, None, &tv),
+            interior_local(1, Some("x"), &tv),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &tv),
+                interior_use(interior_place(1, &tv)),
+            )],
+            interior_return(),
+        )],
+    );
+    fd["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    fd
+}
+
+fn id_shared_f64_fun() -> serde_json::Value {
+    let f64_ty = interior_f64();
+    let shared = shared_ref(&f64_ty);
+    interior_fun(
+        0,
+        "id",
+        1,
+        vec![shared.clone()],
+        shared.clone(),
+        vec![
+            interior_local(0, None, &shared),
+            interior_local(1, Some("x"), &shared),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &shared),
+                interior_use(interior_place(1, &shared)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn with_crate_lowering<R>(llbc: &Llbc, f: impl FnOnce(&super::CrateLowering<'_>) -> R) -> R {
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let empty_raw = std::collections::HashSet::new();
+    let state = super::CrateLoweringState::new(
+        llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped,
+        &gc,
+        &empty_raw,
+        None,
+        None,
+        crate::codewriter::call::StructLayoutTable::default(),
+        &[],
+    );
+    let lowering = super::CrateLowering::new(llbc, crate::HostStaticAddrs::default(), &[], &state);
+    f(&lowering)
+}
+
+fn wrap_calls_id(
+    name: &str,
+    def_id: u64,
+    arg_ty: serde_json::Value,
+    type_arg: serde_json::Value,
+) -> serde_json::Value {
+    interior_fun(
+        def_id,
+        name,
+        1,
+        vec![arg_ty.clone()],
+        arg_ty.clone(),
+        vec![
+            interior_local(0, None, &arg_ty),
+            interior_local(1, Some("x"), &arg_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(1, &arg_ty))],
+                    interior_place(0, &arg_ty),
+                    1,
+                    2,
+                    vec![type_arg],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn field_mut_fun(def_id: u64) -> serde_json::Value {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    interior_fun(
+        def_id,
+        "field_mut",
+        1,
+        vec![mut_obj.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+        ],
+        vec![interior_bb(
+            vec![assign_mut_field_borrow(
+                interior_place(0, &mut_i64),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn spec_function_names(functions: &[crate::front::semantic::SemanticFunction]) -> Vec<&str> {
+    functions.iter().map(|f| f.name.as_str()).collect()
+}
+
+fn id_spec_functions(
+    functions: &[crate::front::semantic::SemanticFunction],
+) -> Vec<&crate::front::semantic::SemanticFunction> {
+    functions
+        .iter()
+        .filter(|f| f.name.contains("id") && f.name.contains("__spec_"))
+        .collect()
+}
+
 /// `fn id(x: &mut i64) -> &mut i64 { x }`.
 fn id_mut_i64_fun() -> serde_json::Value {
     let mut_i64 = mut_ref(&interior_i64());
@@ -62145,6 +62246,7 @@ fn lower_unstructured_order(
         None,
     )?;
     lowering.fn_id = fd.def_id;
+    lowering.cache_leaf = String::new();
     lowering.lower(order)?;
     Ok(lowering.graph)
 }
@@ -62872,8 +62974,8 @@ fn look_inside_field_mut_return_dest_is_field_interior() {
 }
 
 /// Mutual recursion: `ping` returns `&mut o.f`; `pong` calls `ping`.
-/// Seed `One` (`s_ImpossibleValue`) then `reflowfromposition` re-lowers
-/// `pong` so its dest follows `ping`'s FieldInterior return.
+/// Seed `Impossible` (`s_ImpossibleValue`) then `reflowfromposition`
+/// re-lowers `pong` so its dest follows `ping`'s FieldInterior return.
 #[test]
 fn look_inside_mutual_recursion_field_interior_reflow() {
     let i64_ty = interior_i64();
@@ -63034,6 +63136,728 @@ fn look_inside_mutual_recursion_field_interior_reflow() {
         ),
         "reflowed pong returns FieldInterior f; {:?}",
         pong_graphs[0].return_binding
+    );
+}
+
+/// `if cond { rec(o) } else { &mut o.f }`. The recursive dest is
+/// `s_ImpossibleValue` until reflow; `unionof(s_ImpossibleValue, x) == x`
+/// so the return merge keeps FieldInterior.
+#[test]
+fn look_inside_recursive_return_joins_impossible_with_field_interior() {
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let rec = interior_fun(
+        1,
+        "rec_field",
+        2,
+        vec![mut_obj.clone(), bool_ty.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+            interior_local(2, Some("deep"), &bool_ty),
+            interior_local(3, Some("next"), &bool_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 2, 1),
+            ),
+            interior_bb(
+                vec![assign_mut_field_borrow(
+                    interior_place(0, &mut_i64),
+                    field_place,
+                )],
+                interior_return(),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &bool_ty),
+                    serde_json::json!({
+                        "Use": [{"Const": [{"Bool": false}, bool_ty.clone()]}, "No"]
+                    }),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &mut_obj)),
+                        interior_copy(interior_place(3, &bool_ty)),
+                    ],
+                    interior_place(0, &mut_i64),
+                    3,
+                    4,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let r_place = interior_place(4, &mut_i64);
+    let caller = interior_caller(
+        "call_rec",
+        3,
+        vec![mut_obj.clone(), bool_ty.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("deep"), &bool_ty),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("r"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &mut_obj)),
+                        interior_copy(interior_place(2, &bool_ty)),
+                    ],
+                    r_place,
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_deref(4, &mut_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(3, &i64_ty)}, "No"]
+                    }),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_f_decl()], vec![caller, rec]);
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_rec")
+        .expect("recursive Impossible return joins FieldInterior");
+    let ops = graph_ops(&graph);
+    let rec_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "rec_field"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside rec_field Call; ops={ops:?}"));
+    let call_res = rec_call
+        .result
+        .as_ref()
+        .expect("rec_field Call has a result");
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::FieldWrite { field, base, .. } if field.name == "f" => {
+                var_is_call_word(&graph, &ops, base, call_res)
+            }
+            _ => false,
+        }),
+        "*r = v must setfield f after Impossible+FieldInterior join; ops={ops:?}"
+    );
+    let rec_graphs = cache.graphs_for_fn(1);
+    assert!(
+        rec_graphs.iter().any(|g| matches!(
+            g.return_binding,
+            crate::model::GraphReturnBinding::FieldInterior(ref key) if key.field_name == "f"
+        )),
+        "rec_field return_binding is FieldInterior f; {:?}",
+        rec_graphs
+            .iter()
+            .map(|g| &g.return_binding)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A look-inside wrapper that returns an opaque `&i64` emits the address
+/// word (`RETURN_VALUE`); `finish_return_binding` is `ScalarAddressRaw`.
+#[test]
+fn look_inside_wrap_of_opaque_ref_returns_the_address() {
+    let i64_ty = interior_i64();
+    let shared_i64 = shared_ref(&i64_ty);
+    let wrap = interior_fun(
+        0,
+        "wrap_ref",
+        0,
+        vec![],
+        shared_i64.clone(),
+        vec![interior_local(0, None, &shared_i64)],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(1, vec![], interior_place(0, &shared_i64), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let get_ref = interior_opaque(1, &["fixture", "get_ref"], vec![], shared_i64);
+    let llbc = llbc_with_types("fixture", vec![], vec![wrap, get_ref]);
+    let (graph, _cache) = super::lower_function_with_binding_cache(&llbc, "wrap_ref")
+        .expect("lower wrap_ref of opaque get_ref");
+    let ops = graph_ops(&graph);
+    assert!(
+        matches!(
+            graph.return_binding,
+            crate::model::GraphReturnBinding::ScalarAddressRaw
+        ),
+        "wrapper return_binding is the address; {:?}",
+        graph.return_binding
+    );
+    let call_res = call_named_result(&ops, "get_ref");
+    let ret = graph_return_var(&graph);
+    assert_eq!(
+        ret, call_res,
+        "wrapper must return the address word; ops={ops:?}"
+    );
+    assert_no_pointee_load(&ops, "wrap_ref");
+}
+
+/// Trait impl of identity on a FieldInterior argument: dest is
+/// `binding(getreturnvar())` (`FunctionsPBCRepr.call`).
+#[test]
+fn look_inside_trait_field_interior_dest_is_parent() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let dest_place = interior_place(3, &mut_i64);
+    let trait_ref = serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }}
+    });
+    let caller = interior_caller(
+        "call_id_f",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("dest"), &mut_i64),
+            interior_local(4, Some("five"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_place)],
+                interior_trait_call(trait_ref, vec![interior_copy(p_place)], dest_place, 1, 2),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(4, &i64_ty),
+                        serde_json::json!({
+                            "Use": [interior_const_i64("5", &i64_ty), "No"]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_deref(3, &mut_i64, &i64_ty),
+                        serde_json::json!({
+                            "Use": [{"Move": interior_place(4, &i64_ty)}, "No"]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        interior_use(interior_deref(3, &mut_i64, &i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let mut helper = id_mut_i64_fun();
+    helper["def_id"] = serde_json::json!(1);
+    let llbc = llbc_with_types_impls(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![caller, helper],
+        vec![serde_json::json!({
+            "def_id": 0,
+            "methods": [{"kind": {"TraitMethod": [0, 0]}, "skip_binder": {"id": 1}}],
+            "impl_trait": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            },
+            "implied_trait_refs": []
+        })],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_id_f")
+        .expect("lower trait id(&mut obj.f)");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let id_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { args, .. } => args
+                .first()
+                .and_then(LinkArg::as_variable)
+                .is_some_and(|v| v == obj),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside trait id Call; ops={ops:?}"));
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "f"
+        )),
+        "*dest = 5 must setfield f; ops={ops:?}"
+    );
+    let fi_graphs = cache.graphs_for_fn(1);
+    assert!(
+        fi_graphs.iter().any(|g| matches!(
+            g.return_binding,
+            crate::model::GraphReturnBinding::FieldInterior(ref key) if key.field_name == "f"
+        )),
+        "trait id reports FieldInterior f; {:?}",
+        fi_graphs
+            .iter()
+            .map(|g| &g.return_binding)
+            .collect::<Vec<_>>()
+    );
+    let _ = id_call;
+}
+
+/// `spec_header_graph` applies BindingKey formals (`callparse.getrinputs`)
+/// so `declaration` of header and body agree.
+#[test]
+fn binding_key_spec_header_matches_body_declaration() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let caller = interior_caller(
+        "call_id_f",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("dest"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_place)],
+                interior_call(
+                    1,
+                    vec![interior_copy(p_place)],
+                    interior_place(3, &mut_i64),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(3, &mut_i64, &i64_ty)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![caller, id_mut_i64_fun()],
+    );
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let state = super::CrateLoweringState::new(
+        &llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped,
+        &gc,
+        &std::collections::HashSet::new(),
+        None,
+        None,
+        crate::codewriter::call::StructLayoutTable::default(),
+        &[],
+    );
+    let lowering = super::CrateLowering::new(&llbc, crate::HostStaticAddrs::default(), &[], &state);
+    let functions = lowering.lower_all(None, None);
+    let copy = functions
+        .iter()
+        .find(|f| f.name.contains("id") && f.name.contains("__p"))
+        .unwrap_or_else(|| {
+            panic!(
+                "BindingKey copy of id; names={:?}",
+                functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    let crate::model::GraphReturnBinding::FieldInterior(key) = &copy.graph().return_binding else {
+        panic!(
+            "id BindingKey copy returns FieldInterior; {:?}",
+            copy.graph().return_binding
+        );
+    };
+    let bindings = crate::front::repr_binding::BindingKey::from_params([
+        crate::front::repr_binding::ParamBinding::FieldInterior(key.clone()),
+    ]);
+    let spec = lowering
+        .declare_spec(crate::front::clause_spec::SpecRequest {
+            fn_id: 1,
+            leaf: "id".to_string(),
+            trait_refs: Vec::new(),
+            types: Vec::new(),
+            const_generics: Vec::new(),
+            bindings,
+        })
+        .expect("declare BindingKey copy of id");
+    let declared = lowering.spec_header_graph(&spec);
+    let body = lowering
+        .build_spec_body(&spec.body)
+        .expect("build BindingKey copy of id");
+    let body = spec.header.graph_stamp().apply(body);
+    assert_eq!(
+        crate::front::graph_body::declaration(&declared),
+        crate::front::graph_body::declaration(&body),
+        "header Input types are parentptrtype"
+    );
+}
+
+/// A generic all-One miss is scheduled (`addpendingblock`) and the
+/// drain builds it from the substituted spec body, not the unsubstituted
+/// FunDecl (`FunctionDesc.cachedgraph`).
+#[test]
+fn generic_all_one_call_schedules_spec_body() {
+    let i64_ty = interior_i64();
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            wrap_calls_id("wrap_id", 0, i64_ty.clone(), i64_ty),
+            generic_id_fun(1),
+        ],
+    );
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let specs = id_spec_functions(&functions);
+    assert_eq!(
+        specs.len(),
+        1,
+        "generic all-One id spec; names={:?}",
+        spec_function_names(&functions)
+    );
+    assert!(
+        !graph_ops(specs[0].graph()).is_empty(),
+        "spec body is a graph; {}",
+        specs[0].graph().dump()
+    );
+}
+
+/// Two instantiations of the same generic are two `cachedgraph` keys
+/// (`FunctionDesc.cachedgraph` keyed by the whole specialize key).
+#[test]
+fn generic_instantiations_do_not_share_a_cache_entry() {
+    let i64_ty = interior_i64();
+    let u64_ty = interior_u64();
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            wrap_calls_id("wrap_i64", 0, i64_ty.clone(), i64_ty),
+            generic_id_fun(1),
+            wrap_calls_id("wrap_u64", 2, u64_ty.clone(), u64_ty),
+        ],
+    );
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let specs = id_spec_functions(&functions);
+    assert_eq!(
+        specs.len(),
+        2,
+        "i64 and u64 specs; names={:?}",
+        spec_function_names(&functions)
+    );
+    assert_ne!(specs[0].name, specs[1].name);
+}
+
+/// `bb0` calls `field_mut` (dest Impossible until drain); `bb1` consumes
+/// that dest as the generic id argument, so `enqueue_spec` waits for
+/// reflow. `lower_all` must return to the spec queue after drain
+/// (`complete_pending_blocks` / `pycall`).
+#[test]
+fn lower_all_loops_spec_queue_after_binding_reflow() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let wrap = interior_fun(
+        0,
+        "wrap_id",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("q"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(1, &mut_obj))],
+                    interior_place(2, &mut_i64),
+                    1,
+                    3,
+                ),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(2, &mut_i64))],
+                    interior_place(3, &mut_i64),
+                    2,
+                    3,
+                    vec![mut_i64],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![wrap, generic_id_fun(1), field_mut_fun(2)],
+    );
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let specs = id_spec_functions(&functions);
+    assert!(
+        specs.iter().any(|f| f.name.contains("__p0_fi_")),
+        "FieldInterior generic spec after reflow loop-back; names={:?}",
+        spec_function_names(&functions)
+    );
+}
+
+/// `&f64` ScalarAddress formals are the address word
+/// (`PtrRepr.lowleveltype`); header and body agree.
+#[test]
+fn scalar_address_spec_header_matches_body_declaration() {
+    let llbc = llbc_with_types("fixture", vec![], vec![id_shared_f64_fun()]);
+    with_crate_lowering(&llbc, |lowering| {
+        let bindings = crate::front::repr_binding::BindingKey::from_params([
+            crate::front::repr_binding::ParamBinding::ScalarAddress(
+                crate::front::repr_binding::ScalarAddressKind::Raw,
+            ),
+        ]);
+        let spec = lowering
+            .declare_spec(crate::front::clause_spec::SpecRequest {
+                fn_id: 0,
+                leaf: "id".to_string(),
+                trait_refs: Vec::new(),
+                types: Vec::new(),
+                const_generics: Vec::new(),
+                bindings,
+            })
+            .expect("declare ScalarAddress copy of id");
+        let declared = lowering.spec_header_graph(&spec);
+        let body = lowering
+            .build_spec_body(&spec.body)
+            .expect("build ScalarAddress copy of id");
+        let body = spec.header.graph_stamp().apply(body);
+        assert_eq!(
+            crate::front::graph_body::declaration(&declared),
+            crate::front::graph_body::declaration(&body),
+            "header Input types are the address word"
+        );
+        let inputs: Vec<_> = declared
+            .block(declared.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input {
+                    ty,
+                    class_root,
+                    param,
+                    ..
+                } => Some((ty.clone(), class_root.clone(), *param)),
+                _ => None,
+            })
+            .collect();
+        let (word_ty, word_cr) =
+            crate::front::repr_binding::scalar_address_word_type(ValueType::Float, None);
+        assert!(
+            inputs.iter().any(|(ty, cr, param)| {
+                *param == Some(crate::model::InputParam::Whole(1))
+                    && *ty == word_ty
+                    && cr == &word_cr
+            }),
+            "declared Input is the address word; inputs={inputs:?}"
+        );
+    });
+}
+
+/// `lower_all` publishes the post-reflow dest (`FunctionDesc.cachedgraph`),
+/// not the pre-notify harvest clone.
+#[test]
+fn published_graph_after_reflow_carries_field_interior_dest() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let field_mut = interior_fun(
+        1,
+        "field_mut",
+        1,
+        vec![mut_obj.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+        ],
+        vec![interior_bb(
+            vec![assign_mut_field_borrow(
+                interior_place(0, &mut_i64),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    );
+    let r_place = interior_place(3, &mut_i64);
+    let caller = interior_caller(
+        "store_through_field_mut",
+        2,
+        vec![mut_obj.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("r"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &mut_obj))],
+                    r_place,
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_deref(3, &mut_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(2, &i64_ty)}, "No"]
+                    }),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_f_decl()], vec![caller, field_mut]);
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let state = super::CrateLoweringState::new(
+        &llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped,
+        &gc,
+        &std::collections::HashSet::new(),
+        None,
+        None,
+        crate::codewriter::call::StructLayoutTable::default(),
+        &[],
+    );
+    let functions =
+        super::CrateLowering::new(&llbc, crate::HostStaticAddrs::default(), &[], &state)
+            .lower_all(None, None);
+    let caller = functions
+        .iter()
+        .find(|f| f.name.contains("store_through_field_mut"))
+        .unwrap_or_else(|| {
+            panic!(
+                "published caller; names={:?}",
+                functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    let graph = caller.graph();
+    let ops = graph_ops(graph);
+    let field_mut_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "field_mut"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("published field_mut Call; ops={ops:?}"));
+    let call_res = field_mut_call
+        .result
+        .as_ref()
+        .expect("field_mut Call has a result");
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::FieldWrite { field, base, .. } if field.name == "f" => {
+                var_is_call_word(graph, &ops, base, call_res)
+            }
+            _ => false,
+        }),
+        "published graph dest is FieldInterior parent; ops={ops:?}"
+    );
+    assert_eq!(
+        graph.fun_decl_id, caller.fun_decl_id,
+        "republish applies GraphStamp so fun_decl_id is not dropped"
+    );
+    assert_eq!(
+        graph.funcobj_identity.as_deref(),
+        caller.funcobj_identity.as_deref(),
+        "republish applies GraphStamp so funcobj_identity is not dropped"
     );
 }
 
@@ -63586,7 +64410,8 @@ fn store_through_gcarray_header_borrow_is_unsupported() {
 }
 
 /// `q = &*p` of `p: *mut i64` passed to a look-inside helper. The
-/// reborrow is `p` (`cast_ptr_to_adr`); the call argument is that address.
+/// reborrow is `p` (`cast_ptr_to_adr`); the selected BindingKey graph
+/// receives the address word (`bindinputargs`).
 #[test]
 fn look_inside_of_raw_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -63655,24 +64480,212 @@ fn look_inside_of_raw_ptr_reborrow_receives_the_word() {
         .inputargs
         .first()
         .expect("p is the first inputarg");
-    let call_args = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } if segments.last().map(String::as_str) == Some("load_word") => Some(args.as_slice()),
-        _ => None,
-    });
-    let call_args = call_args.unwrap_or_else(|| panic!("load_word call missing; ops={ops:?}"));
-    let arg0 = match call_args.first() {
-        Some(LinkArg::Value(v)) => v,
-        other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
-    };
-    let loaded = raw_load_of(&ops, p)
-        .unwrap_or_else(|| panic!("look-inside `&*p` must RawLoad p; ops={ops:?}"));
+    let arg0 = call_named_arg0(&ops, "load_word");
     assert_eq!(
-        arg0, loaded,
-        "look-inside `&i64` of `&*p` must receive the loaded pointee; ops={ops:?}"
+        arg0, p,
+        "ScalarAddress BindingKey copy receives the address word; ops={ops:?}"
+    );
+    assert_no_pointee_load(&ops, "call_load");
+}
+
+fn add_words_fun() -> serde_json::Value {
+    let i64_ty = interior_i64();
+    let shared_i64 = shared_ref(&i64_ty);
+    interior_fun(
+        1,
+        "add_words",
+        2,
+        vec![shared_i64.clone(), shared_i64.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("x"), &shared_i64),
+            interior_local(2, Some("y"), &shared_i64),
+            interior_local(3, Some("xv"), &i64_ty),
+            interior_local(4, Some("yv"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(3, &i64_ty),
+                    interior_use(interior_deref(1, &shared_i64, &i64_ty)),
+                ),
+                interior_assign(
+                    interior_place(4, &i64_ty),
+                    interior_use(interior_deref(2, &shared_i64, &i64_ty)),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    serde_json::json!({"BinaryOp": [
+                        "Add",
+                        interior_copy(interior_place(3, &i64_ty)),
+                        interior_copy(interior_place(4, &i64_ty)),
+                    ]}),
+                ),
+            ],
+            interior_return(),
+        )],
+    )
+}
+
+fn kind_of_value_type(ty: &ValueType) -> char {
+    match ty {
+        ValueType::Int | ValueType::Unsigned | ValueType::Bool => 'i',
+        ValueType::Float => 'f',
+        ValueType::Void => 'v',
+        _ => 'r',
+    }
+}
+
+fn kind_of_var(var: &Variable) -> char {
+    match FunctionGraph::concretetype_of(var) {
+        crate::model::ConcreteType::Signed => 'i',
+        crate::model::ConcreteType::GcRef => 'r',
+        crate::model::ConcreteType::Float => 'f',
+        crate::model::ConcreteType::Void => 'v',
+        crate::model::ConcreteType::Unknown => 'r',
+    }
+}
+
+/// Look-inside `add_words(&*p, &obj.f)`: ScalarAddress + FieldInterior.
+/// Caller arg kinds (`getkind(v.concretetype)`) equal the BindingKey
+/// graph's startblock Inputs (`callparse.getrinputs`).
+#[test]
+fn look_inside_scalar_address_and_field_interior_args_match_callee_inputs() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let ptr_ty = interior_raw_mut(i64_ty.clone());
+    let mut_obj = mut_ref(&obj_ty);
+    let shared_i64 = shared_ref(&i64_ty);
+    let deref_p = interior_deref(1, &ptr_ty, &i64_ty);
+    let field_place = interior_field(2, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "call_add_words",
+        2,
+        vec![ptr_ty.clone(), mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &ptr_ty),
+            interior_local(2, Some("obj"), &mut_obj),
+            interior_local(3, Some("q"), &shared_i64),
+            interior_local(4, Some("r"), &shared_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    assign_shared_deref_reborrow(interior_place(3, &shared_i64), deref_p),
+                    assign_shared_field_borrow(interior_place(4, &shared_i64), field_place),
+                ],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &shared_i64)),
+                        interior_copy(interior_place(4, &shared_i64)),
+                    ],
+                    interior_place(0, &i64_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![caller, add_words_fun()],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_add_words")
+        .expect("lower add_words(&*p, &obj.f)");
+    let ops = graph_ops(&graph);
+    let add_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "add_words"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside add_words Call; ops={ops:?}"));
+    let OpKind::Call { args, target, .. } = &add_call.kind else {
+        unreachable!("filtered to Call");
+    };
+    let call_kinds: Vec<char> = args
+        .iter()
+        .map(|arg| {
+            kind_of_var(
+                arg.as_variable()
+                    .unwrap_or_else(|| panic!("add_words arg is a Variable; {arg:?}")),
+            )
+        })
+        .collect();
+    let callees = cache.graphs_for_fn(1);
+    assert_eq!(
+        callees.len(),
+        1,
+        "one BindingKey copy of add_words; names={:?}",
+        callees.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()
+    );
+    let callee = callees[0];
+    let input_kinds: Vec<char> = callee
+        .block(callee.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { ty, .. } => Some(kind_of_value_type(ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        call_kinds, input_kinds,
+        "caller arg kinds equal callee Inputs; call={call_kinds:?} inputs={input_kinds:?} target={target} callee={}",
+        callee.name
+    );
+    assert_eq!(
+        call_kinds,
+        vec!['i', 'r'],
+        "ScalarAddress word is int, FieldInterior parent is ref"
+    );
+    let leaf = match target {
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => {
+            let leaf = segments.last().expect("add_words leaf");
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(leaf.as_str()),
+                    "resolved_path and segments name one graph; segments={segments:?} resolved={path:?}"
+                );
+            }
+            leaf.as_str()
+        }
+        CallTarget::Method {
+            name,
+            resolved_path,
+            ..
+        } => {
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(name.as_str()),
+                    "resolved_path and Method name one graph; name={name} resolved={path:?}"
+                );
+            }
+            name.as_str()
+        }
+        other => panic!("direct add_words Call; {other:?}"),
+    };
+    assert!(
+        leaf.contains("__p0_sa_") && leaf.contains("__p1_fi_"),
+        "Call names the BindingKey graph; leaf={leaf}"
+    );
+    assert!(
+        callee.name.contains("__p0_sa_") && callee.name.contains("__p1_fi_"),
+        "callee graph is the BindingKey copy; {}",
+        callee.name
     );
 }
 
@@ -64054,7 +65067,8 @@ fn multiply_assigned_raw_ptr_reborrow_loads_from_the_pointer() {
 }
 
 /// Trait call of `q = &*p` resolved to a look-inside impl
-/// (`trait_impl_method`). The reborrow is `p` (`cast_ptr_to_adr`).
+/// (`trait_impl_method`). The reborrow is `p` (`cast_ptr_to_adr`);
+/// the selected BindingKey graph receives the address word.
 #[test]
 fn look_inside_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -64144,22 +65158,12 @@ fn look_inside_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         .inputargs
         .first()
         .expect("p is the first inputarg");
-    let call_args = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call { args, .. } => Some(args.as_slice()),
-        _ => None,
-    });
-    let call_args =
-        call_args.unwrap_or_else(|| panic!("look-inside trait impl call missing; ops={ops:?}"));
-    let arg0 = match call_args.first() {
-        Some(LinkArg::Value(v)) => v,
-        other => panic!("trait impl arg0 {other:?}; ops={ops:?}"),
-    };
-    let loaded = raw_load_of(&ops, p)
-        .unwrap_or_else(|| panic!("look-inside trait `&*p` must RawLoad p; ops={ops:?}"));
+    let arg0 = call_named_arg0(&ops, "load_word");
     assert_eq!(
-        arg0, loaded,
-        "look-inside trait `&i64` of `&*p` must receive the loaded pointee; ops={ops:?}"
+        arg0, p,
+        "ScalarAddress BindingKey copy receives the address word; ops={ops:?}"
     );
+    assert_no_pointee_load(&ops, "call_load");
 }
 
 /// `p = &obj.field; q = &p; return **q`. `&p` disqualifies `p`, so it is
@@ -64223,7 +65227,8 @@ fn nested_deref_of_field_borrow_alias_getfields() {
 }
 
 /// `q = &*p` of `p: *mut Wrap<i64>` passed to a look-inside helper. The
-/// reborrow is `p` (`cast_ptr_to_adr`).
+/// reborrow is `p` (`cast_ptr_to_adr`); the selected BindingKey graph
+/// receives the address word (`bindinputargs`).
 #[test]
 fn look_inside_of_wrap_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -64286,29 +65291,17 @@ fn look_inside_of_wrap_ptr_reborrow_receives_the_word() {
         .inputargs
         .first()
         .expect("p is the first inputarg");
-    let call_args = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } if segments.last().map(String::as_str) == Some("load_wrap") => Some(args.as_slice()),
-        _ => None,
-    });
-    let call_args = call_args.unwrap_or_else(|| panic!("load_wrap call missing; ops={ops:?}"));
-    let arg0 = match call_args.first() {
-        Some(LinkArg::Value(v)) => v,
-        other => panic!("load_wrap arg0 {other:?}; ops={ops:?}"),
-    };
-    let loaded = raw_load_of(&ops, p)
-        .unwrap_or_else(|| panic!("look-inside wrap `&*p` must RawLoad p; ops={ops:?}"));
+    let arg0 = call_named_arg0(&ops, "load_wrap");
     assert_eq!(
-        arg0, loaded,
-        "look-inside `&Wrap<i64>` of `&*p` must receive the loaded pointee; ops={ops:?}"
+        arg0, p,
+        "ScalarAddress BindingKey copy receives the address word; ops={ops:?}"
     );
+    assert_no_pointee_load(&ops, "call_load");
 }
 
 /// Trait call of `q = &*p` resolved to a generic look-inside impl
-/// (`trait_impl_method`). The reborrow is `p` (`cast_ptr_to_adr`).
+/// (`trait_impl_method`). The reborrow is `p` (`cast_ptr_to_adr`);
+/// the selected BindingKey graph receives the address word.
 #[test]
 fn look_inside_generic_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -64374,6 +65367,12 @@ fn look_inside_generic_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         )],
     );
     helper["def_id"] = serde_json::json!(1);
+    helper["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
     let llbc = llbc_with_types_impls(
         "fixture",
         vec![],
@@ -64401,22 +65400,12 @@ fn look_inside_generic_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         .inputargs
         .first()
         .expect("p is the first inputarg");
-    let call_args = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call { args, .. } => Some(args.as_slice()),
-        _ => None,
-    });
-    let call_args =
-        call_args.unwrap_or_else(|| panic!("generic trait impl call missing; ops={ops:?}"));
-    let arg0 = match call_args.first() {
-        Some(LinkArg::Value(v)) => v,
-        other => panic!("generic trait impl arg0 {other:?}; ops={ops:?}"),
-    };
-    let loaded = raw_load_of(&ops, p)
-        .unwrap_or_else(|| panic!("look-inside generic trait `&*p` must RawLoad p; ops={ops:?}"));
+    let arg0 = call_named_arg0(&ops, "load_word");
     assert_eq!(
-        arg0, loaded,
-        "look-inside generic trait `&T` of `&*p` must receive the loaded pointee; ops={ops:?}"
+        arg0, p,
+        "ScalarAddress BindingKey copy receives the address word; ops={ops:?}"
     );
+    assert_no_pointee_load(&ops, "call_load");
 }
 
 /// `p = &a.field; old = mem::replace(&mut p, &b.field); return *p`.
@@ -65070,8 +66059,8 @@ fn aggregate_of_call_returned_ref_stores_the_word() {
 }
 
 /// `q = get_ref(); load(q)` of a call-returned `&i64` into look-inside
-/// `f(x: &i64)`. The dest is `ScalarAddress`; the call argument is the
-/// loaded pointee (`callparse`).
+/// `f(x: &i64)`. The dest is `ScalarAddress`; the selected BindingKey
+/// graph receives the address word (`bindinputargs`).
 #[test]
 fn look_inside_of_call_returned_ref_receives_the_word() {
     let i64_ty = interior_i64();
@@ -65123,50 +66112,35 @@ fn look_inside_of_call_returned_ref_receives_the_word() {
     );
     helper["def_id"] = serde_json::json!(2);
     let llbc = llbc_with_types("fixture", vec![], vec![caller, get_ref, helper]);
-    let graph = crate::test_support::lower_function(&llbc, "call_load")
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_load")
         .expect("lower look-inside load_word(get_ref())");
     let ops = graph_ops(&graph);
-    let call_res = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } if segments.last().map(String::as_str) == Some("get_ref") => op.result.clone(),
-        _ => None,
-    });
-    let call_res = call_res.unwrap_or_else(|| panic!("get_ref call missing; ops={ops:?}"));
-    let call_args = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } if segments.last().map(String::as_str) == Some("load_word") => Some(args.as_slice()),
-        _ => None,
-    });
-    let call_args = call_args.unwrap_or_else(|| panic!("load_word call missing; ops={ops:?}"));
-    let arg0 = match call_args.first() {
-        Some(LinkArg::Value(v)) => v,
-        other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
-    };
-    let loaded = ops
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::RawLoad { .. } => op.result.as_ref(),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("look-inside of call-returned `&T` must RawLoad; ops={ops:?}"));
-    assert_eq!(
-        arg0, loaded,
-        "look-inside `&i64` of a call-returned `&T` must receive the loaded pointee; ops={ops:?}"
+    let call_res = call_named_result(&ops, "get_ref");
+    let arg0 = call_named_arg0(&ops, "load_word");
+    assert!(
+        var_is_call_word(&graph, &ops, arg0, &call_res),
+        "ScalarAddress BindingKey copy receives the address word; ops={ops:?}"
     );
-    assert_ne!(
-        arg0, &call_res,
-        "look-inside `&i64` must not receive the raw address; ops={ops:?}"
+    assert_no_pointee_load(&ops, "call_load");
+    let load_graphs = cache.graphs_for_fn(2);
+    assert!(
+        load_graphs
+            .iter()
+            .any(|g| graph_ops(g).iter().any(|op| matches!(
+                op.kind,
+                OpKind::RawLoad { .. } | OpKind::LoadThroughPtr { .. }
+            ))),
+        "callee BindingKey copy loads the pointee; names={:?}",
+        load_graphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>()
     );
 }
 
 /// `q = get_mut_ref(); set(q)` of a call-returned `&mut i64` into
-/// look-inside `f(x: &mut i64)`. The dest is `ScalarAddress`; the call
-/// argument is the loaded pointee (`callparse`).
+/// look-inside `f(x: &mut i64)`. The dest is `ScalarAddress`; the selected
+/// BindingKey graph receives the address word (`bindinputargs`).
 #[test]
 fn look_inside_of_call_returned_mut_ref_receives_the_word() {
     let i64_ty = interior_i64();
@@ -65228,46 +66202,24 @@ fn look_inside_of_call_returned_mut_ref_receives_the_word() {
     );
     helper["def_id"] = serde_json::json!(2);
     let llbc = llbc_with_types("fixture", vec![], vec![caller, get_mut_ref, helper]);
-    let graph = crate::test_support::lower_function(&llbc, "call_set")
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_set")
         .expect("lower look-inside set_word(get_mut_ref())");
     let ops = graph_ops(&graph);
-    let call_res = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } if segments.last().map(String::as_str) == Some("get_mut_ref") => op.result.clone(),
-        _ => None,
-    });
-    let call_res = call_res.unwrap_or_else(|| panic!("get_mut_ref call missing; ops={ops:?}"));
-    let call_args = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } if segments.last().map(String::as_str) == Some("set_word") => Some(args.as_slice()),
-        _ => None,
-    });
-    let call_args = call_args.unwrap_or_else(|| panic!("set_word call missing; ops={ops:?}"));
-    let arg0 = match call_args.first() {
-        Some(LinkArg::Value(v)) => v,
-        other => panic!("set_word arg0 {other:?}; ops={ops:?}"),
-    };
-    let loaded = ops
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::RawLoad { .. } => op.result.as_ref(),
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            panic!("look-inside of call-returned `&mut T` must RawLoad; ops={ops:?}")
-        });
-    assert_eq!(
-        arg0, loaded,
-        "look-inside `&mut i64` of a call-returned `&mut T` must receive the loaded pointee; ops={ops:?}"
+    let call_res = call_named_result(&ops, "get_mut_ref");
+    let arg0 = call_named_arg0(&ops, "set_word");
+    assert!(
+        var_is_call_word(&graph, &ops, arg0, &call_res),
+        "ScalarAddress BindingKey copy receives the address word; ops={ops:?}"
     );
-    assert_ne!(
-        arg0, &call_res,
-        "look-inside `&mut i64` must not receive the raw address; ops={ops:?}"
+    assert_no_pointee_load(&ops, "call_set");
+    let set_graphs = cache.graphs_for_fn(2);
+    assert!(
+        !set_graphs.is_empty(),
+        "set_word BindingKey copy is selected; names={:?}",
+        set_graphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -71981,7 +72933,11 @@ fn graph_return_var(graph: &FunctionGraph) -> Variable {
 
 /// `binding_leaf_postfix` appends `__p{i}_…` to a FieldInterior Call leaf.
 fn call_leaf_is(leaf: Option<&str>, name: &str) -> bool {
-    leaf.is_some_and(|s| s == name || s.starts_with(&format!("{name}__p")))
+    leaf.is_some_and(|s| {
+        s == name
+            || s.starts_with(&format!("{name}__p"))
+            || s.starts_with(&format!("{name}__spec_"))
+    })
 }
 
 fn call_named_result(ops: &[&SpaceOperation], name: &str) -> Variable {

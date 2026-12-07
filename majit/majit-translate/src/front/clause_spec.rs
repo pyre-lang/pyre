@@ -16,7 +16,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
-use crate::front::repr_binding::BindingKey;
+use crate::front::repr_binding::{
+    BindingCacheKey, BindingKey, FieldInteriorDictKey, ParamBinding, SpecIdentity,
+};
 use majit_charon_reader::ullbc::{Signature, TyRef, TypeDecl, TypeDeclKind, duplicate_return};
 use majit_charon_reader::{FunDecl, Llbc, Unstructured};
 use serde::Deserialize;
@@ -154,6 +156,69 @@ pub(crate) fn remap_generics_to_llbc(
         remap_value(cg, from, to, crates, Space::Const, 0)?;
     }
     Ok((trait_refs, types, const_generics))
+}
+
+/// Remap a BindingKey's crate-local type ids into `to`'s LLBC namespace
+/// (`InteriorPtrRepr` parent type, the same remap generic args use).
+pub(crate) fn remap_binding_key_to_llbc(
+    from: &Llbc,
+    to: &Llbc,
+    crates: &[CrateView<'_>],
+    key: &BindingKey,
+) -> Result<BindingKey, &'static str> {
+    let mut params = Vec::with_capacity(key.params().len());
+    for param in key.params() {
+        params.push(match param {
+            ParamBinding::FieldInterior(dict_key) => {
+                ParamBinding::FieldInterior(remap_field_interior_key(from, to, crates, dict_key)?)
+            }
+            other => other.clone(),
+        });
+    }
+    Ok(BindingKey::from_params(params))
+}
+
+fn remap_field_interior_key(
+    from: &Llbc,
+    to: &Llbc,
+    crates: &[CrateView<'_>],
+    key: &FieldInteriorDictKey,
+) -> Result<FieldInteriorDictKey, &'static str> {
+    let mut key = key.clone();
+    if let Some(id) = key.owner_def_id {
+        let td = from.type_by_id(id).ok_or("remap-fi-src")?;
+        let path = td.item_meta.name_path();
+        let dest = unique_type_decl(to, &path).ok_or("remap-fi-no-dest")?;
+        key.owner_def_id = Some(dest.def_id);
+    }
+    if let Some(types) = key
+        .owner_generics
+        .get_mut("types")
+        .and_then(Value::as_array_mut)
+    {
+        for ty in types {
+            remap_value(ty, from, to, crates, Space::Ty, 0)?;
+        }
+    }
+    if let Some(trait_refs) = key
+        .owner_generics
+        .get_mut("trait_refs")
+        .and_then(Value::as_array_mut)
+    {
+        for tref in trait_refs {
+            remap_value(tref, from, to, crates, Space::TraitRef, 0)?;
+        }
+    }
+    if let Some(const_generics) = key
+        .owner_generics
+        .get_mut("const_generics")
+        .and_then(Value::as_array_mut)
+    {
+        for cg in const_generics {
+            remap_value(cg, from, to, crates, Space::Const, 0)?;
+        }
+    }
+    Ok(key)
 }
 
 fn remap_value(
@@ -388,6 +453,67 @@ pub(crate) fn decl_is_generic(fd: &FunDecl) -> bool {
         return false;
     };
     generics.has_types || generics.has_const_generics || !generics.trait_clauses.is_empty()
+}
+
+/// Last path segment of `fd` (`FunctionDesc` name / harvest leaf).
+pub(crate) fn harvest_leaf(fd: &FunDecl) -> String {
+    fd.item_meta
+        .name_path_str()
+        .rsplit("::")
+        .next()
+        .unwrap_or("fn")
+        .to_string()
+}
+
+/// `FunctionDesc.cachedgraph` key for this desc, BindingKey, and call
+/// generics. A generic uses `spec_leaf` plus the specialize args so two
+/// instantiations never share (`cachedgraph` keyed by the whole
+/// specialize key). A harvest all-One uses an empty leaf.
+pub(crate) fn binding_cache_identity(
+    fd: &FunDecl,
+    llbc: &Llbc,
+    bindings: BindingKey,
+    generics: Option<&Value>,
+) -> (BindingCacheKey, Option<SpecIdentity>) {
+    if decl_is_generic(fd) {
+        let harvest = harvest_leaf(fd);
+        let empty = serde_json::json!({
+            "regions": [],
+            "types": [],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let g = generics.unwrap_or(&empty);
+        let leaf = spec_leaf(&harvest, fd.def_id, g, llbc);
+        let trait_refs = concrete_trait_refs_or_empty(g, llbc).unwrap_or_default();
+        let (types, const_generics) =
+            concrete_type_args(g, llbc).unwrap_or_else(|| generic_args_lists(g));
+        let spec = SpecIdentity {
+            leaf: leaf.clone(),
+            trait_refs,
+            types,
+            const_generics,
+        };
+        (
+            BindingCacheKey {
+                fn_id: fd.def_id,
+                leaf,
+                bindings,
+            },
+            Some(spec),
+        )
+    } else if bindings.is_all_one() {
+        (BindingCacheKey::harvest(fd.def_id, bindings), None)
+    } else {
+        (
+            BindingCacheKey {
+                fn_id: fd.def_id,
+                leaf: harvest_leaf(fd),
+                bindings,
+            },
+            None,
+        )
+    }
 }
 
 /// `generics.trait_refs` when every ref is resolved (no `Clause`),
@@ -2164,6 +2290,64 @@ mod tests {
         ])
     }
 
+    fn generic_id_llbc() -> Llbc {
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": {
+                        "name": [{"Ident": ["fixture", 0]}, {"Ident": ["id", 0]}],
+                        "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}},
+                        "source_text": null,
+                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                        "is_local": true
+                    },
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [{"TypeVar": {"Bound": [0, 0]}}],
+                        "output": {"TypeVar": {"Bound": [0, 0]}}
+                    },
+                    "generics": {
+                        "regions": [],
+                        "types": [{"index": 0, "name": "T"}],
+                        "const_generics": [],
+                        "trait_clauses": []
+                    },
+                    "body": null
+                }],
+                "files": []
+            }
+        });
+        Llbc::from_slice(file.to_string().as_bytes()).expect("generic id fixture")
+    }
+
+    #[test]
+    fn binding_cache_identity_splits_generic_instantiations() {
+        let llbc = generic_id_llbc();
+        let fd = llbc.fn_by_id(0).expect("id");
+        let i64_g = json!({
+            "regions": [],
+            "types": [{"Scalar": {"Integer": {"Signed": "I64"}}}],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let u64_g = json!({
+            "regions": [],
+            "types": [{"Scalar": {"Integer": {"Unsigned": "U64"}}}],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let bindings = BindingKey::all_one();
+        let (k_i64, spec_i64) = binding_cache_identity(fd, &llbc, bindings.clone(), Some(&i64_g));
+        let (k_u64, spec_u64) = binding_cache_identity(fd, &llbc, bindings, Some(&u64_g));
+        assert_ne!(k_i64.leaf, k_u64.leaf, "spec_leaf names the type args");
+        assert_ne!(k_i64, k_u64);
+        assert!(spec_i64.is_some() && spec_u64.is_some());
+    }
+
     /// `fn f<const N: usize>()` at `N = 4` and `N = 8` is two graphs.
     #[test]
     fn spec_leaf_distinguishes_const_generic_values() {
@@ -3407,6 +3591,116 @@ mod tests {
             remap_generics_to_llbc(&from, &to, &crates, &[], &[string_ty], &[]).expect("remap");
         assert!(refs.is_empty() && consts.is_empty());
         assert_eq!(types[0].pointer("/Adt/id").and_then(Value::as_u64), Some(0));
+    }
+
+    /// `FieldInteriorDictKey.owner_def_id` remaps with the same name_path
+    /// walk generic args use (`InteriorPtrRepr` parent type).
+    #[test]
+    fn remap_binding_key_rewrites_owner_def_id_by_name_path() {
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], id: u64| {
+            json!({
+                "def_id": id,
+                "item_meta": {
+                    "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                    "span": span,
+                    "source_text": null,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                    "is_local": false
+                },
+                "kind": "Opaque",
+                "src": "Normal"
+            })
+        };
+        let llbc = |crate_name: &str, string_id: u64| {
+            let mut type_decls = vec![Value::Null; string_id as usize];
+            type_decls.push(meta(&["alloc", "string", "String"], string_id));
+            let file = json!({
+                "charon_version": "t",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": crate_name,
+                    "fun_decls": [],
+                    "type_decls": type_decls,
+                    "files": []
+                }
+            });
+            Llbc::from_slice(file.to_string().as_bytes()).expect("llbc")
+        };
+        let from = llbc("caller", 1);
+        let to = llbc("defn", 0);
+        let spec = RefCell::new(SpecQueue::new());
+        let crates = [
+            CrateView {
+                llbc: &from,
+                spec: &spec,
+            },
+            CrateView {
+                llbc: &to,
+                spec: &spec,
+            },
+        ];
+        let owner_generics = json!({
+            "regions": [],
+            "types": [{"Adt": {"id": 1, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}}],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let key = BindingKey::from_params([ParamBinding::FieldInterior(FieldInteriorDictKey {
+            owner_id: None,
+            owner_fallback: "alloc::string::String".into(),
+            owner_def_id: Some(1),
+            owner_generics,
+            field_name: "x".into(),
+            field_ty: "i64".into(),
+        })]);
+        let remapped = remap_binding_key_to_llbc(&from, &to, &crates, &key).expect("remap");
+        let ParamBinding::FieldInterior(dict) = remapped.of_local(1) else {
+            panic!("FieldInterior param");
+        };
+        assert_eq!(dict.owner_def_id, Some(0));
+        assert_eq!(
+            dict.owner_generics
+                .pointer("/types/0/Adt/id")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        let mut target = crate::model::CallTarget::FunctionPath {
+            segments: vec!["defn".to_string(), "id".to_string()],
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "defn".to_string(),
+                "id".to_string(),
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        };
+        crate::front::repr_binding::apply_binding_key_to_call_target(&mut target, &remapped);
+        let crate::model::CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } = &target
+        else {
+            panic!("FunctionPath");
+        };
+        let leaf = segments.last().expect("id leaf");
+        assert_eq!(
+            leaf.match_indices("__p0_fi_").count(),
+            1,
+            "cross-crate BindingKey Call leaf carries the postfix once; {segments:?}"
+        );
+        assert!(
+            leaf.starts_with("id__p0_fi_"),
+            "cross-crate spec name carries the binding postfix; {segments:?}"
+        );
+        assert_eq!(
+            resolved_path
+                .as_ref()
+                .and_then(|p| p.segments.last())
+                .map(String::as_str),
+            Some(leaf.as_str()),
+            "resolved_path names the same BindingKey graph"
+        );
     }
 
     /// A caller-local nominal ADT has no counterpart in the defining crate.
