@@ -7673,7 +7673,7 @@ impl<'a> Lowering<'a> {
                             }
                             let same_callee = segments == original_segments
                                 && method_hint == original_method_hint;
-                            let mut target = match method_hint {
+                            let target = match method_hint {
                                 Some((owner_root, leaf, _)) if !args.is_empty() => {
                                     // Method is this FunDecl: stamp its registered
                                     // path so `target_to_path` does not use the

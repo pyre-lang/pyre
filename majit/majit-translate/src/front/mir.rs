@@ -12584,8 +12584,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 Some(struct_fields),
                 input_bindings.clone(),
                 binding_graphs,
-                Some(struct_field_attrs),
-                Some(func_hints),
             )?;
             lo.fn_id = fd.def_id;
             lo.cache_leaf = cache_leaf.clone();
@@ -12660,8 +12658,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         Some(struct_fields),
         input_bindings.clone(),
         binding_graphs,
-        Some(struct_field_attrs),
-        Some(func_hints),
     )?;
     lo.fn_id = fd.def_id;
     lo.cache_leaf = cache_leaf.clone();
@@ -12722,8 +12718,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 Some(struct_fields),
                 input_bindings.clone(),
                 binding_graphs,
-                Some(struct_field_attrs),
-                Some(func_hints),
             )?;
             lo.struct_layouts = struct_layouts.clone();
             lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();

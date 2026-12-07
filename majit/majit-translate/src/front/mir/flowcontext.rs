@@ -847,10 +847,6 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `FunctionDesc.cachedgraph` for this lowering session.
     pub(in crate::front::mir) binding_graphs:
         Option<&'a std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
-    pub(in crate::front::mir) struct_field_attrs:
-        Option<&'a std::collections::HashMap<String, Vec<(String, crate::model::ValueType)>>>,
-    pub(in crate::front::mir) func_hints:
-        Option<&'a std::collections::HashMap<String, Vec<String>>>,
     /// Join of `_0` at every `TermKind::Return` (`binding(getreturnvar())`).
     pub(in crate::front::mir) return_merge: InteriorMerge,
 }
@@ -1769,8 +1765,6 @@ impl<'a> Lowering<'a> {
             None,
             BindingKey::all_one(),
             None,
-            None,
-            None,
         )
     }
 
@@ -1799,10 +1793,6 @@ impl<'a> Lowering<'a> {
         binding_graphs: Option<
             &'a std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>,
         >,
-        struct_field_attrs: Option<
-            &'a std::collections::HashMap<String, Vec<(String, crate::model::ValueType)>>,
-        >,
-        func_hints: Option<&'a std::collections::HashMap<String, Vec<String>>>,
     ) -> Result<Self, LowerError> {
         let copied_from_base = crate::flowspace::model::next_var_id();
         let gc_mut_ref_params = gc_mut_ref_param_locals(
@@ -2721,8 +2711,6 @@ impl<'a> Lowering<'a> {
             fn_id: 0,
             cache_leaf: String::new(),
             binding_graphs,
-            struct_field_attrs,
-            func_hints,
             return_merge: InteriorMerge::Unseen,
         };
         lowering.stamp_param_bindings()?;

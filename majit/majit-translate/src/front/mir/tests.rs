@@ -24946,8 +24946,6 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
         Some(state.struct_fields()),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
-        None,
-        None,
     )
     .unwrap();
     f(&lowering);
@@ -62470,8 +62468,6 @@ fn lower_unstructured_order(
         Some(&struct_fields),
         crate::front::repr_binding::BindingKey::all_one(),
         Some(&cache),
-        None,
-        None,
     )?;
     lowering.fn_id = fd.def_id;
     lowering.cache_leaf = String::new();
