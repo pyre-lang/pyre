@@ -673,18 +673,25 @@ pub(crate) struct IteratorFindSite {
     pub payload_narrow_root: Option<String>,
 }
 
-/// Residual `Iterator::find` / `Iterator::position`. The capture site
-/// still proves the dest is `Option` and the predicate is a closure ADT;
-/// this only names the leaf.
+/// Residual `Iterator::find` / `Iterator::position` whose callee identity
+/// is the core trait method or a `core::` Iterator impl
+/// (`trait_default_call_segments`). A same-named user function stays a
+/// call (`operation.py` `SimpleCall.eval` / `SPECIAL_CASES`).
 pub(crate) fn is_iterator_find_or_position_target(target: &CallTarget) -> Option<IteratorFindKind> {
-    let name = match target {
-        CallTarget::Method { name, .. } => name.as_str(),
-        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str)?,
-        _ => return None,
-    };
-    match name {
-        "find" => Some(IteratorFindKind::Find),
-        "position" => Some(IteratorFindKind::Position),
+    match target {
+        CallTarget::Method {
+            name,
+            receiver_root: Some(root),
+            ..
+        } => {
+            let kind = iterator_find_kind(name)?;
+            owner_root_is_core_iterator(root).then_some(kind)
+        }
+        CallTarget::FunctionPath { segments, .. } => {
+            let leaf = segments.last().map(String::as_str)?;
+            let kind = iterator_find_kind(leaf)?;
+            is_core_iterator_method_segments(segments, leaf).then_some(kind)
+        }
         _ => None,
     }
 }
@@ -696,34 +703,167 @@ pub(crate) fn is_map_adapter_path(path: &str) -> bool {
 }
 
 /// Residual `Map::collect` / `Iterator::collect` / `FromIterator::from_iter`
-/// on a `Map` adapter. The capture site still proves the receiver (or the
-/// `from_iter` argument) is `Map` and the dest is `Vec`; this only names
-/// the leaf so a `HashMap::collect` Method is not rejected before that
-/// type gate. rustc may spell `(0..n).map(f).collect()` as `from_iter`.
+/// whose callee identity is that core operation or `Vec::from_iter`.
+/// The capture site still proves the receiver is `Map` and the dest is
+/// `Vec`. rustc may spell `(0..n).map(f).collect()` as `from_iter`.
 pub(crate) fn is_map_collect_target(target: &CallTarget) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "collect" || name == "from_iter",
-        CallTarget::FunctionPath { segments, .. } => matches!(
-            segments.last().map(String::as_str),
-            Some("collect" | "from_iter")
-        ),
+        CallTarget::Method {
+            name,
+            receiver_root: Some(root),
+            ..
+        } => matches!(name.as_str(), "collect" | "from_iter") && owner_root_is_core_collect(root),
+        CallTarget::FunctionPath { segments, .. } => is_core_collect_segments(segments),
         _ => false,
     }
 }
 
-/// Residual `Iterator::any` / `slice::iter::Iter::any`. The capture site
-/// still proves the dest is `bool` and the predicate is a closure ADT;
-/// this only names the leaf so an unrelated `any` Method is not rejected
-/// before that type gate. `trait_default_call_segments` spells a
-/// concrete `slice::iter::Iter` call as `["slice","iter","Iter","any"]`.
+/// Residual `Iterator::any` / `slice::iter::Iter::any` whose callee
+/// identity is the core trait method or a `core::` Iterator impl
+/// (`trait_default_call_segments`). `["slice","iter","Iter","any"]` is
+/// that crate-stripped spelling.
 pub(crate) fn is_iterator_any_target(target: &CallTarget) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "any",
+        CallTarget::Method {
+            name,
+            receiver_root: Some(root),
+            ..
+        } => name == "any" && owner_root_is_core_iterator(root),
         CallTarget::FunctionPath { segments, .. } => {
-            segments.last().map(String::as_str) == Some("any")
+            is_core_iterator_method_segments(segments, "any")
         }
         _ => false,
     }
+}
+
+/// `core::iter::traits::iterator::Iterator`, crate-stripped or with the
+/// `core`/`std` prefix `name_path` keeps.
+const ITERATOR_TRAIT_SEGS: &[&str] = &["iter", "traits", "iterator", "Iterator"];
+
+fn peel_core_std_crate<'a, 'b>(segs: &'a [&'b str]) -> &'a [&'b str] {
+    match segs.first().copied() {
+        Some("core" | "std") => segs.get(1..).unwrap_or(&[]),
+        _ => segs,
+    }
+}
+
+fn iterator_find_kind(name: &str) -> Option<IteratorFindKind> {
+    match name {
+        "find" => Some(IteratorFindKind::Find),
+        "position" => Some(IteratorFindKind::Position),
+        _ => None,
+    }
+}
+
+fn seg_ident(s: &str) -> &str {
+    s.split('<').next().unwrap_or(s)
+}
+
+fn is_iterator_trait_owner_segs(owner: &[&str]) -> bool {
+    peel_core_std_crate(owner) == ITERATOR_TRAIT_SEGS
+}
+
+/// Trait-impl identity for `core::iter::traits::iterator::Iterator`.
+fn is_core_iterator_trait_impl_identity(segment: &str) -> bool {
+    let Some(inner) = segment
+        .strip_prefix("<impl ")
+        .and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let trait_name = inner.split_once('<').map(|(head, _)| head).unwrap_or(inner);
+    let segs: Vec<&str> = trait_name.split("::").filter(|s| !s.is_empty()).collect();
+    is_iterator_trait_owner_segs(&segs)
+}
+
+/// Concrete `core::` Iterator impl owner (`slice::iter::Iter`,
+/// `iter::adapters::…`, exclusive Range, …), crate-stripped or with a
+/// `core`/`std` prefix.
+fn is_core_iterator_impl_owner_segs(owner: &[&str]) -> bool {
+    let idents: Vec<&str> = owner
+        .iter()
+        .copied()
+        .map(seg_ident)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let rest = peel_core_std_crate(&idents);
+    match rest {
+        ["slice", "iter", last] if matches!(*last, "Iter" | "IterMut" | "Iterator") => true,
+        ["iter", _, ..] => true,
+        ["option", "iter", ..] => true,
+        ["ops", "range", ..] => true,
+        ["array", "iter", ..] => true,
+        ["result", "iter", ..] => true,
+        ["str", "iter", ..] => true,
+        _ => false,
+    }
+}
+
+fn owner_root_is_core_iterator(root: &str) -> bool {
+    let stripped = majit_ir::descr::strip_generic_args(root);
+    let segs: Vec<&str> = stripped.split("::").filter(|s| !s.is_empty()).collect();
+    is_iterator_trait_owner_segs(&segs) || is_core_iterator_impl_owner_segs(&segs)
+}
+
+fn is_vec_from_iter_owner(owner: &[&str]) -> bool {
+    let idents: Vec<&str> = owner
+        .iter()
+        .copied()
+        .map(seg_ident)
+        .filter(|s| !s.is_empty())
+        .collect();
+    matches!(idents.as_slice(), ["vec", "Vec"] | ["alloc", "vec", "Vec"])
+}
+
+fn owner_root_is_core_collect(root: &str) -> bool {
+    if owner_root_is_core_iterator(root) {
+        return true;
+    }
+    let stripped = majit_ir::descr::strip_generic_args(root);
+    let segs: Vec<&str> = stripped.split("::").filter(|s| !s.is_empty()).collect();
+    is_vec_from_iter_owner(&segs)
+}
+
+/// FunctionPath identity of `Iterator::{leaf}`: the trait method, a
+/// crate-stripped / full `core::` impl (`trait_default_call_segments`),
+/// or the trait-impl identity spelling Charon records.
+fn is_core_iterator_method_segments(segments: &[String], leaf: &str) -> bool {
+    if segments.last().map(String::as_str) != Some(leaf) {
+        return false;
+    }
+    if segments
+        .iter()
+        .filter(|s| crate::front::mir::is_trait_impl_identity_segment(s))
+        .any(|s| !is_core_iterator_trait_impl_identity(s))
+    {
+        return false;
+    }
+    let segs = crate::front::mir::path_without_impl_identity(segments);
+    if segs.last().copied() != Some(leaf) {
+        return false;
+    }
+    let owner = &segs[..segs.len() - 1];
+    is_iterator_trait_owner_segs(owner) || is_core_iterator_impl_owner_segs(owner)
+}
+
+fn is_core_collect_segments(segments: &[String]) -> bool {
+    let Some(leaf) = segments.last().map(String::as_str) else {
+        return false;
+    };
+    if !matches!(leaf, "collect" | "from_iter") {
+        return false;
+    }
+    if is_core_iterator_method_segments(segments, leaf) {
+        return true;
+    }
+    if leaf != "from_iter" {
+        return false;
+    }
+    let segs = crate::front::mir::path_without_impl_identity(segments);
+    let Some((_, owner)) = segs.split_last() else {
+        return false;
+    };
+    is_vec_from_iter_owner(owner)
 }
 
 pub(crate) fn is_map_ctor_target(target: &CallTarget) -> bool {
@@ -2775,9 +2915,31 @@ mod tests {
     #[test]
     fn map_collect_path_is_recognised() {
         assert!(is_map_collect_target(&map_collect_target()));
+        assert!(is_map_collect_target(&CallTarget::function_path([
+            "iter",
+            "traits",
+            "collect",
+            "FromIterator",
+            "from_iter",
+        ])));
+        assert!(is_map_collect_target(&CallTarget::function_path([
+            "alloc",
+            "vec",
+            "Vec",
+            "from_iter",
+        ])));
         assert!(is_map_ctor_target(&map_ctor_target()));
         assert!(is_map_adapter_path("core::iter::adapters::map::Map"));
         assert!(!is_map_collect_target(&iter_target()));
+        assert!(!is_map_collect_target(&CallTarget::method("collect", None)));
+        assert!(!is_map_collect_target(&CallTarget::function_path([
+            "my_mod", "collect",
+        ])));
+        assert!(!is_map_collect_target(&CallTarget::function_path([
+            "collections",
+            "HashMap",
+            "collect",
+        ])));
         assert!(!is_map_adapter_path(
             "core::iter::adapters::filter_map::FilterMap"
         ));
@@ -4356,7 +4518,17 @@ mod tests {
     fn iterator_any_path_is_recognised() {
         assert!(is_iterator_any_target(&iterator_any_target()));
         assert!(is_iterator_any_target(&iterator_any_production_target()));
-        assert!(is_iterator_any_target(&CallTarget::method("any", None)));
+        assert!(is_iterator_any_target(&CallTarget::function_path([
+            "core", "iter", "traits", "iterator", "Iterator", "any",
+        ])));
+        assert!(is_iterator_any_target(&CallTarget::method(
+            "any",
+            Some("core::iter::traits::iterator::Iterator".into()),
+        )));
+        assert!(!is_iterator_any_target(&CallTarget::method("any", None)));
+        assert!(!is_iterator_any_target(&CallTarget::function_path([
+            "my_mod", "any",
+        ])));
         assert!(!is_iterator_any_target(&map_collect_target()));
         assert!(!is_iterator_any_target(&iter_target()));
         assert!(!is_map_collect_target(&iterator_any_target()));
@@ -4642,8 +4814,57 @@ mod tests {
             Some(IteratorFindKind::Find)
         );
         assert_eq!(
-            is_iterator_find_or_position_target(&CallTarget::method("position", None)),
+            is_iterator_find_or_position_target(&CallTarget::function_path([
+                "core", "iter", "traits", "iterator", "Iterator", "find",
+            ])),
+            Some(IteratorFindKind::Find)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&CallTarget::function_path([
+                "iter", "traits", "iterator", "Iterator", "position",
+            ])),
             Some(IteratorFindKind::Position)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&CallTarget::function_path([
+                "core", "slice", "iter", "Iter", "find",
+            ])),
+            Some(IteratorFindKind::Find)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&CallTarget::method(
+                "position",
+                Some("core::iter::traits::iterator::Iterator".into()),
+            )),
+            Some(IteratorFindKind::Position)
+        );
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::method("position", None)).is_none()
+        );
+        assert!(
+            is_iterator_find_or_position_target(
+                &CallTarget::method("find", Some("MyType".into()),)
+            )
+            .is_none()
+        );
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::function_path(["my_mod", "find"]))
+                .is_none()
+        );
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::function_path([
+                "core", "str", "<Impl>", "find",
+            ]))
+            .is_none()
+        );
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::function_path([
+                "user",
+                "MyIter",
+                "<impl core::iter::traits::iterator::Iterator<user::MyIter>>",
+                "find",
+            ]))
+            .is_none()
         );
         assert!(is_iterator_find_or_position_target(&iterator_any_target()).is_none());
         assert!(!is_iterator_any_target(&iterator_find_target()));

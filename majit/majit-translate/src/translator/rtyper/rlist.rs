@@ -396,6 +396,22 @@ impl Repr for FixedSizeListRepr {
         )
     }
 
+    /// RPython `AbstractBaseListRepr.rtype_setslice(r_lst, hop)` (`rlist.py`).
+    /// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`)
+    /// makes every slice-assigned list a `ListRepr`, so this fixed repr
+    /// only reaches the inherited body in a malformed case and fails for
+    /// lack of `_ll_resize_le` / `_ll_resize_ge`.
+    fn rtype_setslice(&self, hop: &HighLevelOp) -> RTypeResult {
+        let v_lst = hop.inputarg(ConvertedTo::Repr(self), 0)?;
+        rtype_setslice_via_ll_listsetslice(
+            hop,
+            ListLayout::Fixed,
+            self.lltype.clone(),
+            self.item_repr.lowleveltype().clone(),
+            v_lst,
+        )
+    }
+
     /// RPython `BaseListRepr.make_iterator_repr(self, *variant)`
     /// (`lltypesystem/rlist.py`).
     fn make_iterator_repr(
@@ -1715,6 +1731,23 @@ impl Repr for ListRepr {
     fn rtype_delslice(&self, hop: &HighLevelOp) -> RTypeResult {
         let v_lst = hop.inputarg(ConvertedTo::Repr(self), 0)?;
         rtype_delslice_via_ll_listdelslice(
+            hop,
+            ListLayout::Resized,
+            self.lltype.clone(),
+            self.item_repr.lowleveltype().clone(),
+            v_lst,
+        )
+    }
+
+    /// RPython `AbstractBaseListRepr.rtype_setslice(r_lst, hop)` (`rlist.py`).
+    /// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`)
+    /// makes every slice-assigned list this resized repr, which has
+    /// `_ll_resize_le` / `_ll_resize_ge` (`lltypesystem/rlist.py`
+    /// `ListRepr._setup_repr`). The helper is the three-arm
+    /// `ll_listsetslice`.
+    fn rtype_setslice(&self, hop: &HighLevelOp) -> RTypeResult {
+        let v_lst = hop.inputarg(ConvertedTo::Repr(self), 0)?;
+        rtype_setslice_via_ll_listsetslice(
             hop,
             ListLayout::Resized,
             self.lltype.clone(),
@@ -4993,6 +5026,107 @@ fn emit_debug_assert(block: &BlockRef, cond: Variable, msg: &'static str) {
         ],
         Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
     ));
+}
+
+/// `ll_assert` trio at the head of `ll_listsetslice` (`rlist.py`), in order,
+/// before the `len2 == stop - start` length check.
+fn emit_ll_listsetslice_leading_asserts(
+    block: &BlockRef,
+    start: &Variable,
+    stop: &Variable,
+    len1: &Variable,
+) {
+    let ge0 = variable_with_lltype("ge0", LowLevelType::Bool);
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        "int_ge",
+        vec![Hlvalue::Variable(start.clone()), signed_const(0)],
+        Hlvalue::Variable(ge0.clone()),
+    ));
+    emit_debug_assert(
+        block,
+        ge0,
+        "l[start:x] = l with unexpectedly negative start",
+    );
+    let start_le = variable_with_lltype("start_le", LowLevelType::Bool);
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        "int_le",
+        vec![
+            Hlvalue::Variable(start.clone()),
+            Hlvalue::Variable(len1.clone()),
+        ],
+        Hlvalue::Variable(start_le.clone()),
+    ));
+    emit_debug_assert(block, start_le, "l[start:x] = l with start > len(l)");
+    let stop_le = variable_with_lltype("stop_le", LowLevelType::Bool);
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        "int_le",
+        vec![
+            Hlvalue::Variable(stop.clone()),
+            Hlvalue::Variable(len1.clone()),
+        ],
+        Hlvalue::Variable(stop_le.clone()),
+    ));
+    emit_debug_assert(block, stop_le, "stop cannot be past the end of l1");
+}
+
+/// `rgc.ll_arraycopy(source, dest, source_start, dest_start, length)`.
+fn emit_arraycopy_call(
+    block: &BlockRef,
+    copy_const: &Constant,
+    source: Hlvalue,
+    dest: Hlvalue,
+    source_start: Hlvalue,
+    dest_start: Hlvalue,
+    length: Hlvalue,
+) {
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        "direct_call",
+        vec![
+            Hlvalue::Constant(copy_const.clone()),
+            source,
+            dest,
+            source_start,
+            dest_start,
+            length,
+        ],
+        Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
+    ));
+}
+
+/// `ll_arraycopy(l2, l1, 0, start, len2)` via `l.ll_items()`.
+fn emit_ll_listsetslice_equal_copy(
+    block: &BlockRef,
+    dest_layout: ListLayout,
+    src_layout: ListLayout,
+    item_lltype: &LowLevelType,
+    l1: &Variable,
+    l2: &Variable,
+    start: &Variable,
+    len2: &Variable,
+    copy_const: &Constant,
+) {
+    let items1 = emit_list_items_read(block, dest_layout, item_lltype, l1);
+    let items2 = emit_list_items_read(block, src_layout, item_lltype, l2);
+    emit_arraycopy_call(
+        block,
+        copy_const,
+        items2,
+        items1,
+        signed_const(0),
+        Hlvalue::Variable(start.clone()),
+        Hlvalue::Variable(len2.clone()),
+    );
+}
+
+fn close_void_return(block: &BlockRef, graph: &FunctionGraph) {
+    block.closeblock(vec![
+        Link::new(
+            vec![none_void_const()],
+            Some(graph.returnblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
 }
 
 fn list_item_null_const(item_lltype: &LowLevelType) -> Result<Hlvalue, TyperError> {
@@ -8426,6 +8560,618 @@ pub(crate) fn rtype_delslice_via_ll_listdelslice(
     let mut call_args = vec![v_lst];
     call_args.extend(vlist);
     hop.gendirectcall(&listdelslice, call_args)
+}
+
+fn slice_kind_rpython_name(kind: SliceKind) -> &'static str {
+    match kind {
+        SliceKind::MinusOne => "minusone",
+        SliceKind::StartOnly => "startonly",
+        SliceKind::StartStop => "startstop",
+    }
+}
+
+/// RPython `AbstractBaseListRepr.rtype_setslice(r_lst, hop)` (`rlist.py`):
+///
+/// ```python
+/// def rtype_setslice(r_lst, hop):
+///     v_lst = hop.inputarg(r_lst, arg=0)
+///     kind, vlist = hop.decompose_slice_args()
+///     if kind != 'startstop':
+///         raise TyperError('list.setitem does not support %r slices' % (
+///             kind,))
+///     v_start, v_stop = vlist
+///     v_lst2 = hop.inputarg(hop.args_r[3], arg=3)
+///     hop.gendirectcall(ll_listsetslice, v_lst, v_start, v_stop, v_lst2)
+/// ```
+///
+/// `decompose_slice_args` maps an omitted stop to `"startonly"`; only
+/// `"startstop"` is accepted. The dest has already been converted (`v_lst`).
+/// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`) makes
+/// the dest a `ListRepr`; a dest without `_ll_resize_le` / `_ll_resize_ge`
+/// is a `TyperError`.
+pub(crate) fn rtype_setslice_via_ll_listsetslice(
+    hop: &HighLevelOp,
+    dest_layout: ListLayout,
+    dest_ptr_lltype: LowLevelType,
+    item_lltype: LowLevelType,
+    v_lst: Hlvalue,
+) -> RTypeResult {
+    let (kind, vlist) = hop.decompose_slice_args()?;
+    if kind != SliceKind::StartStop {
+        return Err(TyperError::message(format!(
+            "list.setitem does not support '{}' slices",
+            slice_kind_rpython_name(kind)
+        )));
+    }
+    let v_start = vlist
+        .first()
+        .cloned()
+        .ok_or_else(|| TyperError::message("rtype_setslice: start missing from startstop vlist"))?;
+    let v_stop = vlist
+        .get(1)
+        .cloned()
+        .ok_or_else(|| TyperError::message("rtype_setslice: stop missing from startstop vlist"))?;
+    let r_lst2 = hop
+        .args_r
+        .borrow()
+        .get(3)
+        .cloned()
+        .flatten()
+        .ok_or_else(|| {
+            TyperError::message("rtype_setslice: hop.args_r[3] (source list) missing")
+        })?;
+    let src_ptr_lltype = r_lst2.lowleveltype().clone();
+    let src_layout = list_layout_from_lltype(&src_ptr_lltype)?;
+    let dest_raw = dest_layout == ListLayout::RustVec;
+    let src_raw = src_layout == ListLayout::RustVec;
+    if dest_raw != src_raw {
+        return Err(TyperError::message(
+            "ll_listsetslice: dest and source items arrays must share a flavor (GcArray or raw)",
+        ));
+    }
+    let v_lst2 = hop.inputarg(ConvertedTo::Repr(r_lst2.as_ref()), 3)?;
+    if !matches!(dest_layout, ListLayout::Resized) {
+        return Err(TyperError::message(
+            "ll_listsetslice: dest has no _ll_resize_le / _ll_resize_ge",
+        ));
+    }
+    let arraycopy = mint_item_copy_helper(hop.rtyper.as_ref(), dest_layout, item_lltype.clone())?;
+    let arraycopy_le = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
+    let arraycopy_ge = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
+    let ptr_le = dest_ptr_lltype.clone();
+    let item_le = item_lltype.clone();
+    let resize_le = hop.rtyper.lowlevel_helper_function_with_builder(
+        "_ll_list_resize_le".to_string(),
+        vec![dest_ptr_lltype.clone(), LowLevelType::Signed],
+        LowLevelType::Void,
+        move |rtyper, _args, _result| {
+            build_ll_list_resize_le_helper_graph(
+                rtyper,
+                "_ll_list_resize_le",
+                ptr_le.clone(),
+                item_le.clone(),
+                &arraycopy_le,
+            )
+        },
+    )?;
+    let ptr_ge = dest_ptr_lltype.clone();
+    let item_ge = item_lltype.clone();
+    let resize_ge = hop.rtyper.lowlevel_helper_function_with_builder(
+        "_ll_list_resize_ge".to_string(),
+        vec![dest_ptr_lltype.clone(), LowLevelType::Signed],
+        LowLevelType::Void,
+        move |rtyper, _args, _result| {
+            build_ll_list_resize_ge_helper_graph(
+                rtyper,
+                "_ll_list_resize_ge",
+                ptr_ge.clone(),
+                item_ge.clone(),
+                &arraycopy_ge,
+            )
+        },
+    )?;
+    let resize = (
+        sub_helper_funcptr_constant(hop.rtyper.as_ref(), &resize_le)?,
+        sub_helper_funcptr_constant(hop.rtyper.as_ref(), &resize_ge)?,
+    );
+    let dest_ptr = dest_ptr_lltype.clone();
+    let src_ptr = src_ptr_lltype.clone();
+    let item = item_lltype;
+    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+        "ll_listsetslice".to_string(),
+        vec![
+            dest_ptr_lltype,
+            LowLevelType::Signed,
+            LowLevelType::Signed,
+            src_ptr_lltype,
+        ],
+        LowLevelType::Void,
+        move |rtyper, _args, _result| {
+            build_ll_listsetslice_helper_graph(
+                rtyper,
+                "ll_listsetslice",
+                dest_layout,
+                dest_ptr.clone(),
+                src_layout,
+                src_ptr.clone(),
+                item.clone(),
+                &arraycopy,
+                resize.clone(),
+            )
+        },
+    )?;
+    hop.gendirectcall(&helper, vec![v_lst, v_start, v_stop, v_lst2])
+}
+
+/// Synthesise `ll_listsetslice` (`rpython/rtyper/rlist.py`):
+///
+/// ```python
+/// def ll_listsetslice(l1, start, stop, l2):
+///     len1 = l1.ll_length()
+///     len2 = l2.ll_length()
+///     ll_assert(start >= 0, "l[start:x] = l with unexpectedly negative start")
+///     ll_assert(start <= len1, "l[start:x] = l with start > len(l)")
+///     ll_assert(stop <= len1, "stop cannot be past the end of l1")
+///     if len2 == stop - start:
+///         ll_arraycopy(l2, l1, 0, start, len2)
+///     elif len2 < stop - start:
+///         ll_arraycopy(l2, l1, 0, start, len2)
+///         ll_arraycopy(l1, l1, stop, start + len2, len1 - stop)
+///         l1._ll_resize_le(len1 + len2 - (stop - start))
+///     else: # len2 > stop - start:
+///         try:
+///             newlength = ovfcheck(len1 + len2)
+///         except OverflowError:
+///             raise MemoryError
+///         l1._ll_resize_ge(newlength)
+///         ll_arraycopy(l1, l1, stop, start + len2, len1 - stop)
+///         ll_arraycopy(l2, l1, 0, start, len2)
+/// ```
+///
+/// One body: the three-arm helper of `AbstractBaseListRepr.rtype_setslice`.
+/// `unaryop.py` `SomeList.setslice` always `listdef.resize()`, so
+/// `rtyper_makerepr` mints `ListRepr` (`_ll_resize_le` / `_ll_resize_ge`
+/// on `lltypesystem/rlist.py` `ListRepr._setup_repr`). A dest without
+/// those adtmeths never reaches this graph.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
+)]
+fn build_ll_listsetslice_helper_graph(
+    rtyper: &RPythonTyper,
+    name: &str,
+    dest_layout: ListLayout,
+    dest_ptr_lltype: LowLevelType,
+    src_layout: ListLayout,
+    src_ptr_lltype: LowLevelType,
+    item_lltype: LowLevelType,
+    arraycopy: &LowLevelFunction,
+    resize: (Constant, Constant),
+) -> Result<PyGraph, TyperError> {
+    let copy_const = sub_helper_funcptr_constant(rtyper, arraycopy)?;
+
+    let l1_arg = variable_with_lltype("l1", dest_ptr_lltype.clone());
+    let start_arg = variable_with_lltype("start", LowLevelType::Signed);
+    let stop_arg = variable_with_lltype("stop", LowLevelType::Signed);
+    let l2_arg = variable_with_lltype("l2", src_ptr_lltype.clone());
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(l1_arg.clone()),
+        Hlvalue::Variable(start_arg.clone()),
+        Hlvalue::Variable(stop_arg.clone()),
+        Hlvalue::Variable(l2_arg.clone()),
+    ]);
+    let return_var = variable_with_lltype("result", LowLevelType::Void);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(return_var),
+    );
+
+    let len1 = emit_list_length_read(&startblock, dest_layout, &l1_arg);
+    let len2 = emit_list_length_read(&startblock, src_layout, &l2_arg);
+    emit_ll_listsetslice_leading_asserts(&startblock, &start_arg, &stop_arg, &len1);
+
+    let (resize_le, resize_ge) = resize;
+    build_ll_listsetslice_resized_arms(
+        &graph,
+        &startblock,
+        dest_layout,
+        src_layout,
+        &dest_ptr_lltype,
+        &src_ptr_lltype,
+        &item_lltype,
+        &copy_const,
+        &resize_le,
+        &resize_ge,
+        &l1_arg,
+        &start_arg,
+        &stop_arg,
+        &l2_arg,
+        &len1,
+        &len2,
+    )?;
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(
+        graph,
+        vec![
+            "l1".to_string(),
+            "start".to_string(),
+            "stop".to_string(),
+            "l2".to_string(),
+        ],
+        func,
+    ))
+}
+
+/// Three-arm body of `ll_listsetslice` after the leading `ll_assert`s
+/// (`rlist.py`): `if len2 == stop - start` / `elif len2 < stop - start` /
+/// `else` (`ovfcheck` then `_ll_resize_ge`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
+)]
+fn build_ll_listsetslice_resized_arms(
+    graph: &FunctionGraph,
+    startblock: &BlockRef,
+    dest_layout: ListLayout,
+    src_layout: ListLayout,
+    dest_ptr_lltype: &LowLevelType,
+    src_ptr_lltype: &LowLevelType,
+    item_lltype: &LowLevelType,
+    copy_const: &Constant,
+    resize_le: &Constant,
+    resize_ge: &Constant,
+    l1_arg: &Variable,
+    start_arg: &Variable,
+    stop_arg: &Variable,
+    l2_arg: &Variable,
+    len1: &Variable,
+    len2: &Variable,
+) -> Result<(), TyperError> {
+    let count = variable_with_lltype("count", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_sub",
+        vec![
+            Hlvalue::Variable(stop_arg.clone()),
+            Hlvalue::Variable(start_arg.clone()),
+        ],
+        Hlvalue::Variable(count.clone()),
+    ));
+    let same = variable_with_lltype("same", LowLevelType::Bool);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_eq",
+        vec![
+            Hlvalue::Variable(len2.clone()),
+            Hlvalue::Variable(count.clone()),
+        ],
+        Hlvalue::Variable(same.clone()),
+    ));
+
+    let l1_eq = variable_with_lltype("l1", dest_ptr_lltype.clone());
+    let start_eq = variable_with_lltype("start", LowLevelType::Signed);
+    let l2_eq = variable_with_lltype("l2", src_ptr_lltype.clone());
+    let len2_eq = variable_with_lltype("len2", LowLevelType::Signed);
+    let block_eq = Block::shared(vec![
+        Hlvalue::Variable(l1_eq.clone()),
+        Hlvalue::Variable(start_eq.clone()),
+        Hlvalue::Variable(l2_eq.clone()),
+        Hlvalue::Variable(len2_eq.clone()),
+    ]);
+
+    let l1_lt_test = variable_with_lltype("l1", dest_ptr_lltype.clone());
+    let start_lt_test = variable_with_lltype("start", LowLevelType::Signed);
+    let stop_lt_test = variable_with_lltype("stop", LowLevelType::Signed);
+    let l2_lt_test = variable_with_lltype("l2", src_ptr_lltype.clone());
+    let len1_lt_test = variable_with_lltype("len1", LowLevelType::Signed);
+    let len2_lt_test = variable_with_lltype("len2", LowLevelType::Signed);
+    let count_lt_test = variable_with_lltype("count", LowLevelType::Signed);
+    let block_lt_test = Block::shared(vec![
+        Hlvalue::Variable(l1_lt_test.clone()),
+        Hlvalue::Variable(start_lt_test.clone()),
+        Hlvalue::Variable(stop_lt_test.clone()),
+        Hlvalue::Variable(l2_lt_test.clone()),
+        Hlvalue::Variable(len1_lt_test.clone()),
+        Hlvalue::Variable(len2_lt_test.clone()),
+        Hlvalue::Variable(count_lt_test.clone()),
+    ]);
+
+    startblock.borrow_mut().exitswitch = Some(Hlvalue::Variable(same));
+    startblock.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l1_arg.clone()),
+                Hlvalue::Variable(start_arg.clone()),
+                Hlvalue::Variable(l2_arg.clone()),
+                Hlvalue::Variable(len2.clone()),
+            ],
+            Some(block_eq.clone()),
+            Some(bool_const(true)),
+        )
+        .into_ref(),
+        Link::new(
+            vec![
+                Hlvalue::Variable(l1_arg.clone()),
+                Hlvalue::Variable(start_arg.clone()),
+                Hlvalue::Variable(stop_arg.clone()),
+                Hlvalue::Variable(l2_arg.clone()),
+                Hlvalue::Variable(len1.clone()),
+                Hlvalue::Variable(len2.clone()),
+                Hlvalue::Variable(count),
+            ],
+            Some(block_lt_test.clone()),
+            Some(bool_const(false)),
+        )
+        .into_ref(),
+    ]);
+
+    emit_ll_listsetslice_equal_copy(
+        &block_eq,
+        dest_layout,
+        src_layout,
+        item_lltype,
+        &l1_eq,
+        &l2_eq,
+        &start_eq,
+        &len2_eq,
+        copy_const,
+    );
+    close_void_return(&block_eq, graph);
+
+    let l1_lt = variable_with_lltype("l1", dest_ptr_lltype.clone());
+    let start_lt = variable_with_lltype("start", LowLevelType::Signed);
+    let stop_lt = variable_with_lltype("stop", LowLevelType::Signed);
+    let l2_lt = variable_with_lltype("l2", src_ptr_lltype.clone());
+    let len1_lt = variable_with_lltype("len1", LowLevelType::Signed);
+    let len2_lt = variable_with_lltype("len2", LowLevelType::Signed);
+    let count_lt = variable_with_lltype("count", LowLevelType::Signed);
+    let block_lt = Block::shared(vec![
+        Hlvalue::Variable(l1_lt.clone()),
+        Hlvalue::Variable(start_lt.clone()),
+        Hlvalue::Variable(stop_lt.clone()),
+        Hlvalue::Variable(l2_lt.clone()),
+        Hlvalue::Variable(len1_lt.clone()),
+        Hlvalue::Variable(len2_lt.clone()),
+        Hlvalue::Variable(count_lt.clone()),
+    ]);
+
+    let l1_gt = variable_with_lltype("l1", dest_ptr_lltype.clone());
+    let start_gt = variable_with_lltype("start", LowLevelType::Signed);
+    let stop_gt = variable_with_lltype("stop", LowLevelType::Signed);
+    let l2_gt = variable_with_lltype("l2", src_ptr_lltype.clone());
+    let len1_gt = variable_with_lltype("len1", LowLevelType::Signed);
+    let len2_gt = variable_with_lltype("len2", LowLevelType::Signed);
+    let block_gt = Block::shared(vec![
+        Hlvalue::Variable(l1_gt.clone()),
+        Hlvalue::Variable(start_gt.clone()),
+        Hlvalue::Variable(stop_gt.clone()),
+        Hlvalue::Variable(l2_gt.clone()),
+        Hlvalue::Variable(len1_gt.clone()),
+        Hlvalue::Variable(len2_gt.clone()),
+    ]);
+
+    let shorter = variable_with_lltype("shorter", LowLevelType::Bool);
+    block_lt_test
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "int_lt",
+            vec![
+                Hlvalue::Variable(len2_lt_test.clone()),
+                Hlvalue::Variable(count_lt_test.clone()),
+            ],
+            Hlvalue::Variable(shorter.clone()),
+        ));
+    block_lt_test.borrow_mut().exitswitch = Some(Hlvalue::Variable(shorter));
+    block_lt_test.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l1_lt_test.clone()),
+                Hlvalue::Variable(start_lt_test.clone()),
+                Hlvalue::Variable(stop_lt_test.clone()),
+                Hlvalue::Variable(l2_lt_test.clone()),
+                Hlvalue::Variable(len1_lt_test.clone()),
+                Hlvalue::Variable(len2_lt_test.clone()),
+                Hlvalue::Variable(count_lt_test),
+            ],
+            Some(block_lt.clone()),
+            Some(bool_const(true)),
+        )
+        .into_ref(),
+        Link::new(
+            vec![
+                Hlvalue::Variable(l1_lt_test),
+                Hlvalue::Variable(start_lt_test),
+                Hlvalue::Variable(stop_lt_test),
+                Hlvalue::Variable(l2_lt_test),
+                Hlvalue::Variable(len1_lt_test),
+                Hlvalue::Variable(len2_lt_test),
+            ],
+            Some(block_gt.clone()),
+            Some(bool_const(false)),
+        )
+        .into_ref(),
+    ]);
+
+    // elif: arraycopy src; arraycopy dest tail left; `_ll_resize_le`.
+    let items1_lt = emit_list_items_read(&block_lt, dest_layout, item_lltype, &l1_lt);
+    let items2_lt = emit_list_items_read(&block_lt, src_layout, item_lltype, &l2_lt);
+    emit_arraycopy_call(
+        &block_lt,
+        copy_const,
+        items2_lt,
+        items1_lt.clone(),
+        signed_const(0),
+        Hlvalue::Variable(start_lt.clone()),
+        Hlvalue::Variable(len2_lt.clone()),
+    );
+    let start_plus_len2 = variable_with_lltype("start_plus_len2", LowLevelType::Signed);
+    block_lt.borrow_mut().operations.push(SpaceOperation::new(
+        "int_add",
+        vec![
+            Hlvalue::Variable(start_lt.clone()),
+            Hlvalue::Variable(len2_lt.clone()),
+        ],
+        Hlvalue::Variable(start_plus_len2.clone()),
+    ));
+    let len1_minus_stop = variable_with_lltype("len1_minus_stop", LowLevelType::Signed);
+    block_lt.borrow_mut().operations.push(SpaceOperation::new(
+        "int_sub",
+        vec![
+            Hlvalue::Variable(len1_lt.clone()),
+            Hlvalue::Variable(stop_lt.clone()),
+        ],
+        Hlvalue::Variable(len1_minus_stop.clone()),
+    ));
+    emit_arraycopy_call(
+        &block_lt,
+        copy_const,
+        items1_lt.clone(),
+        items1_lt,
+        Hlvalue::Variable(stop_lt),
+        Hlvalue::Variable(start_plus_len2),
+        Hlvalue::Variable(len1_minus_stop),
+    );
+    let len1_plus_len2 = variable_with_lltype("len1_plus_len2", LowLevelType::Signed);
+    block_lt.borrow_mut().operations.push(SpaceOperation::new(
+        "int_add",
+        vec![Hlvalue::Variable(len1_lt), Hlvalue::Variable(len2_lt)],
+        Hlvalue::Variable(len1_plus_len2.clone()),
+    ));
+    let newlength_lt = variable_with_lltype("newlength", LowLevelType::Signed);
+    block_lt.borrow_mut().operations.push(SpaceOperation::new(
+        "int_sub",
+        vec![
+            Hlvalue::Variable(len1_plus_len2),
+            Hlvalue::Variable(count_lt),
+        ],
+        Hlvalue::Variable(newlength_lt.clone()),
+    ));
+    block_lt.borrow_mut().operations.push(SpaceOperation::new(
+        "direct_call",
+        vec![
+            Hlvalue::Constant(resize_le.clone()),
+            Hlvalue::Variable(l1_lt),
+            Hlvalue::Variable(newlength_lt),
+        ],
+        Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
+    ));
+    close_void_return(&block_lt, graph);
+
+    // else: `ovfcheck(len1 + len2)` then `_ll_resize_ge` then two copies.
+    let l1_cont = variable_with_lltype("l1", dest_ptr_lltype.clone());
+    let start_cont = variable_with_lltype("start", LowLevelType::Signed);
+    let stop_cont = variable_with_lltype("stop", LowLevelType::Signed);
+    let l2_cont = variable_with_lltype("l2", src_ptr_lltype.clone());
+    let len1_cont = variable_with_lltype("len1", LowLevelType::Signed);
+    let len2_cont = variable_with_lltype("len2", LowLevelType::Signed);
+    let newlength_cont = variable_with_lltype("newlength", LowLevelType::Signed);
+    let block_gt_continue = Block::shared(vec![
+        Hlvalue::Variable(l1_cont.clone()),
+        Hlvalue::Variable(start_cont.clone()),
+        Hlvalue::Variable(stop_cont.clone()),
+        Hlvalue::Variable(l2_cont.clone()),
+        Hlvalue::Variable(len1_cont.clone()),
+        Hlvalue::Variable(len2_cont.clone()),
+        Hlvalue::Variable(newlength_cont.clone()),
+    ]);
+    let block_raise_memory_error = Block::shared(vec![]);
+    block_raise_memory_error.closeblock(vec![
+        Link::new(
+            exception_args("MemoryError")?,
+            Some(graph.exceptblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+    let newlength_gt = variable_with_lltype("newlength", LowLevelType::Signed);
+    block_gt.borrow_mut().operations.push(SpaceOperation::new(
+        "int_add_ovf",
+        vec![
+            Hlvalue::Variable(len1_gt.clone()),
+            Hlvalue::Variable(len2_gt.clone()),
+        ],
+        Hlvalue::Variable(newlength_gt.clone()),
+    ));
+    close_ovfcheck_block(
+        &block_gt,
+        &exception_args("OverflowError")?,
+        &block_gt_continue,
+        vec![
+            Hlvalue::Variable(l1_gt),
+            Hlvalue::Variable(start_gt),
+            Hlvalue::Variable(stop_gt),
+            Hlvalue::Variable(l2_gt),
+            Hlvalue::Variable(len1_gt),
+            Hlvalue::Variable(len2_gt),
+            Hlvalue::Variable(newlength_gt),
+        ],
+        &block_raise_memory_error,
+        vec![],
+    );
+
+    block_gt_continue
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "direct_call",
+            vec![
+                Hlvalue::Constant(resize_ge.clone()),
+                Hlvalue::Variable(l1_cont.clone()),
+                Hlvalue::Variable(newlength_cont),
+            ],
+            Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
+        ));
+    let items1_gt = emit_list_items_read(&block_gt_continue, dest_layout, item_lltype, &l1_cont);
+    let items2_gt = emit_list_items_read(&block_gt_continue, src_layout, item_lltype, &l2_cont);
+    let start_plus_len2_gt = variable_with_lltype("start_plus_len2", LowLevelType::Signed);
+    block_gt_continue
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "int_add",
+            vec![
+                Hlvalue::Variable(start_cont.clone()),
+                Hlvalue::Variable(len2_cont.clone()),
+            ],
+            Hlvalue::Variable(start_plus_len2_gt.clone()),
+        ));
+    let len1_minus_stop_gt = variable_with_lltype("len1_minus_stop", LowLevelType::Signed);
+    block_gt_continue
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "int_sub",
+            vec![
+                Hlvalue::Variable(len1_cont),
+                Hlvalue::Variable(stop_cont.clone()),
+            ],
+            Hlvalue::Variable(len1_minus_stop_gt.clone()),
+        ));
+    emit_arraycopy_call(
+        &block_gt_continue,
+        copy_const,
+        items1_gt.clone(),
+        items1_gt.clone(),
+        Hlvalue::Variable(stop_cont),
+        Hlvalue::Variable(start_plus_len2_gt),
+        Hlvalue::Variable(len1_minus_stop_gt),
+    );
+    emit_arraycopy_call(
+        &block_gt_continue,
+        copy_const,
+        items2_gt,
+        items1_gt,
+        signed_const(0),
+        Hlvalue::Variable(start_cont),
+        Hlvalue::Variable(len2_cont),
+    );
+    close_void_return(&block_gt_continue, graph);
+    Ok(())
 }
 
 /// `FixedSizeListRepr` (bare `Ptr(GcArray)`) vs the resized `ListRepr`
@@ -12480,6 +13226,301 @@ mod tests {
         assert!(
             msg.contains("slice start must be proved non-negative"),
             "expected the non-negative start rejection, got {msg:?}"
+        );
+    }
+
+    /// `l[start:stop] = src` on a resized `ListRepr` decomposes to
+    /// `"startstop"` and lowers to `gendirectcall(ll_listsetslice, l, start,
+    /// stop, src)` (`rlist.py` `rtype_setslice`).
+    #[test]
+    fn translate_operation_setslice_startstop_emits_ll_listsetslice() {
+        use crate::annotator::model::{SomeInteger, SomeValue};
+        use crate::flowspace::model::SpaceOperation;
+        use std::cell::RefCell as StdRef;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        let r_list: Arc<dyn Repr> =
+            Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
+        let list_lltype = r_list.lowleveltype().clone();
+
+        let v_lst = Variable::new();
+        v_lst.set_concretetype(Some(list_lltype.clone()));
+        let v_start = Variable::new();
+        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_stop = Variable::new();
+        v_stop.set_concretetype(Some(LowLevelType::Signed));
+        let v_src = Variable::new();
+        v_src.set_concretetype(Some(list_lltype));
+        let v_lst_h = Hlvalue::Variable(v_lst);
+        let v_start_h = Hlvalue::Variable(v_start);
+        let v_stop_h = Hlvalue::Variable(v_stop);
+        let v_src_h = Hlvalue::Variable(v_src);
+        let result_var = Variable::new();
+        result_var.set_concretetype(Some(LowLevelType::Void));
+        let spaceop = SpaceOperation::new(
+            "setslice".to_string(),
+            vec![
+                v_lst_h.clone(),
+                v_start_h.clone(),
+                v_stop_h.clone(),
+                v_src_h.clone(),
+            ],
+            Hlvalue::Variable(result_var),
+        );
+        let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        hop.args_v.borrow_mut().push(v_lst_h);
+        hop.args_s.borrow_mut().push(SomeValue::Impossible);
+        hop.args_r.borrow_mut().push(Some(r_list.clone()));
+        hop.args_v.borrow_mut().push(v_start_h);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Integer(SomeInteger::new(
+                /* nonneg */ true, false,
+            )));
+        hop.args_r.borrow_mut().push(Some(r_int.clone()));
+        hop.args_v.borrow_mut().push(v_stop_h);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Integer(SomeInteger::new(
+                /* nonneg */ true, false,
+            )));
+        hop.args_r.borrow_mut().push(Some(r_int.clone()));
+        hop.args_v.borrow_mut().push(v_src_h);
+        hop.args_s.borrow_mut().push(SomeValue::Impossible);
+        hop.args_r.borrow_mut().push(Some(r_list));
+
+        rtyper
+            .translate_operation(&hop)
+            .expect("translate_operation setslice must dispatch to rtype_setslice");
+        let ops = hop.llops.borrow();
+        let direct_calls: Vec<_> = ops
+            .ops
+            .iter()
+            .filter(|op| op.opname == "direct_call")
+            .collect();
+        assert_eq!(
+            direct_calls.len(),
+            1,
+            "expected a single ll_listsetslice direct_call, got {:?}",
+            ops.ops.iter().map(|op| &op.opname).collect::<Vec<_>>()
+        );
+        let dbg = format!("{:?}", direct_calls[0].args[0]);
+        assert!(
+            dbg.contains("ll_listsetslice"),
+            "gendirectcall is ll_listsetslice, got {dbg}"
+        );
+        let names: Vec<String> = ann
+            .translator
+            .graphs
+            .borrow()
+            .iter()
+            .map(|g| g.borrow().name.clone())
+            .collect();
+        for expected in [
+            "ll_listsetslice",
+            "_ll_list_resize_le",
+            "_ll_list_resize_ge",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "setslice ListRepr must mint {expected}, got {names:?}"
+            );
+        }
+        let setslice_g = ann
+            .translator
+            .graphs
+            .borrow()
+            .iter()
+            .find(|g| g.borrow().name == "ll_listsetslice")
+            .cloned()
+            .expect("ll_listsetslice graph");
+        let inner = setslice_g.borrow();
+        let start = inner.startblock.borrow();
+        let msgs = debug_assert_msgs(&start.operations);
+        assert_eq!(
+            msgs,
+            [
+                "l[start:x] = l with unexpectedly negative start",
+                "l[start:x] = l with start > len(l)",
+                "stop cannot be past the end of l1",
+            ]
+        );
+        drop(start);
+        let (_, all_ops) = walk_ops(&inner.startblock);
+        let n = |name: &str| all_ops.iter().filter(|o| o.as_str() == name).count();
+        assert_eq!(n("int_eq"), 1);
+        assert_eq!(n("int_lt"), 1);
+        assert_eq!(n("int_add_ovf"), 1);
+    }
+
+    /// A `FixedSizeListRepr` dest has no `_ll_resize_le` / `_ll_resize_ge`.
+    /// Annotation (`unaryop.py` `SomeList.setslice` → `listdef.resize()`)
+    /// makes every slice-assigned list a `ListRepr`, so the inherited
+    /// `rtype_setslice` body fails here and mints no helper graph.
+    #[test]
+    fn translate_operation_setslice_fixed_errors_without_resize_helpers() {
+        use crate::annotator::model::{SomeInteger, SomeValue};
+        use crate::flowspace::model::SpaceOperation;
+        use std::cell::RefCell as StdRef;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        let r_list: Arc<dyn Repr> = Arc::new(
+            FixedSizeListRepr::new(&rtyper, r_int.clone()).expect("FixedSizeListRepr::new"),
+        );
+        let list_lltype = r_list.lowleveltype().clone();
+
+        let v_lst = Variable::new();
+        v_lst.set_concretetype(Some(list_lltype.clone()));
+        let v_start = Variable::new();
+        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_stop = Variable::new();
+        v_stop.set_concretetype(Some(LowLevelType::Signed));
+        let v_src = Variable::new();
+        v_src.set_concretetype(Some(list_lltype));
+        let v_lst_h = Hlvalue::Variable(v_lst);
+        let v_start_h = Hlvalue::Variable(v_start);
+        let v_stop_h = Hlvalue::Variable(v_stop);
+        let v_src_h = Hlvalue::Variable(v_src);
+        let result_var = Variable::new();
+        result_var.set_concretetype(Some(LowLevelType::Void));
+        let spaceop = SpaceOperation::new(
+            "setslice".to_string(),
+            vec![
+                v_lst_h.clone(),
+                v_start_h.clone(),
+                v_stop_h.clone(),
+                v_src_h.clone(),
+            ],
+            Hlvalue::Variable(result_var),
+        );
+        let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        hop.args_v.borrow_mut().push(v_lst_h);
+        hop.args_s.borrow_mut().push(SomeValue::Impossible);
+        hop.args_r.borrow_mut().push(Some(r_list.clone()));
+        hop.args_v.borrow_mut().push(v_start_h);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Integer(SomeInteger::new(
+                /* nonneg */ true, false,
+            )));
+        hop.args_r.borrow_mut().push(Some(r_int.clone()));
+        hop.args_v.borrow_mut().push(v_stop_h);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Integer(SomeInteger::new(
+                /* nonneg */ true, false,
+            )));
+        hop.args_r.borrow_mut().push(Some(r_int.clone()));
+        hop.args_v.borrow_mut().push(v_src_h);
+        hop.args_s.borrow_mut().push(SomeValue::Impossible);
+        hop.args_r.borrow_mut().push(Some(r_list));
+
+        let err = rtyper.translate_operation(&hop).expect_err(
+            "FixedSizeListRepr rtype_setslice must fail without _ll_resize_le / _ll_resize_ge",
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("_ll_resize_le") && msg.contains("_ll_resize_ge"),
+            "expected missing resize helpers, got {msg:?}"
+        );
+        let names: Vec<String> = ann
+            .translator
+            .graphs
+            .borrow()
+            .iter()
+            .map(|g| g.borrow().name.clone())
+            .collect();
+        for forbidden in [
+            "ll_listsetslice",
+            "_ll_list_resize_le",
+            "_ll_list_resize_ge",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == forbidden),
+                "FixedSizeListRepr setslice must mint no {forbidden}, got {names:?}"
+            );
+        }
+    }
+
+    /// `l[start:] = src` (stop constant `None`) decomposes to `"startonly"`
+    /// (`rtyper.py`); `rtype_setslice` rejects every kind except
+    /// `"startstop"` (`rlist.py`).
+    #[test]
+    fn translate_operation_setslice_startonly_is_rejected() {
+        use crate::annotator::model::{SomeInteger, SomeValue, s_none};
+        use crate::flowspace::model::{Constant, SpaceOperation};
+        use std::cell::RefCell as StdRef;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        let r_list: Arc<dyn Repr> =
+            Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
+        let list_lltype = r_list.lowleveltype().clone();
+
+        let v_lst = Variable::new();
+        v_lst.set_concretetype(Some(list_lltype.clone()));
+        let v_start = Variable::new();
+        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_src = Variable::new();
+        v_src.set_concretetype(Some(list_lltype));
+        let v_lst_h = Hlvalue::Variable(v_lst);
+        let v_start_h = Hlvalue::Variable(v_start);
+        let c_stop = Hlvalue::Constant(Constant::new(ConstValue::None));
+        let v_src_h = Hlvalue::Variable(v_src);
+        let result_var = Variable::new();
+        result_var.set_concretetype(Some(LowLevelType::Void));
+        let spaceop = SpaceOperation::new(
+            "setslice".to_string(),
+            vec![
+                v_lst_h.clone(),
+                v_start_h.clone(),
+                c_stop.clone(),
+                v_src_h.clone(),
+            ],
+            Hlvalue::Variable(result_var),
+        );
+        let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        hop.args_v.borrow_mut().push(v_lst_h);
+        hop.args_s.borrow_mut().push(SomeValue::Impossible);
+        hop.args_r.borrow_mut().push(Some(r_list.clone()));
+        hop.args_v.borrow_mut().push(v_start_h);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Integer(SomeInteger::new(
+                /* nonneg */ true, false,
+            )));
+        hop.args_r.borrow_mut().push(Some(r_int.clone()));
+        hop.args_v.borrow_mut().push(c_stop);
+        hop.args_s.borrow_mut().push(s_none());
+        hop.args_r.borrow_mut().push(Some(r_int));
+        hop.args_v.borrow_mut().push(v_src_h);
+        hop.args_s.borrow_mut().push(SomeValue::Impossible);
+        hop.args_r.borrow_mut().push(Some(r_list));
+
+        let err = rtyper
+            .translate_operation(&hop)
+            .expect_err("start-only setslice must raise TyperError");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("list.setitem does not support") && msg.contains("startonly"),
+            "expected startonly rejection, got {msg:?}"
         );
     }
 
