@@ -663,7 +663,7 @@ impl<'a> Lowering<'a> {
                 Operand::Const(_) => None,
             })
             .collect();
-        let call_bindings = self.binding_key_of_call_args(&arg_locals);
+        let call_bindings = self.binding_key_of_call_args(&arg_locals)?;
         self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Kept beside `arg_locals`. A projection (`pair.0`) and a literal
         // have no bare local; `spill_address_source` reads the operand.
@@ -704,13 +704,29 @@ impl<'a> Lowering<'a> {
         // (`find_all_graphs`). A declared return with no reference or
         // pointer is `One` by type and skips callee lowering.
         let look_inside_fds = self.look_inside_call_fun_decls(&call.func, first_arg_ty.as_ref());
+        // `FunctionDesc.cachedgraph` specialize key: a Trait call's type
+        // args live on the impl (`trait_impl_method`), not the empty
+        // Call.generics the fixture (and Charon) often leaves behind.
+        let specialize_generics = match &call.func {
+            CallFunc::Regular(reg) => match &reg.kind {
+                CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, self.llbc)
+                    .map(|(_, impl_g)| merge_impl_and_method_generics(&impl_g, &reg.generics))
+                    .or_else(|| Some((*reg.generics).clone())),
+                _ => Some((*reg.generics).clone()),
+            },
+            _ => None,
+        };
         let callee_return_binding = if look_inside_fds.is_empty() {
             None
         } else {
             let need_callee_graph = !call_bindings.is_all_one()
                 || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
             if need_callee_graph {
-                self.union_look_inside_return_bindings(&look_inside_fds, &call_bindings)?
+                self.union_look_inside_return_bindings(
+                    &look_inside_fds,
+                    &call_bindings,
+                    specialize_generics.as_ref(),
+                )?
             } else {
                 Some(crate::model::GraphReturnBinding::One)
             }
@@ -990,7 +1006,7 @@ impl<'a> Lowering<'a> {
             if callee_return_binding.is_some()
                 && let Some(local) = operand_local(Some(&op))
                 && !matches!(
-                    self.param_binding_of_local(local),
+                    self.param_binding_of_local(local)?,
                     crate::front::repr_binding::ParamBinding::One
                 )
             {
@@ -1008,23 +1024,22 @@ impl<'a> Lowering<'a> {
         // BindingKey ScalarAddress / FieldInterior args already pass
         // `defined_local` (`bindinputargs`). Residual cell spills stay
         // (`raw_scalar_borrow_spills`).
-        let raw_scalar_spills: Vec<_> = self
-            .raw_scalar_borrow_spills(&call.func, &call_arg_tys, &arg_locals)
-            .into_iter()
-            .filter(|spill| {
-                callee_return_binding.is_none()
-                    || arg_locals
-                        .get(spill.index)
-                        .copied()
-                        .flatten()
-                        .is_none_or(|local| {
-                            matches!(
-                                self.param_binding_of_local(local),
-                                crate::front::repr_binding::ParamBinding::One
-                            )
-                        })
-            })
-            .collect();
+        let mut raw_scalar_spills = Vec::new();
+        for spill in self.raw_scalar_borrow_spills(&call.func, &call_arg_tys, &arg_locals) {
+            let keep = if callee_return_binding.is_none() {
+                true
+            } else if let Some(local) = arg_locals.get(spill.index).copied().flatten() {
+                matches!(
+                    self.param_binding_of_local(local)?,
+                    crate::front::repr_binding::ParamBinding::One
+                )
+            } else {
+                true
+            };
+            if keep {
+                raw_scalar_spills.push(spill);
+            }
+        }
         let first_arg_is_string_array_view = args.first().is_some_and(|arg| {
             self.string_array_view_locals.iter().any(|(local, _)| {
                 self.local_var
@@ -10255,7 +10270,7 @@ impl<'a> Lowering<'a> {
                                     continue;
                                 };
                                 if matches!(
-                                    self.param_binding_of_local(local),
+                                    self.param_binding_of_local(local)?,
                                     crate::front::repr_binding::ParamBinding::One
                                 ) {
                                     continue;
@@ -10282,6 +10297,28 @@ impl<'a> Lowering<'a> {
                 &result_var,
                 crate::model::ConcreteType::GcRef,
             );
+        }
+        // ScalarAddress dest is the address word (`PtrRepr.lowleveltype`).
+        // Same function the Input rewrite uses, so header and Call dest
+        // cannot disagree.
+        let dest_is_scalar_address =
+            matches!(dest_from_return, Some(LocalValue::ScalarAddress(_, _)))
+                || dest_scalar_kind.is_some();
+        if dest_is_scalar_address {
+            if let OpKind::Call { result_ty, .. } = &mut op_kind {
+                let class_root = {
+                    use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+                    result_var
+                        .concretetype()
+                        .filter(|ct| ct == &*CCHARP)
+                        .map(|_| "CCHARP".to_string())
+                };
+                let (ty, _) = crate::front::repr_binding::scalar_address_word_type(
+                    result_ty.clone(),
+                    class_root,
+                );
+                *result_ty = ty;
+            }
         }
         if !dest_is_cell {
             if let Some(dest) = dest_from_return {
@@ -10696,10 +10733,11 @@ impl<'a> Lowering<'a> {
         &self,
         fds: &[&FunDecl],
         bindings: &crate::front::repr_binding::BindingKey,
+        generics: Option<&serde_json::Value>,
     ) -> Result<Option<crate::model::GraphReturnBinding>, LowerError> {
         let mut acc = crate::model::GraphReturnBinding::Impossible;
         for fd in fds {
-            let Some(binding) = self.ensure_cached_graph(fd, bindings)? else {
+            let Some(binding) = self.ensure_cached_graph(fd, bindings, generics)? else {
                 return Ok(None);
             };
             acc = acc.union(binding).map_err(|_| {

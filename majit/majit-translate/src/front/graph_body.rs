@@ -446,7 +446,7 @@ impl GraphBodyProvider {
                     let (krate, tables, def_id) = (krate.clone(), self.tables.clone(), fd.def_id);
                     let graph = LazyGraph::deferred(declared.clone(), move || {
                         let graph = krate.build_decl_graph(&tables, def_id, &stamp, &declared);
-                        tables.declare_all_queued();
+                        tables.complete_pending();
                         graph
                     });
                     Some(header.into_semantic(graph))
@@ -534,7 +534,7 @@ impl GraphBodyProvider {
                 fd.item_meta.name_path_str()
             )));
         };
-        self.tables.declare_all_queued();
+        self.tables.complete_pending();
         Ok(header.into_semantic(LazyGraph::built(graph)))
     }
 }
@@ -570,6 +570,37 @@ impl ProviderTables {
             }
         }
     }
+
+    /// Specs and the binding worklist drain in one fixed point
+    /// (`complete_pending_blocks` / `pycall`). A rebuilt caller can
+    /// enqueue a new spec.
+    fn complete_pending(self: &Rc<Self>) {
+        loop {
+            self.declare_all_queued();
+            let crates: Vec<Rc<ProvidedCrate>> = self
+                .cross
+                .crates
+                .borrow()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            let mut pending = false;
+            for krate in &crates {
+                krate.lowering(self, |lowering| {
+                    if lowering.has_pending_bindings() {
+                        pending = true;
+                        let _ = lowering.drain_binding_graphs();
+                    }
+                });
+            }
+            let specs_left = crates
+                .iter()
+                .any(|krate| !krate.state.spec_queue().borrow().is_empty());
+            if !specs_left && !pending {
+                break;
+            }
+        }
+    }
 }
 
 impl ProvidedCrate {
@@ -589,15 +620,14 @@ impl ProvidedCrate {
                 let graph = krate.lowering(&tables, |lowering| {
                     let graph = lowering.build_spec_body(&body)?;
                     let _ = lowering.drain_binding_graphs();
-                    if !body.bindings.is_all_one() {
-                        lowering
-                            .finished_binding_graph(body.fn_id, &body.bindings)
-                            .or(Some(graph))
-                    } else {
-                        Some(graph)
-                    }
+                    let key = crate::front::repr_binding::BindingCacheKey {
+                        fn_id: body.fn_id,
+                        leaf: body.spec.leaf.clone(),
+                        bindings: body.bindings.clone(),
+                    };
+                    lowering.finished_binding_graph(&key).or(Some(graph))
                 })?;
-                tables.declare_all_queued();
+                tables.complete_pending();
                 let mut graph = stamp_declared(&stamp, graph, &declared);
                 // A spec that folded the const has no sentinel and stays
                 // look-inside. One that still passes it is the template.
@@ -634,12 +664,11 @@ impl ProvidedCrate {
         self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
             Ok(graph) => {
                 let _ = lowering.drain_binding_graphs();
-                let graph = lowering
-                    .finished_binding_graph(
-                        def_id,
-                        &crate::front::repr_binding::BindingKey::all_one(),
-                    )
-                    .unwrap_or(graph);
+                let key = crate::front::repr_binding::BindingCacheKey::harvest(
+                    def_id,
+                    crate::front::repr_binding::BindingKey::all_one(),
+                );
+                let graph = lowering.finished_binding_graph(&key).unwrap_or(graph);
                 // The header stamp was taken before this body existed, so
                 // it cannot see an unresolved `TraitConst`. Same residual
                 // as `residualize_unresolved_trait_const`: `policy.py`

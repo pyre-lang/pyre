@@ -274,3 +274,16 @@ fn loop_repr_merge_kills_absent_header_slots() {
         .merge_reprs_from(&latch)
         .expect("absent header slot is killed, not NonInterior vs ScalarAddress");
 }
+
+#[test]
+fn impossible_one_is_the_provisional_word() {
+    // `s_ImpossibleValue` is the identity of union. Whole-function
+    // `BlockedInference` at a consume deadlocks mutual recursion
+    // (`processblock` / `blocked_blocks` keep the base-case flowing).
+    // Per-block `reflowfromposition` is Codex §3.2; until that lands the
+    // word stays so a provisional graph can finish (`LocalValue::one`).
+    let var = crate::flowspace::model::Variable::named("x");
+    let slot = super::LocalValue::Impossible(var.clone());
+    assert_eq!(slot.one().expect("provisional word").id(), var.id());
+    assert_eq!(slot.link_word().id(), var.id());
+}

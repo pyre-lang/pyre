@@ -16,7 +16,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
-use crate::front::repr_binding::{BindingKey, FieldInteriorDictKey, ParamBinding};
+use crate::front::repr_binding::{
+    BindingCacheKey, BindingKey, FieldInteriorDictKey, ParamBinding, SpecIdentity,
+};
 use majit_charon_reader::ullbc::{Signature, TyRef, TypeDecl, TypeDeclKind, duplicate_return};
 use majit_charon_reader::{FunDecl, Llbc, Unstructured};
 use serde::Deserialize;
@@ -451,6 +453,67 @@ pub(crate) fn decl_is_generic(fd: &FunDecl) -> bool {
         return false;
     };
     generics.has_types || generics.has_const_generics || !generics.trait_clauses.is_empty()
+}
+
+/// Last path segment of `fd` (`FunctionDesc` name / harvest leaf).
+pub(crate) fn harvest_leaf(fd: &FunDecl) -> String {
+    fd.item_meta
+        .name_path_str()
+        .rsplit("::")
+        .next()
+        .unwrap_or("fn")
+        .to_string()
+}
+
+/// `FunctionDesc.cachedgraph` key for this desc, BindingKey, and call
+/// generics. A generic uses `spec_leaf` plus the specialize args so two
+/// instantiations never share (`cachedgraph` keyed by the whole
+/// specialize key). A harvest all-One uses an empty leaf.
+pub(crate) fn binding_cache_identity(
+    fd: &FunDecl,
+    llbc: &Llbc,
+    bindings: BindingKey,
+    generics: Option<&Value>,
+) -> (BindingCacheKey, Option<SpecIdentity>) {
+    if decl_is_generic(fd) {
+        let harvest = harvest_leaf(fd);
+        let empty = serde_json::json!({
+            "regions": [],
+            "types": [],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let g = generics.unwrap_or(&empty);
+        let leaf = spec_leaf(&harvest, fd.def_id, g, llbc);
+        let trait_refs = concrete_trait_refs_or_empty(g, llbc).unwrap_or_default();
+        let (types, const_generics) =
+            concrete_type_args(g, llbc).unwrap_or_else(|| generic_args_lists(g));
+        let spec = SpecIdentity {
+            leaf: leaf.clone(),
+            trait_refs,
+            types,
+            const_generics,
+        };
+        (
+            BindingCacheKey {
+                fn_id: fd.def_id,
+                leaf,
+                bindings,
+            },
+            Some(spec),
+        )
+    } else if bindings.is_all_one() {
+        (BindingCacheKey::harvest(fd.def_id, bindings), None)
+    } else {
+        (
+            BindingCacheKey {
+                fn_id: fd.def_id,
+                leaf: harvest_leaf(fd),
+                bindings,
+            },
+            None,
+        )
+    }
 }
 
 /// `generics.trait_refs` when every ref is resolved (no `Clause`),
@@ -2225,6 +2288,64 @@ mod tests {
             {"Integer": {"Unsigned": ["Usize", n]}},
             {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
         ])
+    }
+
+    fn generic_id_llbc() -> Llbc {
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": {
+                        "name": [{"Ident": ["fixture", 0]}, {"Ident": ["id", 0]}],
+                        "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}},
+                        "source_text": null,
+                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                        "is_local": true
+                    },
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [{"TypeVar": {"Bound": [0, 0]}}],
+                        "output": {"TypeVar": {"Bound": [0, 0]}}
+                    },
+                    "generics": {
+                        "regions": [],
+                        "types": [{"index": 0, "name": "T"}],
+                        "const_generics": [],
+                        "trait_clauses": []
+                    },
+                    "body": null
+                }],
+                "files": []
+            }
+        });
+        Llbc::from_slice(file.to_string().as_bytes()).expect("generic id fixture")
+    }
+
+    #[test]
+    fn binding_cache_identity_splits_generic_instantiations() {
+        let llbc = generic_id_llbc();
+        let fd = llbc.fn_by_id(0).expect("id");
+        let i64_g = json!({
+            "regions": [],
+            "types": [{"Scalar": {"Integer": {"Signed": "I64"}}}],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let u64_g = json!({
+            "regions": [],
+            "types": [{"Scalar": {"Integer": {"Unsigned": "U64"}}}],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let bindings = BindingKey::all_one();
+        let (k_i64, spec_i64) = binding_cache_identity(fd, &llbc, bindings.clone(), Some(&i64_g));
+        let (k_u64, spec_u64) = binding_cache_identity(fd, &llbc, bindings, Some(&u64_g));
+        assert_ne!(k_i64.leaf, k_u64.leaf, "spec_leaf names the type args");
+        assert_ne!(k_i64, k_u64);
+        assert!(spec_i64.is_some() && spec_u64.is_some());
     }
 
     /// `fn f<const N: usize>()` at `N = 4` and `N = 8` is two graphs.

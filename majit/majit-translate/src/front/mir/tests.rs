@@ -53725,40 +53725,6 @@ fn interior_index_mut_opaque(
     })
 }
 
-fn interior_call_with_types(
-    fun: u64,
-    args: Vec<serde_json::Value>,
-    dest: serde_json::Value,
-    target: u64,
-    unwind: u64,
-    types: Vec<serde_json::Value>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "span": interior_span(),
-        "kind": {
-            "Call": {
-                "call": {
-                    "func": {
-                        "Regular": {
-                            "kind": {"Fun": fun},
-                            "generics": {
-                                "regions": [],
-                                "types": types,
-                                "const_generics": [],
-                                "trait_refs": []
-                            }
-                        }
-                    },
-                    "args": args
-                },
-                "dest": dest,
-                "target": target,
-                "on_unwind": unwind
-            }
-        }
-    })
-}
-
 fn interior_layout(size: u64, offsets: &[u64], transparent: bool) -> serde_json::Value {
     serde_json::json!([{
         "key": "fixture-target",
@@ -54014,6 +53980,17 @@ fn interior_call(
     target: u64,
     unwind: u64,
 ) -> serde_json::Value {
+    interior_call_with_types(fun, args, dest, target, unwind, vec![])
+}
+
+fn interior_call_with_types(
+    fun: u64,
+    args: Vec<serde_json::Value>,
+    dest: serde_json::Value,
+    target: u64,
+    unwind: u64,
+    types: Vec<serde_json::Value>,
+) -> serde_json::Value {
     serde_json::json!({
         "span": interior_span(),
         "kind": {
@@ -54024,7 +54001,7 @@ fn interior_call(
                             "kind": {"Fun": fun},
                             "generics": {
                                 "regions": [],
-                                "types": [],
+                                "types": types,
                                 "const_generics": [],
                                 "trait_refs": []
                             }
@@ -61378,6 +61355,152 @@ fn bump_mut_i64_fun() -> serde_json::Value {
     )
 }
 
+fn generic_id_fun(def_id: u64) -> serde_json::Value {
+    let tv = generic_entry_typevar(0);
+    let mut fd = interior_fun(
+        def_id,
+        "id",
+        1,
+        vec![tv.clone()],
+        tv.clone(),
+        vec![
+            interior_local(0, None, &tv),
+            interior_local(1, Some("x"), &tv),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &tv),
+                interior_use(interior_place(1, &tv)),
+            )],
+            interior_return(),
+        )],
+    );
+    fd["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    fd
+}
+
+fn id_shared_f64_fun() -> serde_json::Value {
+    let f64_ty = interior_f64();
+    let shared = shared_ref(&f64_ty);
+    interior_fun(
+        0,
+        "id",
+        1,
+        vec![shared.clone()],
+        shared.clone(),
+        vec![
+            interior_local(0, None, &shared),
+            interior_local(1, Some("x"), &shared),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &shared),
+                interior_use(interior_place(1, &shared)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn with_crate_lowering<R>(llbc: &Llbc, f: impl FnOnce(&super::CrateLowering<'_>) -> R) -> R {
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let empty_raw = std::collections::HashSet::new();
+    let state = super::CrateLoweringState::new(
+        llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped,
+        &gc,
+        &empty_raw,
+        None,
+        None,
+        crate::codewriter::call::StructLayoutTable::default(),
+        &[],
+    );
+    let lowering = super::CrateLowering::new(llbc, crate::HostStaticAddrs::default(), &[], &state);
+    f(&lowering)
+}
+
+fn wrap_calls_id(
+    name: &str,
+    def_id: u64,
+    arg_ty: serde_json::Value,
+    type_arg: serde_json::Value,
+) -> serde_json::Value {
+    interior_fun(
+        def_id,
+        name,
+        1,
+        vec![arg_ty.clone()],
+        arg_ty.clone(),
+        vec![
+            interior_local(0, None, &arg_ty),
+            interior_local(1, Some("x"), &arg_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(1, &arg_ty))],
+                    interior_place(0, &arg_ty),
+                    1,
+                    2,
+                    vec![type_arg],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn field_mut_fun(def_id: u64) -> serde_json::Value {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    interior_fun(
+        def_id,
+        "field_mut",
+        1,
+        vec![mut_obj.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("o"), &mut_obj),
+        ],
+        vec![interior_bb(
+            vec![assign_mut_field_borrow(
+                interior_place(0, &mut_i64),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn spec_function_names(functions: &[crate::front::semantic::SemanticFunction]) -> Vec<&str> {
+    functions.iter().map(|f| f.name.as_str()).collect()
+}
+
+fn id_spec_functions(
+    functions: &[crate::front::semantic::SemanticFunction],
+) -> Vec<&crate::front::semantic::SemanticFunction> {
+    functions
+        .iter()
+        .filter(|f| f.name.contains("id") && f.name.contains("__spec_"))
+        .collect()
+}
+
 /// `fn id(x: &mut i64) -> &mut i64 { x }`.
 fn id_mut_i64_fun() -> serde_json::Value {
     let mut_i64 = mut_ref(&interior_i64());
@@ -62123,6 +62246,7 @@ fn lower_unstructured_order(
         None,
     )?;
     lowering.fn_id = fd.def_id;
+    lowering.cache_leaf = String::new();
     lowering.lower(order)?;
     Ok(lowering.graph)
 }
@@ -63428,6 +63552,185 @@ fn binding_key_spec_header_matches_body_declaration() {
     );
 }
 
+/// A generic all-One miss is scheduled (`addpendingblock`) and the
+/// drain builds it from the substituted spec body, not the unsubstituted
+/// FunDecl (`FunctionDesc.cachedgraph`).
+#[test]
+fn generic_all_one_call_schedules_spec_body() {
+    let i64_ty = interior_i64();
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            wrap_calls_id("wrap_id", 0, i64_ty.clone(), i64_ty),
+            generic_id_fun(1),
+        ],
+    );
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let specs = id_spec_functions(&functions);
+    assert_eq!(
+        specs.len(),
+        1,
+        "generic all-One id spec; names={:?}",
+        spec_function_names(&functions)
+    );
+    assert!(
+        !graph_ops(specs[0].graph()).is_empty(),
+        "spec body is a graph; {}",
+        specs[0].graph().dump()
+    );
+}
+
+/// Two instantiations of the same generic are two `cachedgraph` keys
+/// (`FunctionDesc.cachedgraph` keyed by the whole specialize key).
+#[test]
+fn generic_instantiations_do_not_share_a_cache_entry() {
+    let i64_ty = interior_i64();
+    let u64_ty = interior_u64();
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            wrap_calls_id("wrap_i64", 0, i64_ty.clone(), i64_ty),
+            generic_id_fun(1),
+            wrap_calls_id("wrap_u64", 2, u64_ty.clone(), u64_ty),
+        ],
+    );
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let specs = id_spec_functions(&functions);
+    assert_eq!(
+        specs.len(),
+        2,
+        "i64 and u64 specs; names={:?}",
+        spec_function_names(&functions)
+    );
+    assert_ne!(specs[0].name, specs[1].name);
+}
+
+/// `bb0` calls `field_mut` (dest Impossible until drain); `bb1` consumes
+/// that dest as the generic id argument, so `enqueue_spec` waits for
+/// reflow. `lower_all` must return to the spec queue after drain
+/// (`complete_pending_blocks` / `pycall`).
+#[test]
+fn lower_all_loops_spec_queue_after_binding_reflow() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let wrap = interior_fun(
+        0,
+        "wrap_id",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("q"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(1, &mut_obj))],
+                    interior_place(2, &mut_i64),
+                    1,
+                    3,
+                ),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(2, &mut_i64))],
+                    interior_place(3, &mut_i64),
+                    2,
+                    3,
+                    vec![mut_i64],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![wrap, generic_id_fun(1), field_mut_fun(2)],
+    );
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let specs = id_spec_functions(&functions);
+    assert!(
+        specs.iter().any(|f| f.name.contains("__p0_fi_")),
+        "FieldInterior generic spec after reflow loop-back; names={:?}",
+        spec_function_names(&functions)
+    );
+}
+
+/// `&f64` ScalarAddress formals are the address word
+/// (`PtrRepr.lowleveltype`); header and body agree.
+#[test]
+fn scalar_address_spec_header_matches_body_declaration() {
+    let llbc = llbc_with_types("fixture", vec![], vec![id_shared_f64_fun()]);
+    with_crate_lowering(&llbc, |lowering| {
+        let bindings = crate::front::repr_binding::BindingKey::from_params([
+            crate::front::repr_binding::ParamBinding::ScalarAddress(
+                crate::front::repr_binding::ScalarAddressKind::Raw,
+            ),
+        ]);
+        let spec = lowering
+            .declare_spec(crate::front::clause_spec::SpecRequest {
+                fn_id: 0,
+                leaf: "id".to_string(),
+                trait_refs: Vec::new(),
+                types: Vec::new(),
+                const_generics: Vec::new(),
+                bindings,
+            })
+            .expect("declare ScalarAddress copy of id");
+        let declared = lowering.spec_header_graph(&spec);
+        let body = lowering
+            .build_spec_body(&spec.body)
+            .expect("build ScalarAddress copy of id");
+        let body = spec.header.graph_stamp().apply(body);
+        assert_eq!(
+            crate::front::graph_body::declaration(&declared),
+            crate::front::graph_body::declaration(&body),
+            "header Input types are the address word"
+        );
+        let inputs: Vec<_> = declared
+            .block(declared.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input {
+                    ty,
+                    class_root,
+                    param,
+                    ..
+                } => Some((ty.clone(), class_root.clone(), *param)),
+                _ => None,
+            })
+            .collect();
+        let (word_ty, word_cr) =
+            crate::front::repr_binding::scalar_address_word_type(ValueType::Float, None);
+        assert!(
+            inputs.iter().any(|(ty, cr, param)| {
+                *param == Some(crate::model::InputParam::Whole(1))
+                    && *ty == word_ty
+                    && cr == &word_cr
+            }),
+            "declared Input is the address word; inputs={inputs:?}"
+        );
+    });
+}
+
 /// `lower_all` publishes the post-reflow dest (`FunctionDesc.cachedgraph`),
 /// not the pre-notify harvest clone.
 #[test]
@@ -63546,6 +63849,15 @@ fn published_graph_after_reflow_carries_field_interior_dest() {
             _ => false,
         }),
         "published graph dest is FieldInterior parent; ops={ops:?}"
+    );
+    assert_eq!(
+        graph.fun_decl_id, caller.fun_decl_id,
+        "republish applies GraphStamp so fun_decl_id is not dropped"
+    );
+    assert_eq!(
+        graph.funcobj_identity.as_deref(),
+        caller.funcobj_identity.as_deref(),
+        "republish applies GraphStamp so funcobj_identity is not dropped"
     );
 }
 
@@ -64854,6 +65166,12 @@ fn look_inside_generic_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         )],
     );
     helper["def_id"] = serde_json::json!(1);
+    helper["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
     let llbc = llbc_with_types_impls(
         "fixture",
         vec![],
@@ -72414,7 +72732,11 @@ fn graph_return_var(graph: &FunctionGraph) -> Variable {
 
 /// `binding_leaf_postfix` appends `__p{i}_…` to a FieldInterior Call leaf.
 fn call_leaf_is(leaf: Option<&str>, name: &str) -> bool {
-    leaf.is_some_and(|s| s == name || s.starts_with(&format!("{name}__p")))
+    leaf.is_some_and(|s| {
+        s == name
+            || s.starts_with(&format!("{name}__p"))
+            || s.starts_with(&format!("{name}__spec_"))
+    })
 }
 
 fn call_named_result(ops: &[&SpaceOperation], name: &str) -> Variable {
