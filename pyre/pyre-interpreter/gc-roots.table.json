@@ -2714,7 +2714,7 @@
       "live": [
         "value"
       ],
-      "line": 5699,
+      "line": 5700,
       "col": 15
     },
     {
@@ -2729,7 +2729,7 @@
       "live": [
         "w_start"
       ],
-      "line": 5914,
+      "line": 5915,
       "col": 16
     },
     {
@@ -2744,7 +2744,7 @@
       "live": [
         "obj"
       ],
-      "line": 6275,
+      "line": 6276,
       "col": 16
     },
     {
@@ -2759,7 +2759,7 @@
       "live": [
         "obj"
       ],
-      "line": 6283,
+      "line": 6284,
       "col": 14
     },
     {
@@ -2774,7 +2774,7 @@
       "live": [
         "obj"
       ],
-      "line": 6930,
+      "line": 6931,
       "col": 25
     },
     {
@@ -2789,7 +2789,7 @@
       "live": [
         "obj"
       ],
-      "line": 6935,
+      "line": 6936,
       "col": 16
     },
     {
@@ -2804,7 +2804,7 @@
       "live": [
         "obj"
       ],
-      "line": 6940,
+      "line": 6941,
       "col": 29
     },
     {
@@ -2819,7 +2819,7 @@
       "live": [
         "w_obj"
       ],
-      "line": 7589,
+      "line": 7590,
       "col": 8
     },
     {
@@ -2835,7 +2835,7 @@
         "w_os_error",
         "w_type"
       ],
-      "line": 9722,
+      "line": 9723,
       "col": 29
     },
     {
@@ -2850,7 +2850,7 @@
       "live": [
         "w_self"
       ],
-      "line": 9812,
+      "line": 9813,
       "col": 8
     },
     {
@@ -2866,13 +2866,13 @@
         "w_self",
         "w_state"
       ],
-      "line": 9902,
+      "line": 9903,
       "col": 8
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::make_exc_type_with_init::closure::<Impl>::call",
-      "func_key": "pyre_interpreter::builtins::make_exc_type_with_init::closure::<Impl>::call@12618",
+      "func_key": "pyre_interpreter::builtins::make_exc_type_with_init::closure::<Impl>::call@12619",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "isinstance_str_w",
@@ -2882,7 +2882,7 @@
         "w_note",
         "w_self"
       ],
-      "line": 12635,
+      "line": 12636,
       "col": 41
     },
     {
@@ -2897,7 +2897,7 @@
       "live": [
         "w_condition"
       ],
-      "line": 13139,
+      "line": 13140,
       "col": 7
     },
     {
@@ -2912,7 +2912,7 @@
       "live": [
         "canonical"
       ],
-      "line": 14014,
+      "line": 14015,
       "col": 4
     },
     {
@@ -2927,7 +2927,7 @@
       "live": [
         "w_obj"
       ],
-      "line": 14610,
+      "line": 14611,
       "col": 30
     },
     {
@@ -2942,7 +2942,7 @@
       "live": [
         "obj"
       ],
-      "line": 15167,
+      "line": 15168,
       "col": 21
     },
     {
@@ -2957,7 +2957,7 @@
       "live": [
         "obj"
       ],
-      "line": 15203,
+      "line": 15204,
       "col": 21
     },
     {
@@ -2972,7 +2972,7 @@
       "live": [
         "obj"
       ],
-      "line": 15246,
+      "line": 15247,
       "col": 23
     },
     {
@@ -2987,7 +2987,7 @@
       "live": [
         "w_name"
       ],
-      "line": 15274,
+      "line": 15275,
       "col": 17
     },
     {
@@ -3002,7 +3002,7 @@
       "live": [
         "w_self"
       ],
-      "line": 15717,
+      "line": 15718,
       "col": 15
     },
     {
@@ -3018,7 +3018,7 @@
         "obj_or_type",
         "start_type"
       ],
-      "line": 15948,
+      "line": 15949,
       "col": 15
     },
     {
@@ -3033,7 +3033,7 @@
       "live": [
         "w_globals"
       ],
-      "line": 21082,
+      "line": 21083,
       "col": 64
     },
     {
@@ -3048,7 +3048,7 @@
       "live": [
         "obj"
       ],
-      "line": 22055,
+      "line": 22056,
       "col": 21
     },
     {
@@ -3063,7 +3063,7 @@
       "live": [
         "obj"
       ],
-      "line": 22324,
+      "line": 22325,
       "col": 8
     },
     {
@@ -3078,7 +3078,7 @@
       "live": [
         "obj"
       ],
-      "line": 22442,
+      "line": 22443,
       "col": 20
     },
     {
@@ -3093,7 +3093,7 @@
       "live": [
         "obj"
       ],
-      "line": 22471,
+      "line": 22472,
       "col": 34
     },
     {
@@ -3108,7 +3108,7 @@
       "live": [
         "obj"
       ],
-      "line": 22530,
+      "line": 22531,
       "col": 34
     },
     {
@@ -3123,7 +3123,7 @@
       "live": [
         "obj"
       ],
-      "line": 22949,
+      "line": 22950,
       "col": 4
     },
     {
@@ -3138,7 +3138,7 @@
       "live": [
         "obj"
       ],
-      "line": 22954,
+      "line": 22955,
       "col": 4
     },
     {
@@ -3153,7 +3153,7 @@
       "live": [
         "obj"
       ],
-      "line": 23372,
+      "line": 23373,
       "col": 15
     },
     {
@@ -3168,7 +3168,7 @@
       "live": [
         "obj"
       ],
-      "line": 23463,
+      "line": 23464,
       "col": 34
     },
     {
@@ -3183,7 +3183,7 @@
       "live": [
         "obj"
       ],
-      "line": 26161,
+      "line": 26162,
       "col": 19
     },
     {
@@ -3198,7 +3198,7 @@
       "live": [
         "obj"
       ],
-      "line": 26643,
+      "line": 26644,
       "col": 12
     },
     {
@@ -3213,7 +3213,7 @@
       "live": [
         "obj"
       ],
-      "line": 26644,
+      "line": 26645,
       "col": 16
     },
     {
@@ -3228,7 +3228,7 @@
       "live": [
         "obj"
       ],
-      "line": 26655,
+      "line": 26656,
       "col": 22
     },
     {
@@ -3243,7 +3243,7 @@
       "live": [
         "obj"
       ],
-      "line": 27716,
+      "line": 27717,
       "col": 12
     },
     {
@@ -3258,13 +3258,13 @@
       "live": [
         "obj"
       ],
-      "line": 27717,
+      "line": 27718,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut",
-      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28509",
+      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28510",
       "fn_ident": "call_mut",
       "impl_self": "closure#5",
       "segment": "w_int_new",
@@ -3273,7 +3273,7 @@
       "live": [
         "buffer_type"
       ],
-      "line": 28555,
+      "line": 28556,
       "col": 48
     },
     {
@@ -3288,7 +3288,7 @@
       "live": [
         "value"
       ],
-      "line": 30201,
+      "line": 30202,
       "col": 8
     },
     {

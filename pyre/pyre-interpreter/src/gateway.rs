@@ -3675,6 +3675,11 @@ mod tests {
     /// marker, registered through `py_module!` `inline_functions:` from
     /// `_pyre_arity()`. `UnwrapSpec_FastFunc_Unwrap.visit_posonly` makes
     /// `fastfunc_eligible` false, so the arity is `HOPELESS`.
+    /// [3.15-spec] `unpack_from(format, /, buffer, offset=0)` ↔
+    /// `interp_struct.py unpack_from(space, w_format, w_buffer, offset=0)`
+    /// (no `__posonly__`, `BuiltinCode3`): the marker carries the 3.15
+    /// positional-only `format`, and an unwrap spec with that marker has no
+    /// fastfunc.
     #[test]
     fn unpack_from_posonly_pyre_function_is_hopeless() {
         crate::typedef::init_typeobjects();
