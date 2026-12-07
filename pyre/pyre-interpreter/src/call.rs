@@ -3827,21 +3827,23 @@ pub fn parse_builtin_signature(
     defaults_w: Option<&[PyObjectRef]>,
     w_kw_defs: PyObjectRef,
 ) -> Result<Vec<PyObjectRef>, crate::PyError> {
-    // `Arguments::with_kw` allocates. Pin the binder inputs first and
-    // reload them afterwards so `_parse` never sees pre-collection
-    // pointers (`argument.py` stores the same lists on `Arguments`,
-    // which is traced).  `w_kw_defs` is already on the Function
+    // `Arguments::with_kw` allocates. `ShadowStackFrameworkGCTransformer.push_roots`
+    // writes the whole livevar set before that call; `pin_roots` / `pin_root`
+    // would query after the first write and leave later groups unpublished.
+    // Publish every group (`publish_roots`), then one `normalize_roots` over
+    // the contiguous run (`pop_roots`). `w_kw_defs` is already on the Function
     // (`interp2app` `_getdefaults`).
     let npos = pos_args.len();
     let nkw = keyword_names_w.len();
-    let ndef = defaults_w.map(|d| d.len()).unwrap_or(0);
+    let defaults_slice = defaults_w.unwrap_or(&[]);
+    let ndef = defaults_slice.len();
     let _roots = pyre_object::gc_roots::push_roots();
-    let pos_base = pyre_object::gc_roots::pin_roots(pos_args);
-    let names_base = pyre_object::gc_roots::pin_roots(keyword_names_w);
-    let values_base = pyre_object::gc_roots::pin_roots(keywords_w);
-    let defaults_base = defaults_w.map(pyre_object::gc_roots::pin_roots);
-    let kw_defs_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_kw_defs);
+    let pos_base = pyre_object::gc_roots::publish_roots(pos_args);
+    let names_base = pyre_object::gc_roots::publish_roots(keyword_names_w);
+    let values_base = pyre_object::gc_roots::publish_roots(keywords_w);
+    let defaults_base = pyre_object::gc_roots::publish_roots(defaults_slice);
+    let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
+    pyre_object::gc_roots::normalize_roots(pos_base, npos + nkw + nkw + ndef + 1);
     // `Function.w_kw_defs` is filled at registration
     // (`with_registered_kwonly_defaults` / `interp2app` `_getdefaults`).
     let w_kw_defs = pyre_object::gc_roots::shadow_stack_get(kw_defs_slot);
@@ -3854,11 +3856,15 @@ pub fn parse_builtin_signature(
     let values_now: Vec<PyObjectRef> = (0..nkw)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(values_base + i))
         .collect();
-    let defaults_now: Option<Vec<PyObjectRef>> = defaults_base.map(|base| {
-        (0..ndef)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
-            .collect()
-    });
+    let defaults_now: Option<Vec<PyObjectRef>> = if ndef == 0 {
+        None
+    } else {
+        Some(
+            (0..ndef)
+                .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
+                .collect(),
+        )
+    };
     let arguments = crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?;
     // `interp2app._getdefaults` → `Function.defs_w`. Required slots stay
     // absent so `_match_signature` raises `ArgErrMissing` (`argument.py`).
@@ -4046,11 +4052,12 @@ fn clinic_first_unfilled_required(
 
 /// [3.14-spec] overlay on `ArgErr` variants while they are still known.
 /// `parse_obj` (`argument.py`) reports `ArgErrUnknownKwds` as
-/// `takes no keyword arguments` when there is no `**` and no kw-only, and
-/// `ArgErrPosonlyAsKwds` as `got some positional-only arguments passed as
-/// keyword arguments`.  3.14.6 names the extra key once the signature
-/// already accepts some keywords (`round(1.5, **{K:0})`, `int(x=5)`,
-/// `sum([1,2], **{K:0})`).  `ArgErrMultipleValues` is clinic's
+/// `takes no keyword arguments` when `posonlyargcount == num_argnames()`
+/// and `kwonlyargcount == 0`, and `ArgErrPosonlyAsKwds` as `got some
+/// positional-only arguments passed as keyword arguments`. A signature
+/// that already accepts some keywords names the extra key
+/// (`round(1.5, **{K:0})`, `int(x=5)`, `sum([1,2], **{K:0})`).
+/// `ArgErrMultipleValues` is clinic's
 /// `argument for fname() given by name ('x') and position (n)`
 /// (`str(b"x", "utf-8", encoding="ascii")`, hashlib `data=` + positional).
 fn rewrite_builtin_keyword_error(
@@ -4063,14 +4070,19 @@ fn rewrite_builtin_keyword_error(
     match &err {
         crate::argument::ArgErr::MultipleValues { argname } if signature_accepts_keywords(sig) => {
             let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
-            let idx = sig.find_argname(argname);
+            let idx = argname
+                .as_str()
+                .map(|name| sig.find_argname(name))
+                .unwrap_or(-1);
             let pos = if idx >= 0 {
                 (idx as usize + 1).saturating_sub(skip)
             } else {
                 1
             };
-            crate::PyError::type_error(format!(
-                "argument for {fname}() given by name ('{argname}') and position ({pos})"
+            crate::PyError::type_error(crate::display::wtf8_format!(
+                format!("argument for {fname}() given by name ('"),
+                argname,
+                format!("') and position ({pos})"),
             ))
         }
         crate::argument::ArgErr::UnknownKwds { .. }
@@ -4132,7 +4144,7 @@ fn format_parse_obj_argerr(
     err: crate::argument::ArgErr,
 ) -> crate::PyError {
     if let crate::argument::ArgErr::UnknownKwds { .. } = &err
-        && !sig.has_kwarg()
+        && sig.num_posonlyargnames() == sig.num_argnames()
         && sig.num_kwonlyargnames() == 0
     {
         return crate::PyError::type_error(format!("{fname}() takes no keyword arguments"));

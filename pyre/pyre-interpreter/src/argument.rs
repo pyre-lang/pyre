@@ -1888,7 +1888,8 @@ impl Arguments {
     ///         return self._parse(w_firstarg, signature, defaults_w, w_kw_defs,
     ///                            blindargs)
     ///     except ArgErrUnknownKwds as e:
-    ///         if not signature.has_kwarg() and signature.kwonlyargcount == 0:
+    ///         if (signature.posonlyargcount == signature.num_argnames() and
+    ///                 signature.kwonlyargcount == 0):
     ///             raise oefmt(self.space.w_TypeError,
     ///                         "%s() takes no keyword arguments", fnname)
     ///         raise oefmt(self.space.w_TypeError, "%s() %8", fnname, e.getmsg())
@@ -1907,10 +1908,12 @@ impl Arguments {
         match self._parse(w_firstarg, signature, defaults_w, w_kw_defs, blindargs) {
             Ok(scope_w) => Ok(scope_w),
             Err(MatchSignatureError::Shape(ArgErr::UnknownKwds { num_kwds, kwd_name })) => {
-                // argument.py:378-380 — special-case "takes no keyword
-                // arguments" when the signature has no **kwarg AND no
-                // keyword-only args.
-                if !signature.has_kwarg() && signature.num_kwonlyargnames() == 0 {
+                // argument.py `parse_obj` — "takes no keyword arguments" when
+                // every positional name is positional-only and there are no
+                // keyword-only names (`Signature.num_posonlyargnames`).
+                if signature.num_posonlyargnames() == signature.num_argnames()
+                    && signature.num_kwonlyargnames() == 0
+                {
                     return Err(crate::PyError::type_error(crate::display::wtf8_format!(
                         fnname,
                         "() takes no keyword arguments",
@@ -2227,7 +2230,7 @@ fn match_keywords_jiton(
 /// ```
 /// `argument.py` `_match_keywords` is `@jit.look_inside_iff(..., jiton)`.
 /// The happy path is `Signature.find_w_argname` (`@jit.elidable`) plus
-/// the mapping stores; `str_utf8_w` lives only on the multiple-values
+/// the mapping stores; `text_wtf8_w` lives only on the multiple-values
 /// error arm, residualized below so the unrolled body records.
 /// The jiton argument is `Arguments._jit_few_keywords`; CALL_KW passes
 /// a bytecode-constant `nkw` so the iff looks inside.
@@ -2262,14 +2265,14 @@ pub fn match_keywords(
             }
         }
         if j < input_argcount as isize {
-            // argument.py:485-495 — multiple-values check.  PyPy raises
-            // `ArgErrMultipleValues(space.text_w(w_name))`; if `w_name`
-            // is non-string (hand-built `Arguments::with_kw`), `text_w`
-            // raises a TypeError that propagates through the
-            // `_match_signature` caller as `OperationError`.  Pyre
-            // mirrors that propagation via `MatchSignatureError::Py`
-            // rather than substituting an empty string (baseobjspace.py:
-            // 313-315 `_typed_unwrap_error` message).
+            // argument.py `_match_keywords` — multiple-values check. PyPy
+            // raises `ArgErrMultipleValues(space.text_w(w_name))`; if
+            // `w_name` is non-string (hand-built `Arguments::with_kw`),
+            // `text_w` raises a TypeError that propagates through the
+            // `_match_signature` caller as `OperationError`. Pyre
+            // mirrors that propagation via `MatchKeywordsOutcome::Py`
+            // rather than substituting an empty string
+            // (`baseobjspace.py` `_typed_unwrap_error`).
             if (blindargs as isize) <= j {
                 return match_keywords_multiple_values_err(w_name);
             }
@@ -2355,14 +2358,17 @@ fn match_keywords_posonly_err(
     MatchKeywordsOutcome::Shape(ArgErr::PosonlyAsKwds { posonly_kwds })
 }
 
-/// Residual: `str_utf8_w` / `w_str_from_wtf8_managed` hit unlowered
-/// `is_ascii`. The happy path of `_match_keywords` does not take this arm.
+/// Residual: `text_wtf8_w` hits unlowered `is_ascii`. The happy path of
+/// `_match_keywords` does not take this arm.
 #[majit_macros::dont_look_inside]
 fn match_keywords_multiple_values_err(w_name: PyObjectRef) -> MatchKeywordsOutcome {
     if !w_name.is_null() && unsafe { pyre_object::is_str(w_name) } {
-        match unsafe { crate::baseobjspace::str_utf8_w(w_name) } {
+        // `ArgErrMultipleValues(space.text_w(w_name))`. `text_w`
+        // returns the raw buffer, so a lone surrogate stays in the
+        // TypeError; `str_utf8_w` would raise first.
+        match crate::baseobjspace::text_wtf8_w(w_name) {
             Ok(name) => MatchKeywordsOutcome::Shape(ArgErr::MultipleValues {
-                argname: name.to_string(),
+                argname: name.to_wtf8_buf(),
             }),
             Err(err) => MatchKeywordsOutcome::Py(err),
         }
@@ -3037,8 +3043,9 @@ pub enum ArgErr {
         given: usize,
         kwonly_given: usize,
     },
-    /// argument.py:598-605 `ArgErrMultipleValues(argname)`.
-    MultipleValues { argname: String },
+    /// argument.py `ArgErrMultipleValues(argname)` — `argname` is
+    /// `space.text_w(w_name)`, the raw buffer.
+    MultipleValues { argname: Wtf8Buf },
     /// argument.py:607-627 `ArgErrUnknownKwds(space, num_remainingkwds,
     /// keyword_names_w, kwds_mapping)`.  PyPy's ctor walks the
     /// keyword_names_w list to extract a single offending name when
@@ -3057,11 +3064,18 @@ impl ArgErr {
     /// `ArgErrUnknownKwds.getmsg`, :635-640
     /// `ArgErrPosonlyAsKwds.getmsg` — line-by-line ports.
     /// Same text as [`Self::getmsg`], keeping a lone surrogate in the
-    /// unexpected-keyword name (`text_w` returns the raw buffer).
+    /// unexpected-keyword name and the multiple-values argument name
+    /// (`text_w` returns the raw buffer).
     /// Residual: `StringBuilder.append` has no arm for a `String`.
     #[majit_macros::dont_look_inside]
     pub fn getmsg_wtf8(&self) -> Wtf8Buf {
         match self {
+            ArgErr::MultipleValues { argname } => {
+                let mut msg = Wtf8Buf::from("got multiple values for argument '");
+                msg.push_wtf8(argname);
+                msg.push_str("'");
+                msg
+            }
             ArgErr::UnknownKwds {
                 num_kwds: 1,
                 kwd_name,
@@ -3151,7 +3165,7 @@ impl ArgErr {
             ArgErr::MultipleValues { argname } => {
                 let mut msg = String::new();
                 msg.push_str("got multiple values for argument '");
-                msg.push_str(argname);
+                msg.push_str(&argname.to_string());
                 msg.push('\'');
                 msg
             }
@@ -3312,7 +3326,7 @@ mod tests {
         );
         assert_eq!(
             ArgErr::MultipleValues {
-                argname: "kwarg".to_string(),
+                argname: Wtf8Buf::from("kwarg"),
             }
             .getmsg(),
             "got multiple values for argument 'kwarg'"
@@ -4120,27 +4134,99 @@ mod tests {
         assert!(err.message_wtf8().starts_with(&prefix));
     }
 
-    /// pypy/interpreter/argument.py `parse_obj` special-cases
-    /// "takes no keyword arguments" when no **kwarg + no kwonly args.
+    /// `argument.py` `parse_obj`: "takes no keyword arguments" only when
+    /// `posonlyargcount == num_argnames()` and `kwonlyargcount == 0`.
     #[test]
-    fn parse_obj_unknown_kwds_no_kwarg_message() {
-        let sig = crate::gateway::Signature::new(vec!["a"], None, None, 0, 0);
-        let pos = [pyre_object::w_int_new(1)];
-        let names = [pyre_object::w_str_new("wibble")];
-        let values = [pyre_object::w_int_new(2)];
-        let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
+    fn parse_obj_unknown_kwds_named_param_vs_all_posonly() {
+        let names = [pyre_object::w_str_new("x")];
+        let values = [pyre_object::w_int_new(1)];
+        let arguments = Arguments::with_kw(&[], &names, &values).unwrap();
+
+        let named = crate::gateway::Signature::new(vec!["a"], None, None, 0, 0);
         let err = arguments
             .parse_obj(
                 pyre_object::PY_NULL,
-                "myfn",
-                &sig,
+                "f",
+                &named,
                 &[],
                 pyre_object::PY_NULL,
                 0,
             )
             .expect_err("unknown kwarg should TypeError");
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
-        assert_eq!(err.message_text(), "myfn() takes no keyword arguments");
+        assert_eq!(
+            err.message_text(),
+            "f() got an unexpected keyword argument 'x'"
+        );
+
+        let posonly = crate::gateway::Signature::new(vec!["a"], None, None, 0, 1);
+        let err = arguments
+            .parse_obj(
+                pyre_object::PY_NULL,
+                "f",
+                &posonly,
+                &[],
+                pyre_object::PY_NULL,
+                0,
+            )
+            .expect_err("unknown kwarg should TypeError");
+        assert_eq!(err.kind, crate::PyErrorKind::TypeError);
+        assert_eq!(err.message_text(), "f() takes no keyword arguments");
+    }
+
+    /// `_match_keywords` raises `ArgErrMultipleValues(space.text_w(w_name))`.
+    /// A lone surrogate in that name stays in the TypeError.
+    #[test]
+    fn parse_obj_multiple_values_keeps_surrogate_argname() {
+        let mut name = Wtf8Buf::new();
+        name.push(rustpython_wtf8::CodePoint::from_u32(0xD800).unwrap());
+        let w_name = pyre_object::w_str_from_wtf8(name.clone());
+        // `Signature.argnames` is `&str`, so `find_w_argname` cannot index a
+        // lone-surrogate parameter. Drive the match arm with a UTF-8 name
+        // passed both positionally and by keyword, and `text_w` on `w_name`
+        // for the surrogate payload `getmsg_wtf8` keeps.
+        let sig = crate::gateway::Signature::new(vec!["a"], None, None, 0, 0);
+        let arguments = Arguments::with_kw(
+            &[pyre_object::w_int_new(1)],
+            &[pyre_object::w_str_from_wtf8(Wtf8Buf::from("a"))],
+            &[pyre_object::w_int_new(2)],
+        )
+        .unwrap();
+        let err = arguments
+            .parse_obj(
+                pyre_object::PY_NULL,
+                "f",
+                &sig,
+                &[],
+                pyre_object::PY_NULL,
+                0,
+            )
+            .expect_err("duplicate binding should TypeError");
+        assert_eq!(err.kind, crate::PyErrorKind::TypeError);
+        assert!(
+            err.message_text()
+                .contains("got multiple values for argument"),
+            "expected MultipleValues TypeError, got {}",
+            err.message_text()
+        );
+
+        let argname = crate::baseobjspace::text_wtf8_w(w_name)
+            .expect("text_w keeps a lone surrogate")
+            .to_wtf8_buf();
+        let msg = ArgErr::MultipleValues { argname }.getmsg_wtf8();
+        let needle = b"got multiple values for argument";
+        assert!(
+            msg.as_bytes()
+                .windows(needle.len())
+                .any(|window| window == needle),
+            "MultipleValues message should name the argument, got {msg:?}"
+        );
+        assert!(
+            msg.as_bytes()
+                .windows(name.as_bytes().len())
+                .any(|window| window == name.as_bytes()),
+            "lone surrogate should survive in the TypeError text"
+        );
     }
 
     /// pypy/interpreter/argument.py `frompacked` builds
