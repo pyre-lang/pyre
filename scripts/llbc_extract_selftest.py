@@ -748,12 +748,47 @@ def run_llbc_store(engine) -> int:
     return failures
 
 
+def run_parse_layout_targets_env(engine) -> int:
+    """`LLBC_LAYOUT_TARGETS` accepts empty string and `none` for host-only."""
+    cases = [
+        ("", ()),
+        ("  ", ()),
+        ("none", ()),
+        ("NONE", ()),
+        (" none ", ()),
+        ("wasm32-unknown-unknown", ("wasm32-unknown-unknown",)),
+        ("wasm32-unknown-unknown, aarch64-unknown-linux-gnu", ("wasm32-unknown-unknown", "aarch64-unknown-linux-gnu")),
+    ]
+    failures = 0
+    for raw, expected in cases:
+        actual = engine.parse_layout_targets_env(raw)
+        if actual == expected:
+            print(f"ok   parse_layout_targets_env({raw!r}) == {expected!r}")
+        else:
+            failures += 1
+            print(f"FAIL parse_layout_targets_env({raw!r}): expected {expected!r}, got {actual!r}")
+    reject_cases = [
+        "none,wasm32-unknown-unknown",
+        "wasm32-unknown-unknown, NONE",
+    ]
+    for raw in reject_cases:
+        try:
+            actual = engine.parse_layout_targets_env(raw)
+        except SystemExit:
+            print(f"ok   parse_layout_targets_env({raw!r}) raises SystemExit")
+            continue
+        failures += 1
+        print(f"FAIL parse_layout_targets_env({raw!r}): expected SystemExit, got {actual!r}")
+    return failures
+
+
 def main() -> None:
     engine = load_engine()
     failures = (
         run(engine)
         + run_fingerprint(engine)
         + run_layout_sidecar(engine)
+        + run_parse_layout_targets_env(engine)
         + run_stamp_skip(engine)
         + run_child_dirs_whose_rs_mention(engine)
         + run_charon_target_dir(engine)

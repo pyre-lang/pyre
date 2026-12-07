@@ -157,6 +157,16 @@ jobs:
       if: runner.os == 'Windows'
       shell: bash
       run: git config --global core.longpaths true
+    - name: Extract host layouts only (macOS/Windows)
+      # Only the Linux dynasm leg installs `wasm32-unknown-unknown` and builds
+      # the wasm backend, so macOS and Windows never read the
+      # `*.wasm32-unknown-unknown.layouts.ullbc` sidecars. Skipping their
+      # Charon passes saves ~7 min on macOS and ~6.5 min on Windows, and ~373 MB
+      # of cache and artifact per OS. `none` rather than `""`: the Windows runner
+      # does not keep an environment variable whose value is empty.
+      if: runner.os != 'Linux'
+      shell: bash
+      run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
     - name: Check the LLBC fingerprint input walk
       # Ahead of the Charon install so a regression reports in seconds. An
       # `include*!` spelling the walk cannot resolve widens no digest and fails
@@ -392,6 +402,12 @@ jobs:
       env:
         PYTHONUNBUFFERED: "1"
       run: |
+        if [ "${LLBC_LAYOUT_TARGETS:-}" = "none" ]; then
+          # Drop any cross-target layout sidecars unpacked by `restore-keys`
+          # from an older cache entry so neither Save LLBC nor Upload LLBC
+          # artifact carries unused sidecars.
+          rm -f target/llbc/*.layouts.ullbc
+        fi
         log="$RUNNER_TEMP/llbc-extract.log"
         scripts/extract-llbc.py majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit | tee "$log"
         for crate in majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit; do
@@ -1301,6 +1317,13 @@ jobs:
       # against the same bench run on dynasm.
       if: runner.os == 'Linux' && matrix.backend == 'dynasm'
       run: rustup target add wasm32-unknown-unknown
+    - name: Check host layouts only (macOS/Windows)
+      # `pyre/check.py` runs `extract-llbc.py --check`, which compares each
+      # stamp's `layout_targets=` against this variable, so it has to match
+      # the `prepare-charon-llbc` step that extracted the artefacts.
+      if: runner.os != 'Linux'
+      shell: bash
+      run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
     - name: Build pyre backends
       # Split from the run below only so that the two are timed apart. One
       # invocation reports one duration for a build plus a measurement, and
