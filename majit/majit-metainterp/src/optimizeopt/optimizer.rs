@@ -2220,9 +2220,15 @@ impl Optimizer {
         resolved: &majit_ir::operand::Operand,
         ctx: &mut OptContext,
     ) -> majit_ir::operand::Operand {
+        let Some(idx) = ctx.optearlyforce_idx else {
+            // optimizer.py `if optimizer.optearlyforce:` is false:
+            // `info.force_box(box, optimizer)` uses Optimizer.emit_extra
+            // (`_emit_operation`), which does not re-enter earlier passes.
+            return self.force_box(resolved, ctx);
+        };
         let saved_pass_idx = ctx.current_pass_idx;
         let saved_direct = ctx.force_direct;
-        ctx.current_pass_idx = ctx.optearlyforce_idx;
+        ctx.current_pass_idx = idx;
         ctx.force_direct = false;
         let mut info = ctx.take_ptr_info(resolved).unwrap();
         let forced = super::info::force_box_impl(&mut info, resolved, ctx, self);
@@ -3198,9 +3204,10 @@ impl Optimizer {
         // emitted operations starting from earlyforce.next (= heap).
         // vstring.py `OptString.setup`: `self.optimizer.optstring = self`.
         ctx.optstring_idx = None;
+        ctx.optearlyforce_idx = None;
         for (idx, pass) in self.passes.iter().enumerate() {
             if pass.name() == "earlyforce" {
-                ctx.optearlyforce_idx = idx;
+                ctx.optearlyforce_idx = Some(idx);
             }
             if pass.name() == "string" {
                 ctx.optstring_idx = Some(idx);
@@ -4459,7 +4466,9 @@ impl Optimizer {
 
         // unroll.py:204-205: force_at_the_end_of_preamble for each jump arg
         let saved_pass_idx = ctx.current_pass_idx;
-        ctx.current_pass_idx = ctx.optearlyforce_idx;
+        if let Some(idx) = ctx.optearlyforce_idx {
+            ctx.current_pass_idx = idx;
+        }
         for arg in terminal_jump.args_slice().iter() {
             let _ = self.force_box_for_end_of_preamble(arg, &mut ctx);
         }

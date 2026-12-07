@@ -1943,10 +1943,11 @@ pub struct OptContext {
     /// self.next_optimization.
     pub current_pass_idx: usize,
     /// earlyforce.py:32: self.optimizer.optearlyforce = self
-    /// Index of the OptEarlyForce pass in the pass chain.
+    /// Index of the OptEarlyForce pass in the pass chain, or `None` when
+    /// that pass is not installed (`optimizer.py` `self.optearlyforce = None`).
     /// Used by force_at_the_end_of_preamble and force_box to route
     /// forced operations starting from earlyforce.next (= heap).
-    pub optearlyforce_idx: usize,
+    pub optearlyforce_idx: Option<usize>,
     /// vstring.py `OptString.setup`: `self.optimizer.optstring = self`.
     /// Index of the OptString pass; `None` when the chain has none.
     pub optstring_idx: Option<usize>,
@@ -2874,7 +2875,7 @@ impl OptContext {
             skip_flush_mode: false,
             building_bridge: false,
             current_pass_idx: 0,
-            optearlyforce_idx: 0,
+            optearlyforce_idx: None,
             optstring_idx: None,
 
             in_final_emission: false,
@@ -3176,7 +3177,7 @@ impl OptContext {
             skip_flush_mode: false,
             building_bridge: false,
             current_pass_idx: 0,
-            optearlyforce_idx: 0,
+            optearlyforce_idx: None,
             optstring_idx: None,
 
             in_final_emission: false,

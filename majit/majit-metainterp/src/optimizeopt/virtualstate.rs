@@ -3016,7 +3016,7 @@ mod tests {
     use crate::history::test_support::rooted_resop_operand;
     use crate::optimizeopt::info::{VirtualArrayInfo, VirtualStructInfo};
     use majit_ir::operand::Operand;
-    use majit_ir::{CompileArena, Descr, FieldDescr, GcRef, Type, Value};
+    use majit_ir::{CompileArena, Descr, FieldDescr, GcRef, SizeDescr, Type, Value};
     use std::sync::Arc;
 
     #[derive(Debug)]
@@ -3040,6 +3040,59 @@ mod tests {
 
     fn test_descr(idx: u32) -> DescrRef {
         Arc::new(TestDescr(idx))
+    }
+
+    #[derive(Debug)]
+    struct InputFieldDescr;
+
+    impl Descr for InputFieldDescr {
+        fn as_field_descr(&self) -> Option<&dyn FieldDescr> {
+            Some(self)
+        }
+    }
+
+    impl FieldDescr for InputFieldDescr {
+        fn offset(&self) -> usize {
+            16
+        }
+        fn field_size(&self) -> usize {
+            8
+        }
+        fn field_type(&self) -> Type {
+            Type::Int
+        }
+        fn field_name(&self) -> &str {
+            "payload"
+        }
+    }
+
+    #[derive(Debug)]
+    struct InputSizeDescr {
+        all_fields: Vec<Arc<dyn FieldDescr>>,
+    }
+
+    impl Descr for InputSizeDescr {
+        fn as_size_descr(&self) -> Option<&dyn SizeDescr> {
+            Some(self)
+        }
+    }
+
+    impl SizeDescr for InputSizeDescr {
+        fn size(&self) -> usize {
+            24
+        }
+        fn type_id(&self) -> u32 {
+            1
+        }
+        fn is_immutable(&self) -> bool {
+            false
+        }
+        fn all_fielddescrs(&self) -> &[Arc<dyn FieldDescr>] {
+            &self.all_fields
+        }
+        fn gc_fielddescrs(&self) -> &[Arc<dyn FieldDescr>] {
+            &[]
+        }
     }
 
     /// Bind a `NEW` producer at `virtual_ref` and attach `VirtualStruct` info
@@ -4088,7 +4141,7 @@ mod tests {
             crate::optimizeopt::earlyforce::OptEarlyForce::new(),
         ));
         optimizer.add_pass(Box::new(Seen(std::rc::Rc::clone(&after))));
-        ctx.optearlyforce_idx = 5;
+        ctx.optearlyforce_idx = Some(5);
         ctx.current_pass_idx = 6;
 
         state
@@ -4110,5 +4163,66 @@ mod tests {
             "passes before OptEarlyForce.next must not see the allocation"
         );
         assert!(ctx.new_operations.iter().any(|op| op.opcode == OpCode::New));
+    }
+
+    #[test]
+    fn test_make_inputargs_forces_directly_without_earlyforce() {
+        // virtualstate.py `make_inputargs`: `optimizer.optearlyforce` is
+        // None when that pass is not installed, so `info.force_box` uses
+        // the Optimizer (`emit_extra` → `_emit_operation`). The force-time
+        // NEW must not re-enter OptVirtualize.
+        let field: Arc<dyn FieldDescr> = Arc::new(InputFieldDescr);
+        let descr: DescrRef = Arc::new(InputSizeDescr {
+            all_fields: vec![field],
+        });
+        let virtual_ref = OpRef::ref_op(20);
+        let state = VirtualState::new(vec![VirtualStateInfo::NonNull]);
+        let mut ctx = OptContext::with_inputarg_types(32, &vec![Type::Ref; 1024]);
+        let alloc = majit_ir::Op::new(OpCode::New, &[]);
+        alloc.setdescr(descr.clone());
+        alloc.pos().set(virtual_ref);
+        let alloc_rc = majit_ir::OpRc::new(alloc);
+        let virtual_box = Operand::from_bound_op(&alloc_rc);
+        let mut info = PtrInfo::VirtualStruct(VirtualStructInfo::new(descr));
+        info.setfield(0, Operand::const_from_value_in(Value::Int(42), &ctx.arena));
+        ctx.set_ptr_info(&virtual_box, info);
+        let mut optimizer = crate::optimizeopt::optimizer::Optimizer::new();
+        optimizer.add_pass(Box::new(Seen(std::rc::Rc::new(std::cell::RefCell::new(
+            Vec::new(),
+        )))));
+        optimizer.add_pass(Box::new(
+            crate::optimizeopt::virtualize::OptVirtualize::new(),
+        ));
+        assert!(ctx.optearlyforce_idx.is_none());
+
+        state
+            .make_inputargs(
+                std::slice::from_ref(&virtual_box),
+                &mut optimizer,
+                &mut ctx,
+                true,
+            )
+            .expect("force_boxes=True should materialize the virtual");
+
+        let news: Vec<_> = ctx
+            .new_operations
+            .iter()
+            .filter(|op| op.opcode == OpCode::New)
+            .collect();
+        assert_eq!(
+            news.len(),
+            1,
+            "force-time NEW is emitted, not removed by OptVirtualize"
+        );
+        let setfield = ctx
+            .new_operations
+            .iter()
+            .find(|op| op.opcode == OpCode::SetfieldGc)
+            .expect("payload SETFIELD_GC");
+        let arg0 = setfield.arg(0).bound_op().expect("SETFIELD_GC arg0");
+        assert!(
+            majit_ir::OpRc::ptr_eq(&arg0, news[0]),
+            "SETFIELD_GC targets the emitted allocation"
+        );
     }
 }

@@ -414,8 +414,8 @@ pub(crate) fn fbw_store_journal_reset() {
     FBW_NAMESPACE_STORE_ROLLED_BACK.with(|c| c.set(false));
     FBW_SYS_EXC_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_TRACEBACK_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
-    FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(false));
-    FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(false));
+    FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(0));
+    FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(0));
     FBW_EXECUTED_RESIDUAL_VOID.with(|c| c.set(0));
     FBW_EXECUTED_RESIDUAL_MAYFORCE.with(|c| c.set(0));
     FBW_EXECUTED_RESIDUAL_PLAIN.with(|c| c.set(0));
@@ -459,8 +459,8 @@ pub struct ParkedWalkTls {
     foriter_inflight: Vec<super::InflightForiter>,
     bridge_iter_journal: Vec<super::BridgeIterJournalEntry>,
     executed_nonpure_residual: bool,
-    unjournaled_value_unavailable: bool,
-    unjournaled_symbolic: bool,
+    unjournaled_value_unavailable: usize,
+    unjournaled_symbolic: usize,
     executed_residual_void: u32,
     executed_residual_mayforce: u32,
     executed_residual_plain: u32,
@@ -536,8 +536,8 @@ pub fn park_walk_tls() {
             .with(|j| std::mem::take(&mut *j.borrow_mut())),
         executed_nonpure_residual: FBW_EXECUTED_NONPURE_RESIDUAL.with(|c| c.replace(false)),
         unjournaled_value_unavailable: super::FBW_UNJOURNALED_VALUE_UNAVAILABLE
-            .with(|c| c.replace(false)),
-        unjournaled_symbolic: super::FBW_UNJOURNALED_SYMBOLIC.with(|c| c.replace(false)),
+            .with(|c| c.replace(0)),
+        unjournaled_symbolic: super::FBW_UNJOURNALED_SYMBOLIC.with(|c| c.replace(0)),
         executed_residual_void: super::FBW_EXECUTED_RESIDUAL_VOID.with(|c| c.replace(0)),
         executed_residual_mayforce: super::FBW_EXECUTED_RESIDUAL_MAYFORCE.with(|c| c.replace(0)),
         executed_residual_plain: super::FBW_EXECUTED_RESIDUAL_PLAIN.with(|c| c.replace(0)),
@@ -3404,6 +3404,17 @@ mod foriter_delivery_tests {
         fbw_store_journal_reset();
     }
 
+    #[test]
+    fn a_declined_residual_after_a_mark_moves_the_mark_count() {
+        fbw_store_journal_reset();
+        fbw_mark_unjournaled_effect(ResidualDecline::Symbolic);
+        let mark = fbw_effect_journal_mark();
+        assert_eq!(fbw_declined_residual_count(), mark.declined);
+        fbw_mark_unjournaled_effect(ResidualDecline::ValueUnavailable);
+        assert!(fbw_declined_residual_count() > mark.declined);
+        fbw_store_journal_reset();
+    }
+
     /// `reached_loop_header` may publish the end frame only when every
     /// recorded residual actually ran (`pyjitpl.py`
     /// `execute_and_record_varargs` / `do_residual_call`). A `Symbolic`
@@ -3698,6 +3709,7 @@ pub(crate) struct FbwEffectJournalMark {
     promotes: usize,
     cells: usize,
     pub(crate) executed: usize,
+    pub(crate) declined: usize,
 }
 
 pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
@@ -3707,6 +3719,7 @@ pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
         promotes: fbw_append_promote_journal_len(),
         cells: FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()),
         executed: fbw_executed_effect_count(),
+        declined: fbw_declined_residual_count(),
     }
 }
 
@@ -4160,9 +4173,11 @@ pub(crate) fn fbw_mark_unjournaled_effect(cause: ResidualDecline) {
     }
     match cause {
         ResidualDecline::ValueUnavailable => {
-            FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(true));
+            FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(c.get() + 1));
         }
-        ResidualDecline::Symbolic => FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(true)),
+        ResidualDecline::Symbolic => {
+            FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(c.get() + 1));
+        }
         // Nothing to mark: an elidable call applies no effect, so there is no
         // pending write for a replay to be the only carrier of.  Setting the
         // flag here would be read as "this walk still owes an effect" and shut
@@ -4422,17 +4437,27 @@ pub(crate) fn loop_end_may_commit_walk_frame() -> bool {
 }
 
 pub(crate) fn fbw_unjournaled_kinds() -> (bool, bool) {
+    let (value_unavailable, symbolic) = fbw_unjournaled_counts();
+    (value_unavailable != 0, symbolic != 0)
+}
+
+pub(crate) fn fbw_unjournaled_counts() -> (usize, usize) {
     (
         FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.get()),
         FBW_UNJOURNALED_SYMBOLIC.with(|c| c.get()),
     )
 }
 
-/// Put the unjournaled flags back to a snapshot taken before a descent
+pub(crate) fn fbw_declined_residual_count() -> usize {
+    let (value_unavailable, symbolic) = fbw_unjournaled_counts();
+    value_unavailable + symbolic
+}
+
+/// Put the unjournaled counts back to a snapshot taken before a descent
 /// whose recorded-but-unexecuted residuals the cut has just dropped.
-pub(crate) fn fbw_restore_unjournaled_kinds(kinds: (bool, bool)) {
-    FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(kinds.0));
-    FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(kinds.1));
+pub(crate) fn fbw_restore_unjournaled_counts(counts: (usize, usize)) {
+    FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(counts.0));
+    FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(counts.1));
 }
 
 pub(crate) fn fbw_count_executed_residual(is_void: bool, is_may_force: bool) {

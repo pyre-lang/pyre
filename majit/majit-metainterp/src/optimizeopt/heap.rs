@@ -3595,17 +3595,35 @@ impl OptHeapState {
                 // See `emit_residual_call`: argument flush until flatten
                 // residuals carry `effectinfo_from_writeanalyze` descrs.
                 self.force_call_argument_lazy_sets(&escaped_owners, opt, ctx);
-                // Postpone the call — it will be emitted when GUARD_NOT_FORCED arrives.
-                self.postponed_op = Some(Self::postpone_held_op(op, op_rc));
+                if Self::call_can_invalidate(op) {
+                    self.seen_guard_not_invalidated = false;
+                }
                 if Self::call_has_random_effects(op) {
                     self.force_all_lazy_sets(opt, ctx);
                     self.clean_caches(ctx);
                 } else {
                     self.force_from_effectinfo(op, opt, ctx);
                 }
-                if Self::call_can_invalidate(op) {
-                    self.seen_guard_not_invalidated = false;
+                // heap.py `emit()`: `emit_postponed_op()` then
+                // `self.postponed_op = op`. Forcing a virtual string in
+                // the flush above emits STRSETITEM via `optstring.emit_extra`
+                // (`vstring.py` `VStringPlainInfo.initialize_forced_string`),
+                // which re-enters this pass. Those stores must land before
+                // the call so GUARD_NOT_FORCED stays at +1
+                // (`assembler.py` `_store_force_index`).
+                if let Some(postponed) = self.postponed_op.take() {
+                    if crate::majit_log_enabled() {
+                        eprintln!(
+                            "[opt-heap] emit postponed {:?} pos={:?} before {:?} pos={:?}",
+                            postponed.opcode,
+                            postponed.pos().get(),
+                            op.opcode,
+                            op.pos().get()
+                        );
+                    }
+                    self.emit_extra(opt, postponed, ctx);
                 }
+                self.postponed_op = Some(Self::postpone_held_op(op, op_rc));
                 OptimizationResult::Remove
             }
 
@@ -8705,6 +8723,91 @@ mod tests {
             "a field read cached before a random-effects CALL_MAY_FORCE must not be reused after it; got {:?}",
             result.iter().map(|op| op.opcode).collect::<Vec<_>>()
         );
+    }
+
+    /// heap.py `emit()` runs `emitting_operation` (force lazy sets) before
+    /// postponing CALL_MAY_FORCE. A virtual string stored into an escaped
+    /// object is forced at first see of the call; `vstring.py`
+    /// `VStringPlainInfo.initialize_forced_string` emits STRSETITEM via
+    /// `optstring.emit_extra`, which re-enters OptHeap. Those stores must
+    /// land before the call so GUARD_NOT_FORCED stays at +1
+    /// (`assembler.py` `_store_force_index`).
+    #[test]
+    fn test_call_may_force_virtual_string_stores_before_call_not_between_it_and_guard() {
+        use majit_ir::descr::{ArrayFlag, SimpleFieldDescr, SimpleSizeDescr};
+        let arena = CompileArena::new();
+        let field: Arc<SimpleFieldDescr> = Arc::new(
+            SimpleFieldDescr::new(0, 8, 8, Type::Ref, false).with_flag(ArrayFlag::Pointer),
+        );
+        let size: DescrRef = Arc::new(
+            SimpleSizeDescr::new(0x3000_0001, 16, 1)
+                .with_all_fielddescrs(vec![field.clone() as Arc<dyn FieldDescr>]),
+        );
+        field.set_parent_descr(&size);
+        let field: DescrRef = field.clone() as DescrRef;
+        let call_d = call_descr(84, crate::call_descr::default_effect_info());
+        let len = Operand::const_from_value_in(majit_ir::Value::Int(2), &arena);
+        let idx0 = Operand::const_from_value_in(majit_ir::Value::Int(0), &arena);
+        let idx1 = Operand::const_from_value_in(majit_ir::Value::Int(1), &arena);
+        let ch0 = Operand::const_from_value_in(majit_ir::Value::Int(108), &arena);
+        let ch1 = Operand::const_from_value_in(majit_ir::Value::Int(111), &arena);
+        let mut ops = vec![
+            Op::new(OpCode::Newstr, &[len]),
+            Op::new(
+                OpCode::Strsetitem,
+                &[rooted_resop_operand(Type::Ref, 0), idx0, ch0],
+            ),
+            Op::new(
+                OpCode::Strsetitem,
+                &[rooted_resop_operand(Type::Ref, 0), idx1, ch1],
+            ),
+            Op::with_descr(
+                OpCode::SetfieldGc,
+                &[
+                    rooted_inputarg_operand(Type::Ref, 100),
+                    rooted_resop_operand(Type::Ref, 0),
+                ],
+                field,
+            ),
+            Op::with_descr(
+                OpCode::CallMayForceN,
+                &[rooted_inputarg_operand(Type::Ref, 200)],
+                call_d,
+            ),
+            Op::new(OpCode::GuardNotForced, &[]),
+            Op::new(OpCode::Jump, &[]),
+        ];
+        let result = run_default_pipeline_typed(&mut ops, &[]);
+        let emitted: Vec<OpCode> = result.iter().map(|o| o.opcode).collect();
+        let call_at = result
+            .iter()
+            .position(|o| o.opcode == OpCode::CallMayForceN)
+            .expect("CALL_MAY_FORCE must survive");
+        let guard_at = result
+            .iter()
+            .position(|o| o.opcode == OpCode::GuardNotForced)
+            .expect("GUARD_NOT_FORCED must survive");
+        assert_eq!(
+            guard_at,
+            call_at + 1,
+            "CALL_MAY_FORCE must stay adjacent to GUARD_NOT_FORCED; got {emitted:?}"
+        );
+        let newstr_at = result
+            .iter()
+            .position(|o| o.opcode == OpCode::Newstr)
+            .expect("forced virtual string must emit NEWSTR");
+        assert!(
+            newstr_at < call_at,
+            "NEWSTR must be emitted before CALL_MAY_FORCE; got {emitted:?}"
+        );
+        for (i, op) in result.iter().enumerate() {
+            if op.opcode == OpCode::Strsetitem {
+                assert!(
+                    i < call_at,
+                    "STRSETITEM must be emitted before CALL_MAY_FORCE; got {emitted:?}"
+                );
+            }
+        }
     }
 
     #[test]

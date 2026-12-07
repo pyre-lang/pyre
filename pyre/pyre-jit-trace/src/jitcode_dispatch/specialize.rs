@@ -11238,13 +11238,13 @@ fn decline_frame_locals_setitem<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     exc_before: (Option<OpRef>, ConcreteValue),
-    unjournaled_kinds_before: (bool, bool),
+    unjournaled_counts_before: (usize, usize),
 ) -> Result<Option<()>, DispatchError> {
     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
     // The cut dropped residuals this descent recorded without executing
-    // (`fbw_mark_unjournaled_effect`). Restore the flags the enclosing
+    // (`fbw_mark_unjournaled_effect`). Restore the counts the enclosing
     // walk had, so `do_residual_call` of STORE_SUBSCR is not poisoned.
-    fbw_restore_unjournaled_kinds(unjournaled_kinds_before);
+    fbw_restore_unjournaled_counts(unjournaled_counts_before);
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
     let _ = pyre_interpreter::call::take_call_error();
     Ok(None)
@@ -11307,11 +11307,11 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
     };
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let unjournaled_kinds_before = fbw_unjournaled_kinds();
+    let unjournaled_counts_before = fbw_unjournaled_counts();
     let rewind = super::inline_call::SubWalkRewind::new(
         pre_fold_pos,
         fbw_executed_effect_count(),
-        unjournaled_kinds_before,
+        unjournaled_counts_before,
     );
     let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
     let pytype = <pyre_interpreter::pyframe::frame_locals_proxy::FrameLocalsProxy as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE;
@@ -11373,7 +11373,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
                     ctx,
                     pre_fold_pos,
                     exc_before,
-                    unjournaled_kinds_before,
+                    unjournaled_counts_before,
                 );
             }
             return Err(error);
@@ -11390,7 +11390,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
                 ctx,
                 pre_fold_pos,
                 exc_before,
-                unjournaled_kinds_before,
+                unjournaled_counts_before,
             );
         }
         _ => return Err(DispatchError::callee_inline_abort(op_pc, true)),

@@ -1623,17 +1623,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                     false,
                 );
                 let helper_sections_ok = match &frames {
-                    Ok(frames) => frames.iter().all(|f| {
-                        if !crate::state::jitcode_is_transparent_helper(f.jitcode_index as i32) {
-                            return true;
-                        }
-                        match f.resume_marker_jit_pc {
-                            Some(pc) => {
-                                !helper_resume_reaches_blocker(f.jitcode_index as usize, pc, None)
-                            }
-                            None => false,
-                        }
-                    }),
+                    Ok(frames) => helper_sections_have_unblocked_markers(frames),
                     Err(_) => false,
                 };
                 if let (Ok(frames), true) = (frames, helper_sections_ok) {
@@ -1655,7 +1645,10 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             let journal_moved = ctx
                 .fbw_mode
                 .transparent_helper_journal_at_entry
-                .is_some_and(|m| fbw_journaled_effect_delta_since(m) != 0);
+                .is_some_and(|m| {
+                    fbw_journaled_effect_delta_since(m) != 0
+                        || fbw_declined_residual_count() > m.declined
+                });
             if heap_moved || journal_moved {
                 if fbw_debug_abort_enabled() {
                     eprintln!("[looked-inside-guard] refuse op_pc={op_pc} converted={converted}");
@@ -4617,6 +4610,26 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
     call_jit_pc: usize,
     ret: HelperReturn,
 ) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
+    compute_inline_helper_call_entry_frame_with(ctx, call_jit_pc, ret, false)
+}
+
+/// Guard-time CALL-entry image: `ctx` is the helper walk, so the Python
+/// caller's banks are [`paused_python_live`], not `ctx.registers_*`.
+/// [`helper_subwalk_level`] still uses [`compute_inline_helper_call_entry_frame`].
+fn compute_collapsed_helper_call_entry_frame<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    call_jit_pc: usize,
+    ret: HelperReturn,
+) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
+    compute_inline_helper_call_entry_frame_with(ctx, call_jit_pc, ret, true)
+}
+
+fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    call_jit_pc: usize,
+    ret: HelperReturn,
+    from_paused_python: bool,
+) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
     // `w_code == 0` is a helper already on the framestack. It has no PyCode.
     // `rebuild_from_resumedata` does not look one up either: it indexes the
     // jitcode `MetaInterp.newframe` is already executing, which this frame's
@@ -4676,7 +4689,12 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
         }
         (held, helper_level, stored)
     };
-    if let Some(held) = held_helper_parent {
+    // Guard-time collapse must not publish that leftover: it is the
+    // dest-cleared after-CALL image (`get_list_of_active_boxes(in_a_call=True)`).
+    // Rebuild the CALL-entry from the paused Python banks below.
+    if let Some(held) = held_helper_parent
+        && !from_paused_python
+    {
         return Ok(held);
     }
     let caller_code = ctx.session.borrow().last_inline().map(|frame| frame.w_code);
@@ -4731,21 +4749,50 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
             .ok_or_else(|| unavail("Unavail::Helper/NoResumeMarker"))?;
     let after_pops = ret == HelperReturn::CallResult
         || super::specialize::helper_parent_call_already_popped(&pjc, call_jit_pc);
+    // Guard-time `ctx.registers_*` are the helper jitcode. The paused Python
+    // `MIFrame` (`bind_paused_caller_regs`) is the caller this CALL-entry
+    // image must snapshot (`pyjitpl.py` keeps that frame while the
+    // looked-inside body runs).
+    let paused = if from_paused_python {
+        paused_python_live(ctx)
+    } else {
+        None
+    };
+    // The CALL-entry image belongs to the paused Python caller. Without it
+    // the guard-time banks are the helper's own (`pyjitpl.py` reads each
+    // `MIFrame`'s registers), so decline instead of mixing frames.
+    if from_paused_python && paused.is_none() {
+        return Err(unavail("Unavail::Helper/NoPausedCaller"));
+    }
+    let paused_regs_r = paused.as_ref().map(|live| live.registers_r.clone());
+    let paused_regs_i = paused.as_ref().map(|live| live.registers_i.clone());
+    let paused_regs_f = paused.as_ref().map(|live| live.registers_f.clone());
+    let registers_r = paused_regs_r.as_ref().unwrap_or(ctx.registers_r);
+    let registers_i = paused_regs_i.as_ref().unwrap_or(ctx.registers_i);
+    let registers_f = paused_regs_f.as_ref().unwrap_or(ctx.registers_f);
+    let caller_state = paused.as_ref().map(|live| live.frame_state().clone());
     let boxes = if caller_code.is_some() {
         let result_register = super::residual_call::parent_call_result_color(&pjc, call_jit_pc);
         let skip_result = result_register.and_then(|(bank, color)| (bank == 'r').then_some(color));
-        let recovered_regs_r = recover_callee_none_ref_colors(
-            ctx,
-            &ctx.registers_r.to_vec(),
-            &pjc,
-            jitcode_index as i32,
-            resume_marker_jit_pc as i32,
-            skip_result,
-        );
+        // The paused Python `MIFrame` is read as bound at helper entry;
+        // `CalleeLocalsShadow` on this walk's frame state belongs to the
+        // helper side, so only the walked frame's own banks are filled.
+        let recovered_regs_r = if paused.is_some() {
+            registers_r.to_vec()
+        } else {
+            recover_callee_none_ref_colors(
+                ctx,
+                &ctx.registers_r.to_vec(),
+                &pjc,
+                jitcode_index as i32,
+                resume_marker_jit_pc as i32,
+                skip_result,
+            )
+        };
         collect_callee_active_boxes(
-            ctx.registers_i,
+            registers_i,
             recovered_regs_r.as_slice(),
-            ctx.registers_f,
+            registers_f,
             jitcode_index,
             call_jit_pc,
             resume_marker_jit_pc as i32,
@@ -4763,9 +4810,9 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
         collect_outer_active_boxes(
             caller_sym,
             ctx.trace_ctx,
-            ctx.registers_i,
-            ctx.registers_r,
-            ctx.registers_f,
+            registers_i,
+            registers_r,
+            registers_f,
             jitcode_index,
             resume_marker_jit_pc as i32,
             entry_word,
@@ -4789,10 +4836,10 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
         result_slot: CallResultSlot::Unknown,
     }
     .attach_live_caller(
-        ctx.registers_r,
-        ctx.registers_i,
-        ctx.registers_f,
-        &ctx.frame_state,
+        registers_r,
+        registers_i,
+        registers_f,
+        caller_state.as_ref().unwrap_or(&ctx.frame_state),
     )
     .with_caller_py_pc(jitcode_index, call_jit_pc))
 }
@@ -5052,14 +5099,140 @@ fn outermost_helper_journal_mark<Sym: WalkSym>(
         .or(ctx.fbw_mode.transparent_helper_journal_at_entry)
 }
 
+/// Heap-writing odometer of the outermost live helper, taken at the CALL
+/// that entered the chain (`range(...)` / `space.index`). Nested helpers
+/// (`compute_range_length`) stamp a later count, after a helper-reached
+/// residual; using that later count would CALL-collapse and re-run the
+/// residual (`blackhole.py` `convert_and_run_from_pyjitpl`).
+fn outermost_helper_heap_writing_at_entry<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Option<usize> {
+    let session = ctx.session.borrow();
+    if let Some(n) = session
+        .framestack
+        .iter()
+        .rev()
+        .take_while(|frame| frame.is_helper_level())
+        .last()
+        .map(|frame| frame.entry_heap_writing_effects)
+    {
+        return Some(n);
+    }
+    drop(session);
+    super::inline_call::outermost_paused_driver_helper_heap_writing_at_entry(ctx)
+        .or(ctx.fbw_mode.transparent_helper_heap_writing_at_entry)
+}
+
 /// `store_attr_direct` bumps the executed odometer without a list/cell
 /// journal entry. CALL-entry collapse re-applies that store
 /// (`capture_converted_driver_helper_guard`; `functional.py` `__index__`).
+/// A declined residual (`fbw_mark_unjournaled_effect`) recorded since `mark`
+/// counts as well: it stays on the trace and compiled code runs it before
+/// the guard.
 fn helper_unjournaled_effect_since(mark: FbwEffectJournalMark) -> bool {
     let now = fbw_effect_journal_mark();
     let journaled = fbw_journaled_effect_delta_since(mark);
     let executed = now.executed.saturating_sub(mark.executed);
-    now.stores > mark.stores || executed > journaled
+    now.stores > mark.stores
+        || executed > journaled
+        || fbw_declined_residual_count() > mark.declined
+}
+
+/// True when a heap-writing residual, a journaled live-heap effect, or an
+/// unjournaled store has run since the CALL that entered the outermost
+/// helper (published on `session.framestack`, or driver-held) to this
+/// guard, or when the walk holds a recorded residual it declined to
+/// execute (`fbw_mark_unjournaled_effect`). CALL-entry collapse would
+/// re-execute that CALL (`pyjitpl.py` `MetaInterp.capture_resumedata`;
+/// `blackhole.py` `convert_and_run_from_pyjitpl`), and compiled code runs
+/// every recorded residual before the guard fails.
+/// `helper_unjournaled_effect_since` counts declined residuals since the
+/// helper entry. A missing mark cannot prove the interval effect-free, so
+/// the caller refuses the guard.
+fn helper_guard_effect_since_call<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> bool {
+    let Some(mark) = outermost_helper_journal_mark(ctx) else {
+        return true;
+    };
+    let Some(heap_at_entry) = outermost_helper_heap_writing_at_entry(ctx) else {
+        return true;
+    };
+    fbw_heap_writing_effect_count() != heap_at_entry
+        || fbw_journaled_effect_delta_since(mark) != 0
+        || helper_unjournaled_effect_since(mark)
+}
+
+/// Innermost paused Python frame at the CALL entry of the helper this
+/// guard was recorded in. `pyjitpl.py` `get_list_of_active_boxes(in_a_call=True)`
+/// dest-cleared leftovers are valid only when a deeper section exists
+/// (`blackhole.py` `_setup_return_value_r`). A missing helper section
+/// therefore resumes at the CALL entry so the blackhole re-executes the CALL.
+fn collapse_helper_guard_to_call_entry_frames<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+) -> Result<Vec<InlineParentFrame>, DispatchError> {
+    let refused = DispatchError::OrthodoxSubWalkTraceUnsupported {
+        pc: op_pc,
+        symbolic: 0,
+    };
+    let (stored_entry, mut frames, call_jit_pc) =
+        {
+            let session = ctx.session.borrow();
+            let helper_levels = session
+                .framestack
+                .iter()
+                .rev()
+                .take_while(|frame| frame.is_helper_level())
+                .count();
+            let outer_index = session.framestack.len() - helper_levels;
+            let stored_entry = session.framestack.get(outer_index).and_then(|outer| {
+                match &outer.helper_call_entry {
+                    HelperCallEntry::Frame(entry) => Some(entry.clone()),
+                    HelperCallEntry::CallerBoundary | HelperCallEntry::Unavailable => None,
+                }
+            });
+            let helper_parent_call_pc = session.framestack.get(outer_index).and_then(|outer| {
+                outer
+                    .parents
+                    .iter()
+                    .rev()
+                    .find_map(|parent| parent.call_jitcode_pc)
+            });
+            let frames = framestack_resume_parent_frames(&session.framestack[..outer_index]);
+            let call_jit_pc = stored_entry
+                .as_ref()
+                .and_then(|entry| entry.call_jitcode_pc)
+                .or(helper_parent_call_pc)
+                .or(match ctx.entry_py_pc {
+                    EntryPyPc::Jit(pc) => Some(pc),
+                    EntryPyPc::Py(_) => None,
+                });
+            (stored_entry, frames, call_jit_pc)
+        };
+    if let Some(entry) = stored_entry.filter(|entry| !innermost_python_in_a_call_leftover(entry)) {
+        frames.push(entry);
+        return Ok(frames);
+    }
+    let Some(call_jit_pc) = call_jit_pc else {
+        if fbw_debug_abort_enabled() {
+            eprintln!("[looked-inside-guard] collapse-no-call-pc op_pc={op_pc}");
+        }
+        return Err(refused);
+    };
+    let entry = match compute_collapsed_helper_call_entry_frame(
+        ctx,
+        call_jit_pc,
+        ctx.fbw_mode.helper_return,
+    ) {
+        Ok(entry) => entry,
+        Err(_) => {
+            if fbw_debug_abort_enabled() {
+                eprintln!("[looked-inside-guard] collapse-unavail op_pc={op_pc}");
+            }
+            return Err(refused);
+        }
+    };
+    frames.push(entry);
+    Ok(frames)
 }
 
 fn capture_converted_driver_helper_guard<Sym: WalkSym>(
@@ -5085,7 +5258,9 @@ fn capture_converted_driver_helper_guard<Sym: WalkSym>(
     // (`store_attr_direct`, `self.n += 1`) would apply twice. Bound's
     // `__index__` is a pure load; its executed-effect delta is the cell/gc
     // journal of W_Range setfields (`fbw_gc_store_journal_push`) and must
-    // keep the CALL-entry snapshot (stable failargs).
+    // keep the CALL-entry snapshot (stable failargs). A declined residual
+    // (`fbw_mark_unjournaled_effect`) stays recorded and also runs before
+    // the guard.
     let Some(mark) = outermost_helper_journal_mark(ctx) else {
         return false;
     };
@@ -5237,6 +5412,26 @@ fn parent_frame_at_call_return<Sym: WalkSym>(
     Ok(with_call_result_slot(frame))
 }
 
+/// Innermost Python leftover after a CALL (`get_list_of_active_boxes`
+/// `in_a_call=True`): dest is CONST_NULL and nothing deeper will
+/// `_setup_return_value_r` into it.
+fn innermost_python_in_a_call_leftover(frame: &InlineParentFrame) -> bool {
+    if !python_resume_frame(frame) {
+        return false;
+    }
+    if !matches!(frame.resume_coord, ParentResumeCoord::CallFallthrough(_)) {
+        return false;
+    }
+    match frame.result_slot {
+        CallResultSlot::At(idx) => frame
+            .boxes
+            .get(idx)
+            .copied()
+            .is_some_and(opref_is_null_const_ptr),
+        CallResultSlot::Unknown | CallResultSlot::Dead => false,
+    }
+}
+
 /// Resume frames for a looked-inside helper that is on this walk.
 ///
 /// `capture_resumedata` numbers every `MIFrame` on `metainterp.framestack`.
@@ -5346,6 +5541,24 @@ fn looked_inside_helper_resume_frames<Sym: WalkSym>(
     drop_duplicate_helper_images(&mut frames, &live_helpers);
     frames.extend(live_helpers);
     Ok(frames)
+}
+
+/// Every helper section has a `resume_marker_jit_pc` that
+/// [`helper_resume_reaches_blocker`] cannot reach. Python frames pass.
+/// `resume.py` `blackhole_from_resumedata` rebuilds every encoded section
+/// and runs it from its saved pc without such a scan. The scan stands in
+/// for pyre lowering gaps the blackhole cannot execute (a symbolic fnaddr,
+/// an `abort/` region); closing those gaps retires it.
+fn helper_sections_have_unblocked_markers(frames: &[InlineParentFrame]) -> bool {
+    frames.iter().all(|f| {
+        if !crate::state::jitcode_is_transparent_helper(f.jitcode_index as i32) {
+            return true;
+        }
+        match f.resume_marker_jit_pc {
+            Some(pc) => !helper_resume_reaches_blocker(f.jitcode_index as usize, pc, None),
+            None => false,
+        }
+    })
 }
 
 /// Assemble the numbered helper frames at `op_pc` and whether they are
@@ -5627,6 +5840,8 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
         // `capture_resumedata` still numbers the live helper
         // (`pyjitpl.py`). A carrier walk that numbers a blocked
         // innermost remaining body is `bhimpl_cast_ptr_to_int`.
+        // A declined residual (`fbw_mark_unjournaled_effect`) is recorded
+        // and runs in compiled code before the guard as well.
         let (sections_have_markers, _, trailing_blocker) =
             numbered_helper_sections_blocker_free(ctx, &parent_frames);
         if python_chain_complete
@@ -6158,11 +6373,46 @@ fn drop_duplicate_helper_images(parents: &mut Vec<InlineParentFrame>, live: &[In
 fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
-    parent_frames: Vec<InlineParentFrame>,
+    mut parent_frames: Vec<InlineParentFrame>,
     guard_stamp: GuardStampTarget,
 ) -> Result<(), DispatchError> {
     if parent_frames.is_empty() || !ctx.trace_ctx.vable_snapshot_buildable() {
         return Err(DispatchError::callee_inline_unsupported(op_pc));
+    }
+    // `pyjitpl.py` `get_list_of_active_boxes(in_a_call=True)` dest-cleared
+    // leftovers are valid only when a deeper section exists
+    // (`blackhole.py` `_setup_return_value_r`). An innermost leftover
+    // publishes NULL as the CALL dest. Collapse to the CALL entry so
+    // the blackhole re-executes the CALL; refuse when that image cannot
+    // be built without replaying a helper-reached effect.
+    if parent_frames
+        .last()
+        .is_some_and(innermost_python_in_a_call_leftover)
+    {
+        let refused = DispatchError::OrthodoxSubWalkTraceUnsupported {
+            pc: op_pc,
+            symbolic: 0,
+        };
+        if ctx.fbw_mode.transparent_helper_subwalk && !helper_guard_effect_since_call(ctx) {
+            if fbw_debug_abort_enabled() {
+                eprintln!("[looked-inside-guard] collapse op_pc={op_pc}");
+            }
+            parent_frames = collapse_helper_guard_to_call_entry_frames(ctx, op_pc)?;
+            if parent_frames
+                .last()
+                .is_some_and(innermost_python_in_a_call_leftover)
+            {
+                if fbw_debug_abort_enabled() {
+                    eprintln!("[looked-inside-guard] collapse-leftover op_pc={op_pc}");
+                }
+                return Err(refused);
+            }
+        } else {
+            if fbw_debug_abort_enabled() {
+                eprintln!("[looked-inside-guard] refuse op_pc={op_pc}");
+            }
+            return Err(refused);
+        }
     }
     // A helper-only chain would publish the helper as the jitdriver
     // virtualizable (`consume_vable_info`). Keep that on a Python portal.
@@ -6360,6 +6610,43 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
     guard_stamp: GuardStampTarget,
 ) -> Result<(), DispatchError> {
     if ctx.fbw_mode.transparent_helper_subwalk {
+        // `pyjitpl.py` `MetaInterp.capture_resumedata` / `opencoder.py`
+        // `Trace.capture_resumedata` number every `MIFrame`, including the
+        // innermost executing helper. A CallResult helper whose
+        // innermost Python parent is a dest-cleared after-CALL leftover
+        // (`innermost_python_in_a_call_leftover`) is numbered with its
+        // unpublished ancestors (`looked_inside_helper_resume_frames`,
+        // `call_entry_parent=false`): `blackhole.py` `_setup_return_value_r`
+        // fills that dest from the helper section.
+        // A CALL-entry parent (`Backxlat`) keeps the CALL-entry image because
+        // the parent walk owns the conversion, e.g.
+        // `binary_slice_values_inner` → `w_str_from_storage_and_length`,
+        // `W_ListObject.descr_pop` around `w_list_pop_end_inner`.
+        // A `Converted` / `CalleePrologue` return, a converted driver ancestor or a
+        // `call_entry_helper_chain` walk is not the CALL's result
+        // (`unpublished_helper_resumes_at_call_entry`), as in the NoHelper arm.
+        // A missing marker or a remaining body that
+        // `helper_resume_reaches_blocker` can reach keeps `parent_frames`
+        // unchanged; the leftover then collapses/refuses in
+        // `walker_capture_transparent_helper_snapshot`.
+        let leftover = parent_frames
+            .last()
+            .is_some_and(innermost_python_in_a_call_leftover);
+        let parent_frames = if !unpublished_helper_resumes_at_call_entry(ctx) && leftover {
+            match looked_inside_helper_resume_frames(
+                ctx,
+                callee_op_pc,
+                after_residual_call,
+                &scope,
+                parent_frames.clone(),
+                false,
+            ) {
+                Ok(frames) if helper_sections_have_unblocked_markers(&frames) => frames,
+                _ => parent_frames,
+            }
+        } else {
+            parent_frames
+        };
         return walker_capture_transparent_helper_snapshot(
             ctx,
             callee_op_pc,

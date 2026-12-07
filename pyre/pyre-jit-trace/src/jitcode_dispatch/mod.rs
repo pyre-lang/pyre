@@ -10791,10 +10791,11 @@ thread_local! {
     static FBW_BRIDGE_ITER_JOURNAL: std::cell::RefCell<Vec<BridgeIterJournalEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
-    static FBW_UNJOURNALED_VALUE_UNAVAILABLE: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    static FBW_UNJOURNALED_SYMBOLIC: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// Count of residuals declined with `ResidualDecline::ValueUnavailable`.
+    static FBW_UNJOURNALED_VALUE_UNAVAILABLE: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Count of residuals declined with `ResidualDecline::Symbolic`.
+    static FBW_UNJOURNALED_SYMBOLIC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
     static FBW_EXECUTED_RESIDUAL_VOID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FBW_EXECUTED_RESIDUAL_MAYFORCE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -10805,7 +10806,7 @@ thread_local! {
     /// tagged residual executed by [`try_execute_residual_call_via_executor_inner`],
     /// or a residual whose concrete run entered a user Python frame (a value-
     /// returning dunder that may mutate).  A declined residual recorded only
-    /// symbolically sets an unjournaled flag ([`FBW_UNJOURNALED_VALUE_UNAVAILABLE`]
+    /// symbolically increments an unjournaled count ([`FBW_UNJOURNALED_VALUE_UNAVAILABLE`]
     /// / [`FBW_UNJOURNALED_SYMBOLIC`]) but does NOT move this
     /// counter: no effect executed.  The inline abort-forward-flush gate
     /// (`try_walker_inline_user_call` / gh#467) snapshots both signals at the

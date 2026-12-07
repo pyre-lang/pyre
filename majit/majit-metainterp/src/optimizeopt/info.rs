@@ -2726,7 +2726,7 @@ mod tests {
                 ctx.optstring_idx = Some(idx);
             }
             if *name == "earlyforce" {
-                ctx.optearlyforce_idx = idx;
+                ctx.optearlyforce_idx = Some(idx);
             }
         }
         assert!(ctx.optstring_idx.is_some());
