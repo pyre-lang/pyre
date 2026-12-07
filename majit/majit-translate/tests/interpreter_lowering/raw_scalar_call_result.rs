@@ -64,7 +64,7 @@
 //! address is not lowered: the free would run before the caller
 //! dereferences it.
 
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named};
 use majit_charon_reader::{FunDecl, Llbc};

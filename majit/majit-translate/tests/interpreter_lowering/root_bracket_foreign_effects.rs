@@ -8,7 +8,7 @@
 //! `pyre-object`'s own answers; `core` and the other crates outside the
 //! translation input cannot name the API at all.
 
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, with_llbc_link_state};
 use majit_charon_reader::Llbc;

@@ -5,7 +5,7 @@
 //! flow graphs under the same `[module::RBigInt, method]` keys emitted at
 //! call sites.
 
-mod common;
+use crate::common;
 
 use common::{
     INTERPRETER_LLBC, MODULE_LLBC,

@@ -8,7 +8,7 @@
 //! scalar. An unspecialized `GcType::SIZE` is still a `Clause`, so it stays
 //! the `__trait_const` ref sentinel. That template is `dont_look_inside`.
 
-mod common;
+use crate::common;
 
 use common::{
     INTERPRETER_LLBC, OBJECT_LLBC,

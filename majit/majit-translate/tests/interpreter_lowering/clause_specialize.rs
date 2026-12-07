@@ -4,7 +4,7 @@
 //! The `ObjectKey` instantiation must reach `ObjectKey::eq`. The two
 //! graphs do not share a key.
 
-mod common;
+use crate::common;
 
 use common::{MODULE_LLBC, OBJECT_LLBC, load_llbc};
 use common::{

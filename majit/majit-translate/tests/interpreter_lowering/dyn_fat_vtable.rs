@@ -1,7 +1,7 @@
 //! `w_dict_lookup`'s `DictStrategy::getitem` reads `method_getitem` from
 //! the vtable word of `DictStrategyRef.imp`, not from the data pointer.
 
-mod common;
+use crate::common;
 
 use std::collections::HashSet;
 

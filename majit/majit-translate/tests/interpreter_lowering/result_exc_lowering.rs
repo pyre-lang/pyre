@@ -1,7 +1,7 @@
 //! Result-of-PyError → exception-link lowering: production-LLBC
 //! regression tests for `front::result_exc`.
 
-mod common;
+use crate::common;
 
 use common::{
     INTERPRETER_LLBC, MODULE_LLBC, load_llbc, lower_named_with_static_addrs, with_shared_lowering,
