@@ -2291,7 +2291,7 @@ impl<'a> Lowering<'a> {
         let old = self.read_mem_slot(mir_bb, &MemSlot::Place(clone_place(&place)))?;
         let bb_id = self.emit_bb(mir_bb);
         let none = if self.tyref_is_niche_option_ptr(&option_ty) {
-            self.push_niche_null_ptr(mir_bb, &option_ty)
+            self.push_niche_null_ptr(mir_bb, &option_ty, place_root_local(&place))
         } else {
             self.graph.push_niche_null(bb_id, None)
         };

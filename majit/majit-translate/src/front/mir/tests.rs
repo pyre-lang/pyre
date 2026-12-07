@@ -75580,7 +75580,7 @@ fn remaining_ptr_option_some(option_id: u64, operand: serde_json::Value) -> serd
 fn remaining_ptr_llbc(funs: Vec<serde_json::Value>, extra_types: Vec<serde_json::Value>) -> Llbc {
     let mut types = vec![remaining_ptr_payload_decl(), remaining_ptr_owner_decl()];
     types.extend(extra_types);
-    llbc_with_types_traits(
+    llbc_with_types_and_traits(
         "fixture",
         types,
         funs,

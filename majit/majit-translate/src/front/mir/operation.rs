@@ -9449,7 +9449,7 @@ impl<'a> Lowering<'a> {
         {
             return None;
         }
-        Some(self.push_niche_null_ptr(mir_bb, dest_ty))
+        Some(self.push_niche_null_ptr(mir_bb, dest_ty, None))
     }
 
     /// Int-kind source to CCHARP / VOIDP / VOIDPP (`rffi.py`,
@@ -13858,7 +13858,7 @@ impl<'a> Lowering<'a> {
                 let addr = self.item_addr_var(mir_bb, i as usize)?;
                 let value_ty = self.with_item_class_root(self.value_type_of(&place_ty), &place_ty);
                 let helper_ty = Self::pair_helper_item_ty(kind);
-                let null = self.push_niche_null_ptr(mir_bb, &place_ty);
+                let null = self.push_niche_null_ptr(mir_bb, &place_ty, Some(i as usize));
                 let null = self.retype_word(mir_bb, null, &value_ty, &helper_ty);
                 let item = self.emit_path_call(
                     mir_bb,

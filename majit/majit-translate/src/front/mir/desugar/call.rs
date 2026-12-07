@@ -7637,7 +7637,7 @@ impl<'a> Lowering<'a> {
                         || dest_local.is_some_and(|local| {
                             matches!(
                                 self.local_var.get(local).and_then(|slot| slot.as_ref()),
-                                Some(LocalValue::Pair(_, _, _))
+                                Some(LocalValue::Pair(_, _, _, _))
                             ) && self.body.locals.locals.get(local).is_some_and(|loc| {
                                 slice_ty_item_is_object_pointer(&loc.ty, self.llbc)
                             })

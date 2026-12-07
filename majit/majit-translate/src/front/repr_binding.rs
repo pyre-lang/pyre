@@ -835,6 +835,7 @@ mod tests {
             ])),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            generic_rust_args: Vec::new(),
         };
         apply_binding_key_to_call_target(&mut target, &key);
         let CallTarget::FunctionPath {

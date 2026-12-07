@@ -5466,8 +5466,6 @@ impl<'l> CrateLowering<'l> {
                 body,
                 fn_id: fd.def_id,
                 bindings: req.bindings,
-                types: req.types,
-                const_generics: req.const_generics,
             }),
             header,
             dont_look_inside: crate::front::llbc_hints::fun_decl_has_harvested_hint(

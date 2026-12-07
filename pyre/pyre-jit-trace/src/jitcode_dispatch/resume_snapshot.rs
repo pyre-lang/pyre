@@ -5268,7 +5268,7 @@ fn collapse_helper_guard_to_call_entry_frames<Sym: WalkSym>(
             (stored_entry, frames, call_jit_pc)
         };
     if let Some(entry) = stored_entry.filter(|entry| !innermost_python_in_a_call_leftover(entry)) {
-        frames.push(entry);
+        frames.push(*entry);
         return Ok(frames);
     }
     let Some(call_jit_pc) = call_jit_pc else {

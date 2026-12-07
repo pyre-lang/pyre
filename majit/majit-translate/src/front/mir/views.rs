@@ -4339,7 +4339,7 @@ impl<'a> Lowering<'a> {
                 );
                 let ptr = self.ensure_window_ccharp(mir_bb, ptr);
                 let owner = args.first().and_then(|v| self.owner_for_window_source(v));
-                self.bind_pair_local(mir_bb, dest_local, ptr, len, owner);
+                self.bind_pair_local(mir_bb, dest_local, ptr, len, owner, None);
             } else {
                 let (ptr, len) = self.lower_window_dest_call(
                     mir_bb,
