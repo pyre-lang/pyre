@@ -3631,6 +3631,7 @@ fn switch_resume_arm_targets(code: &[u8], op: &DecodedOp) -> Option<Vec<usize>> 
 /// the fallthrough (`KeyError`). `None` when a reached instruction cannot
 /// be decoded or a `switch` descr cannot be resolved, so the caller reads
 /// the whole body.
+
 pub fn reachable_starts_from(code: &[u8], pc: usize) -> Option<Vec<usize>> {
     reachable_starts_from_catch(code, pc, |_, _| true, |_| None)
 }
@@ -5765,6 +5766,23 @@ mod tests {
     }
 
     #[test]
+    fn match_signature_index_is_the_regular_binder_helper() {
+        let idx = compute_pathed_jitcode_index("argument::Arguments::match_signature")
+            .expect("generated `match_signature` jitcode must be in the build-time table");
+        let path = jitcode_index().paths[idx]
+            .as_ref()
+            .expect("match_signature is a Regular graph-backed JitCode");
+        assert_eq!(path.canonical_key(), "argument::Arguments::match_signature");
+        assert_eq!(path.specialization, GraphSpecialization::Regular);
+        let jc = get_jitcode_by_index(idx).expect("match_signature body");
+        let classes = jc.calldescr().arg_classes.as_str();
+        assert_eq!(
+            classes, "rrrirri",
+            "MATCH_SIGNATURE_DESCENT zip-splits mixed args by this ABI"
+        );
+    }
+
+    #[test]
     fn pathed_index_keeps_a_regular_access_direct_suffix_name_apart_from_the_access_direct_copy() {
         let regular_suffix = CallPath::from_segments(["owner", "f__AccessDirect_None"]);
         let mut access_direct = CallPath::from_segments(["owner", "f"]);
@@ -6104,6 +6122,71 @@ mod tests {
         );
     }
 
+    fn dict_strategy_method_offset(method: &str) -> usize {
+        let want = format!("method_{method}");
+        for i in 0..descr_count() {
+            let BhDescr::Field {
+                name,
+                owner,
+                offset: off,
+                ..
+            } = load_descr_uncached(i)
+            else {
+                continue;
+            };
+            if name == want
+                && owner.contains("DictStrategy")
+                && (owner == "{vtable}" || owner.ends_with("::{vtable}"))
+            {
+                return off;
+            }
+        }
+        panic!("method_{method} FieldDescr on DictStrategy {{vtable}}");
+    }
+
+    #[test]
+    fn ict_map_keys_rustc_vtable_slot_for_every_dict_strategy_getitem() {
+        let offset = dict_strategy_method_offset("getitem");
+        let mut missing = Vec::new();
+        for entry in pyre_interpreter::dyn_impl_vtables() {
+            if entry.trait_leaf != "DictStrategy" {
+                continue;
+            }
+            let slot = unsafe { *((entry.vtable as *const u8).add(offset) as *const usize) };
+            let ict = indirectcalltarget_index_for_address(slot);
+            let bc = crate::state::bytecode_for_address(slot);
+            if slot == 0 || ict.is_none() || bc.is_none() {
+                missing.push(entry.impl_key);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "DictStrategy::getitem rustc vtable slots must resolve through bytecode_for_address: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn bytecode_for_address_skips_class_dict_inherent_getitem_wtf8_symbolic_fnaddr() {
+        // Inherent `ClassDictStrategySlot::getitem_wtf8` has no rustc vtable slot, so
+        // `Assembler.indirectcalltargets` never names it.
+        // `pyjitpl.py bytecode_for_address` is `indirectcall_dict.get`;
+        // the Const funcbox stays a residual (`do_residual_call`).
+        let path = "objspace::std::classdict::ClassDictStrategySlot::getitem_wtf8";
+        let index = compute_pathed_jitcode_index(path)
+            .expect("ClassDictStrategySlot::getitem_wtf8 must have a compiled jitcode");
+        let jitcode = get_jitcode_by_index(index).expect("index resolves");
+        let addr = crate::runtime_fnaddr_patch::runtime_fnaddr(jitcode.fnaddr) as usize;
+        assert_ne!(addr, 0);
+        assert!(
+            indirectcalltarget_index_for_address(addr).is_none(),
+            "ClassDictStrategySlot::getitem_wtf8 must stay off the ICT map"
+        );
+        assert!(
+            crate::state::bytecode_for_address(addr).is_none(),
+            "bytecode_for_address must miss a non-ICT ClassDictStrategySlot::getitem_wtf8 hash"
+        );
+    }
+
     #[test]
     fn portal_jitcode_resolves_to_unique_jitdriver_entry() {
         // Verify the portal accessor returns the build-time JitCode for the
@@ -6381,6 +6464,108 @@ mod tests {
         assert_eq!(
             blackhole_resume_reachable_starts(&code, 11, true, None),
             Some(vec![11, 14, 18, 22]),
+        );
+    }
+
+    #[test]
+    fn bytecode_for_address_skips_getitem_slot_symbolic_fnaddr() {
+        // `getitem_slot` is a direct residual (`baseobjspace.py` slot body),
+        // not an `Assembler.indirectcalltargets` graph. A translator
+        // symbolic hash must not `perform_call` it; `do_residual_call`
+        // runs the linked address (`pyjitpl.py bytecode_for_address` miss).
+        let jc = named_jitcode("getitem_slot").expect("getitem_slot jitcode");
+        let addr = crate::runtime_fnaddr_patch::runtime_fnaddr(jc.fnaddr) as usize;
+        assert_ne!(addr, 0);
+        assert!(
+            indirectcalltarget_index_for_address(addr).is_none(),
+            "getitem_slot must stay off the ICT map"
+        );
+        assert!(
+            crate::state::bytecode_for_address(addr).is_none(),
+            "bytecode_for_address must miss a non-ICT getitem_slot hash"
+        );
+    }
+
+    #[test]
+    fn reachable_starts_returns_none_on_unresolved_switch() {
+        let byte = |key: &str| {
+            *insns_opname_to_byte()
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} must be in insns table"))
+        };
+        // 0: switch/id  then void_return. No descr resolver, so the
+        // code-only scan still reads the whole body.
+        let code = [byte("switch/id"), 0, 0, 0, byte("void_return/")];
+        assert_eq!(reachable_starts_from(&code, 0), None);
+        assert_eq!(
+            blackhole_resume_reachable_starts(&code, 0, false, None),
+            None
+        );
+    }
+
+    #[test]
+    fn blackhole_resume_from_getitem_slot_lookup_follows_switch_arms() {
+        // After `w_dict_lookup_checked` the remaining body is a `switch/id`
+        // on the lookup tag (`bhimpl_switch`). The dict-hit arm returns; the
+        // miss arm raises. Neither is a later type-dispatch residual, so the
+        // remaining-body scan must not inherit the whole-body
+        // `blackhole_may_reject_unresolved_call`.
+        install_global_build_descr_pool();
+        let index = compute_named_jitcode_index("getitem_slot").expect("getitem_slot index");
+        let jc = get_runtime_jitcode_by_index(index).expect("runtime getitem_slot");
+        let mut pc = 0;
+        let mut switch_pc = None;
+        let mut descr_index = None;
+        while let Some(op) = decode_op_at(&jc.code, pc) {
+            if op.opname == "switch" {
+                switch_pc = Some(op.pc);
+                descr_index = decoded_op_descr_index(&jc.code, &op).map(usize::from);
+                break;
+            }
+            if op.next_pc <= pc {
+                break;
+            }
+            pc = op.next_pc;
+        }
+        let switch_pc = switch_pc.expect("getitem_slot has a switch/id");
+        let descr_index = descr_index.expect("switch/id d-operand");
+        let arms =
+            switch_arm_targets(&jc, descr_index).expect("getitem_slot switch descr resolves");
+        assert!(!arms.is_empty(), "switch descr must list at least one arm");
+        let resume_pc = {
+            // The live immediately in front of the switch is where FBW
+            // resumes after `w_dict_lookup_checked` returns.
+            let mut prev = 0;
+            let mut cur = 0;
+            while cur < switch_pc {
+                let op = decode_op_at(&jc.code, cur).expect("decode to switch");
+                prev = cur;
+                cur = op.next_pc;
+            }
+            prev
+        };
+        let starts = blackhole_resume_reachable_starts(
+            jc.code.as_slice(),
+            resume_pc,
+            false,
+            Some(jc.as_ref()),
+        )
+        .unwrap_or_else(|| panic!("switch arms of getitem_slot@{resume_pc}"));
+        assert!(starts.contains(&resume_pc), "resume: {starts:?}");
+        assert!(starts.contains(&switch_pc), "switch: {starts:?}");
+        for arm in &arms {
+            assert!(
+                starts.contains(arm),
+                "arm {arm} missing from remaining starts {starts:?}"
+            );
+        }
+        assert!(
+            !starts.contains(&0),
+            "list arm must stay unreachable from the dict switch: {starts:?}"
+        );
+        assert!(
+            !jc.blackhole_may_reject_unresolved_call_at(&starts),
+            "dict-arm remaining body must not reject unresolved calls"
         );
     }
 

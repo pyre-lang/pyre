@@ -261,6 +261,94 @@ unsafe fn kwargs_setitem_correct_indirection(
     crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
 }
 
+/// `kwargsdict.py` `EmptyKwargsDictStrategy` / `KwargsDictStrategy`
+/// identity as a `getfield` of `dstrategy.kind` (`strategy_is`).
+///
+/// # Safety
+/// `w_dict` is a live `W_DictObject`.
+#[inline]
+pub unsafe fn w_dict_is_kwargs_or_empty_kwargs(w_dict: PyObjectRef) -> bool {
+    let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
+    dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::Kwargs
+        || dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::EmptyKwargs
+}
+
+/// `kwargsdict.py KwargsDictStrategy.setitem` for an exact-str key,
+/// including the first store on `EmptyKwargsDictStrategy`
+/// (`switch_to_unicode_strategy` → `KwargsDictStrategy`).
+///
+/// The body is the kwargs parallel-list overwrite/append
+/// (`_setitem_correct_indirection`). At `KWARGS_PROMOTE_THRESHOLD`
+/// (`kwargsdict.py _setitem_correct_indirection`) it stores nothing
+/// and returns `false`; the caller then stores through the general
+/// `setitem` path, which is where `switch_to_unicode_strategy` runs.
+/// `w_dict_store` / `switch_to_unicode_strategy` /
+/// `switch_to_object_strategy` stay out of this helper: those graphs
+/// contain `__hash__`/`__eq__` callbacks, so `RandomEffectsAnalyzer`
+/// would stamp `EF_RANDOM_EFFECTS` and `getcalldescr` would ignore
+/// the harvested `cannot_raise` mark (`call.py` random_effects arm
+/// before `_canraise`). The caller
+/// (`argument.py _collect_keyword_args`) takes this path only when
+/// the dict is still kwargs/empty-kwargs and the key is an exact
+/// str (`KwargsDictStrategy.is_correct_type`); otherwise it uses
+/// the general `w_dict_store_checked` residual.
+///
+/// # Safety
+/// `w_dict` is a live dict on kwargs or empty-kwargs strategy,
+/// `w_key` a live exact str, `w_value` a live object.
+pub unsafe fn w_dict_store_kwargs_str(
+    w_dict: PyObjectRef,
+    w_key: PyObjectRef,
+    w_value: PyObjectRef,
+) -> bool {
+    let _roots = crate::gc_roots::push_roots();
+    let dict_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_roots(&[w_dict, w_key, w_value]);
+    let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
+    let w_key = crate::gc_roots::shadow_stack_get(dict_slot + 1);
+    let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
+    debug_assert!(
+        dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::EmptyKwargs
+            || dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::Kwargs,
+        "w_dict_store_kwargs_str: dict must be kwargs or empty-kwargs"
+    );
+    debug_assert!(
+        KwargsDictStrategy::is_correct_type(w_key),
+        "w_dict_store_kwargs_str: key must be an exact str"
+    );
+    if dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::EmptyKwargs {
+        // `EmptyKwargsDictStrategy.switch_to_kwargs_strategy` — str key
+        // only, no object/identity branch.
+        let storage = KWARGS_DICT_STRATEGY.get_empty_storage();
+        let _ = crate::gc_roots::pin_root(storage as crate::PyObjectRef);
+        let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
+        crate::dictmultiobject::install_dict_storage(w_dict, storage, kwargs_dict_strategy_ref());
+    }
+    let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
+    let w_key = crate::gc_roots::shadow_stack_get(dict_slot + 1);
+    let w_value = crate::gc_roots::shadow_stack_get(dict_slot + 2);
+    let storage = kwargs_storage_mut(w_dict);
+    crate::dictmultiobject::dict_write_barrier(w_dict);
+    let keys_w = &mut storage.0;
+    let values_w = &mut storage.1;
+    for i in 0..keys_w.len() {
+        if crate::w_str_eq_w(kwargs_at(keys_w, i), w_key) {
+            values_w[i] = w_value;
+            return true;
+        }
+    }
+    // `kwargsdict.py _setitem_correct_indirection`: at the size
+    // threshold the caller stores through the general `setitem` path
+    // (`switch_to_unicode_strategy`), not this residual.
+    if keys_w.len() >= KWARGS_PROMOTE_THRESHOLD {
+        return false;
+    }
+    keys_w.push(w_key);
+    values_w.push(w_value);
+    crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
+    true
+}
+
 /// `kwargsdict.py KwargsDictStrategy._getitem_correct_indirection`
 /// `@jit.look_inside_iff(lambda self, w_dict, w_key:
 /// jit.isconstant(self.length(w_dict)) and jit.isconstant(w_key))`.
@@ -270,9 +358,11 @@ fn kwargs_getitem_correct_indirection_iff(w_dict: PyObjectRef, w_key: PyObjectRe
 }
 
 /// `kwargsdict.py _getitem_correct_indirection` — linear scan of
-/// `keys_w` / `values_w`.
+/// `keys_w` / `values_w`. `pub` so `jit_fnaddr.rs` can name the
+/// look_inside_iff trampoline adapter (`emit_helper_call_target_fn`
+/// copies this visibility; it is not auto-published).
 #[majit_macros::look_inside_iff(kwargs_getitem_correct_indirection_iff)]
-unsafe fn kwargs_getitem_correct_indirection(
+pub unsafe fn kwargs_getitem_correct_indirection(
     w_dict: PyObjectRef,
     w_key: PyObjectRef,
 ) -> Option<PyObjectRef> {
@@ -287,6 +377,21 @@ unsafe fn kwargs_getitem_correct_indirection(
     None
 }
 
+// `rlib/jit.py look_inside_iff` trampoline is `@dont_look_inside`. The
+// body is `W_UnicodeObject.eq_w` (`kwargsdict.py
+// _getitem_correct_indirection`) and cannot raise or call back into
+// Python. `_jit_cannot_raise_` is the harvest marker
+// `#[dont_look_inside_cannot_raise]` emits (`rpython_attribute_markers`);
+// without it `getcalldescr` keeps `EF_RANDOM_EFFECTS` / CALL_MAY_FORCE
+// (`call.py` non-elidable else). The wrapper residual aliases to the
+// same mark (`user_path_behind_majit_call_target`).
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+const _jit_cannot_raise_kwargs_getitem_correct_indirection_trampoline: bool = true;
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+const _jit_cannot_raise_kwargs_getitem_correct_indirection: bool = true;
+
 /// `kwargsdict.py KwargsDictStrategy.getitem_str` for a dict already known to
 /// be on this strategy: `_getitem_correct_indirection` on an exact unicode key.
 ///
@@ -299,6 +404,42 @@ pub unsafe fn w_dict_lookup_or_null_kwargs_strategy(
 ) -> Option<PyObjectRef> {
     kwargs_getitem_correct_indirection(w_dict, w_key)
 }
+
+/// `kwargsdict.py _getitem_correct_indirection` iff, keyed on the borrowed
+/// str: `jit.isconstant(self.length(w_dict)) and jit.isconstant(key)`.
+fn kwargs_getitem_str_iff(w_dict: PyObjectRef, key: &str) -> bool {
+    let length = unsafe { KWARGS_DICT_STRATEGY.length(w_dict) };
+    majit_rlib::jit::isconstant(&length) && majit_rlib::jit::isconstant(key)
+}
+
+/// Parallel-array str probe for `KwargsDictStrategy.getitem_str`.
+///
+/// `kwargsdict.py` inherits `DictStrategy.getitem_str` (`newtext` then
+/// `_getitem_correct_indirection`). `w_str_new` is `@dont_look_inside` with a
+/// fat `&str`, and a trait default has no Charon FunDecl to remap, so the
+/// residual wasm slot is rustc's five-param ABI against `getcalldescr`'s
+/// four rstr words (`llmodel.py bh_call_r`). Keys on this strategy are exact
+/// str (`is_correct_type`); `W_UnicodeObject.eq_w` is WTF-8 byte equality.
+/// `pub` so `jit_fnaddr.rs` can name the look_inside_iff trampoline adapter.
+#[majit_macros::look_inside_iff(kwargs_getitem_str_iff)]
+pub unsafe fn kwargs_getitem_str(w_dict: PyObjectRef, key: &str) -> PyObjectRef {
+    let (keys_w, values_w) = kwargs_storage(w_dict);
+    for i in 0..keys_w.len() {
+        if crate::w_str_get_wtf8(kwargs_at(keys_w, i)).as_bytes() == key.as_bytes() {
+            return kwargs_at(values_w, i);
+        }
+    }
+    PY_NULL
+}
+
+// Same cannot-raise harvest as `_getitem_correct_indirection`: the body is
+// `W_UnicodeObject.eq_w` on exact-str keys and cannot call back into Python.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+const _jit_cannot_raise_kwargs_getitem_str_trampoline: bool = true;
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+const _jit_cannot_raise_kwargs_getitem_str: bool = true;
 
 crate::register_dyn_impl_vtable!(
     DYN_IMPL_KwargsDictStrategy,
@@ -339,6 +480,28 @@ impl DictStrategy for KwargsDictStrategy {
         // short-circuit; always promote and retry.
         self.switch_to_object_strategy(w_dict);
         crate::dictmultiobject::w_dict_lookup(w_dict, w_key).unwrap_or(PY_NULL)
+    }
+
+    /// Relocatable `getitem_str` so the residual is the one-word-STR trampoline
+    /// (`jit_fnaddr.rs` `kwargs_dict_getitem_str_word`, `llmodel.py bh_call_r`).
+    unsafe fn getitem_str(
+        &self,
+        w_dict: PyObjectRef,
+        key: *mut crate::unicodeobject::Utf8Str,
+    ) -> PyObjectRef {
+        let key_bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(key) };
+        let key = unsafe { std::str::from_utf8_unchecked(key_bytes) };
+        kwargs_getitem_str(w_dict, key)
+    }
+
+    unsafe fn getitem_str_hashed(
+        &self,
+        w_dict: PyObjectRef,
+        key: *mut crate::unicodeobject::Utf8Str,
+        hash: i64,
+    ) -> PyObjectRef {
+        let _ = hash;
+        self.getitem_str(w_dict, key)
     }
 
     /// `kwargsdict.py setdefault` — keep an exact unicode key on the
@@ -611,6 +774,135 @@ mod tests {
                 .map(|&(key, _)| crate::w_str_get_wtf8(key).as_str().unwrap())
                 .collect();
             assert_eq!(keys, ["c", "b", "a"]);
+        }
+    }
+
+    #[test]
+    fn kwargs_or_empty_kwargs_kind_is_a_getfield() {
+        unsafe {
+            let empty = crate::dictmultiobject::w_dict_new_kwargs();
+            assert!(w_dict_is_kwargs_or_empty_kwargs(empty));
+            assert!(w_dict_store_kwargs_str(
+                empty,
+                crate::w_str_new("a"),
+                crate::w_int_new(1)
+            ));
+            assert!(w_dict_is_kwargs_or_empty_kwargs(empty));
+            let object = crate::dictmultiobject::w_dict_new();
+            assert!(!w_dict_is_kwargs_or_empty_kwargs(object));
+        }
+    }
+
+    #[test]
+    fn kwargs_store_str_promotes_empty_kwargs_and_overwrites() {
+        unsafe {
+            let w_dict = crate::dictmultiobject::w_dict_new_kwargs();
+            let w_a = crate::w_str_new("a");
+            assert!(w_dict_store_kwargs_str(w_dict, w_a, crate::w_int_new(1)));
+            assert_eq!(
+                crate::dictmultiobject::w_dict_get_strategy(w_dict).strategy_kind(),
+                crate::dictmultiobject::StrategyKind::Kwargs
+            );
+            assert_eq!(
+                crate::w_int_get_value(w_dict_lookup_or_null_kwargs_strategy(w_dict, w_a).unwrap()),
+                1
+            );
+            assert!(w_dict_store_kwargs_str(w_dict, w_a, crate::w_int_new(9)));
+            assert_eq!(
+                crate::w_int_get_value(w_dict_lookup_or_null_kwargs_strategy(w_dict, w_a).unwrap()),
+                9
+            );
+        }
+    }
+
+    #[test]
+    fn kwargs_store_str_refuses_append_at_promote_threshold() {
+        unsafe {
+            let w_dict = crate::dictmultiobject::w_dict_new_kwargs();
+            for i in 0..KWARGS_PROMOTE_THRESHOLD {
+                let w_key = crate::w_str_new(&format!("k{i}"));
+                assert!(w_dict_store_kwargs_str(
+                    w_dict,
+                    w_key,
+                    crate::w_int_new(i as i64)
+                ));
+            }
+            assert_eq!(
+                crate::dictmultiobject::w_dict_get_strategy(w_dict).strategy_kind(),
+                crate::dictmultiobject::StrategyKind::Kwargs
+            );
+            assert_eq!(
+                KWARGS_DICT_STRATEGY.length(w_dict),
+                KWARGS_PROMOTE_THRESHOLD
+            );
+
+            let extra = crate::w_str_new("k16");
+            assert!(!w_dict_store_kwargs_str(
+                w_dict,
+                extra,
+                crate::w_int_new(16)
+            ));
+            assert_eq!(
+                KWARGS_DICT_STRATEGY.length(w_dict),
+                KWARGS_PROMOTE_THRESHOLD
+            );
+            assert_eq!(
+                crate::dictmultiobject::w_dict_get_strategy(w_dict).strategy_kind(),
+                crate::dictmultiobject::StrategyKind::Kwargs
+            );
+
+            let existing = crate::w_str_new("k0");
+            assert!(w_dict_store_kwargs_str(
+                w_dict,
+                existing,
+                crate::w_int_new(99)
+            ));
+            assert_eq!(
+                KWARGS_DICT_STRATEGY.length(w_dict),
+                KWARGS_PROMOTE_THRESHOLD
+            );
+            assert_eq!(
+                crate::w_int_get_value(
+                    w_dict_lookup_or_null_kwargs_strategy(w_dict, existing).unwrap()
+                ),
+                99
+            );
+        }
+    }
+
+    #[test]
+    fn kwargs_getitem_str_scans_exact_str_keys() {
+        unsafe {
+            let w_dict = kwargs_with(&[("b", 1), ("c", 2)]);
+            let strategy = crate::dictmultiobject::w_dict_get_strategy(w_dict);
+            assert_eq!(
+                crate::w_int_get_value(
+                    strategy.getitem_str(w_dict, crate::unicodeobject::prebuilt_str_storage("b"))
+                ),
+                1
+            );
+            assert_eq!(
+                crate::w_int_get_value(strategy.getitem_str_hashed(
+                    w_dict,
+                    crate::unicodeobject::prebuilt_str_storage("c"),
+                    0
+                )),
+                2
+            );
+            assert!(
+                strategy
+                    .getitem_str(w_dict, crate::unicodeobject::prebuilt_str_storage("a"))
+                    .is_null()
+            );
+            assert!(
+                strategy
+                    .getitem_str_hashed(
+                        w_dict,
+                        crate::unicodeobject::prebuilt_str_storage("missing"),
+                        0
+                    )
+                    .is_null()
+            );
         }
     }
 

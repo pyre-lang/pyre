@@ -6473,7 +6473,8 @@ pub fn arguments_pos_and_kwargs(
 pub fn arguments_has_keywords(args: &crate::argument::Arguments) -> bool {
     args.keyword_names_w
         .as_ref()
-        .is_some_and(|names| !names.is_empty())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
 }
 
 /// `[w_obj, ...arguments_w]` for a `PassThroughArguments1` constructor that
@@ -6578,7 +6579,9 @@ pub(crate) fn builtin_kwarg_entries(kwargs: Option<PyObjectRef>) -> Vec<(Wtf8Buf
 /// Wrap is positional. Keywords stay on `Arguments` for the `*_args`
 /// path, so `_jit_few_keywords` stays true and `unpack`'s
 /// `look_inside_iff` looks inside.
-fn arguments_from_builtin_rest(rest: &[PyObjectRef]) -> crate::argument::Arguments {
+fn arguments_from_builtin_rest(
+    rest: &[PyObjectRef],
+) -> Result<crate::argument::Arguments, crate::PyError> {
     crate::argument::Arguments::positional_only(rest)
 }
 
@@ -6853,9 +6856,16 @@ fn parse_single_required(
         .map(|index| pyre_object::gc_roots::shadow_stack_get(pos_base + index))
         .collect();
     let signature = crate::gateway::Signature::new(vec![name], None, None, 0, 0);
-    let arguments = crate::argument::Arguments::positional_only(&refreshed_pos);
+    let arguments = crate::argument::Arguments::positional_only(&refreshed_pos)?;
     let mut scope_w = vec![PY_NULL; signature.scope_length()];
-    arguments.parse_into_scope(PY_NULL, &mut scope_w, fn_name, &signature, None, PY_NULL)?;
+    arguments.parse_into_scope(
+        PY_NULL,
+        &mut scope_w,
+        Wtf8::new(fn_name),
+        &signature,
+        &[],
+        PY_NULL,
+    )?;
     Ok(scope_w[0])
 }
 
@@ -7573,6 +7583,81 @@ fn py_any_dict_check(w_obj: PyObjectRef) -> bool {
     }
 }
 
+/// Store one rebuilt namespace entry, carrying a cached hash when the source
+/// slot had one (`DictStrategy.getiteritems_with_hash` /
+/// `w_dict_nth_hashed_key`). Entries come from one source dict, so the insert
+/// does not look the key up (`_PyDict_CopyAsDict` copies without comparisons).
+/// A raising `__hash__`/`__eq__` becomes a PyError rather than a silent drop.
+fn type_ns_store_entry(
+    mut dest: PyObjectRef,
+    mut key: PyObjectRef,
+    mut value: PyObjectRef,
+    cached_hash: Option<i64>,
+) -> Result<(), crate::PyError> {
+    unsafe {
+        match cached_hash {
+            Some(hash) => pyre_object::with_roots!(dest, key, value => pyre_object::w_dict_store_absent_hashed_checked(
+                dest, key, value, hash
+            ))
+            .map_err(|_| crate::baseobjspace::take_pending_dict_key_error(key)),
+            None => crate::type_methods::dict_store_checked(dest, key, value),
+        }
+    }
+}
+
+/// Classify and insert one source-namespace pair into the type-dict scratch.
+///
+/// Non-str keys are stored and flagged for the RuntimeWarning.
+/// `__classcell__` / `__classdictcell__` are captured and omitted.
+fn type_ns_absorb_entry(
+    class_ns_root: usize,
+    key_root: usize,
+    value_root: usize,
+    cached_hash: Option<i64>,
+    has_non_string_key: &mut bool,
+    classcell_root: &mut Option<usize>,
+    classdictcell_root: &mut Option<usize>,
+) -> Result<(), crate::PyError> {
+    let key = pyre_object::gc_roots::shadow_stack_get(key_root);
+    if !unsafe { pyre_object::is_str(key) } {
+        *has_non_string_key = true;
+        return type_ns_store_entry(
+            pyre_object::gc_roots::shadow_stack_get(class_ns_root),
+            pyre_object::gc_roots::shadow_stack_get(key_root),
+            pyre_object::gc_roots::shadow_stack_get(value_root),
+            cached_hash,
+        );
+    }
+    let classcell_kind = {
+        let key_text = unsafe { pyre_object::w_str_get_wtf8(key) };
+        match key_text.as_str() {
+            Ok("__classcell__") => Some("__classcell__"),
+            Ok("__classdictcell__") => Some("__classdictcell__"),
+            _ => None,
+        }
+    };
+    if let Some(name) = classcell_kind {
+        let value = pyre_object::gc_roots::shadow_stack_get(value_root);
+        if !unsafe { pyre_object::is_cell(value) } {
+            return Err(cell_slot_type_error(name, value));
+        }
+        let root = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(value);
+        if name == "__classcell__" {
+            *classcell_root = Some(root);
+        } else {
+            *classdictcell_root = Some(root);
+        }
+        return Ok(());
+    }
+    type_ns_store_entry(
+        pyre_object::gc_roots::shadow_stack_get(class_ns_root),
+        pyre_object::gc_roots::shadow_stack_get(key_root),
+        pyre_object::gc_roots::shadow_stack_get(value_root),
+        cached_hash,
+    )
+}
+
 /// typeobject.py `_create_new_type`.
 ///
 /// `descr__new__` looks inside so `type(x)` stays in-trace; this body is a
@@ -7772,33 +7857,39 @@ fn type_create_new_type(
             ))
         });
 
-        // Copy the namespace into the class-namespace scratch.
-        // `w_dict_items` dispatches through `is_module_dict`, so the rare
-        // `__build_class__` case where the namespace is a W_ModuleDictObject
-        // still walks correctly.
+        // typeobject.py `_create_new_type`:
+        //   dict_w = {}
+        //   dictkeys_w = space.listview(w_dict)
+        //   for w_key in dictkeys_w:
+        //       key = space.text_w(w_key)
+        //       dict_w[key] = space.getitem(w_dict, w_key)
+        // Rebuild into a fresh EmptyDictStrategy dict (`w_dict_new`) filled
+        // by setitem. Object/Unicode sources walk
+        // `DictStrategy.getiteritems_with_hash` (`w_dict_nth_hashed_key`)
+        // so each entry's cached hash is handed to
+        // `w_dict_store_absent_hashed_checked`. Strategies with no cached hash
+        // (`KwargsDictStrategy`) use `w_dict_store_checked`.
+        //
+        // `w_dict_nth_hashed_key` requires a regular `W_DictObject`. A
+        // `W_ModuleDictObject` namespace (`type_descr_prepare` /
+        // `__build_class__`) walks `w_dict_items` instead.
         //
         // `type.__new__` accepts any `dict` or `frozendict` subclass as the
         // namespace (`PyAnyDict_Check`); resolve the dict backing so e.g. an
         // `enum._EnumDict` class body is walked instead of dropped.  A
-        // frozendict copies into a mutable dict (`_PyDict_CopyAsDict`).
+        // frozendict lands in a mutable scratch (`_PyDict_CopyAsDict`).
         //
-        // `type_new_init` opens with `_PyDict_CopyAsDict(ctx->orig_dict)`
-        // and then mutates that one dict, so the scratch namespace is a clone
-        // rather than a per-key refill.  The clone carries each key's cached hash,
-        // where a re-store would call `__hash__` again — running a
-        // side-effecting one an extra time, and dropping the entry outright
-        // once that `__hash__` starts raising, since the store surface cannot
-        // report an error.
+        // [3.15-spec] `_create_new_type` uses `text_w` and would refuse a
+        // non-str key; `type_new_init` copies every entry and
+        // `_PyDict_HasOnlyStringKeys` reports RuntimeWarning. Carry non-str
+        // keys via setitem and flag the warning. Cached hashes travel with
+        // the entry (`_PyDict_CopyAsDict`) so a user `__hash__` is not
+        // re-run, and a raising hash becomes a PyError. `__classcell__` /
+        // `__classdictcell__` are captured and omitted, as
+        // `_store_type_in_classcell` deletes them from `dict_w`.
         // Name/bases/dict/backing already sit on `_roots`; pin the scratch
-        // clone onto the same set instead of opening a nested bracket.
-        let w_ns_backing = pyre_object::gc_roots::shadow_stack_get(backing_root);
-        let class_ns = if w_ns_backing.is_null() {
-            pyre_object::w_dict_new()
-        } else {
-            unsafe {
-                pyre_object::w_dict_copy(pyre_object::gc_roots::shadow_stack_get(backing_root))
-            }
-        };
+        // onto the same set instead of opening a nested bracket.
+        let class_ns = pyre_object::w_dict_new();
         if pyre_object::gc_hook::gc_alloc_failed_pending() && class_ns.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
@@ -7815,38 +7906,68 @@ fn type_create_new_type(
         // under interned names.
         let mut has_non_string_key = false;
         {
-            let class_ns = pyre_object::gc_roots::shadow_stack_get(class_ns_root);
-            let items = unsafe { pyre_object::w_dict_items(class_ns) };
-            let mut flat = Vec::with_capacity(items.len() * 2);
-            for &(key, value) in &items {
-                flat.push(key);
-                flat.push(value);
-            }
-            let item_root = pyre_object::gc_roots::pin_roots(&flat);
-            for index in 0..items.len() {
-                let key = pyre_object::gc_roots::shadow_stack_get(item_root + index * 2);
-                let value = pyre_object::gc_roots::shadow_stack_get(item_root + index * 2 + 1);
-                if !unsafe { pyre_object::is_str(key) } {
-                    has_non_string_key = true;
-                    continue;
-                }
-                let key_text = unsafe { pyre_object::w_str_get_wtf8(key) };
-                let name = match key_text.as_str() {
-                    Ok(name @ ("__classcell__" | "__classdictcell__")) => name,
-                    _ => continue,
-                };
-                if !unsafe { pyre_object::is_cell(value) } {
-                    return Err(cell_slot_type_error(name, value));
-                }
-                let root = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(value);
-                if name == "__classcell__" {
-                    classcell_root = Some(root);
+            let w_ns_backing = pyre_object::gc_roots::shadow_stack_get(backing_root);
+            if !w_ns_backing.is_null() {
+                if unsafe { pyre_object::is_module_dict(w_ns_backing) } {
+                    let items = unsafe { pyre_object::w_dict_items(w_ns_backing) };
+                    let mut flat = Vec::with_capacity(items.len() * 2);
+                    for &(key, value) in &items {
+                        flat.push(key);
+                        flat.push(value);
+                    }
+                    let item_root = pyre_object::gc_roots::pin_roots(&flat);
+                    for index in 0..items.len() {
+                        type_ns_absorb_entry(
+                            class_ns_root,
+                            item_root + index * 2,
+                            item_root + index * 2 + 1,
+                            None,
+                            &mut has_non_string_key,
+                            &mut classcell_root,
+                            &mut classdictcell_root,
+                        )?;
+                    }
                 } else {
-                    classdictcell_root = Some(root);
+                    let mut i = 0usize;
+                    loop {
+                        let source_now = pyre_object::gc_roots::shadow_stack_get(backing_root);
+                        let Some(live) = (unsafe { pyre_object::w_dict_next_slot(source_now, i) })
+                        else {
+                            break;
+                        };
+                        i = live;
+                        let hashed = unsafe { pyre_object::w_dict_nth_hashed_key(source_now, i) };
+                        let (k, v, cached_hash) = match hashed {
+                            Some((key, hash)) => {
+                                let Some(v) =
+                                    (unsafe { pyre_object::w_dict_nth_value(source_now, i) })
+                                else {
+                                    break;
+                                };
+                                (key.0, v, Some(hash))
+                            }
+                            None => {
+                                let Some((k, v)) =
+                                    (unsafe { pyre_object::w_dict_nth_item(source_now, i) })
+                                else {
+                                    break;
+                                };
+                                (k, v, None)
+                            }
+                        };
+                        let pair_root = pyre_object::gc_roots::pin_roots(&[k, v]);
+                        type_ns_absorb_entry(
+                            class_ns_root,
+                            pair_root,
+                            pair_root + 1,
+                            cached_hash,
+                            &mut has_non_string_key,
+                            &mut classcell_root,
+                            &mut classdictcell_root,
+                        )?;
+                        i += 1;
+                    }
                 }
-                let class_ns = pyre_object::gc_roots::shadow_stack_get(class_ns_root);
-                unsafe { pyre_object::w_dict_delitem_str_no_proxy(class_ns, name) };
             }
         }
         // typeobject.py ensure_module_attr.  Direct three-argument type()
@@ -9659,7 +9780,7 @@ fn exc_os_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
             .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
             .collect()
     };
-    let (positional, kwds_w) = arguments_from_builtin_rest(&rest).unpack()?;
+    let (positional, kwds_w) = arguments_from_builtin_rest(&rest)?.unpack()?;
     let w_self = pyre_object::gc_roots::shadow_stack_get(base);
     if !kwds_w.is_empty() {
         return Err(os_error_no_keywords_error(
@@ -11339,7 +11460,7 @@ macro_rules! exc_new_wrapper {
                     .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
                     .collect()
             };
-            let (positional, _kwds_w) = arguments_from_builtin_rest(&rest).unpack()?;
+            let (positional, _kwds_w) = arguments_from_builtin_rest(&rest)?.unpack()?;
             let pn = positional.len();
             let pos_base = pyre_object::gc_roots::pin_roots(&positional);
             let cls = if n == 0 {
@@ -30128,7 +30249,7 @@ fn builtin_breakpoint_args(
     let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| roots.get(pos_base + i)).collect();
     let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| roots.get(names_base + i)).collect();
     let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| roots.get(values_base + i)).collect();
-    let forwarded = crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now);
+    let forwarded = crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?;
     crate::call::call_args(roots.get(hook_slot), &forwarded)
 }
 
@@ -31819,5 +31940,66 @@ mod tests {
         let err = builtin_exec(&[roots.get(source_slot), roots.get(globals_slot)])
             .expect_err("exec with empty __builtins__ must miss len");
         assert_eq!(err.kind, crate::PyErrorKind::NameError);
+    }
+
+    #[test]
+    fn type_new_reads_kwargs_dict_namespace() {
+        crate::typedef::init_typeobjects();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let src_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_dict_new_kwargs());
+        let global_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_str_new("g"));
+        let user_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_str_new("u"));
+        unsafe {
+            w_dict_setitem_str(
+                pyre_object::gc_roots::shadow_stack_get(src_slot),
+                "GLOBAL",
+                pyre_object::gc_roots::shadow_stack_get(global_slot),
+            );
+            w_dict_setitem_str(
+                pyre_object::gc_roots::shadow_stack_get(src_slot),
+                "USER",
+                pyre_object::gc_roots::shadow_stack_get(user_slot),
+            );
+        }
+        assert_eq!(
+            unsafe { w_dict_strategy_name(pyre_object::gc_roots::shadow_stack_get(src_slot)) },
+            "KwargsDictStrategy"
+        );
+        let name_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_str_new("E"));
+        let bases_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_tuple_new(vec![]));
+        let created = type_create_new_type(
+            &[
+                pyre_object::gc_roots::shadow_stack_get(name_slot),
+                pyre_object::gc_roots::shadow_stack_get(bases_slot),
+                pyre_object::gc_roots::shadow_stack_get(src_slot),
+            ],
+            crate::typedef::w_type(),
+            None,
+        )
+        .expect("type() accepts a KwargsDictStrategy namespace");
+        let created_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(created);
+        let global = crate::baseobjspace::getattr_str(
+            pyre_object::gc_roots::shadow_stack_get(created_slot),
+            "GLOBAL",
+        )
+        .unwrap();
+        assert_eq!(unsafe { w_str_get_wtf8(global) }, "g");
+        let type_dict = unsafe {
+            w_type_get_dict_ptr(pyre_object::gc_roots::shadow_stack_get(created_slot))
+                as PyObjectRef
+        };
+        assert_ne!(
+            unsafe { w_dict_strategy_name(type_dict) },
+            "KwargsDictStrategy"
+        );
+        let hit = unsafe { w_type_dict_getitem_bytes(type_dict, b"GLOBAL") }
+            .expect("kwargs namespace name");
+        assert_eq!(unsafe { w_str_get_wtf8(hit) }, "g");
     }
 }

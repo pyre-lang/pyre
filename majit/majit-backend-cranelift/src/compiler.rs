@@ -23630,6 +23630,8 @@ mod tests {
     struct TestCallDescr {
         arg_types: Vec<Type>,
         result_type: Type,
+        result_size: usize,
+        result_signed: bool,
         extra_info: EffectInfo,
     }
 
@@ -23647,7 +23649,10 @@ mod tests {
             self.result_type
         }
         fn result_size(&self) -> usize {
-            8
+            self.result_size
+        }
+        fn is_result_signed(&self) -> bool {
+            self.result_signed
         }
         fn get_extra_info(&self) -> &EffectInfo {
             &self.extra_info
@@ -23658,6 +23663,27 @@ mod tests {
         Arc::new(TestCallDescr {
             arg_types,
             result_type,
+            result_size: 8,
+            result_signed: result_type == Type::Int,
+            extra_info: EffectInfo {
+                extraeffect: ExtraEffect::CanRaise,
+                oopspecindex: majit_ir::OopSpecIndex::None,
+                ..Default::default()
+            },
+        })
+    }
+
+    fn make_call_descr_layout(
+        arg_types: Vec<Type>,
+        result_type: Type,
+        result_size: usize,
+        result_signed: bool,
+    ) -> majit_ir::DescrRef {
+        Arc::new(TestCallDescr {
+            arg_types,
+            result_type,
+            result_size,
+            result_signed,
             extra_info: EffectInfo {
                 extraeffect: ExtraEffect::CanRaise,
                 oopspecindex: majit_ir::OopSpecIndex::None,
@@ -23673,6 +23699,8 @@ mod tests {
         Arc::new(TestCallDescr {
             arg_types,
             result_type,
+            result_size: 8,
+            result_signed: result_type == Type::Int,
             extra_info: EffectInfo {
                 extraeffect: ExtraEffect::CanRaise,
                 oopspecindex: majit_ir::OopSpecIndex::None,
@@ -25048,6 +25076,8 @@ mod tests {
         let may_force_no_collect: majit_ir::DescrRef = Arc::new(TestCallDescr {
             arg_types: vec![],
             result_type: Type::Void,
+            result_size: 8,
+            result_signed: false,
             extra_info: EffectInfo {
                 extraeffect: ExtraEffect::CanRaise,
                 oopspecindex: majit_ir::OopSpecIndex::None,
@@ -30525,6 +30555,43 @@ mod tests {
 
         let frame = backend.execute_token(&token, &[Value::Int(40), Value::Int(2)]);
         assert_eq!(backend.get_int_value(&frame, 0), 42);
+    }
+
+    /// `callbuilder.py` `load_result`: a 1-byte unsigned `'i'` result is
+    /// zero-extended (`ireduce` I8 then `uextend` I64) so dirty upper bits
+    /// in the C return register do not survive.
+    #[test]
+    fn test_call_i_narrow_unsigned_zero_extends() {
+        let arena = CompileArena::new();
+        extern "C" fn dirty_u8_bits() -> i64 {
+            0xFFFFFFFFFFFFFF04u64 as i64
+        }
+
+        let mut backend = CraneliftBackend::new();
+        let descr = make_call_descr_layout(vec![], Type::Int, 1, false);
+
+        let ops = vec![
+            mk_op(OpCode::Label, &[], OpRef::NONE.raw(), &arena),
+            mk_op_with_descr(
+                OpCode::CallI,
+                &[OpRef::const_int(dirty_u8_bits as *const () as i64)],
+                0,
+                descr,
+                &arena,
+            ),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
+        ];
+
+        let token = JitCellToken::new(20_101);
+        backend.compile_loop(&[], &ops, &token).unwrap();
+
+        let frame = backend.execute_token(&token, &[]);
+        assert_eq!(backend.get_int_value(&frame, 0), 4);
     }
 
     #[test]

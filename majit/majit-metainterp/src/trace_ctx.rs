@@ -3307,6 +3307,43 @@ impl TraceCtx {
         }
     }
 
+    /// Owner-root each Ref argbox GCREF. The i64 bits are a `Copy` the
+    /// collector does not see; `history.py` `*FrontendOp.value` is a field
+    /// on the box. Hold these across `newframe` and re-read with
+    /// [`Self::refresh_argbox_ref_bits`] (`framework.py` `pop_roots`).
+    pub fn pin_argbox_ref_roots(
+        argboxes: &[(JitArgKind, OpRef, i64)],
+    ) -> Vec<Option<majit_gc::shadow_stack::OwnerRootGuard>> {
+        argboxes
+            .iter()
+            .map(|(kind, _, bits)| {
+                if *kind == JitArgKind::Ref {
+                    let addr = *bits as usize;
+                    (addr != 0 && majit_gc::gc_owns_object(addr))
+                        .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(addr)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Reload Ref bits from [`Self::pin_argbox_ref_roots`] after a collecting
+    /// call. Int/Float bits and unpinned Refs stay as they were.
+    pub fn refresh_argbox_ref_bits(
+        argboxes: &[(JitArgKind, OpRef, i64)],
+        pins: &[Option<majit_gc::shadow_stack::OwnerRootGuard>],
+    ) -> Vec<(JitArgKind, OpRef, i64)> {
+        argboxes
+            .iter()
+            .zip(pins)
+            .map(|(&(kind, opref, bits), pin)| {
+                let bits = pin.as_ref().map(|p| p.get().0 as i64).unwrap_or(bits);
+                (kind, opref, bits)
+            })
+            .collect()
+    }
+
     /// RPython parity: Ref constants preserve their type so guard
     /// fail_args are correctly typed during guard failure recovery.
     /// history.py `ConstPtr.value` is a field on the Box; pyre
@@ -8084,7 +8121,19 @@ impl TraceCtx {
             // `optimize_VIRTUAL_REF_FINISH` after that write already ran.
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            self.execute_setarrayitem_gc(array_opref, index, value, adescr.clone());
+            // `optimize_VIRTUAL_REF_FINISH` (`virtualize.py`) emits
+            // SETARRAYITEM_GC into the history; it does not run
+            // `executor.py do_setarrayitem_gc`. `stop_tracking_virtualref`
+            // records VIRTUAL_REF_FINISH before CALL_MAY_FORCE
+            // (`pyjitpl.py vrefs_after_residual_call`). The residual already
+            // wrote the live array (`virtualizable.py`: values are always
+            // correct during tracing), so `record_only` records the op and
+            // heapcache without `cpu.bh_setarrayitem_gc_*`.
+            if record_only {
+                self.record_setarrayitem_gc(array_opref, index, value, adescr.clone());
+            } else {
+                self.execute_setarrayitem_gc(array_opref, index, value, adescr.clone());
+            }
             if !record_only {
                 // `executor.py do_setarrayitem_gc` writes the live array.
                 // Prefer the vable's concrete frame → its locals pointer
@@ -8570,7 +8619,6 @@ impl TraceCtx {
         value: OpRef,
         descr: DescrRef,
     ) {
-        let descr_index = descr.index();
         if let Some(array_ptr) = self.live_ptr_of(array_opref) {
             let index_i = index
                 .inline_const_to_value()
@@ -8595,6 +8643,23 @@ impl TraceCtx {
                 let _ = self.array_store(array_ptr, index_i, &descr, stored);
             }
         }
+        self.record_setarrayitem_gc(array_opref, index, value, descr);
+    }
+
+    /// `execute_and_record(SETARRAYITEM_GC)` plus `heapcache.setarrayitem`,
+    /// without `cpu.bh_setarrayitem_gc_*`.
+    ///
+    /// `vable_setarrayitem_record_only` uses this so
+    /// `optimize_VIRTUAL_REF_FINISH` stores land in the history before
+    /// CALL_MAY_FORCE without rewriting the residual's live array.
+    fn record_setarrayitem_gc(
+        &mut self,
+        array_opref: OpRef,
+        index: OpRef,
+        value: OpRef,
+        descr: DescrRef,
+    ) {
+        let descr_index = descr.index();
         self.execute_and_record(
             None,
             OpCode::SetarrayitemGc,

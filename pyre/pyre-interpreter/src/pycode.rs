@@ -5273,6 +5273,20 @@ fn compute_flatcall(code: &crate::CodeObject) -> u16 {
     BuiltinCodeFlags::FLATPYCALL.bits() | (code.arg_count as u16)
 }
 
+/// `pycode.py make_signature` pointer stored on `obj`.
+///
+/// Null when `obj` is null. `w_code_new_owned` fills the field once.
+///
+/// # Safety
+/// `obj` must be null or point to a valid `PyCode`.
+#[inline]
+pub unsafe fn w_code_signature(obj: PyObjectRef) -> *const crate::gateway::Signature {
+    if obj.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { (*(obj as *const PyCode))._signature }
+}
+
 /// eval.py:16-23 — read `fast_natural_arity` from a PyCode.
 ///
 /// # Safety
@@ -5398,6 +5412,7 @@ pub unsafe fn w_code_exceptiontable(obj: PyObjectRef) -> Vec<u8> {
 /// # Safety
 /// `obj` must point to a valid `PyCode` (or be null).
 #[inline]
+#[majit_macros::dont_look_inside]
 pub unsafe fn w_code_cell_family(obj: PyObjectRef, slot: usize) -> *const CellFamily {
     if obj.is_null() {
         return pyre_object::nestedscope::dummy_family();
@@ -5581,12 +5596,14 @@ fn mapdict_method_cache_codes() -> &'static parking_lot::Mutex<std::collections:
 /// object forwards a dangling pointer.  This registry makes the slot a root of
 /// its own for that family, as [`MAPDICT_METHOD_CACHE_CODES`] does.
 static W_GLOBALS_STAMPED_CODES: std::sync::OnceLock<
-    parking_lot::Mutex<std::collections::HashSet<usize>>,
+    parking_lot::Mutex<majit_gc::address_dict::AddressMap<usize>>,
 > = std::sync::OnceLock::new();
 
-fn w_globals_stamped_codes() -> &'static parking_lot::Mutex<std::collections::HashSet<usize>> {
+#[majit_macros::dont_look_inside]
+fn w_globals_stamped_codes()
+-> &'static parking_lot::Mutex<majit_gc::address_dict::AddressMap<usize>> {
     W_GLOBALS_STAMPED_CODES
-        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
+        .get_or_init(|| parking_lot::Mutex::new(majit_gc::address_dict::AddressMap::default()))
 }
 
 /// Record `obj` as a code object holding a stamped `w_globals` slot.
@@ -5610,7 +5627,9 @@ fn register_w_globals_stamped_code(obj: PyObjectRef) {
     if pyre_object::gc_hook::try_gc_owns_object(obj as pyre_object::gc_hook::GCREF) {
         return;
     }
-    w_globals_stamped_codes().lock().insert(obj as usize);
+    w_globals_stamped_codes()
+        .lock()
+        .insert(obj as usize, obj as usize);
 }
 
 /// Forward the stamped `w_globals` slot of every registered code object.
@@ -5627,7 +5646,7 @@ fn register_w_globals_stamped_code(obj: PyObjectRef) {
 #[majit_macros::dont_look_inside]
 pub fn walk_w_globals_stamped_code_roots(forward: &mut dyn FnMut(&mut PyObjectRef)) {
     let codes = w_globals_stamped_codes().lock();
-    for &code in codes.iter() {
+    for &code in codes.keys() {
         let code = unsafe { &mut *(code as *mut PyCode) };
         if code.w_globals.is_null() {
             continue;
@@ -6012,17 +6031,22 @@ mod tests {
 
     #[test]
     fn w_code_new_owned_releases_caches_when_wrapper_malloc_fails() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::cell::Cell;
         let _hook_lock = pyre_object::gc_hook::hook_test_guard();
         // `fetch_memory_error` builds `OperationError(w_MemoryError, w_None)`;
         // the class table is filled by `init_typeobjects`.
         let _ctx = crate::PyExecutionContext::default();
-        static PENDING: AtomicBool = AtomicBool::new(false);
+        // The occurred hook is process-global; a per-thread flag keeps a
+        // concurrently running test from reading this test's pending
+        // MemoryError and treating its own allocation as failed.
+        thread_local! {
+            static PENDING: Cell<bool> = const { Cell::new(false) };
+        }
         fn raise() {
-            PENDING.store(true, Ordering::SeqCst);
+            PENDING.with(|p| p.set(true));
         }
         fn occurred() -> bool {
-            PENDING.load(Ordering::SeqCst)
+            PENDING.with(Cell::get)
         }
         fn refuse_pycode(type_id: u32, payload_size: usize) -> pyre_object::gc_hook::GCREF {
             if type_id == W_CODE_GC_TYPE_ID {
@@ -6054,7 +6078,7 @@ mod tests {
                 majit_gc::set_active_exception_occurred(None);
             }
         }
-        PENDING.store(false, Ordering::SeqCst);
+        PENDING.with(|p| p.set(false));
         majit_gc::set_active_raise_memory_error(Some(raise));
         majit_gc::set_active_exception_occurred(Some(occurred));
         let _clear_raise = ClearRaise;
@@ -6063,7 +6087,7 @@ mod tests {
         let err = box_code_object(code).expect_err("PyCode malloc must fail");
         assert_eq!(err.kind, crate::PyErrorKind::MemoryError);
         pyre_object::gc_hook::clear_gc_alloc_hook();
-        PENDING.store(false, Ordering::SeqCst);
+        PENDING.with(|p| p.set(false));
         majit_gc::set_active_raise_memory_error(None);
         majit_gc::set_active_exception_occurred(None);
         let w_code =
@@ -6078,17 +6102,22 @@ mod tests {
     /// object for the GC.
     #[test]
     fn w_code_new_owned_frees_unattached_graph_when_wrapper_malloc_fails() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::cell::Cell;
         let _hook_lock = pyre_object::gc_hook::hook_test_guard();
         // `fetch_memory_error` builds `OperationError(w_MemoryError, w_None)`;
         // the class table is filled by `init_typeobjects`.
         let _ctx = crate::PyExecutionContext::default();
-        static PENDING: AtomicBool = AtomicBool::new(false);
+        // The occurred hook is process-global; a per-thread flag keeps a
+        // concurrently running test from reading this test's pending
+        // MemoryError and treating its own allocation as failed.
+        thread_local! {
+            static PENDING: Cell<bool> = const { Cell::new(false) };
+        }
         fn raise() {
-            PENDING.store(true, Ordering::SeqCst);
+            PENDING.with(|p| p.set(true));
         }
         fn occurred() -> bool {
-            PENDING.load(Ordering::SeqCst)
+            PENDING.with(Cell::get)
         }
         fn refuse_pycode(type_id: u32, payload_size: usize) -> pyre_object::gc_hook::GCREF {
             if type_id == W_CODE_GC_TYPE_ID {
@@ -6120,7 +6149,7 @@ mod tests {
                 majit_gc::set_active_exception_occurred(None);
             }
         }
-        PENDING.store(false, Ordering::SeqCst);
+        PENDING.with(|p| p.set(false));
         majit_gc::set_active_raise_memory_error(Some(raise));
         majit_gc::set_active_exception_occurred(Some(occurred));
         let _clear_raise = ClearRaise;
@@ -6150,7 +6179,7 @@ mod tests {
             .expect_err("PyCode malloc must fail");
         assert_eq!(err.kind, crate::PyErrorKind::MemoryError);
         pyre_object::gc_hook::clear_gc_alloc_hook();
-        PENDING.store(false, Ordering::SeqCst);
+        PENDING.with(|p| p.set(false));
         majit_gc::set_active_raise_memory_error(None);
         majit_gc::set_active_exception_occurred(None);
         {
