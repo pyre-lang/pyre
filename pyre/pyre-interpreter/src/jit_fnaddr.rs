@@ -3910,17 +3910,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::build_list_from_refs",
         crate::runtime_ops::build_list_from_refs_jit_abi,
     );
-    cpa1!(
-        &mut entries,
-        "pyre_interpreter::runtime_ops::build_string_from_refs",
-        "pyre_interpreter::build_string_from_refs",
-        crate::runtime_ops::build_string_from_refs_jit_abi,
-    );
-    cp1!(
-        &mut entries,
-        "runtime_ops::build_string_from_refs",
-        crate::runtime_ops::build_string_from_refs_jit_abi,
-    );
     pa1!(
         &mut entries,
         "pyre_object::bytesobject::jit_w_bytes_from_u8",
@@ -12835,25 +12824,6 @@ mod tests {
             expected
         );
         assert_eq!(bindings["pyre_object::jit_w_bytes_from_u8"], expected);
-    }
-
-    /// `pyopcode.py BUILD_STRING` residual `build_string_from_refs` is the
-    /// list/tuple sibling: crate-qualified reloc keys exact-match this
-    /// one-word array adapter (`llmodel.py bh_call_r`).
-    #[test]
-    fn jit_trace_fnaddrs_covers_build_string_from_refs_word_abi() {
-        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let expected =
-            crate::runtime_ops::build_string_from_refs_jit_abi as *const () as usize as i64;
-        assert_eq!(
-            bindings["pyre_interpreter::runtime_ops::build_string_from_refs"],
-            expected
-        );
-        assert_eq!(
-            bindings["pyre_interpreter::build_string_from_refs"],
-            expected
-        );
-        assert_eq!(bindings["runtime_ops::build_string_from_refs"], expected);
     }
 
     /// Residual CALL targets the walker recorded as `symbolic_fnaddr` hashes

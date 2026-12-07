@@ -724,11 +724,6 @@ pub struct ReachableSymbolicResiduals {
 unsafe impl Send for JitCode {}
 unsafe impl Sync for JitCode {}
 
-unsafe fn walk_pinned_constants_r(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    let jc = unsafe { &*(data as *const JitCode) };
-    jc.walk_constants_r_slots(visitor);
-}
-
 impl JitCode {
     /// Construct a fresh runtime jitcode wrapping a canonical
     /// `majit_jitcode::jitcode::JitCode::new(name)` core with an
@@ -749,24 +744,6 @@ impl JitCode {
     /// source-only core for diagnostic / parity-validator messages.
     pub fn name(&self) -> &str {
         &self.core.name
-    }
-
-    /// Root `constants_r` across a collecting `ConstPtr` intern
-    /// (`copy_constants`). `jitcode.py` `JitCode.constants_r` is a GC
-    /// field; `shadowstack.py` `push_roots` keeps the array live while
-    /// `id_or_identityhash` may collect.
-    pub fn pin_constants_r(&self) -> Option<majit_gc::shadow_stack::MutatorExtraAreaGuard> {
-        if self.constants_r.is_empty() || !majit_gc::shadow_stack::mutator_is_registered() {
-            return None;
-        }
-        let data = self as *const Self as *const ();
-        Some(unsafe {
-            majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
-                walk_pinned_constants_r,
-                data,
-                "jitcode_constants_r",
-            )
-        })
     }
 
     /// Wrap a pre-built canonical `JitCode` (e.g. one produced by

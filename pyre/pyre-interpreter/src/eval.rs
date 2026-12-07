@@ -6858,14 +6858,11 @@ impl OpcodeStepExecutor for PyFrame {
     #[majit_macros::unroll_safe]
     fn build_string(&mut self, count: usize) -> Result<(), PyError> {
         // pyopcode.py BUILD_STRING: peekvalue, dropvalues, space.newutf8,
-        // pushvalue. `peekvalue` is index-from-top; `range(itemcount-1, -1, -1)`
-        // walks source order (first pushed = index 0), the order
-        // `build_string_from_refs` reports. newutf8 collects; shadowstack.py
-        // pop_roots rewrites `self`.
+        // pushvalue. `peekvalue` is index-from-top; reversing walks source
+        // order (first pushed = index 0), the order `build_string_from_refs`
+        // reports. newutf8 collects; shadowstack.py pop_roots rewrites `self`.
         let mut parts = Vec::with_capacity(count);
-        let mut i = count;
-        while i > 0 {
-            i -= 1;
+        for i in (0..count).rev() {
             parts.push(self.peekvalue(i));
         }
         let anchor = FrameAnchor::new(self);

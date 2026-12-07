@@ -1063,22 +1063,6 @@ pub fn build_set_from_refs(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     crate::builtins::builtin_set_from_items(items)
 }
 
-/// One-word residual ABI for [`build_string_from_refs`].
-///
-/// Same length-prefixed array word as [`build_list_from_refs_jit_abi`].
-/// A non-`str` fragment publishes through [`jit_publish_residual_error_ref`]
-/// and returns the null the trailing `GuardNoException` never reads.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn build_string_from_refs_jit_abi(
-    array: *const pyre_object::object_array::GcTypedArray,
-) -> PyObjectRef {
-    let items = pyre_object::gc_roots::gcarray_ref_items(array);
-    match build_string_from_refs(&items) {
-        Ok(s) => s,
-        Err(err) => jit_publish_residual_error_ref(err),
-    }
-}
-
 /// BUILD_STRING residual (`bh_build_string_from_array`): concatenates `parts`
 /// (f-string fragments, in bottom-to-top / source order) into a single `str`
 /// via `Utf8StringBuilder`.  `pyopcode.py BUILD_STRING` reads each fragment

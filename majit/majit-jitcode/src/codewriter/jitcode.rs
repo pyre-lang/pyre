@@ -17,7 +17,6 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use majit_ir::GcRef;
 use serde::{Deserialize, Serialize};
 
 /// What `JitCode._ssarepr` holds: the flattened graph the assembler read,
@@ -380,29 +379,6 @@ impl PartialEq<i64> for ConstSlotR {
 impl From<i64> for ConstSlotR {
     fn from(bits: i64) -> Self {
         Self::new(bits)
-    }
-}
-
-impl ConstSlotR {
-    /// `jitcode.py` `JitCode.constants_r` is a GCREF array. A collection
-    /// rewrites the slot (`incminimark.py` `_trace_drag_out`).
-    pub fn walk_as_gcref(&self, visitor: &mut dyn FnMut(&mut GcRef)) {
-        let mut gcref = GcRef(self.get() as usize);
-        let before = gcref.0;
-        visitor(&mut gcref);
-        if gcref.0 != before {
-            self.set(gcref.0 as i64);
-        }
-    }
-}
-
-impl JitCodeBody {
-    /// Trace every `constants_r` slot in place. `jitcode.py` `JitCode`
-    /// is a GC object and `constants_r` is a field of it.
-    pub fn walk_constants_r_slots(&self, visitor: &mut dyn FnMut(&mut GcRef)) {
-        for cell in self.constants_r.iter() {
-            cell.walk_as_gcref(visitor);
-        }
     }
 }
 
@@ -3055,25 +3031,6 @@ impl LayoutCursor<'_> {
 /// serialized before the flag existed.
 fn bh_gc_managed_default() -> bool {
     true
-}
-
-#[cfg(test)]
-mod constants_r_walk_tests {
-    use super::{ConstSlotR, JitCodeBody};
-
-    #[test]
-    fn walk_constants_r_slots_rewrites_a_moved_referent() {
-        let body = JitCodeBody {
-            constants_r: vec![ConstSlotR::new(0x96E4_C100)],
-            ..JitCodeBody::default()
-        };
-        body.walk_constants_r_slots(&mut |slot| {
-            if slot.0 == 0x96E4_C100 {
-                slot.0 = 0x96E4_D100;
-            }
-        });
-        assert_eq!(body.constants_r[0].get(), 0x96E4_D100);
-    }
 }
 
 #[cfg(test)]

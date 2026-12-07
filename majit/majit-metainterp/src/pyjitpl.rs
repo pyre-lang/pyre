@@ -3550,14 +3550,6 @@ fn walk_framestack_ref_regs(
         if let Some((_, gk)) = frame.greenkey.as_mut() {
             gk.walk_refs(&mut |g| visitor(g));
         }
-        // `jitcode.py` `JitCode.constants_r` is a GCREF field of the
-        // frame's jitcode. Tracing `MIFrame.jitcode` rewrites the pool
-        // (`incminimark.py` `_trace_drag_out`). Interned `ConstPtr`
-        // registers are a second copy of those words; forwarding only
-        // the intern table leaves the pool holding a from-space address
-        // that the next `copy_constants` intern()s
-        // (`id_or_identityhash` / `_find_shadow`).
-        frame.jitcode.walk_constants_r_slots(visitor);
         for slot in frame.ref_regs.iter_mut() {
             // Forward the interned `ConstPtr` table slot; non-Const
             // positions (ResOp / InputArg refs) carry no inline ref.
@@ -32052,32 +32044,6 @@ mod tests {
         assert_eq!(
             ops[0].arg(0).to_opref().as_const_ptr(),
             Some(GcRef(0x92_0000_B000))
-        );
-    }
-
-    #[test]
-    fn walk_active_trace_refs_forwards_jitcode_constants_r() {
-        // `jitcode.py` `JitCode.constants_r` is a GC field. Tracing the
-        // MIFrame traces it. A minor that forwards interned ConstPtr
-        // registers must also rewrite the pool, or the next
-        // `copy_constants` intern()s a from-space word
-        // (`incminimark.py` `id_or_identityhash` / `_find_shadow`).
-        const A: usize = 0x96E4_C100;
-        const B: usize = 0x96E4_D100;
-        let mut meta = MetaInterp::<()>::new(0);
-        let mut b = crate::jitcode::JitCodeBuilder::default();
-        let mut jc = b.finish();
-        jc.body_mut().constants_r = vec![(A as i64).into()];
-        let frame = crate::pyjitpl::MIFrame::new(std::sync::Arc::new(jc), 0);
-        meta.framestack = crate::pyjitpl::MIFrameStack::new(frame);
-        meta.walk_active_trace_refs(|slot| {
-            if slot.0 == A {
-                slot.0 = B;
-            }
-        });
-        assert_eq!(
-            meta.framestack.frames[0].jitcode.constants_r[0].get() as usize,
-            B
         );
     }
 

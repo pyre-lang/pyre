@@ -1781,6 +1781,7 @@ fn walk_jitcode_constant_pool(
     let Some(jc) = sd.jitcodes.get(jitcode_index) else {
         return;
     };
+    let pool_len = jc.payload.jitcode.constants_r.len();
     // The pool cell, not a copy of it. Upstream reaches a run-time write into
     // a prebuilt structure through the write barrier —
     // `_remember_young_pointer_inlined` puts the written-to object on
@@ -1806,7 +1807,16 @@ fn walk_jitcode_constant_pool(
     // `seed_major_root` reject them before any deref, which is what makes
     // handing them the whole pool safe; a fast path that pre-filtered the
     // slots would have to reproduce those gates.
-    jc.payload.jitcode.walk_constants_r_slots(visitor);
+    let pool = jc.payload.jitcode.constants_r.as_slice();
+    for pool_slot in 0..pool_len {
+        let cell = &pool[pool_slot];
+        let mut gcref = majit_ir::GcRef(cell.get() as usize);
+        let before = gcref.0;
+        visitor(&mut gcref);
+        if gcref.0 != before {
+            cell.set(gcref.0 as i64);
+        }
+    }
     // Operand-stack Ref constants captured at codewrite
     // (`const_ref_slots_at_pc`). They are the same GCREFs `constants_r`
     // holds, stored again for registerless rematerialize. A raw `i64`
@@ -1835,7 +1845,12 @@ fn walk_const_ref_slot_table(
 ) {
     for (_off, slots) in table {
         for (_slot, cell) in slots {
-            cell.walk_as_gcref(visitor);
+            let mut gcref = majit_ir::GcRef(cell.get() as usize);
+            let before = gcref.0;
+            visitor(&mut gcref);
+            if gcref.0 != before {
+                cell.set(gcref.0 as i64);
+            }
         }
     }
 }
@@ -8311,9 +8326,6 @@ impl PyreSym {
             |v| ctx.const_int(v),
         );
         // Each slot is read right before its `ConstPtr` is minted (`MIFrame.copy_constants`).
-        // `JitCode.constants_r` is a GC field: intern may collect, so pin the
-        // pool (`shadowstack.py` `push_roots` / `id_or_identityhash`).
-        let _constants_r_root = runtime_jc.pin_constants_r();
         let box_indexes = jc.payload.const_r_box_indexes();
         copy_constants(
             &mut self.registers_r,

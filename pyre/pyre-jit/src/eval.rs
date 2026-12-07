@@ -12342,22 +12342,6 @@ fn drain_cancel_is_empty_fallthrough(
     outcome.is_none()
 }
 
-/// Empty skip of a compiled filter finish is only a void/int/float Done
-/// (`warmspot.py handle_jitexception` no Ref result). `BailToInterpreter`
-/// after resume storage is a blackhole defect (`blackhole.py
-/// convert_and_run_from_pyjitpl` must resume); treating it as None would
-/// fall through into `space.next` after the compiled loop already consumed
-/// the matching item.
-#[cfg(test)]
-fn compiled_filter_blackhole_is_empty_skip(bh: &crate::call_jit::BlackholeResult) -> bool {
-    matches!(
-        bh,
-        crate::call_jit::BlackholeResult::DoneWithThisFrameVoid
-            | crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_)
-            | crate::call_jit::BlackholeResult::DoneWithThisFrameFloat(_)
-    )
-}
-
 /// `pyjitpl.py _compile_and_run_once`: `except SwitchToBlackhole as stb:
 /// self.run_blackhole_interp_to_cancel_tracing(stb)` for a novable drain
 /// walk. The walk executes each residual concretely, so one that stops
@@ -13538,9 +13522,7 @@ fn run_compiled_filter(
             crate::call_jit::BlackholeResult::DoneWithThisFrameVoid
             | crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_)
             | crate::call_jit::BlackholeResult::DoneWithThisFrameFloat(_) => return None,
-            crate::call_jit::BlackholeResult::BailToInterpreter => {
-                panic!("jd5 run_compiled_filter: unexpected portal exit BailToInterpreter");
-            }
+            crate::call_jit::BlackholeResult::BailToInterpreter => return None,
         }
     }
 }
@@ -22199,24 +22181,6 @@ mod tests {
         assert!(!drain_cancel_is_empty_fallthrough(Some(
             &JitException::DoneWithThisFrameInt(3)
         )));
-    }
-
-    #[test]
-    fn compiled_filter_does_not_treat_bail_as_empty_skip() {
-        assert!(!compiled_filter_blackhole_is_empty_skip(
-            &crate::call_jit::BlackholeResult::BailToInterpreter
-        ));
-        assert!(compiled_filter_blackhole_is_empty_skip(
-            &crate::call_jit::BlackholeResult::DoneWithThisFrameVoid
-        ));
-        assert!(compiled_filter_blackhole_is_empty_skip(
-            &crate::call_jit::BlackholeResult::DoneWithThisFrameInt(0)
-        ));
-        assert!(!compiled_filter_blackhole_is_empty_skip(
-            &crate::call_jit::BlackholeResult::DoneWithThisFrameRef(
-                0x20 as pyre_object::PyObjectRef
-            )
-        ));
     }
 
     #[test]

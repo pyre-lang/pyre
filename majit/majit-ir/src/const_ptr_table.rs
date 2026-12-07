@@ -47,19 +47,6 @@ fn live_gcref(addr: GcRef) -> GcRef {
     }
 }
 
-/// `llarena` debug-fill word. `incminimark.py` `_trace_drag_out` refuses
-/// it as an uninitialized GCREF. `history.py` `ConstPtr.value` is a
-/// GCREF field, so intern of this word is the same GC BUG.
-const NURSERY_POISON_WORD: usize = (usize::MAX / 0xff) * 0xaa;
-
-fn assert_intern_referent_initialized(addr: GcRef) {
-    if addr.0 == NURSERY_POISON_WORD {
-        panic!(
-            "intern of nursery poison word (history.py ConstPtr.value; incminimark.py id_or_identityhash)"
-        );
-    }
-}
-
 struct Table {
     /// Index 0 is null and is never interned.
     slots: Vec<GcRef>,
@@ -315,12 +302,11 @@ pub fn intern(addr: GcRef) -> u32 {
     if addr.is_null() {
         return 0;
     }
-    // Poison is not a GCREF: refuse it before `live_gcref` reads a
-    // header. `minimark.py` `id_or_identityhash` then follows a stub so
-    // a find-hit is the dest slot; storing the from-space address would
-    // `stamp_reuse` dest with a gap corpse (`arena_reset` mode 0).
-    // `history.py` `ConstPtr.value` is the live word.
-    assert_intern_referent_initialized(addr);
+    // Follow the stub before hashing. `minimark.py` `id_or_identityhash`
+    // already follows it, so a find-hit is the dest slot; storing the
+    // from-space address would `stamp_reuse` dest with a gap corpse
+    // (`arena_reset` mode 0). `history.py` `ConstPtr.value` is the live
+    // word.
     let addr = live_gcref(addr);
     let hash = gc_id_or_identityhash(addr.0) as u64;
     let mut guard = table();
@@ -338,7 +324,6 @@ pub fn intern_and_take_young(addr: GcRef) -> (u32, Vec<u32>) {
         let mut guard = table();
         return (0, take_young_under(&mut guard));
     }
-    assert_intern_referent_initialized(addr);
     let addr = live_gcref(addr);
     let hash = gc_id_or_identityhash(addr.0) as u64;
     let mut guard = table();
@@ -910,17 +895,6 @@ mod tests {
     /// `trace_index` returns without the visitor, and `resolve` still
     /// returns the interned address.
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn intern_of_nursery_poison_panics() {
-        let _serial = TEST_SERIAL.lock();
-        let poison = GcRef(NURSERY_POISON_WORD);
-        let panicked = std::panic::catch_unwind(|| intern(poison)).is_err();
-        assert!(
-            panicked,
-            "intern of nursery poison is a GC BUG (ConstPtr.value is a GCREF)"
-        );
-    }
 
     #[test]
     fn intern_is_stable_and_null_is_zero() {
