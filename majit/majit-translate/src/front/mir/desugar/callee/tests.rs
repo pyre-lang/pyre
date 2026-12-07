@@ -1854,6 +1854,81 @@ fn fundecl_fn_item_segments_uses_the_registered_instance_leaf() {
     );
 }
 
+/// A bodyless foreign Instantiated FunDecl is still `spec_leaf`
+/// (`FunctionDesc.cachedgraph`). Two substitutions are two leaves.
+#[test]
+fn bodyless_foreign_instance_leaf_is_spec_leaf_per_substitution() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let instantiated = |ty: serde_json::Value| {
+        serde_json::json!({
+            "Instantiated": {
+                "params": {},
+                "kind": "Other",
+                "skip_binder": {
+                    "regions": [],
+                    "types": [ty],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })
+    };
+    let fun = |def_id: u64, ty: serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": {
+                "name": [
+                    ident("core"),
+                    ident("iter"),
+                    ident("position"),
+                    instantiated(ty)
+                ],
+                "span": span.clone(),
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [],
+                    "inline": null,
+                    "rename": null,
+                    "public": true
+                },
+                "is_local": false
+            },
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [],
+                "output": {"Scalar": "Bool"}
+            },
+            "body": "Opaque"
+        })
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [
+                fun(0, serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})),
+                fun(1, serde_json::json!({"Scalar": "Bool"}))
+            ],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("instance fixture parses");
+    let fd_i64 = llbc.fn_by_id(0).expect("position<i64>");
+    let fd_bool = llbc.fn_by_id(1).expect("position<bool>");
+    let leaf_i64 = super::registered_leaf(&llbc, fd_i64);
+    let leaf_bool = super::registered_leaf(&llbc, fd_bool);
+    assert!(leaf_i64.starts_with("position__spec_"), "{leaf_i64}");
+    assert!(leaf_bool.starts_with("position__spec_"), "{leaf_bool}");
+    assert_ne!(leaf_i64, leaf_bool);
+}
+
 /// A call that names a specialized copy stamps identity with that copy's
 /// leaf and `cachedgraph` key, not the base FunDecl leaf.
 #[test]

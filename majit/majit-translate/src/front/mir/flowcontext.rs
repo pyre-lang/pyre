@@ -296,6 +296,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `first` / `last` option (and `copied` / `cloned` of one). One-shot,
     /// from the body, like [`raw_array`].
     pub(in crate::front::mir) item_addr: Vec<bool>,
+    /// Repeat object-pointer `[T; N]` view (`rlist.py` `FixedSizeListRepr`):
+    /// the pair pointer is the GC array, not an integer items address.
+    pub(in crate::front::mir) repeat_view: Vec<bool>,
     /// `slice_next_iter[opt] = Some(iter)` when `opt` is the destination of
     /// `next` on pair-slice iterator local `iter`. One-shot, from the body.
     pub(in crate::front::mir) slice_next_iter: Vec<Option<usize>>,
@@ -1810,6 +1813,7 @@ impl<'a> Lowering<'a> {
         let raw_array = raw_array_roles(body, llbc);
         let slice_next_iter = slice_next_iters(body, llbc);
         let item_addr = item_addr_locals(body, llbc, &slice_next_iter);
+        let repeat_view = objectptr_pair_view_and_repeat(body, llbc).1;
         let owner_start = n_locals + len_shadow.iter().flatten().count();
         let owner_shadow = pair_owner_shadows_of(&len_shadow, owner_start);
         let owner_end = owner_start + owner_shadow.iter().flatten().count();
@@ -2541,6 +2545,7 @@ impl<'a> Lowering<'a> {
             ret_len_slot_local,
             raw_array,
             item_addr,
+            repeat_view,
             slice_next_iter,
             interior_pointer_alias_calls,
             emit_block: block_id.clone(),
@@ -3278,7 +3283,7 @@ impl<'a> Lowering<'a> {
                     items: second,
                 }
             } else {
-                LocalValue::Pair(first, second, owner)
+                LocalValue::Pair(first, second, owner, None)
             });
         }
         for (local, is_addr) in self.item_addr.iter().enumerate() {
@@ -4055,6 +4060,10 @@ impl<'a> Lowering<'a> {
         // Bind a fresh Variable with no element value so `mem_slot` still
         // answers `MemSlot::Index`.
         self.bind_unvalued_index_places();
+        // `EnumerateIteratorRepr.rtype_next` `newtuple` at the Some-arm
+        // entry (`rewire_next_call_sites` keeps the next-call block
+        // recast-clean). The payload local then holds that tuple.
+        self.emit_repeat_enumerate_payloads(mir_bb)?;
         self.positional_aggregate_locals =
             self.block_entry_positional_aggregate_locals[row].clone();
         self.string_byte_view_locals = self.block_entry_string_byte_view_locals[row]
@@ -4325,21 +4334,41 @@ impl<'a> Lowering<'a> {
 
     /// Operand `idx` of a unique tuple aggregate, walking Use copies and
     /// `Option::Some` unwrap (leftover `.1` of `Option<(&K, &mut V)>`).
+    /// `rtuple.py` `TupleRepr.getitem_internal` of that index.
     pub(in crate::front::mir) fn tuple_src_operand(
+        &self,
+        local: usize,
+        idx: usize,
+    ) -> Option<usize> {
+        match self.tuple_src_operand_place(local, idx)?.kind {
+            PlaceKind::Local(i) => Some(i as usize),
+            _ => None,
+        }
+    }
+
+    /// Place of tuple component `idx` (`rtuple.py`
+    /// `TupleRepr.getitem_internal`), including a projected operand.
+    pub(in crate::front::mir) fn tuple_src_operand_place(
         &self,
         mut local: usize,
         idx: usize,
-    ) -> Option<usize> {
+    ) -> Option<Place> {
         for _ in 0..8 {
             let rv = unique_assign_rvalue_in_body(self.body, self.llbc, local)?;
             match rv {
                 Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(&kind) => {
-                    return operand_local(operands.get(idx));
+                    return operand_place(operands.get(idx)?).map(clone_place);
                 }
                 Rvalue::Aggregate(kind, operands)
                     if adt_aggregate_variant_index(&kind) == Some(1) && operands.len() == 1 =>
                 {
-                    local = operand_local(operands.first())?;
+                    match operands.first()? {
+                        Operand::Copy(p) | Operand::Move(p) => match p.kind {
+                            PlaceKind::Local(i) => local = i as usize,
+                            _ => return None,
+                        },
+                        Operand::Const(_) => return None,
+                    }
                 }
                 Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => match src.kind {
                     PlaceKind::Local(i) => local = i as usize,
@@ -6296,7 +6325,7 @@ impl<'a> Lowering<'a> {
                 && shadow.is_none()
                 && matches!(
                     self.local_var.get(local_idx).and_then(|slot| slot.as_ref()),
-                    Some(LocalValue::Pair(_, _, _))
+                    Some(LocalValue::Pair(_, _, _, _))
                 )
             {
                 let owner = self.one_word_of_mut_u8_pair(from_bb, local_idx)?;
@@ -6652,7 +6681,7 @@ impl<'a> Lowering<'a> {
         if !self.owner_is_gc_null(&owner) {
             self.emit_keepalive(mir_bb, owner);
         }
-        if let Some(LocalValue::Pair(_, _, slot)) =
+        if let Some(LocalValue::Pair(_, _, slot, _)) =
             self.local_var.get_mut(local).and_then(Option::as_mut)
         {
             *slot = None;

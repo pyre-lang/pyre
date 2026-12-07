@@ -5478,9 +5478,10 @@ pub(in crate::front::mir) fn identity_segments(
             segments.push(rendered);
         }
     }
-    // `template_name` drops `Instantiated`. Foreign Opaque copies
-    // (`drop_in_place<T>`) have no `__spec_` leaf; the instantiation
-    // args are the occupancy key (`ItemMeta::instantiation`).
+    // `template_name` drops `Instantiated`. A Charon instance occupies
+    // `spec_leaf` (`FunctionDesc.cachedgraph`). HOST_ENV and a
+    // declaration Charon did not instantiate keep this occupancy key
+    // (`ItemMeta::instantiation`).
     if instance_leaf(llbc, fd).is_none() {
         let (type_args, const_args) = identity_instantiation(llbc, fd.item_meta.instantiation());
         if (!type_args.is_empty() || !const_args.is_empty())

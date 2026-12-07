@@ -3182,30 +3182,12 @@ impl RPythonAnnotator {
             // upstream: `self.setbinding(op.result, resultcell)`. The
             // Variable we captured above is a snapshot; mutate the
             // live slot inside block.operations[i].result.
-            //
-            // `ann_cast_int_to_ptr` returns `SomePtr(PtrT.const)`. A dest
-            // stamped `InteriorPtr` (`InteriorPtrRepr.lowleveltype`
-            // nullptr of remaining-pointer Option None) replaces that
-            // with `lltype_to_annotation` so both arms are
-            // `SomeInteriorPtr`. Overlay after consider, before
-            // setbinding: pre-binding InteriorPtr then considering
-            // SomePtr fails `unionof`.
+            // `SomeInteriorPtr` comes from the producing op
+            // (`llannotation.py` `pairtype(SomePtr, SomeInteger).getitem`
+            // / `SomePtr.getattr` → `ll_to_annotation`).
             {
                 let mut blk = block.borrow_mut();
                 if let Hlvalue::Variable(v) = &mut blk.operations[i].result {
-                    let result_cell = match v.concretetype() {
-                        Some(ct)
-                            if matches!(
-                                ct,
-                                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::InteriorPtr(
-                                    _
-                                )
-                            ) =>
-                        {
-                            crate::translator::rtyper::llannotation::lltype_to_annotation(ct)
-                        }
-                        _ => result_cell,
-                    };
                     self.setbinding(v, result_cell);
                 }
             }
@@ -5700,70 +5682,12 @@ mod tests {
     }
 
     #[test]
-    fn dest_interior_ptr_overlay_replaces_consider_before_setbinding() {
-        // Remaining-pointer Option None is `lltype.nullptr` of
-        // `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). Dest is
-        // stamped `InteriorPtr` so `lltype_to_annotation` overlays
-        // consider's `SomePtr` / `SomeInteger` before `setbinding`.
-        // Pre-binding InteriorPtr then considering SomePtr fails `unionof`.
-        use super::super::super::flowspace::model::{BlockRefExt, Link, SpaceOperation};
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            Array, InteriorOffset, InteriorPtr, LowLevelType, Struct,
-        };
-
-        let interior = InteriorPtr {
-            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(
-                LowLevelType::Struct(Box::new(Struct::new(
-                    "Entry",
-                    vec![("value".into(), LowLevelType::Signed)],
-                ))),
-            )))),
-            TO: Box::new(LowLevelType::Signed),
-            offsets: vec![
-                InteriorOffset::Index(0),
-                InteriorOffset::Field("value".into()),
-            ],
-        };
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let graph = mk_graph("none_arm", 1);
-        let startblock = graph.borrow().startblock.clone();
-        let dest = Variable::named("none");
-        dest.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior))));
-        {
-            let mut blk = startblock.borrow_mut();
-            let arg = blk.inputargs[0].clone();
-            blk.operations.push(SpaceOperation::new(
-                "pos",
-                vec![arg],
-                Hlvalue::Variable(dest.clone()),
-            ));
-        }
-        let returnblock = graph.borrow().returnblock.clone();
-        startblock.closeblock(vec![
-            Link::new(
-                vec![Hlvalue::Variable(dest.clone())],
-                Some(returnblock),
-                None,
-            )
-            .into_ref(),
-        ]);
-        ann.addpendinggraph(&graph, &[Some(SomeValue::Integer(SomeInteger::default()))]);
-        ann.complete_pending_blocks()
-            .expect("flowin dest InteriorPtr overlay");
-        let bound = dest.annotation.borrow();
-        assert!(
-            matches!(bound.as_deref(), Some(SomeValue::InteriorPtr(_))),
-            "dest InteriorPtr overlay binds SomeInteriorPtr, got {bound:?}"
-        );
-    }
-
-    #[test]
-    fn getitem_interior_ptr_unions_with_stamped_nullptr_at_return() {
+    fn getitem_interior_ptr_unions_with_getitem_of_parent_nullptr_at_return() {
         // Some of a remaining-pointer Option is `getitem` of
         // `Ptr(GcArray(raw STRUCT))` (`_ptr._expose` → `_interior_ptr`).
-        // None is `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`
-        // (`ann_cast_int_to_ptr`); dest is stamped `InteriorPtr` so
-        // `lltype_to_annotation` overlays consider before `setbinding`.
+        // None is `getitem` of `nullptr(Ptr(PARENTTYPE))`
+        // (`ann_cast_int_to_ptr` of that parent is `SomePtr`; consider of
+        // getitem is `ll_to_annotation` of `_example()[0]`).
         // `mergeinputargs` unions the two `SomeInteriorPtr`s. There is
         // no `SomeNone ∪ SomeInteriorPtr` arm (`llannotation.py`
         // `pairtype(SomePtr, SomeObject).union`).
@@ -5786,29 +5710,28 @@ mod tests {
         let LowLevelValue::InteriorPtr(ip) = item else {
             panic!("GcArray of a raw Struct getitem is an interior pointer, got {item:?}");
         };
-        let interior = ip._TYPE();
         let expected = ll_to_annotation(LowLevelValue::InteriorPtr(ip));
 
         let ann = RPythonAnnotator::new(None, None, None, false);
-        let graph = mk_graph("opt_interior", 3);
+        let graph = mk_graph("opt_interior", 4);
         let startblock = graph.borrow().startblock.clone();
         let returnblock = graph.borrow().returnblock.clone();
         let item_var = Variable::named("item");
         let none_var = Variable::named("none");
-        none_var.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior))));
         {
             let mut blk = startblock.borrow_mut();
             let entries = blk.inputargs[0].clone();
             let index = blk.inputargs[1].clone();
             let flag = blk.inputargs[2].clone();
+            let none_parent = blk.inputargs[3].clone();
             blk.operations.push(SpaceOperation::new(
                 "getitem",
                 vec![entries, index.clone()],
                 Hlvalue::Variable(item_var.clone()),
             ));
             blk.operations.push(SpaceOperation::new(
-                "pos",
-                vec![index],
+                "getitem",
+                vec![none_parent, index],
                 Hlvalue::Variable(none_var.clone()),
             ));
             blk.exitswitch = Some(flag);
@@ -5827,16 +5750,18 @@ mod tests {
             )
             .into_ref(),
         ]);
+        let s_parent = SomeValue::Ptr(SomePtr::new(ptr));
         ann.addpendinggraph(
             &graph,
             &[
-                Some(SomeValue::Ptr(SomePtr::new(ptr))),
+                Some(s_parent.clone()),
                 Some(SomeValue::Integer(SomeInteger::default())),
                 Some(SomeValue::Bool(SomeBool::new())),
+                Some(s_parent),
             ],
         );
         ann.complete_pending_blocks()
-            .expect("getitem ∪ stamped nullptr");
+            .expect("getitem ∪ getitem of parent nullptr");
         let Hlvalue::Variable(ret) = graph.borrow().getreturnvar() else {
             panic!("return var");
         };

@@ -303,7 +303,11 @@ impl<K, V> DoubleEndedIterator for LiveValuesMut<'_, K, V> {
 }
 
 /// Residual `mem::replace` of an entry value (`ll_dict_setitem` overwrite).
+/// `objectmodel.py` `specialize.ll`: distinct InteriorPtr parents
+/// (`ENTRIES` arrays) must not share a graph (`annlowlevel.py`
+/// `LowLevelAnnotatorPolicy.lowlevelspecialize`).
 #[majit_macros::dont_look_inside]
+#[majit_macros::specialize_ll]
 pub(crate) fn replace_value<V>(slot: &mut V, value: V) -> V {
     std::mem::replace(slot, value)
 }

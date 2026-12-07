@@ -3921,21 +3921,20 @@ impl<'a> Lowering<'a> {
     }
 
     /// Array leftover of remaining-pointer `Option<&mut V>` /
-    /// `Option<&T>` (`rptr.py` `InteriorPtrRepr.__init__`). The unique
-    /// leftover Field place of the return (`remaining_pointer_return_field_place`)
-    /// names the parent; a declared-GC owner is instance leftover
-    /// (`&mut owner.value`) and stays classdef-less. A raw Entry
-    /// (`entries[i].value`) returns the parent getitem InteriorPtr
-    /// (`pairtype(PtrRepr, IntegerRepr).rtype_getitem` /
+    /// `Option<&T>` (`rptr.py` `InteriorPtrRepr.__init__`).
+    /// `lltype.py` `ann_nullptr` / `nullptr(T)` takes T from the Some
+    /// leftover this None joins (`annrpython.py` merge / `unionof` of
+    /// None with `SomeInteriorPtr` of the same local). A declared-GC
+    /// owner is instance leftover (`&mut owner.value`) and stays
+    /// classdef-less. A raw Entry (`entries[i].value`) is parent getitem
+    /// InteriorPtr (`pairtype(PtrRepr, IntegerRepr).rtype_getitem` /
     /// `ll_to_annotation` of `_expose(Index)`); leftover dest is
     /// parentptrtype, not `interior_ptr_expose` of the field.
     pub(in crate::front::mir) fn remaining_pointer_option_none_interior_ptr(
         &self,
         option_ty: &TyRef,
+        dest_local: Option<usize>,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::InteriorPtr> {
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            InteriorOffset, InteriorPtr, LowLevelType,
-        };
         if !tyref_option_remaining_pointer_slot(option_ty, self.llbc)
             && !tyref_option_tuple_unique_remaining_pointer(option_ty, self.llbc)
             && !tyref_option_tuple_unique_mut_ref(option_ty, self.llbc)
@@ -3943,7 +3942,32 @@ impl<'a> Lowering<'a> {
         {
             return None;
         }
-        let place = remaining_pointer_return_field_place(self.body, self.llbc)?;
+        let local = dest_local?;
+        let mut found = None;
+        for leftover in leftover_field_places_of_local(self.body, self.llbc, local) {
+            let Some(interior) = self.array_leftover_interior_ptr(&leftover) else {
+                continue;
+            };
+            if let Some(prev) = &found {
+                if prev != &interior {
+                    return None;
+                }
+            } else {
+                found = Some(interior);
+            }
+        }
+        found
+    }
+
+    /// InteriorPtr TYPE of an array leftover Field place
+    /// (`rptr.py` `InteriorPtrRepr.__init__` / `lltype.py` `ann_nullptr`).
+    fn array_leftover_interior_ptr(
+        &self,
+        place: &Place,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::InteriorPtr> {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            InteriorOffset, InteriorPtr, LowLevelType,
+        };
         let PlaceKind::Projection(inner, elem) = &place.kind else {
             return None;
         };
@@ -3968,7 +3992,7 @@ impl<'a> Lowering<'a> {
     /// `FromResidual::from_residual` of remaining-pointer `Option<&mut V>`
     /// is `None` (`option.rs` `from_residual`). None is `lltype.nullptr`
     /// of `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`) so the
-    /// return merge with the Some leftover is `SomeInteriorPtr`.
+    /// return merge with the Some leftover is `SomePtr` of that Ptr.
     pub(in crate::front::mir) fn try_lower_remaining_pointer_option_from_residual(
         &mut self,
         mir_bb: usize,
@@ -3986,12 +4010,12 @@ impl<'a> Lowering<'a> {
             return Ok(false);
         }
         if self
-            .remaining_pointer_option_none_interior_ptr(&call.dest.ty)
+            .remaining_pointer_option_none_interior_ptr(&call.dest.ty, Some(dest_local))
             .is_none()
         {
             return Ok(false);
         }
-        let nullc = self.push_niche_null_ptr(mir_bb, &call.dest.ty);
+        let nullc = self.push_niche_null_ptr(mir_bb, &call.dest.ty, Some(dest_local));
         self.local_var[dest_local] = Some(LocalValue::One(nullc));
         let bb_id = self.emit_bb(mir_bb);
         let target_bb = self.block_id[target];
@@ -4020,6 +4044,7 @@ impl<'a> Lowering<'a> {
         &mut self,
         mir_bb: usize,
         option_ty: &TyRef,
+        dest_local: Option<usize>,
     ) -> Variable {
         let bb_id = self.emit_bb(mir_bb);
         // Overlay raw-struct payload (`*mut SomeRawStruct`): the Some
@@ -4038,18 +4063,16 @@ impl<'a> Lowering<'a> {
         // Remaining-pointer `Option<&mut V>` / `Option<&T>` whose Some
         // is an array leftover (`entries[i].value`): None is
         // `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`
-        // (`ann_cast_int_to_ptr`). Dest is stamped `InteriorPtr` so
-        // both arms are `SomeInteriorPtr`. Instance leftover
+        // (`ann_cast_int_to_ptr` → `SomePtr(PtrT)`). Dest is that
+        // already-lowered Ptr (`rptr.py` `InteriorPtrRepr.__init__`);
+        // `history.py` `getkind` rejects `InteriorPtr`. Instance leftover
         // (`&mut owner.value`) keeps classdef-less `null_mut`.
-        if let Some(interior) = self.remaining_pointer_option_none_interior_ptr(option_ty) {
-            use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        if let Some(interior) =
+            self.remaining_pointer_option_none_interior_ptr(option_ty, dest_local)
+        {
             use crate::translator::rtyper::rmodel::{InteriorPtrRepr, Repr};
-            let ll = InteriorPtrRepr::new(interior.clone())
-                .lowleveltype()
-                .clone();
-            let v = emit_typed_nullptr(&mut self.graph, bb_id, ll);
-            v.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior))));
-            return v;
+            let ll = InteriorPtrRepr::new(interior).lowleveltype().clone();
+            return emit_typed_nullptr(&mut self.graph, bb_id, ll);
         }
         // `Option<*mut c_void>` / `*mut c_void` is `rffi.VOIDP`
         // (`rffi.py` `VOIDP`). None is `cast_int_to_ptr(VOIDP, 0)`

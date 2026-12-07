@@ -271,9 +271,6 @@ fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
         return;
     };
     let ty = match carrier {
-        LowLevelType::InteriorPtr(interior) => interior
-            .repr_lowleveltype()
-            .expect("lowered interior reference must have an InteriorPtrRepr lowleveltype"),
         LowLevelType::Ptr(ref ptr)
             if matches!(&ptr.TO, PtrTarget::Struct(st)
                 if st._hints.get("interior_ptr_type") == Some(&ConstValue::Bool(true))) =>
@@ -303,26 +300,48 @@ fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
     }
 }
 
-/// Same spelling-shape check [`derive_subject_inputcells`] uses to
-/// seed `Option<fn>` as `s_None` and a bare `fn` as Impossible.
-/// Shared with `fn_ptr_annotation_incoming`.
-pub(crate) fn fn_ptr_input_seeds_s_none(root: &str) -> bool {
-    majit_ir::descr::option_payload_spelling(root)
+/// Input seed for a function-pointer spelling (`llannotation.py`
+/// `SomePtr`; `lltype.py` `ann_nullptr`; `rpbc.py`
+/// `FunctionsPBCRepr.lowleveltype` `Ptr(FuncType)`).
+///
+/// `Option<fn>` is a nullable low-level pointer: `SomePtr`. A
+/// Python-level function set that can be None is
+/// `SomePBC(can_be_None=True)` (`store_profilefunc` /
+/// `profilefunc_pbc_or_none`, a prior arm). A bare `fn` stays
+/// Impossible so callers' `pycall` unions the family
+/// (`description.py` `FunctionDesc.pycall`). A stored `Ptr(FuncType)`
+/// SomePtr (`lltype.py` `lltype_to_annotation`) is kept. Field attrs
+/// stay Impossible until setattr (`classdesc.py`
+/// `ClassDef.generalize_attr`) so a field does not union
+/// `SomePtr ∪ SomePBC` (`llannotation.py`
+/// `pairtype(SomePtr, SomeObject).union`).
+pub(crate) fn fn_ptr_input_seed(
+    root: &str,
+    existing: Option<&crate::annotator::model::SomeValue>,
+    bk: Option<&crate::annotator::bookkeeper::Bookkeeper>,
+) -> Option<crate::annotator::model::SomeValue> {
+    use crate::annotator::model::SomeValue;
+    let s_fn = crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in(root, bk)?;
+    if majit_ir::descr::option_payload_spelling(root)
         .is_some_and(crate::annotator::bookkeeper::is_fn_type_spelling)
+    {
+        Some(s_fn)
+    } else if matches!(existing, Some(SomeValue::Ptr(_))) {
+        existing.cloned()
+    } else {
+        Some(SomeValue::Impossible)
+    }
 }
 
 /// `stamp_fn_ptr` on fn-typed Inputs and untyped `null_fn` dests
 /// (`FunctionsPBCRepr.lowleveltype` / `ann_nullptr` `SomePtr`).
 ///
-/// A fn-spelled `OpKind::Input` takes the same seed
-/// [`derive_subject_inputcells`] does: a bare `fn` is Impossible and
-/// keeps `Ptr(FuncType)` (`FunctionsPBCRepr.lowleveltype`);
-/// `Option<fn>` is `s_None` and stamps `NoneRepr` Void
-/// (`rnone.py` `NoneRepr.lowleveltype`; `rtyper.py` `getrepr` of
-/// `SomeNone`). A spelled `null_fn` dest is `NoneRepr` Void
-/// (`fn_null_constant`). Copy `Ptr(FuncType)` onto phi dests that
-/// receive a live fn (`propagate_fn_ptr_stamps`). Twins inherit
-/// the stamp through [`seed_variable`].
+/// A fn-spelled `OpKind::Input` stamps `Ptr(FuncType)` for both a
+/// bare `fn` and `Option<fn>` (`FunctionsPBCRepr.lowleveltype`;
+/// `history.getkind` `'int'`). A spelled `null_fn` dest is
+/// `NoneRepr` Void (`fn_null_constant`). Copy `Ptr(FuncType)` onto
+/// phi dests that receive a live fn (`propagate_fn_ptr_stamps`).
+/// Twins inherit the stamp through [`seed_variable`].
 fn stamp_fn_ptr_legacy_dests(legacy: &FunctionGraph) {
     use crate::model::ValueType;
     for block in &legacy.blocks {
@@ -338,15 +357,11 @@ fn stamp_fn_ptr_legacy_dests(legacy: &FunctionGraph) {
                 } if crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in(root, None)
                     .is_some() =>
                 {
-                    if fn_ptr_input_seeds_s_none(root) {
-                        dest.set_concretetype(Some(LowLevelType::Void));
-                    } else {
-                        crate::front::mir::stamp_fn_ptr_spelling(
-                            dest,
-                            root,
-                            crate::ErrorCarrierSpec::default(),
-                        );
-                    }
+                    crate::front::mir::stamp_fn_ptr_spelling(
+                        dest,
+                        root,
+                        crate::ErrorCarrierSpec::default(),
+                    );
                 }
                 OpKind::Call {
                     target,
@@ -6686,38 +6701,18 @@ pub(crate) fn derive_subject_inputcells(
             // A function pointer is the same Int bank (`history.getkind` of
             // `Ptr(FuncType)`) named `fn(inputs) -> output` /
             // `Option<fn(inputs) -> output>`. `valuetype_to_someshell` would
-            // seed `SomeInteger`. A bare `fn` seeds `Impossible` so callers'
-            // `pycall` unions the family (`description.py`
-            // `FunctionDesc.pycall`). `Option<fn>` None is `s_None`
-            // (`store_profilefunc` setattr of None noneifies; consider_op
-            // blocks on an Impossible arg). Seeding `SomePtr` unions
-            // `SomePtr ∪ SomePBC` (`llannotation.py`
-            // `pairtype(SomePtr, SomeObject).union`).
-            // `fn_ptr_somevalue_for_spelling_in` is the recogniser.
+            // seed `SomeInteger`. [`fn_ptr_input_seed`]: `Option<fn>` is
+            // `SomePtr` (`ann_nullptr`); a bare `fn` is Impossible so
+            // callers' `pycall` unions the family (`description.py`
+            // `FunctionDesc.pycall`).
             if let Some(root) = class_root.as_deref()
-                && crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in(
+                && let Some(s_fn) = fn_ptr_input_seed(
                     root,
+                    var.annotation.borrow().as_deref(),
                     bookkeeper.map(|bk| bk.as_ref()),
                 )
-                .is_some()
             {
-                if fn_ptr_input_seeds_s_none(root) {
-                    cells.push(crate::annotator::model::s_none());
-                } else if let Some(existing) = var.annotation.borrow().as_ref()
-                    && matches!(
-                        existing.as_ref(),
-                        crate::annotator::model::SomeValue::Ptr(_)
-                    )
-                {
-                    // A stored `Ptr(FuncType)` already annotated as SomePtr
-                    // (`lltype.py` `lltype_to_annotation` / `SomePtr.call`)
-                    // is the typed function pointer. An unannotated Input
-                    // stays Impossible so callers' `pycall` unions the
-                    // family (`description.py` `FunctionDesc.pycall`).
-                    cells.push(existing.as_ref().clone());
-                } else {
-                    cells.push(crate::annotator::model::SomeValue::Impossible);
-                }
+                cells.push(s_fn);
                 continue;
             }
             // A `#[repr(transparent)]` scalar wrapper is the inner word
@@ -7864,7 +7859,7 @@ fn function_graph_to_flowspace_inner(
 
     // Skip-path Input / `null_fn` dests have no MIR `stamp_fn_ptr`.
     // Stamp the seed's repr before twins are allocated
-    // (`FunctionsPBCRepr.lowleveltype` / `NoneRepr` Void).
+    // (`FunctionsPBCRepr.lowleveltype` / spelled `null_fn` `NoneRepr`).
     stamp_fn_ptr_legacy_dests(legacy);
 
     // `{vtable}` `method_*` FieldReads that only feed a family-keyed
@@ -8801,16 +8796,13 @@ mod tests {
             };
             let carrier = interior.repr_lowleveltype().unwrap();
             let null = Variable::new();
-            null.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior.clone()))));
+            null.set_concretetype(Some(carrier.clone()));
             let null_twin = seed_variable(&null);
             let s_null = lltype_to_annotation(null_twin.concretetype().unwrap());
             let s_allocated = lltype_to_annotation(carrier.clone());
             assert_eq!(unionof([&s_null, &s_allocated]).unwrap(), s_allocated);
             assert_eq!(null_twin.concretetype(), Some(carrier.clone()));
-            assert!(matches!(
-                null.concretetype(),
-                Some(LowLevelType::InteriorPtr(_))
-            ));
+            assert_eq!(null.concretetype(), Some(carrier.clone()));
 
             let allocated = Variable::new();
             allocated.set_concretetype(Some(carrier.clone()));
@@ -8842,9 +8834,15 @@ mod tests {
             TO: Box::new(LowLevelType::Signed),
             offsets: vec![InteriorOffset::Field("value".into())],
         };
+        // Field-only `InteriorPtrRepr.lowleveltype` is parentptrtype
+        // (`rptr.py` `InteriorPtrRepr.__init__`). The adapter copies
+        // that already-lowered `Ptr(PARENTTYPE)` when the source
+        // carries `SomeInteriorPtr` (`ll_to_annotation` of `_interior_ptr`).
         let expected = field.repr_lowleveltype().unwrap();
         let source = Variable::new();
-        source.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(field))));
+        source.set_concretetype(Some(expected.clone()));
+        *source.annotation.borrow_mut() =
+            Some(Rc::new(SomeValue::InteriorPtr(SomeInteriorPtr::new(field))));
         assert_eq!(seed_variable(&source).concretetype(), Some(expected));
     }
 
@@ -9945,7 +9943,8 @@ mod tests {
     }
 
     #[test]
-    fn derive_subject_inputcells_seeds_option_fn_int_input_as_s_none() {
+    fn derive_subject_inputcells_seeds_option_fn_int_input_as_someptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
         let mut graph = LegacyGraph::new("takes_option_fn");
         let entry = graph.startblock;
         let f_var = graph
@@ -9965,15 +9964,21 @@ mod tests {
         let cells = derive_subject_inputcells(&graph, None)
             .expect("Option<fn> Input must project to a definite SomeValue cell");
         assert_eq!(cells.len(), 1);
-        assert!(
-            matches!(cells[0], SomeValue::None_(_)),
-            "Int + class_root Option<fn> must seed s_None, got {:?}",
-            cells[0],
-        );
+        match &cells[0] {
+            SomeValue::Ptr(p) => assert!(
+                matches!(p.ll_ptrtype.TO, PtrTarget::Func(_)),
+                "Int + class_root Option<fn> must seed SomePtr(FuncType), got {:?}",
+                cells[0],
+            ),
+            other => {
+                panic!("Int + class_root Option<fn> must seed SomePtr(FuncType), got {other:?}")
+            }
+        }
     }
 
     #[test]
-    fn stamp_fn_ptr_legacy_dests_option_fn_input_is_void() {
+    fn stamp_fn_ptr_legacy_dests_option_fn_input_is_ptr_functype() {
+        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
         for class_root in ["Option<fn>", "Option<fn() -> i64>"] {
             let mut graph = LegacyGraph::new("takes_option_fn");
             let entry = graph.startblock;
@@ -9991,12 +9996,10 @@ mod tests {
                 .unwrap();
             graph.push_inputarg_var(entry, f_var.clone());
             stamp_fn_ptr_legacy_dests(&graph);
-            assert_eq!(
-                f_var.concretetype(),
-                Some(LowLevelType::Void),
-                "{class_root} Input seeded s_None is NoneRepr Void, got {:?}",
-                f_var.concretetype(),
-            );
+            match f_var.concretetype() {
+                Some(LowLevelType::Ptr(ref p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
+                other => panic!("{class_root} Input stamps Ptr(FuncType), got {other:?}"),
+            }
         }
     }
 

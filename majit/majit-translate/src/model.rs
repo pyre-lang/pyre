@@ -9879,27 +9879,17 @@ pub fn try_getkind(
             GcKind::Raw => Ok(ConcreteType::Signed),
             GcKind::Gc | GcKind::Prebuilt => Ok(ConcreteType::GcRef),
         },
-        // Overlay stamp of remaining-pointer Option None
-        // (`InteriorPtrRepr.lowleveltype` nullptr / `ann_cast_int_to_ptr`).
-        // `history.py` `getkind` names a Ptr; the kind is getkind of
-        // that pointer (`rptr.py` `InteriorPtrRepr.__init__`).
-        LowLevelType::InteriorPtr(ip) => match ip.repr_lowleveltype() {
-            Some(ll) => try_getkind(
-                &ll,
-                supports_floats,
-                supports_longlong,
-                supports_singlefloats,
-            ),
-            None => Err(GetkindError::NotSupported),
-        },
-        // Not a valid `concretetype`. `history.py` raises
+        // Not a valid `concretetype`. `history.py` `getkind` raises
         // `NotImplementedError("type %s not supported" % TYPE)`.
+        // `InteriorPtr` is replaced by `InteriorPtrRepr.lowleveltype`
+        // (`rptr.py` `InteriorPtrRepr.__init__`) before this boundary.
         LowLevelType::Func(_)
         | LowLevelType::Struct(_)
         | LowLevelType::Array(_)
         | LowLevelType::FixedSizeArray(_)
         | LowLevelType::Opaque(_)
-        | LowLevelType::ForwardReference(_) => Err(GetkindError::NotSupported),
+        | LowLevelType::ForwardReference(_)
+        | LowLevelType::InteriorPtr(_) => Err(GetkindError::NotSupported),
     }
 }
 
@@ -13246,11 +13236,10 @@ mod tests {
     }
 
     #[test]
-    fn getkind_interior_ptr_is_kind_of_repr_lowleveltype() {
-        // Overlay stamp of remaining-pointer Option None
-        // (`InteriorPtrRepr.lowleveltype` nullptr). `history.py` `getkind`
-        // names a Ptr; the kind is getkind of that pointer
-        // (`rptr.py` `InteriorPtrRepr.__init__`).
+    fn getkind_interior_ptr_is_not_supported() {
+        // `history.py` `getkind` rejects `InteriorPtr`. The rtyper
+        // replaces it with `InteriorPtrRepr.lowleveltype`
+        // (`rptr.py` `InteriorPtrRepr.__init__`) before this boundary.
         use crate::translator::rtyper::lltypesystem::lltype::{
             Array, InteriorOffset, InteriorPtr, LowLevelType, Struct,
         };
@@ -13268,12 +13257,14 @@ mod tests {
             )))),
             offsets: vec![InteriorOffset::Index(0)],
         };
-        let ll = interior
-            .repr_lowleveltype()
-            .expect("Index leftover is Ptr({ptr, index})");
         assert_eq!(
-            getkind(&LowLevelType::InteriorPtr(Box::new(interior))),
-            getkind(&ll)
+            try_getkind(
+                &LowLevelType::InteriorPtr(Box::new(interior)),
+                true,
+                true,
+                true
+            ),
+            Err(GetkindError::NotSupported)
         );
     }
 

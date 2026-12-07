@@ -471,6 +471,60 @@ pub(in crate::front::mir) fn interior_field_offset_names(var: &Variable) -> Opti
     if names.is_empty() { None } else { Some(names) }
 }
 
+/// `TupleRepr.newtuple` builds a `SomeTuple` whose items are the
+/// argument annotations. Item 1 of an enumerate payload is
+/// `SomeInteriorPtr` (`EnumerateIteratorRepr.rtype_next`).
+pub(in crate::front::mir) fn stamp_tuple_from_item_vars(tuple: &Variable, items: &[Variable]) {
+    use crate::annotator::model::{KnownType, SomeObject, SomeTuple, SomeValue};
+    let mut anns = Vec::with_capacity(items.len());
+    let mut has_interior = false;
+    for item in items {
+        match item.annotation.borrow().as_deref() {
+            Some(ann) => {
+                if matches!(ann, SomeValue::InteriorPtr(_)) {
+                    has_interior = true;
+                }
+                anns.push(ann.clone());
+            }
+            None => anns.push(SomeValue::Object(SomeObject::new(KnownType::Object, true))),
+        }
+    }
+    if !has_interior {
+        return;
+    }
+    *tuple.annotation.borrow_mut() = Some(std::rc::Rc::new(SomeValue::Tuple(SomeTuple::new(anns))));
+}
+
+/// `rtuple.py` `TupleRepr.getitem_internal`: `llresult = lltypes[index]`.
+/// A `FieldRead` of `__pos_N` copies that item from the tuple's
+/// `SomeTuple`, not from a later `FieldWrite` scan.
+pub(in crate::front::mir) fn stamp_tuple_item_from_parent(
+    base: &Variable,
+    field_name: &str,
+    res: &Variable,
+) {
+    use crate::annotator::model::SomeValue;
+    let Some(rest) = field_name.strip_prefix("__pos_") else {
+        return;
+    };
+    let Ok(idx) = rest.parse::<usize>() else {
+        return;
+    };
+    let cell = base.annotation.borrow();
+    let Some(SomeValue::Tuple(tuple)) = cell.as_deref() else {
+        return;
+    };
+    let Some(item) = tuple.items.get(idx) else {
+        return;
+    };
+    if !matches!(item, SomeValue::InteriorPtr(_)) {
+        return;
+    }
+    let cloned = std::rc::Rc::new(item.clone());
+    drop(cell);
+    *res.annotation.borrow_mut() = Some(cloned);
+}
+
 /// `FrameState.copy` mints a fresh id and leaves `annotation` unset
 /// (`Variable(v)`). A `SomeInteriorPtr` is copied into a new `Rc` so a
 /// later longer path does not mutate the predecessor's handle.
@@ -2896,6 +2950,37 @@ impl<'a> Lowering<'a> {
             self.emit_slice_setitem(mir_bb, addr, index, kind, value, &item_ty);
             return Ok(());
         }
+        // `*slot = v` of an index-only interior (`InteriorPtrRepr` offsets
+        // `[Index(0)]`): `setarrayitem_gc` on the parent array
+        // (`jtransform.py` `rewrite_op_setarrayitem`).
+        if matches!(elem, ProjectionElem::Atom(ref s) if s == "Deref")
+            && let Some(local) = inner_local
+            && let Some(interior) = self.index_only_interior_word(local)
+        {
+            let bb_id = self.emit_bb(mir_bb);
+            let item_ty = clone_tyref(&inner.ty);
+            let words = self.unpack_item_interior(bb_id, interior, &item_ty);
+            let array_type_id = words
+                .array_type_id
+                .or_else(|| Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()));
+            let nolength =
+                crate::front::typestr::nolength_from_array_type_id(array_type_id.as_deref());
+            let gckind = crate::front::typestr::gckind_from_array_type_id(array_type_id.as_deref());
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::ArrayWrite {
+                    base: words.array_ptr,
+                    index: words.index,
+                    value,
+                    item_ty: ValueType::Ref(None),
+                    array_type_id,
+                    array: words.array,
+                    nolength,
+                    gckind,
+                },
+            });
+            return Ok(());
+        }
         // Container shape, captured before `inner` is consumed below —
         // the write-side counterpart of the `resolve_place` Field arm.
         let base_is_deref = inner.is_deref_projection();
@@ -4339,6 +4424,31 @@ impl<'a> Lowering<'a> {
         LinkArg::Value(narrowed)
     }
 
+    /// Int → declared pointer: 1-arg `lltype.cast_int_to_ptr` then
+    /// [`Self::recast_gcref_word_to_registered_dest`] (`rbuiltin.py`
+    /// `rtype_cast_int_to_ptr`). A GCREF dest stays SomePtr
+    /// (`ann_cast_int_to_ptr`). Shared by UnaryOp Cast and `Rvalue::Cast`.
+    fn emit_int_to_declared_ptr(
+        &mut self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        dst_kind: ValueType,
+        arg: Variable,
+        segments: Vec<String>,
+    ) -> Variable {
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let op = OpKind::Call {
+            target: CallTarget::function_path(segments),
+            args: crate::model::call_args(vec![arg]),
+            result_ty: dst_kind,
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.push_op_with_result_var(bb_id, op, res.clone());
+        self.recast_gcref_word_to_registered_dest(bb_id, dest_ty, res)
+    }
+
     /// Narrow a GCREF word onto a registered GC pointer dest (`PyObjectRef`).
     /// `cast_gcref_to_instance` (`rgc.py`) / `annotationoftype`
     /// (`signature.py`) of the class: `SomeInstance(class, can_be_None)`.
@@ -5666,9 +5776,15 @@ impl<'a> Lowering<'a> {
                     // (`jtransform.py rewrite_op_cast_opaque_ptr`), then
                     // narrow to the dest class: a GCREF orig used as
                     // `PyObjectRef` must become `SomeInstance(PyObject)`,
-                    // not keep `SomePtr(GCREF)`. A flavor-raw dest is
-                    // int-banked (`rclass.py getgcflavor`); folding would
-                    // leave a GC `*const ()` actual against FUNC.ARGS Int.
+                    // not keep `SomePtr(GCREF)`. Dest GCREF of a classed
+                    // orig is `cast_instance_to_gcref` (`rgc.py`). A
+                    // flavor-raw dest is int-banked (`rclass.py
+                    // getgcflavor`); folding would leave a GC `*const ()`
+                    // actual against FUNC.ARGS Int. A true integer dest
+                    // GCREF (`(raw as usize + H) as GCREF`) is not in
+                    // this map: `int_add` is not `cast_ptr_to_int`, so
+                    // it falls through to `emit_int_to_declared_ptr`
+                    // (`rbuiltin.py` `rtype_cast_int_to_ptr`).
                     if matches!(dst_kind, ValueType::Ref(_) | ValueType::Str)
                         && flavor_raw_pointer_class_root(
                             dest_ty,
@@ -5760,6 +5876,21 @@ impl<'a> Lowering<'a> {
                             .and_then(|s| cast_call_segments(s, &dst_kind))
                         {
                             Some(segments) => {
+                                // 1-arg `ann_cast_int_to_ptr` is SomePtr(GCREF).
+                                // A registered GC dest (`PyObjectRef`) is
+                                // `cast_gcref_to_instance` / `annotationoftype`.
+                                if matches!(src_kind, Some(ValueType::Int | ValueType::Unsigned))
+                                    && matches!(dst_kind, ValueType::Ref(_))
+                                {
+                                    let recast = self.emit_int_to_declared_ptr(
+                                        mir_bb,
+                                        dest_ty,
+                                        dst_kind.clone(),
+                                        arg,
+                                        segments,
+                                    );
+                                    return Ok((None, recast));
+                                }
                                 let res = self
                                     .graph
                                     .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -5773,18 +5904,6 @@ impl<'a> Lowering<'a> {
                                     args: crate::model::call_args(vec![arg]),
                                     result_ty: dst_kind.clone(),
                                 };
-                                // 1-arg `ann_cast_int_to_ptr` is SomePtr(GCREF).
-                                // A registered GC dest (`PyObjectRef`) is
-                                // `cast_gcref_to_instance` / `annotationoftype`.
-                                if matches!(src_kind, Some(ValueType::Int | ValueType::Unsigned))
-                                    && matches!(dst_kind, ValueType::Ref(_))
-                                {
-                                    let bb_id = self.emit_bb(mir_bb);
-                                    self.graph.push_op_with_result_var(bb_id, op, res.clone());
-                                    let recast = self
-                                        .recast_gcref_word_to_registered_dest(bb_id, dest_ty, res);
-                                    return Ok((None, recast));
-                                }
                                 (Some(op), res)
                             }
                             // Same bank (or a bank pair with no host cast
@@ -6524,6 +6643,21 @@ impl<'a> Lowering<'a> {
                     }
                     return Ok((Some(bank), converted));
                 }
+                // Int → Ref: `lltype.cast_int_to_ptr`. UnaryOp Cast already
+                // emits this (`cast_call_segments` / `rbuiltin.py`
+                // `rtype_cast_int_to_ptr`). rustc `as GCREF` after integer
+                // add is `Rvalue::Cast` (`PtrWithExposedProvenance`);
+                // aliasing the Signed word onto the GCREF dest
+                // (`Some((raw as usize + H) as GCREF)`) is the producer
+                // of `real=Signed` on Option::branch `self`.
+                if matches!(src_kind, Some(ValueType::Int | ValueType::Unsigned))
+                    && matches!(dst_kind, ValueType::Ref(_))
+                    && let Some(src) = src_kind.as_ref()
+                    && let Some(segments) = cast_call_segments(src, &dst_kind)
+                {
+                    let recast = self.emit_int_to_declared_ptr(mir_bb, &ty, dst_kind, v, segments);
+                    return Ok((None, recast));
+                }
                 Ok((None, v))
             }
             // `Len(place)` — slice / array length. Synthetic 1-arg
@@ -6684,7 +6818,7 @@ impl<'a> Lowering<'a> {
                         Ok((Some(OpKind::ConstNone), res))
                     }
                     AggregateShape::NicheNull => {
-                        let nullc = self.push_niche_null_ptr(mir_bb, dest_ty);
+                        let nullc = self.push_niche_null_ptr(mir_bb, dest_ty, dest_local);
                         Ok((None, nullc))
                     }
                     AggregateShape::Operand { index, transparent } => {
@@ -7367,6 +7501,7 @@ impl<'a> Lowering<'a> {
                 // `eq(..., False)`.
                 if self.tyref_is_niche_option_ptr(&place.ty) {
                     let option_ty = clone_tyref(&place.ty);
+                    let option_local = place_root_local(&place);
                     let mut base = self.resolve_place(mir_bb, place)?;
                     // GCREF payload: Discriminant is `ptr_nonzero`
                     // (`lltype.py` `SomePtr.bool`). `is_(SomePtr, ConstNone)`
@@ -7413,7 +7548,7 @@ impl<'a> Lowering<'a> {
                         self.niche_disc_vars.insert(res.id());
                         return Ok((None, res));
                     }
-                    let nullc = self.push_niche_null_ptr(mir_bb, &option_ty);
+                    let nullc = self.push_niche_null_ptr(mir_bb, &option_ty, option_local);
                     // Preserve PyPy's identity test: first compute
                     // `base is None`, then negate that bool for the Rust
                     // discriminant (`Some` = 1). `ne` would dispatch to value
@@ -11631,6 +11766,8 @@ impl<'a> Lowering<'a> {
         if dyn_vtable {
             field = field.with_vec_part(crate::model::VecFieldPart::FatVtable);
         }
+        let field_base = base.clone();
+        let field_name_for_ann = field.name.clone();
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::FieldRead {
@@ -11640,6 +11777,7 @@ impl<'a> Lowering<'a> {
                 pure: false,
             },
         });
+        stamp_tuple_item_from_parent(&field_base, &field_name_for_ann, &res);
         if read_rstr_attr {
             stamp_as_rstr_str(&res);
             self.exception_rstr_attr_vars.push(res.clone());
@@ -12262,8 +12400,8 @@ impl<'a> Lowering<'a> {
 
     /// `*(tuple.1) = v` leftover of a remaining-pointer field
     /// (`InteriorPtrRepr.rtype_setattr`). The tuple dest stays `One`;
-    /// store through the remaining-pointer operand or the unique field
-    /// place (`leftover_field_place_of_local`).
+    /// store through component `idx` (`rtuple.py`
+    /// `TupleRepr.getitem_internal`).
     fn leftover_remaining_pointer_store_at_use(
         &mut self,
         mir_bb: usize,
@@ -12275,15 +12413,35 @@ impl<'a> Lowering<'a> {
         if !tyref_remaining_mut_pointer_slot(inner_ty, self.llbc) {
             return Ok(false);
         }
-        if let Some((_, idx)) = field_elem.field_payload().and_then(indexed_field_parts)
-            && let Some(src) = self.tuple_src_operand(owner, idx)
+        let Some((_, idx)) = field_elem.field_payload().and_then(indexed_field_parts) else {
+            return Ok(false);
+        };
+        if let Some(src) = self.tuple_src_operand(owner, idx)
             && self.field_interior_store_at_use(mir_bb, src, value.clone())?
         {
             return Ok(true);
         }
-        let Some(place) = leftover_field_place_of_local(self.body, self.llbc, owner) else {
+        let Some(place) = self.tuple_src_operand_place(owner, idx) else {
             return Ok(false);
         };
+        if tyref_remaining_mut_pointer_slot(&place.ty, self.llbc) {
+            let ptr = self.resolve_place(mir_bb, clone_place(&place))?;
+            let stored = value.as_variable().cloned().ok_or_else(|| {
+                LowerError::Schema(format!(
+                    "bb{mir_bb}: remaining-pointer leftover store of a constant"
+                ))
+            })?;
+            let bb_id = self.emit_bb(mir_bb);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::StoreThroughPtr {
+                    ptr,
+                    value: stored,
+                    raw: None,
+                },
+            });
+            return Ok(true);
+        }
         let Some(repr) = self.field_interior_repr_from_place(&place) else {
             return Ok(false);
         };
@@ -12751,7 +12909,7 @@ impl<'a> Lowering<'a> {
                     self.local_var
                         .get(i as usize)
                         .and_then(|slot| slot.as_ref()),
-                    Some(LocalValue::Pair(_, _, _))
+                    Some(LocalValue::Pair(_, _, _, _))
                 ) =>
             {
                 // A window's one-word consumer sees the `CCHARP` data
@@ -12808,7 +12966,7 @@ impl<'a> Lowering<'a> {
                 let addr = self.item_addr_var(mir_bb, i as usize)?;
                 let value_ty = self.with_item_class_root(self.value_type_of(&place_ty), &place_ty);
                 let helper_ty = Self::pair_helper_item_ty(majit_ir::rvec::VecItemKind::Ref);
-                let null = self.push_niche_null_ptr(mir_bb, &place_ty);
+                let null = self.push_niche_null_ptr(mir_bb, &place_ty, Some(i as usize));
                 let null = self.retype_word(mir_bb, null, &value_ty, &helper_ty);
                 let item = self.emit_path_call(
                     mir_bb,
@@ -13761,16 +13919,19 @@ impl<'a> Lowering<'a> {
                         let res = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        let field_base = base.clone();
+                        let field_name = format!("__pos_{idx}");
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
                             kind: OpKind::FieldRead {
                                 base,
-                                field: FieldDescriptor::new(format!("__pos_{idx}"), Some(owner))
+                                field: FieldDescriptor::new(field_name.clone(), Some(owner))
                                     .with_inline_vec(inline_vec),
                                 ty,
                                 pure: false,
                             },
                         });
+                        stamp_tuple_item_from_parent(&field_base, &field_name, &res);
                         stamp_raw_u8_ccharp(&res, &place_ty, self.llbc);
                         stamp_fn_ptr(
                             &res,

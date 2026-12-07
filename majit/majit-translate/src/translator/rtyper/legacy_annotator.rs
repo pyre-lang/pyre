@@ -1585,15 +1585,17 @@ fn fn_const_registered_host(bk: &Bookkeeper, path: &crate::parse::CallPath) -> O
     found
 }
 
-/// A function-pointer FieldRead / Call / Input seeds lattice bottom.
+/// A function-pointer FieldRead / Call seeds lattice bottom.
 /// `stamp_fn_ptr` still stamps `Ptr(FuncType)` on a live fn dest
-/// (`FunctionsPBCRepr.lowleveltype` for one row). An `Option<fn>` Input
-/// is `s_None` (`derive_subject_inputcells`); its dest is `NoneRepr`
-/// Void (`rnone.py` `NoneRepr.lowleveltype`), not `Ptr(FuncType)`.
-/// Forcing `SomePtr` here unions `SomePtr ∪ SomePBC` (`llannotation.py`
-/// `pairtype(SomePtr, SomeObject).union`); leaving the dest as
-/// `Flat(Int)` unions `Integer ∪ PBC`. Match-path getattr / pycall
-/// writes the family onto this bottom (`derive_subject_inputcells`).
+/// (`FunctionsPBCRepr.lowleveltype` for one row). An `Option<fn>`
+/// Input is `SomePtr` (`llannotation.py` `SomePtr`; None is
+/// `lltype.py` `ann_nullptr`); a bare `fn` Input stays Impossible so
+/// callers' `pycall` unions the family (`description.py`
+/// `FunctionDesc.pycall`). Field attrs stay Impossible until setattr
+/// (`classdesc.py` `ClassDef.generalize_attr`)
+/// so a field does not union `SomePtr ∪ SomePBC` (`llannotation.py`
+/// `pairtype(SomePtr, SomeObject).union`). `Flat(Int)` on this dest
+/// unions `Integer ∪ PBC`.
 fn fn_ptr_annotation_incoming(
     bookkeeper: Option<&Rc<Bookkeeper>>,
     result: &Variable,
@@ -1613,29 +1615,20 @@ fn fn_ptr_annotation_incoming(
             ..
         } => {
             let bk = bookkeeper?;
-            crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in(root, Some(bk.as_ref()))
-                .is_some()
-                .then(|| {
-                    // Skip-path Input has no MIR `stamp_fn_ptr`. A bare
-                    // `fn` keeps `Ptr(FuncType)` (`FunctionsPBCRepr.lowleveltype`
-                    // / `history.getkind` `'int'`). `Option<fn>` is `s_None`
-                    // (`derive_subject_inputcells` / `store_profilefunc`
-                    // setattr of None) and stamps `NoneRepr` Void — the
-                    // same seed rule as `stamp_fn_ptr_legacy_dests`.
-                    if super::flowspace_adapter::fn_ptr_input_seeds_s_none(root) {
-                        result.set_concretetype(Some(
-                            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void,
-                        ));
-                        Incoming::Annotation(Rc::new(crate::annotator::model::s_none()))
-                    } else {
-                        crate::front::mir::stamp_fn_ptr_spelling(
-                            result,
-                            root,
-                            crate::ErrorCarrierSpec::default(),
-                        );
-                        Incoming::Annotation(Rc::new(SomeValue::Impossible))
-                    }
-                })
+            let s = {
+                let existing = result.annotation.borrow();
+                super::flowspace_adapter::fn_ptr_input_seed(
+                    root,
+                    existing.as_deref(),
+                    Some(bk.as_ref()),
+                )?
+            };
+            crate::front::mir::stamp_fn_ptr_spelling(
+                result,
+                root,
+                crate::ErrorCarrierSpec::default(),
+            );
+            Some(Incoming::Annotation(Rc::new(s)))
         }
         _ => None,
     }
@@ -1815,15 +1808,6 @@ fn someptr_from_cast_int_to_ptr(
     result_ty: &ValueType,
 ) -> SomeValue {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-    // Remaining-pointer Option None is `lltype.nullptr` of
-    // `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). Dest is
-    // stamped `InteriorPtr` so both arms are `SomeInteriorPtr`
-    // (`lltype_to_annotation`). `PtrT.const` stays a `Ptr`.
-    if let Some(ct) = result.concretetype()
-        && matches!(ct, LowLevelType::InteriorPtr(_))
-    {
-        return crate::translator::rtyper::llannotation::lltype_to_annotation(ct);
-    }
     if let Some(LinkArg::Const(c)) = args.first()
         && let ConstValue::LowLevelType(ll) = &c.value
         && let LowLevelType::Ptr(ptr_ty) = ll.as_ref()
@@ -3107,39 +3091,6 @@ mod tests {
         assert!(
             matches!(joined, SomeValue::String(_)),
             "str-family Ref ∪ String::new() must stay SomeString, got {joined:?}"
-        );
-    }
-
-    #[test]
-    fn cast_int_to_ptr_dest_interior_ptr_is_some_interior_ptr() {
-        // Remaining-pointer Option None is `lltype.nullptr` of
-        // `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). Dest
-        // stamped `InteriorPtr` overlays `SomePtr(PtrT.const)` with
-        // `lltype_to_annotation` so both arms are `SomeInteriorPtr`.
-        use crate::annotator::model::SomeValue;
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            Array, InteriorOffset, InteriorPtr, LowLevelType, Struct,
-        };
-
-        let interior = InteriorPtr {
-            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(
-                LowLevelType::Struct(Box::new(Struct::new(
-                    "Entry",
-                    vec![("value".into(), LowLevelType::Signed)],
-                ))),
-            )))),
-            TO: Box::new(LowLevelType::Signed),
-            offsets: vec![
-                InteriorOffset::Index(0),
-                InteriorOffset::Field("value".into()),
-            ],
-        };
-        let result = Variable::named("none");
-        result.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior))));
-        let s = someptr_from_cast_int_to_ptr(&result, &[], &ValueType::Int);
-        assert!(
-            matches!(s, SomeValue::InteriorPtr(_)),
-            "dest InteriorPtr overlays SomePtr, got {s:?}"
         );
     }
 
@@ -5787,6 +5738,39 @@ mod tests {
                 assert!(inst.can_be_none);
             }
             other => panic!("expected nullable instance of X, got {other:?}"),
+        }
+    }
+
+    /// `Option<fn>` Input is `SomePtr(Ptr(FuncType))` (`ann_nullptr`),
+    /// not `s_None` / `NoneRepr` Void.
+    #[test]
+    fn option_fn_input_annotates_as_someptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+
+        let bk = Rc::new(Bookkeeper::new());
+        let mut graph = FunctionGraph::new("takes_option_fn");
+        let entry = graph.startblock;
+        let f_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "func".to_string(),
+                    ty: ValueType::Int,
+                    class_root: Some("Option<fn>".to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(f_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&f_var).as_deref() {
+            Some(sv) if somevalue_is_fn_ptr(sv) => {}
+            other => panic!("Option<fn> Input is SomePtr(FuncType), got {other:?}"),
+        }
+        match f_var.concretetype() {
+            Some(LowLevelType::Ptr(ref p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
+            other => panic!("Option<fn> Input stamps Ptr(FuncType), got {other:?}"),
         }
     }
 

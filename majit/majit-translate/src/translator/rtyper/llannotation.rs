@@ -30,7 +30,7 @@ use crate::annotator::bookkeeper;
 use crate::annotator::model::{
     AnnotatorError, KnownType, SomeAddress, SomeBool, SomeBuiltinMethod, SomeChar, SomeFloat,
     SomeInstance, SomeInteger, SomeLongFloat, SomeObject, SomeObjectTrait, SomePtr, SomeRustVec,
-    SomeSingleFloat, SomeUnicodeCodePoint, SomeValue, SomeValueTag, s_bool, s_none, s_str0, union,
+    SomeSingleFloat, SomeUnicodeCodePoint, SomeValue, SomeValueTag, s_bool, s_none, s_str0,
 };
 use crate::flowspace::model::{ConstValue, Constant};
 use crate::flowspace::operation::{CanOnlyThrow, HLOperation, OpKind, Specialization, pure};
@@ -627,29 +627,6 @@ fn gc_class_root_classdef(
     bk.getuniqueclassdef_for_struct_root(&st._name).ok()
 }
 
-/// `SomePtr.setattr` stores a value only when its lowleveltype is the
-/// field type. A `SomeInstance` lowers to its classdef's
-/// `InstanceRepr.lowleveltype`, so it fits the GC class-root pointer field
-/// whose root is that classdef. `SomePtr.getattr` (`lltype.py`) of that
-/// field stays `SomePtr`; the mix-level recast is
-/// `cast_base_ptr_to_instance` (`annlowlevel.py`
-/// `CastBasePtrToInstanceEntry`).
-///
-/// A `GCREF` field takes only a `SomePtr(GCREF)`: an instance is erased
-/// first by an explicit `cast_instance_to_gcref` (`annlowlevel.py`), as
-/// its `getattr` reads back `SomePtr(GCREF)`, not the instance. Raw,
-/// function-pointer and other class-root fields reject an instance too.
-fn instance_is_class_root_field_type(field_t: &lltype::LowLevelType, s_value: &SomeValue) -> bool {
-    let (lltype::LowLevelType::Ptr(ptrtype), SomeValue::Instance(inst)) = (field_t, s_value) else {
-        return false;
-    };
-    let Some(classdef) = &inst.classdef else {
-        return false;
-    };
-    gc_class_root_classdef(ptrtype)
-        .is_some_and(|field_classdef| std::rc::Rc::ptr_eq(classdef, &field_classdef))
-}
-
 /// Item struct of `CArrayPtr(Struct)`.
 /// `direct_ptradd` stamps the array wrapper so `rewrite_op_direct_ptradd`
 /// can scale `TO.OF`; field getattr/setattr reads that item layout.
@@ -932,35 +909,16 @@ impl SomeInteriorPtr {
         };
         if let Some(field_t) = interior_ptr_field_type(&self.ll_ptrtype, attr) {
             if field_t != lltype::LowLevelType::Void {
-                // `llannotation.py` `SomePtr.setattr` checks
-                // `annotation_to_lltype(s_value)`. A `SomeInstance` projected
-                // for a GC class-root field stands for that field's pointer
-                // type; any other instance goes through the plain check.
-                let v_lltype = match s_value {
-                    SomeValue::Instance(_)
-                        if instance_is_class_root_field_type(&field_t, s_value) =>
-                    {
-                        field_t.clone()
-                    }
-                    SomeValue::Instance(_) => annotation_to_lltype(s_value, None)?,
-                    _ => annotation_to_lltype(s_value, None)?,
-                };
+                // `lltype.py` `SomePtr.setattr`: `annotation_to_lltype(s_value)`
+                // then `typeOf` vs the field. A representation change is
+                // an explicit cast at the producer.
+                let v_lltype = annotation_to_lltype(s_value, None)?;
                 setattr_ptr_field_lltype_fits(attr, &v_lltype, &field_t)?;
             }
             return Ok(SomeValue::Impossible);
         }
         let mut example = self.ll_ptrtype._example();
         if example.getattr(attr).map_err(AnnotatorError::new)? != lltype::LowLevelValue::Void {
-            // A GC class-root pointer field stores the
-            // `InstanceRepr.lowleveltype` of that class. `SomePtr.getattr`
-            // (`lltype.py`) of the field stays `SomePtr`; the stored word
-            // is that pointer.
-            if matches!(s_value, SomeValue::Instance(_)) {
-                let field_t = interior_ptr_struct_field_type(&self.ll_ptrtype.TO, attr)?;
-                if instance_is_class_root_field_type(&field_t, s_value) {
-                    return Ok(SomeValue::Impossible);
-                }
-            }
             let v_lltype = annotation_to_lltype(s_value, None)?;
             example
                 .setattr(attr, v_lltype._defl())
@@ -1054,21 +1012,11 @@ fn interior_ptr_struct_field_type(
 
 /// `_abstract_ptr.__setattr__` requires `T1 == T2` (`typeOf(val)` vs the
 /// field type). `SomePtr.setattr` feeds `annotation_to_lltype(s_value)`
-/// into that check. The high-level spelling of a pointer field is
-/// accepted the same way the field read produces it.
+/// into that check.
 fn interior_leaf_store_value_fits(
     expected: &lltype::LowLevelType,
     s_value: &SomeValue,
 ) -> Result<(), AnnotatorError> {
-    if let lltype::LowLevelType::Ptr(_) = expected {
-        let s_hl = highlevel_of_ptr_field_annotation(lltype_to_annotation(expected.clone()));
-        if !matches!(s_hl, SomeValue::Ptr(_))
-            && let Ok(merged) = union(&s_hl, s_value)
-            && merged == s_hl
-        {
-            return Ok(());
-        }
-    }
     match annotation_to_lltype(s_value, None) {
         Ok(got) if got == *expected => Ok(()),
         Ok(got) => Err(AnnotatorError::new(format!(
@@ -2017,11 +1965,12 @@ mod tests {
         );
     }
 
-    /// `mark_deleted` stores `V::dummy()` (a nullable `SomeInstance`) into
-    /// `entry.value` through `entry_at_mut`'s interior pointer; the field's
-    /// getattr annotation is that instance, so the setattr accepts it.
+    /// `SomePtr.setattr` checks `annotation_to_lltype(s_value)` against
+    /// the field. A `SomeInstance` store into a class-root pointer field
+    /// needs `cast_base_ptr_to_instance` at the producer
+    /// (`annlowlevel.py` `CastBasePtrToInstanceEntry`).
     #[test]
-    fn interior_setattr_accepts_only_the_class_root_instance_of_the_field() {
+    fn interior_setattr_rejects_instance_without_explicit_cast() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::annotator::model::{SomeInstance, SomeString};
         use crate::front::StructFieldRegistry;
@@ -2087,7 +2036,10 @@ mod tests {
         let gcref = ptr.setattr(&attr("gcref"), &lltype_to_annotation(lltype::GCREF.clone()));
         bk.leave();
 
-        assert!(matches!(same_class, Ok(SomeValue::Impossible)));
+        assert!(
+            same_class.is_err(),
+            "instance into a class-root pointer needs an explicit cast"
+        );
         assert!(no_class.is_err(), "instance without the field's classdef");
         assert!(
             into_gcref.is_err(),
@@ -2102,15 +2054,21 @@ mod tests {
     }
 
     #[test]
-    fn interior_leaf_store_accepts_somestring_into_strptr_field() {
+    fn interior_leaf_store_rejects_somestring_into_strptr_field() {
         use crate::annotator::model::SomeString;
 
         let s_value = SomeValue::String(SomeString::new(true, true));
-        interior_leaf_store_value_fits(
+        let err = interior_leaf_store_value_fits(
             &*crate::translator::rtyper::lltypesystem::rstr::STRPTR,
             &s_value,
         )
-        .expect("nullable SomeString into STRPTR");
+        .expect_err("SomeString into STRPTR needs llstr at the producer");
+        let msg = err.msg.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("should return a low-level type")
+                || msg.contains("store through interior ptr"),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -2141,11 +2099,8 @@ mod tests {
 
     #[test]
     fn none_of_interior_ptr_unions_with_equal_some_interior_ptr() {
-        // Remaining-pointer Option None is `lltype.nullptr` of
-        // `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest
-        // overlay `lltype_to_annotation(InteriorPtr)`. Both arms are
-        // `SomeInteriorPtr` of the same `ll_ptrtype`; there is no
-        // `SomeNone ∪ SomeInteriorPtr` arm (`llannotation.py`
+        // Two equal `SomeInteriorPtr`s of the same `ll_ptrtype` union.
+        // There is no `SomeNone ∪ SomeInteriorPtr` arm (`llannotation.py`
         // `pairtype(SomePtr, SomeObject).union`).
         use crate::annotator::model::unionof;
 

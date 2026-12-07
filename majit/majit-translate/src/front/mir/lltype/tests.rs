@@ -24535,9 +24535,9 @@ fn remaining_pointer_slot_intern_is_mut_raw_ptr_only() {
 
 /// Array leftover of remaining-pointer `Option<&mut *mut Payload>`
 /// (`entries[i].value`): None is `lltype.nullptr` of
-/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
-/// `InteriorPtr` so both arms are `SomeInteriorPtr`. Instance leftover
-/// (`Owner.value`) stays classdef-less `null_mut`
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). Dest is that
+/// already-lowered Ptr (`history.py` `getkind` rejects `InteriorPtr`).
+/// Instance leftover (`Owner.value`) stays classdef-less `null_mut`
 /// (`option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell`).
 #[test]
 fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
@@ -24751,8 +24751,216 @@ fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
         })
         .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
     assert!(
-        dest_interior,
-        "None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+        !dest_interior,
+        "None dest is InteriorPtrRepr.lowleveltype Ptr, not InteriorPtr; dump={dump}"
+    );
+}
+
+/// A local `None` of remaining-pointer Option takes its nullptr from
+/// the Some leftover it joins (`annrpython.py` merge / `unionof` /
+/// `lltype.py` `ann_nullptr`), not from the enclosing function's return
+/// leftover. A same-type local with no Some leftover stays classdef-less.
+#[test]
+fn remaining_pointer_unrelated_local_option_none_does_not_steal_return_interior() {
+    let span = window_span();
+    let payload_adt = adt_node(0);
+    let entry_adt = adt_node(1);
+    let payload_raw = serde_json::json!({"RawPtr": [payload_adt.clone(), "Mut"]});
+    let mut_payload = serde_json::json!({"Ref": ["Erased", payload_raw.clone(), "Mut"]});
+    let option_ty = option_adt_node(2, mut_payload.clone());
+    let entry_mut = serde_json::json!({"Ref": ["Erased", entry_adt.clone(), "Mut"]});
+    let flag_ty = interior_i64();
+    let (_unwind, ret) = window_unwind_and_return_blocks();
+    let layout = |size: u64| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"transparent": false}
+            }
+        }])
+    };
+    let mut payload_decl = type_decl_struct(0, &["fixture", "Payload"], vec![]);
+    payload_decl["layout"] = layout(0);
+    payload_decl["item_meta"]["is_local"] = serde_json::json!(true);
+    let mut entry_decl = type_decl_struct(
+        1,
+        &["Entry"],
+        vec![serde_json::json!({
+            "name": "value",
+            "ty": payload_raw.clone(),
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })],
+    );
+    entry_decl["layout"] = layout(8);
+    entry_decl["item_meta"]["is_local"] = serde_json::json!(true);
+
+    let option_place = window_place(serde_json::json!({"Local": 0}), &option_ty);
+    let other_place = window_place(serde_json::json!({"Local": 4}), &option_ty);
+    let flag_place = window_place(serde_json::json!({"Local": 1}), &flag_ty);
+    let field_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                window_place(serde_json::json!({"Local": 2}), &entry_mut),
+                "Deref"
+            ]}, "ty": entry_adt},
+            {"Field": [null, 0]}
+        ]},
+        "ty": payload_raw
+    });
+    let field_ref_place = window_place(serde_json::json!({"Local": 3}), &mut_payload);
+    let none_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_payload.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            0,
+            null
+        ]},
+        []
+    ]});
+    let other_none = none_aggregate.clone();
+    let some_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_payload.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            1,
+            null
+        ]},
+        [{"Read": field_ref_place.clone()}]
+    ]});
+    let get_slot = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "get_slot"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [flag_ty.clone(), entry_mut.clone()],
+            "output": option_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &option_ty),
+                window_local(1, &flag_ty),
+                window_local(2, &entry_mut),
+                window_local(3, &mut_payload),
+                window_local(4, &option_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": flag_place.clone()},
+                        "targets": {"SwitchInt": [
+                            null,
+                            [
+                                [{"Scalar": {"Signed": ["I64", "0"]}}, 1],
+                                [{"Scalar": {"Signed": ["I64", "1"]}}, 2]
+                            ],
+                            2
+                        ]}
+                    }}}
+                },
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [other_place, other_none]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [option_place.clone(), none_aggregate]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+                },
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                field_ref_place,
+                                {"Ref": {
+                                    "place": field_place,
+                                    "kind": "Mut",
+                                    "ptr_metadata": null
+                                }}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [option_place, some_aggregate]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [payload_decl, entry_decl, option_enum(2)],
+            "fun_decls": [get_slot],
+            "global_decls": [],
+            "trait_decls": handle_trait_decls(),
+            "trait_impls": [gctype_impl_for_adt(0)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .unwrap_or_else(|e| panic!("semantic program: {e:?}"));
+    let stamped = program
+        .functions
+        .iter()
+        .find(|f| f.name == "get_slot")
+        .expect("get_slot is present");
+    let getter_graph = stamped.graph().clone();
+    let dump = getter_graph.dump();
+    let null_muts = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target, .. } if target.to_string() == "core::ptr::null_mut"
+            )
+        })
+        .count();
+    let cast_int_to_ptr = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. } if {
+                let s = target.to_string();
+                s.contains("cast_int_to_ptr")
+            })
+        })
+        .count();
+    assert!(
+        cast_int_to_ptr >= 1,
+        "return leftover None is lltype.nullptr of InteriorPtrRepr.lowleveltype; dump={dump}"
+    );
+    assert!(
+        null_muts >= 1,
+        "same-type local Option None with no Some leftover is classdef-less null_mut; cast_int_to_ptr={cast_int_to_ptr} dump={dump}"
     );
 }
 
@@ -24762,9 +24970,9 @@ fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
 /// writes `FromResidual::from_residual` into local 0 (`option.rs`
 /// `from_residual`); the residual argument is a different field and
 /// must not hide the Some leftover. None is `lltype.nullptr` of
-/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
-/// `InteriorPtr`. The return merge of that stamp with the Some
-/// `getitem` is `RPythonAnnotator.mergeinputargs`.
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`). The return
+/// merge of that Ptr with the Some leftover is
+/// `RPythonAnnotator.mergeinputargs`.
 #[test]
 fn option_remaining_pointer_array_leftover_question_mark_none_is_interior_ptr() {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
@@ -25116,8 +25324,8 @@ fn option_remaining_pointer_array_leftover_question_mark_none_is_interior_ptr() 
         })
         .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
     assert!(
-        dest_interior,
-        "lookup-? None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+        !dest_interior,
+        "lookup-? None dest is InteriorPtrRepr.lowleveltype Ptr, not InteriorPtr; dump={dump}"
     );
 }
 
@@ -28035,6 +28243,74 @@ fn foreign_opaque_gcrefopaque_ptr_is_gcref_ref() {
         )
         .as_deref(),
         Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE)
+    );
+}
+
+/// Production `GCREFOpaque` is Foreign Opaque with `size.chosen`
+/// `Deduplicated` 0 and field offsets `{chosen: 0}` (`layout_for_target`
+/// yields `Some` with `size == None`). Generic Option may record a
+/// size-0 layout (`tyref_is_zero_sized`). `Option<*mut GCREFOpaque>` is
+/// still `llmemory.GCREF`'s null niche; `tyref_is_void_zst` must not
+/// paint Void (`input_param_value_type`).
+#[test]
+fn option_of_foreign_opaque_gcrefopaque_is_pointer_niche() {
+    let mut option = option_enum(0);
+    option["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 0,
+            "align": 8,
+            "variant_layouts": [
+                {"field_offsets": []},
+                {"field_offsets": [0]}
+            ],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let opaque = serde_json::json!({
+        "def_id": 1,
+        "item_meta": crate::front::mir::tests::interior_meta(
+            &["majit_gc", "header", "GCREFOpaque"],
+            false,
+        ),
+        "kind": "Opaque",
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": {"chosen": {"Deduplicated": 0}},
+                "align": {"chosen": 1},
+                "variant_layouts": [{"field_offsets": [{"chosen": 0, "guarantee": null}]}],
+                "repr": {"transparent": false}
+            }
+        }]
+    });
+    let llbc =
+        crate::front::mir::tests::llbc_with_types("pyre_interpreter", vec![option, opaque], vec![]);
+    let payload = TyRef::Other(raw_mut_adt(1).into());
+    let opt_ty = option_adt_ty(raw_mut_adt(1));
+    let ty = TyRef::Other(opt_ty.clone().into());
+    assert!(
+        tyref_is_gcref_spelling(&payload, &llbc),
+        "payload is llmemory.GCREF"
+    );
+    assert!(
+        tyref_is_niche_option(&ty, &llbc),
+        "Option<GCREF> is the null-pointer niche"
+    );
+    assert!(
+        !tyref_is_void_zst(&ty, &llbc),
+        "Option<GCREF> is not Void even with size-0 generic Option layout"
+    );
+    let (gcref_ty_in, gcref_class) = stamp_option_self_input(&llbc, &opt_ty);
+    assert!(
+        !matches!(gcref_ty_in, ValueType::Void),
+        "GCREF Option self is not Void, got {gcref_ty_in:?}"
+    );
+    assert!(
+        gcref_class
+            .as_deref()
+            .is_some_and(crate::annotator::bookkeeper::is_gcref_type_spelling),
+        "Input stamp of Option<*mut GCREFOpaque> is GCREF, got {gcref_class:?}"
     );
 }
 
