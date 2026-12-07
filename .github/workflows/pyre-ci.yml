@@ -682,6 +682,17 @@ jobs:
           # where the cause is still visible.
           test -s "target/llbc/${crate}.ullbc.readfiles"
         done
+    - name: Download generated JIT cache (non-Linux)
+      # Optional acceleration from `pyre-check-macos` / `pyre-check-windows`:
+      # `pyre-jit-trace`'s build script validates the full content key and
+      # regenerates on any miss, so an unavailable artifact still falls back
+      # cleanly to running the prepass.
+      if: runner.os != 'Linux'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}
+        path: target/pyre-jit-trace-cache
     - name: Free up runner disk space
       if: runner.os == 'Linux'
       shell: bash
@@ -706,8 +717,16 @@ jobs:
       # leaving the wasm crate in `--all` here unifies its dependencies'
       # features differently, so the run step recompiled them.
       run: |
+        extra_excludes=()
+        if [ "${{ runner.os }}" != "Linux" ]; then
+          # Platform-independent translator and LLBC JSON parser tests (~1.06M
+          # LOC, 8,500+ unit tests, ~20+ min on macOS/Windows) are covered by
+          # `cargo-test-linux` and `dispatcher-graph-linux`. Keep every
+          # OS/arch/backend crate and every `pyre-*` crate on all platforms.
+          extra_excludes+=(--exclude majit-translate --exclude majit-charon-reader)
+        fi
         cargo test --all --no-run --no-default-features --features dynasm,cpyext,pyre-module \
-          --exclude majit-backend-wasm
+          --exclude majit-backend-wasm "${extra_excludes[@]}"
 
     - name: Run cargo tests (dynasm)
       shell: bash
@@ -726,8 +745,14 @@ jobs:
       # `majit-backend-wasm --lib` is excluded from `--all` and run
       # serially below on Linux/Windows. See the in-script comment.
       run: |
+        extra_excludes=()
+        if [ "${{ runner.os }}" != "Linux" ]; then
+          # Must match `Build test binaries (dynasm)` above so Cargo reuses the
+          # compiled targets without re-resolving workspace features.
+          extra_excludes+=(--exclude majit-translate --exclude majit-charon-reader)
+        fi
         cargo test --all --no-default-features --features dynasm,cpyext,pyre-module \
-          --exclude majit-backend-wasm
+          --exclude majit-backend-wasm "${extra_excludes[@]}"
         # The lib suite shares process-global fail-descr / CALL_ASSEMBLER /
         # extra-root walkers and per-thread MiniMark boxes. On macOS that
         # combination SIGSEGVs in TLS dtors and corrupts the fail-descr
@@ -908,8 +933,16 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs: prepare-charon-llbc-macos
-    if: ${{ !cancelled() && needs.prepare-charon-llbc-macos.result == 'success' }}
+    # Wait for `pyre-check-macos` so we reuse its release-built `pyre-jit-trace`
+    # prepass cache (~42 min saved on macOS) and avoid starting at all if a red
+    # `cargo-test-linux` cancels the run earlier. Still runs when
+    # `pyre-check-macos` fails so a benchmark/jitstats failure never hides a
+    # macOS unit-test failure.
+    needs: [prepare-charon-llbc-macos, pyre-check-macos]
+    if: >-
+      ${{ !cancelled() &&
+          needs.prepare-charon-llbc-macos.result == 'success' &&
+          (needs.pyre-check-macos.result == 'success' || needs.pyre-check-macos.result == 'failure') }}
     steps: *cargo-test-steps
 
   cargo-test-windows:
@@ -920,8 +953,12 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs: prepare-charon-llbc-windows
-    if: ${{ !cancelled() && needs.prepare-charon-llbc-windows.result == 'success' }}
+    # Same prepass-cache reuse and early-cancel benefit as `cargo-test-macos`.
+    needs: [prepare-charon-llbc-windows, pyre-check-windows]
+    if: >-
+      ${{ !cancelled() &&
+          needs.prepare-charon-llbc-windows.result == 'success' &&
+          (needs.pyre-check-windows.result == 'success' || needs.pyre-check-windows.result == 'failure') }}
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps: *cargo-test-steps
@@ -1360,6 +1397,21 @@ jobs:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} --build=only
+    - name: Upload generated JIT cache (non-Linux)
+      # Hand `pyre-dynasm`'s release-built `pyre-jit-trace` prepass cache to
+      # `cargo-test-macos` / `cargo-test-windows`. The cache content key
+      # ignores profile and backend, so `pyre-dynasm` (built with `pyre-module`)
+      # is an exact hit for `cargo test` (also built with `pyre-module`).
+      # Uploaded immediately after the build so a later `check.py` failure
+      # still hands off the warm cache. Run-scoped artifact: no cache budget.
+      if: runner.os != 'Linux'
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}
+        path: target/pyre-jit-trace-cache
+        retention-days: 1
+        if-no-files-found: warn
     - name: Run pyre/check.py
       # `--build=no` measures the artefacts the step above built and stamped.
       # Keep the `--backend` list identical to that step's.
