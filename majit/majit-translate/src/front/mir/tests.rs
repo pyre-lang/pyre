@@ -64488,6 +64488,207 @@ fn look_inside_of_raw_ptr_reborrow_receives_the_word() {
     assert_no_pointee_load(&ops, "call_load");
 }
 
+fn add_words_fun() -> serde_json::Value {
+    let i64_ty = interior_i64();
+    let shared_i64 = shared_ref(&i64_ty);
+    interior_fun(
+        1,
+        "add_words",
+        2,
+        vec![shared_i64.clone(), shared_i64.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("x"), &shared_i64),
+            interior_local(2, Some("y"), &shared_i64),
+            interior_local(3, Some("xv"), &i64_ty),
+            interior_local(4, Some("yv"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(3, &i64_ty),
+                    interior_use(interior_deref(1, &shared_i64, &i64_ty)),
+                ),
+                interior_assign(
+                    interior_place(4, &i64_ty),
+                    interior_use(interior_deref(2, &shared_i64, &i64_ty)),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    serde_json::json!({"BinaryOp": [
+                        "Add",
+                        interior_copy(interior_place(3, &i64_ty)),
+                        interior_copy(interior_place(4, &i64_ty)),
+                    ]}),
+                ),
+            ],
+            interior_return(),
+        )],
+    )
+}
+
+fn kind_of_value_type(ty: &ValueType) -> char {
+    match ty {
+        ValueType::Int | ValueType::Unsigned | ValueType::Bool => 'i',
+        ValueType::Float => 'f',
+        ValueType::Void => 'v',
+        _ => 'r',
+    }
+}
+
+fn kind_of_var(var: &Variable) -> char {
+    match FunctionGraph::concretetype_of(var) {
+        crate::model::ConcreteType::Signed => 'i',
+        crate::model::ConcreteType::GcRef => 'r',
+        crate::model::ConcreteType::Float => 'f',
+        crate::model::ConcreteType::Void => 'v',
+        crate::model::ConcreteType::Unknown => 'r',
+    }
+}
+
+/// Look-inside `add_words(&*p, &obj.f)`: ScalarAddress + FieldInterior.
+/// Caller arg kinds (`getkind(v.concretetype)`) equal the BindingKey
+/// graph's startblock Inputs (`callparse.getrinputs`).
+#[test]
+fn look_inside_scalar_address_and_field_interior_args_match_callee_inputs() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let ptr_ty = interior_raw_mut(i64_ty.clone());
+    let mut_obj = mut_ref(&obj_ty);
+    let shared_i64 = shared_ref(&i64_ty);
+    let deref_p = interior_deref(1, &ptr_ty, &i64_ty);
+    let field_place = interior_field(2, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "call_add_words",
+        2,
+        vec![ptr_ty.clone(), mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &ptr_ty),
+            interior_local(2, Some("obj"), &mut_obj),
+            interior_local(3, Some("q"), &shared_i64),
+            interior_local(4, Some("r"), &shared_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    assign_shared_deref_reborrow(interior_place(3, &shared_i64), deref_p),
+                    assign_shared_field_borrow(interior_place(4, &shared_i64), field_place),
+                ],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &shared_i64)),
+                        interior_copy(interior_place(4, &shared_i64)),
+                    ],
+                    interior_place(0, &i64_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![caller, add_words_fun()],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_add_words")
+        .expect("lower add_words(&*p, &obj.f)");
+    let ops = graph_ops(&graph);
+    let add_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "add_words"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside add_words Call; ops={ops:?}"));
+    let OpKind::Call { args, target, .. } = &add_call.kind else {
+        unreachable!("filtered to Call");
+    };
+    let call_kinds: Vec<char> = args
+        .iter()
+        .map(|arg| {
+            kind_of_var(
+                arg.as_variable()
+                    .unwrap_or_else(|| panic!("add_words arg is a Variable; {arg:?}")),
+            )
+        })
+        .collect();
+    let callees = cache.graphs_for_fn(1);
+    assert_eq!(
+        callees.len(),
+        1,
+        "one BindingKey copy of add_words; names={:?}",
+        callees.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()
+    );
+    let callee = callees[0];
+    let input_kinds: Vec<char> = callee
+        .block(callee.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { ty, .. } => Some(kind_of_value_type(ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        call_kinds, input_kinds,
+        "caller arg kinds equal callee Inputs; call={call_kinds:?} inputs={input_kinds:?} target={target} callee={}",
+        callee.name
+    );
+    assert_eq!(
+        call_kinds,
+        vec!['i', 'r'],
+        "ScalarAddress word is int, FieldInterior parent is ref"
+    );
+    let leaf = match target {
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => {
+            let leaf = segments.last().expect("add_words leaf");
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(leaf.as_str()),
+                    "resolved_path and segments name one graph; segments={segments:?} resolved={path:?}"
+                );
+            }
+            leaf.as_str()
+        }
+        CallTarget::Method {
+            name,
+            resolved_path,
+            ..
+        } => {
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(name.as_str()),
+                    "resolved_path and Method name one graph; name={name} resolved={path:?}"
+                );
+            }
+            name.as_str()
+        }
+        other => panic!("direct add_words Call; {other:?}"),
+    };
+    assert!(
+        leaf.contains("__p0_sa_") && leaf.contains("__p1_fi_"),
+        "Call names the BindingKey graph; leaf={leaf}"
+    );
+    assert!(
+        callee.name.contains("__p0_sa_") && callee.name.contains("__p1_fi_"),
+        "callee graph is the BindingKey copy; {}",
+        callee.name
+    );
+}
+
 /// `p = &obj.field; holder.reference = p`. Projection assignment uses
 /// `build_rvalue(..., None)`; `p` is not deref-only. A non-deref-only
 /// local keeps main's existing value representation. Preserving the

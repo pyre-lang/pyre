@@ -2792,6 +2792,7 @@ impl<'a> Lowering<'a> {
                 *cr = word_cr;
             }
         }
+        crate::front::repr_binding::stamp_scalar_address_word(var);
     }
 
     /// Rebuild interned `InteriorPtrRepr` from the dict key (`getrepr`).
@@ -2921,13 +2922,20 @@ impl<'a> Lowering<'a> {
             let Some(local) = *local else {
                 continue;
             };
-            if matches!(self.param_binding_of_local(local)?, ParamBinding::One) {
-                continue;
-            }
             let Some(slot) = args.get_mut(i) else {
                 continue;
             };
-            *slot = self.defined_local(mir_bb, local)?.into();
+            match self.param_binding_of_local(local)? {
+                ParamBinding::One => {}
+                ParamBinding::ScalarAddress(_) => {
+                    let word = self.defined_local(mir_bb, local)?;
+                    crate::front::repr_binding::stamp_scalar_address_word(&word);
+                    *slot = word.into();
+                }
+                ParamBinding::FieldInterior(_) => {
+                    *slot = self.defined_local(mir_bb, local)?.into();
+                }
+            }
         }
         Ok(())
     }

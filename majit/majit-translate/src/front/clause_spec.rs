@@ -3665,11 +3665,41 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(0)
         );
-        let mut segments = vec!["defn".to_string(), "id".to_string()];
-        crate::front::repr_binding::apply_binding_leaf_postfix(&mut segments, &remapped);
+        let mut target = crate::model::CallTarget::FunctionPath {
+            segments: vec!["defn".to_string(), "id".to_string()],
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "defn".to_string(),
+                "id".to_string(),
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        };
+        crate::front::repr_binding::apply_binding_key_to_call_target(&mut target, &remapped);
+        let crate::model::CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } = &target
+        else {
+            panic!("FunctionPath");
+        };
+        let leaf = segments.last().expect("id leaf");
+        assert_eq!(
+            leaf.match_indices("__p0_fi_").count(),
+            1,
+            "cross-crate BindingKey Call leaf carries the postfix once; {segments:?}"
+        );
         assert!(
-            segments.last().is_some_and(|s| s.starts_with("id__p0_fi_")),
+            leaf.starts_with("id__p0_fi_"),
             "cross-crate spec name carries the binding postfix; {segments:?}"
+        );
+        assert_eq!(
+            resolved_path
+                .as_ref()
+                .and_then(|p| p.segments.last())
+                .map(String::as_str),
+            Some(leaf.as_str()),
+            "resolved_path names the same BindingKey graph"
         );
     }
 

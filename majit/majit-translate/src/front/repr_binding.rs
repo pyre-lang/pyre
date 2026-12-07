@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 
 use indexmap::IndexMap;
 
-use crate::model::{FunctionGraph, GraphReturnBinding};
+use crate::model::{CallTarget, FunctionGraph, GraphReturnBinding};
 
 /// Compact `InteriorPtrRepr` dict key (`interior_ptr_repr_dict_key` /
 /// `pairtype(InteriorPtrRepr, InteriorPtrRepr).convert_from_to`).
@@ -175,6 +175,9 @@ pub(crate) fn apply_binding_key_to_graph_inputs(graph: &mut FunctionGraph, key: 
 }
 
 /// Append the BindingKey postfix to the last Call-target segment.
+/// `apply_binding_key_to_call_target` is the single owner: enqueue
+/// returns the un-postfixed leaf (`FunctionDesc.specialize` names the
+/// graph; the Call names it once).
 pub(crate) fn apply_binding_leaf_postfix(segments: &mut Vec<String>, key: &BindingKey) {
     let postfix = binding_leaf_postfix(key);
     if postfix.is_empty() {
@@ -182,6 +185,40 @@ pub(crate) fn apply_binding_leaf_postfix(segments: &mut Vec<String>, key: &Bindi
     }
     if let Some(last) = segments.last_mut() {
         last.push_str(&postfix);
+    }
+}
+
+/// Stamp the BindingKey postfix onto the Call target `graphs_from` /
+/// `get_jitcode` read (`FunctionDesc.cachedgraph` / `callparse`).
+/// Segments, Method name, and `resolved_path` all name one graph.
+pub(crate) fn apply_binding_key_to_call_target(target: &mut CallTarget, key: &BindingKey) {
+    if key.is_all_one() {
+        return;
+    }
+    match target {
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => {
+            apply_binding_leaf_postfix(segments, key);
+            if let Some(path) = resolved_path {
+                apply_binding_leaf_postfix(&mut path.segments, key);
+            }
+        }
+        CallTarget::Method {
+            name,
+            resolved_path,
+            ..
+        } => {
+            let mut leaf = vec![name.clone()];
+            apply_binding_leaf_postfix(&mut leaf, key);
+            *name = leaf.pop().expect("leaf");
+            if let Some(path) = resolved_path {
+                apply_binding_leaf_postfix(&mut path.segments, key);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -235,6 +272,18 @@ pub(crate) fn scalar_address_word_type(
     } else {
         (crate::model::ValueType::Int, None)
     }
+}
+
+/// Stamp the address word's `concretetype` (`PtrRepr.lowleveltype` /
+/// `history.getkind`). `CCHARP` stays a char* ref; every other address
+/// is Signed (`cast_ptr_to_adr`). `handle_regular_call` splits args
+/// with `getkind(v.concretetype)`; an unstamped word is Unknown → `'r'`.
+pub(crate) fn stamp_scalar_address_word(var: &crate::flowspace::model::Variable) {
+    use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+    if var.concretetype().as_ref() == Some(&*CCHARP) {
+        return;
+    }
+    FunctionGraph::set_concretetype_of_inline(var, crate::model::ConcreteType::Signed);
 }
 
 /// Empty Charon `GenericArgs` for a dummy Place Adt with no type arguments.
@@ -773,6 +822,46 @@ mod tests {
         apply_binding_key_to_graph_inputs(&mut graph, &key);
         let (word_ty, word_cr) = scalar_address_word_type(crate::model::ValueType::Float, None);
         assert_eq!(input_types(&graph), vec![(word_ty, word_cr)]);
+    }
+
+    #[test]
+    fn apply_binding_key_to_call_target_postfixes_segments_and_resolved_path() {
+        let key = BindingKey::from_params([ParamBinding::ScalarAddress(ScalarAddressKind::Raw)]);
+        let postfix = binding_leaf_postfix(&key);
+        let mut target = CallTarget::FunctionPath {
+            segments: vec!["mod".into(), "contains".into()],
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "mod".to_string(),
+                "contains".to_string(),
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        };
+        apply_binding_key_to_call_target(&mut target, &key);
+        let CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } = &target
+        else {
+            panic!("FunctionPath");
+        };
+        let expected = format!("contains{postfix}");
+        let leaf = segments.last().expect("contains leaf");
+        assert_eq!(leaf.as_str(), expected.as_str());
+        assert_eq!(
+            leaf.match_indices(&postfix).count(),
+            1,
+            "Call leaf carries the postfix once; {leaf}"
+        );
+        assert_eq!(
+            resolved_path
+                .as_ref()
+                .and_then(|p| p.segments.last())
+                .map(String::as_str),
+            Some(expected.as_str()),
+            "resolved_path names the same BindingKey graph"
+        );
     }
 
     #[test]

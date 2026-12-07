@@ -6319,9 +6319,29 @@ impl<'a> Lowering<'a> {
                 // `unaryop.rs` (lib test
                 // `generic_handler_graphs_keep_symbolic_fnaddr_surface`).
                 // No graph is residual (`find_all_graphs`): do not enqueue a
-                // BindingKey copy or rewrite the target (`call.py`).
+                // BindingKey copy or rewrite the target (`call.py`). An
+                // Opaque import whose defining crate has the body is that
+                // function object (`bookkeeper.py` `getdesc`); enqueue
+                // its BindingKey copy. `apply_binding_key_to_call_target`
+                // names the graph (`FunctionDesc.specialize`).
                 let spec_bindings = if look_inside_fds.is_empty() {
-                    crate::front::repr_binding::BindingKey::all_one()
+                    let mut defining = false;
+                    if let Some(cross) = self.cross_crate
+                        && let CallKind::Fun(FunId::Regular { id }) = &reg.kind
+                        && let Some(fd) = self.llbc.fn_by_id(*id)
+                    {
+                        let path = fd.item_meta.name_path();
+                        cross.with_crates(&mut |crates| {
+                            defining =
+                                crate::front::clause_spec::unique_local_unstructured(crates, &path)
+                                    .is_some();
+                        });
+                    }
+                    if defining {
+                        call_bindings.clone()
+                    } else {
+                        crate::front::repr_binding::BindingKey::all_one()
+                    }
                 } else {
                     call_bindings.clone()
                 };
@@ -7596,7 +7616,7 @@ impl<'a> Lowering<'a> {
                             }
                             let same_callee = segments == original_segments
                                 && method_hint == original_method_hint;
-                            match method_hint {
+                            let mut target = match method_hint {
                                 Some((owner_root, leaf, _)) if !args.is_empty() => {
                                     // Method is this FunDecl: stamp its registered
                                     // path so `target_to_path` does not use the
@@ -7674,7 +7694,17 @@ impl<'a> Lowering<'a> {
                                     }
                                     target
                                 }
+                            };
+                            if look_inside_fds.is_empty()
+                                && !spec_bindings.is_all_one()
+                                && same_callee
+                            {
+                                crate::front::repr_binding::apply_binding_key_to_call_target(
+                                    &mut target,
+                                    &spec_bindings,
+                                );
                             }
+                            target
                         };
                         if self.graph.name.ends_with("pyobject_from_constant_addr")
                             && args.len() == 1
@@ -10247,36 +10277,31 @@ impl<'a> Lowering<'a> {
                     match &mut op_kind {
                         OpKind::Call { args, target, .. } => {
                             self.rewrite_look_inside_binding_args(mir_bb, args, &arg_locals)?;
-                            match target {
-                                CallTarget::FunctionPath { segments, .. } => {
-                                    crate::front::repr_binding::apply_binding_leaf_postfix(
-                                        segments,
-                                        &call_bindings,
-                                    );
-                                }
-                                CallTarget::Method { name, .. } => {
-                                    name.push_str(
-                                        &crate::front::repr_binding::binding_leaf_postfix(
-                                            &call_bindings,
-                                        ),
-                                    );
-                                }
-                                _ => {}
-                            }
+                            crate::front::repr_binding::apply_binding_key_to_call_target(
+                                target,
+                                &call_bindings,
+                            );
                         }
                         OpKind::IndirectCall { args, .. } => {
                             for (i, local) in arg_locals.iter().enumerate() {
                                 let Some(local) = *local else {
                                     continue;
                                 };
-                                if matches!(
-                                    self.param_binding_of_local(local)?,
-                                    crate::front::repr_binding::ParamBinding::One
-                                ) {
+                                let Some(slot) = args.get_mut(i) else {
                                     continue;
-                                }
-                                if let Some(slot) = args.get_mut(i) {
-                                    *slot = self.defined_local(mir_bb, local)?;
+                                };
+                                match self.param_binding_of_local(local)? {
+                                    crate::front::repr_binding::ParamBinding::One => {}
+                                    crate::front::repr_binding::ParamBinding::ScalarAddress(_) => {
+                                        let word = self.defined_local(mir_bb, local)?;
+                                        crate::front::repr_binding::stamp_scalar_address_word(
+                                            &word,
+                                        );
+                                        *slot = word;
+                                    }
+                                    crate::front::repr_binding::ParamBinding::FieldInterior(_) => {
+                                        *slot = self.defined_local(mir_bb, local)?;
+                                    }
                                 }
                             }
                         }
@@ -10319,6 +10344,7 @@ impl<'a> Lowering<'a> {
                 );
                 *result_ty = ty;
             }
+            crate::front::repr_binding::stamp_scalar_address_word(&result_var);
         }
         if !dest_is_cell {
             if let Some(dest) = dest_from_return {
@@ -11120,11 +11146,10 @@ impl<'a> Lowering<'a> {
                 &remapped_generics,
                 def_llbc,
             );
-            let mut segments = spec_segments(def_llbc, def_fd, &leaf);
-            crate::front::repr_binding::apply_binding_leaf_postfix(
-                &mut segments,
-                &remapped_bindings,
-            );
+            // Un-postfixed leaf, same as same-crate `enqueue_spec`.
+            // `apply_binding_key_to_call_target` names the BindingKey
+            // graph (`FunctionDesc.specialize` / `cachedgraph`).
+            let segments = spec_segments(def_llbc, def_fd, &leaf);
             crates[def_idx]
                 .spec
                 .borrow_mut()
