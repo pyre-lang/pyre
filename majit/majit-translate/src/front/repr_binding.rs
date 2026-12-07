@@ -194,6 +194,7 @@ pub(crate) fn empty_generic_args() -> serde_json::Value {
 
 /// One `FunctionDesc._cache` entry (`cachedgraph` + `recursivecall`).
 pub(crate) struct BindingCacheEntry {
+    /// The lowered graph until a consumer takes it ([`BindingGraphCache::take_finished_graph`]).
     pub graph: Option<FunctionGraph>,
     pub return_binding: GraphReturnBinding,
     pub in_progress: bool,
@@ -234,14 +235,34 @@ impl BindingGraphCache {
         );
     }
 
-    pub(crate) fn finished_graph(
-        &self,
+    /// Move the finished graph out of its entry. The entry keeps its
+    /// return binding, so later look-inside sites still read it; the
+    /// caller becomes the graph's only owner.
+    ///
+    /// `FunctionDesc.cachedgraph` (`description.py`) keeps returning the
+    /// same graph object. Here every consumer takes an owned graph and
+    /// rewrites it (`stamp_declared`, the spec graph name), so a retained
+    /// entry would have to be cloned on every hit, holding each harvested
+    /// graph twice and pinning the lazily built bodies. A later request
+    /// for a taken key lowers the body again; `recursivecall` only reads
+    /// the return binding, which stays.
+    pub(crate) fn take_finished_graph(
+        &mut self,
         fn_id: u64,
         bindings: &BindingKey,
     ) -> Option<FunctionGraph> {
         self.entries
+            .get_mut(&(fn_id, bindings.clone()))
+            .filter(|entry| !entry.in_progress)
+            .and_then(|entry| entry.graph.take())
+    }
+
+    /// True when `(fn_id, bindings)` has a finished return binding, whether
+    /// or not its graph is still held.
+    pub(crate) fn is_finished(&self, fn_id: u64, bindings: &BindingKey) -> bool {
+        self.entries
             .get(&(fn_id, bindings.clone()))
-            .and_then(|entry| entry.graph.clone())
+            .is_some_and(|entry| !entry.in_progress)
     }
 
     /// Drop a failed in-progress entry so a later site is a miss.
@@ -272,11 +293,11 @@ impl BindingGraphCache {
         &mut self,
         fn_id: u64,
         bindings: BindingKey,
-        graph: FunctionGraph,
+        return_binding: GraphReturnBinding,
+        graph: Option<FunctionGraph>,
     ) -> (GraphReturnBinding, Vec<(u64, BindingKey)>) {
-        let return_binding = graph.return_binding.clone();
         let notify = if let Some(entry) = self.entries.get_mut(&(fn_id, bindings.clone())) {
-            entry.graph = Some(graph);
+            entry.graph = graph;
             entry.return_binding = return_binding.clone();
             entry.in_progress = false;
             std::mem::take(&mut entry.notify)
@@ -285,7 +306,7 @@ impl BindingGraphCache {
                 (fn_id, bindings.clone()),
                 BindingCacheEntry {
                     return_binding: return_binding.clone(),
-                    graph: Some(graph),
+                    graph,
                     in_progress: false,
                     notify: Vec::new(),
                 },
@@ -336,7 +357,12 @@ pub(crate) fn reflow_binding_callers<E>(
                 return Err(err);
             }
         };
-        let (return_binding, more) = cache.borrow_mut().store_finished(fn_id, bindings, graph);
+        let (return_binding, more) = cache.borrow_mut().store_finished(
+            fn_id,
+            bindings,
+            graph.return_binding.clone(),
+            Some(graph),
+        );
         if !return_binding.is_one() {
             pending.extend(more);
         }

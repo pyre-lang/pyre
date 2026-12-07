@@ -2947,7 +2947,7 @@ impl<'a> Lowering<'a> {
         {
             let mut cache = cache.borrow_mut();
             if let Some(entry) = cache.get_mut(fn_id, bindings) {
-                if entry.graph.is_some() {
+                if !entry.in_progress {
                     return Ok(Some(entry.return_binding.clone()));
                 }
                 if entry.in_progress {
@@ -2971,10 +2971,12 @@ impl<'a> Lowering<'a> {
                 return Ok(None);
             }
         };
-        let (return_binding, notify) =
-            cache
-                .borrow_mut()
-                .store_finished(fn_id, bindings.clone(), graph);
+        let (return_binding, notify) = cache.borrow_mut().store_finished(
+            fn_id,
+            bindings.clone(),
+            graph.return_binding.clone(),
+            Some(graph),
+        );
         if !return_binding.is_one() {
             self.reflow_notify_callers(notify)?;
         }

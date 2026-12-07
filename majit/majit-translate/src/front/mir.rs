@@ -4562,20 +4562,25 @@ impl<'l> CrateLowering<'l> {
         fd: &FunDecl,
     ) -> Result<crate::model::FunctionGraph, DeclBuildError> {
         let key = crate::front::repr_binding::BindingKey::all_one();
-        if let Some(cached) = self
-            .state
-            .binding_graphs
-            .borrow()
-            .finished_graph(fd.def_id, &key)
-        {
-            return Ok(cached);
-        }
+        let finished = {
+            let mut cache = self.state.binding_graphs.borrow_mut();
+            if let Some(graph) = cache.take_finished_graph(fd.def_id, &key) {
+                return Ok(graph);
+            }
+            cache.is_finished(fd.def_id, &key)
+        };
         let llbc = self.llbc;
         // `FunDecl::body` is raw JSON and `unstructured()` re-parses it on
         // every call, so hold the one projection this build needs: it is
         // both the "has a lowerable body" gate and the input the lowering
         // below reads.
         let body = prepare_fun_decl_unstructured(llbc, fd, &self.state.always_inline)?;
+        if finished {
+            // The entry already holds this graph's return binding and an
+            // earlier build took its graph: lower the body again instead
+            // of keeping a second copy in the cache.
+            return self.lower_decl_unstructured(fd, &body, key);
+        }
         // A single function whose body the driver does not yet handle
         // should not abort the whole-program build.  Capture
         // per-function errors into a side bucket and continue; they are
@@ -4610,11 +4615,12 @@ impl<'l> CrateLowering<'l> {
                 return Err(error);
             }
         };
-        let (return_binding, notify) =
-            self.state
-                .binding_graphs
-                .borrow_mut()
-                .store_finished(fd.def_id, key, graph.clone());
+        let (return_binding, notify) = self.state.binding_graphs.borrow_mut().store_finished(
+            fd.def_id,
+            key,
+            graph.return_binding.clone(),
+            None,
+        );
         if !return_binding.is_one() {
             self.reflow_notify_callers(notify)?;
         }
@@ -5014,8 +5020,8 @@ impl<'l> CrateLowering<'l> {
             && let Some(cached) = self
                 .state
                 .binding_graphs
-                .borrow()
-                .finished_graph(spec.fn_id, &spec.bindings)
+                .borrow_mut()
+                .take_finished_graph(spec.fn_id, &spec.bindings)
         {
             return Some(cached);
         }
@@ -5063,7 +5069,8 @@ impl<'l> CrateLowering<'l> {
             let (return_binding, notify) = self.state.binding_graphs.borrow_mut().store_finished(
                 spec.fn_id,
                 spec.bindings.clone(),
-                graph.clone(),
+                graph.return_binding.clone(),
+                None,
             );
             if !return_binding.is_one()
                 && let Err(error) = self.reflow_notify_callers(notify)
