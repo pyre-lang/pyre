@@ -85,6 +85,19 @@ impl RegisterList {
         self.0.borrow().clone().unwrap_or_default()
     }
 
+    pub(crate) fn walk_gc_roots(
+        &self,
+        owner: majit_metainterp::FrontendResrefOwner,
+        visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
+    ) {
+        if let Some(values) = self.0.borrow_mut().as_mut() {
+            for value in values {
+                super::walk_frontend_box(value, owner, visitor);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn root_with(
         &self,
         owner: majit_metainterp::FrontendResrefOwner,
@@ -105,12 +118,14 @@ impl RegisterList {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct RegisterListRoot {
     _area: majit_gc::shadow_stack::MutatorExtraAreaGuard,
     _payload: Box<super::FrontendBoxArea>,
     _owner: RegisterList,
 }
 
+#[cfg(test)]
 unsafe fn walk_register_list(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     // Registered storage is Rc-owned, not part of a borrowed PyreSym. All
     // mutator methods release the list borrow before any collecting call.

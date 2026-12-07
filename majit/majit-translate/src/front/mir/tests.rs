@@ -52761,7 +52761,7 @@ fn bool_singleton_accessor_lowers_to_prebuilt_constants() {
     OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
         if matches!(
             segments.last().map(String::as_str),
-            Some("get_or_init" | "cast_int_to_ptr")
+            Some("get_or_init" | "cast_int_to_ptr" | "transmute")
         ))));
     assert!(
         ops().any(|op| crate::model::cast_instance_root(&op.kind)

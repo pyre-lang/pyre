@@ -2621,7 +2621,7 @@ fn build_single_frame_miframe<Sym: WalkSym>(
     // than yield a frame with every register unset.  All callers pass a
     // post-call `next_pc` today, which always resolves; the precondition is
     // what keeps that true as the pc domain widens.
-    let live = crate::state::try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
+    let live = crate::state::try_frame_liveness_reg_indices_cached(
         i32::try_from(jitcode.index()).ok()?,
         i32::try_from(resume_pc).ok()?,
     )?;

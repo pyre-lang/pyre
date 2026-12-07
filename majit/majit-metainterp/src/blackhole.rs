@@ -315,6 +315,10 @@ pub struct BlackholeInterpreter {
     /// with `shadow_stack::register_bh_interp` for its whole life (the
     /// pooled, boxed case). `run()` roots an unregistered one per call.
     pub(crate) rooted: bool,
+    /// Whether `_run_forever` already pushed `resume_ref_roots` for this
+    /// frame's `virtualizable_info` and `registers_r` for the whole chain
+    /// lifetime, avoiding an O(depth²) rescan at every level.
+    vable_regs_rooted: bool,
     /// Free-list link owned by `BlackholeInterpBuilder.blackholeinterps`.
     /// This is distinct from `nextblackholeinterp`, exactly as upstream's
     /// `back` pool link is distinct from the live caller-frame chain.
@@ -607,6 +611,7 @@ impl Default for BlackholeInterpreter {
             last_live_pc: usize::MAX,
             nextblackholeinterp: None,
             rooted: false,
+            vable_regs_rooted: false,
             back: None,
             return_type: BhReturnType::Void,
             aborted: false,
@@ -654,15 +659,15 @@ pub struct BlackholeAbortBanks {
 }
 
 impl BlackholeAbortBanks {
-    /// Sized to the tracing MIFrame's `num_regs_and_consts_*` banks.
+    /// Sized to the tracing MIFrame's `num_regs_*` mutable register banks.
+    ///
+    /// `copy_data_from_abort_banks` calls `setposition` first (which loads
+    /// constants from `jitcode.constants_*`) and only reads `0..num_regs_*()`.
     pub fn sized_for(miframe: &MIFrame) -> Self {
-        // blackhole.py `setposition` sizes `registers_*` from the jitcode
-        // (`num_regs_and_consts_*`); a reused MIFrame's register files only
-        // grow (`copy_constants`), so their length is not the jitcode's.
         Self {
-            registers_i: vec![None; miframe.jitcode.num_regs_and_consts_i()],
-            registers_r: vec![None; miframe.jitcode.num_regs_and_consts_r()],
-            registers_f: vec![None; miframe.jitcode.num_regs_and_consts_f()],
+            registers_i: vec![None; miframe.jitcode.num_regs_i()],
+            registers_r: vec![None; miframe.jitcode.num_regs_r()],
+            registers_f: vec![None; miframe.jitcode.num_regs_f()],
         }
     }
 
@@ -1280,6 +1285,12 @@ impl BlackholeInterpreter {
         unsafe {
             *self.registers_r.get_unchecked_mut(reg) = result;
         }
+        if self.vable_regs_rooted && !self.virtualizable_info.is_null() && result != 0 {
+            // SAFETY: `virtualizable_info` outlives the drive.
+            unsafe {
+                (*self.virtualizable_info).push_resume_ref_roots_for_value(result);
+            }
+        }
     }
 
     /// blackhole.py _setup_return_value_f
@@ -1888,7 +1899,7 @@ impl BlackholeInterpreter {
             if !f.rooted {
                 return true;
             }
-            if !f.virtualizable_info.is_null() {
+            if !f.vable_regs_rooted && !f.virtualizable_info.is_null() {
                 // SAFETY: `virtualizable_info` is the process-owned
                 // `VirtualizableInfo` `seed_deopt_vinfo_ptr` / the
                 // portal stamped; it outlives the drive.
@@ -1992,9 +2003,14 @@ impl BlackholeInterpreter {
                         &mut frame.virtualizable_ptr,
                     ));
                 }
-                if !frame.virtualizable_info.is_null() {
+                if !frame.vable_regs_rooted && !frame.virtualizable_info.is_null() {
                     let vinfo = &*frame.virtualizable_info;
-                    vinfo.push_resume_ref_roots_for_registers(&frame.registers_r);
+                    let live_regs_r = &frame.registers_r
+                        [..frame.jitcode.num_regs_r().min(frame.registers_r.len())];
+                    vinfo.push_resume_ref_roots_for_registers_skipping(
+                        live_regs_r,
+                        frame.virtualizable_ptr,
+                    );
                     crate::resume::VirtualizableInfo::push_resume_ref_roots(
                         vinfo,
                         frame.virtualizable_ptr,
@@ -3375,6 +3391,7 @@ impl BlackholeInterpBuilder {
         // not kept alive while idle
         // (`blackhole.py BlackholeInterpBuilder.release_interp`).
         interp.virtualizable_ptr = 0;
+        interp.vable_regs_rooted = false;
         // Owning `Box` link: abort-arm `release_bh_rd` (call_jit.rs) releases a
         // frame whose caller chain is still attached; single-frame seating
         // (jitdriver.rs) does not assign it, and `resume_mainloop` reads it.
@@ -4017,6 +4034,40 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
     // (`acquire_interp_new`); every interpreter `_run_forever` drives comes
     // from `acquire_interp`.
     debug_assert!(bh.rooted, "_run_forever on an interpreter outside the pool");
+    // Root virtualizable array pointer fields once for the entire chain
+    // instead of rescanning every remaining frame on each `run()` step
+    // (O(depth) instead of O(depth²)). `setup_return_value_r` roots any
+    // newly-returned old virtualizable arriving into a caller register.
+    struct ResumeRefRootsGuard(usize);
+    impl Drop for ResumeRefRootsGuard {
+        fn drop(&mut self) {
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(self.0);
+        }
+    }
+    let _vable_roots_guard =
+        ResumeRefRootsGuard(majit_gc::shadow_stack::resume_ref_roots_depth());
+    unsafe {
+        let mut current = Some(&mut *bh);
+        while let Some(frame) = current {
+            if !frame.vable_regs_rooted && !frame.virtualizable_info.is_null() {
+                let vinfo = &*frame.virtualizable_info;
+                if vinfo.has_vable_token() {
+                    let live_regs_r = &frame.registers_r
+                        [..frame.jitcode.num_regs_r().min(frame.registers_r.len())];
+                    vinfo.push_resume_ref_roots_for_registers_skipping(
+                        live_regs_r,
+                        frame.virtualizable_ptr,
+                    );
+                    crate::resume::VirtualizableInfo::push_resume_ref_roots(
+                        vinfo,
+                        frame.virtualizable_ptr,
+                    );
+                    frame.vable_regs_rooted = true;
+                }
+            }
+            current = frame.nextblackholeinterp.as_deref_mut();
+        }
+    }
     // The chain only shrinks inside this loop (`nextblackholeinterp.take()`
     // and the portal frame `handle_jitexception` returns are both members
     // of it), so the answer for the whole chain covers every later level.

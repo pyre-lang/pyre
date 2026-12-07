@@ -4570,6 +4570,87 @@ pub fn gc_owns_object(addr: usize) -> bool {
     }
 }
 
+/// Visit every non-null, non-nursery managed old-gen object in `values`
+/// whose header `type_id()` matches `expected_type_id` (skipping `skip`).
+///
+/// When the published singleton nursery fast path is armed, nursery addresses
+/// are filtered lock-free and any remaining candidates are checked under one
+/// `gc_query_reentrant` acquisition instead of one hook/lock per register.
+pub fn for_each_old_managed_object_with_type(
+    values: &[i64],
+    skip: i64,
+    expected_type_id: u32,
+    mut f: impl FnMut(usize),
+) {
+    let n = &PUBLISHED_NURSERY;
+    if n.armed.load(std::sync::atomic::Ordering::Acquire) && gc_sync::is_initialized() {
+        let start = n.start.load(std::sync::atomic::Ordering::Relaxed);
+        let end = n.end.load(std::sync::atomic::Ordering::Relaxed);
+        let tagged = n.tagged.load(std::sync::atomic::Ordering::Relaxed);
+        let has_candidate = values.iter().any(|&v| {
+            if v == 0 || v == skip {
+                return false;
+            }
+            let addr = v as usize;
+            if tagged && (addr & 1) != 0 {
+                return false;
+            }
+            !(addr >= start && addr < end)
+        });
+        if !has_candidate {
+            return;
+        }
+        let mut matched = [0usize; 8];
+        let mut matched_len = 0usize;
+        let mut overflow = Vec::new();
+        gc_sync::gc_query_reentrant(|gc| {
+            for &v in values {
+                if v == 0 || v == skip {
+                    continue;
+                }
+                let addr = v as usize;
+                if tagged && (addr & 1) != 0 {
+                    continue;
+                }
+                if addr >= start && addr < end {
+                    continue;
+                }
+                if gc.is_old_managed_heap_object(addr) {
+                    let type_id = unsafe { (*header::header_of(addr)).type_id() };
+                    if type_id == expected_type_id {
+                        if matched_len < matched.len() {
+                            matched[matched_len] = addr;
+                            matched_len += 1;
+                        } else {
+                            overflow.push(addr);
+                        }
+                    }
+                }
+            }
+        });
+        for &addr in &matched[..matched_len] {
+            f(addr);
+        }
+        for addr in overflow {
+            f(addr);
+        }
+        return;
+    }
+    for &v in values {
+        if v == 0 || v == skip {
+            continue;
+        }
+        let ptr = v as usize;
+        if gc_is_nursery_object(ptr) || !gc_owns_object(ptr) {
+            continue;
+        }
+        let type_id = unsafe { (*header::header_of(ptr)).type_id() };
+        if type_id == expected_type_id {
+            f(ptr);
+        }
+    }
+}
+
 /// Whether a backend has installed [`gc_owns_object`].
 ///
 /// [`gc_owns_object`] is `false` both when no collector exists and when a

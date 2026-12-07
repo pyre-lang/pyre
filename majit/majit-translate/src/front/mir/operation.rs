@@ -18764,6 +18764,16 @@ pub(in crate::front::mir) fn transmute_is_same_layout_bank(
 /// pointers have the target word size when their representation is known to
 /// be thin.  Every other shape returns `None`, keeping the transmute residual.
 pub(in crate::front::mir) fn tyref_exact_layout_size(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    tyref_exact_layout_size_inner(ty, llbc, 0)
+}
+
+fn tyref_exact_layout_size_inner(ty: &TyRef, llbc: &Llbc, depth: u8) -> Option<u64> {
+    if depth < 8
+        && let Some(inner) = tyref_transparent_instantiated_inner_ty(ty, llbc)
+        && let Some(size) = tyref_exact_layout_size_inner(&inner, llbc, depth + 1)
+    {
+        return Some(size);
+    }
     let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
     let obj = node.as_object()?;
 

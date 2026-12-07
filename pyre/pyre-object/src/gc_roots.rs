@@ -685,6 +685,7 @@ pub extern "C" fn root_scope_pin_roots_jit_abi(
 }
 
 /// Push one root on the cell `stack_slot` names; returns its index.
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn publish_one_at(stack_slot: *const RootStack, root: PyObjectRef) -> usize {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();
@@ -698,12 +699,14 @@ pub fn publish_one_at(stack_slot: *const RootStack, root: PyObjectRef) -> usize 
 }
 
 /// Word-ABI residual for [`RootScope::get`].
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn get_at(stack_slot: *const RootStack, index: usize) -> PyObjectRef {
     // SAFETY: same cell; `slot` bounds-checks `index`.
     unsafe { *(*stack_slot).slot(index) }
 }
 
 /// Word-ABI residual for [`RootScope::normalize`].
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn normalize_at(stack_slot: *const RootStack, base: usize, len: usize) {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();

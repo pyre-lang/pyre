@@ -3910,8 +3910,21 @@ pub(in crate::front::mir) fn tyref_is_raw_struct_value(
         if td.is_repr_transparent() || llbc.transparent_scalar_kind(&path).is_some() {
             return false;
         }
-        matches!(td.kind, TypeDeclKind::Struct(_))
-            || (matches!(td.kind, TypeDeclKind::Opaque) && llbc.is_raw_struct_path(&path))
+        // `lltype.py Struct.__init__`: a raw struct (`_gckind == 'raw'`) cannot
+        // hold a GC pointer (e.g. `IntArray { block: *mut TypedItemsBlock }`).
+        // Keep structs with a GC-pointer field as GC structs so `malloc.rs`
+        // lowers returning constructors (`IntArray::empty`) to `New` instead of
+        // leaving a dead `SyntheticTransparentCtor` residual.
+        match &td.kind {
+            TypeDeclKind::Struct(fields) => !fields.iter().any(|field| {
+                tyref_node(&field.ty, llbc)
+                    .and_then(|n| strip_ty_indirections(n, llbc))
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|elem| pointer_elem_pointee_is_gc(elem, llbc, gc_struct_ids))
+            }),
+            TypeDeclKind::Opaque => llbc.is_raw_struct_path(&path),
+            _ => false,
+        }
     }) && !tyref_is_zero_sized(ty, llbc)
         && node_declared_raw(node, llbc, gc_struct_ids)
 }

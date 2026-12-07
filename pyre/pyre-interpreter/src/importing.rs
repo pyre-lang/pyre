@@ -7224,7 +7224,9 @@ fn dunder_import_inner(
             // `PyImport_ImportModuleLevelObject`: cached, fully initialized
             // (`GcdCache::Ready` or post-`wait_initializing_module`) and still
             // the `sys.modules` object → `_PyImport_ClearLazySubmodule(abs_name, 1)`.
-            crate::lazyimport::clear_lazy_submodule(reload_import(0), true)?;
+            if crate::lazyimport::has_lazy_pending_submodules() {
+                crate::lazyimport::clear_lazy_submodule(reload_import(0), true)?;
+            }
             // `interp_import.py interp___import__` — the list is tested once
             // the cache hit is in hand, and a dotted name's head is resolved
             // only inside the empty-list arm.  Resolving it ahead of the test
@@ -7233,11 +7235,16 @@ fn dunder_import_inner(
             // importer runs that for a non-empty list.
             let have_fromlist = !fromlist_missing && is_true_import(reload_import(3))?;
             if !have_fromlist {
+                // `importing.py importhook`: `if name.find('.') < 0: return w_mod`.
+                // `import_name_has_dot` is `@jit.elidable` on an immutable `str`,
+                // so an undotted `import errno` folds to `false` and returns `w_mod`
+                // without a `CallMayForce` residual.
+                if !import_name_has_dot(reload_import(0)) {
+                    return Ok(w_mod());
+                }
                 // `name.find(".")` / `name[:dotindex]` residualise as
-                // `find` / `__getslice_rangeto`.  Keep that arm off the
-                // look-inside graph so a cached `from math import pi`
-                // (this branch is not taken) is not declined for helpers
-                // only the empty-fromlist dotted name needs.
+                // `find` / `__getslice_rangeto`.  Keep the dotted-head arm off
+                // the look-inside graph.
                 return dunder_import_absolute_head(
                     reload_import(0),
                     w_mod(),
@@ -7568,6 +7575,18 @@ pub(crate) fn take_published_residual_error() -> crate::PyError {
 /// takes the error arm.
 pub extern "C" fn take_published_residual_error_jit_abi() -> i64 {
     crate::runtime_ops::jit_publish_residual_error(take_published_residual_error())
+}
+
+/// `importing.py importhook`: `name.find('.') >= 0`.
+/// Elidable on an immutable Python `str`, so an undotted `import errno`
+/// constant-folds to `false` without calling `dunder_import_absolute_head`.
+#[majit_macros::elidable]
+pub fn import_name_has_dot(w_name: PyObjectRef) -> bool {
+    rpython_str_find_char(
+        unsafe { utf8_str_as_str(pyre_object::w_str_storage(w_name)) },
+        '.',
+        0,
+    ) >= 0
 }
 
 /// `interp___import__` empty-fromlist arm: answer `name.partition('.')[0]`.

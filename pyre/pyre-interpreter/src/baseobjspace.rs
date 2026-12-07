@@ -25759,7 +25759,7 @@ fn generator_throw_impl(args: &[PyObjectRef], warn_legacy_signature: bool) -> Py
     }
 
     let mut operr = crate::error::ExceptionNormalization::new(w_type, w_val);
-    operr._application_traceback = traceback;
+    operr._application_traceback = traceback.unwrap_or(pyre_object::PY_NULL);
     // generator.py `throw`: `normalize_exception` yields `w_value`, then a
     // `GeneratorExit` into a delegating generator runs `_gen_close_iter`
     // before `send_error`. Upstream `OperationError` is a GC object, so

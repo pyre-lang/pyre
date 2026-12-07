@@ -357,6 +357,7 @@ unsafe fn w_memoryview_new_plain(
 /// (`interp_bytesio.py`): its `BytesIOBuffer` reads the bytearray
 /// backing, while `BytesIOView.__init__` reports the `W_BytesIO` as `.obj`
 /// (`interp_bytesio.py`).
+#[majit_macros::dont_look_inside_cannot_raise]
 pub(crate) fn w_memoryview_new_simple_with_owner(
     w_backing: PyObjectRef,
     w_obj: PyObjectRef,

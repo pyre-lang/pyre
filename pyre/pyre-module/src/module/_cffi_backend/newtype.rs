@@ -472,6 +472,7 @@ fn complete_sflags(mut sflags: i64) -> i64 {
 /// `ffi_obj.py get_ffi_error` — the class `FFI.error` names.  `ffi_obj` is
 /// not ported yet, so the class lives here until it has an owner to publish
 /// it from; it is the object identity that matters, and there is one.
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn ffi_error() -> PyObjectRef {
     static FFI_ERROR: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();

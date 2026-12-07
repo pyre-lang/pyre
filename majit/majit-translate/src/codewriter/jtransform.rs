@@ -9413,7 +9413,7 @@ impl<'a> Transformer<'a> {
             OpKind::UnaryOp { operand, .. } => operand,
             _ => return RewriteResult::Replace(vec![op]),
         };
-        if self.is_gc(first) {
+        if self.is_gc(first) || self.get_value_kind_var(first) == 'r' {
             return RewriteResult::Replace(vec![op]);
         }
         let new_name = match &op.kind {

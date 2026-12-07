@@ -247,7 +247,11 @@ pub(in crate::front::mir) fn read_array_literal_elements(
             let idx = field.name.strip_prefix("__pos_")?.parse::<usize>().ok()?;
             // A `setfield_gc` inline `Const` element carries no SSA
             // Variable; the recognizer needs a register operand per slot.
-            let write_var = peel_identity_casts(graph, value.as_variable()?);
+            // Preserve `__cast_instance_intrinsic` on elements: callers like
+            // `object_array_unsize_newlist` (`&[a as PyObjectRef, b]`) rely on
+            // the cast so `newlist` unifies heterogeneous GC pointers as
+            // `PyObject`. Format-chain consumers peel casts themselves.
+            let write_var = value.as_variable()?.clone();
             by_index.push((idx, write_var));
         }
     }
@@ -1852,7 +1856,7 @@ pub(in crate::front::mir) fn navigate_single_arg_fmt_chain(
     if arg_elems.len() != 1 {
         return None;
     }
-    let arg_elem = arg_elems.into_iter().next()?;
+    let arg_elem = peel_identity_casts(graph, &arg_elems.into_iter().next()?);
 
     // `arg_elem` reaches Bp as an inputarg threaded from B0's
     // `new_*` result.

@@ -65,6 +65,14 @@ struct JitCounterInner {
     shift: u32,
     /// counter.py `JitCounter.__init__` `self.timetable`
     timetable: Vec<Entry>,
+    /// Bitset tracking timetable buckets with any non-zero `times` entry so
+    /// `decay_all_counters` skips untouched zero buckets (`0.0 * mult == 0.0`
+    /// is bit-exact for `decay_by_mult` in `[0.0, 1.0]`).
+    nonzero_mask: Vec<u64>,
+    /// Second-level summary over `nonzero_mask` (1 bit per `nonzero_mask` word,
+    /// <= 16 u64s for max size 2**16) so `decay_all_counters` skips all-zero
+    /// 64-bucket words in 1-2 cache lines instead of scanning 512+ words.
+    nonzero_word_mask: Vec<u64>,
     /// counter.py `JitCounter.__init__` `self._nexthash`
     _nexthash: u64,
     /// counter.py `JitCounter.set_decay` `decay_by_mult` — f64 (Python float).
@@ -132,10 +140,13 @@ impl JitCounterInner {
             shift += 1;
             assert!(shift < 999, "size is not a power of two <= 2**16");
         }
+        let mask_words = size.div_ceil(64);
         JitCounterInner {
             size,
             shift,
             timetable: vec![Entry::default(); size],
+            nonzero_mask: vec![0u64; mask_words],
+            nonzero_word_mask: vec![0u64; mask_words.div_ceil(64)],
             _nexthash: 0,
             decay_by_mult: 1.0,
             last_decay_generation: DECAY_GENERATION.load(Ordering::Relaxed),
@@ -287,7 +298,13 @@ impl JitCounterInner {
         let counter: f64 = entry.times[n] as f64 + increment;
         if counter < 1.0 {
             // counter.py `JitCounter.tick`: p_entry.times[n] = r_singlefloat(counter)
-            entry.times[n] = counter as f32;
+            let v = counter as f32;
+            entry.times[n] = v;
+            if v != 0.0 {
+                let w = index >> 6;
+                self.nonzero_mask[w] |= 1u64 << (index & 63);
+                self.nonzero_word_mask[w >> 6] |= 1u64 << (w & 63);
+            }
             false
         } else {
             // counter.py: self.reset(hash); return True
@@ -314,7 +331,13 @@ impl JitCounterInner {
             entry.times[n + 1] = entry.times[n];
         }
         entry.subhashes[0] = subhash;
-        entry.times[0] = new_fraction as f32;
+        let v = new_fraction as f32;
+        entry.times[0] = v;
+        if v != 0.0 {
+            let w = index >> 6;
+            self.nonzero_mask[w] |= 1u64 << (index & 63);
+            self.nonzero_word_mask[w >> 6] |= 1u64 << (w & 63);
+        }
     }
 
     /// counter.py reset(hash)
@@ -354,10 +377,44 @@ impl JitCounterInner {
     /// whenever the exact product lands near an f32 tie.
     pub fn decay_all_counters(&mut self) {
         let mult = self.decay_by_mult as f32;
-        for entry in &mut self.timetable {
-            for time in &mut entry.times {
-                *time *= mult;
+        for (summary_idx, summary_slot) in self.nonzero_word_mask.iter_mut().enumerate() {
+            let mut summary = *summary_slot;
+            if summary == 0 {
+                continue;
             }
+            let summary_base = summary_idx << 6;
+            let mut summary_remaining = 0u64;
+            while summary != 0 {
+                let sbit = summary.trailing_zeros() as usize;
+                summary &= summary - 1;
+                let word_idx = summary_base + sbit;
+                let mut word = self.nonzero_mask[word_idx];
+                let base = word_idx << 6;
+                let mut remaining = 0u64;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let entry = &mut self.timetable[base + bit];
+                    entry.times[0] *= mult;
+                    entry.times[1] *= mult;
+                    entry.times[2] *= mult;
+                    entry.times[3] *= mult;
+                    entry.times[4] *= mult;
+                    if entry.times[0] != 0.0
+                        || entry.times[1] != 0.0
+                        || entry.times[2] != 0.0
+                        || entry.times[3] != 0.0
+                        || entry.times[4] != 0.0
+                    {
+                        remaining |= 1u64 << bit;
+                    }
+                }
+                self.nonzero_mask[word_idx] = remaining;
+                if remaining != 0 {
+                    summary_remaining |= 1u64 << sbit;
+                }
+            }
+            *summary_slot = summary_remaining;
         }
     }
 

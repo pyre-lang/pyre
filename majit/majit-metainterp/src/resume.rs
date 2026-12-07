@@ -5964,6 +5964,14 @@ pub trait VirtualizableInfo {
         }
     }
 
+    fn push_resume_ref_roots_for_registers_skipping(&self, registers_r: &[i64], skip: i64) {
+        for &value in registers_r {
+            if value != skip {
+                self.push_resume_ref_roots_for_value(value);
+            }
+        }
+    }
+
     /// resume.py:1408 vinfo.write_from_resume_data_partial(virtualizable, self)
     ///
     /// Read fields from the resume reader and write them into the virtualizable.

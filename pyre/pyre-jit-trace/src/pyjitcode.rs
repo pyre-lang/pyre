@@ -596,6 +596,14 @@ pub struct PyJitCodePayload {
     pub(crate) op_marker_facts: std::sync::OnceLock<Box<[OpMarkerFacts]>>,
     pub(crate) descent_summaries: std::cell::OnceCell<Box<[DescentSummaryMemo]>>,
     pub(crate) helper_resume_body_summary: std::cell::OnceCell<HelperResumeBodySummary>,
+    /// Per-pc memo of `inline_call::helper_resume_reaches_blocker` when
+    /// `entry_array_len` is `None` (`0` = unknown, `1` = false, `2` = true).
+    /// Recursive `@unroll_safe` helpers (such as `baseobjspace::isinstance`
+    /// over nested tuples) check the full helper stack at every guard; without
+    /// per-pc memoization that rescans the body O(depth^2) times before
+    /// `trace_limit`. Dropped with the body by `replace_with`.
+    pub(crate) helper_resume_pc_blocked:
+        std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
     /// Tarjan index while this body is on the current analysis stack.
     /// Cleared when its component is published or the analysis unwinds.
     pub(crate) helper_resume_component_index: std::cell::Cell<Option<usize>>,
@@ -658,6 +666,8 @@ pub(crate) struct OpMarkerFacts {
     pub(crate) leftover_pop_slot_colors: std::cell::OnceCell<Box<[(u16, u16)]>>,
     pub(crate) resume_pc_is_after_pops: std::cell::OnceCell<bool>,
     pub(crate) resume_pc_hides_pop_dests: std::cell::OnceCell<bool>,
+    pub(crate) liveness_reg_indices:
+        std::cell::OnceCell<std::sync::Arc<crate::state::FrameLivenessRegIndices>>,
 }
 
 impl OpMarkerFacts {
@@ -670,6 +680,7 @@ impl OpMarkerFacts {
             leftover_pop_slot_colors: std::cell::OnceCell::new(),
             resume_pc_is_after_pops: std::cell::OnceCell::new(),
             resume_pc_hides_pop_dests: std::cell::OnceCell::new(),
+            liveness_reg_indices: std::cell::OnceCell::new(),
         }
     }
 }
@@ -790,6 +801,19 @@ impl PyJitCodePayload {
             .binary_search_by_key(&(py_pc as u32), |&(py, _)| py)
             .ok()
             .map(|i| table[i].1 as usize)
+    }
+
+    /// Resolve a guard frame from its carried direct JitCode coordinate.
+    /// Shared implementation behind [`PyJitCode::resolve_resume_pc_with_jitcode_pc`].
+    pub fn resolve_resume_pc_with_jitcode_pc(&self, carried: i32, op_live: u8) -> Option<usize> {
+        let used_carried = carried != majit_ir::resumedata::NO_JITCODE_PC
+            && carried >= 0
+            && self.jitcode.can_decode_live_vars(carried as usize, op_live);
+        if used_carried {
+            Some(carried as usize)
+        } else {
+            None
+        }
     }
 }
 
@@ -991,6 +1015,7 @@ impl PyJitCode {
             op_marker_facts: std::sync::OnceLock::new(),
             descent_summaries: std::cell::OnceCell::new(),
             helper_resume_body_summary: std::cell::OnceCell::new(),
+            helper_resume_pc_blocked: std::sync::OnceLock::new(),
             helper_resume_component_index: std::cell::Cell::new(None),
             blackhole_resume_scans: std::cell::OnceCell::new(),
             loop_body_abort_permanent: std::cell::OnceCell::new(),
@@ -1050,6 +1075,7 @@ impl PyJitCode {
             op_marker_facts,
             descent_summaries,
             helper_resume_body_summary,
+            helper_resume_pc_blocked,
             helper_resume_component_index,
             blackhole_resume_scans,
             loop_body_abort_permanent,
@@ -1080,6 +1106,7 @@ impl PyJitCode {
             current.op_marker_facts = op_marker_facts;
             current.descent_summaries = descent_summaries;
             current.helper_resume_body_summary = helper_resume_body_summary;
+            current.helper_resume_pc_blocked = helper_resume_pc_blocked;
             current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;
             current.loop_body_abort_permanent = loop_body_abort_permanent;
@@ -1244,13 +1271,14 @@ impl PyJitCode {
     /// matching `get_live_vars_info` (`jitcode.py`) walking BACK onto a
     /// `-live-` and the pre-`pcdep_for_snapshot_entry` decode path.
     pub fn pcdep_for_snapshot_entry(&self, jit_pc: usize) -> Vec<(u8, u16, u16)> {
+        self.pcdep_for_snapshot_entry_slice(jit_pc).to_vec()
+    }
+
+    pub fn pcdep_for_snapshot_entry_slice(&self, jit_pc: usize) -> &[(u8, u16, u16)] {
         let table = &self.metadata.pcdep_by_jit_pc;
         match table.binary_search_by_key(&jit_pc, |&(off, _)| off) {
-            Ok(i) => table[i].1.clone(),
-            Err(_) => self
-                .pcdep_for_jitcode_pc(jit_pc)
-                .map(ToOwned::to_owned)
-                .unwrap_or_default(),
+            Ok(i) => table[i].1.as_slice(),
+            Err(_) => self.pcdep_for_jitcode_pc(jit_pc).unwrap_or(&[]),
         }
     }
 
@@ -1668,14 +1696,7 @@ impl PyJitCode {
     pub fn resolve_resume_pc_with_jitcode_pc(&self, carried: i32, op_live: u8) -> Option<usize> {
         // Branch guards carry the jump's `-live-` BEFORE as a non-negative
         // offset (`generate_guard(resumepc=orgpc)`).
-        let used_carried = carried != majit_ir::resumedata::NO_JITCODE_PC
-            && carried >= 0
-            && self.jitcode.can_decode_live_vars(carried as usize, op_live);
-        if used_carried {
-            Some(carried as usize)
-        } else {
-            None
-        }
+        (**self).resolve_resume_pc_with_jitcode_pc(carried, op_live)
     }
 
     /// Resolve a guard's resume offset from its carried direct JitCode

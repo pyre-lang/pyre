@@ -45,26 +45,25 @@ impl<const N: usize> RegisterValues for [OpRef; N] {
 }
 
 #[derive(Clone, Default, Debug)]
-pub struct RegisterBank(Option<Rc<RegisterSlots>>, usize);
+pub struct RegisterBank(Option<Rc<[Cell<OpRef>]>>, usize);
 
-#[derive(Debug)]
-struct RegisterSlots(Box<[Cell<OpRef>]>);
-
-impl std::ops::Deref for RegisterSlots {
-    type Target = [Cell<OpRef>];
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+#[cfg(test)]
+struct RegisterBankArea {
+    ptr: *const Cell<OpRef>,
+    len: usize,
+    owner: majit_metainterp::FrontendResrefOwner,
 }
 
 /// Extra-area payload: the box storage plus the MetaInterp that owns
 /// `value_slots`. Captured when the area is published; the walker reads
 /// this, never TLS (`shadow_stack::register_mutator_extra_area`).
+#[cfg(test)]
 pub(crate) struct FrontendBoxArea {
     pub storage: *const (),
     pub owner: majit_metainterp::FrontendResrefOwner,
 }
 
+#[cfg(test)]
 impl FrontendBoxArea {
     pub(crate) fn new<T>(
         storage: *const T,
@@ -88,16 +87,18 @@ pub(crate) fn walk_frontend_box(
 
 /// The translated stack root for MIFrame's register list. Publication owns
 /// the same list as execution, not a pointer into a borrowed PyreSym.
+#[cfg(test)]
 pub(crate) struct RegisterBankRoot {
     // Retire the area before releasing its owner (field drop order).
     _area: Option<majit_gc::shadow_stack::MutatorExtraAreaGuard>,
-    _payload: Option<Box<FrontendBoxArea>>,
+    _payload: Option<Box<RegisterBankArea>>,
     _owner: RegisterBank,
 }
 
+#[cfg(test)]
 unsafe fn walk_register_slots(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    let area = unsafe { &*(data as *const FrontendBoxArea) };
-    let slots = unsafe { &*(area.storage as *const RegisterSlots) };
+    let area = unsafe { &*(data as *const RegisterBankArea) };
+    let slots = unsafe { std::slice::from_raw_parts(area.ptr, area.len) };
     for slot in slots.iter() {
         let mut value = slot.get();
         // history.py `ConstPtr.value` is inline on the Box; `RefFrontendOp._resref`
@@ -129,6 +130,18 @@ impl RegisterBank {
         Self::from_slots(values.into_iter().map(Cell::new).collect(), num_regs)
     }
 
+    /// Allocate a bank of `total_len` slots initialized to `OpRef::NONE` in a
+    /// single allocation, avoiding an intermediate `Vec<OpRef>` copy.
+    pub fn alloc(total_len: usize, num_regs: usize) -> Self {
+        assert!(num_regs <= total_len);
+        if total_len == 0 {
+            Self::default()
+        } else {
+            let slots: Rc<[Cell<OpRef>]> = (0..total_len).map(|_| Cell::new(OpRef::NONE)).collect();
+            Self(Some(slots), num_regs)
+        }
+    }
+
     fn from_slots(slots: Vec<Cell<OpRef>>, num_regs: usize) -> Self {
         assert!(num_regs <= slots.len());
         // MIFrame.setup leaves registers_f=None when there are no registers
@@ -136,10 +149,7 @@ impl RegisterBank {
         if slots.is_empty() {
             Self::default()
         } else {
-            Self(
-                Some(Rc::new(RegisterSlots(slots.into_boxed_slice()))),
-                num_regs,
-            )
+            Self(Some(Rc::from(slots)), num_regs)
         }
     }
 
@@ -153,14 +163,18 @@ impl RegisterBank {
         self.1
     }
 
+    #[cfg(test)]
     pub(crate) fn root_with(
         &self,
         owner: majit_metainterp::FrontendResrefOwner,
     ) -> RegisterBankRoot {
-        let payload = self
-            .0
-            .as_ref()
-            .map(|slots| FrontendBoxArea::new(Rc::as_ptr(slots), owner));
+        let payload = self.0.as_ref().map(|slots| {
+            Box::new(RegisterBankArea {
+                ptr: slots.as_ptr(),
+                len: slots.len(),
+                owner,
+            })
+        });
         let area = payload.as_ref().map(|payload| unsafe {
             // The Rc allocation is stable and the returned guard retains it.
             // The collector accesses only shared Cell slots, never a frame's
@@ -181,6 +195,21 @@ impl RegisterBank {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn walk_gc_roots(
+        &self,
+        owner: majit_metainterp::FrontendResrefOwner,
+        visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
+    ) {
+        let Some(slots) = self.0.as_ref() else {
+            return;
+        };
+        for slot in slots.iter() {
+            let mut value = slot.get();
+            walk_frontend_box(&mut value, owner, visitor);
+            slot.set(value);
+        }
     }
 
     pub fn get(&self, index: usize) -> Option<OpRef> {

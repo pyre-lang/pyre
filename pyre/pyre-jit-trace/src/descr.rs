@@ -2086,9 +2086,11 @@ static W_BYTEARRAY_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
                 "data",
                 pyre_object::bytearrayobject::BYTEARRAY_DATA_OFFSET,
                 std::mem::size_of::<*mut Vec<u8>>(),
-                // `*mut Vec<u8>` is the raw `RustVec` header address
-                // (`rrustvec.rs rust_vec_lltype`), kind `int`.
-                Type::Int,
+                // `bytearrayobject.rs w_bytearray_alloc` allocates `data` via
+                // `gc_alloc_storage_box` and pins it on the shadow stack, and
+                // `lltype.rs` (`tyref_rust_vec_item_is_u8`) models it as `[u8]`
+                // (`getfield_gc_r`, `FLAG_POINTER`), matching `W_UnicodeObject.index_storage`.
+                Type::Ref,
                 false,
                 false,
                 false,

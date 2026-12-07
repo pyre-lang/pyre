@@ -275,6 +275,15 @@ impl WalkFrameState {
         self.root_with(majit_metainterp::FrontendResrefOwner::NONE)
     }
 
+    pub(crate) fn walk_gc_roots(
+        &self,
+        owner: majit_metainterp::FrontendResrefOwner,
+        visitor: &mut dyn FnMut(&mut GcRef),
+    ) {
+        walk_frame_state_cell(&self.0, owner, visitor);
+    }
+
+    #[cfg(test)]
     pub(crate) fn root_with(
         &self,
         owner: majit_metainterp::FrontendResrefOwner,
@@ -295,16 +304,25 @@ impl WalkFrameState {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct WalkFrameStateRoot {
     _area: majit_gc::shadow_stack::MutatorExtraAreaGuard,
     _payload: Box<super::FrontendBoxArea>,
     _owner: WalkFrameState,
 }
 
+#[cfg(test)]
 unsafe fn walk_frame_state_roots(data: *const (), visitor: &mut dyn FnMut(&mut GcRef)) {
     let area = unsafe { &*(data as *const super::FrontendBoxArea) };
-    let owner = area.owner;
     let cell = unsafe { &*(area.storage as *const RefCell<WalkFrameStateData>) };
+    walk_frame_state_cell(cell, area.owner, visitor);
+}
+
+fn walk_frame_state_cell(
+    cell: &RefCell<WalkFrameStateData>,
+    owner: majit_metainterp::FrontendResrefOwner,
+    visitor: &mut dyn FnMut(&mut GcRef),
+) {
     let mut data = cell
         .try_borrow_mut()
         .expect("walk frame state borrow held across collection");

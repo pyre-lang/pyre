@@ -1466,7 +1466,7 @@ fn shim_body(target: &ResidualShimTarget) -> String {
                 .get(i)
                 .and_then(|shape| shape.as_ref());
             let conv = from_word_expr(rust_ty, class, &word, nullable_str);
-            if nullable_str.is_some() {
+            if nullable_str.is_some() || option_pointer_none_null(rust_ty).is_some() {
                 lines.push_str(&format!("    let __p{i}: {rust_ty} = {conv};\n"));
             } else {
                 lines.push_str(&format!("    let __p{i} = {conv};\n"));
@@ -1543,6 +1543,16 @@ fn from_word_expr(
             enum_path = shape.enum_path,
             fieldless = shape.fieldless_variant,
             payload = shape.payload_variant,
+        );
+    }
+    // `Option<*mut T>` / `Option<PyObjectRef>` is two native words; the
+    // residual ABI is one `'r'` word with None as null, the packing
+    // `ResidualFromI64 for Option<*mut T>` already implements.
+    // `residual_word_to_value` would `ptr::read` the pair from that word
+    // (`typeobject.py write_cell` `w_cell is None`).
+    if option_pointer_none_null(rust_ty).is_some() {
+        return format!(
+            "unsafe {{ <{rust_ty} as ::majit_ir::helper_fnaddr::ResidualFromI64>::from_residual_i64({word}) }}"
         );
     }
     match class {
@@ -1787,13 +1797,15 @@ fn shim_adt(
         }
         return None;
     }
-    if name.ends_with("::Option") && args.len() == 1 {
-        let inner = &args[0];
-        if inner.starts_with("*mut ")
-            || inner.starts_with("*const ")
-            || is_object_pointer_item(inner)
-        {
-            return Some(format!("Option<{inner}>"));
+    if name.ends_with("::Option") {
+        if args.len() == 1 {
+            let inner = &args[0];
+            if inner.starts_with("*mut ")
+                || inner.starts_with("*const ")
+                || is_object_pointer_item(inner)
+            {
+                return Some(format!("Option<{inner}>"));
+            }
         }
         return None;
     }
@@ -2757,6 +2769,39 @@ mod tests {
     }
 
     #[test]
+    fn generate_rebuilds_option_object_pointer_arg_from_null_word() {
+        let mut target = sample_target();
+        target.path = "pyre_object::celldict::write_cell".into();
+        target.rust_path = "pyre_object::celldict::write_cell".into();
+        target.arg_classes = "rr".into();
+        target.arg_rust_types = vec![
+            "Option<pyre_object::pyobject::PyObjectRef>".into(),
+            "pyre_object::pyobject::PyObjectRef".into(),
+        ];
+        target.ret_rust_type = "Option<pyre_object::pyobject::PyObjectRef>".into();
+        target.is_unsafe = true;
+        let src = generate_residual_shim_source(&[&target]);
+        assert!(
+            src.contains(
+                "<Option<pyre_object::pyobject::PyObjectRef> as ::majit_ir::helper_fnaddr::ResidualFromI64>::from_residual_i64(__a0)"
+            ),
+            "Option<PyObjectRef> arg uses ResidualFromI64 (null word = None): {src}"
+        );
+        assert!(
+            src.contains("__r.unwrap_or(::core::ptr::null_mut())"),
+            "Option<PyObjectRef> result stays one nullable word: {src}"
+        );
+        let p0_line = src
+            .lines()
+            .find(|line| line.contains("let __p0"))
+            .expect("emits __p0");
+        assert!(
+            !p0_line.contains("residual_word_to_value"),
+            "Option arg must not ptr::read the pair from the residual word: {p0_line}"
+        );
+    }
+
+    #[test]
     fn generate_flattens_result_option_object_pointer_to_null_word() {
         let mut target = sample_target();
         target.path = "owner::returns_option_object_ptr".into();
@@ -3328,5 +3373,50 @@ mod tests {
             "{}::{}(unsafe {{ ::pyre_interpreter::error::wtf8buf_from_residual_str(__a0) }})",
             alt_shape.enum_path, alt_shape.payload_variant
         )));
+    }
+
+    #[test]
+    fn option_of_non_pointer_type_is_declined_not_emitted_as_bare_option() {
+        let Some(llbc) = interpreter_llbc() else {
+            return;
+        };
+        let option_td = type_decl_named(&llbc, "::Option");
+        // `Option<&str>`: `adt_type_args` returns `None` for `&str`, so `args`
+        // is empty. `shim_adt` must still decline `core::option::Option`
+        // instead of falling through to `Some("core::option::Option")` and
+        // boxing `Option<&str>` into a leaked raw pointer.
+        let opt_ref_str = serde_json::json!({
+            "Adt": {
+                "id": { "Adt": option_td.def_id },
+                "generics": {
+                    "regions": [],
+                    "types": [{ "Ref": ["Erased", { "Adt": { "id": { "Builtin": "Str" }, "generics": {} } }, "Shared"] }],
+                    "const_generics": []
+                }
+            }
+        });
+        let ty: TyRef = serde_json::from_value(opt_ref_str).expect("valid Option<&str> TyRef");
+        assert_eq!(
+            shim_ty(&ty, &llbc, 0, true),
+            None,
+            "Option<&str> must decline instead of returning bare core::option::Option"
+        );
+        // `Option<usize>`: `args` is `["usize"]`, not a pointer type.
+        let opt_usize = serde_json::json!({
+            "Adt": {
+                "id": { "Adt": option_td.def_id },
+                "generics": {
+                    "regions": [],
+                    "types": [{ "Literal": { "UInt": "Usize" } }],
+                    "const_generics": []
+                }
+            }
+        });
+        let ty: TyRef = serde_json::from_value(opt_usize).expect("valid Option<usize> TyRef");
+        assert_eq!(
+            shim_ty(&ty, &llbc, 0, true),
+            None,
+            "Option<usize> must decline instead of returning bare core::option::Option"
+        );
     }
 }

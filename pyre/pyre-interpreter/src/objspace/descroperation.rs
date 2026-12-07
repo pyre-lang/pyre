@@ -7807,7 +7807,6 @@ fn compare_slot_rest(mut a: PyObjectRef, mut b: PyObjectRef, op: CompareOp) -> P
             }
         }
         if !is_instance(b)
-            && !matches!(op, CompareOp::Eq | CompareOp::Ne)
             && let Some(b_type) = crate::typedef::r#type(b)
             && let Some(method) = lookup_in_type_where(b_type.as_ptr(), w_rdunder)
         {

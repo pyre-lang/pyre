@@ -3243,6 +3243,7 @@ pub fn ensure_sre_typeobjects() {
 
 /// `pypy/module/array/interp_array.py` `W_Array.typedef`.  The module
 /// installs the type; empty startup does not import `array`.
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn ensure_array_typeobjects() {
     use std::sync::Once;
     // Hooks arrive with pyre-module.  A core build has none; do not latch

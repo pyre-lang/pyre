@@ -8433,6 +8433,11 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
         match kind {
             // A dead `same_as` (`IDENTITY_OPS`) is removable.
             OpKind::UnaryOp { op, .. } if op == "same_as" => true,
+            // A fresh `newlist` whose result is never read (`simplify.py`
+            // `transform_dead_op_vars` / `malloc.py` `remove_simple_mallocs`),
+            // e.g. the `&[...]` slice left behind after `shadow_stack_erase`
+            // removes `pin_roots` / `publish_roots`.
+            OpKind::NewList { .. } => true,
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,

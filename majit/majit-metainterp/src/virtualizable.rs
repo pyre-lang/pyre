@@ -737,9 +737,23 @@ impl VirtualizableInfo {
     /// rather than treating every Ref register as if it had the virtualizable
     /// layout.
     pub fn push_resume_ref_roots_for_registers(&self, registers_r: &[i64]) {
-        for &value in registers_r {
-            self.push_resume_ref_roots_for_value(value);
+        self.push_resume_ref_roots_for_registers_skipping(registers_r, 0);
+    }
+
+    pub fn push_resume_ref_roots_for_registers_skipping(&self, registers_r: &[i64], skip: i64) {
+        if !self.has_vable_token() {
+            return;
         }
+        let Some(parent) = &self.parent_descr else {
+            return;
+        };
+        let Some(size_descr) = parent.as_size_descr() else {
+            return;
+        };
+        let vtype_id = size_descr.type_id();
+        majit_gc::for_each_old_managed_object_with_type(registers_r, skip, vtype_id, |ptr| {
+            crate::resume::VirtualizableInfo::push_resume_ref_roots(self, ptr as i64);
+        });
     }
 
     /// Register virtualizable array pointer fields for one old virtualizable
@@ -765,7 +779,7 @@ impl VirtualizableInfo {
             return;
         }
         let ptr = value as usize;
-        if !majit_gc::gc_owns_object(ptr) || majit_gc::gc_is_nursery_object(ptr) {
+        if majit_gc::gc_is_nursery_object(ptr) || !majit_gc::gc_owns_object(ptr) {
             return;
         }
         let type_id = unsafe { (*majit_gc::header::header_of(ptr)).type_id() };
@@ -1693,6 +1707,31 @@ impl VirtualizableInfo {
                 }
             }
             boxes
+        }
+    }
+
+    /// Stream `(Type, raw_bits)` pairs in [`Self::read_boxes`] order without
+    /// allocating an intermediate `Vec<i64>`.
+    ///
+    /// # Safety
+    /// `obj_ptr` must point to a valid virtualizable object.
+    pub unsafe fn for_each_box(
+        &self,
+        obj_ptr: *const u8,
+        array_lengths: &[usize],
+        mut f: impl FnMut(Type, i64),
+    ) {
+        unsafe {
+            for (index, field) in self.static_fields.iter().enumerate() {
+                f(field.field_type, self.read_field(obj_ptr, index));
+            }
+            for (index, array) in self.array_fields.iter().enumerate() {
+                let length = array_lengths.get(index).copied().unwrap_or(0);
+                let item_type = array.item_type;
+                for item_index in 0..length {
+                    f(item_type, self.read_array_item(obj_ptr, index, item_index));
+                }
+            }
         }
     }
 
@@ -3461,7 +3500,7 @@ impl crate::resume::VirtualizableInfo for VirtualizableInfo {
                     // contract as `read_field` / `write_field`.
                     let slot = unsafe { vable_ptr.add(array.field_offset) as *mut usize };
                     let value = unsafe { *slot };
-                    if value != 0 && majit_gc::gc_owns_object(value) {
+                    if value != 0 && majit_gc::gc_is_nursery_object(value) {
                         let current = majit_gc::gc_current_object_address(value);
                         if current != value {
                             unsafe {
@@ -3495,7 +3534,7 @@ impl crate::resume::VirtualizableInfo for VirtualizableInfo {
             }
             let slot = unsafe { vable_ptr.add(field.offset) as *mut usize };
             let value = unsafe { *slot };
-            if value != 0 && majit_gc::gc_owns_object(value) {
+            if value != 0 && majit_gc::gc_is_nursery_object(value) {
                 let current = majit_gc::gc_current_object_address(value);
                 if current != value {
                     unsafe {
@@ -3519,6 +3558,10 @@ impl crate::resume::VirtualizableInfo for VirtualizableInfo {
 
     fn push_resume_ref_roots_for_registers(&self, registers_r: &[i64]) {
         VirtualizableInfo::push_resume_ref_roots_for_registers(self, registers_r);
+    }
+
+    fn push_resume_ref_roots_for_registers_skipping(&self, registers_r: &[i64], skip: i64) {
+        VirtualizableInfo::push_resume_ref_roots_for_registers_skipping(self, registers_r, skip);
     }
 
     /// virtualizable.py write_from_resume_data_partial

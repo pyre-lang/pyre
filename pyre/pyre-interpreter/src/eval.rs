@@ -3231,6 +3231,13 @@ impl SharedOpcodeHandler for PyFrame {
     }
 
     fn build_list(&mut self, items: &[Self::Value]) -> Result<Self::Value, PyError> {
+        // `listobject.py` `get_strategy_from_list_object` / `make_empty_list`:
+        // an empty list allocates `W_ListObject` with `EmptyListStrategy`
+        // directly (loop-free), so `[]` virtualizes instead of calling into
+        // `build_list_from_refs` as a residual.
+        if items.is_empty() {
+            return Ok(pyre_object::listobject::w_list_make_empty());
+        }
         Ok(build_list_from_refs(items))
     }
 
@@ -3365,51 +3372,43 @@ impl NamespaceOpcodeHandler for PyFrame {
     /// `pyopcode.py:LOAD_NAME` `space.finditem_str(w_locals, name)`.
     fn load_name_value(&mut self, name: &str, nameindex: usize) -> Result<Self::Value, PyError> {
         let mut w_locals = self.get_w_locals();
-        if !w_locals.is_null() {
-            // At module scope `initialize_frame_scopes` binds `w_locals` to the
-            // very same object as `w_globals`, so the locals probe here is a
-            // redundant copy of the globals lookup `load_global_value` runs
-            // next: same dict, same builtins fallback, identical result. Skip
-            // it when they are identical — both to avoid the double lookup and,
-            // critically, to avoid materializing a throwaway `w_str` key on
-            // every module-loop LOAD_NAME (`load_global_value` already probes
-            // the globals dict borrow-based via `getitem_str` + the cell cache).
-            let w_globals = self.get_w_globals();
-            if !std::ptr::eq(w_locals, w_globals) {
-                // pyopcode.py:967-968 `w_value = space.finditem_str(
-                // self.getorcreatedebug().w_locals, varname)`. The probe is
-                // `finditem_str`, not `getitem`: an exact dict answers from its
-                // strategy with the borrowed key, so neither the wrapped key nor
-                // a KeyError is built. A class body reads every one of its names
-                // through here, and the names it does not bind itself — a module
-                // global, a builtin — miss on every pass, which is the miss that
-                // shortcut exists for. `finditem_str` keeps a dict subclass on
-                // the generic path, where a `__getitem__` or `__missing__`
-                // override still runs.
-                // `pyopcode.py w_varname = self.getname_w(nameindex)`:
-                // the generic arm names its key through `co_names_w`, so a
-                // namespace that cannot use the borrowed-key shortcut — a
-                // `dict` subclass, a non-dict mapping — wraps no key of its own
-                // per execution either.
-                let anchor = FrameAnchor::new(self);
-                if let Some(value) = pyre_object::with_roots!(w_locals =>
-                    crate::baseobjspace::finditem_str_named(
-                        w_locals,
-                        name,
-                        self.getcode_w(),
-                        nameindex,
-                    )
-                )? {
-                    return crate::lazyimport::maybe_reify_str(value, name, w_locals);
-                }
-                // pyopcode.py LOAD_NAME: a missing locals entry falls through
-                // to LOAD_GLOBAL_cached. shadowstack.py pop_roots rewrites
-                // `self` across finditem_str.
-                return unsafe { &mut *anchor.live() }.load_global_value(name, nameindex);
+        // At module scope `initialize_frame_scopes` binds `w_locals` to the
+        // very same object as `w_globals`, so comparing pointers first skips
+        // the locals probe and avoids emitting a separate `GuardNonnull(w_locals)`
+        // before `is_w(w_locals, w_globals)` (`pyopcode.py LOAD_NAME`).
+        let w_globals = self.get_w_globals();
+        if !std::ptr::eq(w_locals, w_globals) && !w_locals.is_null() {
+            // pyopcode.py:967-968 `w_value = space.finditem_str(
+            // self.getorcreatedebug().w_locals, varname)`. The probe is
+            // `finditem_str`, not `getitem`: an exact dict answers from its
+            // strategy with the borrowed key, so neither the wrapped key nor
+            // a KeyError is built. A class body reads every one of its names
+            // through here, and the names it does not bind itself — a module
+            // global, a builtin — miss on every pass, which is the miss that
+            // shortcut exists for. `finditem_str` keeps a dict subclass on
+            // the generic path, where a `__getitem__` or `__missing__`
+            // override still runs.
+            // `pyopcode.py w_varname = self.getname_w(nameindex)`:
+            // the generic arm names its key through `co_names_w`, so a
+            // namespace that cannot use the borrowed-key shortcut — a
+            // `dict` subclass, a non-dict mapping — wraps no key of its own
+            // per execution either.
+            let anchor = FrameAnchor::new(self);
+            if let Some(value) = pyre_object::with_roots!(w_locals =>
+                crate::baseobjspace::finditem_str_named(
+                    w_locals,
+                    name,
+                    self.getcode_w(),
+                    nameindex,
+                )
+            )? {
+                return crate::lazyimport::maybe_reify_str(value, name, w_locals);
             }
-            return self.load_global_value(name, nameindex);
+            // pyopcode.py LOAD_NAME: a missing locals entry falls through
+            // to LOAD_GLOBAL_cached. shadowstack.py pop_roots rewrites
+            // `self` across finditem_str.
+            return unsafe { &mut *anchor.live() }.load_global_value(name, nameindex);
         }
-        // No locals mapping bound (degenerate): fall through to globals.
         self.load_global_value(name, nameindex)
     }
 

@@ -29,12 +29,12 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
         call_jitcode_pc: None,
         resume_pc: None,
         call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
-        blackhole: Some(InlineParentBlackhole {
+        blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
             resume_pc: 0,
             int_values: Vec::new(),
             ref_values: vec![(0, (word + 0x10) as pyre_object::PyObjectRef)],
             float_values: Vec::new(),
-        }),
+        })),
         resume_coord: ParentResumeCoord::Backxlat(0),
         resume_marker_jit_pc: None,
         boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],
@@ -134,12 +134,12 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
         call_jitcode_pc: None,
         resume_pc: None,
         call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
-        blackhole: Some(InlineParentBlackhole {
+        blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
             resume_pc: 0,
             int_values: Vec::new(),
             ref_values: vec![(0, (word + 0x10) as pyre_object::PyObjectRef)],
             float_values: Vec::new(),
-        }),
+        })),
         resume_coord: ParentResumeCoord::Backxlat(0),
         resume_marker_jit_pc: None,
         boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],

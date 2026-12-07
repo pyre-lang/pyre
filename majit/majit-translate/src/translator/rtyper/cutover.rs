@@ -12686,20 +12686,21 @@ pub(crate) fn dual_gate_outcome_from_cache(
         // (`annrpython.py` annotate / `rtyper.py` specialize already
         // ran). `take` so freeze/make_jitcodes do not keep a second
         // owner of `value_to_var` / `block_map` / constant tables.
-        let pygraph = call_registry
-            .two_phase()
-            .subjects
-            .get(&path)
-            .and_then(|s| s.pygraph.clone());
-        let rtype_skipped = {
+        let (has_subject, pygraph, rtype_skipped) = {
             let tp = call_registry.two_phase();
-            tp.subjects
-                .get(&path)
-                .is_some_and(|s| tp.rtype_skipped.contains(&s.graph_key))
+            match tp.subjects.get(&path) {
+                Some(s) => (
+                    true,
+                    s.pygraph.clone(),
+                    tp.rtype_skipped.contains(&s.graph_key),
+                ),
+                None => (false, None, false),
+            }
         };
         if rtype_skipped {
             Err("two-phase: subject rtype-skipped in prepass".to_string())
-        } else if is_ad
+        } else if has_subject
+            && is_ad
             && !function_desc_access_direct_pygraph_is_subject(
                 call_registry,
                 function_graphs,

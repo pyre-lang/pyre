@@ -5866,7 +5866,7 @@ pub(super) fn erase_shadow_stack(
             continue;
         }
         let creating = seed_here
-            || term.is_some()
+            || term.is_some_and(|t| !t.stmts.is_empty())
             || plan
                 .inserted_after
                 .iter()

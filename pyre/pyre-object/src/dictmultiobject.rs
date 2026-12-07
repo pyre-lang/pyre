@@ -2831,11 +2831,14 @@ pub unsafe fn is_module_dict(obj: PyObjectRef) -> bool {
 pub unsafe fn w_module_dict_get_strategy(
     obj: PyObjectRef,
 ) -> *mut crate::celldict::ModuleDictStrategy {
-    if w_module_dict_is_object_strategy(obj) {
+    // Non-module `DictStrategyRef` singletons store `owner = null`, while
+    // `ModuleDictStrategy` stores its own pointer (`DictStrategyRef::new`).
+    // Reading `owner` directly avoids the redundant `kind == Object` guard.
+    let strategy = (*(obj as *const W_ModuleDictObject)).mstrategy;
+    if strategy.is_null() {
         return std::ptr::null_mut();
     }
-    (*(*(obj as *const W_ModuleDictObject)).mstrategy).owner
-        as *mut crate::celldict::ModuleDictStrategy
+    (*strategy).owner as *mut crate::celldict::ModuleDictStrategy
 }
 
 /// [`w_module_dict_get_strategy`] for a caller that has not yet proven the

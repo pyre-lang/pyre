@@ -7207,7 +7207,7 @@ pub fn dict_method_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
 
 /// `dictmultiobject.py update1` — merge `w_data` into `w_dict`.
 /// Shared by `dict.__init__` and `dict.update`.
-pub(crate) fn dict_update1(w_dict: PyObjectRef, w_data: PyObjectRef) -> Result<(), crate::PyError> {
+pub fn dict_update1(w_dict: PyObjectRef, w_data: PyObjectRef) -> Result<(), crate::PyError> {
     // RPython's shadowstack transform keeps both operands live across
     // `keys`, iteration, `__getitem__`, hashing, and equality calls.  Those
     // are arbitrary Python collection points; without the explicit roots an
@@ -7475,6 +7475,7 @@ pub fn dict_update1_pairs(
 /// list/tuple is already a fast sequence; for other objects, only a TypeError
 /// from obtaining the iterator is replaced.  A TypeError raised later by the
 /// iterator keeps its original message.
+#[majit_macros::dont_look_inside]
 fn dict_update_pair_entries(
     pair: PyObjectRef,
     idx: usize,

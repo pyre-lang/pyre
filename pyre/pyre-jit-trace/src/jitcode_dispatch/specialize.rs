@@ -6398,7 +6398,7 @@ fn overlay_stack0_fail_box(
     semantic_slot: usize,
     fail: OpRef,
 ) {
-    let banks = crate::state::frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
+    let banks = crate::state::frame_liveness_reg_indices_cached(
         outer_jitcode_index as i32,
         marker as i32,
     );
@@ -7842,17 +7842,25 @@ pub(crate) enum HelperReachedFunccallBody {
 
 /// Path-keyed identity shared with `jitcode_is_compare_value_from_tag`
 /// (`jtransform.py handle_regular_call` names the callee graph itself).
-fn jitcode_matches_pathed_descent(
+fn jitcode_matches_pathed_descent_cached(
     pool: super::RawDescrPool<'_>,
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
+    cache: &std::sync::OnceLock<Option<(usize, usize)>>,
     path: &'static str,
 ) -> bool {
-    crate::jitcode_runtime::pathed_jitcode_cached(path).is_some_and(|jc| {
-        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
-            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
-            || sub_body.jitcode_index == Some(jc.index())
-    })
+    let Some(&(jc_index, code_ptr)) = cache
+        .get_or_init(|| {
+            crate::jitcode_runtime::pathed_jitcode_cached(path)
+                .map(|jc| (jc.index(), jc.code.as_ptr() as usize))
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    (matches!(pool, super::RawDescrPool::Global) && jc_index == sub_index)
+        || code_ptr == sub_body.code.as_ptr() as usize
+        || sub_body.jitcode_index == Some(jc_index)
 }
 
 /// True when `sub_body` is `function.py Function.funccall` /
@@ -7862,7 +7870,14 @@ pub(crate) fn jitcode_is_funccall_result(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    jitcode_matches_pathed_descent(pool, sub_index, sub_body, FUNCCALL_RESULT_DESCENT.path)
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
+        pool,
+        sub_index,
+        sub_body,
+        &CACHE,
+        FUNCCALL_RESULT_DESCENT.path,
+    )
 }
 
 /// True when `sub_body` is `function.py Function.funccall` FLATPYCALL
@@ -7872,10 +7887,12 @@ pub(crate) fn jitcode_is_funccall_flat_from_args(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    jitcode_matches_pathed_descent(
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
         pool,
         sub_index,
         sub_body,
+        &CACHE,
         FUNCCALL_FLAT_FROM_ARGS_DESCENT.path,
     )
 }
@@ -7886,10 +7903,12 @@ pub(crate) fn jitcode_is_get_and_call_function(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    jitcode_matches_pathed_descent(
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
         pool,
         sub_index,
         sub_body,
+        &CACHE,
         GET_AND_CALL_FUNCTION_DESCENT.path,
     )
 }
