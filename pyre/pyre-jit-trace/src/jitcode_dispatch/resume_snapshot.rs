@@ -2109,9 +2109,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             // (`_add_virtualizable`): every slot `0..valuestackdepth`, taken
             // from the tracer's current values, independent of `-live-`.
             let saved_shadow: Vec<(usize, Option<OpRef>)> = if sym.owns_virtualizable_shadow() {
-                let pcdep_entries = payload
-                    .pcdep_for_jitcode_pc(resolved_offset)
-                    .unwrap_or(&[]);
+                let pcdep_entries = payload.pcdep_for_jitcode_pc(resolved_offset).unwrap_or(&[]);
                 let banks = crate::state::frame_liveness_reg_indices_cached(
                     jitcode_index as i32,
                     guard_jitcode_pc,
@@ -6242,11 +6240,11 @@ fn helper_innermost_resume_frame<Sym: WalkSym>(
 /// the restored register, so they are not re-read here. An image whose
 /// length disagrees with the decoder's count is refused, so a parent cannot
 /// donate a tagged value into the next frame header.
-fn boxes_matching_resume_liveness(
-    frame: &InlineParentFrame,
+fn boxes_matching_resume_liveness<'a>(
+    frame: &'a InlineParentFrame,
     pc_word: u32,
     op_pc: usize,
-) -> Result<Vec<OpRef>, DispatchError> {
+) -> Result<&'a [OpRef], DispatchError> {
     let expected = crate::state::frame_value_count_at(frame.jitcode_index as i32, pc_word as i32);
     // No box is invented for a slot the image does not hold: a section of
     // the wrong length cannot be numbered, so the guard is not recorded.
@@ -6257,11 +6255,11 @@ fn boxes_matching_resume_liveness(
         // section header (`ResumeDataLoopMemo.number`).
         let helper = crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32);
         if helper && expected == 0 {
-            return Ok(Vec::new());
+            return Ok(&[]);
         }
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     }
-    Ok(frame.boxes.clone())
+    Ok(frame.boxes.as_slice())
 }
 
 /// `typeobject.py W_TypeObject.descr_call` after `get_and_call_args`:
@@ -6557,8 +6555,7 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
     };
     if helper_chain != HelperChain::NoHelper
         && !parent_frames.first().is_some_and(|outer| {
-            crate::state::pyjitcode_for_jitcode_index(outer.jitcode_index as i32)
-                .is_some_and(|pjc| !pjc.code_ptr.is_null())
+            crate::state::jitcode_has_nonnull_code_ptr(outer.jitcode_index as i32)
         })
     {
         return Err(DispatchError::callee_inline_unsupported(op_pc));
@@ -6573,13 +6570,13 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
     // agrees with `get_current_position_info` / `frame_value_count_at` when
     // cranelift rebuilds the numbering. A stored `in_a_call` image whose
     // length differs from that window refuses the capture.
-    let mut captured: Vec<(u32, u32, u32, Vec<OpRef>)> = Vec::with_capacity(parent_frames.len());
+    let mut frames: smallvec::SmallVec<[(u32, u32, u32, &[OpRef]); 8]> =
+        smallvec::SmallVec::with_capacity(parent_frames.len());
     for frame in &parent_frames {
         let pc_word = parent_resume_pc_word(frame)
             .ok_or(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?;
         let py_pc = if crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32)
-            || crate::state::pyjitcode_for_jitcode_index(frame.jitcode_index as i32)
-                .is_some_and(|pjc| pjc.code_ptr.is_null())
+            || crate::state::jitcode_has_null_code_ptr(frame.jitcode_index as i32)
         {
             u32::MAX
         } else if matches!(frame.resume_coord, ParentResumeCoord::CallFallthrough(_)) {
@@ -6589,15 +6586,10 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
             forward_snapshot_py_pc(frame.jitcode_index, pc_word)?
         };
         let boxes = boxes_matching_resume_liveness(frame, pc_word, op_pc)?;
-        captured.push((frame.jitcode_index, pc_word, py_pc, boxes));
+        frames.push((frame.jitcode_index, pc_word, py_pc, boxes));
     }
-    let (vable_boxes, vref_boxes) = ctx.trace_ctx.build_snapshot_vable_vref_boxes();
-    let frames: Vec<(u32, u32, u32, &[OpRef])> = captured
-        .iter()
-        .map(|(jitcode_index, pc_word, py_pc, boxes)| {
-            (*jitcode_index, *pc_word, *py_pc, boxes.as_slice())
-        })
-        .collect();
+    let mut scratch = CaptureScratch::take(ctx.session);
+    fill_vable_vref_into(ctx.trace_ctx, &mut scratch.vable, &mut scratch.vref);
     if guard_resume_pc_probe_enabled() {
         let names: Vec<String> = frames
             .iter()
@@ -6638,8 +6630,8 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
             .trace_ctx
             .capture_snapshot_for_last_guard_multi_frame_with_vable_vref(
                 &frames,
-                &vable_boxes,
-                &vref_boxes,
+                &scratch.vable,
+                &scratch.vref,
             ),
     }
     Ok(())

@@ -6398,10 +6398,8 @@ fn overlay_stack0_fail_box(
     semantic_slot: usize,
     fail: OpRef,
 ) {
-    let banks = crate::state::frame_liveness_reg_indices_cached(
-        outer_jitcode_index as i32,
-        marker as i32,
-    );
+    let banks =
+        crate::state::frame_liveness_reg_indices_cached(outer_jitcode_index as i32, marker as i32);
     let Some(payload) = crate::state::pyjitcode_for_jitcode_index(outer_jitcode_index as i32)
     else {
         return;
@@ -7784,16 +7782,14 @@ pub(crate) fn jitcode_is_binary_value_from_tag(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
     if pool
         .inline_callee_name(sub_index)
         .is_some_and(jitcode_name_is_binary_value_from_tag)
     {
         return true;
     }
-    crate::jitcode_runtime::pathed_jitcode_cached(BINARY_OP_DESCENT.path).is_some_and(|jc| {
-        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
-            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
-    })
+    jitcode_matches_pathed_descent_cached(pool, sub_index, sub_body, &CACHE, BINARY_OP_DESCENT.path)
 }
 
 /// True when `sub_body` is the `compare_value_from_tag` helper the
@@ -7805,11 +7801,14 @@ pub(crate) fn jitcode_is_compare_value_from_tag(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    crate::jitcode_runtime::pathed_jitcode_cached(COMPARE_OP_DESCENT.path).is_some_and(|jc| {
-        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
-            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
-            || sub_body.jitcode_index == Some(jc.index())
-    })
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
+        pool,
+        sub_index,
+        sub_body,
+        &CACHE,
+        COMPARE_OP_DESCENT.path,
+    )
 }
 
 /// `function.py Function.funccall` — the result-returning body a helper

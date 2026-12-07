@@ -3133,7 +3133,8 @@ impl Trace {
             // `VirtualState::retain_const_ptr_indexes` dedups. `box_for_operand`
             // hits the same ConstPtr on every use; a push-only list would
             // grow with the trace length and extra-area-walk that many times.
-            if !definitely_absent && (list.last().copied() == Some(index) || list.contains(&index)) {
+            if !definitely_absent && (list.last().copied() == Some(index) || list.contains(&index))
+            {
                 cache[slot] = index;
                 self.const_ptr_cache.set(cache);
                 return;

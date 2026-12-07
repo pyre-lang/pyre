@@ -6395,9 +6395,13 @@ impl<M: Clone> MetaInterp<M> {
             smallvec::SmallVec::with_capacity(total_vable);
         if !virtualizable_ptr.is_null() {
             unsafe {
-                info.for_each_box(virtualizable_ptr as *const u8, &array_lengths, |ty, bits| {
-                    vable_values.push(heap_value_for(ty, bits));
-                });
+                info.for_each_box(
+                    virtualizable_ptr as *const u8,
+                    &array_lengths,
+                    |ty, bits| {
+                        vable_values.push(heap_value_for(ty, bits));
+                    },
+                );
             }
         } else if has_expanded_tail {
             vable_values.extend_from_slice(&live_values[num_reds..num_reds + total_vable]);

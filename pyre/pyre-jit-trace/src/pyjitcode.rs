@@ -602,8 +602,7 @@ pub struct PyJitCodePayload {
     /// over nested tuples) check the full helper stack at every guard; without
     /// per-pc memoization that rescans the body O(depth^2) times before
     /// `trace_limit`. Dropped with the body by `replace_with`.
-    pub(crate) helper_resume_pc_blocked:
-        std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    pub(crate) helper_resume_pc_blocked: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
     /// Tarjan index while this body is on the current analysis stack.
     /// Cleared when its component is published or the analysis unwinds.
     pub(crate) helper_resume_component_index: std::cell::Cell<Option<usize>>,

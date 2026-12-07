@@ -7571,11 +7571,15 @@ fn collect_loop_body_referenced_roots(
 
     let mut global_names = Vec::new();
     let mut local_slots = std::collections::HashSet::new();
+    let mut has_call = false;
     let mut scan_pc = |pc: usize| {
         let Some((instr, op_arg)) = pyre_interpreter::decode_instruction_at(code, pc) else {
             return;
         };
         match instr {
+            I::Call { .. } | I::CallKw { .. } | I::CallFunctionEx { .. } => {
+                has_call = true;
+            }
             I::LoadName { namei } => {
                 let name_idx = namei.get(op_arg).as_u32() as usize;
                 if code.names.as_slice().get(name_idx).is_some()
@@ -7643,6 +7647,9 @@ fn collect_loop_body_referenced_roots(
         }
     }
 
+    if !has_call {
+        return None;
+    }
     Some((global_names, local_slots))
 }
 

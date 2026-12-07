@@ -1309,7 +1309,7 @@ struct DecodeInsn {
     fixed_len: u8,
 }
 
-struct DecodeSnap {
+pub(crate) struct DecodeSnap {
     by_byte: [Option<DecodeInsn>; 256],
 }
 
@@ -1388,7 +1388,7 @@ fn rebuild_decode_snap() {
 }
 
 #[inline]
-fn insn_for_opcode_byte(byte: u8) -> Option<&'static DecodeInsn> {
+pub(crate) fn current_decode_snap() -> Option<&'static DecodeSnap> {
     let mut ptr = DECODE_SNAP.load(Ordering::Acquire);
     if ptr.is_null() {
         rebuild_decode_snap();
@@ -1397,7 +1397,7 @@ fn insn_for_opcode_byte(byte: u8) -> Option<&'static DecodeInsn> {
             return None;
         }
     }
-    unsafe { (*ptr).by_byte[byte as usize].as_ref() }
+    Some(unsafe { &*ptr })
 }
 
 /// RPython `setup_insns(insns)` — full opname → opcode-byte table.
@@ -3611,8 +3611,18 @@ fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize>
 /// `blackhole.py` (`bhimpl_live(pc): return pc + OFFSET_SIZE`).
 #[inline]
 pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
+    let snap = current_decode_snap()?;
+    decode_op_at_with_snap(snap, code, pc)
+}
+
+#[inline]
+pub(crate) fn decode_op_at_with_snap(
+    snap: &DecodeSnap,
+    code: &[u8],
+    pc: usize,
+) -> Option<DecodedOp> {
     let opcode_byte = *code.get(pc)?;
-    let insn = insn_for_opcode_byte(opcode_byte)?;
+    let insn = snap.by_byte[opcode_byte as usize].as_ref()?;
     let key = insn.key;
     let opname = insn.opname;
     let argcodes = insn.argcodes;

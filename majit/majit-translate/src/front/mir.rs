@@ -5639,7 +5639,10 @@ impl<'l> CrateLowering<'l> {
             spec.bindings.clone(),
             Some(&self.state.binding_graphs),
             spec.spec.leaf.clone(),
-            Some((spec.spec.types.as_slice(), spec.spec.const_generics.as_slice())),
+            Some((
+                spec.spec.types.as_slice(),
+                spec.spec.const_generics.as_slice(),
+            )),
         ) {
             Ok(g) => finish_lowered_fun_decl_graph(g, fd, llbc),
             Err(e) => {

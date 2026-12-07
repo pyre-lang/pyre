@@ -1112,10 +1112,8 @@ pub(crate) fn recipe_parent_frame_from_recipe(
         _ => None,
     };
 
-    let banks = crate::state::frame_liveness_reg_indices_cached(
-        recipe.jitcode_index,
-        recipe.jitcode_pc,
-    );
+    let banks =
+        crate::state::frame_liveness_reg_indices_cached(recipe.jitcode_index, recipe.jitcode_pc);
     let stack_only = recipe.valuestackdepth.saturating_sub(recipe.nlocals);
     let maps =
         crate::state::bridge_semantic_maps_from_jitcode_pc(recipe.jitcode_index, recipe.jitcode_pc);

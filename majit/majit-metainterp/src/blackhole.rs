@@ -2123,9 +2123,9 @@ impl BlackholeInterpreter {
                 self.jitcode.name,
                 self.jitcode.try_index(),
             );
-            if check_startpoints && let Some(startpoints) = self.jitcode.startpoints.as_ref() {
+            if check_startpoints && self.jitcode.startpoints.is_some() {
                 assert!(
-                    startpoints.contains(&position),
+                    self.jitcode.is_valid_startpoint(position),
                     "run_inner: position {position} is in the middle of an instruction \
                      (jitcode {:?} index {:?})",
                     self.jitcode.name,
@@ -3248,9 +3248,9 @@ impl BlackholeInterpBuilder {
             // signal. Assembled jitcodes always carry `Some(set)`
             // (assembler.rs `make_jitcode`); helper jitcodes built
             // without the assembler keep `None` and skip the check.
-            if let Some(startpoints) = bh.jitcode.startpoints.as_ref() {
+            if bh.jitcode.startpoints.is_some() {
                 debug_assert!(
-                    startpoints.contains(&position),
+                    bh.jitcode.is_valid_startpoint(position),
                     "dispatch_loop: position {position} is in the middle of an instruction \
                      (jitcode {:?})",
                     bh.jitcode.name,
@@ -4044,8 +4044,7 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
             majit_gc::shadow_stack::pop_resume_ref_roots_to(self.0);
         }
     }
-    let _vable_roots_guard =
-        ResumeRefRootsGuard(majit_gc::shadow_stack::resume_ref_roots_depth());
+    let _vable_roots_guard = ResumeRefRootsGuard(majit_gc::shadow_stack::resume_ref_roots_depth());
     unsafe {
         let mut current = Some(&mut *bh);
         while let Some(frame) = current {

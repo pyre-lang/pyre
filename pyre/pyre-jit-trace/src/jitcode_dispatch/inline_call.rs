@@ -4393,75 +4393,84 @@ pub(crate) fn collect_callee_active_boxes_excluding(
     // encoder's box bank set agrees with the decoder's section sizes. A
     // mismatched window let a callee that int-specializes a param encode a Ref
     // where the decoder expects an int → `getvirtual_int: not a raw virtual`.
-    let banks = crate::state::frame_liveness_reg_indices_cached(
+    crate::state::with_frame_liveness_reg_indices_cached(
         callee_jitcode_index as i32,
         carried_jitcode_pc,
-    );
-    let mut active = Vec::with_capacity(banks.int.len() + banks.ref_.len() + banks.float.len());
-    let diag = fbw_mf_diag_enabled();
-    let read =
-        |value: Option<OpRef>, len: usize, idx: u32, name: &str| -> Result<OpRef, DispatchError> {
-            match value {
-                Some(v) if v != OpRef::NONE => Ok(v),
-                other => {
-                    if diag {
-                        eprintln!(
-                            "[fbw-mf-diag] decline: callee {name} reg {idx} {} \
-                         (callee_jitcode_index={callee_jitcode_index}, \
-                         bank_len={}, live_i={:?} live_r={:?} live_f={:?})",
-                            if other.is_none() {
-                                "out-of-range"
-                            } else {
-                                "holds OpRef::NONE"
-                            },
-                            len,
-                            banks.int,
-                            banks.ref_,
-                            banks.float,
-                        );
+        |banks| {
+            let (live_int, live_ref, live_float): (&[u32], &[u32], &[u32]) = match banks {
+                Some(b) => (&b.int, &b.ref_, &b.float),
+                None => (&[], &[], &[]),
+            };
+            let mut active = Vec::with_capacity(live_int.len() + live_ref.len() + live_float.len());
+            let diag = fbw_mf_diag_enabled();
+            let read = |value: Option<OpRef>,
+                        len: usize,
+                        idx: u32,
+                        name: &str|
+             -> Result<OpRef, DispatchError> {
+                match value {
+                    Some(v) if v != OpRef::NONE => Ok(v),
+                    other => {
+                        if diag {
+                            eprintln!(
+                                "[fbw-mf-diag] decline: callee {name} reg {idx} {} \
+                             (callee_jitcode_index={callee_jitcode_index}, \
+                             bank_len={}, live_i={:?} live_r={:?} live_f={:?})",
+                                if other.is_none() {
+                                    "out-of-range"
+                                } else {
+                                    "holds OpRef::NONE"
+                                },
+                                len,
+                                live_int,
+                                live_ref,
+                                live_float,
+                            );
+                        }
+                        Err(DispatchError::callee_inline_unsupported(callee_op_pc))
                     }
-                    Err(DispatchError::callee_inline_unsupported(callee_op_pc))
                 }
+            };
+            let mut skipped = false;
+            for &idx in live_int {
+                if excluded == Some(('i', idx as usize)) {
+                    skipped = true;
+                    continue;
+                }
+                active.push(read(
+                    regs_i.get_box(idx as usize),
+                    regs_i.len(),
+                    idx,
+                    "int",
+                )?);
             }
-        };
-    let mut skipped = false;
-    for &idx in &banks.int {
-        if excluded == Some(('i', idx as usize)) {
-            skipped = true;
-            continue;
-        }
-        active.push(read(
-            regs_i.get_box(idx as usize),
-            regs_i.len(),
-            idx,
-            "int",
-        )?);
-    }
-    for &idx in &banks.ref_ {
-        if excluded == Some(('r', idx as usize)) {
-            skipped = true;
-            continue;
-        }
-        active.push(read(
-            regs_r.get_box(idx as usize),
-            regs_r.len(),
-            idx,
-            "ref",
-        )?);
-    }
-    for &idx in &banks.float {
-        if excluded == Some(('f', idx as usize)) {
-            skipped = true;
-            continue;
-        }
-        active.push(read(
-            regs_f.get_box(idx as usize),
-            regs_f.len(),
-            idx,
-            "float",
-        )?);
-    }
-    Ok((active, skipped))
+            for &idx in live_ref {
+                if excluded == Some(('r', idx as usize)) {
+                    skipped = true;
+                    continue;
+                }
+                active.push(read(
+                    regs_r.get_box(idx as usize),
+                    regs_r.len(),
+                    idx,
+                    "ref",
+                )?);
+            }
+            for &idx in live_float {
+                if excluded == Some(('f', idx as usize)) {
+                    skipped = true;
+                    continue;
+                }
+                active.push(read(
+                    regs_f.get_box(idx as usize),
+                    regs_f.len(),
+                    idx,
+                    "float",
+                )?);
+            }
+            Ok((active, skipped))
+        },
+    )
 }
 
 /// #62: full-body-walk direct `CALL_ASSEMBLER` for a self-recursive call
@@ -28383,7 +28392,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         let mut walk_result = result;
                         let mut return_pin = return_pin;
                         loop {
-                            let mut state = *frame.resolved_tail.take().expect("resolved_tail loop");
+                            let mut state =
+                                *frame.resolved_tail.take().expect("resolved_tail loop");
                             state._inline_frame = frame._inline_frame.take();
                             state._inline_concrete = frame._inline_concrete.take();
                             state.class_of_last_exc_is_const =
@@ -31903,13 +31913,8 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
     let code_pin =
         (inline_w_code != 0).then(|| majit_metainterp::GreenRefPin::pin_one(inline_w_code));
 
-    let (
-        callee_regs_r,
-        callee_regs_i,
-        callee_regs_f,
-        mut callee_concrete_r,
-        mut callee_concrete_i,
-    ) = allocate_callee_register_banks(sub_body, ctx.trace_ctx);
+    let (callee_regs_r, callee_regs_i, callee_regs_f, mut callee_concrete_r, mut callee_concrete_i) =
+        allocate_callee_register_banks(sub_body, ctx.trace_ctx);
     let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&callee_regs_r);
 
     if int_args.len() > sub_body.num_regs_i {
@@ -32827,74 +32832,75 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         } else if let Some(op_tag) =
             super::specialize::binary_op_tag_for_helper_index(ctx.raw_descrs, sub_index, &[])
         {
-        let write_boxed = |ctx: &mut WalkContext<'_, '_, Sym>, boxed: OpRef| {
-            let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
-            write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)
-        };
-        let is_subscr = matches!(
-            pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
-            Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
-        );
-        // A receiver whose own type owns `__getitem__` resolves to a Python
-        // body.  Residual BINARY_OP admitted it here; flatten now lowers
-        // BINARY to an `inline_call` of the helper, so the residual gate no
-        // longer sees the subscript at all -- the same move the forward-dunder
-        // admission below had to be re-run for, and the storage folds around
-        // it are for builtin containers this declines.
-        if is_subscr
-            && let Ok(setup) = inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
-            && let Some(_) = setup.descr.as_call_descr()
-            && let Some(inlined) = spec_gate(SpecFold::SubscrUserGetitem, || {
-                try_walker_inline_subscr_getitem(ctx, op, code, &args, dst, dst_bank)
-            })?
-        {
-            return Ok(inlined);
-        }
-        if is_subscr {
-            match spec_gate(SpecFold::Subscr, || {
-                super::specialize::try_emit_list_int_getitem(ctx, op.pc, &args, dst, dst_bank)
-            })? {
-                Some(DispatchOutcome::SubReturn {
-                    result: Some(boxed),
-                }) => {
-                    write_boxed(ctx, boxed)?;
-                    return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-                }
-                Some(raised @ DispatchOutcome::SubRaise { .. }) => {
-                    return Ok((raised, op.next_pc));
-                }
-                Some(_) | None => {}
+            let write_boxed = |ctx: &mut WalkContext<'_, '_, Sym>, boxed: OpRef| {
+                let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
+                write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)
+            };
+            let is_subscr = matches!(
+                pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
+                Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
+            );
+            // A receiver whose own type owns `__getitem__` resolves to a Python
+            // body.  Residual BINARY_OP admitted it here; flatten now lowers
+            // BINARY to an `inline_call` of the helper, so the residual gate no
+            // longer sees the subscript at all -- the same move the forward-dunder
+            // admission below had to be re-run for, and the storage folds around
+            // it are for builtin containers this declines.
+            if is_subscr
+                && let Ok(setup) =
+                    inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
+                && let Some(_) = setup.descr.as_call_descr()
+                && let Some(inlined) = spec_gate(SpecFold::SubscrUserGetitem, || {
+                    try_walker_inline_subscr_getitem(ctx, op, code, &args, dst, dst_bank)
+                })?
+            {
+                return Ok(inlined);
             }
-        }
-        // Named `add`/`mul`/… helpers arrive as `dR>r`, not
-        // `binary_value_from_tag`.  Descend the generated body the same
-        // way the tagged helper does; do not emit `try_emit_exact_*`
-        // under this descent row.
-        //
-        // This frame is already that helper walk (`perform_call` of
-        // `binary_value_from_tag` → `and_` / `add` / …).  Opening the
-        // wrapper again suspends at this inline_call and the driver
-        // pushes it forever.  Walk the callee body instead.
-        if !ctx.fbw_mode.transparent_helper_subwalk {
-            let tag_op = ctx.trace_ctx.const_int(op_tag);
-            if let Some(outcome) = spec_gate(SpecFold::BinaryOpDescent, || {
-                super::specialize::try_walker_orthodox_binary_op(
-                    ctx, op.pc, op_tag, tag_op, &args, dst, dst_bank,
-                )
-            })? {
-                return Ok((outcome, op.next_pc));
+            if is_subscr {
+                match spec_gate(SpecFold::Subscr, || {
+                    super::specialize::try_emit_list_int_getitem(ctx, op.pc, &args, dst, dst_bank)
+                })? {
+                    Some(DispatchOutcome::SubReturn {
+                        result: Some(boxed),
+                    }) => {
+                        write_boxed(ctx, boxed)?;
+                        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+                    }
+                    Some(raised @ DispatchOutcome::SubRaise { .. }) => {
+                        return Ok((raised, op.next_pc));
+                    }
+                    Some(_) | None => {}
+                }
             }
-        }
-        // Named `add`/`mul` helpers are the same BINARY family as
-        // `binary_value_from_tag`.  A Python forward dunder must be
-        // admitted here too, or `p + i` residualizes the whole helper.
-        if let Ok(setup) = inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
-            && let Some(_) = setup.descr.as_call_descr()
-            && let Some(inlined) =
-                try_walker_inline_user_binop(ctx, op, code, op_tag, &args, dst, dst_bank)?
-        {
-            return Ok(inlined);
-        }
+            // Named `add`/`mul`/… helpers arrive as `dR>r`, not
+            // `binary_value_from_tag`.  Descend the generated body the same
+            // way the tagged helper does; do not emit `try_emit_exact_*`
+            // under this descent row.
+            //
+            // This frame is already that helper walk (`perform_call` of
+            // `binary_value_from_tag` → `and_` / `add` / …).  Opening the
+            // wrapper again suspends at this inline_call and the driver
+            // pushes it forever.  Walk the callee body instead.
+            if !ctx.fbw_mode.transparent_helper_subwalk {
+                let tag_op = ctx.trace_ctx.const_int(op_tag);
+                if let Some(outcome) = spec_gate(SpecFold::BinaryOpDescent, || {
+                    super::specialize::try_walker_orthodox_binary_op(
+                        ctx, op.pc, op_tag, tag_op, &args, dst, dst_bank,
+                    )
+                })? {
+                    return Ok((outcome, op.next_pc));
+                }
+            }
+            // Named `add`/`mul` helpers are the same BINARY family as
+            // `binary_value_from_tag`.  A Python forward dunder must be
+            // admitted here too, or `p + i` residualizes the whole helper.
+            if let Ok(setup) = inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
+                && let Some(_) = setup.descr.as_call_descr()
+                && let Some(inlined) =
+                    try_walker_inline_user_binop(ctx, op, code, op_tag, &args, dst, dst_bank)?
+            {
+                return Ok(inlined);
+            }
         }
     }
 

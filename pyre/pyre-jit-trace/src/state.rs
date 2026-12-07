@@ -2437,7 +2437,11 @@ pub(crate) fn try_frame_liveness_reg_indices_cached(
             sd.jitcodes
                 .get(jitcode_index as usize)
                 .filter(|entry| !entry.payload.is_skeleton())
-                .and_then(|entry| entry.payload.op_marker_facts_at(carried_jitcode_pc as usize))
+                .and_then(|entry| {
+                    entry
+                        .payload
+                        .op_marker_facts_at(carried_jitcode_pc as usize)
+                })
                 .and_then(|slot| slot.liveness_reg_indices.get())
                 .map(std::sync::Arc::clone)
         });
@@ -2462,6 +2466,71 @@ pub(crate) fn try_frame_liveness_reg_indices_cached(
     Some(arc)
 }
 
+/// Zero-`Arc`-clone reader for [`try_frame_liveness_reg_indices_cached`]:
+/// borrows the cached [`FrameLivenessRegIndices`] directly under `METAINTERP_SD`
+/// on hits, falling back to the uncached decode path on cold misses.
+#[inline]
+pub(crate) fn with_frame_liveness_reg_indices_cached<R>(
+    jitcode_index: i32,
+    carried_jitcode_pc: i32,
+    f: impl FnOnce(Option<&FrameLivenessRegIndices>) -> R,
+) -> R {
+    let mut f = Some(f);
+    if jitcode_index >= 0 && carried_jitcode_pc >= 0 {
+        let fast = METAINTERP_SD.with(|r| {
+            let sd = r.borrow();
+            let cached = sd
+                .jitcodes
+                .get(jitcode_index as usize)
+                .filter(|entry| !entry.payload.is_skeleton())
+                .and_then(|entry| {
+                    entry
+                        .payload
+                        .op_marker_facts_at(carried_jitcode_pc as usize)
+                })
+                .and_then(|slot| slot.liveness_reg_indices.get())?;
+            Some((f.take().expect("closure taken once"))(Some(
+                cached.as_ref(),
+            )))
+        });
+        if let Some(res) = fast {
+            return res;
+        }
+    }
+    let owned = try_frame_liveness_reg_indices_cached(jitcode_index, carried_jitcode_pc);
+    (f.take().expect("closure not yet taken"))(owned.as_deref())
+}
+
+/// True when `jitcode_index` resolves to a published `PyJitCode` whose
+/// `code_ptr` is null, without cloning the `Arc<PyJitCode>`.
+#[inline]
+pub(crate) fn jitcode_has_null_code_ptr(jitcode_index: i32) -> bool {
+    if jitcode_index < 0 {
+        return false;
+    }
+    METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.jitcodes
+            .get(jitcode_index as usize)
+            .is_some_and(|entry| entry.payload.code_ptr.is_null())
+    })
+}
+
+/// True when `jitcode_index` resolves to a published `PyJitCode` whose
+/// `code_ptr` is non-null, without cloning the `Arc<PyJitCode>`.
+#[inline]
+pub(crate) fn jitcode_has_nonnull_code_ptr(jitcode_index: i32) -> bool {
+    if jitcode_index < 0 {
+        return false;
+    }
+    METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.jitcodes
+            .get(jitcode_index as usize)
+            .is_some_and(|entry| !entry.payload.code_ptr.is_null())
+    })
+}
+
 /// Cached zero-clone form of [`frame_liveness_reg_indices_by_bank_at_with_jitcode_pc`],
 /// returning a shared empty `Arc` when the coordinate is unresolvable.
 pub(crate) fn frame_liveness_reg_indices_cached(
@@ -2470,8 +2539,11 @@ pub(crate) fn frame_liveness_reg_indices_cached(
 ) -> std::sync::Arc<FrameLivenessRegIndices> {
     static EMPTY: std::sync::OnceLock<std::sync::Arc<FrameLivenessRegIndices>> =
         std::sync::OnceLock::new();
-    try_frame_liveness_reg_indices_cached(jitcode_index, carried_jitcode_pc)
-        .unwrap_or_else(|| std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(FrameLivenessRegIndices::default()))))
+    try_frame_liveness_reg_indices_cached(jitcode_index, carried_jitcode_pc).unwrap_or_else(|| {
+        std::sync::Arc::clone(
+            EMPTY.get_or_init(|| std::sync::Arc::new(FrameLivenessRegIndices::default())),
+        )
+    })
 }
 
 pub fn try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
@@ -3402,6 +3474,18 @@ pub(crate) fn resume_pc_hides_pop_dests(jitcode_index: i32, jit_pc: i32) -> bool
         return false;
     }
     let pc = jit_pc as usize;
+    if jitcode_index >= 0 {
+        let fast = METAINTERP_SD.with(|r| {
+            let sd = r.borrow();
+            sd.jitcodes
+                .get(jitcode_index as usize)
+                .and_then(|entry| entry.payload.op_marker_facts_at(pc))
+                .and_then(|slot| slot.resume_pc_hides_pop_dests.get().copied())
+        });
+        if let Some(cached) = fast {
+            return cached;
+        }
+    }
     if let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index)
         && let Some(slot) = pjc.op_marker_facts_at(pc)
     {
@@ -8940,9 +9024,8 @@ impl PyreSym {
                                 if !obj.is_null() && pyre_object::tagged_int::is_tagged_int(obj) {
                                     let value = pyre_object::tagged_int::untag_int(obj);
                                     let heap = pyre_object::intobject::w_int_new_unique(value);
-                                    values.push(majit_ir::Value::Ref(majit_ir::GcRef(
-                                        heap as usize,
-                                    )));
+                                    values
+                                        .push(majit_ir::Value::Ref(majit_ir::GcRef(heap as usize)));
                                     continue;
                                 }
                             }

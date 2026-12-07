@@ -198,12 +198,12 @@ pub struct VirtualizableInfo {
         Box<[majit_jitcode::jitcode::BhDescr]>,
         Box<[majit_jitcode::jitcode::BhDescr]>,
     )>,
-    /// virtualizable.py:81-82: self.static_field_by_descrs = {descr: i ...}
+    /// virtualizable.py `VirtualizableInfo.__init__`: `self.static_field_by_descrs = {descr: i ...}`
     /// Map from descriptor identity (Arc pointer address) to field index.
-    pub static_field_by_descrs: indexmap::IndexMap<usize, usize>,
-    /// virtualizable.py:83-84: self.array_field_by_descrs = {descr: i ...}
+    pub static_field_by_descrs: crate::FxIndexMap<usize, usize>,
+    /// virtualizable.py `VirtualizableInfo.__init__`: `self.array_field_by_descrs = {descr: i ...}`
     /// Map from descriptor identity (Arc pointer address) to array field index.
-    pub array_field_by_descrs: indexmap::IndexMap<usize, usize>,
+    pub array_field_by_descrs: crate::FxIndexMap<usize, usize>,
     /// virtualizable.py `clear_vable_ptr`: function pointer to
     /// `clear_vable_token`, callable from JIT-compiled COND_CALL.
     /// Signature: `extern "C" fn(*mut u8)`. Stored as raw address so
@@ -436,8 +436,8 @@ impl VirtualizableInfo {
             _static_field_descrs: Vec::new(),
             _array_field_descrs: Vec::new(),
             bh_field_descrs: OnceLock::new(),
-            static_field_by_descrs: indexmap::IndexMap::new(),
-            array_field_by_descrs: indexmap::IndexMap::new(),
+            static_field_by_descrs: crate::FxIndexMap::default(),
+            array_field_by_descrs: crate::FxIndexMap::default(),
             clear_vable_ptr: None,
             clear_vable_descr: None,
             identity_ref_bank_index: None,
@@ -661,11 +661,11 @@ impl VirtualizableInfo {
         // VirtualizableInfo.__init__: descr.vinfo = self on each listed
         // cpu.fielddescrof object, then static_field_by_descrs /
         // array_field_by_descrs keyed by those objects.
-        self.static_field_by_descrs = indexmap::IndexMap::new();
+        self.static_field_by_descrs = crate::FxIndexMap::default();
         for (i, d) in self._static_field_descrs.iter().enumerate() {
             self.static_field_by_descrs.insert(descr_identity(d), i);
         }
-        self.array_field_by_descrs = indexmap::IndexMap::new();
+        self.array_field_by_descrs = crate::FxIndexMap::default();
         for (i, d) in self._array_field_descrs.iter().enumerate() {
             self.array_field_by_descrs.insert(descr_identity(d), i);
         }

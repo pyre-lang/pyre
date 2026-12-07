@@ -2899,9 +2899,10 @@ fn instruction_starts_at(jitcode: &majit_metainterp::jitcode::JitCode, pc: usize
     if pc == jitcode.code.len() {
         return true;
     }
-    match jitcode.startpoints.as_ref() {
-        Some(startpoints) => startpoints.contains(&pc),
-        None => crate::jitcode_runtime::decoded_ops(&jitcode.code).any(|op| op.pc == pc),
+    if jitcode.startpoints.is_some() {
+        jitcode.is_valid_startpoint(pc)
+    } else {
+        crate::jitcode_runtime::decoded_ops(&jitcode.code).any(|op| op.pc == pc)
     }
 }
 

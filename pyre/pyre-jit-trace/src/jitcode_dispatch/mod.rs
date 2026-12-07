@@ -258,9 +258,9 @@ pub(crate) use frame_state::WalkFrameStateRoot;
 pub use frame_state::{CurrentOpPc, WalkFrameState, WalkFrameStateData};
 pub use register_bank::RegisterBank;
 use register_bank::RegisterValues;
+pub(crate) use register_bank::walk_frontend_box;
 #[cfg(test)]
 pub(crate) use register_bank::{FrontendBoxArea, RegisterBankRoot};
-pub(crate) use register_bank::walk_frontend_box;
 pub use register_list::RegisterList;
 #[cfg(test)]
 pub(crate) use register_list::RegisterListRoot;
@@ -6045,12 +6045,22 @@ pub fn step<Sym: WalkSym>(
     pc: usize,
     ctx: &mut WalkContext<'_, '_, Sym>,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let decoded = decode_op_at(code, pc);
+    step_with_decoded(decoded, code, pc, ctx)
+}
+
+fn step_with_decoded<Sym: WalkSym>(
+    decoded: Option<DecodedOp>,
+    code: &[u8],
+    pc: usize,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
     // `MIFrame._get_opimpl_method` (`pyjitpl.py`) sets `self.pc = position`
     // before the opimpl. `live_after_jit_pc` is this step's residual-call
     // analogue; a sticky value from a previous opcode is not this frame's
     // current pc.
     ctx.live_after_jit_pc = usize::MAX;
-    let op: DecodedOp = decode_op_at(code, pc).ok_or(DispatchError::UndecodableOpcode { pc })?;
+    let op: DecodedOp = decoded.ok_or(DispatchError::UndecodableOpcode { pc })?;
     residual_call::clear_residual_pc_advanced(ctx);
     #[cfg(test)]
     if let Some(error) = inline_call::maybe_test_helper_step_abort(
@@ -6383,6 +6393,7 @@ pub fn walk<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let mut pc = start_pc;
+    let decode_snap = crate::jitcode_runtime::current_decode_snap();
     loop {
         // A sub-walk error recovered inside an earlier opcode must not make a
         // later abort of this frame decline. The flag is raised again only
@@ -6405,7 +6416,9 @@ pub fn walk<Sym: WalkSym>(
         // without a driver. It reads neither `live_after_jit_pc` nor
         // `clear_residual_pc_advanced`. Parked-completed after the pc
         // filter is residual replay of a child that `finishframe`d.
-        let helper_child_returned = decode_op_at(code, pc).is_some_and(|op| {
+        let decoded = decode_snap
+            .and_then(|snap| crate::jitcode_runtime::decode_op_at_with_snap(snap, code, pc));
+        let helper_child_returned = decoded.as_ref().is_some_and(|op| {
             let parked_completed = inline_call::note_subwalk_driver_step::<Sym>(
                 op.opname,
                 pc,
@@ -6413,7 +6426,7 @@ pub fn walk<Sym: WalkSym>(
             );
             ctx.fbw_mode.transparent_helper_subwalk && parked_completed
         });
-        let (outcome, next_pc) = match step(code, pc, ctx) {
+        let (outcome, next_pc) = match step_with_decoded(decoded, code, pc, ctx) {
             Ok(stepped) => {
                 // `MetaInterp._interpret` checks the trace limit after
                 // `run_one_step` returns normally. A helper error recovered
@@ -10060,24 +10073,28 @@ pub(crate) fn call_result_slot(
         CallResultRegister::Void => return CallResultSlot::Dead,
         CallResultRegister::Unknown => return CallResultSlot::Unknown,
     };
-    let Some(live) =
-        crate::state::try_frame_liveness_reg_indices_cached(jitcode_index as i32, resume_pc as i32)
-    else {
-        return CallResultSlot::Unknown;
-    };
-    if nboxes != live.int.len() + live.ref_.len() + live.float.len() {
-        return CallResultSlot::Unknown;
-    }
-    let (offset, colors) = match bank {
-        'i' => (0, &live.int),
-        'r' => (live.int.len(), &live.ref_),
-        'f' => (live.int.len() + live.ref_.len(), &live.float),
-        _ => return CallResultSlot::Unknown,
-    };
-    match colors.iter().position(|&c| c as usize == color) {
-        Some(pos) => CallResultSlot::At(offset + pos),
-        None => CallResultSlot::Dead,
-    }
+    crate::state::with_frame_liveness_reg_indices_cached(
+        jitcode_index as i32,
+        resume_pc as i32,
+        |live| {
+            let Some(live) = live else {
+                return CallResultSlot::Unknown;
+            };
+            if nboxes != live.int.len() + live.ref_.len() + live.float.len() {
+                return CallResultSlot::Unknown;
+            }
+            let (offset, colors) = match bank {
+                'i' => (0, &live.int),
+                'r' => (live.int.len(), &live.ref_),
+                'f' => (live.int.len() + live.ref_.len(), &live.float),
+                _ => return CallResultSlot::Unknown,
+            };
+            match colors.iter().position(|&c| c as usize == color) {
+                Some(pos) => CallResultSlot::At(offset + pos),
+                None => CallResultSlot::Dead,
+            }
+        },
+    )
 }
 
 impl InlineParentFrame {
