@@ -1604,10 +1604,6 @@ fn a_blocker_on_an_arm_reached_without_an_effect_is_not_a_decline() {
         "nothing ran before the blocker, so the descent rolls back"
     );
     assert!(!summary.may_execute_effect);
-    assert!(
-        summary.has_reachable_return,
-        "the taken-count arm returns without the formatter"
-    );
 }
 
 /// The same blocker behind an executed residual call is a decline: that call
@@ -1636,10 +1632,6 @@ fn a_blocker_behind_an_executed_call_is_a_decline() {
     );
     assert!(summary.may_execute_effect);
     assert!(!summary.body_not_walked);
-    assert!(
-        summary.has_reachable_return,
-        "the other arm of the goto returns after the effect without the residual"
-    );
 }
 
 /// A constant condition is the same condition the generated walk reads.  The
@@ -3491,160 +3483,6 @@ fn descent_blocker_inline_call_chain_sees_callees_symbolic_residual() {
     );
     assert_eq!(summary.blocker_after_effect, None);
     assert!(!summary.body_not_walked);
-}
-
-/// With no effect yet, `descent_decline` must not refuse: the walk enters, and
-/// an unbound residual actually reached with an empty journal residualizes.
-#[test]
-fn descent_decline_is_none_when_no_effect_has_executed() {
-    fbw_store_journal_reset();
-    assert_eq!(fbw_executed_effect_count(), 0);
-    assert!(
-        super::inline_call::descent_decline(usize::MAX, &[]).is_none(),
-        "effects=0 must walk even a body the scan cannot obtain"
-    );
-}
-
-/// After an effect the same unobtainable body is a decline: the CALL cannot
-/// be rewound.
-#[test]
-fn descent_decline_after_an_effect_refuses_an_unwalked_body() {
-    fbw_store_journal_reset();
-    fbw_bump_executed_effect("c87-test");
-    let decline = super::inline_call::descent_decline(usize::MAX, &[]);
-    fbw_store_journal_reset();
-    assert_eq!(
-        decline,
-        Some(super::inline_call::DescentDecline::BodyNotWalked),
-        "after an effect, a body the scan cannot obtain is a decline"
-    );
-}
-
-/// `look_inside_iff` interceptor / gateway arity-error: a residual on an
-/// arm that has not executed an effect is `blocker_effect_free`. After a
-/// caller effect that is still not a decline — the walk is execution-driven
-/// and does not step that arm when the condition goes the other way.
-#[test]
-fn descent_decline_after_an_effect_does_not_refuse_effect_free_blocker() {
-    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
-    let mut code = residual_call_with_funcbox(1);
-    code.extend(void_return());
-    let next = residual_call_with_funcbox(1).len();
-    let runtime_jc =
-        majit_metainterp::jitcode::JitCode::new("descent_decline_effect_free_blocker_helper");
-    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code,
-        startpoints: Some([0_usize, next].into_iter().collect()),
-        c_num_regs_i: 1,
-        constants_i: vec![symbolic],
-        ..Default::default()
-    });
-    let source = "descent_decline_effect_free_blocker_helper = None".to_string();
-    let py_code = pyre_interpreter::compile_exec(&source).expect("test code should compile");
-    let raw = Box::into_raw(Box::new(py_code));
-    let w_code = pyre_interpreter::w_code_new(raw as *const ()).unwrap() as *const ();
-    let mut pyjit = crate::PyJitCode::skeleton(raw);
-    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
-    pyjit.stamp_w_code(w_code);
-    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
-        as *const crate::state::JitCode;
-    let index = unsafe { (*installed).index as usize };
-    let summary = super::inline_call::descent_blocker_summary(index);
-    assert_eq!(summary.blocker_effect_free, Some(symbolic));
-    assert_eq!(summary.blocker_after_effect, None);
-    fbw_store_journal_reset();
-    fbw_bump_executed_effect("c87-test");
-    let decline = super::inline_call::descent_decline(index, &[]);
-    fbw_store_journal_reset();
-    assert_eq!(
-        decline, None,
-        "blocker_effect_free is the cold arm of look_inside_iff; do not refuse"
-    );
-}
-
-/// A residual after an effect on every path (no return the scan reaches)
-/// is still a post-effect decline.
-#[test]
-fn descent_decline_after_an_effect_refuses_a_body_with_no_return() {
-    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
-    let real = 0x1234_5678i64;
-    let mut code = residual_call_with_funcbox(1);
-    code.extend(residual_call_with_funcbox(2));
-    code.extend(void_return());
-    let next = residual_call_with_funcbox(1).len();
-    let runtime_jc = majit_metainterp::jitcode::JitCode::new("descent_decline_no_return_helper");
-    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code,
-        startpoints: Some([0_usize, next].into_iter().collect()),
-        c_num_regs_i: 1,
-        constants_i: vec![real, symbolic],
-        ..Default::default()
-    });
-    let source = "descent_decline_no_return_helper = None".to_string();
-    let py_code = pyre_interpreter::compile_exec(&source).expect("test code should compile");
-    let raw = Box::into_raw(Box::new(py_code));
-    let w_code = pyre_interpreter::w_code_new(raw as *const ()).unwrap() as *const ();
-    let mut pyjit = crate::PyJitCode::skeleton(raw);
-    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
-    pyjit.stamp_w_code(w_code);
-    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
-        as *const crate::state::JitCode;
-    let index = unsafe { (*installed).index as usize };
-    let summary = super::inline_call::descent_blocker_summary(index);
-    assert_eq!(summary.blocker_after_effect, Some(symbolic));
-    assert!(!summary.has_reachable_return);
-    fbw_store_journal_reset();
-    fbw_bump_executed_effect("c87-test");
-    let decline = super::inline_call::descent_decline(index, &[]);
-    fbw_store_journal_reset();
-    assert_eq!(
-        decline,
-        Some(super::inline_call::DescentDecline::Helper(symbolic)),
-        "effect then unbound on every path is a post-effect decline"
-    );
-}
-
-/// `_orig_match_keywords` / `binary_value_from_tag`: a return the scan
-/// reaches is a path that never hits the residual, so a conservative
-/// join of the error arm is not a decline.
-#[test]
-fn descent_decline_does_not_refuse_a_body_that_can_return() {
-    let count = crate::jitcode_runtime::jitcode_count();
-    let mut saw_match_keywords = false;
-    let mut saw_orig = false;
-    let mut saw_binary = false;
-    for i in 0..count {
-        let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(i) else {
-            continue;
-        };
-        let name = jc.name.as_str();
-        let want = name == "match_keywords"
-            || name == "_orig_match_keywords"
-            || name == "binary_value_from_tag";
-        if !want {
-            continue;
-        }
-        let s = super::inline_call::descent_blocker_summary(i);
-        assert!(
-            s.has_reachable_return,
-            "{name} must have a return the scan reaches (hot path)"
-        );
-        fbw_store_journal_reset();
-        fbw_bump_executed_effect("c87-test");
-        let decline = super::inline_call::descent_decline(i, &[]);
-        fbw_store_journal_reset();
-        assert_eq!(
-            decline, None,
-            "{name} after_effect is a cold arm; has_reachable_return must not decline"
-        );
-        match name {
-            "match_keywords" => saw_match_keywords = true,
-            "_orig_match_keywords" => saw_orig = true,
-            "binary_value_from_tag" => saw_binary = true,
-            _ => {}
-        }
-    }
-    assert!(saw_match_keywords && saw_orig && saw_binary);
 }
 
 /// A trampoline that re-enters itself with entry facts answers with the

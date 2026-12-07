@@ -1773,26 +1773,12 @@ pub(crate) fn exception_string_override_straight_line(
 /// carrying whether an effect has executed plus the Int/array-length facts it
 /// can prove.  A known condition follows one successor exactly; a red
 /// condition conservatively joins both.  It reports the two kinds of blocker
-/// separately, and only `blocker_after_effect` is a decline — and only
-/// when the walk has already executed an effect *and* no `*_return` is
-/// reachable. With no effect yet the descent still rolls back, so a
-/// symbolic residual on a cold arm — or one the walk has not reached — is
-/// not a decline. A reachable return is the same fact: the scan reached a
-/// path that never stopped at a residual, so the residual it also reports
-/// is a cold/error arm. The walk enters; if it actually reaches the unbound
-/// call with an empty journal it aborts the sub-walk and residualizes.
+/// separately, and only `blocker_after_effect` is a decline.
 ///
-/// `blocker_effect_free` is never a decline: that is the
-/// `look_inside_iff` interceptor's `jiton=false` residual, a gateway
-/// arity-error formatter, an overflow `make_pyerror`. The walk is
-/// execution-driven and does not step those arms when the condition goes
-/// the other way. Declining them after a caller effect residualizes every
-/// CALL_KW for the shape of its cold arm.
-///
-/// The other decline, also only after an effect, is the scan admitting it
-/// did not read the whole body. Everything the walk concludes rests on
-/// having seen every path, so a body it could not decode in full is refused
-/// for that alone, without a blocker to name.
+/// The other decline is the scan admitting it did not read the whole body.
+/// Everything the walk concludes rests on having seen every path, so a body it
+/// could not decode in full is refused for that alone, without a blocker to
+/// name.
 ///
 /// The scan follows `inline_call_*` into the callee bodies the descent would
 /// enter, because the abort propagates from any depth. Recursive JitCode
@@ -1813,17 +1799,11 @@ pub(crate) fn exception_string_override_straight_line(
 /// tracker publishes the closed join into that OnceLock only when a
 /// dependency completes; a body entered with more than
 /// [`DESCENT_ENTRY_LEN_SLOTS`] arguments recomputes.
-pub(crate) fn descent_decline(
+fn descent_decline(
     jitcode_index: usize,
     entry_array_lengths: &[(usize, usize)],
 ) -> Option<DescentDecline> {
     if !descent_unlowered_helper_scan_enabled() {
-        return None;
-    }
-    // A trace only fails where it actually reaches the op. With no effect
-    // yet the descent still rolls back: walk, and if an unbound residual is
-    // reached with an empty journal, abort the sub-walk and residualize.
-    if fbw_executed_effect_count() == 0 {
         return None;
     }
     let summary = match entry_array_lengths {
@@ -1833,20 +1813,6 @@ pub(crate) fn descent_decline(
     };
     if summary.body_not_walked {
         return Some(DescentDecline::BodyNotWalked);
-    }
-    // After an effect, only `blocker_after_effect` is a decline — and only
-    // when every scanned path hits that residual. `has_reachable_return`
-    // means the scan reached a `*_return` without stopping at a blocker
-    // (production `on_blocker` stops), so a return path exists that never
-    // executes the residual. That residual sits on a cold/error arm the
-    // execution-driven walk may not take: `_orig_match_keywords`'
-    // posonly-err after a loop store, `binary_value_from_tag`'s overflow
-    // formatter. Declining those after a caller effect (FOR_ITER store,
-    // inlined setattr) residualizes CALL_KW / BINARY-OP for the shape of
-    // an arm the walk does not step. A body with no return — effect then
-    // unbound on every path — still declines.
-    if summary.has_reachable_return {
-        return None;
     }
     summary.blocker_after_effect.map(DescentDecline::Helper)
 }
@@ -4320,7 +4286,6 @@ fn summarize_body_blockers_from(
                     // callee's own scan could not read is a region of this
                     // descent.
                     summary.body_not_walked |= callee.body_not_walked;
-                    summary.has_reachable_return |= callee.has_reachable_return;
                 }
                 // `bhimpl_abort` cannot finish a helper section. Whole-body
                 // admission does not name that `abort` as a blocker; the
@@ -4494,15 +4459,8 @@ fn summarize_body_blockers_from(
             );
         }
         match d.opname {
-            // Frame exits: the walk leaves this body here. A return the
-            // scan actually reaches is a path that never stopped at a
-            // residual (`on_blocker` cuts successors), so the body can
-            // complete without hitting a blocker.
-            "ref_return" | "int_return" | "float_return" | "void_return" => {
-                if resumed {
-                    summary.has_reachable_return = true;
-                }
-            }
+            // Frame exits: the walk leaves this body here.
+            "ref_return" | "int_return" | "float_return" | "void_return" => {}
             // `bhimpl_abort` cannot finish a helper section (unsupported
             // remaining body). `bhimpl_unreachable` panics; visiting that
             // invariant trap is also a capture-time blocker. A no-default
@@ -26404,16 +26362,6 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
     let walk = if operator_residual_decline {
         Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
-    } else if let Some(decline) = descent_decline(sub_index, &[]) {
-        // Refuse before this callee records anything. The summary already
-        // sees through `inline_call` chains (`Arguments::new` / `"new"`).
-        // Residualize the CALL the same way `OrthodoxSubWalkTraceUnsupported`
-        // does when the subwalk is still rewindable.
-        let symbolic = match decline {
-            DescentDecline::Helper(fnaddr) => fnaddr,
-            DescentDecline::BodyNotWalked => 0,
-        };
-        Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic })
     } else if !uses_global_descr_pool {
         run_sub_jitcode_walk(
             ctx,
