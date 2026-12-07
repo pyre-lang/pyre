@@ -2120,8 +2120,9 @@ fn descent_unlowered_helper_scan_enabled() -> bool {
 /// The blockers print as bare symbolic funcbox hashes, which name nothing on
 /// their own. The hash-to-path map is not in the binary — it is snapshotted by
 /// the translation pipeline (`symbolic_fnaddr_paths_snapshot`) and written to
-/// the codegen cache, so resolve a hash by reading `symbolic_fnaddr_paths` out
-/// of the newest `*/*/jit_metadata.json` under the codegen cache (newest by
+/// `OUT_DIR/jit_metadata.json` (and staged into a newly created codegen cache
+/// entry) when `PYRE_EMIT_JIT_METADATA=1` is set, so resolve a hash by reading
+/// `symbolic_fnaddr_paths` out of that `jit_metadata.json` (newest by
 /// mtime — older generations hold different jitcode indices for the same path).
 /// The directory is `PYRE_JIT_TRACE_CACHE_DIR` if set, else
 /// `target/pyre-jit-trace-cache` when `CI` is set, else

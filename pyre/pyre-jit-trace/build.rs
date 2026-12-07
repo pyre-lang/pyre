@@ -30,6 +30,7 @@ fn main() {
         "MAJIT_DECLINE_LOG",
         "MAJIT_MIR_FRONTEND_DEBUG",
         "MAJIT_RTYPER_VERBOSE",
+        "PYRE_EMIT_JIT_METADATA",
     ] {
         println!("cargo::rerun-if-env-changed={census_switch}");
     }
@@ -76,7 +77,6 @@ fn emit_llbc_extraction_placeholders() {
          pub const CANONICAL_JITCODES: &[(&str, usize)] = &[];\n",
     )
     .unwrap();
-    std::fs::write(format!("{out_dir}/jit_metadata.json"), b"{}\n").unwrap();
     std::fs::write(format!("{out_dir}/jitcodes.bin"), b"").unwrap();
     std::fs::write(
         format!("{out_dir}/jitcodes_index.bin"),

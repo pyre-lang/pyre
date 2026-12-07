@@ -38,11 +38,11 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v29";
-/// Retained cache entries, per version. An entry measures ~36 MB -- 32 MB of
-/// it is `jit_metadata.json` -- so eight covers the configurations one checkout
-/// switches between (native/wasm × with/without `pyre-module`, across a few
-/// source states) inside 300 MB.
+const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v30";
+/// Retained cache entries, per version. Without the opt-in `jit_metadata.json`
+/// debug dump (~57 MB), an entry measures ~14 MB, so eight covers the
+/// configurations one checkout switches between (native/wasm × with/without
+/// `pyre-module`, across a few source states) inside ~115 MB.
 ///
 /// A cache shared between worktrees (`PYRE_JIT_TRACE_CACHE_DIR`) has to hold
 /// every checkout's working set at once, so its floor is the number of
@@ -66,13 +66,17 @@ const CODEGEN_CACHE_ENTRIES_ENV: &str = "PYRE_JIT_TRACE_CACHE_ENTRIES";
 /// Names the largest peak resident set size, in MiB, this build script may
 /// reach. Unset: the peak is only reported.
 const PEAK_RSS_BUDGET_ENV: &str = "PYRE_PREPASS_PEAK_RSS_BUDGET_MIB";
+/// Opt-in switch for writing the ~57 MB pretty-printed `jit_metadata.json`
+/// debug dump. Nothing in production includes or reads it, and constructing it
+/// clones the entire translated pipeline at peak prepass RSS while accounting
+/// for ~80% of every codegen cache entry.
+const EMIT_JIT_METADATA_ENV: &str = "PYRE_EMIT_JIT_METADATA";
 /// Rewritten on every cache hit; its mtime is the entry's last-use stamp.
 const CODEGEN_CACHE_USED_MARKER: &str = ".last-used";
 const CODEGEN_OUTPUTS: &[&str] = &[
     "jit_trace_gen.rs",
     "minted_exception_classes.rs",
     "generated_fnaddr_adapters.rs",
-    "jit_metadata.json",
     "jitcodes.bin",
     "jitcodes_index.bin",
     "indirectcalltargets.bin",
@@ -117,7 +121,6 @@ const CODEGEN_OUTPUTS: &[&str] = &[
 /// `indirectcalltargets.bin` through its `(index, jitcode.fnaddr)` pairs, and
 /// `callinfo_rows.bin` through `CallInfoRow.func` (`export_callinfo_rows`,
 /// same host word `JitCode.fnaddr` / residual `constants_i` carry).
-/// `jit_metadata.json` through the same pipeline serialized as JSON.
 /// `descr_layouts.bin` carries the parent `BhSizeSpec.vtable` word.
 ///
 /// Excluded from the cross-process verdict only. Within one process the
@@ -146,7 +149,6 @@ const CODEGEN_OUTPUTS: &[&str] = &[
 /// `constants_i` baked against them from the *same* generation, so they stay
 /// consistent with each other.
 const HOST_ADDRESSED_OUTPUTS: &[&str] = &[
-    "jit_metadata.json",
     "jitcodes.bin",
     "indirectcalltargets.bin",
     "descrs.bin",
@@ -1896,11 +1898,16 @@ fn real_main() {
     // leaves `check-rtyper-skip-subjects.py` a stderr with no census line.
     let decline_census = std::env::var_os("MAJIT_DECLINE_LOG")
         .is_some_and(|value| value != "0" && !value.is_empty());
+    // Opt-in debug dump: bypass the cache when requested so `jit_metadata.json`
+    // is emitted even if an ordinary build already cached the binary outputs.
+    let emit_jit_metadata = std::env::var_os(EMIT_JIT_METADATA_ENV)
+        .is_some_and(|value| value != "0" && !value.is_empty());
     if !verbose_prepass
         && !decline_census
         && !callee_census
         && !field_mint_trace
         && !struct_layout_census
+        && !emit_jit_metadata
         && determinism_check == DeterminismCheck::Off
         && restore_codegen_cache(&cache_dir, &out_dir)
     {
@@ -2104,13 +2111,16 @@ fn real_main() {
             restamp_array_ei_index(descr, &frozen_layout.descr_indices[1]);
         }
 
-        // JSON metadata for debugging
-        let mut frozen_pipeline = pipeline.clone();
-        frozen_pipeline.descrs = frozen_descrs.clone();
-        frozen_pipeline.jitcodes = frozen_jitcodes.clone();
-        frozen_pipeline.ei_descr_mints = frozen_mints.clone();
-        let json = serde_json::to_string_pretty(&frozen_pipeline).unwrap();
-        std::fs::write(format!("{out_dir}/jit_metadata.json"), &json).unwrap();
+        if emit_jit_metadata {
+            // Opt-in JSON metadata for debugging (~57 MB pretty-printed; unused
+            // by production `include!` / `include_bytes!` sites).
+            let mut frozen_pipeline = pipeline.clone();
+            frozen_pipeline.descrs = frozen_descrs.clone();
+            frozen_pipeline.jitcodes = frozen_jitcodes.clone();
+            frozen_pipeline.ei_descr_mints = frozen_mints.clone();
+            let json = serde_json::to_string_pretty(&frozen_pipeline).unwrap();
+            std::fs::write(format!("{out_dir}/jit_metadata.json"), &json).unwrap();
+        }
 
         // `pipeline.ei_descr_mints` is the whole analyzer GcCache mint log.
         // Runtime has already replayed every member reachable through
@@ -2756,7 +2766,7 @@ fn real_main() {
         return;
     }
 
-    if let Err(e) = store_codegen_cache(&cache_dir, &out_dir) {
+    if let Err(e) = store_codegen_cache(&cache_dir, &out_dir, emit_jit_metadata) {
         eprintln!(
             "[pyre-jit-trace build.rs] warning: could not store generated JIT trace cache {}: {e}",
             cache_key
@@ -3221,7 +3231,11 @@ fn restore_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) -> bool {
     true
 }
 
-fn store_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) -> std::io::Result<()> {
+fn store_codegen_cache(
+    cache_dir: &std::path::Path,
+    out_dir: &str,
+    emit_jit_metadata: bool,
+) -> std::io::Result<()> {
     if CODEGEN_OUTPUTS
         .iter()
         .all(|name| cache_dir.join(name).is_file())
@@ -3247,6 +3261,14 @@ fn store_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) -> std::io::R
     for name in CODEGEN_OUTPUTS {
         let src = std::path::Path::new(out_dir).join(name);
         let dst = tmp_dir.join(name);
+        std::fs::copy(src, dst)?;
+    }
+    if emit_jit_metadata {
+        // Stage beside the binaries from this exact generation so `rename`
+        // publishes one consistent snapshot; an already-existing cache entry
+        // returned early above and is never mixed with a later generation's JSON.
+        let src = std::path::Path::new(out_dir).join("jit_metadata.json");
+        let dst = tmp_dir.join("jit_metadata.json");
         std::fs::copy(src, dst)?;
     }
     match std::fs::rename(&tmp_dir, cache_dir) {
