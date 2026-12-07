@@ -3676,7 +3676,16 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "id",
-        || make_module_builtin_function_with_arity("id", builtin_id, 1),
+        || {
+            // operation.py `id(space, w_object, __posonly__=None)`.
+            // UnwrapSpec_FastFunc_Unwrap.visit_posonly.
+            // `w_object` -> argname `object` (`UnwrapSpec_Check.visit__W_Root`).
+            crate::gateway::make_module_builtin_function_with_signature_posonly_marker(
+                "id",
+                builtin_id,
+                crate::gateway::Signature::new(vec!["object"], None, None, 0, 1),
+            )
+        },
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),

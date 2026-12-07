@@ -48,7 +48,6 @@ pyre_interpreter::py_module! {
 
         // Multi-dimensional
         "hypot" / * = m::hypot; pyre_interpreter::Signature::new(vec![], Some("args"), None, 0, 0),
-        "dist"  / 2 = m::dist,
 
         // Aggregation
         "fsum"    / 1 = m::fsum,
@@ -56,6 +55,17 @@ pyre_interpreter::py_module! {
         "sumprod" / 2 = m::sumprod,
     },
     extra_init: |ns| {
+        // interp_math.py `dist(space, w_p, w_q, __posonly__=None)`.
+        // UnwrapSpec_FastFunc_Unwrap.visit_posonly.
+        pyre_interpreter::__pyre_store!(
+            ns,
+            "dist",
+            pyre_interpreter::gateway::make_module_builtin_function_with_signature_posonly_marker(
+                "dist",
+                m::dist,
+                pyre_interpreter::Signature::new(vec!["p", "q"], None, None, 0, 2),
+            )
+        );
         // Module builtin, not a method descriptor: `BuiltinCode.func` is the
         // gateway itself so builtin-call descent walks it.
         let install = |mut ns: pyre_object::PyObjectRef,

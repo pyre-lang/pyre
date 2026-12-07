@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=8e0a7f159c8be253 platform=darwin
+# corpus=7b737aee5bf3660e platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
@@ -10,7 +10,6 @@ two-phase-annotate-skipped	engine::State::py_match__spec_Utf8Drive_5bc098016ffff
 two-phase-annotate-skipped	engine::State::py_match__spec___u8__a20f927eab4970b3
 two-phase-annotate-skipped	error::write_exception_from_parts__spec_Global__d6f1eb33c3bf8ff4
 two-phase-annotate-skipped	eval_loop_jit_portal
-two-phase-annotate-skipped	majit_rlib::rbigint::<Impl>::_from_numberstring_parser
 two-phase-annotate-skipped	majit_rlib::rposix::c_ioctl_voidp
 two-phase-annotate-skipped	module::_cffi_backend::ffi_obj::ffi_error__spec_String_50f799566915b726
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_432f9a978308aeed
@@ -282,7 +281,6 @@ two-phase-annotate-skipped	pyre_interpreter::builtins::__majit_wrap_builtin_loca
 two-phase-annotate-skipped	pyre_interpreter::builtins::__majit_wrap_builtin_next
 two-phase-annotate-skipped	pyre_interpreter::builtins::__majit_wrap_builtin_pow
 two-phase-annotate-skipped	pyre_interpreter::builtins::_orig_build_iterators_from_args
-two-phase-annotate-skipped	pyre_interpreter::builtins::_retry_to_w_long
 two-phase-annotate-skipped	pyre_interpreter::builtins::base_exception_str_method
 two-phase-annotate-skipped	pyre_interpreter::builtins::build_iterators_from_args
 two-phase-annotate-skipped	pyre_interpreter::builtins::builtin_float
@@ -314,7 +312,6 @@ two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_python_release
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_release
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_release_buffer_wrapper
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_release_native_python_slot
-two-phase-annotate-skipped	pyre_interpreter::builtins::parse_int_from_str
 two-phase-annotate-skipped	pyre_interpreter::builtins::range_index_bound
 two-phase-annotate-skipped	pyre_interpreter::builtins::space_index_w
 two-phase-annotate-skipped	pyre_interpreter::builtins::try_complex_special_method
@@ -383,6 +380,7 @@ two-phase-annotate-skipped	pyre_interpreter::display::unicode_err_int_slot
 two-phase-annotate-skipped	pyre_interpreter::display::unicode_err_str_slot
 two-phase-annotate-skipped	pyre_interpreter::display::unicode_translate_error_str
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::_exception_getclass_from_call
+two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::copy_application_traceback_to_w
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::message_text
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::message_wtf8
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::new
@@ -478,7 +476,6 @@ two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_trace::<
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_trace__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_only_trace__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::call_trace
-two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::enter
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::exception_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::exception_trace__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::return_trace
@@ -500,7 +497,6 @@ two-phase-annotate-skipped	pyre_interpreter::gateway::fsencode_bytes_w
 two-phase-annotate-skipped	pyre_interpreter::gateway::fsencode_path_w
 two-phase-annotate-skipped	pyre_interpreter::gateway::path_or_fd_w
 two-phase-annotate-skipped	pyre_interpreter::importing::builtin_modules_get
-two-phase-annotate-skipped	pyre_interpreter::importing::dev_mode_flag
 two-phase-annotate-skipped	pyre_interpreter::importing::get_builtin_module
 two-phase-annotate-skipped	pyre_interpreter::importing::getbuiltinmodule
 two-phase-annotate-skipped	pyre_interpreter::importing::import_all_from_w
@@ -517,8 +513,6 @@ two-phase-annotate-skipped	pyre_interpreter::importing::module_shadow_info
 two-phase-annotate-skipped	pyre_interpreter::importing::save_module_content_for_future_reload
 two-phase-annotate-skipped	pyre_interpreter::importing::set_sys_module
 two-phase-annotate-skipped	pyre_interpreter::importing::spec_file_origin
-two-phase-annotate-skipped	pyre_interpreter::importing::utf8_mode_flag
-two-phase-annotate-skipped	pyre_interpreter::importing::warn_default_encoding_flag
 two-phase-annotate-skipped	pyre_interpreter::jit_builtin_folds::builtin_code_fn_of
 two-phase-annotate-skipped	pyre_interpreter::lazyimport::module_getattro_lazy
 two-phase-annotate-skipped	pyre_interpreter::module::__pypy__::interp_buffer::<Impl>::__buffer__
@@ -1181,7 +1175,6 @@ two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::locals2fast__Acces
 two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::make_arguments__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::run
 two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::setdictscope__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::snapshot_for_generator
 two-phase-annotate-skipped	pyre_interpreter::pyframe::__majit_wrap_descr_typecheck_fget_getdictscope
 two-phase-annotate-skipped	pyre_interpreter::pyframe::__majit_wrap_descr_typecheck_fset_f_lineno
 two-phase-annotate-skipped	pyre_interpreter::pyframe::delitem_str_object
@@ -1740,10 +1733,6 @@ two-phase-annotate-skipped	pyre_object::dictmultiobject::w_dict_lookup_checked
 two-phase-annotate-skipped	pyre_object::dictmultiobject::w_dict_next_item
 two-phase-annotate-skipped	pyre_object::dictmultiobject::w_dict_prev_item
 two-phase-annotate-skipped	pyre_object::dictmultiobject::w_module_dict_lookup_inner_checked
-two-phase-annotate-skipped	pyre_object::generator::w_async_generator_new
-two-phase-annotate-skipped	pyre_object::generator::w_coroutine_new
-two-phase-annotate-skipped	pyre_object::generator::w_generator_new
-two-phase-annotate-skipped	pyre_object::generator::w_generator_or_coroutine_new
 two-phase-annotate-skipped	pyre_object::listobject::temporarily_as_objects
 two-phase-annotate-skipped	pyre_object::listobject::w_list_items_copy_as_vec_mode
 two-phase-annotate-skipped	pyre_object::lltype::malloc_typed

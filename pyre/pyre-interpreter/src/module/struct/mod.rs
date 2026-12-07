@@ -2434,7 +2434,9 @@ crate::py_module! {
             do_unpack(&fmt, buffer)
         }
         // `interp_struct.py unpack_from(space, w_format, w_buffer, offset=0)`.
-        // `format` positional-only; `buffer` / `offset` positional-or-keyword.
+        // [3.15-spec] `format` positional-only (`unpack_from(format, /,
+        // buffer, offset=0)`; upstream has no `__posonly__` and accepts
+        // `format=`). `buffer` / `offset` positional-or-keyword.
         // `offset` is `Option` rather than `#[default]` so an omitted slot
         // (`None`) becomes `0` while an explicit `offset=None` reaches
         // `space_index_w` and raises the "cannot be interpreted as an integer"

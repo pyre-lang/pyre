@@ -712,6 +712,10 @@ mod tests {
     #[test]
     fn bytesio_iobase_w_dict_skips_instance_dict() {
         crate::test_hooks::install_hash_hook();
+        // Build the `_io.BytesIO` type first so `%T` below does not depend on
+        // whether another test in this process already did.
+        crate::typedef::init_typeobjects();
+        let _ = type_object();
         unsafe {
             assert!(
                 W_BYTESIO_GC_PTR_OFFSETS.contains(&std::mem::offset_of!(W_BytesIO, w_dict)),
@@ -739,10 +743,7 @@ mod tests {
             assert_eq!(crate::baseobjspace::getdict(obj).unwrap(), w_dict);
 
             // baseobjspace.py W_Root.setdict — TypeError, %T is the receiver.
-            // This fixture's allocate_stable carrier has no initialized
-            // W_TypeObject, so %T is `object`. A live BytesIO prints
-            // `_io.BytesIO` (baseobjspace.py W_Root.setdict).
-            let refused = "attribute '__dict__' of object objects is not writable";
+            let refused = "attribute '__dict__' of _io.BytesIO objects is not writable";
             for replacement in [pyre_object::w_dict_new(), pyre_object::w_int_new(5)] {
                 let err = crate::baseobjspace::setdict(obj, replacement).unwrap_err();
                 assert_eq!(err.kind, crate::PyErrorKind::TypeError);
@@ -777,5 +778,57 @@ mod tests {
             }
         });
         assert_eq!(W_BytesIO::from_obj(obj).unwrap().getsize(), 1000);
+    }
+
+    /// `interp2app._getdefaults` stores the wrapped `whence=0` default on
+    /// `Function.defs_w`. `PyIndexCInt` binds as `i32`, so the slot is
+    /// `w_int_new(0)`.
+    #[test]
+    fn bytesio_seek_defs_w_holds_wrapped_whence_zero() {
+        crate::typedef::init_typeobjects();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let tp_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(type_object());
+        let seek = unsafe {
+            pyre_object::w_dict_getitem_str(
+                pyre_object::w_type_get_dict_ptr(pyre_object::gc_roots::shadow_stack_get(tp_slot))
+                    as PyObjectRef,
+                "seek",
+            )
+            .expect("_io.BytesIO.seek")
+        };
+        let seek_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(seek);
+        let defs = unsafe {
+            crate::function::function_get_defaults(pyre_object::gc_roots::shadow_stack_get(
+                seek_slot,
+            ))
+        };
+        let defs_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(defs);
+        assert!(unsafe {
+            pyre_object::is_tuple(pyre_object::gc_roots::shadow_stack_get(defs_slot))
+        });
+        assert_eq!(
+            unsafe { pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(defs_slot)) },
+            1
+        );
+        let whence = unsafe {
+            pyre_object::w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(defs_slot), 0)
+        }
+        .expect("BytesIO.seek whence default");
+        let whence_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(whence);
+        assert!(unsafe {
+            pyre_object::is_int(pyre_object::gc_roots::shadow_stack_get(whence_slot))
+        });
+        assert_eq!(
+            unsafe {
+                pyre_object::intobject::w_int_get_value(pyre_object::gc_roots::shadow_stack_get(
+                    whence_slot,
+                ))
+            },
+            0
+        );
     }
 }

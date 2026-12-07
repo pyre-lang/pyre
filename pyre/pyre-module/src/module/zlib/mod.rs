@@ -385,7 +385,9 @@ fn init_compress_type(ns: PyObjectRef) {
         pyre_interpreter::__pyre_put_new!(
             ns_slot,
             "compress",
-            pyre_interpreter::make_builtin_function_with_arity(
+            // interp_zlib.py `Compress.compress(self, space, data, __posonly__=None)`.
+            // UnwrapSpec_FastFunc_Unwrap.visit_posonly.
+            pyre_interpreter::gateway::make_builtin_function_with_signature_posonly_marker(
                 "compress",
                 |args| {
                     if args.len() < 2 {
@@ -407,7 +409,7 @@ fn init_compress_type(ns: PyObjectRef) {
                     let out = c.compress(&data).map_err(zlib_error)?;
                     Ok(bytesobject::w_bytes_from_bytes(&out))
                 },
-                2,
+                pyre_interpreter::Signature::new(vec!["self", "data"], None, None, 0, 2),
             )
         )
     };
@@ -633,22 +635,19 @@ fn decompress_decompress(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inter
         ));
     }
     let mut w_self = args[0];
-    let mut w_max_length = args.get(2).copied().unwrap_or(PY_NULL);
+    let mut w_max_length = args[2];
     let data = pyre_object::with_roots!(w_self, w_max_length => as_bytes(data_obj))?;
-    // An omitted `max_length` is unlimited; a supplied value — including
-    // `None` — goes through `int_w`.  Zero also means unlimited here, and a
-    // negative value is rejected.
-    let max_length = if w_max_length.is_null() {
-        None
-    } else {
-        let v = pyre_object::with_roots!(w_self => pyre_interpreter::baseobjspace::int_w(w_max_length))?;
-        if v < 0 {
-            return Err(pyre_interpreter::PyError::value_error(
-                "max_length must be greater than zero",
-            ));
-        }
-        (v != 0).then_some(v as usize)
-    };
+    // `max_length` comes from `Function.defs_w` when omitted (`0`).
+    // `if max_length == 0: max_length = sys.maxint`; a negative value is
+    // rejected.
+    let v =
+        pyre_object::with_roots!(w_self => pyre_interpreter::baseobjspace::int_w(w_max_length))?;
+    if v < 0 {
+        return Err(pyre_interpreter::PyError::value_error(
+            "max_length must be greater than zero",
+        ));
+    }
+    let max_length = (v != 0).then_some(v as usize);
     let this = decompressor_this(w_self)?;
     if this.backend.is_null() {
         return Err(zlib_error("Error -2: inconsistent stream state"));
@@ -690,13 +689,15 @@ fn init_decompress_type(ns: PyObjectRef) {
     pyre_interpreter::__pyre_put_new!(
         ns_slot,
         "decompress",
-        pyre_interpreter::function_set_null_positional_defaults(
-            pyre_interpreter::make_builtin_function_maybe_sig(
+        // `max_length=0` (`interp2app._getdefaults` -> `Function.defs_w`).
+        // `w_int_new(0)` is a prebuilt small int and does not allocate.
+        pyre_interpreter::gateway::function_set_positional_defaults(
+            pyre_interpreter::gateway::make_builtin_function_with_signature_posonly_marker(
                 "decompress",
                 decompress_decompress,
-                Some(decompress_sig),
+                decompress_sig,
             ),
-            1,
+            &[pyre_object::w_int_new(0)],
         )
     );
     for name in ["copy", "__copy__"] {
@@ -1320,5 +1321,28 @@ mod tests {
             );
             assert!(!unsafe { pyre_object::w_type_is_heaptype(ty) });
         }
+    }
+
+    /// interp_zlib.py `Decompress.decompress(self, space, data, __posonly__=None,
+    /// max_length=0)` is hand-registered through
+    /// `builtin_code_new_with_signature_posonly_marker`.
+    /// `UnwrapSpec_FastFunc_Unwrap.visit_posonly` keeps the arity `HOPELESS`.
+    #[test]
+    fn decompress_posonly_unwrap_marker_is_hopeless() {
+        pyre_interpreter::typedef::init_typeobjects();
+        let ty = decompress_type();
+        let decompress = unsafe {
+            pyre_object::w_dict_getitem_str(
+                pyre_object::w_type_get_dict_ptr(ty) as PyObjectRef,
+                "decompress",
+            )
+        }
+        .expect("Decompress.decompress");
+        let code = unsafe { pyre_interpreter::getcode(decompress) };
+        assert!(unsafe { pyre_interpreter::is_builtin_code(code) });
+        assert_eq!(
+            unsafe { pyre_interpreter::builtin_code_get_fast_natural_arity(code) },
+            pyre_interpreter::HOPELESS
+        );
     }
 }
