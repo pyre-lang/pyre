@@ -1719,7 +1719,9 @@ pub(crate) fn copy_or_mint_unique_graph(
     signature: crate::flowspace::argument::Signature,
     residual_result: Option<SomeValue>,
 ) -> Rc<PyGraph> {
-    let graph = if let Some(s) = residual_result {
+    if let Some(s) = residual_result {
+        // `ExtFuncEntry` / `ExternalFunctionRepr.rtype_simple_call`
+        // (`extfunc.py`): the stub's return is the `direct_call` result.
         crate::translator::rtyper::cutover::build_stub_pygraph_for_somevalue_from_template(
             alt_name.to_string(),
             signature,
@@ -1728,83 +1730,6 @@ pub(crate) fn copy_or_mint_unique_graph(
         )
     } else {
         clone_lifted_graph(template, Some(alt_name))
-    };
-    define_undefined_startblock_link_args(&graph);
-    graph
-}
-
-/// `flowspace/model.py` `checkgraph` defines vars from inputargs then
-/// op results, then for each exit link `definevar`s
-/// `link.last_exception` / `link.last_exc_value`
-/// (`definevar(v, only_in_link=link)`) before using `link.args`. A
-/// bodyless external (`register_external` /
-/// `SomeExternalFunction.call`) startblock link arg is the
-/// declared-result Variable, not an inputarg. `cachedgraph` with a
-/// non-None key copies or mints that stub (`description.py`
-/// `FunctionDesc.cachedgraph`). Define each undefined link arg as a
-/// `same_as` result so checkgraph accepts the copy. On a `canraise`
-/// startblock the `same_as` is inserted before the last operation so
-/// `Block.raising_op` stays `operations[-1]`. Empty-args `same_as` is
-/// unknown to `OpKind::from_opname`; `annrpython.py` `flowin` skips
-/// and keeps the pre-annotation. `s_ImpossibleValue` fills a
-/// `copyvar`-dropped annotation so `unionof(s_ImpossibleValue, X)
-/// is X`.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity; interior mutation is excluded"
-)]
-fn define_undefined_startblock_link_args(graph: &PyGraph) {
-    use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
-    use std::collections::HashSet;
-
-    let start = graph.graph.borrow().startblock.clone();
-    let mut defined: HashSet<Variable> = HashSet::new();
-    let mut to_define = Vec::new();
-    {
-        let b = start.borrow();
-        for w in &b.inputargs {
-            if let Hlvalue::Variable(v) = w {
-                defined.insert(v.clone());
-            }
-        }
-        for op in &b.operations {
-            if let Hlvalue::Variable(v) = &op.result {
-                defined.insert(v.clone());
-            }
-        }
-        for link in &b.exits {
-            let link = link.borrow();
-            for v in link.getextravars() {
-                defined.insert(v);
-            }
-            for arg in &link.args {
-                let Some(Hlvalue::Variable(v)) = arg else {
-                    continue;
-                };
-                if defined.insert(v.clone()) {
-                    to_define.push(v.clone());
-                }
-            }
-        }
-    }
-    if to_define.is_empty() {
-        return;
-    }
-    let mut b = start.borrow_mut();
-    let mut insert_at = if b.canraise() {
-        b.operations.len().saturating_sub(1)
-    } else {
-        b.operations.len()
-    };
-    for v in to_define {
-        if v.annotation.borrow().is_none() {
-            *v.annotation.borrow_mut() = Some(Rc::new(SomeValue::Impossible));
-        }
-        b.operations.insert(
-            insert_at,
-            SpaceOperation::new("same_as", Vec::new(), Hlvalue::Variable(v)),
-        );
-        insert_at += 1;
     }
 }
 
@@ -4078,13 +4003,10 @@ mod tests {
         startblock.borrow_mut().operations.push(SpaceOperation::new(
             "int_add",
             vec![Hlvalue::Variable(x.clone()), Hlvalue::Variable(x.clone())],
-            Hlvalue::Variable(tmp),
+            Hlvalue::Variable(tmp.clone()),
         ));
-        let return_var = Variable::named("r");
-        *return_var.annotation.borrow_mut() =
-            Some(Rc::new(SomeValue::Integer(SomeInteger::default())));
         let link = Rc::new(RefCell::new(Link::new(
-            vec![Hlvalue::Variable(return_var)],
+            vec![Hlvalue::Variable(tmp)],
             Some(graph_inner.returnblock.clone()),
             None,
         )));
@@ -4110,6 +4032,7 @@ mod tests {
             ops >= 1,
             "later key must keep the lifted body's operations, got {ops}"
         );
+        crate::flowspace::model::checkgraph(&copied.graph.borrow());
     }
 
     /// A lifted body with ops, `_signature_` set, and
@@ -4146,13 +4069,10 @@ mod tests {
         startblock.borrow_mut().operations.push(SpaceOperation::new(
             "int_add",
             vec![Hlvalue::Variable(x.clone()), Hlvalue::Variable(x.clone())],
-            Hlvalue::Variable(tmp),
+            Hlvalue::Variable(tmp.clone()),
         ));
-        let return_var = Variable::named("r");
-        *return_var.annotation.borrow_mut() =
-            Some(Rc::new(SomeValue::Integer(SomeInteger::default())));
         let link = Rc::new(RefCell::new(Link::new(
-            vec![Hlvalue::Variable(return_var)],
+            vec![Hlvalue::Variable(tmp)],
             Some(graph_inner.returnblock.clone()),
             None,
         )));
@@ -4179,9 +4099,10 @@ mod tests {
             ops >= 1,
             "later key must keep the lifted body's operations, got {ops}"
         );
+        crate::flowspace::model::checkgraph(&copied.graph.borrow());
     }
 
-    fn canraise_startblock_pygraph(normal_arg: Option<Hlvalue>) -> Rc<PyGraph> {
+    fn canraise_startblock_pygraph() -> Rc<PyGraph> {
         use crate::flowspace::model::{
             Block, BlockRefExt, FunctionGraph, GraphFunc, Link, SpaceOperation, Variable,
             c_last_exception,
@@ -4202,7 +4123,7 @@ mod tests {
         ));
         startblock.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
         let normal = Rc::new(RefCell::new(Link::new(
-            vec![normal_arg.unwrap_or(op_result)],
+            vec![op_result],
             Some(graph_inner.returnblock.clone()),
             None,
         )));
@@ -4228,48 +4149,25 @@ mod tests {
         })
     }
 
-    /// `checkgraph` `definevar`s `link.last_exception` /
-    /// `link.last_exc_value` before using `link.args`. Those extravars
-    /// must not become `same_as` results on a canraise startblock, or
-    /// `raising_op` would be `same_as`.
+    /// Copied canraise startblocks keep the raising op last: no post-hoc
+    /// `same_as` is inserted, so `Block.raising_op` stays `operations[-1]`
+    /// and `checkgraph` accepts the copy.
     #[test]
-    fn define_undefined_startblock_link_args_does_not_same_as_exception_extravars() {
-        let graph = canraise_startblock_pygraph(None);
-        define_undefined_startblock_link_args(&graph);
-        let start = graph.graph.borrow().startblock.clone();
+    fn copied_canraise_startblock_keeps_raising_op_last_and_passes_checkgraph() {
+        let graph = canraise_startblock_pygraph();
+        let copied = copy_or_mint_unique_graph(&graph, "canraise_copy", int_sig(&[]), None);
+        crate::flowspace::model::checkgraph(&copied.graph.borrow());
+        let start = copied.graph.borrow().startblock.clone();
         let b = start.borrow();
         let opnames: Vec<&str> = b.operations.iter().map(|op| op.opname.as_str()).collect();
         assert!(
             opnames.iter().all(|name| *name != "same_as"),
-            "exception-link extravars must not become same_as, got {opnames:?}"
+            "copied canraise startblock must not add same_as, got {opnames:?}"
         );
         assert_eq!(
             b.operations.last().map(|op| op.opname.as_str()),
             Some("call")
         );
-        assert!(b.canraise());
-        assert_eq!(b.raising_op().map(|op| op.opname.as_str()), Some("call"));
-    }
-
-    /// A genuinely undefined normal-link arg on a canraise startblock
-    /// still needs a `same_as`, inserted before the raising operation
-    /// so `Block.raising_op` stays `operations[-1]`.
-    #[test]
-    fn define_undefined_startblock_link_args_inserts_same_as_before_raising_op() {
-        use crate::flowspace::model::{Hlvalue, Variable};
-
-        let undefined = Variable::named("undefined");
-        let graph = canraise_startblock_pygraph(Some(Hlvalue::Variable(undefined.clone())));
-        define_undefined_startblock_link_args(&graph);
-        let start = graph.graph.borrow().startblock.clone();
-        let b = start.borrow();
-        assert_eq!(b.operations.len(), 2);
-        assert_eq!(b.operations[0].opname, "same_as");
-        assert_eq!(b.operations[1].opname, "call");
-        match &b.operations[0].result {
-            Hlvalue::Variable(v) => assert_eq!(v, &undefined),
-            other => panic!("same_as result must be the undefined link arg, got {other:?}"),
-        }
         assert!(b.canraise());
         assert_eq!(b.raising_op().map(|op| op.opname.as_str()), Some("call"));
     }
@@ -4398,6 +4296,75 @@ mod tests {
             Some(vec![ConstValue::Int(7)])
         );
         assert!(minted.access_directly.get());
+    }
+
+    /// A minted bodyless-external stub is well-formed when built
+    /// (`extfunc.py` `ExternalFunctionRepr.rtype_simple_call`
+    /// `direct_call`). `checkgraph` accepts it without a post-hoc
+    /// `same_as` definition (`flowspace/model.py` `checkgraph`).
+    #[test]
+    fn cachedgraph_minted_bodyless_external_stub_passes_checkgraph() {
+        use crate::flowspace::model::{GraphFunc, Hlvalue};
+
+        let mut host_func =
+            GraphFunc::new("stub", Constant::new(ConstValue::Dict(Default::default())));
+        host_func._jit_look_inside_ = Some(false);
+        let mut fd = FunctionDesc::new(
+            bk(),
+            Some(HostObject::new_user_function(host_func)),
+            "stub",
+            int_sig(&["x"]),
+            None,
+            None,
+        );
+        let s_result = SomeValue::Integer(SomeInteger::default());
+        let template = crate::translator::rtyper::cutover::build_stub_pygraph_for_somevalue(
+            "stub".to_string(),
+            int_sig(&["x"]),
+            s_result.clone(),
+        );
+        fd.install_external_stub(template, s_result);
+
+        let minted = fd
+            .cachedgraph(
+                GraphCacheKey::Tuple(vec![GraphCacheKey::String("i32".into())]),
+                None,
+                None,
+            )
+            .expect("minted signature stub");
+        crate::flowspace::model::checkgraph(&minted.graph.borrow());
+        let start = minted.graph.borrow().startblock.clone();
+        let start = start.borrow();
+        assert_eq!(
+            start.operations.len(),
+            1,
+            "stub body is one direct_call, got {:?}",
+            start
+                .operations
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(start.operations[0].opname, "direct_call");
+        assert!(
+            start.operations.iter().all(|op| op.opname != "same_as"),
+            "no post-hoc same_as"
+        );
+        let link = start.exits[0].borrow();
+        assert_eq!(
+            start.operations[0].result,
+            *link.args[0]
+                .as_ref()
+                .expect("stub Link carries the defined result"),
+            "link arg is the direct_call result"
+        );
+        match &start.operations[0].result {
+            Hlvalue::Variable(v) => assert!(
+                v.annotation.borrow().is_some(),
+                "direct_call result carries s_result"
+            ),
+            other => panic!("direct_call result must be a Variable, got {other:?}"),
+        }
     }
 
     #[test]
