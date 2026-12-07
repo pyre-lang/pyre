@@ -3565,7 +3565,8 @@ impl DependencyTracker {
     /// Whether `g`'s dependency holds a cycle.
     pub(crate) fn is_cyclic(&mut self, g: usize) -> bool {
         let r = self.find(g);
-        self.cyclic[r]
+        let rs = self.slot_index_entered(r);
+        self.slots[rs].cyclic
     }
 }
 
