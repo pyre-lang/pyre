@@ -2928,17 +2928,24 @@ impl<'a> Lowering<'a> {
         Ok(BindingKey::from_params(params))
     }
 
-    pub(in crate::front::mir) fn rewrite_look_inside_binding_args(
+    pub(in crate::front::mir) fn rewrite_look_inside_binding_args<A>(
         &self,
         mir_bb: usize,
-        args: &mut Vec<crate::model::LinkArg>,
+        args: &mut [A],
         arg_locals: &[Option<usize>],
-    ) -> Result<(), LowerError> {
+        spliced_positions: &[usize],
+    ) -> Result<(), LowerError>
+    where
+        A: From<Variable>,
+    {
         for (i, local) in arg_locals.iter().enumerate() {
             let Some(local) = *local else {
                 continue;
             };
-            let Some(slot) = args.get_mut(i) else {
+            let Some(&pos) = spliced_positions.get(i) else {
+                continue;
+            };
+            let Some(slot) = args.get_mut(pos) else {
                 continue;
             };
             match self.param_binding_of_local(local)? {

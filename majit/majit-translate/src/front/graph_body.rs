@@ -621,7 +621,11 @@ impl ProvidedCrate {
                         leaf: body.spec.leaf.clone(),
                         bindings: body.bindings.clone(),
                     };
-                    lowering.finished_binding_graph(&key).or(Some(graph))
+                    if lowering.binding_graph_is_failed(&key) {
+                        None
+                    } else {
+                        lowering.finished_binding_graph(&key).or(Some(graph))
+                    }
                 })?;
                 tables.complete_pending();
                 let mut graph = stamp_declared(&stamp, graph, &declared);
@@ -664,6 +668,9 @@ impl ProvidedCrate {
                     def_id,
                     crate::front::repr_binding::BindingKey::all_one(),
                 );
+                if lowering.binding_graph_is_failed(&key) {
+                    return None;
+                }
                 let graph = lowering.finished_binding_graph(&key).unwrap_or(graph);
                 // The header stamp was taken before this body existed, so
                 // it cannot see an unresolved `TraitConst`. Same residual
@@ -1412,6 +1419,116 @@ mod tests {
         );
     }
 
+    /// Cross-crate Opaque `id(&*p)` of `&f64`: address preservation
+    /// follows the BindingKey graph decision (`find_all_graphs` /
+    /// `callparse`), so the Call arg is the address word.
+    #[test]
+    fn cross_crate_opaque_f64_arg_is_the_address_word() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_id_f64_llbc(), &["id"]);
+        let caller = provider.lower_named_for_test(caller_id_f64_llbc(), &["use_id"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut binding_calls: Vec<(&str, &CallTarget, &[crate::model::LinkArg])> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf.contains("__p0_sa_") {
+                binding_calls.push((leaf, target, args));
+            }
+        }
+        assert_eq!(
+            binding_calls.len(),
+            1,
+            "one cross-crate BindingKey Call; ops={:?} declared={:?}",
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            provider
+                .declared_funcobjs()
+                .iter()
+                .map(|decl| decl.path.segments.join("::"))
+                .collect::<Vec<_>>()
+        );
+        let (leaf, target, args) = binding_calls[0];
+        assert_eq!(
+            leaf.match_indices("__p0_sa_").count(),
+            1,
+            "cross-crate BindingKey Call leaf carries the postfix once; {leaf}"
+        );
+        if let CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } = target
+        {
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(leaf),
+                    "resolved_path and segments name one graph; segments={segments:?} resolved={path:?}"
+                );
+            }
+        }
+        assert_eq!(args.len(), 1, "id takes one arg; args={args:?}");
+        let arg = args[0]
+            .as_variable()
+            .unwrap_or_else(|| panic!("id arg is a Variable; {args:?}"));
+        assert_eq!(
+            FunctionGraph::concretetype_of(arg),
+            crate::model::ConcreteType::Signed,
+            "Call arg is the address word; arg={arg:?}"
+        );
+        let declared = provider.declared_funcobjs();
+        let spec = declared
+            .iter()
+            .find(|decl| decl.path.segments.last().is_some_and(|name| name == leaf))
+            .unwrap_or_else(|| {
+                panic!(
+                    "declared BindingKey graph; leaf={leaf} declared={:?}",
+                    declared
+                        .iter()
+                        .map(|decl| decl.path.segments.join("::"))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let spec_graph = spec
+            .graph
+            .get()
+            .unwrap_or_else(|| panic!("{} did not build", spec.path.segments.join("::")));
+        let input_tys: Vec<&ValueType> = spec_graph
+            .block(spec_graph.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input { ty, .. } => Some(ty),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            input_tys,
+            vec![&ValueType::Int],
+            "callee Input is the address word; inputs={input_tys:?} {}",
+            spec.path.segments.join("::")
+        );
+    }
+
     fn graph_return_kind(graph: &FunctionGraph) -> &'static str {
         use crate::model::ValueType;
         let mut saw_int = false;
@@ -1474,7 +1591,32 @@ mod tests {
         Llbc::from_slice(id_caller_json().as_bytes()).expect("caller id llbc")
     }
 
+    fn defining_id_f64_llbc() -> Llbc {
+        Llbc::from_slice(id_defining_json_for(id_f64_ty()).as_bytes())
+            .expect("defining id f64 llbc")
+    }
+
+    fn caller_id_f64_llbc() -> Llbc {
+        Llbc::from_slice(id_caller_json_for(id_f64_ty()).as_bytes()).expect("caller id f64 llbc")
+    }
+
+    fn id_i64_ty() -> serde_json::Value {
+        serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+    }
+
+    fn id_f64_ty() -> serde_json::Value {
+        serde_json::json!({"Scalar": {"Float": "F64"}})
+    }
+
     fn id_defining_json() -> String {
+        id_defining_json_for(id_i64_ty())
+    }
+
+    fn id_caller_json() -> String {
+        id_caller_json_for(id_i64_ty())
+    }
+
+    fn id_defining_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let meta = |path: &[&str], local: bool| {
@@ -1486,13 +1628,12 @@ mod tests {
                 "is_local": local
             })
         };
-        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let shared_i64 = json!({"Ref": [null, i64_ty.clone(), "Shared"]});
+        let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
         let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
         let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_x = json!({
-            "kind": {"Projection": [place(1, &shared_i64), "Deref"]},
-            "ty": i64_ty
+            "kind": {"Projection": [place(1, &shared), "Deref"]},
+            "ty": scalar_ty.clone()
         });
         let file = json!({
             "charon_version": "0.1.201",
@@ -1502,18 +1643,18 @@ mod tests {
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "id"], true),
-                    "signature": {"is_unsafe": true, "inputs": [shared_i64.clone()], "output": i64_ty.clone()},
+                    "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": scalar_ty.clone()},
                     "body": {"Unstructured": {
                         "span": span,
                         "locals": {
                             "arg_count": 1,
-                            "locals": [local(0, None, &i64_ty), local(1, Some("x"), &shared_i64)]
+                            "locals": [local(0, None, &scalar_ty), local(1, Some("x"), &shared)]
                         },
                         "body": [{
                             "statements": [{
                                 "span": span,
                                 "kind": {"Assign": [
-                                    place(0, &i64_ty),
+                                    place(0, &scalar_ty),
                                     {"Use": [{"Read": deref_x}, "No"]}
                                 ]}
                             }],
@@ -1532,7 +1673,7 @@ mod tests {
         file.to_string()
     }
 
-    fn id_caller_json() -> String {
+    fn id_caller_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let meta = |path: &[&str], local: bool| {
@@ -1544,14 +1685,13 @@ mod tests {
                 "is_local": local
             })
         };
-        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let shared_i64 = json!({"Ref": [null, i64_ty.clone(), "Shared"]});
-        let ptr_ty = json!({"RawPtr": [i64_ty.clone(), "Mut"]});
+        let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
+        let ptr_ty = json!({"RawPtr": [scalar_ty.clone(), "Mut"]});
         let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
         let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_p = json!({
             "kind": {"Projection": [place(1, &ptr_ty), "Deref"]},
-            "ty": i64_ty
+            "ty": scalar_ty.clone()
         });
         let file = json!({
             "charon_version": "0.1.201",
@@ -1562,21 +1702,21 @@ mod tests {
                     {
                         "def_id": 0,
                         "item_meta": meta(&["defn", "id"], false),
-                        "signature": {"is_unsafe": true, "inputs": [shared_i64.clone()], "output": i64_ty.clone()},
+                        "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": scalar_ty.clone()},
                         "body": "Opaque"
                     },
                     {
                         "def_id": 1,
                         "item_meta": meta(&["caller", "use_id"], true),
-                        "signature": {"is_unsafe": true, "inputs": [ptr_ty.clone()], "output": i64_ty.clone()},
+                        "signature": {"is_unsafe": true, "inputs": [ptr_ty.clone()], "output": scalar_ty.clone()},
                         "body": {"Unstructured": {
                             "span": span,
                             "locals": {
                                 "arg_count": 1,
                                 "locals": [
-                                    local(0, None, &i64_ty),
+                                    local(0, None, &scalar_ty),
                                     local(1, Some("p"), &ptr_ty),
-                                    local(2, Some("q"), &shared_i64)
+                                    local(2, Some("q"), &shared)
                                 ]
                             },
                             "body": [
@@ -1584,7 +1724,7 @@ mod tests {
                                     "statements": [{
                                         "span": span,
                                         "kind": {"Assign": [
-                                            place(2, &shared_i64),
+                                            place(2, &shared),
                                             {"Ref": {
                                                 "place": deref_p,
                                                 "kind": "Shared",
@@ -1604,9 +1744,9 @@ mod tests {
                                                     "trait_refs": []
                                                 }
                                             }},
-                                            "args": [{"Read": place(2, &shared_i64)}]
+                                            "args": [{"Read": place(2, &shared)}]
                                         },
-                                        "dest": place(0, &i64_ty),
+                                        "dest": place(0, &scalar_ty),
                                         "target": 2,
                                         "on_unwind": 1
                                     }}}

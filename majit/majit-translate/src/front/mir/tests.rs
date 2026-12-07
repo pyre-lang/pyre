@@ -28568,6 +28568,17 @@ fn interior_trait_call(
     target: u64,
     unwind: u64,
 ) -> serde_json::Value {
+    interior_trait_call_with_types(trait_ref, args, dest, target, unwind, vec![])
+}
+
+fn interior_trait_call_with_types(
+    trait_ref: serde_json::Value,
+    args: Vec<serde_json::Value>,
+    dest: serde_json::Value,
+    target: u64,
+    unwind: u64,
+    types: Vec<serde_json::Value>,
+) -> serde_json::Value {
     serde_json::json!({
         "span": interior_span(),
         "kind": {
@@ -28578,7 +28589,7 @@ fn interior_trait_call(
                             "kind": {"Trait": [trait_ref, 0]},
                             "generics": {
                                 "regions": [],
-                                "types": [],
+                                "types": types,
                                 "const_generics": [],
                                 "trait_refs": []
                             }
@@ -53876,6 +53887,10 @@ pub(in crate::front::mir) fn interior_shared(inner: serde_json::Value) -> serde_
     serde_json::json!({"Ref": [null, inner, "Shared"]})
 }
 
+fn interior_slice_shared(item: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Ref": [null, {"Slice": [item, null]}, "Shared"]})
+}
+
 fn interior_vec_decl() -> serde_json::Value {
     serde_json::json!({
         "def_id": 1,
@@ -63886,6 +63901,162 @@ fn lower_all_loops_spec_queue_after_binding_reflow() {
     );
 }
 
+/// A wrap whose reflow rebuild fails is unpublished (`find_all_graphs`
+/// residual). Callers re-lower on the residual path.
+#[test]
+fn lower_all_drops_graph_when_reflow_rebuild_fails() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let wrap = interior_fun(
+        0,
+        "wrap",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &mut_obj))],
+                    interior_place(2, &mut_i64),
+                    1,
+                    3,
+                ),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(
+                    3,
+                    vec![interior_copy(interior_place(2, &mut_i64))],
+                    interior_place(0, &unit),
+                    2,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let call_wrap = interior_fun(
+        2,
+        "call_wrap",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    0,
+                    vec![interior_copy(interior_place(1, &mut_obj))],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let sink = interior_fun(
+        3,
+        "sink",
+        1,
+        vec![mut_i64.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("x"), &mut_i64),
+        ],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let look_inside_false = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "_jit_look_inside_sink"], true),
+        "global_kind": "NamedConst",
+        "ty": {"Scalar": "Bool"},
+        "value": [{"Bool": false}, {"Scalar": "Bool"}]
+    });
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![wrap, field_mut_fun(1), call_wrap, sink],
+        vec![look_inside_false],
+    );
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let state = super::CrateLoweringState::new(
+        &llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped.clone(),
+        &gc,
+        &std::collections::HashSet::new(),
+        None,
+        None,
+        crate::codewriter::call::StructLayoutTable::default(),
+        &[],
+    );
+    let functions =
+        super::CrateLowering::new(&llbc, crate::HostStaticAddrs::default(), &[], &state)
+            .lower_all(None, None);
+    let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        names.iter().all(|name| *name != "wrap"),
+        "failed reflow is unpublished; names={names:?}"
+    );
+    let skipped = skipped.borrow();
+    assert!(
+        skipped
+            .iter()
+            .any(|(_, reason)| reason == "reflow rebuild failed"),
+        "failed reflow is skipped; skipped={skipped:?}"
+    );
+    let caller = functions
+        .iter()
+        .find(|f| f.name == "call_wrap")
+        .unwrap_or_else(|| panic!("published call_wrap; names={names:?}"));
+    let ops = graph_ops(caller.graph());
+    let wrap_call = ops.iter().find(|op| match &op.kind {
+        OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "wrap"),
+        _ => false,
+    });
+    let wrap_call = wrap_call.unwrap_or_else(|| panic!("residual wrap Call; ops={ops:?}"));
+    let OpKind::Call { target, .. } = &wrap_call.kind else {
+        unreachable!("filtered to Call");
+    };
+    let leaf = match target {
+        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
+        CallTarget::Method { name, .. } => Some(name.as_str()),
+        _ => None,
+    };
+    assert_eq!(
+        leaf,
+        Some("wrap"),
+        "caller Call is residual harvest wrap; target={target}"
+    );
+}
+
 /// `&f64` ScalarAddress formals are the address word
 /// (`PtrRepr.lowleveltype`); header and body agree.
 #[test]
@@ -64760,6 +64931,24 @@ fn kind_of_var(var: &Variable) -> char {
     }
 }
 
+fn kind_of_graph_var(graph: &FunctionGraph, var: &Variable) -> char {
+    let from_ct = kind_of_var(var);
+    if from_ct != 'r' {
+        return from_ct;
+    }
+    graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Input { ty, .. } if op.result.as_ref() == Some(var) => {
+                Some(kind_of_value_type(ty))
+            }
+            _ => None,
+        })
+        .unwrap_or(from_ct)
+}
+
 /// Look-inside `add_words(&*p, &obj.f)`: ScalarAddress + FieldInterior.
 /// Caller arg kinds (`getkind(v.concretetype)`) equal the BindingKey
 /// graph's startblock Inputs (`callparse.getrinputs`).
@@ -64900,6 +65089,182 @@ fn look_inside_scalar_address_and_field_interior_args_match_callee_inputs() {
         "callee graph is the BindingKey copy; {}",
         callee.name
     );
+}
+
+/// Look-inside `take_pair_and_word(&[i64], &*p)`: splice expands the
+/// slice before BindingKey rewrite (`callparse.getrinputs`). Data and
+/// length stay put; ScalarAddress lands at position 2.
+#[test]
+fn look_inside_slice_then_scalar_address_args_match_callee_inputs() {
+    let i64_ty = interior_i64();
+    let f64_ty = interior_f64();
+    let slice = interior_slice_shared(i64_ty.clone());
+    let ptr_ty = interior_raw_mut(f64_ty.clone());
+    let shared_f64 = shared_ref(&f64_ty);
+    let caller = interior_caller(
+        "call_take_pair_and_word",
+        2,
+        vec![slice.clone(), ptr_ty.clone()],
+        f64_ty.clone(),
+        vec![
+            interior_local(0, None, &f64_ty),
+            interior_local(1, Some("s"), &slice),
+            interior_local(2, Some("p"), &ptr_ty),
+            interior_local(3, Some("q"), &shared_f64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_shared_deref_reborrow(
+                    interior_place(3, &shared_f64),
+                    interior_deref(2, &ptr_ty, &f64_ty),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &slice)),
+                        interior_copy(interior_place(3, &shared_f64)),
+                    ],
+                    interior_place(0, &f64_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, take_pair_and_word_fun()]);
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_take_pair_and_word")
+        .expect("lower take_pair_and_word(&[i64], &*p)");
+    let caller_inputs: Vec<(crate::model::InputParam, Variable)> = graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input {
+                param: Some(param), ..
+            } => Some((*param, op.result.as_ref()?.clone())),
+            _ => None,
+        })
+        .collect();
+    let slice_data = caller_inputs
+        .iter()
+        .find_map(|(param, var)| matches!(param, crate::model::InputParam::Data(1)).then_some(var))
+        .expect("caller slice Data(1)");
+    let slice_len = caller_inputs
+        .iter()
+        .find_map(|(param, var)| {
+            matches!(param, crate::model::InputParam::Length(1)).then_some(var)
+        })
+        .expect("caller slice Length(1)");
+    let ops = graph_ops(&graph);
+    let take_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => {
+                call_target_leaf_starts_with(target, "take_pair_and_word")
+            }
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside take_pair_and_word Call; ops={ops:?}"));
+    let OpKind::Call { args, target, .. } = &take_call.kind else {
+        unreachable!("filtered to Call");
+    };
+    assert_eq!(
+        args.len(),
+        3,
+        "spliced Call is [data, len, addr]; args={args:?} target={target}"
+    );
+    let call_vars: Vec<&Variable> = args
+        .iter()
+        .map(|arg| {
+            arg.as_variable()
+                .unwrap_or_else(|| panic!("take_pair_and_word arg is a Variable; {arg:?}"))
+        })
+        .collect();
+    assert_eq!(
+        call_vars[0], slice_data,
+        "slice data is unchanged; args={args:?}"
+    );
+    assert_eq!(
+        call_vars[1], slice_len,
+        "slice length is unchanged; args={args:?}"
+    );
+    let call_kinds: Vec<char> = call_vars
+        .iter()
+        .map(|var| kind_of_graph_var(&graph, var))
+        .collect();
+    let callees = cache.graphs_for_fn(1);
+    assert_eq!(
+        callees.len(),
+        1,
+        "one BindingKey copy of take_pair_and_word; names={:?}",
+        callees.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()
+    );
+    let callee = callees[0];
+    let callee_params: Vec<Option<crate::model::InputParam>> = callee
+        .block(callee.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { param, .. } => Some(*param),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        callee_params,
+        vec![
+            Some(crate::model::InputParam::Data(1)),
+            Some(crate::model::InputParam::Length(1)),
+            Some(crate::model::InputParam::Whole(2)),
+        ],
+        "callee Inputs are Data/Length of the slice then Whole of param 2; {}",
+        callee.name
+    );
+    let input_kinds: Vec<char> = callee
+        .block(callee.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { ty, .. } => Some(kind_of_value_type(ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        call_kinds, input_kinds,
+        "caller arg kinds equal callee Inputs; call={call_kinds:?} inputs={input_kinds:?} target={target} callee={}",
+        callee.name
+    );
+    assert_eq!(
+        call_kinds[2], 'i',
+        "ScalarAddress word is at position 2; call={call_kinds:?}"
+    );
+}
+
+fn take_pair_and_word_fun() -> serde_json::Value {
+    let i64_ty = interior_i64();
+    let f64_ty = interior_f64();
+    let slice = interior_slice_shared(i64_ty);
+    let shared_f64 = shared_ref(&f64_ty);
+    interior_fun(
+        1,
+        "take_pair_and_word",
+        2,
+        vec![slice.clone(), shared_f64.clone()],
+        f64_ty.clone(),
+        vec![
+            interior_local(0, None, &f64_ty),
+            interior_local(1, Some("s"), &slice),
+            interior_local(2, Some("x"), &shared_f64),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &f64_ty),
+                interior_use(interior_deref(2, &shared_f64, &f64_ty)),
+            )],
+            interior_return(),
+        )],
+    )
 }
 
 /// `p = &obj.field; holder.reference = p`. Projection assignment uses
@@ -65377,6 +65742,160 @@ fn look_inside_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         "ScalarAddress BindingKey copy receives the address word; ops={ops:?}"
     );
     assert_no_pointee_load(&ops, "call_load");
+}
+
+/// Trait call of `wrap::<f64>(&obj, &*p)`: inference and the emitted
+/// target share one `SpecRequest` / `spec_leaf` (impl + method generics).
+#[test]
+fn trait_call_target_leaf_matches_inferred_spec_graph() {
+    let f64_ty = interior_f64();
+    let obj_ty = interior_adt(0);
+    let shared_obj = shared_ref(&obj_ty);
+    let ptr_ty = interior_raw_mut(f64_ty.clone());
+    let shared_f64 = shared_ref(&f64_ty);
+    let tv = generic_entry_typevar(0);
+    let shared_t = shared_ref(&tv);
+    let trait_ref = serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }}
+    });
+    let caller = interior_caller(
+        "call_wrap",
+        2,
+        vec![shared_obj.clone(), ptr_ty.clone()],
+        shared_f64.clone(),
+        vec![
+            interior_local(0, None, &shared_f64),
+            interior_local(1, Some("obj"), &shared_obj),
+            interior_local(2, Some("p"), &ptr_ty),
+            interior_local(3, Some("q"), &shared_f64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_shared_deref_reborrow(
+                    interior_place(3, &shared_f64),
+                    interior_deref(2, &ptr_ty, &f64_ty),
+                )],
+                interior_trait_call_with_types(
+                    trait_ref,
+                    vec![
+                        interior_copy(interior_place(1, &shared_obj)),
+                        interior_copy(interior_place(3, &shared_f64)),
+                    ],
+                    interior_place(0, &shared_f64),
+                    2,
+                    1,
+                    vec![f64_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let mut wrap = interior_fun(
+        1,
+        "wrap",
+        2,
+        vec![shared_obj.clone(), shared_t.clone()],
+        shared_t.clone(),
+        vec![
+            interior_local(0, None, &shared_t),
+            interior_local(1, Some("self"), &shared_obj),
+            interior_local(2, Some("x"), &shared_t),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &shared_t),
+                interior_use(interior_place(2, &shared_t)),
+            )],
+            interior_return(),
+        )],
+    );
+    wrap["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let llbc = llbc_with_types_impls(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![caller, wrap],
+        vec![serde_json::json!({
+            "def_id": 0,
+            "methods": [{"kind": {"TraitMethod": [0, 0]}, "skip_binder": {"id": 1}}],
+            "impl_trait": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            },
+            "implied_trait_refs": []
+        })],
+    );
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+    let caller = functions
+        .iter()
+        .find(|f| f.name == "call_wrap")
+        .unwrap_or_else(|| panic!("published call_wrap; names={names:?}"));
+    let ops = graph_ops(caller.graph());
+    let wrap_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "wrap"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("trait wrap Call; ops={ops:?} names={names:?}"));
+    let OpKind::Call {
+        target, result_ty, ..
+    } = &wrap_call.kind
+    else {
+        unreachable!("filtered to Call");
+    };
+    let leaf = match target {
+        CallTarget::FunctionPath { segments, .. } => segments.last().expect("wrap leaf").as_str(),
+        CallTarget::Method { name, .. } => name.as_str(),
+        other => panic!("direct wrap Call; {other:?}"),
+    };
+    let spec = functions
+        .iter()
+        .find(|f| f.name == leaf)
+        .unwrap_or_else(|| {
+            panic!("spec graph named by the Call leaf; leaf={leaf} names={names:?}")
+        });
+    assert_eq!(
+        spec.graph().name.rsplit("::").next(),
+        Some(leaf),
+        "emitted target leaf equals the spec graph leaf; spec={} target={target}",
+        spec.graph().name
+    );
+    assert_eq!(
+        spec.graph().return_binding,
+        crate::model::GraphReturnBinding::ScalarAddressRaw,
+        "spec return binding is the address word; {}",
+        spec.graph().name
+    );
+    assert_eq!(
+        caller.graph().return_binding,
+        spec.graph().return_binding,
+        "dest Repr matches the spec graph return binding"
+    );
+    assert_eq!(
+        *result_ty,
+        ValueType::Int,
+        "Call dest is the address word; result_ty={result_ty:?} target={target}"
+    );
 }
 
 /// `p = &obj.field; q = &p; return **q`. `&p` disqualifies `p`, so it is

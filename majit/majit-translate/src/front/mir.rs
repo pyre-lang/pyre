@@ -4366,20 +4366,39 @@ impl<'l> CrateLowering<'l> {
             }
         }
         {
-            let mut cache = self.state.binding_graphs.borrow_mut();
-            for (idx, key) in &cache_keys {
-                let Some(graph) = cache.take_finished_graph(key) else {
-                    continue;
-                };
-                // `FunctionDesc.cachedgraph` is the processblock graph.
-                // `GraphStamp::apply` copies the header onto it after
-                // drain (`stamp_declared` / `policy.py` look_inside_graph).
-                let stamp = GraphStamp::from_graph(functions[*idx].graph());
-                let graph = stamp.apply(graph);
-                *functions[*idx].graph_mut() = graph;
+            let mut drop_failed = vec![false; functions.len()];
+            {
+                let mut cache = self.state.binding_graphs.borrow_mut();
+                for (idx, key) in &cache_keys {
+                    if cache.is_failed(key) {
+                        drop_failed[*idx] = true;
+                        continue;
+                    }
+                    let Some(graph) = cache.take_finished_graph(key) else {
+                        continue;
+                    };
+                    // `FunctionDesc.cachedgraph` is the processblock graph.
+                    // `GraphStamp::apply` copies the header onto it after
+                    // drain (`stamp_declared` / `policy.py` look_inside_graph).
+                    let stamp = GraphStamp::from_graph(functions[*idx].graph());
+                    let graph = stamp.apply(graph);
+                    *functions[*idx].graph_mut() = graph;
+                }
             }
+            for (function, drop) in functions.iter().zip(drop_failed.iter()) {
+                if *drop {
+                    self.state
+                        .skipped
+                        .borrow_mut()
+                        .push((function.name.clone(), "reflow rebuild failed".to_string()));
+                }
+            }
+            functions
+                .into_iter()
+                .zip(drop_failed)
+                .filter_map(|(function, drop)| (!drop).then_some(function))
+                .collect()
         }
-        functions
     }
 
     /// Lower one declaration of this artefact. `None` when a gate refuses it
@@ -4824,6 +4843,15 @@ impl<'l> CrateLowering<'l> {
             .binding_graphs
             .borrow_mut()
             .take_finished_graph(key)
+    }
+
+    /// Persistent no-graph (`find_all_graphs` residual) after a failed
+    /// rebuild (`RPythonAnnotator.processblock`).
+    pub(crate) fn binding_graph_is_failed(
+        &self,
+        key: &crate::front::repr_binding::BindingCacheKey,
+    ) -> bool {
+        self.state.binding_graphs.borrow().is_failed(key)
     }
 
     pub(crate) fn has_pending_bindings(&self) -> bool {
@@ -11225,10 +11253,19 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
             Err(LowerError::Schema(_)) => Ok(None),
         }
     })?;
-    Ok(cache
-        .borrow_mut()
-        .take_finished_graph(&cache_key)
-        .expect("root graph is stored after drain"))
+    let mut cache = cache.borrow_mut();
+    if cache.is_failed(&cache_key) {
+        return Err(LowerError::Unsupported(format!(
+            "{}: reflow rebuild failed",
+            fd.item_meta.name_path_str()
+        )));
+    }
+    cache.take_finished_graph(&cache_key).ok_or_else(|| {
+        LowerError::Unsupported(format!(
+            "{}: reflow rebuild failed",
+            fd.item_meta.name_path_str()
+        ))
+    })
 }
 
 #[path = "shadow_stack_erase.rs"]
