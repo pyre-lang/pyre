@@ -130,7 +130,9 @@ Kept as-is; listed for completeness.
   `pyre/scripts/build-jit-core.sh`): when set to `1`, selects
   `pyre-jit-trace`'s `cache-restore` feature instead of `prepass` /
   `prepass-module`, reusing an existing prepass cache entry without compiling
-  host `majit-translate`, `pyre-interpreter`, or `pyre-module`.
+  host `majit-translate`, `pyre-interpreter`, or `pyre-module`; when set to
+  `auto` in `pyre/check.py`, tries `cache-restore` first and falls back to the
+  full prepass build if the cache entry is absent.
 - **Test harness (3)**: `MAJIT_MIR_STRESS_LLBC`,
   `PYRE_TYPEOBJECT_DEADLOCK_CHILD`, `PYRE_TYPEOBJECT_CONTENDED_DEADLOCK_CHILD`.
   The latter two are the child-process handshakes for

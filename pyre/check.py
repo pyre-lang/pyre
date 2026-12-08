@@ -4859,21 +4859,26 @@ class Check:
         print(f"Building {cfg['bin']} (release, backend={backend})...")
         open_build_window()
         extra = list(cfg["extra"])
-        if os.environ.get("PYRE_PREPASS_CACHE_ONLY") == "1":
+        cache_mode = os.environ.get("PYRE_PREPASS_CACHE_ONLY", "")
+        use_cache_restore = cache_mode in ("1", "auto")
+        if use_cache_restore:
             # Reuse an existing prepass cache entry without compiling host
             # `majit-translate`, `pyre-interpreter`, or `pyre-module`
             # build-dependencies. `build_recipe_digest` stays unchanged because
             # the generated tables are identical to a `prepass` build.
-            for idx, arg in enumerate(extra):
-                if idx > 0 and extra[idx - 1] == "--features":
+            restore_extra = list(extra)
+            for idx, arg in enumerate(restore_extra):
+                if idx > 0 and restore_extra[idx - 1] == "--features":
                     features = [
                         "cache-restore" if f in ("prepass", "prepass-module") else f
                         for f in arg.split(",")
                     ]
-                    extra[idx] = ",".join(features)
+                    restore_extra[idx] = ",".join(features)
+        else:
+            restore_extra = extra
         cmd = [
             "cargo", "build", "--release", "-p", "pyrex",
-            "--bin", cfg["bin"], *extra,
+            "--bin", cfg["bin"], *restore_extra,
         ]
         print("  $ " + " ".join(cmd))
         cargo_path = shutil.which("cargo") or "(not found on PATH)"
@@ -4887,6 +4892,27 @@ class Check:
         started = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         elapsed = time.perf_counter() - started
+        if proc.returncode != 0 and cache_mode == "auto":
+            cargo_output = (proc.stderr or "") + (proc.stdout or "")
+            if (
+                "no cached prepass entry exists for key" in cargo_output
+                or "cache-restore mode cannot run while" in cargo_output
+            ):
+                print(
+                    f"  [check.py] prepass cache miss in auto mode ({elapsed:.1f}s); "
+                    "falling back to full prepass build...",
+                    flush=True,
+                )
+                cmd = [
+                    "cargo", "build", "--release", "-p", "pyrex",
+                    "--bin", cfg["bin"], *extra,
+                ]
+                print("  $ " + " ".join(cmd), flush=True)
+                started = time.perf_counter()
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
+                )
+                elapsed = time.perf_counter() - started
         if proc.returncode != 0:
             print(f"ERROR: cargo build failed (exit {proc.returncode}) after {elapsed:.1f}s")
             if proc.stdout:

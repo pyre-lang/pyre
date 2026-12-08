@@ -1356,6 +1356,30 @@ jobs:
       if: runner.os != 'Linux'
       shell: bash
       run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
+    - name: Compute prepass cache key
+      # Cross-run reuse of `target/pyre-jit-trace-cache` (~14-28 MB after
+      # dropping the opt-in debug JSON). Linux dynasm stays on full prepass so
+      # `MAJIT_DECLINE_LOG=1` emits the live skip-subject census for the
+      # ratchet step below; macOS, Windows, and Linux cranelift restore an
+      # exact hit from `main` and skip compiling host `majit-translate`,
+      # `pyre-interpreter`, `pyre-module`, and running the prepass.
+      if: runner.os != 'Linux' || matrix.backend != 'dynasm'
+      id: jit-trace-cache-key
+      shell: bash
+      run: |
+        key="$("${{ steps.cpython.outputs.python-path }}" scripts/prepass-cache-key.py)"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "prepass cache key: $key"
+    - name: Restore prepass cache
+      # Exact-key match only (no `restore-keys`): stale entries are never
+      # downloaded, and `pyre-jit-trace/build/cache_restore.rs` still validates
+      # its own authoritative Rust `codegen_cache_key` on restore.
+      if: runner.os != 'Linux' || matrix.backend != 'dynasm'
+      id: jit-trace-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/pyre-jit-trace-cache
+        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
     - name: Build pyre backends
       id: build-pyre
       # Split from the run below only so that the two are timed apart. One
@@ -1401,6 +1425,7 @@ jobs:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
         MAJIT_DECLINE_LOG: ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && '1' || '' }}
+        PYRE_PREPASS_CACHE_ONLY: ${{ steps.jit-trace-cache.outputs.cache-hit == 'true' && 'auto' || '' }}
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} --build=only
     - name: Upload generated JIT cache (non-Linux)
       # Hand `pyre-dynasm`'s release-built `pyre-jit-trace` prepass cache to
@@ -1417,6 +1442,40 @@ jobs:
         path: target/pyre-jit-trace-cache
         retention-days: 1
         if-no-files-found: warn
+    - name: Save prepass cache
+      # Save only on `main` (and only on a miss) so PRs never multiply entries
+      # against the 10 GB cache budget. Saved right after the build so a later
+      # benchmark or jitstats drift does not discard a valid prepass cache.
+      if: >-
+        github.ref == 'refs/heads/main' &&
+        steps.jit-trace-cache.outputs.cache-hit != 'true' &&
+        (runner.os != 'Linux' || matrix.backend != 'dynasm')
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/pyre-jit-trace-cache
+        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
+    - name: Drop superseded prepass cache entries
+      if: >-
+        github.ref == 'refs/heads/main' &&
+        steps.jit-trace-cache.outputs.cache-hit != 'true' &&
+        (runner.os != 'Linux' || matrix.backend != 'dynasm')
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        REF: ${{ github.ref }}
+        BACKEND: ${{ matrix.backend }}
+      run: |
+        set -uo pipefail
+        prefix="jit-trace-cache-${RUNNER_OS}-${RUNNER_ARCH}-${BACKEND}-"
+        gh cache list --ref "$REF" --limit 100 --sort created_at --order desc \
+          --json id,key --jq '.[] | [.id, .key] | @tsv' |
+          awk -v p="$prefix" 'index($2, p) == 1 { n++; if (n > 1) print $1 }' |
+          while read -r id; do
+            echo "deleting superseded $prefix entry $id"
+            gh cache delete "$id" || true
+          done
     - name: Run pyre/check.py
       # `--build=no` measures the artefacts the step above built and stamped.
       # Keep the `--backend` list identical to that step's.
