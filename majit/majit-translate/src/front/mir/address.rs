@@ -2670,10 +2670,16 @@ impl<'a> Lowering<'a> {
                 .all(|group| self.group_spill_outlives_call(group));
             // A `dont_look_inside` body is residual: walking it classifies
             // every unmodeled statement as a leak (`Unknown` → `escapes`).
-            // The stash rule for an opaque helper is `uninspectable` plus
-            // a cell that does not outlive the call, not that walk.
+            // When the spilled cell outlives the call (`scope_group`), treat
+            // a `dont_look_inside` helper as opaque (`uninspectable`) rather
+            // than walking its body. When `!scope_group`, still inspect an
+            // available MIR body so clean `dont_look_inside` callees (such
+            // as an empty body) are not rejected before reflow.
             let verdict = match self.llbc.fn_by_id(fun_id) {
-                Some(fd) if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) => {
+                Some(fd)
+                    if scope_group
+                        && fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) =>
+                {
                     SpillAddressVerdict {
                         returned: false,
                         leaked: false,

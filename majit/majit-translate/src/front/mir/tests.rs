@@ -47761,21 +47761,22 @@ fn iobase_peek_dict_does_not_getattr_template_option_some() {
 
 #[test]
 fn match_on_call_returned_option_usize_reads_instantiated_some_pos0() {
-    // `w_list_getitem_inner` does `ll_getitem_index(...)?` on
-    // `Option<usize>`. The caller now reads ControlFlow Continue/Break
-    // `__pos_0` (the rewrite used to inline Option<usize>::Some).
+    // `w_dict_lookup_or_null_int_strategy` does
+    // `w_dict_index_of_int_locked(obj, key)?` on `Option<usize>`. The caller
+    // now reads ControlFlow Continue/Break `__pos_0` (the rewrite used to
+    // inline Option<usize>::Some).
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-object.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "w_list_getitem_inner")
-        .expect("lower w_list_getitem_inner");
+    let graph = crate::test_support::lower_function(llbc, "w_dict_lookup_or_null_int_strategy")
+        .expect("lower w_dict_lookup_or_null_int_strategy");
     let (continues, breaks) = control_flow_pos0_owners(&graph);
     assert_eq!(
         continues.len(),
-        7,
-        "seven Option<usize> `?` Continue payloads; was Option<usize>::Some.__pos_0 while the rewrite inlined the diamond, got {continues:?}"
+        1,
+        "one Option<usize> `?` Continue payload; was Option<usize>::Some.__pos_0 while the rewrite inlined the diamond, got {continues:?}"
     );
     assert!(
         continues.iter().all(|o| o.contains("usize")),
