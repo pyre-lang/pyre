@@ -10134,34 +10134,7 @@ fn drive_generatorentry_trace(
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
-    let drove = meta.with_trace_ctx_and_token_resolver(
-        |ctx,
-         recursive_target,
-         recursive_decision,
-         recursive_exec,
-         recursive_exec_ref,
-         recursive_exec_float,
-         recursive_exec_void| {
-            let runtime = majit_metainterp::ClosureRuntimeWithResolver::new(
-                |_pc: usize| 0usize,
-                recursive_target,
-                recursive_decision,
-                recursive_exec,
-                recursive_exec_ref,
-                recursive_exec_float,
-                recursive_exec_void,
-            );
-            majit_metainterp::trace_jitcode_from_merge_point(
-                ctx,
-                &mut sym,
-                &jitcode,
-                header_pc,
-                &runtime,
-                &green_args,
-                &red_args,
-            )
-        },
-    );
+    let drove = meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
     if dbg {
         eprintln!("[jd2] trace_jitcode action={drove:?}");
     }
@@ -10274,7 +10247,7 @@ fn drive_generatorentry_trace(
             }
         }
     } else {
-        // `trace_jitcode_from_merge_point` walks a standalone stack.
+        // The merge-point walk stages its metainterpreter-owned stack
         // `publish_walk_abort_handoff` stages it on `aborted_framestack`
         // unless `symbolic_residual_abort` declined. Adopt before
         // `abort_trace_live` recycles it. #62's
@@ -11062,34 +11035,8 @@ fn drive_tuple_hash_trace(
     // driver until Compiled / Finish / abort. `NestedTraceGuard` Drop would
     // abort a live keep-tracing session if this function returned here.
     loop {
-        let drove = meta.with_trace_ctx_and_token_resolver(
-            |ctx,
-             recursive_target,
-             recursive_decision,
-             recursive_exec,
-             recursive_exec_ref,
-             recursive_exec_float,
-             recursive_exec_void| {
-                let runtime = majit_metainterp::ClosureRuntimeWithResolver::new(
-                    |_pc: usize| 0usize,
-                    recursive_target,
-                    recursive_decision,
-                    recursive_exec,
-                    recursive_exec_ref,
-                    recursive_exec_float,
-                    recursive_exec_void,
-                );
-                majit_metainterp::trace_jitcode_from_merge_point(
-                    ctx,
-                    &mut sym,
-                    &jitcode,
-                    header_pc,
-                    &runtime,
-                    &green_args,
-                    &red_args,
-                )
-            },
-        );
+        let drove =
+            meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
         if majit_metainterp::majit_log_enabled() {
             eprintln!("[tuple.hash] trace_jitcode action={drove:?}");
         }
@@ -11267,7 +11214,7 @@ fn drive_tuple_hash_trace(
             }
             return produced;
         } else {
-            // `trace_jitcode_from_merge_point` walks a standalone stack.
+            // The merge-point walk stages its metainterpreter-owned stack
             // `publish_walk_abort_handoff` stages it on `aborted_framestack`
             // unless `symbolic_residual_abort` declined. Adopt before
             // `abort_trace_live` recycles it.
@@ -12122,34 +12069,7 @@ fn drive_unpack_iterable_trace(
     // production resolver runtime (the same closures jd0's live dispatch uses)
     // so any CALL_ASSEMBLER / recursive-portal op resolves against real
     // compiled-loop / warmstate state.
-    let drove = meta.with_trace_ctx_and_token_resolver(
-        |ctx,
-         recursive_target,
-         recursive_decision,
-         recursive_exec,
-         recursive_exec_ref,
-         recursive_exec_float,
-         recursive_exec_void| {
-            let runtime = majit_metainterp::ClosureRuntimeWithResolver::new(
-                |_pc: usize| 0usize,
-                recursive_target,
-                recursive_decision,
-                recursive_exec,
-                recursive_exec_ref,
-                recursive_exec_float,
-                recursive_exec_void,
-            );
-            majit_metainterp::trace_jitcode_from_merge_point(
-                ctx,
-                &mut sym,
-                &jitcode,
-                header_pc,
-                &runtime,
-                &green_args,
-                &red_args,
-            )
-        },
-    );
+    let drove = meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
     if dbg {
         eprintln!("[jd1] trace_jitcode action={drove:?}");
     }
@@ -12347,8 +12267,8 @@ fn drain_cancel_is_empty_fallthrough(
 /// (`blackhole.py convert_and_run_from_pyjitpl`). Handing the portal back
 /// its merge point instead calls `next` again and drops the item.
 ///
-/// `trace_jitcode_from_merge_point` walks a standalone stack that
-/// `publish_walk_abort_handoff` stages on `aborted_framestack`; adopt it the
+/// The merge-point walk keeps its frames on the metainterpreter until
+/// `publish_walk_abort_handoff` stages them on `aborted_framestack`; adopt them the
 /// way jd2 does (`drive_generatorentry_trace`). `None` when the walk did not
 /// stop on a cancel, when the handoff declined (no residual committed, so the
 /// merge point replays soundly), or when the walk failed an instruction and
@@ -12786,34 +12706,7 @@ fn drive_list_extend_trace(
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
-    let drove = meta.with_trace_ctx_and_token_resolver(
-        |ctx,
-         recursive_target,
-         recursive_decision,
-         recursive_exec,
-         recursive_exec_ref,
-         recursive_exec_float,
-         recursive_exec_void| {
-            let runtime = majit_metainterp::ClosureRuntimeWithResolver::new(
-                |_pc: usize| 0usize,
-                recursive_target,
-                recursive_decision,
-                recursive_exec,
-                recursive_exec_ref,
-                recursive_exec_float,
-                recursive_exec_void,
-            );
-            majit_metainterp::trace_jitcode_from_merge_point(
-                ctx,
-                &mut sym,
-                &jitcode,
-                header_pc,
-                &runtime,
-                &green_args,
-                &red_args,
-            )
-        },
-    );
+    let drove = meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
 
     use majit_metainterp::{JitState, TraceAction};
     let traced_i = match &drove {
@@ -13100,34 +12993,7 @@ fn drive_filter_trace(
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
-    let drove = meta.with_trace_ctx_and_token_resolver(
-        |ctx,
-         recursive_target,
-         recursive_decision,
-         recursive_exec,
-         recursive_exec_ref,
-         recursive_exec_float,
-         recursive_exec_void| {
-            let runtime = majit_metainterp::ClosureRuntimeWithResolver::new(
-                |_pc: usize| 0usize,
-                recursive_target,
-                recursive_decision,
-                recursive_exec,
-                recursive_exec_ref,
-                recursive_exec_float,
-                recursive_exec_void,
-            );
-            majit_metainterp::trace_jitcode_from_merge_point(
-                ctx,
-                &mut sym,
-                &jitcode,
-                header_pc,
-                &runtime,
-                &green_args,
-                &red_args,
-            )
-        },
-    );
+    let drove = meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
 
     use majit_metainterp::{JitState, TraceAction};
     let mut produced: Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> =
@@ -13822,34 +13688,7 @@ fn drive_unpack_into_trace(
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
-    let drove = meta.with_trace_ctx_and_token_resolver(
-        |ctx,
-         recursive_target,
-         recursive_decision,
-         recursive_exec,
-         recursive_exec_ref,
-         recursive_exec_float,
-         recursive_exec_void| {
-            let runtime = majit_metainterp::ClosureRuntimeWithResolver::new(
-                |_pc: usize| 0usize,
-                recursive_target,
-                recursive_decision,
-                recursive_exec,
-                recursive_exec_ref,
-                recursive_exec_float,
-                recursive_exec_void,
-            );
-            majit_metainterp::trace_jitcode_from_merge_point(
-                ctx,
-                &mut sym,
-                &jitcode,
-                header_pc,
-                &runtime,
-                &green_args,
-                &red_args,
-            )
-        },
-    );
+    let drove = meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
     use majit_metainterp::{JitState, TraceAction};
     let jump_args = match &drove {
         Some(TraceAction::CloseLoop) => Some(jump_args_for_close_loop(

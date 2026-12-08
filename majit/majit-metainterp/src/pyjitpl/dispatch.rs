@@ -5777,10 +5777,18 @@ pub fn publish_walk_abort_handoff(
     action: &TraceAction,
     standalone: &mut StandaloneFrameStack,
 ) {
+    publish_walk_abort_handoff_from_frames(ctx, action, &mut standalone.frames);
+}
+
+fn publish_walk_abort_handoff_from_frames(
+    ctx: &mut TraceCtx,
+    action: &TraceAction,
+    frames: &mut MIFrameStack,
+) {
     if matches!(
         action,
         TraceAction::Abort | TraceAction::SwitchToBlackhole(_)
-    ) && !standalone.frames.is_empty()
+    ) && !frames.is_empty()
     {
         // `None` is itself a resume choice: the generated dispatch loop falls
         // through and re-runs the source arm. The trace-start reachable-set
@@ -5808,7 +5816,7 @@ pub fn publish_walk_abort_handoff(
         {
             return;
         }
-        if let Some(pc) = standalone.frames.frames[0]
+        if let Some(pc) = frames.frames[0]
             .int_regs
             .first()
             .copied()
@@ -5839,9 +5847,8 @@ pub fn publish_walk_abort_handoff(
         // `last_mp_green_pc` is `None` for a driver that declares no greens —
         // its merge point yields no concrete pc at all — so this correction
         // does not apply there and the i0 position stands, unchanged.
-        let stub_resume_pc = if standalone.frames.frames.len() > 1
-            && standalone
-                .frames
+        let stub_resume_pc = if frames.frames.len() > 1
+            && frames
                 .frames
                 .last()
                 .is_some_and(|f| f.jitcode.code.as_slice() == [crate::jitcode::insns::BC_ABORT])
@@ -5854,7 +5861,7 @@ pub fn publish_walk_abort_handoff(
             ctx.walk_final_pc = Some(pc);
         }
         if stub_resume_pc.is_none()
-            && let Some(root) = standalone.frames.frames.first()
+            && let Some(root) = frames.frames.first()
         {
             ctx.snapshot_portal_greens_from_frame(&root.int_regs, &root.ref_regs, &root.float_regs);
         }
@@ -5898,10 +5905,10 @@ pub fn publish_walk_abort_handoff(
         // set for the next abort.
         let abort_after_panic = std::mem::replace(&mut ctx.abort_after_panic, false);
         if !abort_after_panic && stub_resume_pc.is_none() {
-            if let Some(top) = standalone.frames.frames.last_mut() {
+            if let Some(top) = frames.frames.last_mut() {
                 top.pc = snap_pc_to_instruction_start(top);
             }
-            ctx.aborted_framestack = Some(std::mem::take(&mut standalone.frames));
+            ctx.aborted_framestack = Some(std::mem::take(frames));
         }
     }
 }
@@ -6075,24 +6082,56 @@ where
     S: JitCodeSym,
     R: JitCodeRuntime,
 {
+    let mut standalone = StandaloneFrameStack::new();
+    trace_jitcode_from_merge_point_in_framestack(
+        ctx,
+        &mut standalone.frames,
+        sym,
+        jitcode,
+        header_pc,
+        runtime,
+        green_args,
+        red_args,
+    )
+}
+
+/// `MetaInterp._interpret` keeps every inline frame on the metainterpreter.
+/// A residual can collect after invalidating the heap cache, so its caller's
+/// register boxes must remain reachable through that same owner.
+pub fn trace_jitcode_from_merge_point_in_framestack<S, R>(
+    ctx: &mut TraceCtx,
+    frames: &mut MIFrameStack,
+    sym: &mut S,
+    jitcode: &JitCode,
+    header_pc: usize,
+    runtime: &R,
+    green_args: &[(JitArgKind, i64)],
+    red_args: &[(JitArgKind, OpRef, i64)],
+) -> TraceAction
+where
+    S: JitCodeSym,
+    R: JitCodeRuntime,
+{
     if refuse_reachable_symbolic_residuals(jitcode) {
         return TraceAction::Abort;
     }
-    let mut standalone = StandaloneFrameStack::new();
+    while let Some(frame) = frames.pop() {
+        frames.recycle_frame(frame);
+    }
     let frame = setup_frame_from_merge_point(
         ctx,
-        &mut standalone.frames,
+        frames,
         Arc::new(jitcode.clone()),
         header_pc,
         green_args,
         red_args,
     );
-    standalone.frames.push(frame);
-    let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
+    frames.push(frame);
+    let mut machine = JitCodeMachine::<S, _>::with_framestack(frames, &[], &[]);
     machine.set_outer_program_pc(header_pc);
     let action = machine.run_to_end(ctx, sym, runtime);
     drop(machine);
-    publish_walk_abort_handoff(ctx, &action, &mut standalone);
+    publish_walk_abort_handoff_from_frames(ctx, &action, frames);
     action
 }
 
@@ -8622,6 +8661,87 @@ mod tests {
         assert_eq!(frame.int_regs[2], Some(red_i));
         assert_eq!(frame.ref_regs[1], Some(red_r));
         assert_eq!(frame.float_regs[0], Some(red_f));
+    }
+
+    #[test]
+    fn merge_point_trace_keeps_live_call_result_on_metainterp_framestack() {
+        const YOUNG: usize = 0x1000;
+        const OLD: usize = 0x2000;
+        struct MovingSym {
+            meta: *mut crate::MetaInterp<()>,
+            frame_box: OpRef,
+        }
+        impl JitCodeSym for MovingSym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                0
+            }
+            fn begin_portal_op(&mut self, _: usize) {
+                // `RefFrontendOp._resref` is reached through MIFrame.registers_r,
+                // even when no heap-cache entry retains the call result.
+                let meta = unsafe { &mut *self.meta };
+                meta.walk_active_trace_refs(|root| {
+                    if root.0 == YOUNG {
+                        root.0 = OLD;
+                    }
+                });
+                meta.settle_young_active_trace_concrete_refs(
+                    &mut |addr| (addr != YOUNG).then_some(addr),
+                    &|addr| addr == YOUNG,
+                );
+                assert_eq!(
+                    meta.compile_tracing
+                        .as_ref()
+                        .unwrap()
+                        .box_bits(self.frame_box),
+                    Some(OLD as i64)
+                );
+            }
+        }
+        let mut meta = crate::MetaInterp::<()>::new(0);
+        let mut staticdata = crate::MetaInterpStaticData::new();
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("frame", Type::Ref)]);
+        jd.index = Some(0);
+        staticdata.jitdrivers_sd.push(jd);
+        let mut ctx = TraceCtx::new(crate::recorder::Trace::new(), 0, Arc::new(staticdata));
+        let descr =
+            majit_ir::descr::make_call_descr(vec![], Type::Ref, majit_ir::EffectInfo::default());
+        let frame_box = ctx.recorder.record_op_with_descr_value(
+            OpCode::CallR,
+            &[OpRef::const_int(0x20)],
+            descr,
+            Some(Value::Ref(majit_ir::GcRef(YOUNG))),
+        );
+        meta.tracing = Some(Box::new(ctx));
+        let mut sym = MovingSym {
+            meta: &mut meta,
+            frame_box,
+        };
+        let mut builder = JitCodeBuilder::new();
+        builder.jit_merge_point(0, &[], &[], &[], &[], &[0], &[]);
+        builder.ref_return(0);
+        let jitcode = builder.finish();
+        let action = meta
+            .with_trace_ctx_and_framestack(|ctx, frames, _, _, _, _, _, _| {
+                trace_jitcode_from_merge_point_in_framestack(
+                    ctx,
+                    frames,
+                    &mut sym,
+                    &jitcode,
+                    0,
+                    &ClosureRuntime::new(|pc| pc),
+                    &[],
+                    &[(JitArgKind::Ref, frame_box, YOUNG as i64)],
+                )
+            })
+            .unwrap();
+        assert!(matches!(action, TraceAction::Finish { .. }));
+        assert_eq!(
+            meta.trace_ctx().unwrap().box_bits(frame_box),
+            Some(OLD as i64)
+        );
     }
 
     /// Test `JitCodeRuntime` that opts a synthetic portal into the

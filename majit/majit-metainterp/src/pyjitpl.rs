@@ -8039,6 +8039,34 @@ impl<M: Clone> MetaInterp<M> {
         )
     }
 
+    /// `MetaInterp._interpret` enters a warm loop with its live frame stack
+    /// on the metainterpreter, including inline callees reached by that loop.
+    pub fn trace_from_merge_point<S: JitCodeSym>(
+        &mut self,
+        sym: &mut S,
+        jitcode: &crate::jitcode::JitCode,
+        header_pc: usize,
+        green_args: &[(crate::jitcode::JitArgKind, i64)],
+        red_args: &[(crate::jitcode::JitArgKind, OpRef, i64)],
+    ) -> Option<crate::TraceAction> {
+        self.with_trace_ctx_and_framestack(
+            |ctx, frames, target, decision, exec_i, exec_r, exec_f, exec_v| {
+                let runtime = ClosureRuntimeWithResolver::new(
+                    |_pc| 0,
+                    target,
+                    decision,
+                    exec_i,
+                    exec_r,
+                    exec_f,
+                    exec_v,
+                );
+                dispatch::trace_jitcode_from_merge_point_in_framestack(
+                    ctx, frames, sym, jitcode, header_pc, &runtime, green_args, red_args,
+                )
+            },
+        )
+    }
+
     /// Split the borrows of `MetaInterp`'s history, frame stack and warmstate.
     /// `pyjitpl.py MetaInterp._interpret` keeps all three on the metainterp;
     /// passing the disjoint fields preserves that owner while allowing the
