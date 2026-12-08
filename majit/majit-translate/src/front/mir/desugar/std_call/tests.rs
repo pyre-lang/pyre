@@ -312,6 +312,158 @@ fn user_vec_deref_is_not_container_identity() {
     });
 }
 
+/// `PathBuf::deref` → `&Path` through [`Lowering::bind_str_view_of_receiver`].
+/// The dest is os-path-family, not string-family, so the call must not
+/// residualize as a `PathBuf` … `deref` FunctionPath.
+fn pathbuf_deref_llbc() -> Llbc {
+    use crate::front::mir::tests::{
+        window_empty_generics, window_meta, window_place, window_span,
+        window_unwind_and_return_blocks,
+    };
+    let span = window_span();
+    let gens = window_empty_generics();
+    let pathbuf_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": gens.clone()}
+    });
+    let path_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": gens.clone()}
+    });
+    let pathbuf_ref = serde_json::json!({"Ref": [null, pathbuf_adt.clone(), "Shared"]});
+    let path_ref = serde_json::json!({"Ref": [null, path_adt.clone(), "Shared"]});
+    let opaque = |id: u64, path: &[&str]| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": window_meta(path, false),
+            "kind": "Opaque"
+        })
+    };
+    let mut deref_name = ["std", "path", "PathBuf"]
+        .iter()
+        .map(|s| serde_json::json!({"Ident": [s, 0]}))
+        .collect::<Vec<_>>();
+    deref_name.push(serde_json::json!({"Impl": {
+        "Ty": {"skip_binder": {"Value": [0, pathbuf_adt.clone()]}},
+        "Trait": 0
+    }}));
+    deref_name.push(serde_json::json!({"Ident": ["deref", 0]}));
+    let deref_fd = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": deref_name,
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [pathbuf_ref.clone()],
+            "output": path_ref.clone()
+        },
+        "body": "Opaque"
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let arg = window_place(serde_json::json!({"Local": 1}), &pathbuf_adt);
+    let dest = window_place(serde_json::json!({"Local": 0}), &path_ref);
+    let viewer = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "view_pathbuf_deref"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [pathbuf_adt.clone()],
+            "output": path_ref.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span.clone(),
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span.clone(), "ty": path_ref.clone()},
+                {"index": 1, "name": "buf", "span": span.clone(), "ty": pathbuf_adt.clone()}
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span.clone(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 1},
+                                "generics": gens.clone()
+                            }},
+                            "args": [{"Read": arg}],
+                            "safety": "Inherit"
+                        },
+                        "dest": dest,
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                opaque(0, &["std", "path", "PathBuf"]),
+                opaque(1, &["std", "path", "Path"])
+            ],
+            "fun_decls": [viewer, deref_fd],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": window_meta(&["core", "ops", "deref", "Deref"], false),
+                "methods": [{"skip_binder": {"name": "deref"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {"id": 0, "generics": {"types": [pathbuf_adt]}},
+                "generics": {"types": [], "const_generics": [], "trait_refs": []},
+                "methods": [{
+                    "kind": {"TraitMethod": [0, 0]},
+                    "skip_binder": {"id": 1}
+                }]
+            }]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("PathBuf deref fixture Llbc parses")
+}
+
+#[test]
+fn pathbuf_deref_does_not_residualize_function_path() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = pathbuf_deref_llbc();
+    let graph = crate::front::mir::lower_function(&llbc, "view_pathbuf_deref")
+        .expect("PathBuf::deref viewer lowers");
+    let residual: Vec<Vec<String>> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => {
+                let has_pathbuf = segments.iter().any(|seg| seg.contains("PathBuf"));
+                let leaf_deref = segments.last().is_some_and(|leaf| leaf == "deref");
+                (has_pathbuf && leaf_deref).then(|| segments.clone())
+            }
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } if name == "deref" => Some(vec![name.clone()]),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residual.is_empty(),
+        "PathBuf::deref must not residualize; graph={graph:?} residual={residual:?}"
+    );
+}
+
 fn bits_fixture() -> (Llbc, TyRef, TyRef) {
     use crate::front::mir::tests::{window_empty_generics, window_meta, window_span};
     let span = window_span();

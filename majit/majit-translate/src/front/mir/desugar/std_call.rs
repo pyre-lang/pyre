@@ -4752,6 +4752,39 @@ impl<'a> Lowering<'a> {
         tyref_strips_to_str(dest_ty, self.llbc)
     }
 
+    /// `PathBuf::as_path` → `&Path` and `OsString::as_os_str` → `&OsStr`.
+    /// Dest and receiver are [`tyref_is_os_path_family`]; the view is
+    /// [`Self::bind_str_view_of_receiver`]. Kept off
+    /// [`tyref_is_string_family`] so `AsRef<Path>` stays ordinary.
+    pub(in crate::front::mir) fn is_os_path_view_identity(
+        &self,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+    ) -> bool {
+        let leaf_owned: Option<String> = match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => self.llbc.fn_by_id(*id).and_then(|fd| {
+                fd.item_meta
+                    .name_path_str()
+                    .rsplit("::")
+                    .next()
+                    .map(str::to_string)
+            }),
+            CallKind::Trait(payload) => {
+                trait_payload_path_and_method(payload, self.llbc).map(|(_, method)| method)
+            }
+            _ => None,
+        };
+        let Some(leaf) = leaf_owned else {
+            return false;
+        };
+        if !matches!(leaf.as_str(), "as_path" | "as_os_str") {
+            return false;
+        }
+        first_arg_ty.is_some_and(|ty| tyref_is_os_path_family(ty, self.llbc))
+            && tyref_is_os_path_family(dest_ty, self.llbc)
+    }
+
     /// `utf8_payload_wtf8(*const UnicodeValueStorage) -> &Wtf8` — the STR
     /// header is already the string value (`Utf8Str` maps to `ValueType::Str`).
     pub(in crate::front::mir) fn is_utf8_payload_wtf8_identity(&self, reg: &RegularCall) -> bool {

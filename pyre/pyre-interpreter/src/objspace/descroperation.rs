@@ -3703,7 +3703,9 @@ unsafe fn complex_truediv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
 unsafe fn complex_powi(mut base_real: f64, mut base_imag: f64, exponent: i64) -> PyResult {
     let mut result_real = 1.0;
     let mut result_imag = 0.0;
-    let mut n = exponent.unsigned_abs();
+    // `complexobject.py` `pow_small_int`: `pow_positive_int(..., -n)` for a
+    // negative exponent; the caller bounds it to [-100, 100].
+    let mut n = if exponent < 0 { -exponent } else { exponent };
     while n != 0 {
         if n & 1 != 0 {
             // CPython 3.14 c_powu calls _Py_c_prod for every multiply, so
@@ -3749,7 +3751,8 @@ unsafe fn complex_pow(a: PyObjectRef, b: PyObjectRef) -> PyResult {
             ));
         }
         (0.0, 0.0)
-    } else if bi == 0.0 && (-100.0..=100.0).contains(&br) && br == br.trunc() {
+    } else if bi == 0.0 && (-100.0..=100.0).contains(&br) && br == br as i64 as f64 {
+        // `complexobject.py` `descr_pow`: `r == int(r)` after the range check.
         return complex_powi(ar, ai, br as i64);
     } else {
         let vabs = ar.hypot(ai);

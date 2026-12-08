@@ -56,6 +56,7 @@ pub mod rtermios;
 pub mod rthread;
 #[cfg(unix)]
 pub mod rtime;
+pub mod rtimer;
 #[cfg(unix)]
 pub mod rurandom;
 pub mod rvmprof;

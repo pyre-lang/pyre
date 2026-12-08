@@ -7477,17 +7477,31 @@ fn dict_update_pair_entries(
     let pair_slot = pyre_object::gc_roots::shadow_stack_len();
     let pair = pyre_object::gc_roots::pin_root(pair);
     unsafe {
+        // `dictmultiobject.py` `init_or_update` reads the pair by index;
+        // `Range::filter_map` has no annotator lowering.
         if is_exact_list(pair) {
             let len = w_list_len(pair);
-            return Ok((0..len)
-                .filter_map(|i| w_list_getitem(pair, i as i64))
-                .collect());
+            let mut entries = Vec::new();
+            let mut i = 0;
+            while i < len {
+                if let Some(item) = w_list_getitem(pair, i as i64) {
+                    entries.push(item);
+                }
+                i += 1;
+            }
+            return Ok(entries);
         }
         if is_exact_tuple(pair) {
             let len = w_tuple_len(pair);
-            return Ok((0..len)
-                .filter_map(|i| w_tuple_getitem(pair, i as i64))
-                .collect());
+            let mut entries = Vec::new();
+            let mut i = 0;
+            while i < len {
+                if let Some(item) = w_tuple_getitem(pair, i as i64) {
+                    entries.push(item);
+                }
+                i += 1;
+            }
+            return Ok(entries);
         }
     }
     let iter = match crate::baseobjspace::iter(pair) {

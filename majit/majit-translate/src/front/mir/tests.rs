@@ -81774,17 +81774,18 @@ fn option_take_path_is_inlined_mem_exchange() {
     ));
 }
 
-/// `W_Profiler::enter_return` does `self.current_context.take()` on a niche
-/// `Option<Box<ProfilerContext>>` field. Inlining is `old = f; f = None`:
-/// a field read of `current_context`, a None store from `emit_option_none`,
-/// and no `CallTarget::Method` named `take`.
+/// `ExecutionContext::take_pending_loop_exit` does
+/// `self.pending_loop_exit.take()` on a niche `Option<PendingLoopExit>`
+/// field. Inlining is `old = f; f = None`: a field read of
+/// `pending_loop_exit`, a None store from `emit_option_none`, and no
+/// `CallTarget::Method` named `take`.
 #[test]
 fn option_take_on_field_lowers_to_read_and_none_store() {
     use crate::model::{CallTarget, LinkArg, OpKind};
 
-    let path = crate::runtime_names::artifacts::MODULE_ULLBC;
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
-    let name = "pyre_module::module::_lsprof::<Impl>::enter_return";
+    let name = "pyre_interpreter::executioncontext::<Impl>::take_pending_loop_exit";
     let graph = crate::test_support::lower_function(llbc, name)
         .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
     let ops = graph_ops(&graph);
@@ -81801,19 +81802,19 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
     });
     assert!(
         !has_take,
-        "enter_return residualized Option::take: {}",
+        "take_pending_loop_exit residualized Option::take: {}",
         graph.dump()
     );
     let reads_field = ops.iter().any(|op| {
         matches!(
             &op.kind,
-            OpKind::FieldRead { field, .. } if field.name == "current_context"
+            OpKind::FieldRead { field, .. } if field.name == "pending_loop_exit"
         )
     });
     let writes: Vec<_> = ops
         .iter()
         .filter_map(|op| match &op.kind {
-            OpKind::FieldWrite { field, value, .. } if field.name == "current_context" => {
+            OpKind::FieldWrite { field, value, .. } if field.name == "pending_loop_exit" => {
                 Some(value)
             }
             _ => None,
@@ -81821,12 +81822,12 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
         .collect();
     assert!(
         reads_field,
-        "enter_return must read current_context (the old Option): {}",
+        "take_pending_loop_exit must read pending_loop_exit (the old Option): {}",
         graph.dump()
     );
     assert!(
         !writes.is_empty(),
-        "enter_return must store None into current_context: {}",
+        "take_pending_loop_exit must store None into pending_loop_exit: {}",
         graph.dump()
     );
     let defining_kind = |stored: &LinkArg| -> Option<&OpKind> {
@@ -81854,18 +81855,18 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
     for value in &writes {
         match value {
             LinkArg::Const(constant) => panic!(
-                "current_context take stored a constant {constant:?}, not emit_option_none: {}",
+                "pending_loop_exit take stored a constant {constant:?}, not emit_option_none: {}",
                 graph.dump()
             ),
             LinkArg::Value(_) => {
                 let Some(kind) = defining_kind(value) else {
-                    // `self.current_context = previous.take()` writes a
+                    // `self.pending_loop_exit = previous.take()` writes a
                     // block-input old value, not the None construction.
                     continue;
                 };
                 assert!(
                     !is_integer_zero(kind),
-                    "current_context take stored integer 0 ({kind:?}): {}",
+                    "pending_loop_exit take stored integer 0 ({kind:?}): {}",
                     graph.dump()
                 );
                 if is_emit_option_none(kind) {
@@ -81876,7 +81877,7 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
     }
     assert!(
         saw_none_store,
-        "current_context take must store emit_option_none's None (null_raw for this niche), not a scalar zero: {}",
+        "pending_loop_exit take must store emit_option_none's None (null_raw for this niche), not a scalar zero: {}",
         graph.dump()
     );
 }

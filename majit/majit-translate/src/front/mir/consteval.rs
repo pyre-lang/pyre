@@ -3109,13 +3109,18 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                         // field. A fieldless variant is its discriminant:
                         // `bitflagset`'s `from_element` shifts by that value
                         // (`CoFastFlag::Cell` is 6, so the mask is `1 << 6`).
+                        // `bitflags!` `from_bits_retain` also Aggregates a
+                        // public wrapper that is a one-field Rust struct
+                        // (`repr.transparent` false on that wrapper).
                         Rvalue::Aggregate(kind, operands) => {
                             if operands.is_empty()
                                 && let Some(disc) = unit_enum_discriminant(llbc, kind)
                             {
                                 ConstLit::EnumDisc(disc)
                             } else {
-                                let index = const_transparent_aggregate_field(llbc, kind)?;
+                                let index = const_transparent_aggregate_field(llbc, kind).or_else(
+                                    || const_single_field_adt_aggregate_index(llbc, kind),
+                                )?;
                                 eval_operand(&locals, operands.get(index)?)?
                             }
                         }
@@ -3247,6 +3252,29 @@ pub(in crate::front::mir) fn const_transparent_aggregate_field(
     llbc: &Llbc,
     kind: &serde_json::Value,
 ) -> Option<usize> {
+    const_adt_aggregate_decl(llbc, kind)
+        .and_then(|decl| transparent_nonzst_field(decl, llbc).map(|(index, _)| index))
+}
+
+/// Operand index of a single-field ADT aggregate, including a `bitflags!`
+/// public wrapper whose layout records `transparent: false`.
+///
+/// `from_bits_retain` builds `Self` as `Aggregate` of the bits word, then
+/// of an inner `InternalBitFlags` carrier. [`const_transparent_aggregate_field`]
+/// only accepts `repr(transparent)` / the transparent-scalar registry;
+/// the public wrapper is a one-field Rust struct of that carrier.
+pub(in crate::front::mir) fn const_single_field_adt_aggregate_index(
+    llbc: &Llbc,
+    kind: &serde_json::Value,
+) -> Option<usize> {
+    let decl = const_adt_aggregate_decl(llbc, kind)?;
+    if type_decl_is_closure_env(decl) {
+        return None;
+    }
+    unique_nonzst_field(decl, llbc).map(|(index, _)| index)
+}
+
+fn const_adt_aggregate_decl<'a>(llbc: &'a Llbc, kind: &serde_json::Value) -> Option<&'a TypeDecl> {
     let adt = kind.as_object()?.get("Adt")?.as_array()?;
     let head = adt.first()?;
     let type_id = match head.as_u64() {
@@ -3256,8 +3284,7 @@ pub(in crate::front::mir) fn const_transparent_aggregate_field(
     if adt.get(1).is_some_and(|variant| !variant.is_null()) {
         return None;
     }
-    let decl = llbc.type_by_id(type_id)?;
-    transparent_nonzst_field(decl, llbc).map(|(index, _)| index)
+    llbc.type_by_id(type_id)
 }
 
 /// Fold a const-init `Call` terminator only when it is nullary

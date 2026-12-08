@@ -1958,18 +1958,34 @@ impl<'a> Lowering<'a> {
                 // (a `Ref` of the dest local, or a later `&_cow` binding).
                 // `arg_locals` is `None` for a projection; follow the mark
                 // the same way `Rvalue::Len` does.
+                //
+                // `PathBuf::deref` → `&Path` and `OsString::deref` → `&OsStr`
+                // intern as `rpath.py` `s_Str0` the same way a rust-heap
+                // `String` views as `str`. They stay out of
+                // [`tyref_is_string_family`]; dest and receiver are
+                // [`tyref_is_os_path_family`] and the view is
+                // [`Self::bind_str_view_of_receiver`].
                 if args.len() == 1
                     && is_deref_call_for(&reg, first_arg_ty.as_ref(), self.llbc)
-                    && tyref_is_string_family(&call.dest.ty, self.llbc)
+                    && (tyref_is_string_family(&call.dest.ty, self.llbc)
+                        || tyref_is_os_path_family(&call.dest.ty, self.llbc))
                 {
-                    let from_string = first_arg_ty
-                        .as_ref()
-                        .is_some_and(|t| tyref_is_string_family(t, self.llbc));
-                    let from_lossy_cow = first_arg_ty
-                        .as_ref()
-                        .is_some_and(|t| tyref_is_cow_str(t, self.llbc))
+                    let dest_string = tyref_is_string_family(&call.dest.ty, self.llbc);
+                    let dest_os_path = tyref_is_os_path_family(&call.dest.ty, self.llbc);
+                    let from_string = dest_string
+                        && first_arg_ty
+                            .as_ref()
+                            .is_some_and(|t| tyref_is_string_family(t, self.llbc));
+                    let from_os_path = dest_os_path
+                        && first_arg_ty
+                            .as_ref()
+                            .is_some_and(|t| tyref_is_os_path_family(t, self.llbc));
+                    let from_lossy_cow = dest_string
+                        && first_arg_ty
+                            .as_ref()
+                            .is_some_and(|t| tyref_is_cow_str(t, self.llbc))
                         && first_arg_is_string_byte_view;
-                    if from_string || from_lossy_cow {
+                    if from_string || from_lossy_cow || from_os_path {
                         // A builder-mode accumulator's Shared borrow feeding this
                         // deref is `ll_build`
                         // (`AbstractStringBuilderRepr.rtype_method_build`): the
@@ -2214,6 +2230,23 @@ impl<'a> Lowering<'a> {
                     self.bind_str_view_of_receiver(
                         dest_local,
                         arg,
+                        &arg_locals,
+                        &call.dest.ty,
+                        bb_id,
+                    );
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // `PathBuf::as_path` / `OsString::as_os_str` — a path/os-str
+                // view of the same interned word (`rpath.py` `s_Str0`).
+                if args.len() == 1
+                    && self.is_os_path_view_identity(&reg, first_arg_ty.as_ref(), &call.dest.ty)
+                {
+                    self.bind_str_view_of_receiver(
+                        dest_local,
+                        args[0].clone(),
                         &arg_locals,
                         &call.dest.ty,
                         bb_id,

@@ -6067,6 +6067,301 @@ fn named_const_cfg_if_str_folds_true_branch() {
     assert_eq!(nullary_calls_ending(&graph, "FS"), 0);
 }
 
+fn bitflags_adt(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": id,
+            "builtin": null,
+            "generics": empty_generics()
+        }
+    })
+}
+
+fn bitflags_tuple_field(ty: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": "_0",
+        "is_positional": true,
+        "ty": ty,
+        "attr_info": null
+    })
+}
+
+fn bitflags_layout(transparent: bool) -> serde_json::Value {
+    serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "repr": {
+                "repr_algo": "Rust",
+                "align_modif": null,
+                "transparent": transparent
+            },
+            "variant_layouts": [{"field_offsets": [{"chosen": 0}]}]
+        }
+    }])
+}
+
+fn bitflags_struct(
+    def_id: u64,
+    path: &[&str],
+    field_ty: serde_json::Value,
+    transparent: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", false),
+        "kind": {"Struct": [bitflags_tuple_field(field_ty)]},
+        "layout": bitflags_layout(transparent)
+    })
+}
+
+fn bitflags_from_bits_retain_fun(
+    def_id: u64,
+    path: &[&str],
+    bits_ty: &serde_json::Value,
+    self_ty: &serde_json::Value,
+    self_adt_id: u64,
+    inner_call: Option<(u64, serde_json::Value)>,
+) -> serde_json::Value {
+    let return_bb = if inner_call.is_some() { 1u64 } else { 0 };
+    let unwind_bb = if inner_call.is_some() { 2u64 } else { 1 };
+    let mut locals = vec![
+        serde_json::json!({"index": 0, "name": null, "span": span_json(), "ty": self_ty, "mutable": true}),
+        serde_json::json!({"index": 1, "name": "bits", "span": span_json(), "ty": bits_ty, "mutable": false}),
+    ];
+    let mut entry_stmts =
+        vec![serde_json::json!({"span": span_json(), "kind": {"StorageLive": 0}})];
+    let mut body = Vec::new();
+    if let Some((inner_id, inner_ty)) = inner_call {
+        locals.push(serde_json::json!({
+            "index": 2, "name": null, "span": span_json(), "ty": inner_ty, "mutable": true
+        }));
+        entry_stmts.push(serde_json::json!({"span": span_json(), "kind": {"StorageLive": 2}}));
+        body.push(serde_json::json!({
+            "statements": entry_stmts,
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {
+                        "kind": {"Fun": inner_id},
+                        "generics": empty_generics()
+                    }},
+                    "args": [{"Read": {"kind": {"Local": 1}, "ty": bits_ty}}],
+                    "safety": "Inherit"
+                },
+                "dest": {"kind": {"Local": 2}, "ty": inner_ty},
+                "target": return_bb,
+                "on_unwind": unwind_bb
+            }}}
+        }));
+        body.push(serde_json::json!({
+            "statements": [{
+                "span": span_json(),
+                "kind": {"Assign": [
+                    {"kind": {"Local": 0}, "ty": self_ty},
+                    {"Aggregate": [
+                        {"Adt": [self_adt_id, null, null]},
+                        [{"Move": {"kind": {"Local": 2}, "ty": inner_ty}}]
+                    ]}
+                ]}
+            }],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }));
+        body.push(serde_json::json!({
+            "statements": [],
+            "kind": "Cleanup",
+            "terminator": {"span": span_json(), "kind": "UnwindResume"}
+        }));
+    } else {
+        entry_stmts.push(serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [
+                {"kind": {"Local": 0}, "ty": self_ty},
+                {"Aggregate": [
+                    {"Adt": [self_adt_id, null, null]},
+                    [{"Read": {"kind": {"Local": 1}, "ty": bits_ty}}]
+                ]}
+            ]}
+        }));
+        body.push(serde_json::json!({
+            "statements": entry_stmts,
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }));
+    }
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [bits_ty],
+            "output": self_ty
+        },
+        "src": {"InherentImpl": {"self_ty": self_ty}},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": locals},
+            "body": body
+        }}
+    })
+}
+
+/// `bitflags!` associated const: init `Call`s `from_bits_retain(1)`,
+/// which Aggregates a `repr(transparent)` bits carrier and then a
+/// public wrapper whose layout records `transparent: false`.
+fn bitflags_from_bits_retain_llbc() -> Llbc {
+    let bits_ty = u32_ty();
+    let inner_ty = bitflags_adt(0);
+    let flags_ty = bitflags_adt(1);
+    let inner = bitflags_struct(
+        0,
+        &["fixture", "flags", "InternalBitFlags"],
+        bits_ty.clone(),
+        true,
+    );
+    let flags = bitflags_struct(1, &["fixture", "flags", "Flags"], inner_ty.clone(), false);
+    let inner_fbr = bitflags_from_bits_retain_fun(
+        1,
+        &["fixture", "flags", "InternalBitFlags", "from_bits_retain"],
+        &bits_ty,
+        &inner_ty,
+        0,
+        None,
+    );
+    let flags_fbr = bitflags_from_bits_retain_fun(
+        2,
+        &["fixture", "flags", "<Impl>", "from_bits_retain"],
+        &bits_ty,
+        &flags_ty,
+        1,
+        Some((1, inner_ty)),
+    );
+    let prefix_init = serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta_json(
+            &["fixture", "flags", "<Impl>", "PREFIX"],
+            "",
+            false
+        ),
+        "signature": {"is_unsafe": false, "inputs": [], "output": flags_ty},
+        "src": {"GlobalInitializer": {"id": 1}},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": flags_ty, "mutable": true}
+            ]},
+            "body": [{
+                "statements": [
+                    {"span": span_json(), "kind": {"StorageLive": 0}}
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": {"Call": {
+                    "call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": empty_generics()
+                        }},
+                        "args": [{"Const": unsigned_const("U32", "1")}],
+                        "safety": "Inherit"
+                    },
+                    "dest": {"kind": {"Local": 0}, "ty": flags_ty},
+                    "target": 1,
+                    "on_unwind": 2
+                }}}
+            }, {
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }, {
+                "statements": [],
+                "kind": "Cleanup",
+                "terminator": {"span": span_json(), "kind": "UnwindResume"}
+            }]
+        }}
+    });
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "read_prefix"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": flags_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": flags_ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": flags_ty},
+                        {"Use": [{"Read": {
+                            "kind": {"Global": {"generics": empty_generics(), "id": 1}},
+                            "ty": flags_ty
+                        }}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let named = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(
+            &["fixture", "flags", "<Impl>", "PREFIX"],
+            "const PREFIX: Self = Self::from_bits_retain(1);",
+            false
+        ),
+        "global_kind": "NamedConst",
+        "ty": flags_ty,
+        "value": {"Value": [0, [{"Call": [{"kind": {"Fun": 3}, "generics": empty_generics()}, []]}, flags_ty]]}
+    });
+    llbc_with_types_funs_globals(
+        "fixture",
+        vec![inner, flags],
+        vec![reader, inner_fbr, flags_fbr, prefix_init],
+        vec![serde_json::Value::Null, named],
+    )
+}
+
+#[test]
+fn const_eval_init_body_folds_bitflags_from_bits_retain_newtype() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = bitflags_from_bits_retain_llbc();
+    let init = llbc
+        .fn_by_id(3)
+        .and_then(|fd| fd.unstructured())
+        .expect("PREFIX init body");
+    let op = super::const_eval_init_body(&llbc, &init)
+        .expect("from_bits_retain newtype Aggregate folds");
+    assert!(
+        matches!(op, OpKind::ConstUInt(1)),
+        "PREFIX is bits 1, got {op:?}"
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
+    assert_eq!(
+        harvested.get("fixture::flags::<Impl>::PREFIX"),
+        Some(&OpKind::ConstUInt(1)),
+        "harvest must see the folded PREFIX: {harvested:?}"
+    );
+    let graph = super::lower_function(&llbc, "read_prefix").expect("PREFIX global read lowers");
+    assert!(
+        matches!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .find(|op| matches!(op.kind, OpKind::ConstUInt(1))),
+            Some(_)
+        ),
+        "the global-place lane must emit ConstUInt(1); graph={graph:?}"
+    );
+    assert_eq!(
+        nullary_calls_ending(&graph, "PREFIX"),
+        0,
+        "PREFIX must not residualize: {graph:?}"
+    );
+}
+
 #[test]
 fn decode_const_lit_str() {
     let llbc = empty_llbc();

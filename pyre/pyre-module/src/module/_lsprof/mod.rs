@@ -3,27 +3,26 @@
 //! `moduledef.py` publishes only `Profiler`; the stats entry objects are
 //! returned by `Profiler.getstats()` but are not bound in the module namespace.
 
+use pyre_object::gc_hook::GCREF;
+use pyre_object::identitydict::{IDENTITY_DICT_STRATEGY, IdentityKey};
 use pyre_object::*;
 use rustpython_wtf8::Wtf8Buf;
-
-use std::sync::OnceLock;
-use std::time::Instant;
 
 /// `interp_lsprof.py W_Profiler`. The entry trees and the context stack
 /// belong to the wrapper object. A user subclass (`cProfile.Profile`) is
 /// `typedef.py` `_getusercls` (`MapdictStorageMixin`).
-// CPython 3.14 Modules/_lsprof.c:_lsprof_exec uses
-// PyType_FromModuleAndSpec with IMMUTABLETYPE.
 #[pyre_interpreter::pyre_class("_lsprof.Profiler", cpython_heaptype, user_layout)]
 #[derive(Default)]
 pub struct W_Profiler {
     subcalls: bool,
     builtins: bool,
-    current_context: Option<Box<ProfilerContext>>,
+    current_context: PyObjectRef,
     w_callable: PyObjectRef,
     time_unit: f64,
-    entries: Vec<ProfilerEntry>,
-    builtin_entries: Vec<BuiltinEntry>,
+    data: GCREF,
+    /// `builtin_data` / `_get_or_make_builtin_entry`: stage-1 association
+    /// list; the `(w_func, w_type)` RDict key is a follow-up.
+    builtin_data: Vec<BuiltinEntry>,
     is_enabled: bool,
     total_timestamp: i64,
     total_real_time: f64,
@@ -32,8 +31,6 @@ pub struct W_Profiler {
 /// `interp_lsprof.py W_StatsEntry`.  Its typedef publishes no `__new__`, so
 /// no subclass of it can be instantiated and it carries no mapdict prefix; the
 /// two references below are ordinary inline `gc_ptr_offsets` edges.
-// CPython 3.14 Modules/_lsprof.c creates this with PyStructSequence_NewType;
-// the resulting struct-sequence type is a mutable heap type.
 #[pyre_interpreter::pyre_class("_lsprof.profiler_entry", cpython_mutable)]
 pub struct W_StatsEntry {
     frame: PyObjectRef,
@@ -46,7 +43,6 @@ pub struct W_StatsEntry {
 
 /// `interp_lsprof.py W_StatsSubEntry`, likewise not instantiable and
 /// therefore prefix-free.
-// Same PyStructSequence_NewType mutable heap owner as profiler_entry.
 #[pyre_interpreter::pyre_class("_lsprof.profiler_subentry", cpython_mutable)]
 pub struct W_StatsSubEntry {
     frame: PyObjectRef,
@@ -56,8 +52,9 @@ pub struct W_StatsSubEntry {
     it: f64,
 }
 
-#[derive(Clone)]
-struct ProfilerSubEntry {
+/// `interp_lsprof.py ProfilerSubEntry`.
+#[pyre_interpreter::pyre_class("_lsprof._ProfilerSubEntry")]
+pub struct ProfilerSubEntry {
     frame: PyObjectRef,
     ll_tt: i64,
     ll_it: i64,
@@ -66,47 +63,137 @@ struct ProfilerSubEntry {
     recursion_level: i64,
 }
 
-struct ProfilerEntry {
+/// `interp_lsprof.py ProfilerEntry(ProfilerSubEntry)`. Leading payload is
+/// field-for-field `ProfilerSubEntry`; `calls` is `self.calls = {}`.
+#[pyre_interpreter::pyre_class("_lsprof._ProfilerEntry")]
+pub struct ProfilerEntry {
     frame: PyObjectRef,
     ll_tt: i64,
     ll_it: i64,
     callcount: i64,
     recursivecallcount: i64,
     recursion_level: i64,
-    calls: Vec<ProfilerSubEntry>,
+    /// `{ProfilerEntry: ProfilerSubEntry}` — erased `IdentityDictStorage` box.
+    calls: GCREF,
+}
+
+/// `ProfilerEntry(ProfilerSubEntry)`: sibling structs, `_stop` twice.
+const _: () = {
+    assert!(
+        std::mem::offset_of!(ProfilerEntry, frame) == std::mem::offset_of!(ProfilerSubEntry, frame)
+    );
+    assert!(
+        std::mem::offset_of!(ProfilerEntry, ll_tt) == std::mem::offset_of!(ProfilerSubEntry, ll_tt)
+    );
+    assert!(
+        std::mem::offset_of!(ProfilerEntry, ll_it) == std::mem::offset_of!(ProfilerSubEntry, ll_it)
+    );
+    assert!(
+        std::mem::offset_of!(ProfilerEntry, callcount)
+            == std::mem::offset_of!(ProfilerSubEntry, callcount)
+    );
+    assert!(
+        std::mem::offset_of!(ProfilerEntry, recursivecallcount)
+            == std::mem::offset_of!(ProfilerSubEntry, recursivecallcount)
+    );
+    assert!(
+        std::mem::offset_of!(ProfilerEntry, recursion_level)
+            == std::mem::offset_of!(ProfilerSubEntry, recursion_level)
+    );
+};
+
+/// `interp_lsprof.py ProfilerContext`.
+#[pyre_interpreter::pyre_class("_lsprof._ProfilerContext")]
+pub struct ProfilerContext {
+    entry: PyObjectRef,
+    ll_subt: i64,
+    previous: PyObjectRef,
+    ll_t0: i64,
+}
+
+/// `interp_lsprof.py W_DelayedBuiltinStr`.
+#[pyre_interpreter::pyre_class("DelayedBuiltinStr")]
+#[majit_macros::jit_immutable_fields("w_func", "w_type")]
+pub struct W_DelayedBuiltinStr {
+    w_func: PyObjectRef,
+    w_type: PyObjectRef,
+    w_string: PyObjectRef,
 }
 
 struct BuiltinEntry {
     w_func: PyObjectRef,
     w_type: PyObjectRef,
-    entry_index: usize,
+    entry: PyObjectRef,
 }
 
-struct ProfilerContext {
-    entry_index: usize,
-    ll_subt: i64,
-    previous: Option<Box<ProfilerContext>>,
-    ll_t0: i64,
+#[inline]
+unsafe fn subentry<'a>(p: PyObjectRef) -> &'a mut ProfilerSubEntry {
+    unsafe { &mut *(p as *mut ProfilerSubEntry) }
 }
 
-fn profiler_clock() -> &'static Instant {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now)
+#[inline]
+unsafe fn entry<'a>(p: PyObjectRef) -> &'a mut ProfilerEntry {
+    unsafe { &mut *(p as *mut ProfilerEntry) }
+}
+
+#[inline]
+unsafe fn context<'a>(p: PyObjectRef) -> &'a mut ProfilerContext {
+    unsafe { &mut *(p as *mut ProfilerContext) }
+}
+
+#[inline]
+unsafe fn profiler<'a>(p: PyObjectRef) -> &'a mut W_Profiler {
+    unsafe { &mut *(p as *mut W_Profiler) }
+}
+
+#[inline]
+unsafe fn identity_dict<'a>(d: GCREF) -> &'a mut pyre_object::identitydict::IdentityDictStorage {
+    unsafe { &mut *(d as *mut pyre_object::identitydict::IdentityDictStorage) }
+}
+
+fn write_barrier_obj(obj: PyObjectRef) {
+    pyre_object::gc_hook::try_gc_write_barrier(obj as GCREF);
 }
 
 fn read_timestamp() -> i64 {
-    // Composed from the seconds/subsecond pair rather than `Duration::as_nanos`,
-    // whose `u128` result the codewriter cannot give a kind to.  The saturating
-    // seconds term keeps the nanosecond product inside `i64` for the ~292 years
-    // the type can name; past that the counter stops advancing rather than
-    // wrapping into a negative interval.
-    let elapsed = profiler_clock().elapsed();
-    let seconds = elapsed.as_secs().min(i64::MAX as u64 / 1_000_000_000) as i64;
-    seconds * 1_000_000_000 + i64::from(elapsed.subsec_nanos())
+    majit_rlib::rtimer::read_timestamp()
 }
 
+/// `time.time()` for `total_real_time`. Residual: unix `TIMEVAL` / `zeroed`.
+#[majit_macros::dont_look_inside]
 fn read_real_time() -> f64 {
-    profiler_clock().elapsed().as_secs_f64()
+    #[cfg(unix)]
+    {
+        majit_rlib::rtime::time()
+    }
+    #[cfg(not(unix))]
+    {
+        majit_rlib::rtimer::read_real_time()
+    }
+}
+
+/// `isinstance(w_self, W_Profiler)` for `lsprof_call`.
+#[majit_macros::dont_look_inside]
+fn is_profiler(obj: PyObjectRef) -> bool {
+    W_Profiler::from_obj(obj).is_some()
+}
+
+/// `event == 'call'` (and the other `lsprof_call` arms). Residual so the
+/// `&str` compare does not flow into `w_str_new_managed`.
+#[majit_macros::dont_look_inside]
+fn event_is(event: &str, kind: &str) -> bool {
+    event == kind
+}
+
+#[majit_macros::dont_look_inside]
+fn profiler_builtins(w_self: PyObjectRef) -> bool {
+    unsafe { profiler(w_self).builtins }
+}
+
+/// `W_Profiler` method receiver as the `PyObject` `setllprofile` stores.
+#[majit_macros::dont_look_inside]
+fn profiler_as_object(p: *mut W_Profiler) -> PyObjectRef {
+    p as PyObjectRef
 }
 
 fn timer_factor_for_external_timer(time_unit: f64) -> f64 {
@@ -118,15 +205,19 @@ fn timer_factor_for_external_timer(time_unit: f64) -> f64 {
 }
 
 impl ProfilerSubEntry {
-    fn new(frame: PyObjectRef) -> Self {
-        Self {
-            frame,
-            ll_tt: 0,
-            ll_it: 0,
-            callcount: 0,
-            recursivecallcount: 0,
-            recursion_level: 0,
-        }
+    fn new(frame: PyObjectRef) -> PyObjectRef {
+        let mut frame = frame;
+        pyre_object::with_roots!(frame => {
+            ProfilerSubEntry::allocate(ProfilerSubEntry {
+                ob: PyObject::default(),
+                frame,
+                ll_tt: 0,
+                ll_it: 0,
+                callcount: 0,
+                recursivecallcount: 0,
+                recursion_level: 0,
+            })
+        })
     }
 
     fn stats(&self, factor: f64) -> PyObjectRef {
@@ -143,10 +234,9 @@ impl ProfilerSubEntry {
         })
     }
 
-    fn stop(&mut self, tt: i64, it: i64) {
-        if self.recursion_level > 0 {
-            self.recursion_level -= 1;
-        }
+    /// `ProfilerSubEntry._stop`.
+    fn _stop(&mut self, tt: i64, it: i64) {
+        self.recursion_level -= 1;
         if self.recursion_level == 0 {
             self.ll_tt += tt;
         } else {
@@ -158,37 +248,53 @@ impl ProfilerSubEntry {
 }
 
 impl ProfilerEntry {
-    fn new(frame: PyObjectRef) -> Self {
-        Self {
-            frame,
-            ll_tt: 0,
-            ll_it: 0,
-            callcount: 0,
-            recursivecallcount: 0,
-            recursion_level: 0,
-            calls: Vec::new(),
-        }
+    fn new(frame: PyObjectRef) -> PyObjectRef {
+        let mut frame = frame;
+        pyre_object::with_roots!(frame => {
+            let w_entry = ProfilerEntry::allocate(ProfilerEntry {
+                ob: PyObject::default(),
+                frame,
+                ll_tt: 0,
+                ll_it: 0,
+                callcount: 0,
+                recursivecallcount: 0,
+                recursion_level: 0,
+                calls: std::ptr::null_mut(),
+            });
+            let mut w_entry = w_entry;
+            pyre_object::with_roots!(w_entry => {
+                let calls = IDENTITY_DICT_STRATEGY.get_empty_storage();
+                write_barrier_obj(w_entry);
+                unsafe {
+                    entry(w_entry).calls = calls;
+                }
+                w_entry
+            })
+        })
     }
 
     fn stats(&self, factor: f64) -> PyObjectRef {
         let _roots = pyre_object::gc_roots::push_roots();
         let frame_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(self.frame);
-        let w_sublist = if self.calls.is_empty() {
+        let w_sublist = if self.calls.is_null() || unsafe { identity_dict(self.calls).is_empty() } {
             w_none()
         } else {
-            let root_base = pyre_object::gc_roots::shadow_stack_len();
-            for subentry in &self.calls {
-                let _ = pyre_object::gc_roots::pin_root(subentry.stats(factor));
+            let copy_base = pyre_object::gc_roots::shadow_stack_len();
+            for &w_sub in unsafe { identity_dict(self.calls).values() } {
+                let _ = pyre_object::gc_roots::pin_root(w_sub);
             }
-            let items = (root_base..pyre_object::gc_roots::shadow_stack_len())
+            let copy_end = pyre_object::gc_roots::shadow_stack_len();
+            let result_base = copy_end;
+            for i in copy_base..copy_end {
+                let w_sub = pyre_object::gc_roots::shadow_stack_get(i);
+                let _ = pyre_object::gc_roots::pin_root(unsafe { subentry(w_sub) }.stats(factor));
+            }
+            let items = (result_base..pyre_object::gc_roots::shadow_stack_len())
                 .map(pyre_object::gc_roots::shadow_stack_get)
                 .collect();
             pyre_object::w_list_new(items)
         };
-        // Take the sublist's own slot rather than assuming it follows the frame:
-        // each subentry pinned above sits between them, so `frame_slot + 1` is
-        // the first subentry whenever there is one.
         let sublist_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_sublist);
         W_StatsEntry::allocate_stable(W_StatsEntry {
@@ -202,29 +308,9 @@ impl ProfilerEntry {
         })
     }
 
-    fn get_or_make_subentry(
-        &mut self,
-        frame: PyObjectRef,
-        make: bool,
-    ) -> Option<&mut ProfilerSubEntry> {
-        if let Some(index) = self
-            .calls
-            .iter()
-            .position(|subentry| subentry.frame == frame)
-        {
-            return self.calls.get_mut(index);
-        }
-        if make {
-            self.calls.push(ProfilerSubEntry::new(frame));
-            return self.calls.last_mut();
-        }
-        None
-    }
-
-    fn stop(&mut self, tt: i64, it: i64) {
-        if self.recursion_level > 0 {
-            self.recursion_level -= 1;
-        }
+    /// `ProfilerEntry(ProfilerSubEntry)`: `_stop` is inherited upstream.
+    fn _stop(&mut self, tt: i64, it: i64) {
+        self.recursion_level -= 1;
         if self.recursion_level == 0 {
             self.ll_tt += tt;
         } else {
@@ -235,8 +321,145 @@ impl ProfilerEntry {
     }
 }
 
+impl W_DelayedBuiltinStr {
+    fn new(w_func: PyObjectRef, w_type: PyObjectRef) -> PyObjectRef {
+        let mut w_func = w_func;
+        let mut w_type = w_type;
+        pyre_object::with_roots!(w_func, w_type => {
+            W_DelayedBuiltinStr::allocate(W_DelayedBuiltinStr {
+                ob: PyObject::default(),
+                w_func,
+                w_type,
+                w_string: PY_NULL,
+            })
+        })
+    }
+
+    fn wrap_string(&mut self) -> PyObjectRef {
+        if self.w_string.is_null() {
+            let mut w_func = self.w_func;
+            let mut w_type = self.w_type;
+            let w_string = pyre_object::with_roots!(w_func, w_type => {
+                if w_type.is_null() {
+                    create_spec_for_function(w_func)
+                } else if w_func.is_null() {
+                    create_spec_for_object(w_type)
+                } else {
+                    create_spec_for_method(w_func, w_type)
+                }
+            });
+            let owner = self as *mut Self as PyObjectRef;
+            write_barrier_obj(owner);
+            self.w_string = w_string;
+        }
+        self.w_string
+    }
+}
+
+/// `ProfilerEntry._get_or_make_subentry`. `PY_NULL` is `raise KeyError`
+/// (miss with `make == false`).
+#[majit_macros::elidable]
+pub(crate) fn _get_or_make_subentry(
+    w_self: PyObjectRef,
+    w_entry: PyObjectRef,
+    make: bool,
+) -> PyObjectRef {
+    let mut w_self = w_self;
+    let mut w_entry = w_entry;
+    if let Some(w_sub) = pyre_object::with_roots!(w_self, w_entry => {
+        unsafe { identity_dict(entry(w_self).calls).get_value(&IdentityKey(w_entry)) }
+    }) {
+        return w_sub;
+    }
+    if make {
+        pyre_object::with_roots!(w_self, w_entry => {
+            let w_frame = unsafe { entry(w_entry).frame };
+            let w_sub = ProfilerSubEntry::new(w_frame);
+            let mut w_sub = w_sub;
+            pyre_object::with_roots!(w_self, w_entry, w_sub => {
+                unsafe {
+                    identity_dict(entry(w_self).calls)
+                        .insert(IdentityKey(w_entry), w_sub);
+                }
+                w_sub
+            })
+        })
+    } else {
+        PY_NULL
+    }
+}
+
+#[majit_macros::dont_look_inside]
+fn profiler_context_new(w_prof: PyObjectRef, w_entry: PyObjectRef) -> PyObjectRef {
+    let mut w_entry = w_entry;
+    let mut w_previous = unsafe { profiler(w_prof).current_context };
+    let mut w_prof = w_prof;
+    pyre_object::with_roots!(w_entry, w_previous, w_prof => {
+        let w_ctx = ProfilerContext::allocate(ProfilerContext {
+            ob: PyObject::default(),
+            entry: w_entry,
+            ll_subt: 0,
+            previous: w_previous,
+            ll_t0: 0,
+        });
+        let mut w_ctx = w_ctx;
+        pyre_object::with_roots!(w_entry, w_prof, w_ctx => {
+            unsafe {
+                entry(w_entry).recursion_level += 1;
+            }
+            let previous = unsafe { context(w_ctx).previous };
+            if unsafe { profiler(w_prof).subcalls } && !previous.is_null() {
+                let w_caller =
+                    majit_metainterp::jit::promote(unsafe { context(previous).entry });
+                let w_sub = _get_or_make_subentry(w_caller, w_entry, true);
+                unsafe {
+                    subentry(w_sub).recursion_level += 1;
+                }
+            }
+            unsafe {
+                context(w_ctx).ll_t0 = ll_timer(w_prof);
+            }
+            w_ctx
+        })
+    })
+}
+
+#[majit_macros::dont_look_inside]
+fn profiler_context_stop(w_ctx: PyObjectRef, w_prof: PyObjectRef, w_entry: PyObjectRef) {
+    let mut w_ctx = w_ctx;
+    let mut w_entry = w_entry;
+    let mut w_prof = w_prof;
+    pyre_object::with_roots!(w_ctx, w_entry, w_prof => {
+        let tt = ll_timer(w_prof) - unsafe { context(w_ctx).ll_t0 };
+        let it = tt - unsafe { context(w_ctx).ll_subt };
+        let previous = unsafe { context(w_ctx).previous };
+        if !previous.is_null() {
+            unsafe {
+                context(previous).ll_subt += tt;
+            }
+        }
+        unsafe {
+            entry(w_entry)._stop(tt, it);
+        }
+        if unsafe { profiler(w_prof).subcalls } && !previous.is_null() {
+            let w_caller =
+                majit_metainterp::jit::promote(unsafe { context(previous).entry });
+            let w_sub = _get_or_make_subentry(w_caller, w_entry, false);
+            if !w_sub.is_null() {
+                unsafe {
+                    subentry(w_sub)._stop(tt, it);
+                }
+            }
+        }
+    });
+}
+
 fn returns_code(w_frame: PyObjectRef) -> PyObjectRef {
-    w_frame
+    if let Some(delayed) = W_DelayedBuiltinStr::from_obj(w_frame) {
+        delayed.wrap_string()
+    } else {
+        w_frame
+    }
 }
 
 /// The `("<frame>", callcount, reccallcount, tt, it` opening both stats reprs
@@ -253,19 +476,25 @@ fn stats_repr_open(
     tt: &str,
     it: &str,
 ) -> Result<Wtf8Buf, pyre_interpreter::PyError> {
-    let frame_repr = unsafe { pyre_interpreter::display::py_repr_wtf8(w_frame)? };
-    Ok(pyre_interpreter::wtf8_format!(
-        "(\"",
-        frame_repr,
-        "\", ",
-        callcount.to_string(),
-        ", ",
-        reccallcount.to_string(),
-        ", ",
-        tt,
-        ", ",
-        it
-    ))
+    let mut w_frame = w_frame;
+    pyre_object::with_roots!(w_frame => {
+        let mut w_code = returns_code(w_frame);
+        pyre_object::with_roots!(w_code => {
+            let frame_repr = unsafe { pyre_interpreter::display::py_repr_wtf8(w_code)? };
+            Ok(pyre_interpreter::wtf8_format!(
+                "(\"",
+                frame_repr,
+                "\", ",
+                callcount.to_string(),
+                ", ",
+                reccallcount.to_string(),
+                ", ",
+                tt,
+                ", ",
+                it
+            ))
+        })
+    })
 }
 
 mod stats_entry_methods {
@@ -368,6 +597,17 @@ mod stats_subentry_methods {
     }
 }
 
+mod delayed_builtin_str_methods {
+    use super::*;
+
+    #[pyre_interpreter::pyre_methods]
+    impl W_DelayedBuiltinStr {
+        fn __str__(&mut self) -> PyObjectRef {
+            self.wrap_string()
+        }
+    }
+}
+
 fn module_name_wtf8(w_module: PyObjectRef) -> Option<Wtf8Buf> {
     if w_module.is_null()
         || unsafe { pyre_object::is_none(w_module) || !pyre_object::is_str(w_module) }
@@ -379,30 +619,36 @@ fn module_name_wtf8(w_module: PyObjectRef) -> Option<Wtf8Buf> {
 }
 
 #[pyre_macros::gc_roots]
+#[majit_macros::dont_look_inside]
 fn create_spec_for_method(w_function: PyObjectRef, w_type: PyObjectRef) -> PyObjectRef {
-    let name = if !w_function.is_null()
-        && unsafe { pyre_interpreter::function::is_function(w_function) }
-    {
-        unsafe { pyre_interpreter::function::function_get_name(w_function) }.to_string()
-    } else {
-        "?".to_string()
-    };
-    let class_name = if !w_function.is_null()
-        && unsafe { pyre_interpreter::function::is_function(w_function) }
-        && !w_type.is_null()
-        && unsafe { pyre_object::is_type(w_type) }
-    {
-        unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_type, &name) }
-            .map(|(w_realclass, _)| unsafe { pyre_object::w_type_get_name(w_realclass) })
-            .unwrap_or_else(|| unsafe { pyre_object::w_type_get_name(w_type) })
-    } else if !w_type.is_null() && unsafe { pyre_object::is_type(w_type) } {
-        unsafe { pyre_object::w_type_get_name(w_type) }
-    } else {
-        "object"
-    };
-    pyre_object::w_str_new_managed(&format!("<method '{name}' of '{class_name}' objects>"))
+    let mut w_function = w_function;
+    let mut w_type = w_type;
+    pyre_object::with_roots!(w_function, w_type => {
+        let name = if !w_function.is_null()
+            && unsafe { pyre_interpreter::function::is_function(w_function) }
+        {
+            unsafe { pyre_interpreter::function::function_get_name(w_function) }.to_string()
+        } else {
+            "?".to_string()
+        };
+        let class_name = if !w_function.is_null()
+            && unsafe { pyre_interpreter::function::is_function(w_function) }
+            && !w_type.is_null()
+            && unsafe { pyre_object::is_type(w_type) }
+        {
+            unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_type, &name) }
+                .map(|(w_realclass, _)| unsafe { pyre_object::w_type_get_name(w_realclass) })
+                .unwrap_or_else(|| unsafe { pyre_object::w_type_get_name(w_type) })
+        } else if !w_type.is_null() && unsafe { pyre_object::is_type(w_type) } {
+            unsafe { pyre_object::w_type_get_name(w_type) }
+        } else {
+            "object"
+        };
+        pyre_object::w_str_new_managed(&format!("<method '{name}' of '{class_name}' objects>"))
+    })
 }
 
+#[majit_macros::dont_look_inside]
 fn create_spec_for_function(w_func: PyObjectRef) -> PyObjectRef {
     let name = unsafe { pyre_interpreter::function::function_get_name(w_func) }.to_string();
     let w_module = unsafe { (*(w_func as *const pyre_interpreter::function::Function)).w_module };
@@ -420,6 +666,7 @@ fn create_spec_for_function(w_func: PyObjectRef) -> PyObjectRef {
     pyre_object::w_str_from_wtf8_managed(text)
 }
 
+#[majit_macros::dont_look_inside]
 fn create_spec_for_object(w_type: PyObjectRef) -> PyObjectRef {
     let class_name = if !w_type.is_null() && unsafe { pyre_object::is_type(w_type) } {
         unsafe { pyre_object::w_type_get_name(w_type) }
@@ -429,25 +676,25 @@ fn create_spec_for_object(w_type: PyObjectRef) -> PyObjectRef {
     pyre_object::w_str_new_managed(&format!("<'{class_name}' object>"))
 }
 
-fn prepare_spec(w_arg: PyObjectRef) -> (PyObjectRef, PyObjectRef, PyObjectRef) {
+#[majit_macros::always_inline]
+#[inline(always)]
+fn prepare_spec(w_arg: PyObjectRef) -> (PyObjectRef, PyObjectRef) {
     if !w_arg.is_null() && unsafe { pyre_object::function::is_method(w_arg) } {
         let w_func = unsafe { pyre_object::function::w_method_get_func(w_arg) };
         let w_self = unsafe { pyre_object::function::w_method_get_self(w_arg) };
         let w_type = pyre_interpreter::typedef::r#type(w_self)
             .map_or(pyre_object::PY_NULL, |ty| ty.as_ptr());
-        let w_frame = create_spec_for_method(w_func, w_type);
-        (w_func, w_type, w_frame)
+        (w_func, w_type)
     } else if !w_arg.is_null() && unsafe { pyre_interpreter::function::is_function(w_arg) } {
-        let w_frame = create_spec_for_function(w_arg);
-        (w_arg, pyre_object::PY_NULL, w_frame)
+        (w_arg, pyre_object::PY_NULL)
     } else {
         let w_type =
             pyre_interpreter::typedef::r#type(w_arg).map_or(pyre_object::PY_NULL, |ty| ty.as_ptr());
-        let w_frame = create_spec_for_object(w_type);
-        (pyre_object::PY_NULL, w_type, w_frame)
+        (pyre_object::PY_NULL, w_type)
     }
 }
 
+/// `interp_lsprof.py lsprof_call`.
 fn lsprof_call(
     _space: PyObjectRef,
     w_self: PyObjectRef,
@@ -455,211 +702,308 @@ fn lsprof_call(
     event: &str,
     w_arg: PyObjectRef,
 ) -> Result<(), pyre_interpreter::PyError> {
-    let Some(profiler) = W_Profiler::from_obj(w_self) else {
+    if !is_profiler(w_self) {
         return Ok(());
-    };
-    match event {
-        "call" => {
-            if !frame.is_null() {
-                profiler.enter_call(unsafe { (*frame).fget_f_code() });
-            }
-        }
-        "return" => {
-            if !frame.is_null() {
-                profiler.enter_return(unsafe { (*frame).fget_f_code() });
-            }
-        }
-        "c_call" => {
-            if profiler.builtins {
-                profiler.enter_builtin_call(w_self, w_arg);
-            }
-        }
-        "c_return" | "c_exception" if profiler.builtins => {
-            profiler.enter_builtin_return(w_arg);
-        }
-        _ => {}
     }
+    let mut w_self = w_self;
+    let mut w_arg = w_arg;
+    pyre_object::with_roots!(w_self, w_arg => {
+        if event_is(event, "call") {
+            if !frame.is_null() {
+                _enter_call(w_self, unsafe { (*frame).fget_f_code() });
+            }
+        } else if event_is(event, "return") {
+            if !frame.is_null() {
+                _enter_return(w_self, unsafe { (*frame).fget_f_code() });
+            }
+        } else if event_is(event, "c_call") {
+            if profiler_builtins(w_self) {
+                _enter_builtin_call(w_self, w_arg);
+            }
+        } else if event_is(event, "c_return") || event_is(event, "c_exception") {
+            if profiler_builtins(w_self) {
+                _enter_builtin_return(w_self, w_arg);
+            }
+        }
+    });
     Ok(())
 }
 
-impl W_Profiler {
-    fn ll_timer(&self) -> i64 {
-        if self.w_callable.is_null() {
-            return read_timestamp();
-        }
-        match pyre_interpreter::call::call_function_impl_result(self.w_callable, &[])
-            .and_then(pyre_interpreter::baseobjspace::int_w)
-        {
-            Ok(value) => value,
-            Err(err) => {
-                let _roots = pyre_object::gc_roots::push_roots();
-                let mut err = err;
-                let slot = err.pin(&_roots);
-                let repr = unsafe { pyre_interpreter::display::py_repr_wtf8(self.w_callable) };
-                err.reload(&_roots, slot);
-                let repr = repr.unwrap_or_else(|_| Wtf8Buf::from_string("<timer>".to_string()));
-                err.write_unraisable_with_traceback(
-                    w_none(),
-                    &pyre_interpreter::wtf8_format!("while calling _lsprof timer ", repr),
-                    w_none(),
-                    true,
-                    rustpython_wtf8::Wtf8::new(""),
-                );
-                0
+/// `_get_or_make_entry`. `PY_NULL` is `raise KeyError`.
+#[majit_macros::elidable]
+pub(crate) fn _get_or_make_entry(
+    w_self: PyObjectRef,
+    f_code: PyObjectRef,
+    make: bool,
+) -> PyObjectRef {
+    let mut w_self = w_self;
+    let mut f_code = f_code;
+    if let Some(e) = pyre_object::with_roots!(w_self, f_code => {
+        unsafe { identity_dict(profiler(w_self).data).get_value(&IdentityKey(f_code)) }
+    }) {
+        return e;
+    }
+    if make {
+        pyre_object::with_roots!(w_self, f_code => {
+            let w_entry = ProfilerEntry::new(f_code);
+            let mut w_entry = w_entry;
+            pyre_object::with_roots!(w_self, f_code, w_entry => {
+                unsafe {
+                    identity_dict(profiler(w_self).data)
+                        .insert(IdentityKey(f_code), w_entry);
+                }
+                w_entry
+            })
+        })
+    } else {
+        PY_NULL
+    }
+}
+
+/// `_get_or_make_builtin_entry`. `PY_NULL` is `raise KeyError`.
+#[majit_macros::elidable_promote]
+pub(crate) fn _get_or_make_builtin_entry(
+    w_self: PyObjectRef,
+    w_func: PyObjectRef,
+    w_type: PyObjectRef,
+    make: bool,
+) -> PyObjectRef {
+    // `builtin_data` / `_get_or_make_builtin_entry`: scan stays inside the
+    // elidable body; the `(w_func, w_type)` RDict key is a follow-up.
+    unsafe {
+        let profiler = profiler(w_self);
+        for row in &profiler.builtin_data {
+            if row.w_func == w_func && row.w_type == w_type {
+                return row.entry;
             }
         }
     }
+    if make {
+        let mut w_self = w_self;
+        let mut w_func = w_func;
+        let mut w_type = w_type;
+        pyre_object::with_roots!(w_self, w_func, w_type => {
+            let w_frame = W_DelayedBuiltinStr::new(w_func, w_type);
+            let mut w_frame = w_frame;
+            pyre_object::with_roots!(w_self, w_func, w_type, w_frame => {
+                let w_entry = ProfilerEntry::new(w_frame);
+                let mut w_entry = w_entry;
+                pyre_object::with_roots!(w_self, w_func, w_type, w_entry => {
+                    let p = unsafe { profiler(w_self) };
+                    p.write_barrier();
+                    p.builtin_data.push(BuiltinEntry {
+                        w_func,
+                        w_type,
+                        entry: w_entry,
+                    });
+                    w_entry
+                })
+            })
+        })
+    } else {
+        PY_NULL
+    }
+}
 
+#[majit_macros::dont_look_inside]
+fn ll_timer(w_self: PyObjectRef) -> i64 {
+    if unsafe { profiler(w_self).w_callable }.is_null() {
+        read_timestamp()
+    } else {
+        ll_timer_from_callable(w_self)
+    }
+}
+
+/// `W_Profiler.ll_timer` callable arm: `space.call_function` + `int_w`.
+#[majit_macros::dont_look_inside]
+fn ll_timer_from_callable(w_self: PyObjectRef) -> i64 {
+    let mut w_callable = unsafe { profiler(w_self).w_callable };
+    match pyre_object::with_roots!(w_callable => {
+        pyre_interpreter::call::call_function_impl_result(w_callable, &[])
+            .and_then(pyre_interpreter::baseobjspace::int_w)
+    }) {
+        Ok(value) => value,
+        Err(err) => {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let mut err = err;
+            let slot = err.pin(&_roots);
+            let _ = pyre_object::gc_roots::pin_root(w_callable);
+            let callable_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+            let repr = unsafe {
+                pyre_interpreter::display::py_repr_wtf8(pyre_object::gc_roots::shadow_stack_get(
+                    callable_slot,
+                ))
+            };
+            err.reload(&_roots, slot);
+            let repr = repr.unwrap_or_else(|_| Wtf8Buf::from_string("<timer>".to_string()));
+            err.write_unraisable_with_traceback(
+                w_none(),
+                &pyre_interpreter::wtf8_format!("while calling _lsprof timer ", repr),
+                w_none(),
+                true,
+                rustpython_wtf8::Wtf8::new(""),
+            );
+            0
+        }
+    }
+}
+
+#[majit_macros::dont_look_inside]
+fn _enter_call(w_self: PyObjectRef, f_code: PyObjectRef) {
+    let mut w_self = majit_metainterp::jit::promote(w_self);
+    let mut f_code = f_code;
+    let w_entry = pyre_object::with_roots!(w_self, f_code => {
+        _get_or_make_entry(w_self, f_code, true)
+    });
+    let mut w_entry = w_entry;
+    let w_ctx = pyre_object::with_roots!(w_self, w_entry => {
+        profiler_context_new(w_self, w_entry)
+    });
+    let mut w_ctx = w_ctx;
+    pyre_object::with_roots!(w_self, w_ctx => {
+        write_barrier_obj(w_self);
+        unsafe {
+            profiler(w_self).current_context = w_ctx;
+        }
+    });
+}
+
+#[majit_macros::dont_look_inside]
+fn _enter_return(w_self: PyObjectRef, f_code: PyObjectRef) {
+    let mut w_ctx = unsafe { profiler(w_self).current_context };
+    if w_ctx.is_null() {
+        return;
+    }
+    let mut w_self = majit_metainterp::jit::promote(w_self);
+    let mut f_code = f_code;
+    let w_entry = pyre_object::with_roots!(w_ctx, w_self, f_code => {
+        _get_or_make_entry(w_self, f_code, false)
+    });
+    if !w_entry.is_null() {
+        let mut w_entry = w_entry;
+        pyre_object::with_roots!(w_ctx, w_self, w_entry => {
+            profiler_context_stop(w_ctx, w_self, w_entry);
+        });
+    }
+    pyre_object::with_roots!(w_ctx, w_self => {
+        write_barrier_obj(w_self);
+        unsafe {
+            profiler(w_self).current_context = context(w_ctx).previous;
+        }
+    });
+}
+
+#[majit_macros::dont_look_inside]
+fn _enter_builtin_call(w_self: PyObjectRef, w_arg: PyObjectRef) {
+    let mut w_self = w_self;
+    let mut w_arg = w_arg;
+    let (w_func, w_type) = pyre_object::with_roots!(w_self, w_arg => prepare_spec(w_arg));
+    let mut w_func = w_func;
+    let mut w_type = w_type;
+    let w_entry = pyre_object::with_roots!(w_self, w_func, w_type => {
+        _get_or_make_builtin_entry(w_self, w_func, w_type, true)
+    });
+    let mut w_entry = w_entry;
+    let w_ctx = pyre_object::with_roots!(w_self, w_entry => {
+        profiler_context_new(w_self, w_entry)
+    });
+    let mut w_ctx = w_ctx;
+    pyre_object::with_roots!(w_self, w_ctx => {
+        write_barrier_obj(w_self);
+        unsafe {
+            profiler(w_self).current_context = w_ctx;
+        }
+    });
+}
+
+#[majit_macros::dont_look_inside]
+fn _enter_builtin_return(w_self: PyObjectRef, w_arg: PyObjectRef) {
+    let mut w_ctx = unsafe { profiler(w_self).current_context };
+    if w_ctx.is_null() {
+        return;
+    }
+    let mut w_self = w_self;
+    let mut w_arg = w_arg;
+    let (w_func, w_type) = pyre_object::with_roots!(w_ctx, w_self, w_arg => prepare_spec(w_arg));
+    let mut w_func = w_func;
+    let mut w_type = w_type;
+    let w_entry = pyre_object::with_roots!(w_ctx, w_self, w_func, w_type => {
+        _get_or_make_builtin_entry(w_self, w_func, w_type, false)
+    });
+    if !w_entry.is_null() {
+        let mut w_entry = w_entry;
+        pyre_object::with_roots!(w_ctx, w_self, w_entry => {
+            profiler_context_stop(w_ctx, w_self, w_entry);
+        });
+    }
+    pyre_object::with_roots!(w_ctx, w_self => {
+        write_barrier_obj(w_self);
+        unsafe {
+            profiler(w_self).current_context = context(w_ctx).previous;
+        }
+    });
+}
+
+fn _flush_unmatched(w_self: PyObjectRef) {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let self_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_self);
+    let copy_base = pyre_object::gc_roots::shadow_stack_len();
+    let mut w_ctx =
+        unsafe { profiler(pyre_object::gc_roots::shadow_stack_get(self_slot)).current_context };
+    while !w_ctx.is_null() {
+        let ctx_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_ctx);
+        w_ctx = unsafe { context(pyre_object::gc_roots::shadow_stack_get(ctx_slot)).previous };
+    }
+    let copy_end = pyre_object::gc_roots::shadow_stack_len();
+    for i in copy_base..copy_end {
+        let w_ctx = pyre_object::gc_roots::shadow_stack_get(i);
+        let w_entry = unsafe { context(w_ctx).entry };
+        if !w_entry.is_null() {
+            let entry_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_entry);
+            profiler_context_stop(
+                pyre_object::gc_roots::shadow_stack_get(i),
+                pyre_object::gc_roots::shadow_stack_get(self_slot),
+                pyre_object::gc_roots::shadow_stack_get(entry_slot),
+            );
+        }
+    }
+    write_barrier_obj(pyre_object::gc_roots::shadow_stack_get(self_slot));
+    unsafe {
+        profiler(pyre_object::gc_roots::shadow_stack_get(self_slot)).current_context = PY_NULL;
+    }
+}
+
+impl W_Profiler {
     fn write_barrier(&self) {
         let self_obj = self as *const Self as PyObjectRef;
-        pyre_object::gc_hook::try_gc_write_barrier(self_obj as pyre_object::gc_hook::GCREF);
+        pyre_object::gc_hook::try_gc_write_barrier(self_obj as GCREF);
     }
 
-    fn get_or_make_entry(&mut self, frame: PyObjectRef, make: bool) -> Option<usize> {
-        if let Some(index) = self.entries.iter().position(|entry| entry.frame == frame) {
-            return Some(index);
-        }
-        if make {
-            self.write_barrier();
-            self.entries.push(ProfilerEntry::new(frame));
-            return Some(self.entries.len() - 1);
-        }
-        None
-    }
-
-    fn get_or_make_builtin_entry(
-        &mut self,
-        w_func: PyObjectRef,
-        w_type: PyObjectRef,
-        w_frame: PyObjectRef,
-        make: bool,
-    ) -> Option<usize> {
-        if let Some(entry) = self
-            .builtin_entries
-            .iter()
-            .find(|entry| entry.w_func == w_func && entry.w_type == w_type)
-        {
-            return Some(entry.entry_index);
-        }
-        if make {
-            self.write_barrier();
-            self.entries.push(ProfilerEntry::new(w_frame));
-            let entry_index = self.entries.len() - 1;
-            self.builtin_entries.push(BuiltinEntry {
-                w_func,
-                w_type,
-                entry_index,
-            });
-            return Some(entry_index);
-        }
-        None
-    }
-
-    fn enter_context(&mut self, entry_index: usize) {
-        let previous = self.current_context.take();
-        self.entries[entry_index].recursion_level += 1;
-        if self.subcalls
-            && let Some(previous_context) = previous.as_ref()
-        {
-            let caller_index = previous_context.entry_index;
-            let frame = self.entries[entry_index].frame;
-            self.write_barrier();
-            if let Some(subentry) = self.entries[caller_index].get_or_make_subentry(frame, true) {
-                subentry.recursion_level += 1;
-            }
-        }
-        let ll_t0 = self.ll_timer();
-        self.current_context = Some(Box::new(ProfilerContext {
-            entry_index,
-            ll_subt: 0,
-            previous,
-            ll_t0,
-        }));
-    }
-
-    fn stop_context(&mut self, context: &mut ProfilerContext, entry_index: usize) {
-        let tt = self.ll_timer() - context.ll_t0;
-        let it = tt - context.ll_subt;
-        if let Some(previous) = context.previous.as_mut() {
-            previous.ll_subt += tt;
-        }
-        self.entries[entry_index].stop(tt, it);
-        if self.subcalls
-            && let Some(previous) = context.previous.as_ref()
-        {
-            let caller_index = previous.entry_index;
-            let frame = self.entries[entry_index].frame;
-            if let Some(subentry) = self.entries[caller_index].get_or_make_subentry(frame, false) {
-                subentry.stop(tt, it);
-            }
-        }
-    }
-
-    fn enter_call(&mut self, f_code: PyObjectRef) {
-        if let Some(entry_index) = self.get_or_make_entry(f_code, true) {
-            self.enter_context(entry_index);
-        }
-    }
-
-    fn enter_return(&mut self, f_code: PyObjectRef) {
-        let Some(mut context) = self.current_context.take() else {
-            return;
-        };
-        if let Some(entry_index) = self.get_or_make_entry(f_code, false) {
-            self.stop_context(&mut context, entry_index);
-        }
-        self.current_context = context.previous.take();
-    }
-
-    fn enter_builtin_call(&mut self, self_obj: PyObjectRef, w_arg: PyObjectRef) {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let root_base = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(self_obj);
-        let _ = pyre_object::gc_roots::pin_root(w_arg);
-        let (w_func, w_type, w_frame) =
-            prepare_spec(pyre_object::gc_roots::shadow_stack_get(root_base + 1));
-        let _ = pyre_object::gc_roots::pin_root(w_frame);
-        let this = W_Profiler::from_obj(pyre_object::gc_roots::shadow_stack_get(root_base))
-            .expect("profile hook owns a live Profiler");
-        if let Some(entry_index) = this.get_or_make_builtin_entry(
-            w_func,
-            w_type,
-            pyre_object::gc_roots::shadow_stack_get(root_base + 2),
-            true,
-        ) {
-            this.enter_context(entry_index);
-        }
-    }
-
-    fn enter_builtin_return(&mut self, w_arg: PyObjectRef) {
-        let Some(mut context) = self.current_context.take() else {
-            return;
-        };
-        let (w_func, w_type, w_frame) = prepare_spec(w_arg);
-        if let Some(entry_index) = self.get_or_make_builtin_entry(w_func, w_type, w_frame, false) {
-            self.stop_context(&mut context, entry_index);
-        }
-        self.current_context = context.previous.take();
-    }
-
-    fn flush_unmatched(&mut self) {
-        let mut context = self.current_context.take();
-        while let Some(mut active) = context {
-            let entry_index = active.entry_index;
-            self.stop_context(&mut active, entry_index);
-            context = active.previous.take();
-        }
-    }
-
+    /// `stats(space, values, factor)`: `data` then `builtin_data`.
+    #[majit_macros::dont_look_inside]
     fn stats(&self, factor: f64) -> PyObjectRef {
         let _roots = pyre_object::gc_roots::push_roots();
-        let root_base = pyre_object::gc_roots::shadow_stack_len();
-        for entry in &self.entries {
-            if entry.callcount != 0 {
-                let _ = pyre_object::gc_roots::pin_root(entry.stats(factor));
+        let copy_base = pyre_object::gc_roots::shadow_stack_len();
+        if !self.data.is_null() {
+            for &v in unsafe { identity_dict(self.data) }.values() {
+                let _ = pyre_object::gc_roots::pin_root(v);
             }
         }
-        let items = (root_base..pyre_object::gc_roots::shadow_stack_len())
+        for row in &self.builtin_data {
+            let _ = pyre_object::gc_roots::pin_root(row.entry);
+        }
+        let copy_end = pyre_object::gc_roots::shadow_stack_len();
+        let result_base = copy_end;
+        for i in copy_base..copy_end {
+            let w_entry = pyre_object::gc_roots::shadow_stack_get(i);
+            if unsafe { entry(w_entry) }.callcount != 0 {
+                let _ = pyre_object::gc_roots::pin_root(unsafe { entry(w_entry) }.stats(factor));
+            }
+        }
+        let items = (result_base..pyre_object::gc_roots::shadow_stack_len())
             .map(pyre_object::gc_roots::shadow_stack_get)
             .collect();
         pyre_object::w_list_new(items)
@@ -673,15 +1017,14 @@ impl W_Profiler {
         }
 
         visit(&mut self.w_callable, f);
-        for entry in &mut self.entries {
-            visit(&mut entry.frame, f);
-            for subentry in &mut entry.calls {
-                visit(&mut subentry.frame, f);
-            }
+        visit(&mut self.current_context, f);
+        if !self.data.is_null() {
+            f((&mut self.data) as *mut GCREF as *mut majit_ir::GcRef);
         }
-        for entry in &mut self.builtin_entries {
-            visit(&mut entry.w_func, f);
-            visit(&mut entry.w_type, f);
+        for row in &mut self.builtin_data {
+            visit(&mut row.w_func, f);
+            visit(&mut row.w_type, f);
+            visit(&mut row.entry, f);
         }
     }
 }
@@ -713,7 +1056,7 @@ mod profiler_methods {
             // `objspace.py` `allocate_instance`: the builtin is the base
             // layout; a subclass is `typedef.py` `_getusercls` and enqueues
             // `__del__` from that class.
-            Ok(W_Profiler::allocate_instance(
+            let w_obj = W_Profiler::allocate_instance(
                 W_Profiler {
                     ob: PyObject::default(),
                     subcalls: subcalls != 0,
@@ -723,7 +1066,15 @@ mod profiler_methods {
                     ..W_Profiler::default()
                 },
                 pyre_object::gc_roots::shadow_stack_get(cls_slot),
-            ))
+            );
+            let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_obj);
+            let profiler = W_Profiler::from_obj(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+                .expect("allocate_instance returns a Profiler");
+            let data = IDENTITY_DICT_STRATEGY.get_empty_storage();
+            profiler.write_barrier();
+            profiler.data = data;
+            Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot))
         }
 
         fn enable(
@@ -755,7 +1106,7 @@ mod profiler_methods {
             // leaves the first one installed.
             pyre_interpreter::module::sys::vm::monitoring_use_tool_id(
                 pyre_interpreter::module::sys::vm::MONITORING_PROFILER_ID,
-                w_str_new_managed("cProfile"),
+                pyre_object::w_str_new("cProfile"),
             )?;
             if let Some(value) = subcalls {
                 self.subcalls = value;
@@ -769,7 +1120,7 @@ mod profiler_methods {
             let ec = pyre_interpreter::call::getexecutioncontext()
                 as *mut pyre_interpreter::PyExecutionContext;
             unsafe {
-                (*ec).setllprofile(Some(lsprof_call), self as *mut Self as PyObjectRef)?;
+                (*ec).setllprofile(Some(lsprof_call), profiler_as_object(self as *mut Self))?;
             }
             Ok(())
         }
@@ -789,18 +1140,25 @@ mod profiler_methods {
             unsafe {
                 (*ec).setllprofile(None, pyre_object::PY_NULL)?;
             }
-            self.flush_unmatched();
+            _flush_unmatched(profiler_as_object(self as *mut Self));
             Ok(())
         }
 
-        /// `_lsprof.c profiler_clear` — settle the contexts still on the stack,
-        /// then drop the accumulated entries.  `interp_lsprof.py`'s typedef
-        /// publishes no `clear`, but `cProfile` and `test_cprofile` both call
-        /// it, so the method belongs on the type.
+        /// Settle the contexts still on the stack, then drop the accumulated
+        /// entries. `interp_lsprof.py`'s typedef publishes no `clear`, but
+        /// `cProfile.Profile` calls it, so the method belongs on the type.
         fn clear(&mut self) {
-            self.flush_unmatched();
-            self.entries.clear();
-            self.builtin_entries.clear();
+            let mut w_self = profiler_as_object(self as *mut Self);
+            pyre_object::with_roots!(w_self => {
+                _flush_unmatched(w_self);
+            });
+            pyre_object::with_roots!(w_self => {
+                let data = IDENTITY_DICT_STRATEGY.get_empty_storage();
+                write_barrier_obj(w_self);
+                let p = unsafe { profiler(w_self) };
+                p.data = data;
+                p.builtin_data.clear();
+            });
         }
 
         fn getstats(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
@@ -851,6 +1209,7 @@ pyre_interpreter::py_module! {
         let _ = ns;
         let _ = stats_entry_methods::type_object();
         let _ = stats_subentry_methods::type_object();
+        let _ = delayed_builtin_str_methods::type_object();
     },
 }
 
@@ -863,8 +1222,7 @@ unsafe fn profiler_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir
 }
 
 /// User layout (`typedef.py` `_getusercls`): the base edges plus
-/// `MapdictStorageMixin` storage. The entry trees live in `Vec`s, so this
-/// hook walks them itself rather than inheriting fixed offsets.
+/// `MapdictStorageMixin` storage.
 unsafe fn profiler_user_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
     unsafe { profiler_custom_trace(obj_addr, f) };
     unsafe {
@@ -875,13 +1233,21 @@ unsafe fn profiler_user_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut maj
     }
 }
 
+unsafe fn profiler_entry_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
+    let entry = unsafe { &mut *(obj_addr as *mut ProfilerEntry) };
+    f(std::ptr::addr_of_mut!(entry.ob.w_class) as *mut majit_ir::GcRef);
+    if !entry.frame.is_null() {
+        f(std::ptr::addr_of_mut!(entry.frame) as *mut majit_ir::GcRef);
+    }
+    if !entry.calls.is_null() {
+        f(std::ptr::addr_of_mut!(entry.calls) as *mut majit_ir::GcRef);
+    }
+}
+
 /// The GC types this module owns, in `build_gc` registration order.
 pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType>) {
     use pyre_interpreter::importing::{ModuleGcLayout, ModuleGcType};
     use pyre_object::lltype::PyreClassPyTypeOf;
-    // `interp_lsprof.py` keeps the profiler's entry trees on the W_Root owner,
-    // behind Rust vectors no inline offset can name. The user layout is a
-    // child of this tid and adds the mapdict storage walk.
     types.push(ModuleGcType {
         descriptor: <W_Profiler as PyreClassPyTypeOf>::DESCRIPTOR,
         layout: ModuleGcLayout::CustomTrace(profiler_custom_trace),
@@ -892,9 +1258,28 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
         layout: ModuleGcLayout::CustomTrace(profiler_user_custom_trace),
         destructor: Some(gc_destructor!(w_profiler_dealloc)),
     });
-    // The two stats result objects hold their code and call-list references in
-    // inline fields and are not instantiable, so they register like any other
-    // rclass owner.
+    types.push(ModuleGcType {
+        descriptor: <ProfilerEntry as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::CustomTrace(profiler_entry_custom_trace),
+        destructor: None,
+    });
+    types.push(ModuleGcType {
+        descriptor: <ProfilerSubEntry as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::WithGcPtrs,
+        destructor: None,
+    });
+    types.push(ModuleGcType {
+        descriptor: <ProfilerContext as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::WithGcPtrs,
+        destructor: None,
+    });
+    types.push(ModuleGcType {
+        descriptor: <W_DelayedBuiltinStr as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::PyreClass {
+            memory_pressure_offset: None,
+        },
+        destructor: None,
+    });
     types.push(ModuleGcType {
         descriptor: <W_StatsEntry as PyreClassPyTypeOf>::DESCRIPTOR,
         layout: ModuleGcLayout::PyreClass {
