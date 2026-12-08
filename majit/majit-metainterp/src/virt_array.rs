@@ -295,8 +295,10 @@ impl<T: Copy + 'static> VirtArray<T> {
             // declaration (`register_virt_array_field`, run by `JitDriver::new`)
             // must precede any allocation that a collector-owned tid has to
             // cover. With the collector half installed, an undeclared ARRAY
-            // here is the `assert self.can_add_new_types` of
-            // `TypeLayoutBuilder.get_type_id`: the block would keep tid 0
+            // here fails the declaration-before-allocation contract. Upstream
+            // has no runtime equivalent: typeids are fixed at translation and
+            // `TypeLayoutBuilder.close_table` ends registration. The block
+            // would keep tid 0
             // while the descr minted later carries the collector id that
             // `ArrayPtrInfo::make_guards` guards on. Without it (the examples
             // and tests that allocate before `JitDriver::new`), no descr
@@ -452,8 +454,9 @@ pub fn register_virt_array_field<S, B: VirtArrayBacking>(
 /// The typeid `alloc_block` stamps: the declared ARRAY's descr tid, looked up
 /// and never minted (`incminimark.py malloc_varsize_clear` receives an
 /// established typeid). An undeclared ARRAY while the collector half is
-/// installed fails `TypeLayoutBuilder.get_type_id`'s
-/// `assert self.can_add_new_types`.
+/// installed breaks the declaration-before-allocation contract and asserts.
+/// This is not upstream's `assert self.can_add_new_types` (a closed type
+/// table): installing the collector half is a different condition.
 fn declared_array_tid(gc: &majit_ir::descr::GcCache, cache_key: u64, name: &str) -> Option<u32> {
     let tid = gc
         ._cache_array
@@ -463,7 +466,7 @@ fn declared_array_tid(gc: &majit_ir::descr::GcCache, cache_key: u64, name: &str)
     assert!(
         tid.is_some() || !gc.has_collector_array_tid_register(),
         "{name} allocated before register_virt_array_field declared it \
-         (gctypelayout TypeLayoutBuilder.get_type_id: can_add_new_types)",
+         (typeids are assigned before the first malloc)",
     );
     tid
 }
@@ -923,8 +926,7 @@ mod tests {
         assert!(gc._cache_array.is_empty(), "the lookup interns nothing");
     }
 
-    /// `gctypelayout.py TypeLayoutBuilder.get_type_id`: `assert
-    /// self.can_add_new_types` -- with the collector half installed, a
+    /// Declaration before allocation: with the collector half installed, a
     /// block of an undeclared ARRAY would keep tid 0 under a descr that
     /// later carries the collector id.
     #[test]
