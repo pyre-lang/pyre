@@ -1427,8 +1427,8 @@ pub unsafe fn walk_map_attr_cache(f: &mut dyn FnMut(*mut PyObjectRef)) {
 //
 // PyPy holds `map` and `attr` through weakrefs (`mapdict.py` `CacheEntry` /
 // `_fill_cache` / `_is_valid_for_map`). A dead weakref is a cache miss.
-// `walk_enrolled_code_roots` and `walk_mapdict_method_cache_gc`
-// strong-trace the WEAKREF structs and `w_method`.
+// `walk_enrolled_code_roots` strong-traces the WEAKREF structs and
+// `w_method`. A pre-hook wrapper enrols through the write barrier.
 
 /// mapdict.py `CacheEntry`. PyPy's shared `INVALID_CACHE_ENTRY`
 /// sentinel (a `CacheEntry` carrying a fake map, mapdict.py) is

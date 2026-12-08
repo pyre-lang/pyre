@@ -3054,26 +3054,12 @@ impl HostEnv {
                 .module_get("dummy_family")
                 .expect("dummy_family bound above"),
         );
-        let pycode = HostObject::new_module("pyre_interpreter.pycode");
-        pycode.module_set(
-            "register_w_globals_stamped_code",
-            HostObject::new_builtin_callable("register_w_globals_stamped_code"),
-        );
-        let pycode_stripped = HostObject::new_module("pycode");
-        pycode_stripped.module_set(
-            "register_w_globals_stamped_code",
-            pycode
-                .module_get("register_w_globals_stamped_code")
-                .expect("register_w_globals_stamped_code bound above"),
-        );
         mods.insert("pyre_interpreter.importing".into(), importing);
         mods.insert("importing".into(), importing_stripped);
         mods.insert("pyre_interpreter.function".into(), function_mod);
         mods.insert("function".into(), function_stripped);
         mods.insert("pyre_object.nestedscope".into(), nestedscope);
         mods.insert("nestedscope".into(), nestedscope_stripped);
-        mods.insert("pyre_interpreter.pycode".into(), pycode);
-        mods.insert("pycode".into(), pycode_stripped);
         // Residual `PyError::pin` (`error.py` / `shadowstack.py`
         // `push_roots`). `dont_look_inside`; Layer-3b joins
         // `segments[..-1]` with `.` (`host_env_callable`).
@@ -8805,22 +8791,6 @@ mod tests {
             let host = host_env_callable(&segs)
                 .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
             assert_eq!(host.qualname(), "dummy_family");
-        }
-        for segments in [
-            vec![
-                "pyre_interpreter",
-                "pycode",
-                "register_w_globals_stamped_code",
-            ],
-            vec!["pycode", "register_w_globals_stamped_code"],
-        ] {
-            let segs = segments
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect::<Vec<_>>();
-            let host = host_env_callable(&segs)
-                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
-            assert_eq!(host.qualname(), "register_w_globals_stamped_code");
         }
         for segments in [
             vec!["pyre_interpreter", "error", "<Impl>", "pin"],

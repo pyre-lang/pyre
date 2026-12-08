@@ -15197,9 +15197,6 @@ pub(in crate::front::mir) fn fun_decl_is_translator_residual(llbc: &Llbc, fd: &F
     if fun_decl_path_is_pyerror_pin(fd.item_meta.name_path_str()) {
         return true;
     }
-    if fun_decl_path_is_w_globals_stamped(fd.item_meta.name_path_str()) {
-        return true;
-    }
     if let Some((owner, leaf)) = impl_method_owner_for_fundecl(llbc, fd)
         && leaf == "pin"
         && (owner.contains("PyError") || owner.contains("error"))
@@ -15207,17 +15204,6 @@ pub(in crate::front::mir) fn fun_decl_is_translator_residual(llbc: &Llbc, fd: &F
         return true;
     }
     false
-}
-
-/// `pyre_interpreter::pycode::register_w_globals_stamped_code` /
-/// `w_globals_stamped_codes`. Body reads `W_GLOBALS_STAMPED_CODES`
-/// OnceLock (`pycode.py` `frame_stores_global`).
-pub(in crate::front::mir) fn fun_decl_path_is_w_globals_stamped(path: &str) -> bool {
-    let leaf = path.rsplit("::").next().unwrap_or("");
-    matches!(
-        leaf,
-        "register_w_globals_stamped_code" | "w_globals_stamped_codes"
-    ) && path.contains("pycode")
 }
 
 /// `pyre_interpreter::error::<Impl>::pin` / `error::PyError::pin`.
@@ -15230,23 +15216,7 @@ pub(in crate::front::mir) fn fun_decl_path_is_pyerror_pin(path: &str) -> bool {
 
 #[cfg(test)]
 mod translator_residual_path_tests {
-    use super::{fun_decl_path_is_pyerror_pin, fun_decl_path_is_w_globals_stamped};
-
-    #[test]
-    fn w_globals_stamped_paths_match() {
-        for path in [
-            "pyre_interpreter::pycode::register_w_globals_stamped_code",
-            "pycode::w_globals_stamped_codes",
-        ] {
-            assert!(fun_decl_path_is_w_globals_stamped(path), "{path}");
-        }
-        for path in [
-            "pyre_interpreter::pycode::w_code_set_w_globals",
-            "pyre_object::gc_roots::pin_root",
-        ] {
-            assert!(!fun_decl_path_is_w_globals_stamped(path), "{path}");
-        }
-    }
+    use super::fun_decl_path_is_pyerror_pin;
 
     #[test]
     fn pyerror_pin_paths_match_and_pin_root_does_not() {

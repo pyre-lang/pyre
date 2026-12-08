@@ -644,9 +644,9 @@ pub struct PyCode {
     /// PyPy: `PyCode.w_globals` — the globals dict OBJECT (`W_DictMultiObject`,
     /// `pycode.py "w_globals?"`).  Module globals are `malloc_typed`-
     /// immortal, but `exec`/custom-globals dicts are `try_gc_alloc` movable.
-    /// Managed wrappers trace this slot through `eval::walk_raw_code_roots`.
-    /// Bootstrap wrappers outside the collector are registered in
-    /// [`W_GLOBALS_STAMPED_CODES`] and forwarded from there. Null until first
+    /// `walk_enrolled_code_roots` traces this slot. A wrapper born before the
+    /// collector (`init_gc_object_immortal`) enrols in `prebuilt_root_objects`
+    /// on the first young store (`remember_young_pointer`). Null until first
     /// stamped by `frame_stores_global`.
     pub w_globals: PyObjectRef,
     /// `typedef.py make_weakref_descr(PyCode)` installs `_lifeline_` on
@@ -730,9 +730,8 @@ pub struct PyCode {
     /// of the map and attr (`mapdict.py CacheEntry` / `_fill_cache`) plus
     /// `version_tag`. A monomorphic re-read skips the type lookup + map
     /// walk. LOAD_METHOD fill additionally stores `w_method`.
-    /// `walk_enrolled_code_roots` (managed wrappers) and
-    /// `walk_mapdict_method_cache_gc` (bootstrap wrappers) strong-trace
-    /// the WEAKREF structs and `w_method`.
+    /// `walk_enrolled_code_roots` strong-traces the WEAKREF structs and
+    /// `w_method`. A pre-hook wrapper enrols through the write barrier.
     ///
     /// Owned via `Box::into_raw`, sized to `code.names.len()` at construction,
     /// never resized; `null` when `code_ptr` is null or unaligned.
@@ -1277,11 +1276,11 @@ pub fn _convert_const(_space: PyObjectRef, w_a: PyObjectRef) -> PyObjectRef {
 ///
 /// `pycode.py` makes `PyCode` an ordinary GC object
 /// (`instantiate` → `malloc_fixedsize`). The wrapper is a nursery
-/// `W_Root` (`malloc_typed_managed`); `LIVE_CODE_WRAPPERS` values and
-/// `QuasiImmutDescr.struct` are GCREFs the root walk forwards. The inner
-/// `CodeObject` box stays a host allocation and never moves. Bootstrap
-/// wrappers created before GC installation fall back to the prebuilt
-/// family and use the explicit root walkers.
+/// `W_Root` (`malloc_typed_managed`) once the collector is installed.
+/// Before the hook it is `malloc_typed_immortal` (`init_gc_object_immortal`);
+/// a later young store enrols it in `prebuilt_root_objects`
+/// (`remember_young_pointer`). The inner `CodeObject` box stays a host
+/// allocation and never moves.
 #[majit_macros::dont_look_inside]
 pub fn w_code_new_with_hidden_applevel(
     code_ptr: *const (),
@@ -1622,10 +1621,30 @@ fn w_code_new_owned(
         jit_shape: std::sync::atomic::AtomicU8::new(JIT_SHAPE_UNCOMPUTED),
         _signature: std::ptr::null_mut(),
     };
-    // `instantiate(PyCode)` → `malloc_fixedsize`: nursery bump, old-gen
-    // spill on overflow. Pin `obj` immediately after the malloc
+    // `instantiate(PyCode)` → `malloc_fixedsize` once a collector owns the
+    // heap. The hook-presence test is `malloc_typed_managed`'s
+    // `GcAllocOutcome::from_hook(try_gc_alloc).allocated_or_raise()`:
+    // `Some` is managed, `None` plus `gc_alloc_failed_pending` is a refused
+    // malloc, and a bare `None` is "no hook". That last arm is
+    // `malloc_typed_immortal` (`init_gc_object_immortal`) so a later store
+    // enrols via `remember_young_pointer`. Do not change the global
+    // `malloc_typed_managed` fallback. Pin `obj` immediately after the malloc
     // (`gctransform/shadowstack.py`).
-    let obj = pyre_object::lltype::malloc_typed_managed(obj) as PyObjectRef;
+    let obj = match pyre_object::gc_hook::GcAllocOutcome::from_hook(
+        pyre_object::gc_hook::try_gc_alloc(W_CODE_GC_TYPE_ID, std::mem::size_of::<PyCode>()),
+    )
+    .allocated_or_raise()
+    {
+        Some(raw) => {
+            unsafe {
+                std::ptr::write(raw as *mut PyCode, obj);
+                pyre_object::gc_hook::try_gc_write_barrier_managed(raw);
+            }
+            raw as PyObjectRef
+        }
+        None if pyre_object::gc_hook::gc_alloc_failed_pending() => std::ptr::null_mut(),
+        None => pyre_object::lltype::malloc_typed_immortal(obj) as PyObjectRef,
+    };
     if obj.is_null() {
         return Err(code_new_memory_error());
     }
@@ -2186,10 +2205,14 @@ fn publish_code_slot_store(obj: PyObjectRef) {
     if obj.is_null() {
         return;
     }
-    // The owner is a `malloc_typed_managed` / `try_gc_alloc` PyCode
-    // (`malloc_fixedsize`). The managed barrier skips the hybrid-heap
-    // ownership lookup `try_gc_write_barrier` still pays, and is the one
-    // every other managed allocator uses after writing a young child.
+    // `transform_generic_set` `write_barrier` / `remember_young_pointer`.
+    // A pre-hook store needs nothing: every referent a code object can hold
+    // at that point is itself pre-hook (unmanaged or `init_gc_object_immortal`).
+    // After the collector is installed, a young store into an immortal
+    // wrapper (`GCFLAG_NO_HEAP_PTRS | GCFLAG_TRACK_YOUNG_PTRS`) enrols it
+    // in `prebuilt_root_objects` (`remember_young_pointer`). The managed
+    // barrier skips the hybrid-heap ownership lookup `try_gc_write_barrier`
+    // still pays.
     pyre_object::gc_hook::try_gc_write_barrier_managed(obj as pyre_object::gc_hook::GCREF);
     pyre_object::gc_roots::mark_prebuilt_roots_dirty();
 }
@@ -4459,9 +4482,6 @@ pub unsafe fn w_code_set_w_globals(obj: PyObjectRef, w_globals: PyObjectRef) {
             w_globals,
         );
     }
-    if !w_globals.is_null() {
-        register_w_globals_stamped_code(obj);
-    }
 }
 
 /// PyPy: `PyCode.frame_stores_global(w_globals)`.
@@ -4510,10 +4530,7 @@ pub unsafe fn w_code_frame_stores_global(obj: PyObjectRef, w_globals: PyObjectRe
                 w_globals,
             )
         } {
-            Ok(()) => {
-                register_w_globals_stamped_code(obj);
-                return false;
-            }
+            Ok(()) => return false,
             Err(winner) => published = winner,
         }
     }
@@ -5169,8 +5186,7 @@ fn release_constant_payload(constant: &mut crate::bytecode::ConstantData) {
 ///
 /// PyPy lets the GC reclaim the `PyCode` and its list-valued cache fields
 /// together.  Pyre's three cache vectors are raw Rust allocations, so release
-/// them here and retire the compatibility registries that used to assume every
-/// wrapper was immortal.  `code_ptr` deliberately remains allocated: compiled
+/// them here.  `code_ptr` deliberately remains allocated: compiled
 /// JitCodes currently retain that raw compiler-body address independently of
 /// the wrapper, and freeing it belongs to the later removal of that courier.
 ///
@@ -5186,8 +5202,6 @@ pub unsafe fn pycode_destructor(obj_addr: usize) {
     // `w_fget?`.
     unsafe { code.mutate_w_globals().reclaim() };
 
-    w_globals_stamped_codes().lock().remove(&obj_addr);
-    mapdict_method_cache_codes().lock().remove(&obj_addr);
     if !code.cell_families.is_null() {
         // Only the no-hook `alloc_mro_block_gc` fallback is freed here; a
         // GC-owned table is the collector's. The families it names are
@@ -5542,14 +5556,11 @@ pub unsafe fn w_code_mapdict_caches_set(
         return;
     }
     // mapdict.py CacheEntry / `_fill_cache`: `map_wref`, `attr_wref`,
-    // and `w_method` are GC fields. A managed wrapper's custom trace
-    // (`walk_enrolled_code_roots`) names them; a bootstrap wrapper is
-    // reached only by `walk_mapdict_method_cache_gc`. Barrier the
-    // PyCode before the store (`transform_generic_set`) and reload the
-    // three words: the barrier is a collection point.
-    if !pyre_object::gc_hook::try_gc_owns_object(obj as pyre_object::gc_hook::GCREF) {
-        mapdict_method_cache_codes().lock().insert(obj as usize);
-    }
+    // and `w_method` are GC fields. `walk_enrolled_code_roots` names them.
+    // Barrier the PyCode before the store (`transform_generic_set`) and
+    // reload the three words: the barrier is a collection point. A pre-hook
+    // store needs nothing (`init_gc_object_immortal`); a later young store
+    // enrols via `remember_young_pointer`.
     let published = publish_code_slot_store_rooting(
         obj,
         &[
@@ -5567,94 +5578,6 @@ pub unsafe fn w_code_mapdict_caches_set(
     }
 }
 
-/// Bootstrap code objects whose `_mapdict_caches` hold CacheEntry GC
-/// fields (`mapdict.py` `CacheEntry.map_wref` / `attr_wref` / `w_method`).
-/// A managed wrapper's custom trace (`walk_enrolled_code_roots`) reaches
-/// those slots, so only a bootstrap wrapper minted before the collector
-/// exists enters this registry and the extra-root walker forwards it
-/// (same family as `walk_method_cache_gc`).
-static MAPDICT_METHOD_CACHE_CODES: std::sync::OnceLock<
-    parking_lot::Mutex<std::collections::HashSet<usize>>,
-> = std::sync::OnceLock::new();
-
-fn mapdict_method_cache_codes() -> &'static parking_lot::Mutex<std::collections::HashSet<usize>> {
-    MAPDICT_METHOD_CACHE_CODES
-        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
-}
-
-/// Code objects whose `w_globals` has been stamped
-/// (`pycode.py frame_stores_global`).  `w_globals` is a permanent
-/// strong field: the first globals object a code object runs in is kept
-/// for the code object's lifetime and never replaced.  Upstream that
-/// field is traced through the GC-managed `PyCode`, and a managed wrapper's
-/// custom trace does the same.  A bootstrap wrapper minted before the
-/// collector exists is reached only by the opportunistic
-/// `walk_raw_code_roots` calls on `frame.pycode` and `func.code`, which miss
-/// any stamped code object off the frame chain and not held in a walked frame
-/// slot at collection time; that leaves a pre-move nursery address in
-/// `w_globals` once its dict is promoted, and the next call through that code
-/// object forwards a dangling pointer.  This registry makes the slot a root of
-/// its own for that family, as [`MAPDICT_METHOD_CACHE_CODES`] does.
-static W_GLOBALS_STAMPED_CODES: std::sync::OnceLock<
-    parking_lot::Mutex<majit_gc::address_dict::AddressMap<usize>>,
-> = std::sync::OnceLock::new();
-
-#[majit_macros::dont_look_inside]
-fn w_globals_stamped_codes()
--> &'static parking_lot::Mutex<majit_gc::address_dict::AddressMap<usize>> {
-    W_GLOBALS_STAMPED_CODES
-        .get_or_init(|| parking_lot::Mutex::new(majit_gc::address_dict::AddressMap::default()))
-}
-
-/// Record `obj` as a code object holding a stamped `w_globals` slot.
-///
-/// The write-barrier enrolment step for that field: `incminimark.py`
-/// `remember_young_pointer` enrols a `GCFLAG_NO_HEAP_PTRS` object into
-/// `prebuilt_root_objects`. A managed PyCode's own custom trace owns this
-/// edge; only bootstrap wrappers outside the collector need the
-/// compatibility registry. Making every managed code's globals an
-/// independent root would turn `code -> globals -> function/generator ->
-/// code` cycles immortal.
-///
-/// `#[dont_look_inside]` (`@jit.dont_look_inside`, `rlib/jit.py`): opaque
-/// to the JIT as `cond_call_gc_wb`'s barrier slow path is.
-#[majit_macros::dont_look_inside]
-fn register_w_globals_stamped_code(obj: PyObjectRef) {
-    // A managed PyCode's own custom trace owns this edge.  Only bootstrap
-    // wrappers outside the collector need the compatibility registry; making
-    // every managed code's globals an independent root would turn
-    // `code -> globals -> function/generator -> code` cycles immortal.
-    if pyre_object::gc_hook::try_gc_owns_object(obj as pyre_object::gc_hook::GCREF) {
-        return;
-    }
-    w_globals_stamped_codes()
-        .lock()
-        .insert(obj as usize, obj as usize);
-}
-
-/// Forward the stamped `w_globals` slot of every registered code object.
-///
-/// A process-global walker, not a per-mutator root area: a code object is
-/// immortal and `w_globals` is first-store-wins, so the slot outlives whichever
-/// thread happened to stamp it.  Owning the root per-thread meant
-/// `unregister_mutator` dropped that thread's area at thread exit while the
-/// code object stayed live and callable, and the slot then went unforwarded.
-/// Same ownership argument as `interp_sre`'s pattern registry.
-///
-/// Reached only from the collector's root walk, where every mutator is at a
-/// safepoint — that is what makes handing out `&mut code.w_globals` sound.
-#[majit_macros::dont_look_inside]
-pub fn walk_w_globals_stamped_code_roots(forward: &mut dyn FnMut(&mut PyObjectRef)) {
-    let codes = w_globals_stamped_codes().lock();
-    for &code in codes.keys() {
-        let code = unsafe { &mut *(code as *mut PyCode) };
-        if code.w_globals.is_null() {
-            continue;
-        }
-        forward(&mut code.w_globals);
-    }
-}
-
 /// mapdict.py `CacheEntry` GC fields hanging off a raw `_mapdict_caches`
 /// Vec: `map_wref`, `attr_wref` (`_fill_cache` `weakref.ref`), `w_method`.
 pub fn walk_one_mapdict_cache_entry(
@@ -5664,31 +5587,6 @@ pub fn walk_one_mapdict_cache_entry(
     forward(unsafe { &mut *(std::ptr::addr_of_mut!(entry.map_wref) as *mut PyObjectRef) });
     forward(unsafe { &mut *(std::ptr::addr_of_mut!(entry.attr_wref) as *mut PyObjectRef) });
     forward(&mut entry.w_method);
-}
-
-/// Forward every filled CacheEntry GC edge during collection
-/// (`mapdict.py CacheEntry`): the WEAKREF structs (`map_wref` /
-/// `attr_wref`) and `w_method`. A dead weakref is a cache miss
-/// (`_is_valid_for_map`).
-///
-/// Process-global for the same reason as
-/// [`walk_w_globals_stamped_code_roots`]: the holder is immortal and outlives
-/// the thread that filled the slot.
-#[majit_macros::dont_look_inside]
-pub fn walk_mapdict_method_cache_gc(forward: &mut dyn FnMut(&mut PyObjectRef)) {
-    let codes = mapdict_method_cache_codes().lock();
-    for &code in codes.iter() {
-        let code = unsafe { &*(code as *const PyCode) };
-        if code.mapdict_caches.is_null() {
-            continue;
-        }
-        let vec = unsafe { &mut *code.mapdict_caches };
-        for slot in vec.iter_mut() {
-            if let Some(entry) = slot.as_mut() {
-                walk_one_mapdict_cache_entry(entry, forward);
-            }
-        }
-    }
 }
 
 /// Number of `_mapdict_caches` slots — equals `len(co_names_w)` at construction
@@ -6649,5 +6547,169 @@ mod tests {
         let copied = unsafe { &*copy_table };
         assert_eq!(copied[0], first);
         assert_eq!(copied[1], second);
+    }
+
+    /// The collector the test's barrier hooks reach (hooks are plain fn
+    /// pointers). Serialized by `hook_test_guard`.
+    static PREBUILT_CODE_TEST_GC: std::sync::atomic::AtomicPtr<majit_gc::collector::MiniMarkGC> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+    fn prebuilt_code_test_gc_ptr() -> *mut majit_gc::collector::MiniMarkGC {
+        PREBUILT_CODE_TEST_GC.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn with_prebuilt_code_test_gc<R>(
+        f: impl FnOnce(&mut majit_gc::collector::MiniMarkGC) -> R,
+    ) -> R {
+        let gc = prebuilt_code_test_gc_ptr();
+        assert!(!gc.is_null(), "prebuilt code test MiniMarkGC");
+        f(unsafe { &mut *gc })
+    }
+
+    fn prebuilt_code_test_write_barrier(obj: pyre_object::gc_hook::GCREF) {
+        let gc = prebuilt_code_test_gc_ptr();
+        if gc.is_null() {
+            return;
+        }
+        unsafe { (*gc).do_write_barrier(majit_ir::GcRef(obj as usize)) };
+    }
+
+    unsafe fn prebuilt_code_test_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
+        let code = unsafe { &mut *(obj_addr as *mut PyCode) };
+        f(&mut code.w_globals as *mut PyObjectRef as *mut majit_ir::GcRef);
+        if !code.mapdict_caches.is_null() {
+            for entry in unsafe { &mut *code.mapdict_caches }.iter_mut().flatten() {
+                f(&mut entry.w_method as *mut PyObjectRef as *mut majit_ir::GcRef);
+            }
+        }
+    }
+
+    struct PrebuiltCodeTestGcGuard;
+
+    impl Drop for PrebuiltCodeTestGcGuard {
+        fn drop(&mut self) {
+            pyre_object::gc_hook::clear_gc_write_barrier_managed_hook();
+            pyre_object::gc_hook::clear_gc_write_barrier_hook();
+            let gc = PREBUILT_CODE_TEST_GC
+                .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+            if !gc.is_null() {
+                unsafe { drop(Box::from_raw(gc)) };
+            }
+        }
+    }
+
+    /// An immortal code object born before the collector (`init_gc_object_immortal`)
+    /// enrols in `prebuilt_root_objects` on the first young store
+    /// (`remember_young_pointer`), and a following minor + major keeps the
+    /// stored `w_globals` and mapdict `w_method` alive.
+    #[test]
+    fn immortal_code_store_enrols_in_prebuilt_roots_and_survives_collect() {
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        let code = compile_exec("answer = 42\n").expect("compile failed");
+        assert!(!code.names.is_empty(), "mapdict cache needs a name slot");
+        let w_code = box_code_object(code).unwrap();
+        assert!(!pyre_object::gc_hook::try_gc_owns_object(
+            w_code as pyre_object::gc_hook::GCREF
+        ));
+        unsafe {
+            let header = majit_gc::header::header_of(w_code as usize);
+            assert_eq!((*header).type_id(), W_CODE_GC_TYPE_ID);
+            assert!((*header).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
+            assert!((*header).has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS));
+        }
+
+        let mut gc = majit_gc::collector::MiniMarkGC::with_config(majit_gc::collector::GcConfig {
+            nursery_size: 64 * 1024,
+            large_object_threshold: 32 * 1024,
+            gc_nursery_debug: true,
+            ..majit_gc::collector::GcConfig::default()
+        });
+        loop {
+            let id = gc.register_type(majit_gc::TypeInfo::simple(8));
+            if id + 1 >= W_CODE_GC_TYPE_ID {
+                break;
+            }
+        }
+        let code_tid = gc.register_type(majit_gc::TypeInfo::with_custom_trace(
+            std::mem::size_of::<PyCode>(),
+            prebuilt_code_test_trace,
+        ));
+        assert_eq!(code_tid, W_CODE_GC_TYPE_ID);
+        let child_tid = gc.register_type(majit_gc::TypeInfo::simple(16));
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &CODE_TYPE as *const _ as usize,
+            W_CODE_GC_TYPE_ID,
+        );
+        PREBUILT_CODE_TEST_GC.store(
+            Box::into_raw(Box::new(gc)),
+            std::sync::atomic::Ordering::Release,
+        );
+        let _guard = PrebuiltCodeTestGcGuard;
+        pyre_object::gc_hook::register_gc_write_barrier_managed_hook(
+            prebuilt_code_test_write_barrier,
+        );
+        pyre_object::gc_hook::register_gc_write_barrier_hook(prebuilt_code_test_write_barrier);
+
+        const GLOBALS_MARK: u64 = 0x1111_2222_3333_4444;
+        const METHOD_MARK: u64 = 0xaaaa_bbbb_cccc_dddd;
+        let globals = with_prebuilt_code_test_gc(|gc| gc.alloc_with_type(child_tid, 16));
+        let method = with_prebuilt_code_test_gc(|gc| gc.alloc_with_type(child_tid, 16));
+        unsafe {
+            *(globals.0 as *mut u64) = GLOBALS_MARK;
+            *(method.0 as *mut u64) = METHOD_MARK;
+        }
+        assert!(with_prebuilt_code_test_gc(|gc| gc.is_in_nursery(globals.0)));
+        assert!(with_prebuilt_code_test_gc(|gc| gc.is_in_nursery(method.0)));
+
+        unsafe {
+            w_code_set_w_globals(w_code, globals.0 as PyObjectRef);
+            w_code_mapdict_caches_set(
+                w_code,
+                0,
+                crate::objspace::std::mapdict::MapdictCacheEntry {
+                    map_wref: std::ptr::null_mut(),
+                    attr_wref: std::ptr::null_mut(),
+                    version_tag: 1,
+                    valid_for_store: false,
+                    w_method: method.0 as PyObjectRef,
+                },
+            );
+        }
+        unsafe {
+            let header = majit_gc::header::header_of(w_code as usize);
+            assert!(!(*header).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
+        }
+        let mut enrolled = false;
+        with_prebuilt_code_test_gc(|gc| {
+            gc.do_get_rpy_roots(&mut |root| {
+                if root.0 == w_code as usize {
+                    enrolled = true;
+                }
+            });
+        });
+        assert!(
+            enrolled,
+            "immortal PyCode must enter prebuilt_root_objects on the first young store"
+        );
+
+        with_prebuilt_code_test_gc(|gc| {
+            gc.do_collect_nursery();
+            gc.do_collect_full();
+        });
+        unsafe {
+            let stored_globals = (*(w_code as *const PyCode)).w_globals;
+            assert!(!stored_globals.is_null());
+            assert_eq!(*(stored_globals as *const u64), GLOBALS_MARK);
+            assert!(!with_prebuilt_code_test_gc(
+                |gc| gc.is_in_nursery(stored_globals as usize)
+            ));
+            let entry = w_code_mapdict_caches_get(w_code, 0).expect("mapdict cache filled");
+            assert!(!entry.w_method.is_null());
+            assert_eq!(*(entry.w_method as *const u64), METHOD_MARK);
+            assert!(!with_prebuilt_code_test_gc(
+                |gc| gc.is_in_nursery(entry.w_method as usize)
+            ));
+        }
     }
 }

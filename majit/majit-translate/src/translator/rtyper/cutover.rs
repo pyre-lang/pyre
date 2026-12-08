@@ -3063,21 +3063,6 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     {
         return Some("skip-dummy-family");
     }
-    // `register_w_globals_stamped_code` / `w_globals_stamped_codes` read
-    // `W_GLOBALS_STAMPED_CODES`. Looking inside lifts that static as a
-    // FunctionPath with no CallRegistry entry.
-    if canonical_strip == ["pycode", "register_w_globals_stamped_code"]
-        || canonical_strip
-            == [
-                "pyre_interpreter",
-                "pycode",
-                "register_w_globals_stamped_code",
-            ]
-        || canonical_strip == ["pycode", "w_globals_stamped_codes"]
-        || canonical_strip == ["pyre_interpreter", "pycode", "w_globals_stamped_codes"]
-    {
-        return Some("skip-w-globals-stamped");
-    }
     // `is_possibly_shadowing` reads `SYS_PATH_0`. Looking inside lifts
     // that static as a FunctionPath with no CallRegistry entry.
     if canonical_strip == ["importing", "is_possibly_shadowing"]
@@ -12566,22 +12551,6 @@ mod tests {
                 "dummy_family".into()
             ]),
             Some("skip-dummy-family")
-        );
-        assert_eq!(
-            registration_decline(&["pycode".into(), "register_w_globals_stamped_code".into()]),
-            Some("skip-w-globals-stamped")
-        );
-        assert_eq!(
-            registration_decline(&[
-                "pyre_interpreter".into(),
-                "pycode".into(),
-                "register_w_globals_stamped_code".into()
-            ]),
-            Some("skip-w-globals-stamped")
-        );
-        assert_eq!(
-            registration_decline(&["pycode".into(), "w_globals_stamped_codes".into()]),
-            Some("skip-w-globals-stamped")
         );
         assert_eq!(
             registration_decline(&["error".into(), "<Impl>".into(), "pin".into()]),
