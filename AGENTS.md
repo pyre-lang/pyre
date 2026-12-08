@@ -21,7 +21,7 @@ and repair PyPy's pure-Python `datetime` path when the public module is broken.
 
 pyre is structured like PyPy: `pyre-interpreter` is the RPython-interpreter
 analog, and **the JIT is not hand-written**. `majit-translate` reads the
-interpreter's Rust source and generates it — `front/ast.rs` (parse) →
+interpreter's Rust source and generates it — `front/mir.rs` (LLBC → graph) →
 `flowspace/` (`flowcontext.py`/`framestate.py`) → `annotator/` (`annrpython.py`)
 → `rtyper/` → `codewriter/` (`jtransform.py`/`codewriter.py`, emits JitCode) —
 the same pipeline RPython's translator runs over PyPy.

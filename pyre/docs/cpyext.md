@@ -143,7 +143,7 @@ with `-Werror`: it is written against these headers and nothing else, so a
 warning in one is either the fixture calling an entry point wrongly or the
 header declaring it wrongly.
 
-- a pyre-specific Python 3.14 ABI header and extension suffix;
+- a pyre-specific Python 3.15t ABI header (`include/pyre3.15t/`) and extension suffix;
 - `_imp.extension_suffixes()`, `_imp.create_dynamic()` and
   `_imp.exec_dynamic()`;
 - `dlopen`/`dlsym` of `PyInit_<name>` with the library handle retained;

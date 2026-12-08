@@ -1482,7 +1482,7 @@ impl TranslationDriver {
     /// `split_graph_and_record_jitdriver` and `rewrite_jit_merge_point` passes.
     /// `register_configured_jitdrivers` already copies and splits the portal graph when
     /// requested, but pyre still traces runtime per-CodeObject JitCodes by
-    /// default. See `warmspot-portal.plan.md` for that consumer migration.
+    /// default.
     /// Complete the graph rewrites and their production consumers before
     /// integrating the whole task; translator setup has no thread-local
     /// state owner in upstream. Until then this body assembles the available

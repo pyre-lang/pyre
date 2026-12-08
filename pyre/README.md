@@ -5,7 +5,7 @@
 
 **Experimental** - This project is still in development, and not ready for prime time.
 
-**Py**thon **Re**written — a no-GIL Python implementation in Rust, with a meta-tracing JIT compiler ported from PyPy.
+**Py**thon **Re**written — a Python 3.15t implementation in Rust targeting free-threaded execution, with a meta-tracing JIT compiler ported from PyPy.
 
 ## Why pyre?
 
@@ -91,9 +91,9 @@ pyre follows PyPy's meta-tracing approach:
 
 During loop tracing, pyre traces *through* function call boundaries. A call to `add(a, b)` in the loop body becomes `IntAddOvf(a_raw, b_raw)` in the compiled trace — no function call overhead, no frame allocation.
 
-### no-GIL
+### Threading and GIL
 
-pyre has no Global Interpreter Lock. RPython/PyPy features that depend on the GIL have no equivalent trigger path in pyre. The API surfaces are kept for naming parity with the original codebase but have no production call sites.
+Free-threaded execution (no-GIL) is pyre's target (`pyre/design.md` §3.3). Today pyre ships with OS threading (`_thread`/`threading`) and a ported RPython GIL (`majit-gc/src/rgil.rs`) enabled by default, plus an opt-in GIL-disabled mode (`PYRE_GIL=0` / `rgil::disable_gil`, currently interpreter-only while process-global shared JIT and concurrent GC hardening are completed).
 
 ## Crate structure
 
@@ -127,8 +127,8 @@ pyre is a structural port of PyPy's interpreter (`pypy/interpreter/` and `pypy/o
   `cargo build` time. The explicit `eval::eval_loop_jit` portal seeds the
   ordinary graph closure that becomes assembled JitCodes.
 - **Proc macros instead of decorators.** `@jit.elidable` becomes `#[elidable]`, `driver.jit_merge_point(...)` becomes `jit_merge_point!`. Same semantics, Rust syntax.
-- **No GIL.** pyre is free-threaded from day one. GIL-dependent code paths in PyPy (heapcache resets on GIL release, `release_gil` effect info, etc.) simply don't exist.
-- **Python 3.14, not 2.7.** PyPy's main branch targets Python 2.7/3.10. pyre targets CPython 3.14 bytecodes directly, using RustPython's compiler frontend.
+- **Free-threaded target (opt-in `PYRE_GIL=0`).** Unlike PyPy's permanent GIL, pyre targets CPython 3.15t free-threaded execution. A ported RPython GIL remains the default today for single-threaded allocation/JIT throughput, with `PYRE_GIL=0` enabling STW + per-thread TLAB allocation in interpreter mode while shared-JIT and aspect-layer free-threading land.
+- **Python 3.15t, not 2.7/3.11.** PyPy's main branch targets Python 2.7/3.10–3.11. pyre targets CPython 3.15t (`v3.15.0` stdlib) directly, using RustPython's 3.15 compiler frontend.
 
 ## Relationship to MaJIT
 
@@ -142,8 +142,8 @@ What's next, roughly in priority order:
 - **Cranelift backend parity** — bring the cranelift backend up to the default dynasm backend's performance and restore it to the full comparison.
 - **Broader JIT coverage** — float and exception JIT now fire on the hot-loop benchmarks; extend that coverage to more of the language.
 - **More Python built-ins** — str methods, dict operations, list comprehensions, generators.
-- **Multi-threaded execution** — the no-GIL foundation is there; actual parallel thread scheduling is not.
-- **CPython C extension compatibility** — long-term goal, likely via HPy or similar ABI layer.
+- **Free-threaded JIT & concurrent GC hardening** — OS threads and opt-in `PYRE_GIL=0` exist today; process-global shared JIT, JIT under `PYRE_GIL=0`, and aspect-layer concurrency remain to be finished.
+- **CPython C extension compatibility** — PyPy-style `cpyext` is implemented behind the non-default `cpyext` feature (`pyre/docs/cpyext.md`) as a provisional compatibility path; HPy (PyNI) is a parallel support target alongside it.
 
 ## Name
 

@@ -8,8 +8,8 @@ authority:
 1. **The current PyPy/RPython source tree** (`pypy/`, `rpython/` in this
    repository) — the living, corrected result of twenty years of evolution.
    For any mechanism, this is ground truth for *what* to build.
-2. **The PyPy EU reports (2004–2007)** — digested in `../eu_report.md`,
-   judged in `../eu_report_assessment.md`. The reports are the canonical
+2. **The PyPy EU reports (2004–2007)** — digested in `docs/eu_report.md`,
+   judged in `docs/eu_report_assessment.md`. The reports are the canonical
    statement of *why* the architecture is shaped this way: the founders'
    reasoning, their measurements, and — read against later history — a
    catalog of dead ends that must not be re-explored. Code tells us what
@@ -31,16 +31,16 @@ Rust, and a PyPy-equivalent (pyre) on top of that.**
 | PyPy world | pyre world | Notes |
 |---|---|---|
 | RPython the language | **Rust** | The host language is no longer a Python subset; it is a real language with a real type system. See §3.1. |
-| RPython translator (flowspace → annotator → rtyper) | **majit-translate** (`front/ast` → `flowspace/` → `annotator/` → `rtyper/`) over **Charon LLBC** artifacts | Same pipeline, same module names, run at `cargo build` time over extracted `.ullbc` instead of live bytecode. |
+| RPython translator (flowspace → annotator → rtyper) | **majit-translate** (`front/mir` → `flowspace/` → `annotator/` → `rtyper/`) over **Charon LLBC** artifacts | Same pipeline, same module names, run at `cargo build` time over extracted `.ullbc` instead of live bytecode (`front/ast` was removed). |
 | `jtransform`/codewriter → JitCode | **majit-translate `codewriter/`** → JitCode | Same role, at `cargo build` time. pyre additionally runs a *second*, hand-written codewriter over user `CodeObject`s at runtime; see §3.7. |
 | `warmspot` — translation-time portal generator | **split**: build-time derivation in majit-translate, hand-written warm entry in pyre-jit | Not a port. `apply_jit` is unwired and `warmspot.rs` is a `pub use` namespace; see §3.7. |
 | metainterp, optimizer, resume, blackhole | **majit-metainterp / majit-trace** | Line-by-line port of the *tracing* JIT (pyjitpl5 lineage), not the 2007 PE JIT. The history, optimizer, resume and blackhole halves are what production runs; the `pyjitpl` MIFrame *tracer* is not — `mod pyjitpl` is private, `cpu.rs` calls that tracer retired, and pyre records through the hand-written full-body walker in `pyre-jit-trace/src/jitcode_dispatch/`. That walker is A1 debt of the same class §3.7 tracks. |
 | x86/ARM/… hand-written backends (~300k LOC) | **majit-backend-dynasm / -cranelift / -wasm** | Three thin backends behind one trait, current primary dynasm; see §3.4. |
 | incminimark GC | **majit-gc** (nursery + oldgen + incremental + card marking) | Port of the winner, not of Boehm/refcount/mark-sweep. |
-| sandbox transform | **rsandbox** | Compile-time sandbox aspect. |
+| sandbox transform | **pyre-sandbox** + `host_seam::sys` + Linux `seccomp` | Runtime protocol/VFS/controller plus selective compile-time seam (`feature = "sandbox"`) and Linux `seccomp`, not a whole-program C-backend transform (pyre compiles via `rustc`, not `genc`). |
 | `pypy/interpreter/` + `pypy/objspace/std/` | **pyre-interpreter + pyre-object** | Structural port, same names, same relative locations. |
-| CPython 2.7/3.10 compat | **CPython 3.14** compat | Bit-exact; RustPython compiler front-end supplies bytecode. |
-| GIL | **no GIL** | See §3.3. |
+| CPython 2.7/3.10 compat | **CPython 3.15t** compat | Bit-exact (`lib-python/stdlib-version.txt` = `v3.15.0`); RustPython 3.15 compiler front-end supplies bytecode. |
+| GIL | **no-GIL target** (ported RPython GIL default; opt-in `PYRE_GIL=0`) | See §3.3. |
 
 majit is a general framework: pyre is its primary consumer but majit must
 never depend on pyre. Secondary consumers (aheui-mjit, toy interpreters,
@@ -77,7 +77,7 @@ virtualizables, quasi-immutability. PyPy's own static-PE JIT losing to
 tracing is the controlling precedent. Corollary: when choosing between a
 smarter compile-time analysis and a runtime guard, default to the guard.
 
-**A4 — Fall back, never restrict.** Full CPython 3.14 semantics by
+**A4 — Fall back, never restrict.** Full CPython 3.15t semantics by
 construction: traces deopt to the interpreter (blackhole/resume) rather than
 the language being restricted to what compiles. `sys._getframe`-class
 introspection must work. Correctness is bit-exact — no float tolerances, no
@@ -150,101 +150,66 @@ weakness is the wrong direction; fix the translator (A1).
 ### 3.3 Threading: the aspect argument, with no-GIL as the target
 
 D05.4 treats the GIL as one pluggable concurrency model among several and
-keeps all concurrency policy out of interpreter semantics. pyre accepts the
-framing, and **free-threaded is the target, not the present mechanism**. The
-same separation argument is what makes that target reachable — because PyPy's
-interpreter source never encoded GIL assumptions into *semantics*, a no-GIL
-port is even expressible — but what ships today is a port of RPython's own GIL
-(`thread_gil.c` → `majit-gc/src/rgil.rs`); see "GC under free threading"
-below for why. Consequences that are already policy:
+keeps concurrency policy out of interpreter semantics. pyre accepts the
+framing: **free-threaded (no-GIL) is the target, not the default mechanism**.
+Today pyre ships with a port of RPython's GIL (`thread_gil.c` →
+`majit-gc/src/rgil.rs`) on by default, and an opt-in GIL-disabled mode
+(`PYRE_GIL=0` / `rgil::disable_gil`, one-way).
 
-- GIL-dependent RPython machinery is ported, not merely named: `rgil` has
-  production call sites, and a thread holds the GIL for as long as it runs
-  pyre code. The pieces that remain name-only (heapcache reset on GIL
-  release, `release_gil` effect info) are the JIT-side ones.
-- Where RPython used ambient singletons justified by the GIL, pyre must
-  justify each adaptation explicitly (TLS with a documented PyPy audit —
-  the BACK_EDGE_BH_BUILDER precedent), never silently.
-- The GC and object model must be designed for concurrent mutators *as an
-  aspect-layer concern* (majit-gc), not by sprinkling atomics through
-  pyre-object.
-
-**GC under free threading (gh#396).** The core is an unchanged incminimark;
-what supplies its exclusive-heap-access requirement has changed once.
-
-- *Settled 2026-07:* a **stop-the-world safepoint harness** — the HotSpot/SGen
-  shape, explicitly not PEP 703's non-moving route.
-- *Superseded 2026-08:* pyre supplies exclusive heap access with **a port of
-  RPython's own GIL** (`thread_gil.c` → `majit-gc/src/rgil.rs`). The harness's
-  per-`gc_op` gate could not be made cheap on its own terms — its entry needs
-  per-thread state, which on Mach-O is a `_tlv_get_addr` call on every
-  allocation — and upstream has no such gate at all (`rg threadlocalref_addr
-  rpython/memory/gctransform/framework.py rpython/memory/gc/incminimark.py`
-  has no hits: the allocation path reads no thread identity). Holding the GIL
-  across pyre code instead measured **−15.0%** on
-  `synth/int_mul_ovf_bignum_promote`, 12/12 rounds faster, and makes `gc_op` a
-  bare borrow of the singleton. The safepoint harness is still in the tree
-  behind the GIL; retiring it is tracked separately. TLABs and per-thread
-  store buffers were never built.
-- *Contract restatement.* What incminimark actually relies on is (a)
-  exclusive heap access during each collection **step**, (b) enumerability
-  of all roots at that instant, (c) all inter-step mutations caught by the
-  write barrier. Only (a) is what the two mechanisms above disagree about;
-  (b) and (c) are the same either way. The audit that this holds for the
-  *incremental* major is source-verified: major slices already execute
-  at minor-collection time (`minor_collection_with_major_progress`,
-  incminimark.py:824), hence inside STW windows; the barrier is deliberately
-  newvalue-agnostic ("the incremental GC nowadays relies on this fact",
-  incminimark.py:1516-1518) and its records are consumed at the next minor
-  (VISITED clear + `more_objects_to_trace` re-append, incminimark.py:
-  2079-2083). Concurrency therefore lives entirely in whatever supplies (a),
-  and the ported collection algorithms are not rewritten either way.
-- *Moving nursery is kept.* JIT inline nursery allocation is a performance
-  pillar; embedder-boundary pointer stability is solved by pinning (upstream
-  already has it: `GCFLAG_PINNED`, incminimark.py:148) or oldgen promotion,
-  not by adopting a non-moving allocator.
-- *Deviation zones are exactly four*, and everything else remains parity
-  (N2): (1) allocation front-end, single bump pointer → per-thread TLAB
-  chunks carved from the one nursery region (per-chunk pinning walls);
-  (2) the barrier **producer** side — atomic header-flag RMW, per-thread
-  SSBs flushing into the canonical `old_objects_pointing_to_young`, so the
-  consumer code stays a line-by-line port; (3) codegen addressing:
-  `nursery_free` baked static address → thread-context-relative, with the
-  inline fast-path shape unchanged; (4) the safepoint subsystem itself,
-  which has no upstream counterpart (and therefore no merge surface).
-- *Non-options, with their failure mode*:
-  per-access locks on the GC handle (fixes the data race, not the
-  moving-collector root-visibility race — demonstrated by the gh#396
-  cargo-test heap corruption); interior mutability without synchronization
-  (hides the UB); per-thread heaps (breaks shared-heap semantics, and
-  process-global caches already made it flaky in practice); a concurrent
-  non-STW collector (requires rewriting incminimark's tracing/evacuation).
-- *TLS discipline refined*: thread-local state is legitimate exactly where
-  the design is per-thread (TLABs, mutator contexts); what is forbidden is
-  a TLS raw pointer into unsynchronized shared mutable state — the gh#396
-  defect. Staged execution plan (P0 soundness core → P1 TLAB/SSB/back-edge
-  polls → P2 `_thread` + object-model epic) is recorded on gh#396.
-- *2026-11:* the nursery bump cursor (`nursery_free` / `nursery_top`) lives
-  in two adjacent `ThreadLocalField` words of `pypy_threadlocal_s`
-  (`tlfield_nursery_free` / `tlfield_nursery_top`). Compiled code reaches
-  them through the frame's `threadlocal_addr` slot; Rust `malloc_fast`
-  through the published address pair (`PUBLISHED_BUMP`). `gc_thread_run`
-  (`rthread.py`) hands the live pair to the new GIL holder and zeros the
-  previous owner; `rgil::release` returns it to a GC-owned fallback pair, so
-  a thread without the GIL never owns the cursor. Measured cost of the alternatives on
-  `synth/int_mul_ovf_bignum_promote` (40.0 M Rust-side nursery allocations
-  per run): an extra per-allocation thread-base read costs about +9.7
-  instructions / +1.4 cycles through `_tlv_get_addr`, about the same
-  through a direct `tpidrro_el0` TSD read, and +3.3 instructions / +0.4
-  cycles through a cached block pointer, which is why Rust code keeps the
-  published address pair while the GIL exists. GIL-disabled mode is off by
-  default (`rgil::disable_gil`, one-way): `gc_op` then takes a process-wide
-  leaf lock; collecting operations take the stop-the-world before they
-  borrow the collector, and `gc_lock` is never held across a wait; each
-  mutator bumps a 32 KiB chunk carved from
-  the arena fallback cursor, and a minor (or wholesale cursor rewrite) zeros
-  every registered pair. `malloc_fast` keeps the published-address load and
-  a `free_addr <= 1` branch; the sentinel `1` is the cold per-thread bump.
+- **Why the GIL remains default today.** Holding the GIL across pyre code lets
+  `gc_op` be a bare borrow of the collector singleton and keeps the nursery
+  bump cursor (`tlfield_nursery_free` / `tlfield_nursery_top` in
+  `pypy_threadlocal_s`) reachable via `PUBLISHED_BUMP` with zero per-alloc
+  TLS lookup. The first design (settled 2026-07) was a stop-the-world
+  safepoint harness with a per-`gc_op` gate; it was superseded in 2026-08
+  because the gate's entry needs per-thread state, which on Mach-O is a
+  `_tlv_get_addr` call on every allocation, and upstream's allocation path
+  reads no thread identity at all. Holding the GIL instead measured `−15.0%`
+  on `synth/int_mul_ovf_bignum_promote`, 12/12 rounds faster (2026-08; not
+  re-measured since), and an extra per-alloc thread-base read costs +3.3 to
+  +9.7 insns (2026-11). `gc_thread_run` hands the live cursor to the GIL
+  holder; `rgil::release` returns it to a GC-owned fallback pair.
+- **Opt-in `PYRE_GIL=0` (`rgil::disable_gil`).** `gc_op` takes a process-wide
+  leaf lock (`gc_lock`, never held across a wait); collecting operations take
+  a stop-the-world safepoint before borrowing the collector; each mutator
+  bumps a 32 KiB TLAB chunk carved from the arena fallback cursor (reached via
+  `PUBLISHED_BUMP` sentinel `1` on the cold branch), zeroed on minor GC.
+  Per-thread store buffers (SSBs), atomic header-flag barrier RMW, and JIT
+  execution under `PYRE_GIL=0` are not built yet.
+- **incminimark contract.** The collector requires only (a) exclusive heap
+  access during each collection step (major slices already run inside minor
+  collections via `minor_collection_with_major_progress`), (b) enumerability
+  of all roots at that instant, and (c) inter-step mutations caught by the
+  newvalue-agnostic write barrier. Only (a) changes between GIL and STW; the
+  ported collection algorithms and moving nursery (`GCFLAG_PINNED` at embedder
+  boundaries) stay intact.
+- **Exactly four GC deviation zones** under free threading: (1) per-thread
+  TLAB chunks carved from the nursery; (2) barrier producer side (atomic
+  header-flag RMW + per-thread SSBs flushing into
+  `old_objects_pointing_to_young`); (3) thread-context-relative nursery
+  addressing in JIT codegen; (4) the STW safepoint subsystem itself.
+- **Non-options, with their failure mode:** per-access locks on the GC handle
+  (fixes the data race, not the moving-collector root-visibility race —
+  demonstrated by the gh#396 cargo-test heap corruption); interior mutability
+  without synchronization (hides the UB); per-thread heaps (breaks shared-heap
+  semantics, and process-global caches already made it flaky in practice); a
+  concurrent non-STW collector (requires rewriting incminimark's
+  tracing/evacuation).
+- **Standing rulings (2026-12):**
+  - *Aspect-layer concurrency:* `pyre-object/src/objlock.rs` (`LockFamily`,
+    13 striped lock tables declared at their use sites) and
+    `majit-gc/src/critical_section.rs` are
+    **provisional interim debt** (`rework.md` F23), not permanent policy;
+    concurrency policy belongs in `majit-gc` / the aspect layer, not inside
+    `pyre-object`.
+  - *TLS discipline:* thread-local state is legitimate for genuinely
+    per-thread state (TLABs, mutator contexts) or a port of an upstream
+    GIL-justified singleton that cites its upstream owner at the site, never
+    for unsynchronized shared mutable state.
+  - *Process-global shared JIT (F20):* per-thread `JIT_DRIVER` /
+    `METAINTERP_SD` (and disabling the JIT under `PYRE_GIL=0`) is **not** the
+    target; the target is a process-global shared JIT with free-threading
+    concurrency support and JIT enabled under `PYRE_GIL=0`.
 
 ### 3.4 Backends: three thin backends, not six hand-written
 
@@ -262,6 +227,11 @@ bottleneck (compile latency, missing patterns), the recourse ladder is: fix
 usage → dynasm fast path → upstream Cranelift work — not a hand-written pyre
 backend.
 
+SIMD vectorization (`optimizeopt::vector`) is currently Cranelift-only and
+default-OFF (`dynasm` and `wasm` report `vector_register_size() == 0`).
+Bringing vector lowering (x86 SSE/AVX and AArch64 NEON) to `dynasm` is an open
+performance parity gap (`rework.md` P9), not an intentional omission.
+
 ### 3.5 What is explicitly *not* on the map (anti-roadmap)
 
 Each item below was built by PyPy, measured, and deleted or abandoned —
@@ -271,7 +241,8 @@ why the original failed:
 
 - **Pluggable object spaces** (thunk/taint/logic/proxy spaces). The objspace
   *interface* stays; runtime-swappable semantics died — JIT-hostile,
-  dispatch-costly. Security = rsandbox at the translation layer instead.
+  dispatch-costly. Security = `pyre-sandbox` + `host_seam::sys` + Linux
+  `seccomp` (§1, §3.9) instead.
 - **Multimethod dispatch + table slicing** in the object space.
 - **Two-modules-per-type** layout; EU-era std-objspace shapes generally.
 - **High-level backends / ootype** (JVM/CLI/JS). pyre-wasm is not this: it
@@ -291,6 +262,11 @@ why the original failed:
   compiler front-end is not an extension point.
 - **Naive refcounting**, conservative GC as default, or any GC not derived
   from the incminimark lineage.
+- **Explicitly out-of-scope PyPy modules.** `_continuation` (stacklets/continulets,
+  deferred indefinitely), `_vmprof`, `_jitlog`, `_cppyy`, `micronumpy`,
+  `_rawffi`, and removed CPython modules (`crypt`) are not pyre porting
+  targets. Likewise, CPython-only internal modules absent from PyPy
+  (`_datetime`, `_testlimitedcapi`) stay out of scope per `AGENTS.md`.
 
 **Anti-roadmap vs. provisional alternatives — a distinction.** The
 exclusions above concern *re-adopting a mechanism PyPy abandoned* (ropes,
@@ -359,27 +335,25 @@ layers, unevenly:
   `VirtualRefInfoHandle` already invert exactly this direction for the two
   objects `apply_jit` builds out of metainterp, and a third seam for
   `MetaInterpStaticData` needs no new edge. Seven `missing_task_leaf` sites
-  exist across that driver and only two are JIT-related.
+  exist across that driver and three are JIT-related (`task_pyjitpl_lltype`
+  holds two, `task_jittest_lltype` holds one).
 
   What is genuinely missing is narrower than the stub suggests. The heaviest
   part of `apply_jit` — the generated `portal_runner` / `ll_portal_runner` — is
   already ported, by hand and with per-line citations, into pyre-jit's
   `call_jit.rs`; `make_args_specifications`, `make_jitcodes`,
   `make_virtualizable_infos`, `build_meta_interp` and `finish_setup_descrs` all
-  have covered counterparts. The gap is the graph-rewrite family
-  (`rewrite_can_enter_jits`, `rewrite_jitcell_accesses`,
-  `rewrite_set_param_and_get_stats`, `rewrite_force_virtual`,
-  `rewrite_force_quasi_immutable`, `add_finish`, `make_driverhook_graphs`,
-  `create_jit_entry_points`) together with `inline_inlineable_portals` and
-  `prejit_optimizations`. Mutable graph rewriting now exists in
-  `majit-translate::register_configured_jitdrivers`: with `PYRE_PORTAL_SPLIT=1`, it copies
-  and splits the interpreter graph before its merge point, following
-  `WarmRunnerDesc.split_graph_and_record_jitdriver`. This does not yet supply
-  `rewrite_jit_merge_point`'s original-portal/runner rewrite or move production
-  tracing onto the split graph. The remaining boundary is the consumers of
-  those graphs and the outstanding rewrite passes, not crate layering or a
-  complete absence of mutable graphs. `warmspot-portal.plan.md` records the
-  subsequent split-portal probes and their remaining runtime dependencies.
+  have covered counterparts. Mutable graph rewriting (`split_portal: true`,
+  always on for 3 of 4 registered `JitDriver`s — `eval_loop_jit`,
+  `generatorentry_portal`, `tuple_hash_portal`; `unpackiterable_portal` keeps
+  `split_portal: false`) and `codewriter/support.rs::rewrite_jit_merge_point` /
+  `rewrite_jit_merge_points` have landed in `majit-translate`. The remaining
+  gap is the rest of the graph-rewrite family (`rewrite_can_enter_jits`,
+  `rewrite_jitcell_accesses`, `rewrite_set_param_and_get_stats`,
+  `rewrite_force_virtual`, `rewrite_force_quasi_immutable`, `add_finish`,
+  `make_driverhook_graphs`, `create_jit_entry_points`) together with
+  `inline_inlineable_portals`, `prejit_optimizations`, and moving production
+  tracing onto the split graph.
 - **A second codewriter runs at runtime.** majit-translate's
   `transform_graph_to_jitcode` consumes a `FunctionGraph` once per build;
   pyre-jit's `transform_graph_to_jitcode` consumes a user `CodeObject`, is
@@ -392,250 +366,55 @@ layers, unevenly:
   tracked generation defect whose convergence target is majit-translate's
   codewriter.
 
-**Measured cost, re-measured 2026-08-26** (dynasm release binary, best-of-3
-`time.process_time()`, one million iterations, both loop shapes run against
-CPython 3.14 and PyPy 7.3.20 on the same machine). The cliff moved rather than
-vanished. On a **call-free** hot loop pyre now pays nothing for either hook —
-0.0042 s profiled against 0.0042 s bare. On a loop that **calls** a small
-function every iteration it still pays two orders of magnitude: 272–328× for
-`sys.setprofile` and 178–215× for `sys.settrace` across runs, where CPython
-pays 2.5–3.3× and PyPy about 1× and stays compiled. The charge is therefore
-per *call event*, not per profiled frame, and the earlier 1168–2836× figure is
-superseded — it was taken before the bracket below landed.
+**Profile and trace hooks across the portal.** The portal boundary now
+preserves upstream's activation bracket and C-profile reporting:
+`portal_activation_bracketed` / `portal_activation_return_trace` /
+`portal_activation_leave` (`pyre-jit/src/eval.rs`) bracket the portal with
+`call_trace` / `return_trace` (narrowing the per-frame skip gate to
+`!frame_root.frame().get_w_f_trace().is_null()`), `is_being_profiled` is a
+portal green separating profiled and unprofiled cells, and
+`residual_call_c_profile_frame` (`call_jit.rs`) +
+`walker_foldable_runtime_helper` (`residual_call.rs`) record profiled calls as
+opaque residuals delivering `c_call`/`c_return` without aborting compilation.
+Call-free profiled hot loops pay zero overhead. What remains open is
+per-event cost on profiled **call-bearing** loops (~1.1 µs/event vs PyPy's
+0.4 ns, measured 2026-08-26): `inline_call.rs` declines inlining when
+`ec_hook_installed()`, sending Python callees through a slow residual
+(`call_user_function_with_ctx`) instead of tracing `call_valuestack` /
+`funccall_valuestack` — a direct symptom of the opaque objspace (§3.8). That
+attribution is a hypothesis, not a measurement: the 2026-08-26 control
+measurement only established that compiling with the recorder beats aborting
+compilation.
 
-Event counts still match, which is what licenses the comparison: at a million
-iterations all three runtimes report the same `call` / `return` / `c_call`
-multiset. pyre additionally reports 28 `importlib._bootstrap` weakref-callback
-frames that reference counting had already reclaimed before the profiled
-window opened — a collector-timing difference outside the loop body, 0.003% of
-the events, and not JIT-attributable, since it survives `PYRE_NO_JIT=1`.
-
-**The missing bracket is restored, and the falsification below came back
-clean.** Upstream brackets the portal itself: `PyFrame.execute_frame` wraps
-`dispatch` — the function that carries the merge point and nothing else — in
-`ExecutionContext.enter`, `call_trace`, then `return_trace` and `leave` in
-`finally` clauses. pyre had put that bracket *inside* the plain dispatch body
-(`eval_frame_plain_with_resume`) and left the JIT dispatch body bare. It no
-longer does: `eval_with_jit_inner` now calls `call_trace` and `return_trace`
-around the portal, and `frame_tracing_active` — the gate that had been sending
-every traced or profiled frame down `execute_frame_plain` — is narrowed to the
-per-frame `!frame.get_w_f_trace().is_null()`. The global `profilefunc` and
-tracefunc disjuncts are gone and no events went missing, which is exactly what
-this entry predicted. **The gate is no longer the implementation of frame
-events for JIT-eligible frames**, and a profiled call-free loop now measures
-the JIT.
-
-**The two hooks failed for different reasons, and the obvious repair of the
-second one is unsound.** Every number in the next three paragraphs is the
-diagnosis as it stood before the recorder landed; what replaced it is measured
-at the end of this section. Under `MAJIT_STATS=1` on the call-bearing loop,
-`sys.settrace` keeps its compilation — `loops_compiled=4`, `loops_aborted=0`,
-`guard_failures=3`, a summary line byte-identical to the bare arm's — so its
-whole cost is executed per-call dispatch inside compiled code. `sys.setprofile`
-instead *loses* the compilation: `loops_compiled` falls 4 → 1 and
-`loops_aborted` rises 0 → 5, and after the fifth the green key is banned
-(`abort_ceiling_banned=1`), so the next 174,776 attempts are refused outright
-and the loop runs interpreted for the rest of the run.
-
-Those five are reported as `abrt_bridge` with all three `giveup_*` splits
-reading 0, i.e. they take the reason ladder's fourth rung — nothing staged,
-fall back to `AbortReason::Generic`, whose integer *is* `ABORT_BRIDGE`. That
-rung has no upstream counterpart: every `SwitchToBlackhole` upstream takes its
-`Counters.ABORT_*` as a constructor argument, so a reason cannot be absent
-there. `PYRE_FBW_DEBUG_ABORT` supplied the name the counters cannot:
-`DispatchError::ProfiledResidualCall`.
-
-The walker declined a residual call made from a profiled frame because a
-builtin callee owes `c_call` / `c_return`, and the walker *decides* that call —
-folding or residualising it — rather than tracing through the arm that reports
-it, so a trace taken there would run its tail silently. That was right for a
-builtin, and it was applied to every callee; the site's own comment recorded the
-widening as known: a `CallFn` naming a Python callee "owes no `c_call` either,
-but the fold gives the walker no way to tell".
-
-**Narrowing it to upstream's line was tried on 2026-08-26 and reverted.**
-`call_valuestack` diverts only `is_builtin_code(w_func)`, the plain `CallFn`
-shape carries the callable as operand 0, and a `GuardValue` pins the
-recording-time answer so that a later builtin at that site side-exits. All of
-that works: with it, the three arms compile identically and the fixture's own
-event multiset is unchanged. It is still wrong, and
-`profile_hook_armed_before_a_hot_loop` fails on all three backends because of
-it. Admitting the trace for the Python call also admits every **folded**
-builtin in the same loop body, and a fold never reaches that dispatcher at
-all — so `len`'s `c_call` / `c_return` stop firing while `callee`'s `call` /
-`return` keep coming. The decline on the Python call was what protected the
-folded builtin. That fixture says so in advance, and it is right: the gate can
-only narrow "with the reporting to back it up".
-
-So the ordering was fixed, and it is the opposite of the tempting one: the
-reporting has to be **recorded into the trace** before the decline can narrow.
-
-**That is what landed, and the reporting turned out not to need a new trace
-op.** Upstream's own `test_cprofile_builtin` unpacks exactly one loop out of a
-profiled `lst.append` / `lst.pop` pair, so "record, not decline" is upstream's
-answer and not an invention. The invention is only the mechanism, and the shape
-is forced by `resume_snapshot.rs`: pyre's blackhole re-enters Python bytecode
-only, so any walker-emitted guard resumes at the enclosing opcode boundary and
-a three-op bracket — recorded `c_call`, fold, recorded `c_return` — cannot
-exist. Resuming *at* the CALL fires `c_call` twice; resuming *past* it skips
-the builtin. The bracket has to be one residual whose leaf is
-`baseobjspace.py call_args_and_c_profile`, which is also upstream's line.
-
-pyre already had that leaf, reached through the `profile_frame` parameter
-`call_valuestack` threads down to `call_function_carrier_with_mode`. What it
-did not have was any residual that passed a frame: `flatten.rs
-lower_simple_call_hlop_to_insn` collapses the whole Python CALL to a frameless
-`RuntimeHelperKind::CallFn` residual, so the reporting arm existed in no
-jitcode the walker walks. So the three CALL-family helpers now take
-`call_valuestack`'s own diversion themselves
-(`call_jit.rs residual_call_c_profile_frame`): a residual of one of them *is*
-the bytecode's dispatch, which settles by construction the distinction
-`c_profile_frame` draws between the bytecode's call and one made inside
-`descr_call`, and the executing frame is the context's top frame. The gate is
-upstream's, `frame.get_is_being_profiled() and is_builtin_code(w_func)`, asked
-on the raw callable before the `_Method` unwrap, exactly where `eval.rs`'s own
-CALL asks it. One helper covers tracing, compiled code and the blackhole
-alike, because all three call `bh_call_fn_N`.
-
-The walker's remaining job is the small half: keep those calls reachable.
-`walker_foldable_runtime_helper` answers `RuntimeHelperKind::None` for the
-three while a profiler is installed, so every fold, every descent into a
-builtin's jitcode and the `CALL_ASSEMBLER` door decline exactly as they do for
-a shape they cannot handle, and the uniform decline path is the generic
-residual. The two doors into a *Python* callee were already closed by
-`ec_hook_installed`, which is why the frame-level `call` / `return` never
-needed this. The `iIRd` dispatcher carries the same binding: it has call folds
-of its own and never had a profiled decline, which cost nothing only for as
-long as `iRd`'s decline aborted the whole trace ahead of it, and would have
-been a live hole the moment that decline went.
-
-One claim examined along the way did not survive: that the method-form
-dispatcher carries no profiled decline and so already drops events for a bound
-builtin. Measured on `lst.append` / `lst.pop` in a hot profiled loop, pyre
-reports 5000 of each, and so does CPython, and both
-`profile_hook_armed_before_a_hot_loop` and
-`profile_hook_c_call_is_bytecode_level_only` pass.
-
-Two smaller defects fell out of the same investigation and are fixed.
-`function.py`'s `is_builtin_code` — unwrap a `_Method`, take the function's
-code, ask whether that code is a `BuiltinCode` — had been ported as a
-forwarder to the gateway predicate, which answers a different question about a
-different object; it was dead code, and reviving it as the real port is what
-lets any of the tests above be written correctly. And `PyFrame::call` gated
-its whole `_flat_pycall`-shaped fast path on `!get_is_being_profiled()`, where
-`call_valuestack` diverts only `is_builtin_code(w_func)` and lets a `Function`
-keep `funccall_valuestack`; that conjunct is now upstream's. Narrowing it
-changed nothing about the cliff — `loops_compiled=1 loops_aborted=5` identical
-before and after — so it is recorded as parity, and as a refuted hypothesis
-rather than a fix.
-
-**What upstream does not do.** It does not fold the tracing state away.
-`ExecutionContext` declares `_immutable_fields_` with `profilefunc?` and
-`w_tracefunc?`, yet the recorded traces read both as ordinary fields and guard
-them, and the comment directly above that declaration says so: the fields
-"should be known to a constant … but they're not". They are cheap because
-they sit on the entry bridge, once per frame activation — not because they
-disappear. Nor would the declaration help here: `quasi_immut_descr` requires a
-constant struct operand, and pyre's `ec` is a portal red (`PYPYJIT_RED_VARS`),
-so it is never one. The per-opcode half is a different mechanism again —
-`dispatch_bytecode`'s explicit `we_are_jitted()` arm tests the *per-frame*
-`w_f_trace` through the virtualizable `debugdata`, not the global tracefunc.
-
-**The green's two halves land differently here, and pyre already holds the one
-that survives.** `is_being_profiled` is a portal green
-(`pypyjit_driver_layout.rs`) and `driver.rs make_green_key(code_ptr, pc,
-is_being_profiled)` mints from it, so the profiled state does get its own cell,
-counter and procedure token: `profile_hook_c_call_is_bytecode_level_only`
-compiles 14 loops for its 7 arms, two keys each, which is that separation
-counted rather than assumed.
-
-The other half — folding `get_is_being_profiled()` out of the unprofiled trace
-— has nothing to fold. Upstream's branch is foldable because the JIT records
-through `call_valuestack` itself, so the test is an operation in the trace.
-pyre residualises the call, and the branch lives inside `call_jit.rs
-bh_call_fn_impl` where no recorded operation corresponds to it. Every read of
-the flag in `pyre-jit` and `pyre-jit-trace` sits at trace time, at green-key
-mint, or at portal entry — none per call in a compiled body — and
-`funccall_valuestack`, whose `PyFrame::call` conjunct is discussed above, is
-reached only from `pyre-interpreter`'s own CALL. This is §3.8's theme arriving
-at the cost model: the opaque objspace has already hidden the branch the fold
-was for, so the green cannot be where the remaining cost goes.
-
-**Falsification, run 2026-08-26 — passed.** The prediction was that restoring
-the activation bracket would leave event counts unchanged with the gate still
-in place, and would then let the gate's `profilefunc`/global-tracefunc
-disjuncts be dropped without losing events. Both held: the gate now reads only
-the per-frame `w_f_trace` and the `call`/`return`/`c_call` multisets are
-unchanged, so the bracket was what the gate was standing in for.
-
-**The recorder landed, and a built control says it paid.** The decline is
-gone: `residual_call_c_profile_frame` gives the three CALL-family residual
-helpers `call_valuestack`'s C-profile diversion, and
-`walker_foldable_runtime_helper` withholds only the *fold identity* of those
-three helpers from a profiled walk, so the call is recorded as an opaque
-residual instead of aborting the trace. `DispatchError::ProfiledResidualCall`
-no longer exists.
-
-Measured against a binary built at this commit's own parent — the only valid
-control, since `PYRE_JIT=0` moves the bare arm as well as the profiled one and
-so is not one — on a hot profiled loop, five interleaved repetitions on a quiet
-machine, reported as ns/event because the bare arms are ~1 ms and divide out:
-
-| shape | control | with the recorder | |
-|---|---|---|---|
-| builtin callee (`len`) | 999–1019 | 788–826 | **1.27x** |
-| Python callee | 1305–1328 | 1136–1183 | **1.17x** |
-
-`MAJIT_STATS=1` on the same script gives the mechanism rather than the effect.
-The control reads `loops_compiled=3 loops_aborted=10`, with all ten on the
-reason ladder's fourth rung (`abrt_bridge=10`, `abrt_unclassified_default=10`)
-and two green keys banned outright (`abort_ceiling_banned=2`,
-`abort_ceiling_refused=2`). This tree reads `loops_compiled=5
-loops_aborted=0`, every abort counter at zero, and `caro_backedge` falls 12 → 4
-because a banned key keeps re-entering the merge point it can never compile.
-
-The successor claim this entry now stands or falls by: **the remaining cost is
-neither the bracket, the recorder, nor the green.** The bracket is landed and
-falsified-as-predicted; the recorder is landed and measured above; and the
-green cannot be it, for the reason given two paragraphs up — pyre has the half
-that separates cells and there is no per-call branch left to fold. Yet a
-profiled call-bearing loop still runs ~1.1 µs/event against pypy's 0.4 ns and
-CPython 3.14's 48.5, so the third mechanism the previous claim named as a
-falsifier IS in play, and naming it is the next step rather than a contingency.
-
-The first place to look is what a profiled compiled caller does with a callee
-it may not inline. `inline_call.rs` declines on `ec_hook_installed()` for any
-installed hook — correctly, since the walker has no route to record
-`executioncontext.py`'s `_trace`, which calls back into app-level Python — so
-the callee becomes a residual reaching `call_user_function_with_ctx`, where the
-plain interpreter's CALL would have taken `funccall_valuestack`'s
-`_flat_pycall`-shaped fast path. That is a hypothesis, not a measurement: the
-control above says compiling is better than not compiling, not that the
-compiled path is close to what it could be.
+*Do not retry:* narrowing the old profiled-call decline to upstream's
+`is_builtin_code(w_func)` line alone, without the recorder. It was tried on
+2026-08-26 and reverted. Admitting the trace for a Python callee also admits
+every **folded** builtin in the same loop body, and a fold never reaches the
+reporting dispatcher, so `len`'s `c_call` / `c_return` stop firing while the
+callee's `call` / `return` keep coming
+(`profile_hook_armed_before_a_hot_loop` fails on all three backends). The
+reporting has to be recorded into the trace before any decline narrows. It is
+one residual, not a three-op bracket: the blackhole re-enters at an opcode
+boundary, so resuming *at* the CALL fires `c_call` twice and resuming *past*
+it skips the builtin.
 
 
 ### 3.8 The fold layer: hand-written compensation for an opaque objspace
 
-pyre records traces through 63 `try_walker_specialize_*` functions — 59 in
-`jitcode_dispatch/specialize.rs`, one in `residual_call.rs`
-(`load_deref`) and three in `inline_call.rs` (`instance_iter`,
-`instance_next`, `generator_next`) — described by the 70 rows of
-`SPEC_FOLD_ROWS` (one fold can back several rows, and row-less folds exist).
-Four of those rows are not folds at all: every label ending in `_descent` —
-`subscr_tuple_descent`, `binary_op_descent`, `compare_op_descent` and
-`builtin_len_descent` — carry a row only so they can be suppressed and A/B'd
-like the fold they replaced. Three of the four (`subscr_tuple_descent`,
-`binary_op_descent`, `compare_op_descent`) are orthodox sub-walks through a
-`try_walker_orthodox_*` entry, while `builtin_len_descent` gates the generated
-gateway shortcut in `inline_call.rs` instead. Counting them as debt
-overstates it by four; the fold count is 66. The three unary descent rows
-retired when `flatten` began emitting canonical codewriter `inline_call_r_r`
-operations to `descroperation::pos`, `neg` and `invert`. `pos` and `invert`
-enter those bodies with no residual-call gate. The `unary_neg` and `unary_not`
-rows were the residual fallback for a build whose bodies are unbound; those
-folds are retired too, and the sites fall through to the canonical inline-call.
-Nothing in this charter named that layer before 2026-08-26, which is itself
-the finding: it is the largest single adaptation in the tree.
+As of 2026-12-07, pyre records traces through **37** `try_walker_specialize_*`
+functions — **33** in `jitcode_dispatch/specialize.rs`, **1** in
+`residual_call.rs` (`load_deref`) and **3** in `inline_call.rs`
+(`instance_iter`, `instance_next`, `generator_next`) — described by the **41**
+rows of `SPEC_FOLD_ROWS` (down from 63 functions / 70 rows on 2026-09-27; one
+fold can back several rows, and row-less folds exist). **Two** of those rows
+are not folds at all: the labels ending in `_descent` — `binary_op_descent` and
+`compare_op_descent` — carry a row only so they can be suppressed and A/B'd
+like the fold they replaced (`subscr_tuple_descent` and `builtin_len_descent`
+have since retired). Both remaining `_descent` rows are orthodox sub-walks
+through `try_walker_orthodox_*` entries. Counting them as debt overstates it by
+two; the net hand-written fold count is **39**. Nothing in this charter named
+that layer before 2026-08-26, which is itself the finding: it is the largest
+single adaptation in the tree.
 
 Re-derive every number here before citing it; this section has published
 two miscounts, and both survived because the recipe beside them did not run.
@@ -643,19 +422,21 @@ Every command below is quoted as it must be typed.
 
 * Rows — select the complete `spec_folds!` invocation by its symbol boundaries:
   `sed -n '/^spec_folds! {/,/^}/p' pyre/pyre-jit-trace/src/jitcode_dispatch/diag.rs | rg -cF '=> ("'`
-  answers 70; replacing the final matcher with `rg -cF '_descent"'` answers
-  the 4 descent rows. A fixed line range is invalid here: the previous range
+  answers **41**; replacing the final matcher with `rg -cF '_descent"'` answers
+  the **2** descent rows. A fixed line range is invalid here: the previous range
   ended before the macro did and published a stale count.
   `-F` is load-bearing: without it the `(` is an unclosed regex group and
   `rg` exits 2 rather than counting.
-* Definitions — `rg -c` reports one count *per file*, so it answers 59/1/3
-  rather than 63. Sum the matches instead:
-  `rg -o 'fn try_walker_specialize_' pyre/ majit/ -g '*.rs' | wc -l`.
+* Definitions — `rg -c` reports one count *per file*, so sum the matches
+  instead:
+  `rg -o 'fn try_walker_specialize_' pyre/ majit/ -g '*.rs' | wc -l` answers **37**.
   The descent entries are a separate population:
-  `rg -o 'fn try_walker_orthodox_' pyre/ majit/ -g '*.rs' | wc -l` answers 18.
+  `rg -o 'fn try_walker_orthodox_' pyre/ majit/ -g '*.rs' | wc -l` answers **41**
+  (up from 18).
 * Corpus — `ls pyre/bench/synth/*.py | wc -l`. Non-recursive **on purpose**:
-  it answers 560. A recursive walk also sweeps archived subdirectories and
-  over-counts the active corpus. Do not "fix" this to a recursive `find`.
+  it answers **654** (up from 560). A recursive walk also sweeps archived
+  subdirectories and over-counts the active corpus. Do not "fix" this to a
+  recursive `find`.
 
 `specialize.rs`'s own line count moved seven times in seven commits and is
 not a usable identifier for a tree.
@@ -677,15 +458,15 @@ favour of the ported optimizer" — is not available as stated. Group by group:
 | frame / execution-context introspection | none at any layer; PyPy forces the virtualizable instead |
 | function-object construction | none |
 | callee inlining (`instance_next`, `kwonly_defaults_inline`) | none as a pass; `MIFrame.opimpl_inline_call` reaches the callee by tracing into it |
-| `_descent` rows — not folds | the descent itself (3 orthodox sub-walks) or the generated gateway shortcut (`builtin_len_descent`); the count is the 4 `_descent` rows above |
+| `_descent` rows — not folds | the descent itself (2 orthodox sub-walks: `binary_op_descent`, `compare_op_descent`) |
 
 The groups are explanatory, not a second manually maintained census. Their
 boundaries contain judgement calls (`set_add_method` may be read as a call or
 a heap mutation, and the `super` rows mix virtual construction with frame
 access), so attaching an independently edited `n` column made the table look
 exact while letting it disagree with `SPEC_FOLD_ROWS`. The reproducible split
-is 66 hand-written rows plus 4 `_descent` rows (3 orthodox sub-walks and one
-gateway shortcut), re-derived on 2026-09-27.
+is **39** hand-written rows plus **2** `_descent` rows, re-derived on
+2026-12-07.
 
 Four groups have only downstream cleanup upstream, three have nothing at all,
 and exactly one has a counterpart that is a pass rather than a consumer. So
@@ -694,64 +475,72 @@ interpreter** — making the objspace walkable — and not the porting of an
 optimizer pass. A1 is not weakened by this; the layer stays hand-written
 generation debt, but its stated repair is now the right one.
 
-**What was tried.** A gateway-wrapper pilot gave `math.sqrt` its own jitcode
-and a published `fnaddr`; the descent still declined on 433 transitive
-blockers and retired zero folds. On 2026-09-25 the same shape retired every
-`math` fold but `math_frexp`: each builtin is an interp2app gateway whose fast
-arm pins its domain before the C call and then calls one unboxed leaf, so the
-generic builtin descent walks it. A fast arm may not test the C result and
-fall back to the slow path, because the slow path has no executable address
-once that call has run. `frexp` followed on 2026-10-20: its gateway roots the
-mantissa box across the exponent box with `with_roots!` and packs them with
-`wraptuple2`, the shape `integer_divmod_pair` already descends. On 2026-09-26 the `str`
-`startswith`/`endswith` folds followed `find`/`rfind`/`count`: each
-gateway's fast arm now runs before the arity and keyword checks, whose kwargs
-scan did not lower and had kept the descent declining, and calls one elidable
-prefix leaf. The `builtin_fold1` / `builtin_fold2` rows (`abs`, `hash`,
-`ord`, `min`, `max`) followed the same day: each builtin is a gateway whose
-fast arm pins an exact int, float or `str` operand and either computes inline
-or calls one `elidable_cannot_raise` leaf the optimizer can hoist. A census over the whole corpus as it stood
-on 2026-08-31 — 521 synthetic fixtures then, every row observed — found
-no fold with `consulted=0`, so the layer is not merely carrying dead arms.
-`load_deref` alone never fires, and naming each of its early returns shows
-why: all 38 declines across the 359 fixtures holding a nested function report
-the same first guard, `OpRef::is_constant`, so its cell always arrives red.
-That is a missing capability rather than dead weight — closure-callee
-inlining needs the fold, the fold needs constant cells, and constant cells
-need the inlining.
+**Retirement status & uncensused gaps.** The `math`, `str` prefix/search,
+`builtin_fold1`/`builtin_fold2`, `type`/`isinstance`/`issubclass`/`hasattr`,
+`load_type_name_attr`, and unary-op folds have retired as gateway/objspace
+descent reached them (`try_walker_orthodox_*` grew from 18 → 41). Only 43 of
+654 synth fixtures carry a `spec-folds=` header (naming 29 distinct rows; 12
+of 41 rows have zero fixture coupling), so retirement is blocked by descent
+reach, not test headers. One uncensused recognition site remains outside
+`SPEC_FOLD_ROWS`: `observed_replay_safe_isinstance` in
+`try_execute_residual_call_via_executor_inner`.
 
-**What does not hold it in place.** 54 fixtures carry a `spec-folds=` header
-and they name 47 distinct rows between them (3 of those descent rows;
-`subscr_tuple_descent` is named by none), so
-23 of the 70 rows have no fixture coupling at all
-(`rg -o --no-filename --max-depth 1 'spec-folds=[^ ]+' pyre/bench/synth -g '*.py' | sed 's/spec-folds=//' | tr ',' '\n' | sort -u | wc -l`;
-`-o` must be spelled without `-h`, which is `rg`'s help flag).  Retirement
-is blocked by reach, not by headers.
+Two lessons from those retirements constrain the next ones. A gateway fast
+arm pins its domain *before* the C call and then calls one unboxed leaf; it
+may not test the C result and fall back to the slow path, because the slow
+path has no executable address once that call has run. And in `load_deref`,
+the **red-cell arm** (`try_walker_read_deref_cell`) now fires actively across
+the synth corpus, while the **constant-cell arm** still never fires for a
+circular reason: cells read out of the frame's cells region arrive red
+(`!OpRef::is_constant`), so constant-cell folding waits on closure-callee
+inlining while inlining waits on constant cells.
 
-**The bounded first step has been taken, and it does not settle the
-question.** The type-identity group — `builtin_type`, `builtin_isinstance`,
-`builtin_issubclass`, plus `builtin_hasattr` — left `SPEC_FOLD_ROWS` in
-`4953fb0edf8`, on the evidence that suppressing each one moved no stdout, no
-`[jit-stats]` counter and no wall clock. That is gate neutrality, not a
-descent: nothing in that change demonstrates the trace now carries the
-interpreter's own `abstract_isinstance_w` shape, and `isinstance` is still
-recognised outside the layer by the `observed_replay_safe_isinstance` test in
-`try_execute_residual_call_via_executor`, where it gates replay-safety, carries
-no row, and the census cannot see it. Read that
-commit's message with care — it claims five retirements including
-`load_type_name_attr`, but its diff never touches that identifier and the
-fold remains live in `try_walker_specialize_load_type_name_attr`.
+**Falsification.** A retirement counts against this entry only if `MAJIT_LOG=1`'s
+`--- trace (before opt) ---` shows the residual replaced by ordinary recorded
+operations matching `PYPYLOG=jit-log-opt:FILE pypy3` on the same fixture —
+not merely unchanged counters. If reach arrives for a group and its folds
+still cannot retire, reach is not the binding constraint and this entry must
+state what is.
 
-**Falsification.** A retirement counts against this entry only if the trace
-it leaves is the interpreter's own shape. `MAJIT_LOG=1`'s
-`--- trace (before opt) ---` must show the residual replaced by ordinary
-recorded operations, matching `PYPYLOG=jit-log-opt:FILE pypy3` on the same
-fixture. A retirement that only shows unchanged counters — as the four above
-do — proves the fold was not load-bearing, not that reach arrived. If reach
-does arrive for a group and its folds still cannot be retired, then reach is
-not the binding constraint and this entry is wrong: the layer would be
-compensating for something the descent cannot reach in principle, and the
-right response is to say what that is rather than to widen the descent again.
+### 3.9 Intentional Rust-substrate and CPython 3.15t adaptations
+
+To keep `rework.md` strictly focused on unintended parity and performance debt,
+the following verified source-level differences from PyPy/RPython are
+**deliberate adaptations** of the Rust / Cargo / CPython 3.15t substrate:
+
+- **CPython 3.15t compiler & observable surface.** RustPython's 3.15 compiler
+  and `Instruction` bytecode (`rustpython-compiler*`, `ruff`) replace PyPy's
+  `astcompiler/`. Observable 3.15t types, descriptors, and GC APIs
+  (`METHOD_DESCRIPTOR_TYPE`, `SLOT_WRAPPER_TYPE`, `METHOD_WRAPPER_TYPE`,
+  `CLASSMETHOD_DESCRIPTOR_TYPE`, `FrameLocalsProxy`, `flag_cpython_heaptype`,
+  `gc.freeze()`, `gc.is_finalized`, `SApplicationException` 1..3-arg throw
+  delegation) follow CPython 3.15t per `AGENTS.md`.
+- **Rust native-library backends (`pyre-native`).** `_ssl` (`rustls` +
+  `rustls-webpki`), `_hashlib`/`_blake2`/`zlib`/`bz2`/`_lzma`/CJK codecs
+  (`rustpython-common`), `_sre` (`rustpython-sre_engine`), `RBigInt`
+  (`malachite-bigint`), `math`/`cmath` (`pymath`/`num-complex`), and WTF-8
+  surrogate views (`rustpython-wtf8`) replace PyPy's OpenSSL/CFFI/RPython
+  engines while staying opaque outside Charon LLBC.
+- **Rust language & crate-layering adaptations.** Proc macros (`pyre-macros`,
+  `#[pyre_class]`, `#[jit_immutable_fields]`, `linkme`) replace RPython
+  metaclass bootstrap dynamism; `Err(PyError)` unifies `OperationError` and
+  `RaiseWithExplicitTraceback`; `majit-translate` extracts `majit-jitcode` and
+  `majit-ir` to break Cargo cycles and lowers Rust-only MIR shapes
+  (`result_exc`, `shadow_stack_erase`, `dyn_fat`, `rrustvec`); `OptContext`
+  splits borrows from `Optimizer` and defaults `remove_gctypeptr = true` for
+  headerless static singletons; `majit-ir` uses packed 8-byte `Operand` +
+  `CompileArena` + indirect `const_ptr_table` instead of GC-managed boxes.
+- **`majit-gc` Rust-substrate adaptations.** 8-byte `GcHeader` on `wasm32`
+  (storing `FORWARDSTUB.forw` in the upper 32 bits), extra header flag bits
+  13–15 (`FINALIZER_REGISTERED`, `FINALIZER_RUN`, `YOUNG_RAWMALLOC`), deferred
+  `oom_pending` signaling (no RPython exceptions inside the collector),
+  Rust-owned JIT remembered sets (`pending_gc_tables`, `pending_const_pools`),
+  and FIFO `StealerQueue` in `rgil.rs` (preventing macOS/futex starvation).
+- **Runtime sandbox & `cpyext` suffix gating.** Because `rustc` replaces
+  RPython's `genc`, `pyre-sandbox` pairs PyPy's runtime protocol/VFS/controller
+  with selective `host_seam::sys` (`feature = "sandbox"`) and Linux `seccomp`.
+  `_imp.extension_suffixes()` is gated on `feature = "cpyext"` so builds
+  without `cpyext` do not advertise an unusable loader suffix.
 
 ---
 
@@ -779,8 +568,8 @@ virtualizable design assumed per-frame identity; RPython's 1-red-arg frame
 shape is the convergence target.
 
 **N4 — Correctness gates.** `cargo check` + `cargo test` (both feature
-configs) green before commit; full benchmark suite (all 8) after JIT
-changes with no regressions; bit-exact CPython 3.14 parity for observable
+configs) green before commit; full benchmark suite (all 10) after JIT
+changes with no regressions; bit-exact CPython 3.15t parity for observable
 behavior; compliance-suite pass rate only moves up. Root-cause fixes only —
 no workaround modules, no tolerances.
 
@@ -823,7 +612,7 @@ with PyPy on the suite with the JIT never producing wrong answers. This
 phase outranks everything, because it is the part the reports proved *can*
 fail structurally (the 2007 JIT) and the part every later phase builds on.
 
-**Phase B — Language and stdlib completeness.** CPython 3.14 compliance ramp
+**Phase B — Language and stdlib completeness.** CPython 3.15t compliance ramp
 (regrtest enablement, test-infra rounds, GC-root classes of bugs), full
 built-in coverage, generators/async, memory-model soundness under the
 compliance suites. This is the "engineering after research" that PyPy
@@ -831,20 +620,27 @@ deferred; pyre schedules it as a standing workstream that grows as Phase A
 stabilizes, not as an afterthought.
 
 **Phase C — Adoption surfaces.** The two things history says decide real
-use: **C-extension compatibility** (choose and execute an HPy/cpyext-class
-strategy — with the rctypes failure and the cpyext cost curve as priors;
-target a decision document, then years of grind) and **no-GIL parallelism
-actually delivered** (thread scheduling, concurrent GC hardening, and the
-free-threading ecosystem story that CPython 3.13+ opened). no-GIL is pyre's
-principal differentiator against both CPython and PyPy; it must land as an
-aspect-layer property (§3.3), never as interpreter-source complexity.
+use: **C-extension compatibility** and **no-GIL parallelism actually
+delivered** (thread scheduling, concurrent GC hardening, process-global shared
+JIT under `PYRE_GIL=0`, and the free-threading ecosystem story that CPython
+3.13+ opened). On C extensions, PyPy-style `cpyext` is already substantially
+implemented behind non-default `feature = "cpyext"` (33.5k LOC,
+`include/pyre3.15t/`, `pyre/docs/cpyext.md`) as a **provisional / compatibility
+path**. **HPy (PyNI) is a parallel support target**: it is supported
+alongside `cpyext`, not as its replacement, and neither waits on the other.
+The rctypes failure and the cpyext cost curve stay as priors; the decision
+document (gh#376, still open) owns the remaining questions — the cffi-class
+path and how each surface holds under no-GIL and a moving GC. no-GIL is
+pyre's principal differentiator against both CPython and PyPy; it must land
+as an aspect-layer property (§3.3), never as interpreter-source complexity.
 
 **Phase D — Platform axes.** The validated axes of l×o×p, modernized:
 **wasm** as the p-axis (browser/edge/embedded — D11.1's reopened questions:
-size budgets, reduced builds, sandbox-by-substrate), **rsandbox** as the
-o-axis security aspect, cross-platform backend maturity (dynasm/AArch64/x86
-via cranelift). Each platform combination enters the supported matrix
-explicitly (§3.6) with its own CI, or stays experimental.
+size budgets, reduced builds, sandbox-by-substrate), **`pyre-sandbox`** (plus
+`host_seam::sys` and Linux `seccomp`) as the o-axis security layer,
+cross-platform backend maturity (dynasm/AArch64/x86 via cranelift). Each
+platform combination enters the supported matrix explicitly (§3.6) with its
+own CI, or stays experimental.
 
 **Phase E — majit as a public framework.** The l-axis: majit as *the* way to
 give a Rust interpreter a tracing JIT — the role RPython proved with
