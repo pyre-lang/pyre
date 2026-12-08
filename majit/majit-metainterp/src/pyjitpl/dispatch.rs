@@ -1531,14 +1531,17 @@ fn report_symbolic_residual_call_target_once(func: i64, arg_classes: Option<&str
 
 /// Refuse a `BC_RECURSIVE_CALL_*` before its call has run.
 ///
-/// `pyjitpl.py do_residual_call` writes the call's result
-/// (`make_result_of_lastop`) before anything can raise `SwitchToBlackhole`,
-/// so a blackhole resumed after the opcode always finds its result register
-/// filled. A walk that refuses the call has run nothing and written nothing:
-/// converting the post-decode framestack would resume past the call and read
-/// whatever the result register held before. Refuse it the way an unbound
-/// residual target is refused, so the portal replays the source arm.
-fn refuse_unexecuted_recursive_call(ctx: &mut TraceCtx) -> TraceAction {
+/// `MIFrame.do_recursive_call` normally executes the portal runner and
+/// `make_result_of_lastop` fills the result before cancellation. When the
+/// runtime cannot execute that call, `convert_and_run_from_pyjitpl` must
+/// receive its pre-call position and registers. A committed prefix cannot
+/// be replayed, and its post-call result does not exist yet.
+fn refuse_unexecuted_recursive_call(ctx: &mut TraceCtx, frame: &mut MIFrame) -> TraceAction {
+    // `convert_and_run_from_pyjitpl` must execute an operation that never
+    // ran. A committed prefix prevents replaying the source arm, so retain
+    // this operation's pre-call position, not its decoded continuation.
+    frame.pc = frame.last_opcode_position;
+    frame.code_cursor = frame.last_opcode_position;
     ctx.symbolic_residual_abort = true;
     TraceAction::Abort
 }
@@ -4059,7 +4062,7 @@ where
         // (`refuse_unexecuted_recursive_call`). Routing to
         // `exec_recursive_call_assembler` would bake `portal_runner_adr == 0`
         // into `funcbox` (`compile_tmp_callback`).
-        refuse_unexecuted_recursive_call(ctx)
+        refuse_unexecuted_recursive_call(ctx, self.frames.current_mut())
     }
 
     /// pyjitpl.py `do_recursive_call(assembler_call=True)` for a
@@ -4125,7 +4128,7 @@ where
             | (Some(JitArgKind::Ref), Some(_))
             | (Some(JitArgKind::Float), Some(_))
             | (None, None) => {}
-            _ => return refuse_unexecuted_recursive_call(ctx),
+            _ => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
         }
 
         // The greens carry the portal green key (`get_assembler_token(greenargs)`),
@@ -4139,7 +4142,7 @@ where
         let (token_arc, _green_key) =
             match runtime.recursive_call_assembler_target(jd_index, green_values) {
                 Some(target) => target,
-                None => return refuse_unexecuted_recursive_call(ctx),
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
             };
 
         let opcode_has_reds = !reds_i.is_empty() || !reds_r.is_empty() || !reds_f.is_empty();
@@ -4183,17 +4186,17 @@ where
             // `funcbox = ConstInt(portal_runner_adr)`. `direct_assembler_call`
             // records CALL_ASSEMBLER over the red boxes. No fresh allocation.
             if portal_runner_adr == 0 || portal_calldescr.is_none() {
-                return refuse_unexecuted_recursive_call(ctx);
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
             }
             let Some(calldescr) = portal_calldescr
                 .as_ref()
                 .and_then(|descr| descr.as_call_descr())
             else {
-                return refuse_unexecuted_recursive_call(ctx);
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
             };
             portal_arg_classes = calldescr.arg_classes();
             if n_green_i + n_green_r + n_green_f != green_values.len() {
-                return refuse_unexecuted_recursive_call(ctx);
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
             }
             portal_raw_i.extend_from_slice(&green_values[..n_green_i]);
             portal_raw_r.extend_from_slice(&green_values[n_green_i..n_green_i + n_green_r]);
@@ -4229,15 +4232,15 @@ where
             // reds in `extract_live` order together with an owner box.
             let (fresh_values, fresh_owner) = match sym.recursive_fresh_entry_reds() {
                 Some(pair) => pair,
-                None => return refuse_unexecuted_recursive_call(ctx),
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
             };
             let fresh_capacities = match sym.recursive_fresh_entry_vable_capacities() {
                 Some(capacities) => capacities,
-                None => return refuse_unexecuted_recursive_call(ctx),
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
             };
             let (alloc_fp, fresh_free_fp) = match sym.recursive_fresh_alloc_free_targets() {
                 Some(targets) => targets,
-                None => return refuse_unexecuted_recursive_call(ctx),
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
             };
             // The trace-time fresh state stands in for the residual allocator's
             // result (byte-identical by construction — both build a fresh state,
@@ -4264,7 +4267,12 @@ where
                         // an extra portal red (`do_recursive_call`).
                         let cap = match capacities.next() {
                             Some(cap) => cap,
-                            None => return refuse_unexecuted_recursive_call(ctx),
+                            None => {
+                                return refuse_unexecuted_recursive_call(
+                                    ctx,
+                                    self.frames.current_mut(),
+                                );
+                            }
                         };
                         let cap_arg = OpRef::const_int(cap);
                         let alloc_result = ctx.call_ref_typed_with_effect(
@@ -4279,11 +4287,11 @@ where
                         arg_types.push(majit_ir::Type::Ref);
                         idx += 1;
                     }
-                    _ => return refuse_unexecuted_recursive_call(ctx),
+                    _ => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
                 }
             }
             if capacities.next().is_some() {
-                return refuse_unexecuted_recursive_call(ctx);
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
             }
         }
 
@@ -4936,8 +4944,18 @@ where
         let opref = frame.ref_regs[reg].expect("jitcode ref register was uninitialized");
         (
             opref,
-            ctx.box_bits(opref)
-                .expect("jitcode concrete ref register was uninitialized"),
+            ctx.box_bits(opref).unwrap_or_else(|| {
+                let producer = ctx.recorder.materialize_ops().into_iter().find(|op| op.pos().get() == opref);
+                panic!(
+                    "jitcode concrete ref register was uninitialized: {} r{} at pc={} box={:?} producer={:?} ints={:?}",
+                    frame.jitcode.name,
+                    reg,
+                    frame.last_opcode_position,
+                    opref,
+                    producer,
+                    frame.int_regs.iter().map(|op| op.and_then(|op| ctx.box_bits(op))).collect::<Vec<_>>(),
+                )
+            }),
         )
     }
 
@@ -8757,6 +8775,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn newframe_portal_depth_is_balanced_by_dispatch_return() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let mut builder = JitCodeBuilder::new();
+        builder.int_return(0);
+        let portal = Arc::new(builder.finish());
+        portal.set_jitdriver_sd(0);
+        let mut meta = crate::pyjitpl::MetaInterp::<()>::new(0);
+        meta.portal_call_depth = -1;
+        meta.newframe(portal, None);
+        assert_eq!(meta.portal_call_depth, 0);
+        let mut frame = meta.framestack.pop().unwrap();
+        let depth = Rc::new(Cell::new(meta.portal_call_depth));
+        let mut ctx = TraceCtx::for_test(0);
+        ctx.portal_call_depth_fn = Some(Box::new({
+            let depth = depth.clone();
+            move || depth.get()
+        }));
+        ctx.portal_call_depth_adjust_fn = Some(Box::new({
+            let depth = depth.clone();
+            move |delta| depth.set(depth.get() + delta)
+        }));
+        frame.int_regs[0] = Some(ctx.const_int(42));
+        let mut frames = crate::pyjitpl::MIFrameStack::new(frame);
+        let mut machine = JitCodeMachine::<DummySym, _>::with_framestack(&mut frames, &[], &[]);
+        let action = machine.run_to_end(
+            &mut ctx,
+            &mut DummySym,
+            &RecursivePortalWithoutJitcodeRuntime,
+        );
+        assert!(matches!(action, TraceAction::Finish { .. }));
+        assert_eq!(depth.get(), -1);
+    }
+
+    #[test]
+    fn recursive_call_refusal_after_effects_resumes_at_call() {
+        extern "C" fn prefix() {
+            RECURSIVE_CALLEE_ARG.with(|c| c.set(c.get() + 1));
+        }
+        RECURSIVE_CALLEE_ARG.with(|c| c.set(0));
+        let mut caller = JitCodeBuilder::new();
+        let prefix_fn = caller.add_fn_ptr(prefix as *const ());
+        let mut effect = residual_effect(majit_ir::descr::ExtraEffect::CannotRaise);
+        effect._write_descrs_fields = Some(vec![Arc::new(
+            majit_ir::descr::SimpleFieldDescr::new_with_name(
+                u32::MAX,
+                0,
+                std::mem::size_of::<usize>(),
+                Type::Int,
+                false,
+                majit_ir::descr::ArrayFlag::Signed,
+                "counter".to_string(),
+                "counter",
+            ),
+        )]);
+        caller.residual_call_void_canonical_via_target_with_effect_info(prefix_fn, &[], effect);
+        caller.load_const_i_value(5, 42);
+        let call_pc = caller.current_pos();
+        caller.recursive_call_int(0, 0, &[], &[(JitArgKind::Int, 5)]);
+        caller.int_return(0);
+        let caller = caller.finish();
+        let mut ctx = TraceCtx::for_test(0);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut DummySym,
+            &caller,
+            0,
+            &RecursivePortalWithoutJitcodeRuntime,
+            &[],
+        );
+        assert!(matches!(action, TraceAction::Abort));
+        assert_eq!(RECURSIVE_CALLEE_ARG.with(|c| c.get()), 1);
+        let frames = ctx.aborted_framestack.as_ref().expect("committed prefix");
+        assert_eq!(frames.frames.last().unwrap().pc, call_pc);
+        assert_eq!(frames.frames.last().unwrap().code_cursor, call_pc);
+        crate::take_residual_committed();
+    }
+
     /// Production `ClosureRuntimeWithResolver` leaves `portal_jitcode` None
     /// and puts the extracted portal on `jitdrivers_sd[jd].mainjitcode`
     /// (`call.py grab_initial_jitcodes`). Inline must still
@@ -9654,6 +9751,7 @@ mod tests {
     struct RecursivePortalMergePointRuntime {
         portal: std::sync::Arc<JitCode>,
         token: std::sync::Arc<majit_backend::JitCellToken>,
+        resolve_target: bool,
     }
 
     impl JitCodeRuntime for RecursivePortalMergePointRuntime {
@@ -9686,7 +9784,7 @@ mod tests {
             _jd_index: usize,
             _green_values: &[i64],
         ) -> Option<(std::sync::Arc<majit_backend::JitCellToken>, u64)> {
-            Some((self.token.clone(), 0))
+            self.resolve_target.then(|| (self.token.clone(), 0))
         }
 
         fn execute_recursive_assembler_int(
@@ -9702,6 +9800,59 @@ mod tests {
             };
             Some(arg + 100)
         }
+    }
+
+    #[test]
+    fn recursive_portal_cut_refusal_retains_entered_callee() {
+        let mut portal = JitCodeBuilder::new();
+        portal.load_const_i_value(0, 42);
+        let merge_pc = portal.current_pos();
+        portal.jit_merge_point(0, &[], &[], &[], &[0], &[], &[]);
+        portal.int_return(0);
+        let portal = Arc::new(portal.finish());
+        portal.set_jitdriver_sd(0);
+        let mut caller = JitCodeBuilder::new();
+        caller.recursive_call_int(0, 0, &[], &[]);
+        let continuation = caller.current_pos();
+        caller.int_return(0);
+        let mut sd = crate::MetaInterpStaticData::new();
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("frame", Type::Int)]);
+        jd.index = Some(0);
+        jd.result_type = Type::Int;
+        jd.no_loop_header = true;
+        sd.jitdrivers_sd.push(jd);
+        let mut ctx = TraceCtx::new(crate::recorder::Trace::new(), 0, Arc::new(sd));
+        let depth = std::rc::Rc::new(std::cell::Cell::new(0i32));
+        ctx.portal_call_depth_fn = Some(Box::new({
+            let depth = depth.clone();
+            move || depth.get()
+        }));
+        ctx.portal_call_depth_adjust_fn = Some(Box::new({
+            let depth = depth.clone();
+            move |delta| depth.set(depth.get() + delta)
+        }));
+        let mut frames = crate::pyjitpl::MIFrameStack::new(MIFrame::setup(
+            Arc::new(caller.finish()),
+            0,
+            None,
+            Some(&mut ctx),
+        ));
+        let runtime = RecursivePortalMergePointRuntime {
+            portal: portal.clone(),
+            token: Arc::new(majit_backend::JitCellToken::new(7)),
+            resolve_target: false,
+        };
+        let mut machine =
+            JitCodeMachine::<RecursiveFreshSym, _>::with_framestack(&mut frames, &[], &[]);
+        let action = machine.run_to_end(&mut ctx, &mut RecursiveFreshSym, &runtime);
+        assert!(matches!(action, TraceAction::Abort));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.frames[0].code_cursor, continuation);
+        assert!(Arc::ptr_eq(&frames.frames[1].jitcode, &portal));
+        assert_eq!(frames.frames[1].pc, merge_pc);
+        assert_eq!(frames.frames[1].code_cursor, merge_pc);
+        assert_eq!(depth.get(), 1);
+        assert_eq!(ctx.inline_frames.len(), 1);
     }
 
     #[test]
@@ -9750,6 +9901,7 @@ mod tests {
         let runtime = RecursivePortalMergePointRuntime {
             portal: portal.clone(),
             token: std::sync::Arc::new(majit_backend::JitCellToken::new(7)),
+            resolve_target: true,
         };
 
         let action =

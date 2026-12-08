@@ -6096,6 +6096,14 @@ pub struct StructLayout {
 pub type StructLayoutTable =
     std::rc::Rc<std::cell::RefCell<HashMap<majit_ir::descr::StructId, std::rc::Rc<StructLayout>>>>;
 
+/// Physical header storage and the source fact behind its annotation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeVecFieldLayout {
+    pub offset: usize,
+    pub optional: bool,
+    pub declared: bool,
+}
+
 /// Single field within a `StructLayout`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructFieldLayout {
@@ -7966,6 +7974,64 @@ impl CallControl {
     /// For `owner::field_name`, returns the full type of the field.
     pub fn field_type(&self, owner: &str, field_name: &str) -> Option<&str> {
         self.struct_fields.field_type(owner, field_name)
+    }
+
+    /// Native storage reserved for a by-value RustVec header. The source
+    /// field fact survives its pointer annotation; `heaptracker.all_fielddescrs`
+    /// and field accesses must flatten the same physical words.
+    pub(crate) fn native_vec_field_layout(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Option<NativeVecFieldLayout> {
+        if let Some((outer, inner)) = name.split_once('.') {
+            let layout = self.struct_layout_for(owner)?;
+            let field = layout.fields.iter().find(|field| field.name == outer)?;
+            if field.flag != majit_ir::descr::ArrayFlag::Struct {
+                return None;
+            }
+            let row = self
+                .struct_field_entries(owner)?
+                .iter()
+                .find(|row| row.name == outer)?;
+            let mut inner = self.native_vec_field_layout(&row.ty, inner)?;
+            inner.offset += field.offset;
+            return Some(inner);
+        }
+        let row = self
+            .struct_field_entries(owner)?
+            .iter()
+            .find(|row| row.name == name)?;
+        let word = crate::layout::target_word_size();
+        let optional = row.native_vec.or_else(|| {
+            let ty = row.ty.trim_start();
+            if ty.starts_with(['&', '*']) {
+                return None;
+            }
+            if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(ty, word).is_some() {
+                Some(true)
+            } else {
+                majit_ir::rvec::rust_vec_item_kind_for_spelling(ty, word).map(|_| false)
+            }
+        })?;
+        let layout = self.struct_layout_for(owner)?;
+        let offset = layout
+            .fields
+            .iter()
+            .find(|field| field.name == name)?
+            .offset;
+        let end = layout
+            .fields
+            .iter()
+            .filter(|field| field.offset > offset)
+            .map(|field| field.offset)
+            .min()
+            .unwrap_or(layout.size);
+        (end >= offset + 3 * word).then_some(NativeVecFieldLayout {
+            offset,
+            optional,
+            declared: row.native_vec.is_some(),
+        })
     }
 
     /// RPython: ordered `STRUCT._names` + field types for descriptor layout

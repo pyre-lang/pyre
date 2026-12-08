@@ -20025,13 +20025,24 @@ impl<M: Clone> MetaInterp<M> {
             let _ = self.enter_inline_frame(raw);
         }
         reload_code(&mut greenkey);
+        let inline_frame = greenkey.is_some();
+        let portal_trace_logged = greenkey.is_some()
+            && self.is_main_jitcode(&jitcode)
+            && self.portal_trace_positions.is_some();
         // pyjitpl.py: reuse / allocate MIFrame, push onto framestack.
-        let frame = if let Some(mut frame) = self.free_frames_list.pop() {
+        let mut frame = if let Some(mut frame) = self.free_frames_list.pop() {
             frame.setup_reused(jitcode, 0, greenkey, self.tracing.as_deref_mut());
             frame
         } else {
             crate::pyjitpl::MIFrame::setup(jitcode, 0, greenkey, self.tracing.as_deref_mut())
         };
+        // `newframe` increments depth for every portal, including resume
+        // frames without a greenkey. The dispatcher's `popframe` paths
+        // must decrement that same portal even when no ENTER was recorded.
+        frame.portal_entered = frame.jitcode.jitdriver_sd().is_some();
+        frame.portal_jd = frame.jitcode.jitdriver_sd().unwrap_or(0);
+        frame.portal_trace_logged = portal_trace_logged;
+        frame.inline_frame = inline_frame;
         self.framestack.push(frame);
         self.framestack.len() - 1
     }

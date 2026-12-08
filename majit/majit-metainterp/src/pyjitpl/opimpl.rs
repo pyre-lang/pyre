@@ -4784,10 +4784,9 @@ where
                 //     but DO NOT wire the return (do_recursive_call's job)
                 //     and DO NOT record LEAVE_PORTAL_FRAME yet
                 //     (leave_portal_frame=False).
+                let callee_scalar_state = sym.snapshot_inline_scalar_state();
                 let mut popped = self.frames.pop().expect("recursive-cut: framestack < 2");
-                if popped.inline_frame {
-                    ctx.pop_inline_frame();
-                }
+                let inline_entry = popped.inline_frame.then(|| ctx.inline_frames.pop()).flatten();
                 // pyjitpl.py `popframe(leave_portal_frame=False)` still
                 // decrements `portal_call_depth` when `jitcode.jitdriver_sd`.
                 if popped.portal_entered {
@@ -4795,19 +4794,20 @@ where
                 }
                 // popframe still appends the log close when greenkey
                 // is set, even with leave_portal_frame=False.
-                if popped.portal_trace_logged {
-                    ctx.push_portal_trace_event(popped.portal_jd, None, ctx.get_trace_position());
+                let pop_position = ctx.get_trace_position();
+                if let Some(snapshot) = popped.portal_scalar_state.as_ref() {
+                    sym.restore_inline_scalar_state(snapshot.clone());
                 }
-                if let Some(snapshot) = popped.portal_scalar_state.take() {
-                    sym.restore_inline_scalar_state(snapshot);
-                }
-                self.frames.recycle_frame(popped);
+                let caller_position = {
+                    let caller = self.frames.current_mut();
+                    (caller.pc, caller.code_cursor)
+                };
                 // (3) do_recursive_call(assembler_call=True) on the caller
                 //     (now current): reuse the existing 8-step
                 //     CALL_ASSEMBLER recorder. `set_int_reg(result_dst)`
                 //     inside binds the result on the CALLER frame
                 //     (make_result_of_lastop parity, pyjitpl.py).
-                match self.exec_recursive_call_assembler(
+                let action = self.exec_recursive_call_assembler(
                     ctx,
                     sym,
                     _runtime,
@@ -4815,7 +4815,33 @@ where
                     jdindex,
                     result_dst,
                     &green_values,
-                ) {
+                );
+                if matches!(action, TraceAction::Abort) && ctx.symbolic_residual_abort {
+                    // `MIFrame.opimpl_jit_merge_point` has already executed
+                    // this callee's prefix. If `do_recursive_call` cannot run,
+                    // `convert_and_run_from_pyjitpl` must resume its merge
+                    // point, not replay the caller's original portal call.
+                    let caller = self.frames.current_mut();
+                    (caller.pc, caller.code_cursor) = caller_position;
+                    popped.pc = popped.last_opcode_position;
+                    popped.code_cursor = popped.last_opcode_position;
+                    if popped.portal_entered {
+                        ctx.adjust_portal_call_depth(1);
+                    }
+                    if let Some(entry) = inline_entry {
+                        ctx.inline_frames.push(entry);
+                    }
+                    if let Some(snapshot) = callee_scalar_state {
+                        sym.restore_inline_scalar_state(snapshot);
+                    }
+                    self.frames.push(popped);
+                    return action;
+                }
+                if popped.portal_trace_logged {
+                    ctx.push_portal_trace_event(popped.portal_jd, None, pop_position);
+                }
+                self.frames.recycle_frame(popped);
+                match action {
                     TraceAction::Continue => {}
                     // Abort propagates (missing fresh-reds / target).
                     other => return other,

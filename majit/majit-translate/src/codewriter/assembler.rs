@@ -7133,6 +7133,31 @@ fn bh_all_field_specs_for_struct_into(
             {
                 continue;
             }
+            if let Some(native) = cc.native_vec_field_layout(owner, &fl.name) {
+                // `heaptracker.all_fielddescrs` recursively visits each
+                // scalar of an inline struct. Index the same three words
+                // the native-field transfer emits, including resume/forcing.
+                let word = crate::layout::target_word_size();
+                let vec = crate::vec_layout::layout_for_word(word);
+                for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                    let index = specs.len();
+                    specs.push(bh_field_spec_from_parts(
+                        index as u32,
+                        root_owner,
+                        &format!("{field_key}.__native_word_{part}"),
+                        base_offset + native.offset + part,
+                        word,
+                        majit_ir::Type::Int,
+                        majit_ir::descr::ArrayFlag::Unsigned,
+                        fl.is_immutable(),
+                        fl.is_quasi_immutable(),
+                        index,
+                        false,
+                        false,
+                    ));
+                }
+                continue;
+            }
             let row_ty = entries
                 .iter()
                 .find(|row| row.name == fl.name)
@@ -7476,6 +7501,35 @@ pub(crate) fn fielddescrof(
     callcontrol: Option<&CallControl>,
     is_gc: bool,
 ) -> crate::jitcode::BhDescr {
+    if let (Some(cc), Some(owner), Some(part)) =
+        (callcontrol, field.owner_root.as_deref(), field.vec_part)
+        && let Some(native) = cc.native_vec_field_layout(owner, &field.name)
+        && matches!(
+            part,
+            crate::model::VecFieldPart::Buf | crate::model::VecFieldPart::Len
+        )
+    {
+        let layout = crate::vec_layout::probe();
+        let part = if part == crate::model::VecFieldPart::Buf {
+            layout.ptr_offset
+        } else {
+            layout.len_offset
+        };
+        let mut word = field.clone();
+        word.name = format!("{}.__native_word_{part}", field.name);
+        word.vec_part = None;
+        word.scalar_word = Some(crate::model::ScalarFieldWord {
+            offset: native.offset + part,
+            size: crate::layout::target_word_size(),
+            width: crate::model::ScalarFieldWidth::Unsigned,
+        });
+        return fielddescrof(
+            &word,
+            &crate::model::ValueType::Unsigned,
+            callcontrol,
+            is_gc,
+        );
+    }
     let (mut offset, mut field_size, mut field_type, mut field_flag, mut is_field_signed) = {
         let (field_size, field_type, field_flag, signed) = fallback_field_layout(ty);
         (0, field_size, field_type, field_flag, signed)
@@ -10080,6 +10134,119 @@ mod tests {
             Some(&cc),
             true,
         );
+    }
+
+    #[test]
+    fn native_vec_words_share_allocation_and_access_field_indices() {
+        use crate::call::{CallControl, StructLayout};
+        use crate::front::semantic::FieldRow;
+        let word = crate::layout::target_word_size();
+        for optional in [false, true] {
+            let owner = if optional {
+                "fixture::OptionalNativeVec"
+            } else {
+                "fixture::NativeVec"
+            };
+            let mut cc = CallControl::new();
+            let mut registry = crate::front::StructFieldRegistry::default();
+            registry.fields.insert(
+                owner.into(),
+                vec![
+                    FieldRow::named("items", "*mut Vec<*mut u8>").with_native_vec(Some(optional)),
+                    FieldRow::named("tail", "usize"),
+                ],
+            );
+            let outer = format!("{owner}Container");
+            registry
+                .fields
+                .insert(outer.clone(), vec![FieldRow::named("inner", owner)]);
+            cc.set_struct_fields(registry);
+            cc.set_known_struct_names([owner.to_string()].into_iter().collect());
+            let mut layout = StructLayout::from_type_strings(
+                &[
+                    ("items".into(), "usize".into()),
+                    ("tail".into(), "usize".into()),
+                ],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            );
+            layout.fields[1].offset = 3 * word;
+            layout.size = 4 * word;
+            cc.set_struct_layout(majit_ir::descr::StructId::from_canonical(owner), layout);
+            let mut outer_layout = StructLayout::from_type_strings(
+                &[("inner".into(), "usize".into())],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            );
+            outer_layout.fields[0].offset = word;
+            outer_layout.fields[0].size = 4 * word;
+            outer_layout.fields[0].flag = majit_ir::descr::ArrayFlag::Struct;
+            outer_layout.fields[0].field_type = majit_ir::Type::Ref;
+            outer_layout.size = 5 * word;
+            cc.set_struct_layout(
+                majit_ir::descr::StructId::from_canonical(&outer),
+                outer_layout,
+            );
+            let nested = cc.native_vec_field_layout(&outer, "inner.items").unwrap();
+            assert_eq!(nested.offset, word);
+            assert_eq!(nested.optional, optional);
+            assert!(nested.declared);
+            let nested_spec = bh_size_spec_from_callcontrol(&cc, &outer).unwrap();
+            assert_eq!(nested_spec.all_fielddescrs.len(), 4);
+            assert_eq!(nested_spec.all_fielddescrs[2].offset, 3 * word);
+            assert_eq!(
+                nested_spec.all_fielddescrs[2].field_key(),
+                format!("inner.items.__native_word_{}", 2 * word)
+            );
+            let component = fielddescrof(
+                &crate::model::FieldDescriptor::new("inner.items", Some(outer))
+                    .with_vec_part(crate::model::VecFieldPart::Len),
+                &crate::model::ValueType::Unsigned,
+                Some(&cc),
+                true,
+            );
+            let crate::jitcode::BhDescr::Field {
+                offset,
+                index_in_parent,
+                ..
+            } = component
+            else {
+                panic!("length field");
+            };
+            assert_eq!(offset, 3 * word);
+            assert_eq!(index_in_parent, Some(2));
+            let spec = bh_size_spec_from_callcontrol(&cc, owner).unwrap();
+            assert_eq!(spec.all_fielddescrs.len(), 4);
+            for (index, part) in [0, word, 2 * word].into_iter().enumerate() {
+                let name = format!("items.__native_word_{part}");
+                let mut field = crate::model::FieldDescriptor::new(&name, Some(owner.into()));
+                field.scalar_word = Some(crate::model::ScalarFieldWord {
+                    offset: part,
+                    size: word,
+                    width: crate::model::ScalarFieldWidth::Unsigned,
+                });
+                let FieldLayoutResolution::Parent(access) = resolve_field_layout(&cc, &field)
+                else {
+                    panic!("native component must belong to allocation descriptor");
+                };
+                assert_eq!(access.field_key(), name);
+                assert_eq!(access.index_in_parent, index);
+                assert_eq!(access.offset, part);
+                assert_eq!(access.field_size, word);
+                assert_eq!(spec.all_fielddescrs[index].index_in_parent, index);
+                assert_eq!(spec.all_fielddescrs[index].field_key(), name);
+            }
+            assert_eq!(spec.all_fielddescrs[3].field_key(), "tail");
+            assert_eq!(spec.all_fielddescrs[3].index_in_parent, 3);
+        }
     }
 
     /// Template `Result::Ok` keeps only the inherited tag (TypeVar payload

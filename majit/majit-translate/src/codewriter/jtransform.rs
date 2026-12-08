@@ -10957,46 +10957,11 @@ impl<'a> Transformer<'a> {
         }
         let cc = self.callcontrol.as_deref()?;
         let owner = field.owner_root.as_deref()?;
-        let ty = cc.field_type(owner, &field.name)?;
-        let word = crate::layout::target_word_size();
-        let declared = cc.struct_field_entries(owner).and_then(|rows| {
-            rows.iter()
-                .find(|row| row.name == field.name)
-                .and_then(|row| row.native_vec)
-        });
-        let optional = if let Some(optional) = declared {
-            optional
-        } else {
-            if ty.trim_start().starts_with(['&', '*']) {
-                return None;
-            }
-            if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(ty, word).is_some() {
-                true
-            } else if majit_ir::rvec::rust_vec_item_kind_for_spelling(ty, word).is_some() {
-                false
-            } else {
-                return None;
-            }
-        };
-        if !optional && field.taken_by_address && declared.is_none() {
+        let layout = cc.native_vec_field_layout(owner, &field.name)?;
+        if !layout.optional && field.taken_by_address && !layout.declared {
             return None;
         }
-        let descr = cc.fielddescrof(0, owner, field.owner_id, &field.name)?;
-        let offset = descr.as_field_descr()?.offset();
-        // A translated tuple/class can store the canonical header pointer.
-        // Only native storage reserves the whole by-value header.
-        let layout = cc.struct_layout_for(owner)?;
-        let end = layout
-            .fields
-            .iter()
-            .filter(|row| row.offset > offset)
-            .map(|row| row.offset)
-            .min()
-            .unwrap_or(layout.size);
-        if end < offset + 3 * word {
-            return None;
-        }
-        Some((offset, optional))
+        Some((layout.offset, layout.optional))
     }
 
     fn native_vec_word(field: &FieldDescriptor, base: usize, offset: usize) -> FieldDescriptor {
@@ -11103,6 +11068,47 @@ impl<'a> Transformer<'a> {
         field: &FieldDescriptor,
         graph_name: &str,
     ) -> Option<RewriteResult> {
+        if let Some(part @ (crate::model::VecFieldPart::Buf | crate::model::VecFieldPart::Len)) =
+            field.vec_part
+        {
+            let cc = self.callcontrol.as_deref()?;
+            let native = cc.native_vec_field_layout(field.owner_root.as_deref()?, &field.name)?;
+            let layout = crate::vec_layout::probe();
+            let part = match part {
+                crate::model::VecFieldPart::Buf => layout.ptr_offset,
+                _ => layout.len_offset,
+            };
+            let mut field = Self::native_vec_word(field, native.offset, part);
+            field.vec_part = None;
+            let OpKind::FieldRead { base, .. } = &op.kind else {
+                return None;
+            };
+            let word = graph
+                .alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+            let mut ops = vec![SpaceOperation {
+                result: Some(word.clone()),
+                kind: OpKind::FieldRead {
+                    base: base.clone(),
+                    field,
+                    ty: ValueType::Unsigned,
+                    pure: false,
+                },
+            }];
+            let result = op.result.as_ref()?;
+            if self.get_value_kind_var(result) == 'r' {
+                ops.push(SpaceOperation {
+                    result: Some(result.clone()),
+                    kind: OpKind::UnaryOp {
+                        op: "cast_int_to_ptr".into(),
+                        operand: word,
+                        result_ty: ValueType::Ref(None),
+                    },
+                });
+            } else {
+                self.aliases.insert(result.clone(), word);
+            }
+            return Some(RewriteResult::Replace(ops));
+        }
         let (base_offset, optional) = self.native_vec_field(field)?;
         let OpKind::FieldRead { base, .. } = &op.kind else {
             return None;
