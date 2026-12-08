@@ -2768,8 +2768,22 @@ fn ensure_enum_variant_instance_layout(
             ));
             continue;
         }
+        // Occupying intern is the field layout spelling: a transparent
+        // GC handle is `*mut {Deref::Target}` (`lltype.Ptr` /
+        // `descr.py` `get_type_flag` FLAG_POINTER). `tyref_to_ast_string`
+        // of that TypeDecl is the wrapper class name; the unknown-name
+        // arm then uses the recorded TYPE size, and a host-extraction
+        // size wider than the target word re-banks it FLAG_STRUCT.
+        // Instantiated fields still go through `substitute_field_type`,
+        // which peels the same handle.
         let concrete = if inst_args.is_empty() {
-            tyref_to_ast_string(&field.ty, llbc)
+            tyref_to_field_layout_string(
+                &field.ty,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                None,
+            )
         } else {
             substitute_field_type(
                 &field.ty,

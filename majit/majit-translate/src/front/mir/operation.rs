@@ -17400,6 +17400,14 @@ pub(in crate::front::mir) fn tyref_exact_layout_size(ty: &TyRef, llbc: &Llbc) ->
         return None;
     }
 
+    // `lltype.Ptr` is `WORD` (`descr.py` `get_type_flag`). A transparent
+    // handle (`PyError` / `NonNull<T>`) is that Ptr; the TypeDecl layout
+    // on a cross-target prepass can still be the host extraction's word
+    // (`layout_for_target` sole-entry fallback).
+    if json_ty_peels_to_thin_pointer(node, llbc) {
+        return Some(crate::layout::target_word_size() as u64);
+    }
+
     if let Some(def_id) = adt_node_def_id(node) {
         let target = std::env::var("TARGET").unwrap_or_default();
         return llbc

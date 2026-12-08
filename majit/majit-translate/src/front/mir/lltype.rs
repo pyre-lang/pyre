@@ -14725,6 +14725,58 @@ pub(in crate::front::mir) fn json_ty_is_thin_pointer_element(
     json_ty_is_statically_sized(pointee, llbc)
 }
 
+/// `lltype.Ptr` of a sized pointee, including a `#[repr(transparent)]`
+/// wrapper whose unique non-ZST field peels to one (`NonNull<T>`,
+/// `PyError`).
+///
+/// `descr.py` `get_type_flag` of a `Ptr` is `FLAG_POINTER` of `WORD`.
+/// `layout_for_target` of the wrapper TypeDecl on a cross-target prepass
+/// can still be the host extraction's word (`select_target_layout`
+/// sole-entry fallback), which is wider than the target pointer and
+/// would re-bank the field as `FLAG_STRUCT` (`unknown_type_flag`).
+pub(in crate::front::mir) fn json_ty_peels_to_thin_pointer(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+) -> bool {
+    json_ty_peels_to_thin_pointer_depth(node, llbc, 0)
+}
+
+fn json_ty_peels_to_thin_pointer_depth(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let node = type_node_peel_aliases(node, llbc).unwrap_or(node);
+    if json_ty_is_thin_pointer_element(node, llbc) || type_node_is_fn_ptr(node, llbc) {
+        return true;
+    }
+    let Some(decl) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
+        return false;
+    };
+    if type_decl_is_closure_env(decl) {
+        return false;
+    }
+    let Some((index, _)) = transparent_nonzst_field(decl, llbc) else {
+        return false;
+    };
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return false;
+    };
+    let Some(field) = fields.get(index) else {
+        return false;
+    };
+    let Some(field_node) = tyref_node(&field.ty, llbc) else {
+        return false;
+    };
+    json_ty_peels_to_thin_pointer_depth(field_node, llbc, depth + 1)
+}
+
 /// `true` when `node` names a type of compile-time-known size, which is what
 /// makes a pointer to it thin.
 ///
@@ -15581,7 +15633,7 @@ pub(in crate::front::mir) fn json_ty_byte_size(
     llbc: &Llbc,
 ) -> Option<i64> {
     let node = strip_ty_indirections(node, llbc)?;
-    if json_ty_is_thin_pointer_element(node, llbc) {
+    if json_ty_peels_to_thin_pointer(node, llbc) {
         return Some(crate::layout::target_word_size() as i64);
     }
     if let Some(size) = json_ty_literal_byte_size(node) {
