@@ -4336,7 +4336,7 @@ impl StoreCore {
     }
 
     /// `funcobj.graph` for a direct-call target (`call.py graphs_from`).
-    fn registered_direct_callee(&self, target: &CallTarget) -> Option<CallPath> {
+    pub(crate) fn registered_direct_callee(&self, target: &CallTarget) -> Option<CallPath> {
         let path = match target {
             CallTarget::FunctionPath { .. } => {
                 if crate::model::fn_const_segments(target).is_some() {
@@ -11777,7 +11777,7 @@ impl CallControl {
     /// `IndirectCall` without `graphs` uses `family_key` through
     /// `resolve_indirect` (`all_impls_for_indirect` / `rpbc.py c_graphs =
     /// row_of_graphs.values()`).
-    fn graphs_from_call_op(
+    pub(crate) fn graphs_from_call_op(
         op: &SpaceOperation,
         builtin_wrappers: &[CallPath],
         resolve_direct: impl Fn(&CallTarget) -> Option<CallPath>,
