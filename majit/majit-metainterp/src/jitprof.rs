@@ -740,6 +740,14 @@ impl JitProfiler {
         //       self.times[self.current[-1]] += self.t1 - t0
         //   self.counters[event] += 1
         //   self.current.append(event)
+        // Upstream uses `EmptyProfiler` when `PYPYLOG` is unset: skip the
+        // clock read and timing mutex unless debug prints are active (or tests
+        // are asserting `tracing_time_ns`/`backend_time_ns`), while keeping the
+        // counter increment live.
+        if !(cfg!(test) || crate::debug::have_debug_prints()) {
+            self.count(event, 1);
+            return;
+        }
         let now = Instant::now();
         let mut state = self.timing.lock();
         check_or_claim_owner_thread(&mut state, "start_event");
@@ -752,6 +760,9 @@ impl JitProfiler {
     }
 
     fn end_event(&self, event: i32) {
+        if !(cfg!(test) || crate::debug::have_debug_prints()) {
+            return;
+        }
         // `jitprof.py _end(event)` — pop-first, then validate.
         // The matching `debug_stop(channel)` lives at the caller
         // (PyPy convention; mirrored by [`ProfilerEventGuard::drop`]).

@@ -73,7 +73,7 @@ fn descr_to_bh_field_descr_from_field(
         // is the parent's arbitrated answer, not an unresolved claim.
         index_in_parent: Some(f.index_in_parent()),
         parent: None,
-        name: f.field_name().to_string(),
+        name: String::new(),
         owner: String::new(),
         load_is_acquire: f.stored_load_is_acquire(),
         store_is_release: f.stored_store_is_release(),

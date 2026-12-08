@@ -15310,9 +15310,9 @@ fn interpret_unresolved_inline_call(
     // nursery `GcArray` whose pointer is a `FixedSignedList` copy;
     // `framework.py` `pop_roots` reloads that local after a collection, and
     // these slices would otherwise keep the vacated address.
-    let args_i_owned = args_i.to_vec();
-    let mut args_r_owned = args_r.to_vec();
-    let args_f_owned = args_f.to_vec();
+    let args_i_owned: smallvec::SmallVec<[i64; 8]> = smallvec::SmallVec::from_slice(args_i);
+    let mut args_r_owned: smallvec::SmallVec<[i64; 8]> = smallvec::SmallVec::from_slice(args_r);
+    let args_f_owned: smallvec::SmallVec<[i64; 8]> = smallvec::SmallVec::from_slice(args_f);
     let _resume_roots = crate::resume::ResumeRefRootsScope::enter();
     unsafe {
         majit_gc::shadow_stack::push_resume_ref_roots(&mut args_r_owned);

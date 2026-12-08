@@ -1185,6 +1185,29 @@ pub fn frame_locals_cells_stack_array_ref(ctx: &mut TraceCtx, frame: OpRef) -> O
 ///
 /// Returns the payload only when the slot is occupied by a real body. A shared
 /// null skeleton is a vacant marker and is never stamped.
+/// Borrow a materialized `PyJitCode` without cloning its `Arc` on the fast path.
+/// Callers must not re-enter `METAINTERP_SD` inside `f`.
+pub(crate) fn with_jitcode_payload_at<R>(
+    jitcode_index: i32,
+    f: impl FnOnce(&crate::PyJitCode) -> R,
+) -> Option<R> {
+    if jitcode_index < 0 {
+        return None;
+    }
+    let index = jitcode_index as usize;
+    let mut f = Some(f);
+    if let Some(res) = METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.jitcodes
+            .get(index)
+            .filter(|entry| !entry.payload.is_skeleton())
+            .map(|entry| f.take().unwrap()(entry.payload.as_ref()))
+    }) {
+        return Some(res);
+    }
+    jitcode_payload_at(jitcode_index).map(|pjc| f.take().unwrap()(pjc.as_ref()))
+}
+
 pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::PyJitCode>> {
     if jitcode_index < 0 {
         return None;

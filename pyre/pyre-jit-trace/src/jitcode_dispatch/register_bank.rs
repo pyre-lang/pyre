@@ -137,7 +137,14 @@ impl RegisterBank {
         if total_len == 0 {
             Self::default()
         } else {
-            let slots: Rc<[Cell<OpRef>]> = (0..total_len).map(|_| Cell::new(OpRef::NONE)).collect();
+            let mut uninit = Rc::<[Cell<OpRef>]>::new_uninit_slice(total_len);
+            if let Some(slice) = Rc::get_mut(&mut uninit) {
+                for slot in slice.iter_mut() {
+                    slot.write(Cell::new(OpRef::NONE));
+                }
+            }
+            // SAFETY: every element of the uniquely-owned slice was initialized above.
+            let slots = unsafe { uninit.assume_init() };
             Self(Some(slots), num_regs)
         }
     }

@@ -1936,9 +1936,6 @@ fn helper_resume_reaches_blocker_scan(
         return true;
     };
     let scan = || {
-        // `JitCode.descr_at` / `blackhole.py` `read_descr` (`self.descrs[index]`)
-        // read this jitcode's own `exec.descrs`.
-        let descr_refs = helper_resume_descr_refs(jitcode_index, &pjc);
         let entry_array_lengths: Vec<(usize, usize)> =
             entry_array_len.map(|len| (0, len)).into_iter().collect();
         // The memoised whole-body facts are the `Cfg` scan from entry;
@@ -1962,12 +1959,12 @@ fn helper_resume_reaches_blocker_scan(
         // `switch` arm (`known_goto_if_taken`). A red discriminant at deopt
         // can take any legal arm, so an `abort` still reachable from `pc`
         // is a blocker even when encoded entry constants excluded its arm.
-        blocked || abort_reachable_from_in(pjc.jitcode.code.as_slice(), pc, descr_refs)
+        blocked || abort_reachable_from_cached(jitcode_index, &pjc, pc)
     };
     if pc >= pjc.jitcode.code.len() {
         return true;
     }
-    if entry_array_len.is_none() {
+    if entry_array_len.is_none() && matches!(scan_mode, HelperResumeScan::Cfg) {
         let slots = pjc.helper_resume_pc_blocked.get_or_init(|| {
             (0..pjc.jitcode.code.len())
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1988,6 +1985,32 @@ fn helper_resume_reaches_blocker_scan(
     scan()
 }
 
+fn abort_reachable_from_cached(jitcode_index: usize, pjc: &PyJitCode, pc: usize) -> bool {
+    let code = pjc.jitcode.code.as_slice();
+    if pc >= code.len() {
+        return true;
+    }
+    let slots = pjc.helper_resume_pc_can_reach_abort.get_or_init(|| {
+        (0..code.len())
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let cached = slots[pc].load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    // `JitCode.descr_at` / `blackhole.py` `read_descr` (`self.descrs[index]`)
+    // read this jitcode's own `exec.descrs`.
+    let descr_refs = helper_resume_descr_refs(jitcode_index, pjc);
+    let result = abort_reachable_from_in(code, pc, descr_refs);
+    slots[pc].store(
+        if result { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    result
+}
+
 /// Whether a blackhole seated at `pc` can reach an `abort` opcode in this
 /// helper body. Capture numbers a helper section at that pc
 /// (`blackhole.py` `convert_and_run_from_pyjitpl`); `bhimpl_abort` cannot
@@ -2000,9 +2023,7 @@ pub(crate) fn helper_resume_can_reach_abort(jitcode_index: usize, pc: usize) -> 
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
-    let payload = std::sync::Arc::clone(&pjc);
-    let descr_refs = helper_resume_descr_refs(jitcode_index, &payload);
-    abort_reachable_from_in(payload.jitcode.code.as_slice(), pc, descr_refs)
+    abort_reachable_from_cached(jitcode_index, &pjc, pc)
 }
 
 /// `bhimpl_unreachable` (`blackhole.py`) panics; a no-default switch miss
@@ -25975,22 +25996,29 @@ pub(crate) fn allocate_callee_register_banks(
         concrete_i[body.num_regs_i + i] = ConcreteValue::Int(v);
     }
     if !body.constants_r.is_empty() {
-        let cached_payload = body
+        let used_cached = body
             .jitcode_index
-            .and_then(|idx| crate::state::jitcode_payload_at(idx as i32));
-        if let Some(pjc) = cached_payload
-            && pjc.const_r_box_indexes().len() == body.constants_r.len()
-        {
-            let box_indexes = pjc.const_r_box_indexes();
-            for (i, (v, cache)) in body.constants_r.iter().zip(box_indexes.iter()).enumerate() {
-                let v = v.get();
-                let boxed = trace_ctx.const_ref_cached(v, cache);
-                super::assert_ref_bank_box(boxed, "allocate_callee_register_banks");
-                regs_r.set(body.num_regs_r + i, boxed);
-                concrete_r[body.num_regs_r + i] =
-                    ConcreteValue::Ref(v as usize as pyre_object::PyObjectRef);
-            }
-        } else {
+            .and_then(|idx| {
+                crate::state::with_jitcode_payload_at(idx as i32, |pjc| {
+                    let box_indexes = pjc.const_r_box_indexes();
+                    if box_indexes.len() != body.constants_r.len() {
+                        return false;
+                    }
+                    for (i, (v, cache)) in
+                        body.constants_r.iter().zip(box_indexes.iter()).enumerate()
+                    {
+                        let v = v.get();
+                        let boxed = trace_ctx.const_ref_cached(v, cache);
+                        super::assert_ref_bank_box(boxed, "allocate_callee_register_banks");
+                        regs_r.set(body.num_regs_r + i, boxed);
+                        concrete_r[body.num_regs_r + i] =
+                            ConcreteValue::Ref(v as usize as pyre_object::PyObjectRef);
+                    }
+                    true
+                })
+            })
+            .unwrap_or(false);
+        if !used_cached {
             for (i, v) in body.constants_r.iter().enumerate() {
                 let v = v.get();
                 let boxed = trace_ctx.const_ref(v);

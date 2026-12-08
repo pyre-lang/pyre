@@ -491,6 +491,10 @@ pub(crate) struct LoopScanIndex {
     /// `get_list_of_active_boxes` `in_a_call`: `MIFrame.pc` is already the
     /// byte after the call).
     pub(crate) python_call_endings: Vec<(usize, usize)>,
+    /// First Int green register color of `merge_points[0]`, decoded once on
+    /// first scan so `dispatch_head_py_pc` does not re-decode all six register
+    /// lists on every guard capture.
+    pub(crate) first_merge_point_int_green_reg: Option<u8>,
 }
 
 impl LoopScanIndex {
@@ -502,6 +506,7 @@ impl LoopScanIndex {
             loop_headers: Vec::new(),
             last_residual_call: None,
             python_call_endings: Vec::new(),
+            first_merge_point_int_green_reg: None,
         };
         for op in crate::jitcode_runtime::decoded_ops(code) {
             if crate::jitcode_runtime::is_python_call_jit_op(op.opname) {
@@ -526,6 +531,11 @@ impl LoopScanIndex {
         index
             .python_call_endings
             .sort_unstable_by_key(|&(next, _)| next);
+        index.first_merge_point_int_green_reg = index
+            .merge_points
+            .first()
+            .and_then(|&mp| crate::trace::merge_point_int_green_regs(code, mp))
+            .and_then(|regs| regs.first().copied());
         index
     }
 
@@ -603,6 +613,11 @@ pub struct PyJitCodePayload {
     /// per-pc memoization that rescans the body O(depth^2) times before
     /// `trace_limit`. Dropped with the body by `replace_with`.
     pub(crate) helper_resume_pc_blocked: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    /// Per-pc memo of `inline_call::helper_resume_can_reach_abort`
+    /// (`0` = unknown, `1` = false, `2` = true). Dropped with the body by
+    /// `replace_with`.
+    pub(crate) helper_resume_pc_can_reach_abort:
+        std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
     /// Tarjan index while this body is on the current analysis stack.
     /// Cleared when its component is published or the analysis unwinds.
     pub(crate) helper_resume_component_index: std::cell::Cell<Option<usize>>,
@@ -657,6 +672,20 @@ fn decode_jitcode_ops(code: &[u8]) -> Box<[crate::jitcode_runtime::DecodedOp]> {
 /// (`assembler.py` `Assembler.assemble` → `jitcode._startpoints` /
 /// `all_liveness`, read by `jitcode.get_live_vars_info`). The first
 /// query at that op pays the scan; later queries read the slot.
+/// Cached static facts for a CALL op in a portal JitCode
+/// (`compute_inline_caller_frame` / `capture_inline_parent_blackhole`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineCallerCallFacts {
+    pub(crate) call_is_void: bool,
+    pub(crate) call_next_pc: usize,
+    pub(crate) call_py: u32,
+    pub(crate) fallthrough_py_pc: u32,
+    pub(crate) resume_marker_jit_pc: Option<usize>,
+    pub(crate) depth_trivia: Option<usize>,
+    pub(crate) result_register: Option<(char, usize)>,
+    pub(crate) call_result_register: crate::jitcode_dispatch::CallResultRegister,
+}
+
 pub(crate) struct OpMarkerFacts {
     pub(crate) opcode_owner_py_pc: std::cell::OnceCell<usize>,
     pub(crate) after_pops_live_marker_in_opcode: std::cell::OnceCell<Option<usize>>,
@@ -667,6 +696,20 @@ pub(crate) struct OpMarkerFacts {
     pub(crate) resume_pc_hides_pop_dests: std::cell::OnceCell<bool>,
     pub(crate) liveness_reg_indices:
         std::cell::OnceCell<std::sync::Arc<crate::state::FrameLivenessRegIndices>>,
+    pub(crate) forward_py_pc: std::cell::OnceCell<Option<u32>>,
+    /// Cached `(resume_marker_jit_pc, result_register, call_result_register)`
+    /// for a helper CALL op (`paused_helper_caller_frame_from_banks`).
+    pub(crate) helper_parent_call_info: std::cell::OnceCell<
+        Option<(
+            usize,
+            Option<(char, usize)>,
+            crate::jitcode_dispatch::CallResultRegister,
+        )>,
+    >,
+    /// Cached static call-site facts for `compute_inline_caller_frame`.
+    pub(crate) inline_caller_call_facts: std::cell::OnceCell<Option<InlineCallerCallFacts>>,
+    /// Cached `collapsed_resume_marker_for_helper` per `HelperReturn` variant.
+    pub(crate) collapsed_resume_marker: [std::cell::OnceCell<Option<usize>>; 3],
 }
 
 impl OpMarkerFacts {
@@ -680,6 +723,14 @@ impl OpMarkerFacts {
             resume_pc_is_after_pops: std::cell::OnceCell::new(),
             resume_pc_hides_pop_dests: std::cell::OnceCell::new(),
             liveness_reg_indices: std::cell::OnceCell::new(),
+            forward_py_pc: std::cell::OnceCell::new(),
+            helper_parent_call_info: std::cell::OnceCell::new(),
+            inline_caller_call_facts: std::cell::OnceCell::new(),
+            collapsed_resume_marker: [
+                std::cell::OnceCell::new(),
+                std::cell::OnceCell::new(),
+                std::cell::OnceCell::new(),
+            ],
         }
     }
 }
@@ -767,7 +818,7 @@ impl PyJitCodePayload {
         pc: usize,
         in_flight_callee_may_raise: bool,
     ) -> BlackholeResumeFacts {
-        let jitcode = std::sync::Arc::clone(&self.jitcode);
+        let jitcode = self.jitcode.as_ref();
         let memo = self.blackhole_resume_scans.get_or_init(|| {
             (0..jitcode.code.len())
                 .map(|_| BlackholeResumePcScan::new())
@@ -775,11 +826,9 @@ impl PyJitCodePayload {
         });
         match memo.get(pc) {
             Some(slot) => *slot.slots[usize::from(in_flight_callee_may_raise)].get_or_init(|| {
-                compute_blackhole_resume_facts(jitcode.as_ref(), pc, in_flight_callee_may_raise)
+                compute_blackhole_resume_facts(jitcode, pc, in_flight_callee_may_raise)
             }),
-            None => {
-                compute_blackhole_resume_facts(jitcode.as_ref(), pc, in_flight_callee_may_raise)
-            }
+            None => compute_blackhole_resume_facts(jitcode, pc, in_flight_callee_may_raise),
         }
     }
 
@@ -1015,6 +1064,7 @@ impl PyJitCode {
             descent_summaries: std::cell::OnceCell::new(),
             helper_resume_body_summary: std::cell::OnceCell::new(),
             helper_resume_pc_blocked: std::sync::OnceLock::new(),
+            helper_resume_pc_can_reach_abort: std::sync::OnceLock::new(),
             helper_resume_component_index: std::cell::Cell::new(None),
             blackhole_resume_scans: std::cell::OnceCell::new(),
             loop_body_abort_permanent: std::cell::OnceCell::new(),
@@ -1075,6 +1125,7 @@ impl PyJitCode {
             descent_summaries,
             helper_resume_body_summary,
             helper_resume_pc_blocked,
+            helper_resume_pc_can_reach_abort,
             helper_resume_component_index,
             blackhole_resume_scans,
             loop_body_abort_permanent,
@@ -1106,6 +1157,7 @@ impl PyJitCode {
             current.descent_summaries = descent_summaries;
             current.helper_resume_body_summary = helper_resume_body_summary;
             current.helper_resume_pc_blocked = helper_resume_pc_blocked;
+            current.helper_resume_pc_can_reach_abort = helper_resume_pc_can_reach_abort;
             current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;
             current.loop_body_abort_permanent = loop_body_abort_permanent;
@@ -1488,6 +1540,15 @@ impl PyJitCode {
     /// code. The first-offset floor pred is the last resort when the exact
     /// table is empty (skeleton / fixture).
     pub fn forward_py_pc_for_jitcode_pc(&self, jit_pc: usize) -> Option<u32> {
+        if let Some(facts) = self.op_marker_facts_at(jit_pc) {
+            return *facts
+                .forward_py_pc
+                .get_or_init(|| self.compute_forward_py_pc_for_jitcode_pc(jit_pc));
+        }
+        self.compute_forward_py_pc_for_jitcode_pc(jit_pc)
+    }
+
+    fn compute_forward_py_pc_for_jitcode_pc(&self, jit_pc: usize) -> Option<u32> {
         let marker = &self.metadata.forward_py_pc_marker_by_jit_pc;
         let pred = &self.metadata.forward_py_pc_pred_by_jit_pc;
         let exact = &self.metadata.py_exact_by_jit_pc;

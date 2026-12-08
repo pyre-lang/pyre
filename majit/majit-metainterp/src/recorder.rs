@@ -426,11 +426,11 @@ pub struct Trace {
     const_ptr_indexes: Box<RefCell<Vec<u32>>>,
     /// 256-bit bloom filter over `const_ptr_indexes` so `hold_const_ptr_index`
     /// avoids an O(N) `Vec::contains` scan on fresh constants.
-    const_ptr_bloom: std::cell::Cell<[u64; 4]>,
+    const_ptr_bloom: [std::cell::Cell<u64>; 4],
     /// 16-slot direct-mapped hit cache over `const_ptr_indexes` (append-only
     /// for the trace's lifetime; 0 = empty) so repeated lookups of hot
     /// constants skip the RefCell borrow and linear scan.
-    const_ptr_cache: std::cell::Cell<[u32; 16]>,
+    const_ptr_cache: [std::cell::Cell<u32>; 16],
 }
 
 /// TAGBOX position to the live front-end `OpRef`, without borrowing the
@@ -668,8 +668,8 @@ impl Trace {
             unpublished_resrefs: RefCell::new(Vec::new()),
             const_ptr_area: RefCell::new(None),
             const_ptr_indexes: Box::new(RefCell::new(Vec::new())),
-            const_ptr_bloom: std::cell::Cell::new([0u64; 4]),
-            const_ptr_cache: std::cell::Cell::new([0u32; 16]),
+            const_ptr_bloom: [const { std::cell::Cell::new(0u64) }; 4],
+            const_ptr_cache: [const { std::cell::Cell::new(0u32) }; 16],
         }
     }
 
@@ -3117,8 +3117,7 @@ impl Trace {
             return;
         }
         let slot = (index as usize) & 15;
-        let mut cache = self.const_ptr_cache.get();
-        if cache[slot] == index {
+        if self.const_ptr_cache[slot].get() == index {
             return;
         }
         let h = index.wrapping_mul(0x9E37_79B9);
@@ -3126,8 +3125,9 @@ impl Trace {
         let m0 = 1u64 << (index & 63);
         let w1 = ((h >> 26) & 3) as usize;
         let m1 = 1u64 << ((h >> 18) & 63);
-        let mut bloom = self.const_ptr_bloom.get();
-        let definitely_absent = (bloom[w0] & m0) == 0 || (bloom[w1] & m1) == 0;
+        let b0 = self.const_ptr_bloom[w0].get();
+        let b1 = self.const_ptr_bloom[w1].get();
+        let definitely_absent = (b0 & m0) == 0 || (b1 & m1) == 0;
         let first_push = {
             let mut list = self.const_ptr_indexes.borrow_mut();
             // `VirtualState::retain_const_ptr_indexes` dedups. `box_for_operand`
@@ -3135,21 +3135,22 @@ impl Trace {
             // grow with the trace length and extra-area-walk that many times.
             if !definitely_absent && (list.last().copied() == Some(index) || list.contains(&index))
             {
-                cache[slot] = index;
-                self.const_ptr_cache.set(cache);
+                self.const_ptr_cache[slot].set(index);
                 return;
             }
-            bloom[w0] |= m0;
-            bloom[w1] |= m1;
-            self.const_ptr_bloom.set(bloom);
+            if w0 == w1 {
+                self.const_ptr_bloom[w0].set(b0 | m0 | m1);
+            } else {
+                self.const_ptr_bloom[w0].set(b0 | m0);
+                self.const_ptr_bloom[w1].set(b1 | m1);
+            }
             list.push(index);
             list.len() == 1
         };
         if first_push {
             self.ensure_const_ptr_area();
         }
-        cache[slot] = index;
-        self.const_ptr_cache.set(cache);
+        self.const_ptr_cache[slot].set(index);
     }
 
     fn ensure_const_ptr_area(&self) {
