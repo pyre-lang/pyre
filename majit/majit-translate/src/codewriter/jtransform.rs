@@ -14039,7 +14039,7 @@ impl<'a> Transformer<'a> {
                     let declared = self
                         .callcontrol
                         .as_deref()
-                        .and_then(|cc| cc.declared_result_type_for_target(target));
+                        .and_then(|cc| cc.inline_result_type_for_target(target));
                     let effective_result_ty =
                         self.effective_call_result_ty(declared, op.result.as_ref(), result_ty);
                     self.stamp_gcref_func_result(declared, op.result.as_ref());
@@ -17060,21 +17060,27 @@ impl<'a> Transformer<'a> {
         // which never matches `CallControl::register_inherent_method`'s
         // qualified key (in `call.rs`) and leaves the shell body-less in
         // `drain_pending_graphs`.
-        let jitcode = if let Some(cc) = self.callcontrol.as_mut() {
+        let (jitcode, callee_return_kind) = if let Some(cc) = self.callcontrol.as_mut() {
             let path = cc
                 .target_to_path(target)
                 .unwrap_or_else(|| target_to_call_path(target));
-            crate::jitcode::JitCodeHandle::new(cc.get_jitcode(&path))
+            let jitcode = cc.get_jitcode(&path);
+            let return_kind = Self::known_inline_callee_return_kind(&jitcode);
+            (crate::jitcode::JitCodeHandle::new(jitcode), return_kind)
         } else {
-            crate::jitcode::JitCodeHandle::new(std::sync::Arc::new(crate::jitcode::JitCode::new(
-                "<missing-callcontrol>",
-            )))
+            (
+                crate::jitcode::JitCodeHandle::new(std::sync::Arc::new(
+                    crate::jitcode::JitCode::new("<missing-callcontrol>"),
+                )),
+                None,
+            )
         };
         // RPython jtransform.py: rewrite_call(op, 'inline_call', [jitcode])
         // Split args by kind (RPython make_three_lists)
         let (args_i, args_r, args_f, arg_classes) =
             self.rewrite_call_three_lists(args, graph_name, &format!("call argument ({target})"));
         let result_kind = self.resolve_call_result(op.result.as_ref(), result_ty).kind;
+        Self::assert_inline_call_result_kind(&jitcode.name, result_kind, callee_return_kind);
         self.stamp_call_result(graph, op.result.clone(), result_ty);
 
         self.notes.push(GraphTransformNote {
@@ -17100,6 +17106,61 @@ impl<'a> Transformer<'a> {
                 kind: OpKind::live(),
             },
         ])
+    }
+
+    /// `jtransform.py` `handle_regular_call` and `flatten.py` read the same
+    /// annotated result concretetype. A non-void inline-call destination must
+    /// therefore use the callee return's register bank. Void calls have no
+    /// destination bank and may discard a returned value.
+    fn assert_inline_call_result_kind(
+        callee: &str,
+        result_kind: char,
+        callee_return_kind: Option<char>,
+    ) {
+        if result_kind != 'v'
+            && let Some(callee_return_kind) = callee_return_kind
+        {
+            assert_eq!(
+                result_kind, callee_return_kind,
+                "inline call to {callee} has result kind {result_kind}, but the callee returns {callee_return_kind}"
+            );
+        }
+    }
+
+    /// `flatten.py` `make_return`: read the return bank from an already
+    /// assembled callee body. A shell has no body yet, so its caller cannot
+    /// validate the pair until that jitcode is known.
+    fn known_inline_callee_return_kind(jitcode: &crate::jitcode::JitCode) -> Option<char> {
+        let body = jitcode.try_body()?;
+        let startpoints = body.startpoints.as_ref()?;
+        let mut found = None;
+        for pc in startpoints {
+            let kind = match body.code.get(*pc).copied()? {
+                crate::insns::BC_INT_RETURN | crate::insns::BC_INT_RETURN_C => Some('i'),
+                crate::insns::BC_REF_RETURN => Some('r'),
+                crate::insns::BC_FLOAT_RETURN => Some('f'),
+                crate::insns::BC_VOID_RETURN => Some('v'),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                assert!(
+                    found.is_none_or(|prior| prior == kind),
+                    "jitcode {} has returns in two register banks",
+                    jitcode.name
+                );
+                found = Some(kind);
+            }
+        }
+        let descr_kind = jitcode
+            .calldescr
+            .get()
+            .map(|descr| match descr.result_type {
+                'S' | 'L' => 'i',
+                kind => kind,
+            });
+        // An impossible returnblock has `void_return` while the callable
+        // contract remains non-void; no value can land in a destination bank.
+        (descr_kind == found).then_some(found).flatten()
     }
 
     /// RPython: `Transformer.handle_recursive_call(op)`.
@@ -48122,6 +48183,22 @@ mod tests {
             ConcreteType::Signed,
             "flavor-raw Ref(Some) call dest is int-banked"
         );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "inline call to option_map_fn_leaf has result kind r, but the callee returns i"
+    )]
+    fn inline_call_result_kind_mismatch_names_callee() {
+        Transformer::assert_inline_call_result_kind("option_map_fn_leaf", 'r', Some('i'));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "inline call to gc_header has result kind i, but the callee returns r"
+    )]
+    fn inline_call_int_result_cannot_discard_ref_return() {
+        Transformer::assert_inline_call_result_kind("gc_header", 'i', Some('r'));
     }
 
     /// `call.py RESULT == FUNC.RESULT`: a unique FrozenPBC dest is Void

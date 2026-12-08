@@ -3054,6 +3054,8 @@ fn declined_disc_combinator_leaves_disconnected_blocks_that_cleanup_removes() {
         result_option_of_rust_vec: false,
         niche_null_cast: None,
         int_null: None,
+        result_int_null: None,
+        result_niche_null_cast: None,
         recv_tag0_vsid: None,
         recv_tag1_vsid: None,
         result_tag0_vsid: None,
@@ -13202,6 +13204,29 @@ fn unicode_translate_error_str_keeps_regular_call_to_core_result_expect() {
         "unicode_translate_error_str must not keep a live AssertionError raise after simplify"
     );
     assert_extracted_core_body_lowers(llbc, "::result::<Impl>::expect");
+}
+
+#[test]
+fn builtin_function_pointer_return_keeps_none_and_live_word_kind() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "builtin_fixed_arity_fn")
+        .expect("lower borrowed function-pointer return");
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, Some(&bk));
+    crate::translator::rtyper::legacy_resolve::resolve_types(&graph, &Default::default());
+    let ret = &graph.block(graph.returnblock).inputargs[0];
+    assert!(
+        matches!(
+            ret.annotation.borrow().as_deref(),
+            Some(crate::annotator::model::SomeValue::Ptr(_))
+        ),
+        "{}",
+        graph.dump()
+    );
+    assert_eq!(
+        FunctionGraph::concretetype_of(ret),
+        crate::model::ConcreteType::Signed
+    );
 }
 
 /// `range_list_length` is `usize::try_from(...).unwrap()`. The caller

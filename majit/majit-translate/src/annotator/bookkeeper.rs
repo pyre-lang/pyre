@@ -11077,6 +11077,11 @@ pub(crate) fn is_fn_type_spelling(t: &str) -> bool {
     t == "fn" || t.starts_with("fn(") || t.starts_with("fn ") || t.starts_with("unsafe fn")
 }
 
+/// A nullable low-level function pointer, rather than a Python function set.
+pub(crate) fn is_option_fn_type_spelling(t: &str) -> bool {
+    majit_ir::descr::option_payload_spelling(t.trim()).is_some_and(is_fn_type_spelling)
+}
+
 /// Unprefixed `RDict<K, V>` / `RDict<K, V, S>` spelling used by
 /// `__cast_instance_intrinsic` (`rdict_insert_get_cast_root`) and by
 /// `project_ordered_dict_root`. Qualified FieldRead `owner_root` values

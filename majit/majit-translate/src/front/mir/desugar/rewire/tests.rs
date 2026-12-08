@@ -462,6 +462,176 @@ fn option_map_option_of_rust_vec_dest_is_header_or_zero() {
     );
 }
 
+/// `FunctionDesc.cachedgraph` gives the looked-inside combinator a
+/// `map__spec_*` leaf. It is still the source `Option::map`, so its
+/// `Option<Vec<T>>` result, `None` arm, and continuation stay in the int bank.
+#[test]
+fn specialized_option_map_fn_item_result_is_int_banked() {
+    let (mut graph, result) = build_two_arg_combinator("map");
+    let start = graph.startblock;
+    let call = graph
+        .block(start)
+        .operations
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::Method { .. },
+                    ..
+                }
+            )
+        })
+        .expect("map call");
+    let (args, result_ty) = match &graph.block(start).operations[call].kind {
+        OpKind::Call {
+            args, result_ty, ..
+        } => (args.clone(), result_ty.clone()),
+        other => panic!("expected map call, got {other:?}"),
+    };
+    let leaf = "map__spec_PyObject__Global__copy_object_slice";
+    graph.block_mut(start).operations[call].kind = OpKind::Call {
+        target: CallTarget::function_path(["core", "option", "<Impl>", leaf]),
+        args,
+        result_ty,
+    };
+    assert_eq!(
+        super::DiscCombinator::from_method(
+            leaf,
+            2,
+            Some("core::option::<Impl>::map__spec_PyObject__Global__copy_object_slice"),
+        ),
+        Some(super::DiscCombinator::OptionMap)
+    );
+
+    let mut site = option_disc_site(super::DiscCombinator::OptionMap, result);
+    site.call_once_owner = String::new();
+    site.fn_item_segments = Some(["test", "copy"].map(str::to_string).to_vec());
+    site.call_result_ty = ValueType::Ref(None);
+    site.result_scalar_niche = true;
+    site.result_option_of_rust_vec = true;
+    assert_eq!(
+        super::rewire_disc_combinator_sites(
+            &mut graph,
+            &[site],
+            crate::ErrorCarrierSpec::default(),
+        ),
+        1
+    );
+
+    let mut saw_zero = false;
+    let mut saw_header = false;
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        match &op.kind {
+            OpKind::ConstInt(0) => saw_zero = true,
+            OpKind::Call { target, .. }
+                if target
+                    .path_segments()
+                    .is_some_and(|segments| segments.last() == Some(&"cast_ptr_to_int")) =>
+            {
+                saw_header = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_zero, "None arm is integer zero");
+    assert!(saw_header, "Some arm is the integer header word");
+    let join_phi = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block.id != graph.startblock
+                && block.id != graph.returnblock
+                && block.id != graph.exceptblock
+                && block.inputargs.len() == 1
+        })
+        .map(|block| &block.inputargs[0])
+        .expect("map result continuation");
+    assert_eq!(
+        crate::model::FunctionGraph::concretetype_of(join_phi),
+        crate::model::ConcreteType::Signed
+    );
+}
+
+#[test]
+fn option_and_then_fn_result_none_uses_result_pointer_type() {
+    let mut graph = FunctionGraph::new("change_option_payload_type");
+    let result = graph.alloc_value_var();
+    let mut site = option_disc_site(super::DiscCombinator::OptionAndThen, result);
+    site.recv_niche = true;
+    site.niche_null_cast = Some(("Receiver".into(), ValueType::Ref(None)));
+    site.result_niche = true;
+    site.result_int_null = Some(crate::model::NicheIntNull::FnPtr(Some(
+        "Option<fn() -> i64>".into(),
+    )));
+    let start = graph.startblock;
+    let none = super::emit_option_result_none(&mut graph, start, &site);
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, Some(&bk));
+    crate::translator::rtyper::legacy_resolve::resolve_types(&graph, &Default::default());
+    assert!(matches!(
+        none.annotation.borrow().as_deref(),
+        Some(crate::annotator::model::SomeValue::Ptr(_))
+    ));
+    assert_eq!(
+        FunctionGraph::concretetype_of(&none),
+        crate::model::ConcreteType::Signed
+    );
+    assert!(graph.block(start).operations.iter().any(|op| {
+        matches!(&op.kind, OpKind::Call { target, .. }
+            if target.path_segments().as_deref() == Some(&["core", "ptr", "null_fn"][..]))
+    }));
+    assert!(!graph.block(start).operations.iter().any(|op| {
+        matches!(&op.kind, OpKind::Call { target, .. }
+            if target.path_segments().is_some_and(|path| path.last() == Some(&"null_mut")))
+    }));
+}
+
+#[test]
+fn option_and_then_fn_arms_share_one_annotation() {
+    let (mut graph, result) = build_two_arg_combinator("and_then");
+    let mut site = option_disc_site(super::DiscCombinator::OptionAndThen, result);
+    site.call_once_owner = String::new();
+    site.fn_item_segments = Some(vec!["test".into(), "lookup".into()]);
+    site.call_result_ty = ValueType::Int;
+    site.result_niche = true;
+    site.result_int_null = Some(crate::model::NicheIntNull::FnPtr(Some(
+        "Option<fn() -> i64>".into(),
+    )));
+    assert_eq!(
+        super::rewire_disc_combinator_sites(
+            &mut graph,
+            &[site],
+            crate::ErrorCarrierSpec::default()
+        ),
+        1
+    );
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, Some(&bk));
+    crate::translator::rtyper::legacy_resolve::resolve_types(&graph, &Default::default());
+    let mut checked = 0;
+    for block in &graph.blocks {
+        for link in &block.exits {
+            for (arg, input) in link.args.iter().zip(&graph.block(link.target).inputargs) {
+                if input
+                    .concretetype()
+                    .as_ref()
+                    .is_some_and(FunctionGraph::lltype_is_fn_ptr)
+                {
+                    let source = arg.as_variable().expect("pointer arm");
+                    assert_eq!(source.concretetype(), input.concretetype());
+                    assert!(matches!(
+                        source.annotation.borrow().as_deref(),
+                        Some(crate::annotator::model::SomeValue::Ptr(_))
+                    ));
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 2, "{}", graph.dump());
+}
+
 /// `Option<*mut PyObject>::filter` is a nullable pointer. The tag is
 /// `is_` against null, and `Some` is that pointer — not `__discriminant`
 /// / `__pos_0` of the object.
@@ -489,6 +659,7 @@ fn niche_option_filter_is_a_null_test() {
     site.recv_niche = true;
     site.result_niche = true;
     site.niche_null_cast = Some(("pyobject::PyObject".into(), ValueType::Ref(None)));
+    site.result_niche_null_cast = site.niche_null_cast.clone();
     let rewritten = super::rewire_disc_combinator_sites(
         &mut graph,
         &[site],

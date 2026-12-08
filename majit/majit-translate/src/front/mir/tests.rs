@@ -56977,6 +56977,8 @@ pub(in crate::front::mir) fn disc_site(
         result_option_of_rust_vec: false,
         niche_null_cast: None,
         int_null: None,
+        result_int_null: None,
+        result_niche_null_cast: None,
         recv_tag0_vsid: None,
         recv_tag1_vsid: None,
         result_tag0_vsid: None,
@@ -57296,6 +57298,7 @@ fn check_option_filter_repr(repr: OptionRecvRepr) {
             site.recv_niche = true;
             site.result_niche = true;
             site.niche_null_cast = Some(("pyobject::PyObject".into(), ValueType::Ref(None)));
+            site.result_niche_null_cast = site.niche_null_cast.clone();
         }
         OptionRecvRepr::ScalarNiche => {
             site.scalar_niche = true;

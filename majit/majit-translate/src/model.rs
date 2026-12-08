@@ -11395,8 +11395,8 @@ impl FunctionGraph {
     }
 
     /// Null function pointer for `Option<fn>`'s `None` arm. A spelled
-    /// `fn` / `Option<fn>` null annotates as `s_None` (`fn_null_constant`)
-    /// so it noneifies a function-PBC. Untyped `ptr::null_fn()` stays
+    /// bare `fn` null annotates as `s_None` (`fn_null_constant`)
+    /// so it noneifies a function-PBC. `Option<fn>` and untyped `ptr::null_fn()` stay
     /// `SomePtr(FuncType)`. A `null_mut()` null is a classdef-less
     /// `SomeInstance`.
     pub fn push_null_fn_ptr(&mut self, block: BlockId) -> crate::flowspace::model::Variable {
@@ -11416,10 +11416,18 @@ impl FunctionGraph {
         let res = self.alloc_value_var();
         let args = match spelling {
             Some(s) if !s.is_empty() => {
-                // `fn_null_constant` of a spelling is `s_None`;
-                // `NoneRepr.lowleveltype` is `Void` (`rnone.py`).
+                // Bare function sets noneify; a nullable low-level pointer
+                // keeps its `Ptr(FuncType)` (`lltype.py` `ann_nullptr`).
                 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-                res.set_concretetype(Some(LowLevelType::Void));
+                if crate::annotator::bookkeeper::is_option_fn_type_spelling(s) {
+                    crate::front::mir::stamp_fn_ptr_spelling(
+                        &res,
+                        s,
+                        crate::ErrorCarrierSpec::default(),
+                    );
+                } else {
+                    res.set_concretetype(Some(LowLevelType::Void));
+                }
                 vec![LinkArg::from(ConstValue::byte_str(s))]
             }
             _ => crate::model::call_args(vec![]),

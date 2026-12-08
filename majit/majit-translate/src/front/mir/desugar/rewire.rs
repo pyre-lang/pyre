@@ -14,6 +14,11 @@ fn template_leaf_path(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Method leaf of a `FunctionDesc.cachedgraph` specialization.
+fn template_method_leaf(name: &str) -> &str {
+    crate::front::clause_spec::unspecialized_leaf(name)
+}
+
 /// `core::result::<Impl>::map_err` / `std::result::Result::map_err`.
 ///
 /// The leaf name `map_err` is not enough: an extension trait can publish
@@ -225,6 +230,7 @@ impl DiscCombinator {
         callee_path: Option<&str>,
     ) -> Option<Self> {
         let path = callee_path.unwrap_or("");
+        let name = template_method_leaf(name);
         match (name, nargs) {
             ("filter", 2) if is_core_option_method(path, "filter") => Some(Self::OptionFilter),
             ("ok_or", 2) if is_core_option_method(path, "ok_or") => Some(Self::OptionOkOr),
@@ -344,6 +350,10 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     /// int-bank null (`null_fn` / `null_raw`; `rnone.py` `rtype_is_None`).
     /// `None` is a ref-bank niche (`push_niche_null`).
     pub(in crate::front::mir) int_null: Option<crate::model::NicheIntNull>,
+    /// The result Option has its own payload type: a mapping can change
+    /// a GC pointer into a function pointer (`lltype.py` `nullptr`).
+    pub(in crate::front::mir) result_int_null: Option<crate::model::NicheIntNull>,
+    pub(in crate::front::mir) result_niche_null_cast: Option<(String, ValueType)>,
     /// Instance STRUCT of the receiver tag-0 variant (`Result::Ok`).
     pub(in crate::front::mir) recv_tag0_vsid: Option<majit_ir::descr::StructId>,
     /// Instance STRUCT of the receiver tag-1 variant (`Option::Some` /
@@ -1077,7 +1087,9 @@ pub(in crate::front::mir) fn locate_combinator_call(
                 && matches!(
                     &op.kind,
                     OpKind::Call { target, args, .. }
-                        if call_target_leaf(target) == Some(method) && *args == site.call_args
+                        if call_target_leaf(target)
+                            .is_some_and(|leaf| template_method_leaf(leaf) == method)
+                            && *args == site.call_args
                 ))
     };
     let a = graph
@@ -1115,7 +1127,10 @@ pub(in crate::front::mir) fn locate_combinator_call(
         ));
     };
     let args = match &graph.blocks[a].operations[ci].kind {
-        OpKind::Call { target, args, .. } if call_target_leaf(target) == Some(method) => {
+        OpKind::Call { target, args, .. }
+            if call_target_leaf(target)
+                .is_some_and(|leaf| template_method_leaf(leaf) == method) =>
+        {
             args.iter().map(|arg| arg.clone().into_variable()).collect()
         }
         other => {
@@ -2551,6 +2566,44 @@ fn stamp_scalar_overlay_dest(
     overlay: &Variable,
     args: &[LinkArg],
 ) {
+    if let Some(crate::model::NicheIntNull::FnPtr(Some(spelling))) = &site.result_int_null {
+        // `llannotation.py` `lltype_to_annotation`: both arms and their
+        // continuation carry the one selected Ptr(FuncType), not Integer.
+        let apply = |var: &Variable| {
+            FunctionGraph::copy_fn_ptr_concretetype(&site.result_var, var);
+            if !var
+                .concretetype()
+                .as_ref()
+                .is_some_and(FunctionGraph::lltype_is_fn_ptr)
+            {
+                crate::front::mir::stamp_fn_ptr_spelling(
+                    var,
+                    spelling,
+                    crate::ErrorCarrierSpec::default(),
+                );
+            }
+            let is_null = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                op.result.as_ref() == Some(var)
+                    && matches!(&op.kind, OpKind::Call { target, .. }
+                    if target.path_segments().as_deref() == Some(&["core", "ptr", "null_fn"][..]))
+            });
+            if !is_null
+                && var.annotation.borrow().is_none()
+                && let Some(ty) = var.concretetype()
+            {
+                *var.annotation.borrow_mut() = Some(std::rc::Rc::new(
+                    crate::translator::rtyper::llannotation::lltype_to_annotation(ty),
+                ));
+            }
+        };
+        apply(overlay);
+        for (arg, input) in args.iter().zip(&graph.block(target).inputargs) {
+            if arg.as_variable() == Some(overlay) {
+                apply(input);
+            }
+        }
+        return;
+    }
     if !site.result_scalar_niche && !site.result_option_of_rust_vec {
         return;
     }
@@ -2574,7 +2627,12 @@ pub(in crate::front::mir) fn emit_option_result_none(
 ) -> Variable {
     use crate::front::option_variant::emit_option_variant;
     if site.result_niche {
-        emit_niche_null(graph, block, site.int_null.as_ref(), &site.niche_null_cast)
+        emit_niche_null(
+            graph,
+            block,
+            site.result_int_null.as_ref(),
+            &site.result_niche_null_cast,
+        )
     } else if site.result_scalar_niche {
         let zero = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
         graph.block_mut(block).operations.push(SpaceOperation {

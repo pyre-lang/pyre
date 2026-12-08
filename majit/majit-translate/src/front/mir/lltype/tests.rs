@@ -22,6 +22,44 @@ use super::{
     tyref_to_attr_value_type_with, tyref_to_value_type, tyref_to_value_type_with,
     tyref_tuple_suffix, unique_unsafecell_slice_deref_field_index,
 };
+
+#[test]
+fn option_rust_vec_shared_receiver_uses_overlay_word_kind() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let decl = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path_str()
+                .ends_with("argument::Arguments")
+        })
+        .expect("Arguments");
+    let fields = crate::front::mir::type_decl_struct_fields(decl, llbc).expect("Arguments fields");
+    let ty = &fields
+        .iter()
+        .find(|f| f.name.as_deref() == Some("keyword_names_w"))
+        .expect("keyword_names_w")
+        .ty;
+    assert_eq!(
+        super::option_nonzero_word_kind(ty, llbc),
+        Some(crate::model::ValueType::Int)
+    );
+    assert_eq!(tyref_to_value_type(ty, llbc), crate::model::ValueType::Int);
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({
+            "Ref": [null, crate::front::mir::tyref_node(ty, llbc).unwrap(), "Shared"]
+        })
+        .into(),
+    );
+    assert_eq!(
+        tyref_to_value_type(&shared, llbc),
+        crate::model::ValueType::Int
+    );
+    assert_eq!(
+        super::option_nonzero_word_kind_deref_receiver(&shared, llbc),
+        Some(crate::model::ValueType::Int)
+    );
+}
 use crate::front::mir::tests::assert_graph_operands_defined;
 use crate::front::mir::tests::interior_adt;
 use crate::front::mir::tests::interior_assign;

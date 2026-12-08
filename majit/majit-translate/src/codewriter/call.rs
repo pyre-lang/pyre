@@ -13028,6 +13028,22 @@ impl CallControl {
         self.declared_graph_result_type(&graph)
     }
 
+    /// `rtyper.py` `getcallable` derives FUNC.RESULT from the annotated
+    /// graph's return variable. A looked-inside borrowed scalar can lower
+    /// to its value word while the native residual signature remains Ref.
+    /// Use that same variable as `flatten.py` `make_return`; an untyped or
+    /// impossible return still needs the declared callable contract.
+    pub(crate) fn inline_result_type_for_target(&self, target: &CallTarget) -> Option<Type> {
+        let (_, graph) = self.target_to_path_and_graph(target)?;
+        let result = graph.block(graph.returnblock).inputargs.first();
+        match result.map(FunctionGraph::concretetype_of) {
+            Some(crate::model::ConcreteType::Signed) => Some(Type::Int),
+            Some(crate::model::ConcreteType::GcRef) => Some(Type::Ref),
+            Some(crate::model::ConcreteType::Float) => Some(Type::Float),
+            _ => self.declared_graph_result_type(&graph),
+        }
+    }
+
     /// `call.py getcalldescr` reads `FUNC.RESULT`, including the pointee's
     /// `_gckind`. A frontend `ref` token also needs its declared class root
     /// to distinguish a raw Struct pointer from a GC reference.
@@ -32233,6 +32249,60 @@ mod tests {
                     }
                 )),
             "raw Ptr FUNC.RESULT must inline_call *_i against a front Ref dest"
+        );
+        assert_eq!(
+            FunctionGraph::concretetype_of(&result),
+            crate::model::ConcreteType::Signed
+        );
+    }
+
+    #[test]
+    fn inline_call_uses_annotated_return_not_residual_token() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["borrowed_scalar"]);
+        let mut callee = FunctionGraph::new("borrowed_scalar");
+        callee.residual_return_type = Some("ref".into());
+        let ret = callee
+            .push_op_var(callee.startblock, OpKind::ConstInt(42), true)
+            .unwrap();
+        callee.set_return(callee.startblock, Some(ret));
+        let returnvar = &callee.block(callee.returnblock).inputargs[0];
+        FunctionGraph::set_concretetype_of_inline(returnvar, crate::model::ConcreteType::Signed);
+        cc.register_function_graph(path.clone(), callee);
+        cc.add_candidate_graph(path);
+        let target = CallTarget::function_path(["borrowed_scalar"]);
+        assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Ref));
+        assert_eq!(cc.inline_result_type_for_target(&target), Some(Type::Int));
+        let mut caller = FunctionGraph::new("borrowed_scalar_caller");
+        let result = caller
+            .push_op_var(
+                caller.startblock,
+                OpKind::Call {
+                    target,
+                    args: vec![],
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        caller.set_return(caller.startblock, Some(result.clone()));
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        assert!(
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::InlineCall {
+                        result_kind: 'i',
+                        ..
+                    }
+                ))
         );
         assert_eq!(
             FunctionGraph::concretetype_of(&result),
