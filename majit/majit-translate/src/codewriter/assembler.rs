@@ -619,6 +619,7 @@ trait AssemblerEncode {
         funcptr: &crate::model::CallFuncPtr,
         regallocs: &HashMap<RegKind, RegAllocator>,
         state: &mut AssemblyState,
+        callcontrol: Option<&CallControl>,
     ) -> (u8, char);
 
     fn emit_vtable_const(
@@ -911,7 +912,6 @@ impl AssemblerExt for Assembler {
             alllabels: indexmap::IndexSet::new(),
             resulttypes: indexmap::IndexMap::new(),
             var_producers: HashMap::new(),
-            fnaddr_by_var: HashMap::new(),
         };
 
         // RPython assembler.py:41-44:
@@ -933,7 +933,6 @@ impl AssemblerExt for Assembler {
                     .insert(result.clone(), describe_space_op_producer(space_op));
             }
         }
-        record_const_fnaddr_operands(&ops, &mut state);
         let debug_enabled = std::env::var("MAJIT_COVERAGE_PANIC").is_ok();
         for op in &ops {
             insns_pos.push(state.code.len());
@@ -1909,16 +1908,13 @@ impl AssemblerEncode for Assembler {
                 let base = "residual_call";
                 // RPython `jtransform.py` `rewrite_call` emits args
                 // by kind (I, R, F) first, then the calldescr, producing
-                // keys like `residual_call_ir_r/iIRd>r`. jtransform now
-                // materializes direct-call funcptrs as `ConstFnAddr` values.
-                // `flatten.py getcolor` returns a Constant as-is, and
-                // `assembler.py emit_const` writes a `constants_i` slot
-                // (`>= num_regs_i`). Encoding the working register that
-                // `int_copy` of ConstFnAddr fills leaves the operand
-                // undefined when blackhole starts at the residual
-                // (`convert_and_run_from_pyjitpl` copies the previous
-                // `-live-`, which does not include that copy).
-                let (func_byte, kc) = self.emit_residual_funcptr_operand(funcptr, regallocs, state);
+                // keys like `residual_call_ir_r/iIRd>r`. Direct-call
+                // funcptrs are `CallFuncPtr::Target` (`flatten.py getcolor`
+                // of the Constant; `assembler.py emit_const` writes a
+                // `constants_i` slot `>= num_regs_i`). Indirect funcptrs
+                // stay a working register.
+                let (func_byte, kc) =
+                    self.emit_residual_funcptr_operand(funcptr, regallocs, state, callcontrol);
                 state.code.push(func_byte);
                 argcodes.push(kc);
                 // RPython `assembler.py:197-203`: resolve the descriptor
@@ -2006,16 +2002,6 @@ impl AssemblerEncode for Assembler {
                 path,
                 symbolic,
             } => {
-                if let Some(result) = op.result.as_ref() {
-                    state.fnaddr_by_var.insert(
-                        result.clone(),
-                        FnAddrConst {
-                            value: *value,
-                            path: path.clone(),
-                            symbolic: *symbolic,
-                        },
-                    );
-                }
                 // `assembler.py emit_const`: a function pointer is a
                 // symbolic (`AddressAsInt` / `lltype` funcptr), never the
                 // short `c` form (`"Symbolics cannot be compared!"`).
@@ -4583,34 +4569,22 @@ impl AssemblerEncode for Assembler {
     }
 
     /// `assembler.py emit_const` of the residual_call funcptr Constant
-    /// (`flatten.py getcolor` returns the Constant). A `ConstFnAddr`
-    /// result is that Constant: emit the `constants_i` slot, not the
-    /// working register `int_copy` would fill. A true indirect funcptr
-    /// stays a register (`CallFuncPtr::Value` with no ConstFnAddr def).
+    /// (`flatten.py getcolor` returns the Constant). A direct call is
+    /// [`CallFuncPtr::Target`]: emit the `constants_i` slot. An indirect
+    /// funcptr is [`CallFuncPtr::Value`]: emit the working register
+    /// (`flatten.py getcolor` of a Register).
     fn emit_residual_funcptr_operand(
         &mut self,
         funcptr: &crate::model::CallFuncPtr,
         regallocs: &HashMap<RegKind, RegAllocator>,
         state: &mut AssemblyState,
+        callcontrol: Option<&CallControl>,
     ) -> (u8, char) {
         match funcptr {
-            crate::model::CallFuncPtr::Value(var) => {
-                if let Some(fnaddr) = state.fnaddr_by_var.get(var).cloned() {
-                    let func_byte = self.emit_const_i_reloc(
-                        fnaddr.value,
-                        ConstIRelocKind::FnAddr {
-                            path: fnaddr.path,
-                            symbolic: fnaddr.symbolic,
-                        },
-                        state,
-                    );
-                    (func_byte, 'i')
-                } else {
-                    self.lookup_reg_with_kind_var(var, regallocs)
-                }
-            }
+            crate::model::CallFuncPtr::Value(var) => self.lookup_reg_with_kind_var(var, regallocs),
             crate::model::CallFuncPtr::Target(target) => {
-                panic!("call op reached assembler without materialized funcptr: {target}");
+                let func_byte = self.emit_fnaddr_const(target, state, callcontrol);
+                (func_byte, 'i')
             }
         }
     }
@@ -5532,45 +5506,6 @@ struct AssemblyState {
     /// Result Variable → defining SpaceOperation summary, for mutate-field
     /// panics that name the `v_inst` producer. Diagnostic only.
     var_producers: HashMap<crate::flowspace::model::Variable, String>,
-    /// `ConstFnAddr` result → the funcptr Constant `assembler.py emit_const`
-    /// would store. Residual-call encoding reads this so the operand is a
-    /// `constants_i` slot (`flatten.py getcolor` of a Constant).
-    fnaddr_by_var: HashMap<crate::flowspace::model::Variable, FnAddrConst>,
-}
-
-/// `assembler.py emit_const` payload of a function-pointer Constant.
-#[derive(Clone)]
-struct FnAddrConst {
-    value: i64,
-    path: String,
-    symbolic: bool,
-}
-
-fn record_const_fnaddr_operands(ops: &[FlatOp], state: &mut AssemblyState) {
-    for op in ops {
-        let FlatOp::Op(space_op) = op else {
-            continue;
-        };
-        let crate::model::OpKind::ConstFnAddr {
-            value,
-            path,
-            symbolic,
-        } = &space_op.kind
-        else {
-            continue;
-        };
-        let Some(result) = space_op.result.as_ref() else {
-            continue;
-        };
-        state.fnaddr_by_var.insert(
-            result.clone(),
-            FnAddrConst {
-                value: *value,
-                path: path.clone(),
-                symbolic: *symbolic,
-            },
-        );
-    }
 }
 
 impl AssemblyState {
@@ -11236,7 +11171,6 @@ mod tests {
             alllabels: indexmap::IndexSet::new(),
             resulttypes: indexmap::IndexMap::new(),
             var_producers: HashMap::new(),
-            fnaddr_by_var: HashMap::new(),
         }
     }
 
@@ -11717,12 +11651,135 @@ mod tests {
     }
 
     /// `flatten.py getcolor` of the residual_call funcptr Constant +
-    /// `assembler.py emit_const`: the operand is a `constants_i` slot
-    /// (`>= num_regs_i`), not the working register `int_copy` of
-    /// `ConstFnAddr` fills. Blackhole starting at the residual reads
-    /// `copy_constants` of that slot (`blackhole.py copy_constants`).
+    /// `assembler.py emit_const`: `CallFuncPtr::Target` is that Constant.
+    /// The operand is a `constants_i` slot (`>= num_regs_i`). Blackhole
+    /// starting at the residual reads `copy_constants` of that slot
+    /// (`blackhole.py copy_constants`).
     #[test]
-    fn residual_call_funcptr_from_const_fnaddr_uses_constant_window() {
+    fn residual_call_direct_target_uses_constant_window() {
+        use crate::call::CallDescriptor;
+        use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, OpKind, SpaceOperation};
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        let arg = crate::flowspace::model::Variable::new();
+        FunctionGraph::set_concretetype_of_inline(&arg, crate::model::ConcreteType::GcRef);
+
+        let mut regallocs = empty_regallocs();
+        let ref_ra = regallocs.get_mut(&RegKind::Ref).unwrap();
+        ref_ra.coloring.insert(arg.clone(), 0);
+        ref_ra.num_regs = 1;
+
+        let residual = SpaceOperation {
+            result: None,
+            kind: OpKind::CallResidual {
+                funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
+                descriptor: CallDescriptor::from_signature(
+                    &[Type::Ref],
+                    Type::Void,
+                    EffectInfo::default(),
+                ),
+                args_i: vec![],
+                args_r: vec![arg],
+                args_f: vec![],
+                result_kind: 'v',
+                indirect_targets: None,
+            },
+        };
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        asm.encode_op(&residual, &regallocs, &mut state, None);
+
+        let key = "residual_call_r_v/iRd";
+        assert!(
+            asm.insns.contains_key(key),
+            "expected {key}, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(state.code[0], asm.insns[key]);
+        let funcptr_byte = state.code[1];
+        assert!(
+            funcptr_byte as usize >= state.num_regs_i,
+            "residual funcptr {funcptr_byte} must be a constants_i slot (num_regs_i={})",
+            state.num_regs_i
+        );
+        assert_eq!(funcptr_byte, state.num_regs_i as u8);
+        assert_eq!(state.reloc_consts_i.len(), 1);
+        assert!(
+            matches!(
+                &state.reloc_consts_i[0].kind,
+                ConstIRelocKind::FnAddr {
+                    path,
+                    symbolic: true,
+                } if path.ends_with("helpers::foo")
+            ),
+            "residual funcptr must take the FnAddr constant channel, got {:?}",
+            state.reloc_consts_i[0].kind
+        );
+    }
+
+    /// `assembler.py emit_const` of a published `jit_trace_fnaddrs` row:
+    /// `CallControl.fnaddr_binding_for_target` supplies the concrete
+    /// address, so the `constants_i` slot is not a symbolic hash.
+    #[test]
+    fn residual_call_direct_target_uses_published_fnaddr() {
+        use crate::call::CallDescriptor;
+        use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, OpKind, SpaceOperation};
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        const PUBLISHED: i64 = 0x00AB_CDEF;
+        let mut cc = crate::call::CallControl::new();
+        cc.register_macro_helper_trace_fnaddr("helpers::foo", PUBLISHED);
+
+        let arg = crate::flowspace::model::Variable::new();
+        FunctionGraph::set_concretetype_of_inline(&arg, crate::model::ConcreteType::GcRef);
+
+        let mut regallocs = empty_regallocs();
+        let ref_ra = regallocs.get_mut(&RegKind::Ref).unwrap();
+        ref_ra.coloring.insert(arg.clone(), 0);
+        ref_ra.num_regs = 1;
+
+        let residual = SpaceOperation {
+            result: None,
+            kind: OpKind::CallResidual {
+                funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
+                descriptor: CallDescriptor::from_signature(
+                    &[Type::Ref],
+                    Type::Void,
+                    EffectInfo::default(),
+                ),
+                args_i: vec![],
+                args_r: vec![arg],
+                args_f: vec![],
+                result_kind: 'v',
+                indirect_targets: None,
+            },
+        };
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        asm.encode_op(&residual, &regallocs, &mut state, Some(&cc));
+
+        assert_eq!(state.constants_i, vec![PUBLISHED]);
+        assert_eq!(state.reloc_consts_i.len(), 1);
+        assert!(
+            matches!(
+                &state.reloc_consts_i[0].kind,
+                ConstIRelocKind::FnAddr {
+                    path,
+                    symbolic: false,
+                } if path.ends_with("helpers::foo")
+            ),
+            "published residual funcptr must not be symbolic, got {:?}",
+            state.reloc_consts_i[0].kind
+        );
+    }
+
+    /// Indirect residual funcptr is a Register (`flatten.py getcolor`).
+    #[test]
+    fn residual_call_indirect_funcptr_uses_working_register() {
         use crate::call::CallDescriptor;
         use crate::model::{CallFuncPtr, FunctionGraph, OpKind, SpaceOperation};
         use majit_ir::effectinfo::EffectInfo;
@@ -11741,14 +11798,6 @@ mod tests {
         ref_ra.coloring.insert(arg.clone(), 0);
         ref_ra.num_regs = 1;
 
-        let const_op = SpaceOperation {
-            result: Some(funcptr.clone()),
-            kind: OpKind::ConstFnAddr {
-                value: 0x1111,
-                path: "helpers::foo".into(),
-                symbolic: false,
-            },
-        };
         let residual = SpaceOperation {
             result: None,
             kind: OpKind::CallResidual {
@@ -11768,36 +11817,16 @@ mod tests {
 
         let mut asm = Assembler::new();
         let mut state = empty_state();
-        asm.encode_op(&const_op, &regallocs, &mut state, None);
-        let residual_at = state.code.len();
         asm.encode_op(&residual, &regallocs, &mut state, None);
 
         let key = "residual_call_r_v/iRd";
-        assert!(
-            asm.insns.contains_key(key),
-            "expected {key}, got {:?}",
-            asm.insns.keys().collect::<Vec<_>>()
+        assert_eq!(state.code[0], asm.insns[key]);
+        let funcptr_byte = state.code[1];
+        assert_eq!(
+            funcptr_byte, 0,
+            "indirect funcptr must be the working register, got {funcptr_byte}"
         );
-        assert_eq!(state.code[residual_at], asm.insns[key]);
-        let funcptr_byte = state.code[residual_at + 1];
-        assert!(
-            funcptr_byte as usize >= state.num_regs_i,
-            "residual funcptr {funcptr_byte} must be a constants_i slot (num_regs_i={})",
-            state.num_regs_i
-        );
-        assert_eq!(funcptr_byte, state.num_regs_i as u8);
-        assert_eq!(state.reloc_consts_i.len(), 1);
-        assert!(
-            matches!(
-                &state.reloc_consts_i[0].kind,
-                ConstIRelocKind::FnAddr {
-                    path,
-                    symbolic: false,
-                } if path == "helpers::foo"
-            ),
-            "residual funcptr must take the FnAddr constant channel, got {:?}",
-            state.reloc_consts_i[0].kind
-        );
+        assert!(state.reloc_consts_i.is_empty());
     }
 
     /// `jtransform.py _rewrite_op_cond_call` value form /

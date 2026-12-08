@@ -32066,26 +32066,44 @@ mod tests {
             .with_callcontrol(&mut callcontrol)
             .transform(&graph);
         let ops = &transformed.graph.block(graph.startblock).operations;
-        let fnaddr = ops
+        let residual = ops
             .iter()
-            .find_map(|op| match &op.kind {
-                OpKind::ConstFnAddr { value, .. } => Some(*value),
-                OpKind::ConstInt(addr) => Some(*addr),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                panic!("residual call materializes a funcptr constant; ops={ops:?}")
-            });
-        assert!(
-            !is_symbolic_fnaddr(fnaddr),
-            "published jit_trace_fnaddrs row must not bake a symbolic hash; fnaddr={fnaddr:#x}"
-        );
-        assert_eq!(fnaddr, PUBLISHED);
+            .find(|op| matches!(op.kind, OpKind::CallResidual { .. }))
+            .unwrap_or_else(|| panic!("call site must residualize; got {ops:?}"));
+        match &residual.kind {
+            OpKind::CallResidual {
+                funcptr:
+                    crate::model::CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }),
+                ..
+            } => {
+                assert_eq!(
+                    segments.as_slice(),
+                    [
+                        "pyre_object".to_string(),
+                        "lowlevel_string".to_string(),
+                        "lowlevel_str_gc_type_id".to_string()
+                    ]
+                );
+            }
+            other => panic!("expected CallResidual Target, got {other:?}"),
+        }
         assert!(
             ops.iter()
-                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
-            "call site must residualize; got {ops:?}"
+                .all(|op| !matches!(op.kind, OpKind::ConstFnAddr { .. } | OpKind::ConstInt(_))),
+            "direct residual carries CallFuncPtr::Target; no ConstFnAddr int_copy; ops={ops:?}"
         );
+        let binding = callcontrol.fnaddr_binding_for_target(&CallTarget::function_path([
+            "pyre_object",
+            "lowlevel_string",
+            "lowlevel_str_gc_type_id",
+        ]));
+        assert!(
+            !is_symbolic_fnaddr(binding.addr),
+            "published jit_trace_fnaddrs row must not bake a symbolic hash; fnaddr={:#x}",
+            binding.addr
+        );
+        assert_eq!(binding.addr, PUBLISHED);
+        assert!(!binding.symbolic);
     }
 
     #[test]

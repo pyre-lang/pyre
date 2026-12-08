@@ -846,8 +846,11 @@ impl fmt::Display for CallTarget {
 
 /// RPython call ops always carry `op.args[0]` as the funcptr operand.
 /// Pyre keeps the same semantic slot but needs two Rust-level shapes:
-/// a symbolic direct-call target or the runtime `Variable` holding the
-/// funcptr value for indirect calls.
+///
+/// * [`CallFuncPtr::Target`] — `flatten.py getcolor` of the direct-call
+///   funcptr Constant (`assembler.py emit_const` into `constants_i`).
+/// * [`CallFuncPtr::Value`] — the runtime `Variable` holding an indirect
+///   funcptr (`flatten.py getcolor` of a Register).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallFuncPtr {
     Target(CallTarget),
@@ -1371,10 +1374,12 @@ pub enum OpKind {
     },
     ConstInt(i64),
     /// Function-pointer integer constant (`jtransform.py
-    /// direct_funcptr_value` / `handle_residual_call`). Same `'i'` bank
-    /// as [`ConstInt`]; `path` is `assembler.py emit_const`'s symbolic
-    /// object (`llmemory.AddressAsInt` / `lltype` function pointer) so
-    /// the assembler records provenance instead of pooling a bare int.
+    /// direct_funcptr_value`). Same `'i'` bank as [`ConstInt`]; `path`
+    /// is `assembler.py emit_const`'s symbolic object
+    /// (`llmemory.AddressAsInt` / `lltype` function pointer) so the
+    /// assembler records provenance instead of pooling a bare int.
+    /// Direct residual calls carry [`CallFuncPtr::Target`] instead of
+    /// this op.
     ConstFnAddr {
         value: i64,
         path: String,

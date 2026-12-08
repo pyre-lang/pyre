@@ -18164,7 +18164,19 @@ impl<'a> Transformer<'a> {
         // instead of falling back to `'r'` from the Unknown default.
         let result_kind = self.resolve_call_result(op.result.as_ref(), result_ty).kind;
         self.stamp_call_result(graph, op.result.clone(), result_ty);
-        let (funcptr, funcptr_op) = self.direct_funcptr_value(graph, target);
+        // `jtransform.py handle_residual_call` passes `op.args[0]` (the
+        // funcptr Constant) to `rewrite_call`. `flatten.py getcolor` of
+        // that Constant is the Constant; `assembler.py emit_const` writes
+        // a `constants_i` slot. A published `fnaddr_binding_for_target`
+        // is that Constant (`CallFuncPtr::Target`). A miss is a
+        // `symbolic_fnaddr_for_path` hash, not a function pointer:
+        // `compute_reachable_symbolic_residuals` would treat a
+        // constant-window operand as an unpublished residual and
+        // `refuse_reachable_symbolic_residuals` would abort the portal
+        // before the walk. Keep the hash on `direct_funcptr_value`'s
+        // `ConstFnAddr` / working register; the call-site
+        // `report_symbolic_residual_call_target` still refuses if the
+        // walk reaches it.
         // RPython jtransform.py:469-470: residual_call followed by -live-
         // if the call can raise or may call jitcodes.
         // jtransform.py: `handle_regular_indirect_call` passes
@@ -18186,21 +18198,30 @@ impl<'a> Transformer<'a> {
             );
         }
         let can_raise = descriptor.extra_info.check_can_raise(false) || indirect_targets.is_some();
-        let mut ops = vec![
-            funcptr_op,
-            SpaceOperation {
-                result: op.result.clone(),
-                kind: OpKind::CallResidual {
-                    funcptr: CallFuncPtr::Value(funcptr),
-                    descriptor,
-                    args_i,
-                    args_r,
-                    args_f,
-                    result_kind,
-                    indirect_targets,
-                },
+        let published = self
+            .callcontrol
+            .as_deref()
+            .is_some_and(|cc| !cc.fnaddr_binding_for_target(target).symbolic);
+        let mut ops = Vec::new();
+        let funcptr = if published {
+            CallFuncPtr::Target(target.clone())
+        } else {
+            let (var, funcptr_op) = self.direct_funcptr_value(graph, target);
+            ops.push(funcptr_op);
+            CallFuncPtr::Value(var)
+        };
+        ops.push(SpaceOperation {
+            result: op.result.clone(),
+            kind: OpKind::CallResidual {
+                funcptr,
+                descriptor,
+                args_i,
+                args_r,
+                args_f,
+                result_kind,
+                indirect_targets,
             },
-        ];
+        });
         if can_raise {
             ops.push(SpaceOperation {
                 result: None,
@@ -33544,8 +33565,9 @@ mod tests {
     }
 
     #[test]
-    fn residual_direct_call_materializes_funcptr_const() {
+    fn residual_direct_call_uses_target_funcptr() {
         let mut cc = crate::call::CallControl::new();
+        cc.register_macro_helper_trace_fnaddr("custom_reader", 0x00AB_CDEF);
         let target = CallTarget::function_path(["custom_reader"]);
         let mut graph = FunctionGraph::new("test");
         let arg_var = graph
@@ -33575,19 +33597,57 @@ mod tests {
         let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
         let result = transformer.transform(&graph);
         let ops = &result.graph.block(graph.startblock).operations;
-        assert_eq!(ops.len(), 4, "Input + ConstFnAddr + CallResidual + Live");
+        assert_eq!(ops.len(), 3, "Input + CallResidual + Live");
         match &ops[1].kind {
-            OpKind::ConstFnAddr { value, .. } => {
-                assert_eq!(*value, cc.fnaddr_for_target(&target));
-            }
-            other => panic!("expected materialized funcptr ConstFnAddr, got {other:?}"),
+            OpKind::CallResidual {
+                funcptr: CallFuncPtr::Target(got),
+                ..
+            } => assert_eq!(got, &target),
+            other => panic!("expected CallResidual with Target funcptr, got {other:?}"),
         }
+        assert!(matches!(ops[2].kind, OpKind::Live { .. }));
+    }
+
+    #[test]
+    fn residual_direct_call_unpublished_keeps_working_register_funcptr() {
+        let mut cc = crate::call::CallControl::new();
+        let target = CallTarget::function_path(["unpublished_helper"]);
+        let mut graph = FunctionGraph::new("test");
+        let arg_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "arg".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_op_var(
+            graph.startblock,
+            OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![arg_var]),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+        graph.set_return(graph.startblock, None);
+
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        let result = transformer.transform(&graph);
+        let ops = &result.graph.block(graph.startblock).operations;
+        assert_eq!(ops.len(), 4, "Input + ConstFnAddr + CallResidual + Live");
+        assert!(matches!(ops[1].kind, OpKind::ConstFnAddr { .. }));
         match &ops[2].kind {
             OpKind::CallResidual {
                 funcptr: CallFuncPtr::Value(_),
                 ..
             } => {}
-            other => panic!("expected CallResidual with runtime funcptr, got {other:?}"),
+            other => panic!("expected CallResidual with Value funcptr, got {other:?}"),
         }
         assert!(matches!(ops[3].kind, OpKind::Live { .. }));
     }
