@@ -1485,6 +1485,8 @@ mod tests {
             niche: false,
             pair_slice_niche: false,
             scalar_niche: false,
+            niche_int_null: None,
+            niche_null_cast: None,
             some_vsid: None,
             ok_vsid: None,
             err_vsid: None,

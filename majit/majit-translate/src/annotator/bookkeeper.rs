@@ -2769,6 +2769,74 @@ impl Bookkeeper {
         );
     }
 
+    /// Harvested `discriminant → variant` map for `enum_root`.
+    ///
+    /// `intern_class_key` of the generic-stripped root, then
+    /// `map.get(template)` else `map.get(leaf)`.
+    fn enum_variant_by_discr_map<'a>(
+        &self,
+        enum_root: &str,
+        map: &'a HashMap<String, HashMap<i64, String>>,
+    ) -> Option<&'a HashMap<i64, String>> {
+        let template = self.intern_class_key(&majit_ir::descr::strip_generic_args(enum_root));
+        let leaf = template.rsplit("::").next().unwrap_or(template.as_str());
+        map.get(template.as_str()).or_else(|| map.get(leaf))
+    }
+
+    /// Tag of `variant` on harvested enum `enum_root`.
+    ///
+    /// Exact `intern_enum_variant_host` lookup: interned template, then its
+    /// leaf, then `discriminant → variant` (`map.get(template)` else
+    /// `map.get(leaf)`).
+    fn enum_variant_discriminant_tag(&self, enum_root: &str, variant: &str) -> Option<i64> {
+        let guard = self.enum_variant_by_discriminant.borrow();
+        let map = guard.as_ref()?;
+        self.enum_variant_by_discr_map(enum_root, map)
+            .and_then(|by_discr| {
+                by_discr
+                    .iter()
+                    .find_map(|(tag, name)| (name.as_str() == variant).then_some(*tag))
+            })
+    }
+
+    /// Discriminant tags of harvested enum `enum_root`.
+    ///
+    /// Same key resolution as [`Self::enum_variant_discriminant_tag`].
+    /// `None` when the table has no entry for the root.
+    pub(crate) fn enum_variant_tags(&self, enum_root: &str) -> Option<Vec<i64>> {
+        let guard = self.enum_variant_by_discriminant.borrow();
+        let map = guard.as_ref()?;
+        self.enum_variant_by_discr_map(enum_root, map)
+            .map(|by_discr| by_discr.keys().copied().collect())
+    }
+
+    /// A Rust enum variant's `__discriminant` is a class-body constant
+    /// (`class Array(Buffer): __discriminant = 2`), present when the host
+    /// is minted so `ClassDesc.__init__` copies it into `classdict`.
+    fn stamp_enum_variant_discriminant(&self, host: &HostObject, key: &str) {
+        let stripped = majit_ir::descr::strip_generic_args(key);
+        let Some((parent, variant)) = stripped.rsplit_once("::") else {
+            return;
+        };
+        let parent_leaf = parent.rsplit("::").next().unwrap_or(parent);
+        let in_table = self
+            .enum_variant_by_discriminant
+            .borrow()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(parent) || map.contains_key(parent_leaf));
+        let in_registry = self.struct_fields.borrow().as_ref().is_some_and(|reg| {
+            reg.is_enum_base(parent) || reg.enum_base_registry_key(parent).is_some()
+        });
+        if !in_table && !in_registry {
+            return;
+        }
+        if let Some(tag) = self.enum_variant_discriminant_tag(parent, variant)
+            && host.class_get("__discriminant").is_none()
+        {
+            host.class_set("__discriminant", ConstValue::Int(tag));
+        }
+    }
+
     fn host_is_harvested_freeze(&self, obj: &HostObject) -> bool {
         let class = obj.instance_class().unwrap_or(obj);
         self.harvested_freeze_value(class.qualname()).is_some()
@@ -4001,6 +4069,21 @@ impl Bookkeeper {
         }
         self.struct_fields.borrow().as_ref().is_some_and(|reg| {
             reg.is_enum_base(named.as_ref()) && !reg.enum_base_has_payload(named.as_ref())
+        })
+    }
+
+    /// A niche tag is decoded from payload bits, so the enum has no directly stored `__discriminant` field.
+    pub(crate) fn enum_tag_is_niche(&self, enum_root: &str) -> bool {
+        self.layout_of_named(enum_root).is_some_and(|layout| {
+            layout.host.as_ref().is_some_and(|host| {
+                matches!(
+                    host.tag.as_ref(),
+                    Some(tag) if matches!(
+                        tag.encoding,
+                        majit_charon_reader::ullbc::TagEncoding::Niche { .. }
+                    )
+                )
+            })
         })
     }
 
@@ -6071,29 +6154,14 @@ impl Bookkeeper {
         let variant_host = self.intern_class_by_qualname_with_bases(&variant_path, vec![enum_host]);
         // `InstanceRepr.new_instance` (rclass.py) initializes instance
         // attributes from class-level defaults via
-        // `ClassDesc.read_attribute` (classdesc.py). A payload variant is
-        // interned with an empty class dict, so the tag is skipped unless
-        // it is a class-level default here — the same
-        // `class Some(Option): __discriminant = 1` entry
-        // `unit_variant_fold` stamps on unit variants. Stamp at first
-        // mint, before any `getuniqueclassdef` of the variant.
-        if variant_host.class_get("__discriminant").is_none() {
-            let tag = {
-                let guard = self.enum_variant_by_discriminant.borrow();
-                guard.as_ref().and_then(|map| {
-                    let leaf = template.rsplit("::").next().unwrap_or(template.as_str());
-                    map.get(template.as_str())
-                        .or_else(|| map.get(leaf))
-                        .and_then(|by_discr| {
-                            by_discr.iter().find_map(|(tag, name)| {
-                                (name.as_str() == variant_name).then_some(*tag)
-                            })
-                        })
-                })
-            };
-            if let Some(tag) = tag {
-                variant_host.class_set("__discriminant", ConstValue::Int(tag));
-            }
+        // `ClassDesc.read_attribute` (classdesc.py). The tag is a
+        // class-body constant stamped at host mint
+        // (`stamp_enum_variant_discriminant`).
+        if let Some(tag) = self.enum_variant_discriminant_tag(&template, variant_name) {
+            debug_assert_eq!(
+                variant_host.class_get("__discriminant"),
+                Some(ConstValue::Int(tag))
+            );
         }
         variant_host
     }
@@ -6996,6 +7064,7 @@ impl Bookkeeper {
             self.stamp_raw_alloc_flavor(&host, &key);
             self.stamp_immutable_fields(&host, &key);
             self.stamp_freeze_method(&host, &key);
+            self.stamp_enum_variant_discriminant(&host, &key);
             self.insert_struct_root_class(key, host.clone());
             base_host = Some(host);
         }
@@ -7045,6 +7114,7 @@ impl Bookkeeper {
         self.stamp_raw_alloc_flavor(&host, &key);
         self.stamp_immutable_fields(&host, &key);
         self.stamp_freeze_method(&host, &key);
+        self.stamp_enum_variant_discriminant(&host, &key);
         self.insert_struct_root_class(key, host.clone());
         host
     }
@@ -7189,6 +7259,7 @@ impl Bookkeeper {
         self.stamp_raw_alloc_flavor(host, &key);
         self.stamp_immutable_fields(host, &key);
         self.stamp_freeze_method(host, &key);
+        self.stamp_enum_variant_discriminant(host, &key);
         self.insert_struct_root_class(key, host.clone());
         host.clone()
     }
@@ -19375,6 +19446,49 @@ mod tests {
             variant.borrow().issubclass(&base),
             "variant must subclass the base even when pre-registered as a struct root first"
         );
+    }
+
+    #[test]
+    fn variant_discriminant_stamped_when_struct_root_mints_first() {
+        use crate::annotator::classdesc::ClassDictEntry;
+        use crate::front::StructFieldRegistry;
+        use std::collections::HashMap;
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "fixture::Choice".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            "fixture::Choice::No".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        reg.fields.insert(
+            "fixture::Choice::Yes".to_string(),
+            vec![("value".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut by_discr: HashMap<i64, String> = HashMap::new();
+        by_discr.insert(0, "No".to_string());
+        by_discr.insert(1, "Yes".to_string());
+        let mut map: HashMap<String, HashMap<i64, String>> = HashMap::new();
+        map.insert("fixture::Choice".to_string(), by_discr);
+        bk.set_enum_variant_by_discriminant(Rc::new(map));
+
+        let _ = bk
+            .getuniqueclassdef_for_struct_root("fixture::Choice::Yes")
+            .expect("struct-root mint of Yes");
+        let variant = bk
+            .getuniqueclassdef_for_enum_variant("fixture::Choice", "Yes")
+            .expect("variant registers");
+        match ClassDesc::read_attribute(&variant.borrow().classdesc, "__discriminant") {
+            Some(ClassDictEntry::Constant(c)) => {
+                assert_eq!(c.value, ConstValue::Int(1))
+            }
+            other => panic!("read_attribute(__discriminant) is {other:?}"),
+        }
     }
 
     #[test]

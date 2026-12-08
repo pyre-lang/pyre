@@ -4853,6 +4853,20 @@ impl AssemblerEncode for Assembler {
             {
                 return self.emit_exc_instance_const_r(class_name, None, state);
             }
+            // `assembler.py emit_const` casts the prebuilt `_ptr` to GCREF
+            // because the C database emits the container; the analog (a
+            // descriptor + load pass beside `materialize_empty_array_consts`)
+            // is not ported yet.
+            ConstValue::LLPtr(ptr)
+                if ptr.nonzero()
+                    && ptr._TYPE._gckind()
+                        == crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc
+                    && llptr_is_gc_array(ptr) =>
+            {
+                panic!(
+                    "prebuilt GcArray ref constant has no JitCodeBody descriptor / load pass (PrebuiltGcArrayConstDescriptor not ported)"
+                );
+            }
             ConstValue::HostObject(obj) => host_object_ref_bits(obj, callcontrol),
             ConstValue::LLAddress(
                 crate::translator::rtyper::lltypesystem::lltype::_address::Null,
@@ -5319,6 +5333,11 @@ fn intern_live_str_container(
         live.str_containers.push(p.clone());
         i as u32
     }
+}
+
+fn llptr_is_gc_array(ptr: &crate::translator::rtyper::lltypesystem::lltype::_ptr) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+    matches!(ptr._obj0_value(), Ok(Some(_ptr_obj::Array(_))))
 }
 
 fn intern_live_prebuilt_instance(
@@ -17952,6 +17971,23 @@ mod tests {
         assert_eq!(state.exc_instance_consts[0].class_name, "KeyError");
         assert_eq!(state.exc_instance_consts[0].message, None);
         assert_eq!(host_reg, ll_reg);
+    }
+
+    #[test]
+    #[should_panic(expected = "PrebuiltGcArrayConstDescriptor not ported")]
+    fn emit_const_r_rejects_prebuilt_gc_array() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, MallocFlavor, malloc,
+        };
+        let array_type = Array::gc_with_hints(
+            LowLevelType::Signed,
+            vec![("immutable".into(), ConstValue::Bool(true))],
+        );
+        let array_lltype = LowLevelType::Array(Box::new(array_type));
+        let table = malloc(array_lltype, Some(1), MallocFlavor::Gc, true).expect("GcArray table");
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        let _ = asm.emit_const_r(&ConstValue::LLPtr(Box::new(table)), &mut state, None);
     }
 
     #[test]

@@ -1941,6 +1941,8 @@ impl<'a> Lowering<'a> {
             pair_slice_niche: self.option_pair_slice_kind(recv_ty).is_some()
                 || self.option_nullable_list_slice(recv_ty),
             scalar_niche,
+            niche_int_null: self.option_niche_int_null(recv_ty),
+            niche_null_cast: self.option_niche_null_cast(recv_ty),
             some_vsid: self.stamp_variant_vsid(recv_ty, "Some"),
             ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok"),
             err_vsid: self.stamp_variant_vsid(dest_ty, "Err"),

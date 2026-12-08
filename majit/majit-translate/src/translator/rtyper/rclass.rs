@@ -2421,8 +2421,17 @@ pub struct InstanceRepr {
     classdef: Option<Rc<RefCell<ClassDef>>>,
     /// Representation-boundary input captured by `rclass.getinstancerepr`.
     /// Object-headed classes and classes rejected by the record gate use
-    /// this representation. Enum classes retain the compatibility path.
+    /// this representation. Enum classes take the enum mode when
+    /// `enum_mode_verdict` is Tagged.
     layout_kind: crate::front::semantic::LayoutKind,
+    /// rtagged `TaggedInstanceRepr` analog: the class is a directly tagged
+    /// Rust enum (base or variant); the instance has no typeptr and the
+    /// enum base struct is the root.
+    pub(crate) enum_mode: bool,
+    /// rpbc `SmallFunctionSetPBCRepr.c_pointer_table` analog for an enum
+    /// base: variant vtables indexed by `__discriminant`, and the subdef
+    /// count it was built from.
+    enum_class_table: RefCell<Option<(Constant, usize)>>,
     /// RPython `self.object_type = OBJECT_BY_FLAVOR[LLFLAVOR[gcflavor]]`
     /// when classdef is None (rclass.py), otherwise a fresh
     /// `ForwardReference` (rclass.py). The FR target resolves
@@ -2496,6 +2505,8 @@ impl InstanceRepr {
             rtyper: Rc::downgrade(rtyper),
             classdef: classdef.cloned(),
             layout_kind,
+            enum_mode: false,
+            enum_class_table: RefCell::new(None),
             object_type,
             lowleveltype,
             gcflavor,
@@ -2530,6 +2541,231 @@ impl InstanceRepr {
         self.layout_kind
     }
 
+    /// rtagged `TaggedInstanceRepr` `is_parent`: the enum base is the root of its own struct (no OBJECT rbase, no typeptr).
+    fn is_enum_base(&self) -> bool {
+        self.enum_mode
+            && self
+                .classdef
+                .as_ref()
+                .is_some_and(|cd| cd.borrow().basedef.is_none())
+    }
+
+    fn classname(&self) -> String {
+        self.classdef
+            .as_ref()
+            .map(|cd| cd.borrow().name.clone())
+            .unwrap_or_default()
+    }
+
+    /// This repr as the `Arc` cached in `rtyper.instance_reprs`.
+    fn arc_self(&self) -> Result<Arc<InstanceRepr>, TyperError> {
+        let rtyper = self
+            .rtyper
+            .upgrade()
+            .ok_or_else(|| TyperError::message("InstanceRepr.arc_self: rtyper weak ref expired"))?;
+        getinstancerepr(&rtyper, self.classdef.as_ref(), self.gcflavor)
+    }
+
+    fn no_typeptr_error(&self, op: &str) -> TyperError {
+        let name = self.classname();
+        TyperError::message(format!(
+            "{op}: enum-mode {name} has no typeptr (rtagged gettype_from_unboxed analog not ported)"
+        ))
+    }
+
+    /// rpbc `SmallFunctionSetPBCRepr.c_pointer_table` analog for an enum
+    /// base: lazily built, cached, variant vtables indexed by
+    /// `__discriminant`.
+    fn enum_class_table(self: &Arc<Self>) -> Result<Constant, TyperError> {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            self as lltype, Array, LowLevelValue, MallocFlavor,
+        };
+
+        if !self.is_enum_base() {
+            let name = self.classname();
+            return Err(TyperError::message(format!(
+                "InstanceRepr.enum_class_table: {name} is not an enum base"
+            )));
+        }
+        let classdef = self.classdef.as_ref().ok_or_else(|| {
+            TyperError::message("InstanceRepr.enum_class_table: enum base has no classdef")
+        })?;
+        let name = classdef.borrow().name.clone();
+        let variants: Vec<Rc<RefCell<ClassDef>>> = classdef
+            .borrow()
+            .subdefs
+            .iter()
+            .filter_map(|sub| sub.upgrade())
+            .collect();
+        let n_subdefs = variants.len();
+        if let Some((cached, old_len)) = self.enum_class_table.borrow().clone() {
+            if old_len != n_subdefs {
+                return Err(TyperError::message(format!(
+                    "enum class table for {name} built from {old_len} variants, now {n_subdefs}"
+                )));
+            }
+            return Ok(cached);
+        }
+
+        let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+            TyperError::message("InstanceRepr.enum_class_table: rtyper weak ref expired")
+        })?;
+        let LowLevelType::Ptr(classtype_ptr) = CLASSTYPE.clone() else {
+            return Err(TyperError::message(
+                "InstanceRepr.enum_class_table: CLASSTYPE must be Ptr",
+            ));
+        };
+
+        let mut tagged: Vec<(i64, _ptr)> = Vec::new();
+        let mut max_tag: i64 = -1;
+        for variant in &variants {
+            let tag = enum_variant_tag(variant)?;
+            debug_assert!((0..=255).contains(&tag));
+            if tag > max_tag {
+                max_tag = tag;
+            }
+            let rclass = getclassrepr_arc(&rtyper, Some(variant))?;
+            Repr::setup(rclass.as_repr().as_ref())?;
+            tagged.push((tag, rclass.getruntime(&CLASSTYPE)?));
+        }
+
+        let n = if max_tag < 0 {
+            0
+        } else {
+            (max_tag + 1) as usize
+        };
+        let mut slots: Vec<Option<_ptr>> = vec![None; n];
+        for (tag, vtable) in tagged {
+            slots[tag as usize] = Some(vtable);
+        }
+
+        let array_type = Array::with_hints(
+            CLASSTYPE.clone(),
+            vec![
+                ("nolength".to_string(), ConstValue::Bool(true)),
+                ("immutable".to_string(), ConstValue::Bool(true)),
+                ("static_immutable".to_string(), ConstValue::Bool(true)),
+            ],
+        );
+        let array_lltype = LowLevelType::Array(Box::new(array_type));
+        let mut pointer_table =
+            lltype::malloc(array_lltype.clone(), Some(n), MallocFlavor::Gc, true)
+                .map_err(TyperError::message)?;
+        for (i, slot) in slots.into_iter().enumerate() {
+            let ptr = match slot {
+                Some(vtable) => vtable,
+                None => classtype_ptr._defl(),
+            };
+            pointer_table
+                .setitem(i, LowLevelValue::Ptr(Box::new(ptr)))
+                .map_err(TyperError::message)?;
+        }
+        let ptr_type = LowLevelType::Ptr(Box::new(
+            lltype::Ptr::from_container_type(array_lltype.clone()).map_err(TyperError::message)?,
+        ));
+        let constant =
+            Constant::with_concretetype(ConstValue::LLPtr(Box::new(pointer_table)), ptr_type);
+        *self.enum_class_table.borrow_mut() = Some((constant.clone(), n_subdefs));
+        Ok(constant)
+    }
+
+    fn signed_discriminant(
+        self: &Arc<Self>,
+        vinst: Hlvalue,
+        llops: &mut LowLevelOpList,
+    ) -> Result<Hlvalue, TyperError> {
+        let r_tag = self.getfieldrepr("__discriminant")?;
+        let v_tag = self.getfield(vinst, "__discriminant", llops, false, &Flags::default())?;
+        if r_tag.lowleveltype() == &LowLevelType::Signed {
+            Ok(Hlvalue::Variable(v_tag))
+        } else {
+            llops.convertvar(
+                Hlvalue::Variable(v_tag),
+                r_tag.as_ref(),
+                crate::translator::rtyper::rint::signed_repr().as_ref(),
+            )
+        }
+    }
+
+    /// rtagged `TaggedInstanceRepr.gettype_from_unboxed` analog: a variant's
+    /// class is constant; the enum base reads it from `enum_class_table` by
+    /// `__discriminant`.
+    fn gettype_from_enum(
+        self: &Arc<Self>,
+        vinst: Hlvalue,
+        llops: &mut LowLevelOpList,
+    ) -> Result<Hlvalue, TyperError> {
+        if self.is_enum_base() {
+            let table = self.enum_class_table()?;
+            let v_tag = self.signed_discriminant(vinst, llops)?;
+            let vcls = llops
+                .genop(
+                    "getarrayitem",
+                    vec![Hlvalue::Constant(table), v_tag],
+                    GenopResult::LLType(CLASSTYPE.clone()),
+                )
+                .expect("getarrayitem with CLASSTYPE result yields a Variable");
+            Ok(Hlvalue::Variable(vcls))
+        } else {
+            let rclass = self.rclass().ok_or_else(|| {
+                TyperError::message(
+                    "InstanceRepr.gettype_from_enum: rclass not populated — call setup() first",
+                )
+            })?;
+            Repr::setup(rclass.as_repr().as_ref())?;
+            let vtable = rclass.getruntime(&CLASSTYPE)?;
+            Ok(Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::LLPtr(Box::new(vtable)),
+                CLASSTYPE.clone(),
+            )))
+        }
+    }
+
+    /// rtagged `TaggedInstanceRepr.rtype_isinstance` analog: a leaf is a
+    /// constant `issubclass`; an enum base compares `__discriminant` against
+    /// the target variant tag (`ll_unboxed_isinstance_const`).
+    fn rtype_isinstance_enum(
+        self: &Arc<Self>,
+        classdef: &Rc<RefCell<ClassDef>>,
+        v_obj: Hlvalue,
+        llops: &mut LowLevelOpList,
+    ) -> Result<Hlvalue, TyperError> {
+        let self_cd = self.classdef.as_ref().ok_or_else(|| {
+            TyperError::message("InstanceRepr.rtype_isinstance_enum: enum-mode classdef missing")
+        })?;
+        let constant_bool = |value: bool| {
+            Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::Bool(value),
+                LowLevelType::Bool,
+            ))
+        };
+        if !self.is_enum_base() {
+            return Ok(constant_bool(self_cd.borrow().issubclass(classdef)));
+        }
+        if self_cd.borrow().issubclass(classdef) {
+            return Ok(constant_bool(true));
+        }
+        let is_variant_of_this_base = classdef
+            .borrow()
+            .basedef
+            .as_ref()
+            .is_some_and(|bd| Rc::ptr_eq(bd, self_cd));
+        if !is_variant_of_this_base {
+            return Ok(constant_bool(false));
+        }
+        let v_tag = self.signed_discriminant(v_obj, llops)?;
+        let tag = enum_variant_tag(classdef)?;
+        let c_tag = Constant::with_concretetype(ConstValue::Int(tag), LowLevelType::Signed);
+        let v_eq = llops
+            .genop(
+                "int_eq",
+                vec![v_tag, Hlvalue::Constant(c_tag)],
+                GenopResult::LLType(LowLevelType::Bool),
+            )
+            .expect("int_eq with Bool result yields a Variable");
+        Ok(Hlvalue::Variable(v_eq))
+    }
+
     /// RPython `InstanceRepr.object_type` (rclass.py).
     pub fn object_type(&self) -> &LowLevelType {
         &self.object_type
@@ -2552,10 +2788,21 @@ impl InstanceRepr {
     /// for non-GC flavors). `rtype_isinstance` (rclass.py)
     /// uses this to convert `v_obj` to the common base type before the
     /// runtime check.
+    ///
+    /// In enum mode the hierarchy root is the enum base (no OBJECT super).
+    /// rtagged has no `TaggedInstanceRepr.common_repr`; `gettype_from_unboxed`
+    /// and `rtype_isinstance` call inherited `InstanceRepr.common_repr`.
     pub fn common_repr(&self) -> Result<Arc<InstanceRepr>, TyperError> {
         let rtyper = self.rtyper.upgrade().ok_or_else(|| {
             TyperError::message("InstanceRepr.common_repr: rtyper weak ref expired")
         })?;
+        if self.enum_mode {
+            let classdef = self.classdef.as_ref().ok_or_else(|| {
+                TyperError::message("InstanceRepr.common_repr: enum-mode classdef missing")
+            })?;
+            let root = classdef_hierarchy_root(classdef);
+            return getinstancerepr(&rtyper, Some(&root), self.gcflavor);
+        }
         getinstancerepr(&rtyper, None, self.gcflavor)
     }
 
@@ -2608,7 +2855,8 @@ impl InstanceRepr {
             return Ok(r);
         }
         // upstream: `if self.classdef is None: raise MissingRTypeAttribute(attr)`.
-        if self.classdef.is_none() {
+        // An enum-mode base is the root of its own struct (no OBJECT rbase).
+        if self.classdef.is_none() || self.is_enum_base() {
             return Err(TyperError::message(format!(
                 "InstanceRepr.getfieldrepr: MissingRTypeAttribute({attr:?})"
             )));
@@ -2799,8 +3047,23 @@ impl InstanceRepr {
                 )
                 .expect("getfield with non-Void resulttype yields a Variable"));
         }
+        if attr == "__class__" && self.enum_mode {
+            match self.gettype_from_enum(vinst, llops)? {
+                Hlvalue::Variable(v) => return Ok(v),
+                Hlvalue::Constant(c) => {
+                    return Ok(llops
+                        .genop(
+                            "same_as",
+                            vec![Hlvalue::Constant(c)],
+                            GenopResult::LLType(CLASSTYPE.clone()),
+                        )
+                        .expect("same_as with CLASSTYPE result yields a Variable"));
+                }
+            }
+        }
         // upstream: `if self.classdef is None: raise MissingRTypeAttribute(attr)`.
-        if self.classdef.is_none() {
+        // An enum-mode base is the root of its own struct (no OBJECT rbase).
+        if self.classdef.is_none() || self.is_enum_base() {
             return Err(TyperError::message(format!(
                 "InstanceRepr.getfield: MissingRTypeAttribute({attr:?})"
             )));
@@ -2873,8 +3136,12 @@ impl InstanceRepr {
             llops.genop("setfield", vec![vinst, cname, vvalue], GenopResult::Void);
             return Ok(());
         }
+        if attr == "__class__" && self.enum_mode {
+            return Err(self.no_typeptr_error("setfield"));
+        }
         // upstream: `if self.classdef is None: raise MissingRTypeAttribute(attr)`.
-        if self.classdef.is_none() {
+        // An enum-mode base is the root of its own struct (no OBJECT rbase).
+        if self.classdef.is_none() || self.is_enum_base() {
             return Err(TyperError::message(format!(
                 "InstanceRepr.setfield: MissingRTypeAttribute({attr:?})"
             )));
@@ -2922,6 +3189,12 @@ impl InstanceRepr {
         _classcallhop: Option<&crate::translator::rtyper::rtyper::HighLevelOp>,
         nonmovable: bool,
     ) -> Result<Hlvalue, TyperError> {
+        if self.is_enum_base() {
+            let name = self.classname();
+            return Err(TyperError::message(format!(
+                "InstanceRepr.new_instance: enum base {name} is abstract; only a variant is instantiated"
+            )));
+        }
         // upstream: `ctype = inputconst(Void, self.object_type)` — the
         // Void-typed type tag carrying the resolved object Struct lltype,
         // exactly as `TupleRepr::newtuple` encodes its malloc type arg.
@@ -2973,23 +3246,26 @@ impl InstanceRepr {
         // resolved — set it up here, same guard style as
         // `rtype_new_instance` / `fromtypeptr`.  Idempotent.
         Repr::setup(rclass.as_repr().as_ref())?;
-        // upstream `self.rclass.getvtable()` — `getruntime(CLASSTYPE)` is
-        // the `ClassReprArc`-polymorphic accessor that asserts the
-        // expected type then returns the vtable pointer.
-        let vtable = rclass.getruntime(&CLASSTYPE)?;
-        let ctypeptr = Hlvalue::Constant(Constant::with_concretetype(
-            ConstValue::LLPtr(Box::new(vtable)),
-            CLASSTYPE.clone(),
-        ));
-        // upstream: `self.setfield(vptr, '__class__', ctypeptr, llops)`.
-        self.setfield(
-            vptr.clone(),
-            "__class__",
-            ctypeptr,
-            llops,
-            false,
-            &Flags::default(),
-        )?;
+        // rtagged `TaggedInstanceRepr.new_instance`: the tag replaces the typeptr store.
+        if !self.enum_mode {
+            // upstream `self.rclass.getvtable()` — `getruntime(CLASSTYPE)` is
+            // the `ClassReprArc`-polymorphic accessor that asserts the
+            // expected type then returns the vtable pointer.
+            let vtable = rclass.getruntime(&CLASSTYPE)?;
+            let ctypeptr = Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::LLPtr(Box::new(vtable)),
+                CLASSTYPE.clone(),
+            ));
+            // upstream: `self.setfield(vptr, '__class__', ctypeptr, llops)`.
+            self.setfield(
+                vptr.clone(),
+                "__class__",
+                ctypeptr,
+                llops,
+                false,
+                &Flags::default(),
+            )?;
+        }
         // upstream rclass.py:745-748 — zero the
         // `special_memory_pressure` counter slot when the object struct
         // carries one.  The slot is minted by the
@@ -3188,16 +3464,20 @@ impl InstanceRepr {
     ) -> Result<(), TyperError> {
         if let Some(_self_classdef) = self.classdef.as_ref() {
             // upstream rclass.py:949 — recurse into rbase first.
-            let rbase = self.rbase.borrow().clone().ok_or_else(|| {
-                TyperError::message(
-                    "InstanceRepr.initialize_prebuilt_data: rbase missing — \
-                     call setup() first",
-                )
-            })?;
-            let mut next_path = Vec::with_capacity(path.len() + 1);
-            next_path.extend_from_slice(path);
-            next_path.push("super");
-            rbase.initialize_prebuilt_data(_value, classdef, result, &next_path)?;
+            // An enum-mode base is the root (rtagged `is_parent`); there is
+            // no OBJECT rbase and no typeptr to write.
+            if !self.is_enum_base() {
+                let rbase = self.rbase.borrow().clone().ok_or_else(|| {
+                    TyperError::message(
+                        "InstanceRepr.initialize_prebuilt_data: rbase missing — \
+                         call setup() first",
+                    )
+                })?;
+                let mut next_path = Vec::with_capacity(path.len() + 1);
+                next_path.extend_from_slice(path);
+                next_path.push("super");
+                rbase.initialize_prebuilt_data(_value, classdef, result, &next_path)?;
+            }
             // upstream rclass.py:951-971 — per-level fields:
             //   for name, (mangled_name, r) in self.fields.items():
             //       if r.lowleveltype is Void:
@@ -3231,9 +3511,23 @@ impl InstanceRepr {
                 .map(|(name, (mangled, r))| (name.clone(), (mangled.clone(), r.clone())))
                 .collect();
             if !fields_snapshot.is_empty() {
-                let classdef_b = _self_classdef.borrow();
-                let classdesc = classdef_b.classdesc.clone();
-                drop(classdef_b);
+                // InstanceRepr.initialize_prebuilt_data looks up
+                // getattr(value, name) first, which finds a class-level
+                // __discriminant on the concrete class through the MRO;
+                // self.classdef.classdesc.read_attribute is only its
+                // fallback.
+                let classdesc = if self.enum_mode {
+                    classdef
+                        .unwrap_or(_self_classdef)
+                        .borrow()
+                        .classdesc
+                        .clone()
+                } else {
+                    let classdef_b = _self_classdef.borrow();
+                    let classdesc = classdef_b.classdesc.clone();
+                    drop(classdef_b);
+                    classdesc
+                };
                 for (name, (mangled_name, r)) in &fields_snapshot {
                     let llattrvalue = if matches!(r.lowleveltype(), LowLevelType::Void) {
                         // upstream `if r.lowleveltype is Void: llattrvalue = None` —
@@ -4500,6 +4794,43 @@ impl Repr for InstanceRepr {
                 .map(Some);
         }
 
+        if self.enum_mode {
+            let can_be_none = hop
+                .args_s
+                .borrow()
+                .first()
+                .ok_or_else(|| TyperError::message("InstanceRepr.rtype_type: args_s[0] missing"))?
+                .can_be_none();
+            // upstream `vinst, = hop.inputargs(self.common_repr())`.
+            let instance_repr = self.common_repr()?;
+            let mut vinst =
+                hop.inputargs(vec![ConvertedTo::Repr(instance_repr.as_ref() as &dyn Repr)])?;
+            let vinst = vinst
+                .pop()
+                .expect("one converted argument for unary type operation");
+            if can_be_none {
+                // rtagged `ll_unboxed_getclass_canbenone`: the common
+                // repr is the enum base; a leaf is upcast first.
+                let table = instance_repr.enum_class_table()?;
+                let table_lltype = table.concretetype.clone().ok_or_else(|| {
+                    TyperError::message(
+                        "InstanceRepr.rtype_type: enum class table missing concretetype",
+                    )
+                })?;
+                let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_type: rtyper weak ref expired")
+                })?;
+                let helper = rtyper.lowlevel_helper_function(
+                    "ll_enum_getclass_canbenone",
+                    vec![instance_repr.lowleveltype().clone(), table_lltype],
+                    CLASSTYPE.clone(),
+                )?;
+                return hop.gendirectcall(&helper, vec![vinst, Hlvalue::Constant(table)]);
+            }
+            let mut llops = hop.llops.borrow_mut();
+            return Ok(Some(instance_repr.gettype_from_enum(vinst, &mut llops)?));
+        }
+
         // upstream: `instance_repr = self.common_repr();
         //            vinst, = hop.inputargs(instance_repr)`.
         let instance_repr = self.common_repr()?;
@@ -5062,6 +5393,87 @@ impl Repr for InstanceRepr {
     fn rtype_isinstance(&self, hop: &HighLevelOp) -> RTypeResult {
         use crate::translator::rtyper::rtyper::{ConvertedTo, make_ll_isinstance};
 
+        if self.enum_mode {
+            use crate::annotator::model::SomeObjectTrait;
+            let classdef = {
+                let args_s = hop.args_s.borrow();
+                let s_cls = args_s
+                    .get(1)
+                    .ok_or_else(|| TyperError::message("isinstance() too complicated"))?;
+                if !s_cls.is_constant() {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                }
+                let SomeValue::PBC(pbc) = s_cls else {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                };
+                if pbc.descriptions.len() != 1 {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                }
+                let DescEntry::Class(classdesc) =
+                    pbc.descriptions.values().next().cloned().expect("len == 1")
+                else {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                };
+                ClassDesc::getuniqueclassdef(&classdesc)
+                    .map_err(|e| TyperError::message(e.to_string()))?
+            };
+            let can_be_none = hop
+                .args_s
+                .borrow()
+                .first()
+                .ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_isinstance: args_s[0] missing")
+                })?
+                .can_be_none();
+            // rtagged `v_obj, v_cls = hop.inputargs(self.common_repr(), ...)`.
+            let instance_repr = self.common_repr()?;
+            let v_obj = hop.inputarg(instance_repr.as_ref() as &dyn Repr, 0)?;
+            if can_be_none {
+                let self_cd = self.classdef.as_ref().ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_isinstance: enum-mode classdef missing")
+                })?;
+                if self_cd.borrow().issubclass(&classdef) {
+                    let v = hop
+                        .llops
+                        .borrow_mut()
+                        .genop(
+                            "ptr_nonzero",
+                            vec![v_obj],
+                            GenopResult::LLType(LowLevelType::Bool),
+                        )
+                        .expect("ptr_nonzero with Bool result yields a Variable");
+                    return Ok(Some(Hlvalue::Variable(v)));
+                }
+                let is_variant_of_this_base = self.is_enum_base()
+                    && classdef
+                        .borrow()
+                        .basedef
+                        .as_ref()
+                        .is_some_and(|bd| Rc::ptr_eq(bd, self_cd));
+                if !is_variant_of_this_base {
+                    return Ok(Some(Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::Bool(false),
+                        LowLevelType::Bool,
+                    ))));
+                }
+                let tag = enum_variant_tag(&classdef)?;
+                let c_tag = Constant::with_concretetype(ConstValue::Int(tag), LowLevelType::Signed);
+                let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_isinstance: rtyper weak ref expired")
+                })?;
+                let helper = rtyper.lowlevel_helper_function(
+                    "ll_enum_isinstance_const",
+                    vec![instance_repr.lowleveltype().clone(), LowLevelType::Signed],
+                    LowLevelType::Bool,
+                )?;
+                return hop.gendirectcall(&helper, vec![v_obj, Hlvalue::Constant(c_tag)]);
+            }
+            let mut llops = hop.llops.borrow_mut();
+            return Ok(Some(
+                instance_repr.rtype_isinstance_enum(&classdef, v_obj, &mut llops)?,
+            ));
+        }
+
         // upstream: `class_repr = get_type_repr(hop.rtyper)`.
         let rtyper = self.rtyper.upgrade().ok_or_else(|| {
             TyperError::message("InstanceRepr.rtype_isinstance: rtyper weak ref expired")
@@ -5274,6 +5686,12 @@ impl Repr for InstanceRepr {
             //            result = rinstance.convert_const(value);
             //            return self.upcast(result)`.
             let rinstance = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc)?;
+            if self.classdef.is_none() && rinstance.enum_mode {
+                let name = rinstance.classname();
+                return Err(TyperError::message(format!(
+                    "enum-mode {name} has no OBJECT root; it cannot be converted through the classless InstanceRepr"
+                )));
+            }
             let sub_result = (rinstance.as_ref() as &dyn Repr).convert_const(value)?;
             let ConstValue::LLPtr(sub_ptr) = &sub_result.value else {
                 return Err(TyperError::message(format!(
@@ -5344,10 +5762,17 @@ impl Repr for InstanceRepr {
         // self.rbase.setup()`.
         // `is_quasi_immutable` walks `rbase`, so the parent chain is
         // stored before the attr mangle loop uses that test.
+        // rtagged `TaggedInstanceRepr`: an enum-mode base is the root
+        // GcStruct (`is_parent`); it has no OBJECT `super` and no rbase.
         let basedef = classdef_rc.borrow().basedef.clone();
-        let rbase = getinstancerepr(&rtyper, basedef.as_ref(), self.gcflavor)?;
-        Repr::setup(rbase.as_ref())?;
-        *self.rbase.borrow_mut() = Some(rbase.clone());
+        let rbase = if self.is_enum_base() {
+            None
+        } else {
+            let rbase = getinstancerepr(&rtyper, basedef.as_ref(), self.gcflavor)?;
+            Repr::setup(rbase.as_ref())?;
+            *self.rbase.borrow_mut() = Some(rbase.clone());
+            Some(rbase)
+        };
 
         // rclass.py `_check_for_immutable_hints`:
         // `self.immutable_field_set = classdesc.immutable_fields`.
@@ -5446,7 +5871,9 @@ impl Repr for InstanceRepr {
         }
         let name = classdef_rc.borrow().name.clone();
         let mut struct_fields = Vec::with_capacity(1 + myllfields.len());
-        struct_fields.push(("super".into(), rbase.object_type().clone()));
+        if let Some(rbase) = &rbase {
+            struct_fields.push(("super".into(), rbase.object_type().clone()));
+        }
         struct_fields.extend(myllfields);
         let body = match self.gcflavor {
             Flavor::Gc => Struct::gc_rtti_with_hints(&name, struct_fields, struct_hints),
@@ -5465,8 +5892,10 @@ impl Repr for InstanceRepr {
         // self.rbase.allinstancefields); allinstancefields.update(
         // fields); self.fields = fields;
         // self.allinstancefields = allinstancefields`.
-        for (k, v) in rbase.allinstancefields.borrow().iter() {
-            allinstancefields.insert(k.clone(), v.clone());
+        if let Some(rbase) = &rbase {
+            for (k, v) in rbase.allinstancefields.borrow().iter() {
+                allinstancefields.insert(k.clone(), v.clone());
+            }
         }
         for (k, v) in fields.iter() {
             allinstancefields.insert(k.clone(), v.clone());
@@ -5658,6 +6087,42 @@ pub(crate) fn getclassrepr_arc(
 ///     return result
 /// ```
 ///
+/// Walk `basedef` to the hierarchy root ClassDef.
+fn classdef_hierarchy_root(classdef: &Rc<RefCell<ClassDef>>) -> Rc<RefCell<ClassDef>> {
+    let mut root = classdef.clone();
+    loop {
+        let basedef = root.borrow().basedef.clone();
+        match basedef {
+            Some(base) => root = base,
+            None => return root,
+        }
+    }
+}
+
+fn same_enum_hierarchy(a: &InstanceRepr, b: &InstanceRepr) -> bool {
+    if !a.enum_mode || !b.enum_mode {
+        return false;
+    }
+    match (&a.classdef, &b.classdef) {
+        (Some(ca), Some(cb)) => {
+            Rc::ptr_eq(&classdef_hierarchy_root(ca), &classdef_hierarchy_root(cb))
+        }
+        _ => false,
+    }
+}
+
+fn enum_pair_share_no_root(a: &InstanceRepr, b: &InstanceRepr) -> Result<(), TyperError> {
+    if (a.enum_mode || b.enum_mode) && !same_enum_hierarchy(a, b) {
+        Err(TyperError::message(format!(
+            "enum-mode {} and {} share no root",
+            a.classname(),
+            b.classname()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// RPython `externalvsinternal(rtyper, item_repr, gcref=False)`
 /// (rmodel.py).
 ///
@@ -5678,6 +6143,8 @@ pub(crate) fn getclassrepr_arc(
 /// (TupleRepr / ListRepr / DictRepr) to store GC `InstanceRepr`s as
 /// the root `InstanceRepr` (gcflavor='gc', classdef=None) internally
 /// while preserving the concrete external repr at the surface.
+/// rmodel.py `externalvsinternal` erases to the root of the instance
+/// hierarchy, which for an enum-mode class is its enum base.
 ///
 /// Pyre placement deviation: upstream lives in `rmodel.py` and lazy-
 /// imports `rclass`; the Rust port flips that — InstanceRepr lives in
@@ -5712,7 +6179,7 @@ pub(crate) fn externalvsinternal(
     if let Some(inst) = any_r.downcast_ref::<InstanceRepr>()
         && inst.gcflavor() == Flavor::Gc
     {
-        let internal = getinstancerepr(rtyper, None, Flavor::Gc)?;
+        let internal = inst.common_repr()?;
         let external = item_repr.clone();
         return Ok((external, internal as Arc<dyn Repr>));
     }
@@ -5910,6 +6377,7 @@ pub(super) fn pair_instance_instance_convert_from_to(
         .ok_or_else(|| {
             TyperError::message("pair_instance_instance_convert_from_to: r_to is not InstanceRepr")
         })?;
+    enum_pair_share_no_root(r_ins1, r_ins2)?;
     let basedef = match (&r_ins1.classdef, &r_ins2.classdef) {
         (Some(c1), Some(c2)) => ClassDef::commonbase(c1, c2),
         _ => None,
@@ -6027,6 +6495,7 @@ pub(super) fn pair_instance_instance_rtype_is_(
         )?;
         return hop.gendirectcall(&helper, v_args);
     }
+    enum_pair_share_no_root(r_ins1, r_ins2)?;
     let basedef = match (&r_ins1.classdef, &r_ins2.classdef) {
         (Some(c1), Some(c2)) => ClassDef::commonbase(c1, c2),
         _ => None,
@@ -6058,6 +6527,79 @@ pub(super) fn pair_instance_instance_rtype_ne(
         vec![v_eq],
         GenopResult::LLType(LowLevelType::Bool),
     ))
+}
+
+enum EnumModeVerdict {
+    NotEnum,
+    NoDiscriminant,
+    Niche,
+    /// A tag outside 0..=255: the discriminant-indexed class table is
+    /// not used; the enum keeps the typeptr path, as rpbc
+    /// `SmallFunctionSetPBCRepr` is only chosen under its size threshold.
+    WideTag,
+    Tagged,
+}
+
+/// The variant's `__discriminant` class constant, stamped by
+/// `Bookkeeper::intern_enum_variant_host`.
+fn enum_variant_tag(variant: &Rc<RefCell<ClassDef>>) -> Result<i64, TyperError> {
+    let (vname, classdesc) = {
+        let v = variant.borrow();
+        (v.name.clone(), v.classdesc.clone())
+    };
+    match ClassDesc::read_attribute(&classdesc, "__discriminant") {
+        Some(ClassDictEntry::Constant(c)) => match c.value {
+            ConstValue::Int(t) => Ok(t),
+            other => Err(TyperError::message(format!(
+                "{vname} __discriminant is not Int (got {other:?})"
+            ))),
+        },
+        _ => Err(TyperError::message(format!(
+            "{vname} lacks an Int __discriminant tag"
+        ))),
+    }
+}
+
+/// rtagged `buildinstancerepr` `usetagging` analog — a directly tagged
+/// payload enum carries its own `__discriminant` instead of the OBJECT typeptr.
+fn enum_mode_verdict(classdef: &Rc<RefCell<ClassDef>>, rtyper: &RPythonTyper) -> EnumModeVerdict {
+    let mut root = classdef.clone();
+    loop {
+        let basedef = root.borrow().basedef.clone();
+        match basedef {
+            Some(base) => root = base,
+            None => break,
+        }
+    }
+    let (kind, has_writable_discriminant, name) = {
+        let root_ref = root.borrow();
+        (
+            root_ref.layout_kind(),
+            root_ref
+                .attrs
+                .get("__discriminant")
+                .is_some_and(|attr| !attr.readonly),
+            root_ref.name.clone(),
+        )
+    };
+    if kind != LayoutKind::Enum {
+        return EnumModeVerdict::NotEnum;
+    }
+    if !has_writable_discriminant {
+        return EnumModeVerdict::NoDiscriminant;
+    }
+    match rtyper.annotator.upgrade() {
+        Some(ann) if ann.bookkeeper.enum_tag_is_niche(&name) => EnumModeVerdict::Niche,
+        Some(ann)
+            if ann
+                .bookkeeper
+                .enum_variant_tags(&name)
+                .is_some_and(|tags| tags.iter().any(|tag| !(0..=255).contains(tag))) =>
+        {
+            EnumModeVerdict::WideTag
+        }
+        _ => EnumModeVerdict::Tagged,
+    }
 }
 
 /// RPython `buildinstancerepr(rtyper, classdef, gcflavor='gc')`
@@ -6159,7 +6701,22 @@ pub fn buildinstancerepr(
                     );
                 }
             }
-            Ok(InstanceRepr::new(rtyper, Some(classdef_rc), gcflavor))
+            let mut repr = InstanceRepr::new(rtyper, Some(classdef_rc), gcflavor);
+            let verdict = enum_mode_verdict(classdef_rc, rtyper);
+            repr.enum_mode = matches!(verdict, EnumModeVerdict::Tagged);
+            if crate::translator::rtyper::cutover::rtyper_verbose_enabled() {
+                let reason = match verdict {
+                    EnumModeVerdict::NoDiscriminant => Some("no-discriminant"),
+                    EnumModeVerdict::Niche => Some("niche"),
+                    EnumModeVerdict::WideTag => Some("wide-tag"),
+                    EnumModeVerdict::NotEnum | EnumModeVerdict::Tagged => None,
+                };
+                if let Some(reason) = reason {
+                    let name = classdef_rc.borrow().name.clone();
+                    eprintln!("RTYPER enum-compat class={name} reason={reason}");
+                }
+            }
+            Ok(repr)
         }
     }
 }
@@ -7475,6 +8032,779 @@ pub(crate) mod tests {
             extra_inst_fields.is_empty(),
             "payloadless new_instance wrote extra inst_ fields {extra_inst_fields:?}, ops={:?}",
             llops.ops
+        );
+    }
+
+    fn fixture_choice_enum(
+        variant: &str,
+    ) -> (
+        Rc<crate::annotator::annrpython::RPythonAnnotator>,
+        Rc<RPythonTyper>,
+        Rc<RefCell<ClassDef>>,
+        Rc<RefCell<ClassDef>>,
+        Arc<InstanceRepr>,
+        Arc<InstanceRepr>,
+        i64,
+    ) {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::ClassIdentity;
+        use std::collections::HashMap;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "fixture::Choice".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::Yes".to_string(),
+            vec![("__pos_0".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::No".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        let id = majit_ir::descr::StructId::from_canonical("fixture::Choice");
+        fields.class_identity.insert(
+            "fixture::Choice".to_string(),
+            Some(ClassIdentity::new(id, "fixture::Choice", LayoutKind::Enum)),
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(fields));
+
+        let mut by_discr: HashMap<i64, String> = HashMap::new();
+        by_discr.insert(0, "No".to_string());
+        by_discr.insert(1, "Yes".to_string());
+        let tag = by_discr
+            .iter()
+            .find_map(|(t, name)| (name.as_str() == variant).then_some(*t))
+            .expect("registered table carries the variant");
+        let mut variants = HashMap::new();
+        variants.insert("fixture::Choice".to_string(), by_discr);
+        ann.bookkeeper
+            .set_enum_variant_by_discriminant(Rc::new(variants));
+
+        let base = ann
+            .bookkeeper
+            .getuniqueclassdef_for_struct_root("fixture::Choice")
+            .expect("enum base classdef");
+        let variant_cd = ann
+            .bookkeeper
+            .getuniqueclassdef_for_enum_variant("fixture::Choice", variant)
+            .expect("variant classdef");
+        let base_repr =
+            getinstancerepr(&rtyper, Some(&base), Flavor::Gc).expect("base getinstancerepr");
+        let variant_repr = getinstancerepr(&rtyper, Some(&variant_cd), Flavor::Gc)
+            .expect("variant getinstancerepr");
+        Repr::setup(variant_repr.as_ref()).expect("setup variant repr");
+        Repr::setup(base_repr.as_ref()).expect("setup base repr");
+        (ann, rtyper, base, variant_cd, base_repr, variant_repr, tag)
+    }
+
+    fn resolved_instance_struct(repr: &InstanceRepr) -> Struct {
+        let LowLevelType::ForwardReference(fwd) = repr.object_type() else {
+            panic!("object_type must be ForwardReference");
+        };
+        let resolved = fwd.resolved().expect("object_type resolved");
+        let LowLevelType::Struct(body) = resolved else {
+            panic!("object_type must resolve to Struct");
+        };
+        *body
+    }
+
+    #[test]
+    fn enum_mode_base_struct_is_root_without_typeptr() {
+        let (_ann, _rtyper, _base, _variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assert!(base_repr.enum_mode, "enum base takes enum mode");
+        assert!(variant_repr.enum_mode, "enum variant takes enum mode");
+
+        let base_body = resolved_instance_struct(&base_repr);
+        assert!(
+            base_body._flds.get("inst___discriminant").is_some(),
+            "enum base stores the discriminant field, fields={:?}",
+            base_body._names
+        );
+        assert!(
+            base_body._flds.get("super").is_none(),
+            "enum base is the root struct, fields={:?}",
+            base_body._names
+        );
+        assert!(
+            base_body._flds.get("typeptr").is_none(),
+            "enum base has no typeptr, fields={:?}",
+            base_body._names
+        );
+        assert!(
+            base_body._runtime_type_info.is_some(),
+            "gc flavor still installs rtti on the enum base"
+        );
+
+        let variant_body = resolved_instance_struct(&variant_repr);
+        assert_eq!(
+            variant_body._names.first().map(String::as_str),
+            Some("super"),
+            "variant struct starts with super, fields={:?}",
+            variant_body._names
+        );
+        let super_field = variant_body
+            ._flds
+            .get("super")
+            .expect("variant object_type must have super");
+        let LowLevelType::ForwardReference(super_fwd) = super_field else {
+            panic!("variant super field must be a ForwardReference pointing at the base");
+        };
+        let LowLevelType::ForwardReference(base_fwd) = base_repr.object_type() else {
+            panic!("base object_type must be ForwardReference");
+        };
+        assert_eq!(
+            super_fwd.resolved().expect("super field resolved"),
+            base_fwd.resolved().expect("base resolved")
+        );
+    }
+
+    #[test]
+    fn enum_mode_new_instance_writes_discriminant_not_class() {
+        let (_ann, rtyper, _base, _variant_cd, base_repr, variant_repr, tag) =
+            fixture_choice_enum("Yes");
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        variant_repr
+            .new_instance(&mut llops, None, false)
+            .expect("variant new_instance");
+        assert_eq!(llops.ops[0].opname, "malloc");
+        let tags = discriminant_setfields(&llops.ops);
+        assert_eq!(
+            tags.as_slice(),
+            &[&ConstValue::Int(tag)],
+            "malloc then setfield(inst___discriminant, Constant({tag})), ops={:?}",
+            llops.ops
+        );
+        let wrote_class = llops.ops.iter().any(|op| {
+            op.opname == "setfield"
+                && op.args.get(1).is_some_and(|arg| {
+                    matches!(
+                        arg,
+                        Hlvalue::Constant(c)
+                            if c.value == ConstValue::byte_str("typeptr")
+                                || c.value == ConstValue::byte_str("__class__")
+                    )
+                })
+        });
+        assert!(
+            !wrote_class,
+            "enum-mode new_instance must not store typeptr/__class__, ops={:?}",
+            llops.ops
+        );
+
+        let err = base_repr
+            .new_instance(&mut LowLevelOpList::new(rtyper, None), None, false)
+            .expect_err("enum base is abstract");
+        assert!(
+            err.to_string().contains("enum base"),
+            "enum base new_instance error, got {err}"
+        );
+    }
+
+    #[test]
+    fn enum_reusable_prebuilt_variant_keeps_its_tag() {
+        let (_ann, _rtyper, _base, _variant_cd, _base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let prebuilt = variant_repr
+            .get_reusable_prebuilt_instance()
+            .expect("reusable prebuilt variant");
+        let _ptr_obj_actual = prebuilt
+            ._obj()
+            .expect("prebuilt _ptr must expose underlying object");
+        let lltype::_ptr_obj::Struct(outer) = _ptr_obj_actual else {
+            panic!("prebuilt instance must be a Struct");
+        };
+        let super_field = outer
+            ._getattr("super")
+            .expect("variant instance has 'super' field");
+        let lltype::LowLevelValue::Struct(super_struct) = super_field else {
+            panic!("super field must be a Struct value");
+        };
+        let disc = super_struct
+            ._getattr("inst___discriminant")
+            .expect("enum base stores inst___discriminant");
+        assert_eq!(
+            disc,
+            lltype::LowLevelValue::Signed(1),
+            "reusable prebuilt variant keeps tag 1"
+        );
+    }
+
+    #[test]
+    fn enum_without_discriminant_stays_object_headed() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::ClassIdentity;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "fixture::Raised".to_string(),
+            vec![("code".to_string(), "i64".to_string())],
+        );
+        let id = majit_ir::descr::StructId::from_canonical("fixture::Raised");
+        fields.class_identity.insert(
+            "fixture::Raised".to_string(),
+            Some(ClassIdentity::new(id, "fixture::Raised", LayoutKind::Enum)),
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(fields));
+
+        let classdef = ann
+            .bookkeeper
+            .getuniqueclassdef_for_struct_root("fixture::Raised")
+            .expect("enum-kind classdef without discriminant");
+        assert_eq!(classdef.borrow().layout_kind(), LayoutKind::Enum);
+        assert!(!classdef.borrow().attrs.contains_key("__discriminant"));
+
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("getinstancerepr");
+        assert!(
+            !repr.enum_mode,
+            "exception-class enums keep the typeptr path"
+        );
+        Repr::setup(repr.as_ref()).expect("setup");
+        let body = resolved_instance_struct(&repr);
+        let super_field = body
+            ._flds
+            .get("super")
+            .expect("compat path keeps super → OBJECT");
+        assert_eq!(*super_field, OBJECT.clone());
+    }
+
+    #[test]
+    fn enum_wide_tag_keeps_typeptr_path() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::ClassIdentity;
+        use std::collections::HashMap;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "fixture::Choice".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::Yes".to_string(),
+            vec![("__pos_0".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::No".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        let id = majit_ir::descr::StructId::from_canonical("fixture::Choice");
+        fields.class_identity.insert(
+            "fixture::Choice".to_string(),
+            Some(ClassIdentity::new(id, "fixture::Choice", LayoutKind::Enum)),
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(fields));
+
+        let mut by_discr: HashMap<i64, String> = HashMap::new();
+        by_discr.insert(0, "No".to_string());
+        by_discr.insert(300, "Yes".to_string());
+        let mut variants = HashMap::new();
+        variants.insert("fixture::Choice".to_string(), by_discr);
+        ann.bookkeeper
+            .set_enum_variant_by_discriminant(Rc::new(variants));
+
+        let base = ann
+            .bookkeeper
+            .getuniqueclassdef_for_struct_root("fixture::Choice")
+            .expect("enum base classdef");
+        let variant_cd = ann
+            .bookkeeper
+            .getuniqueclassdef_for_enum_variant("fixture::Choice", "Yes")
+            .expect("variant classdef");
+        let base_repr =
+            getinstancerepr(&rtyper, Some(&base), Flavor::Gc).expect("base getinstancerepr");
+        let variant_repr = getinstancerepr(&rtyper, Some(&variant_cd), Flavor::Gc)
+            .expect("variant getinstancerepr");
+        assert!(
+            !base_repr.enum_mode,
+            "a tag outside 0..=255 keeps the typeptr path"
+        );
+        assert!(
+            !variant_repr.enum_mode,
+            "a tag outside 0..=255 keeps the typeptr path"
+        );
+    }
+
+    fn dummy_instance(repr: &InstanceRepr) -> Hlvalue {
+        let v = Variable::new();
+        v.set_concretetype(Some(repr.lowleveltype().clone()));
+        Hlvalue::Variable(v)
+    }
+
+    fn helper_graph_opnames(helper: &LowLevelFunction) -> Vec<String> {
+        let pygraph = helper.graph.as_ref().expect("helper graph");
+        let graph = pygraph.graph.borrow();
+        let mut names = Vec::new();
+        let start = graph.startblock.borrow();
+        names.extend(start.operations.iter().map(|op| op.opname.clone()));
+        for exit in &start.exits {
+            if let Some(target) = &exit.borrow().target {
+                let block = target.borrow();
+                names.extend(block.operations.iter().map(|op| op.opname.clone()));
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn enum_base_class_reads_vtable_table_by_discriminant() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+
+        let (ann, rtyper, _base, variant_cd, base_repr, _variant_repr, tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        base_repr
+            .getfield(
+                dummy_instance(&base_repr),
+                "__class__",
+                &mut llops,
+                false,
+                &Flags::default(),
+            )
+            .expect("enum base getfield __class__");
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            opnames,
+            ["getfield", "getarrayitem"],
+            "enum base __class__ is discriminant then table, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(cname) = &llops.ops[0].args[1] else {
+            panic!("getfield attr must be a Constant, ops={:?}", llops.ops);
+        };
+        assert_eq!(
+            cname.value,
+            ConstValue::byte_str("inst___discriminant"),
+            "first getfield reads the mangled discriminant, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(table) = &llops.ops[1].args[0] else {
+            panic!("getarrayitem table must be a Constant, ops={:?}", llops.ops);
+        };
+        let ConstValue::LLPtr(table_ptr) = &table.value else {
+            panic!("enum class table must be LLPtr, got {:?}", table.value);
+        };
+        let LowLevelValue::Ptr(item_ptr) = table_ptr
+            .getitem(tag as usize)
+            .expect("table item at variant tag")
+        else {
+            panic!("table[{tag}] must be a CLASSTYPE pointer");
+        };
+        let rclass = getclassrepr_arc(&rtyper, Some(&variant_cd)).expect("variant class repr");
+        Repr::setup(rclass.as_repr().as_ref()).expect("setup variant class repr");
+        let expected = rclass.getruntime(&CLASSTYPE).expect("variant vtable");
+        assert_eq!(
+            *item_ptr, expected,
+            "table[{tag}] must be the variant vtable"
+        );
+    }
+
+    #[test]
+    fn enum_variant_class_is_constant_vtable() {
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+
+        let (ann, rtyper, _base, _variant_cd, _base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        variant_repr
+            .getfield(
+                dummy_instance(&variant_repr),
+                "__class__",
+                &mut llops,
+                false,
+                &Flags::default(),
+            )
+            .expect("enum variant getfield __class__");
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            opnames,
+            ["same_as"],
+            "variant __class__ is a constant vtable, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(c) = &llops.ops[0].args[0] else {
+            panic!(
+                "same_as arg must be the vtable constant, ops={:?}",
+                llops.ops
+            );
+        };
+        let ConstValue::LLPtr(got) = &c.value else {
+            panic!("variant vtable constant must be LLPtr, got {:?}", c.value);
+        };
+        let rclass = variant_repr.rclass().expect("variant rclass");
+        Repr::setup(rclass.as_repr().as_ref()).expect("setup variant class repr");
+        let expected = rclass.getruntime(&CLASSTYPE).expect("variant vtable");
+        assert_eq!(**got, expected, "same_as arg is the variant vtable");
+    }
+
+    #[test]
+    fn enum_isinstance_compares_discriminant() {
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+
+        let (ann, rtyper, base, variant_cd, base_repr, variant_repr, tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        let out = base_repr
+            .rtype_isinstance_enum(&variant_cd, dummy_instance(&base_repr), &mut llops)
+            .expect("base isinstance variant");
+        assert!(
+            matches!(out, Hlvalue::Variable(_)),
+            "base vs variant isinstance is a runtime compare, got {out:?}"
+        );
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            opnames,
+            ["getfield", "int_eq"],
+            "base isinstance variant compares the discriminant, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(cname) = &llops.ops[0].args[1] else {
+            panic!("getfield attr must be a Constant, ops={:?}", llops.ops);
+        };
+        assert_eq!(
+            cname.value,
+            ConstValue::byte_str("inst___discriminant"),
+            "isinstance reads the mangled discriminant, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(c_tag) = &llops.ops[1].args[1] else {
+            panic!("int_eq tag must be a Constant, ops={:?}", llops.ops);
+        };
+        assert_eq!(
+            c_tag.value,
+            ConstValue::Int(tag),
+            "int_eq compares against the variant tag, ops={:?}",
+            llops.ops
+        );
+
+        let mut llops_leaf = LowLevelOpList::new(rtyper, None);
+        let out_leaf = variant_repr
+            .rtype_isinstance_enum(&base, dummy_instance(&variant_repr), &mut llops_leaf)
+            .expect("variant isinstance base");
+        let Hlvalue::Constant(c) = out_leaf else {
+            panic!("variant vs base isinstance is constant True, got {out_leaf:?}");
+        };
+        assert_eq!(c.value, ConstValue::Bool(true));
+        assert!(
+            llops_leaf.ops.is_empty(),
+            "variant vs base does not emit ops, ops={:?}",
+            llops_leaf.ops
+        );
+    }
+
+    #[test]
+    fn enum_nullable_type_uses_getclass_canbenone_helper() {
+        use crate::annotator::model::{SomeInstance, SomeObject, SomeTypeOf, SomeValue};
+        use crate::flowspace::model::SpaceOperation;
+        use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+        use std::cell::RefCell as StdRef;
+
+        let (ann, rtyper, base, variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let table = base_repr.enum_class_table().expect("enum class table");
+        let table_lltype = table.concretetype.clone().expect("table concretetype");
+        let helper = rtyper
+            .lowlevel_helper_function(
+                "ll_enum_getclass_canbenone",
+                vec![base_repr.lowleveltype().clone(), table_lltype],
+                CLASSTYPE.clone(),
+            )
+            .expect("ll_enum_getclass_canbenone");
+        let opnames = helper_graph_opnames(&helper);
+        assert!(
+            opnames.iter().any(|n| n == "ptr_nonzero"),
+            "helper must null-check, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "getfield"),
+            "helper must read inst___discriminant, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "getarrayitem"),
+            "helper must index the class table, ops={opnames:?}"
+        );
+
+        let make_hop = |repr: &Arc<InstanceRepr>, classdef: Rc<RefCell<ClassDef>>| {
+            let v_obj = Variable::new();
+            v_obj.set_concretetype(Some(repr.lowleveltype().clone()));
+            let v_obj_h = Hlvalue::Variable(v_obj.clone());
+            let v_result = Variable::new();
+            let spaceop =
+                SpaceOperation::new("type", vec![v_obj_h.clone()], Hlvalue::Variable(v_result));
+            let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+            let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+            hop.args_v.borrow_mut().push(v_obj_h);
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Instance(SomeInstance {
+                    base: SomeObject::default(),
+                    classdef: Some(classdef),
+                    can_be_none: true,
+                    flags: Default::default(),
+                }));
+            hop.args_r.borrow_mut().push(Some(repr.clone()));
+            *hop.s_result.borrow_mut() =
+                Some(SomeValue::TypeOf(SomeTypeOf::new(vec![Rc::new(v_obj)])));
+            *hop.r_result.borrow_mut() = Some(get_type_repr(&rtyper).expect("type repr"));
+            hop
+        };
+
+        let hop = make_hop(&base_repr, base.clone());
+        let out = base_repr
+            .rtype_type(&hop)
+            .expect("nullable enum type() must rtype")
+            .expect("type() returns a class pointer");
+        assert!(matches!(out, Hlvalue::Variable(_)));
+        let ops = hop.llops.borrow();
+        assert!(
+            ops.ops.iter().any(|op| op.opname == "direct_call"),
+            "nullable rtype_type must gendirectcall the helper, ops={:?}",
+            ops.ops
+        );
+        let call = ops
+            .ops
+            .iter()
+            .find(|op| op.opname == "direct_call")
+            .expect("direct_call");
+        let Hlvalue::Constant(c_func) = &call.args[0] else {
+            panic!("direct_call arg0 must be a function pointer constant");
+        };
+        let ConstValue::LLPtr(ptr) = &c_func.value else {
+            panic!("direct_call arg0 must carry LLPtr");
+        };
+        let Ok(_ptr_obj::Func(func)) = ptr._obj() else {
+            panic!("direct_call arg0 must point to a function");
+        };
+        assert_eq!(func._name, "ll_enum_getclass_canbenone");
+
+        let hop_leaf = make_hop(&variant_repr, variant_cd);
+        variant_repr
+            .rtype_type(&hop_leaf)
+            .expect("nullable variant type() must rtype")
+            .expect("type() returns a class pointer");
+        let leaf_ops = hop_leaf.llops.borrow();
+        assert!(
+            leaf_ops.ops.iter().any(|op| op.opname == "direct_call"),
+            "nullable leaf rtype_type upcasts to the base helper, ops={:?}",
+            leaf_ops.ops
+        );
+    }
+
+    #[test]
+    fn enum_nullable_isinstance_helper_graph() {
+        use crate::annotator::model::{SomeInstance, SomeObject, SomePBC, SomeValue};
+        use crate::flowspace::model::SpaceOperation;
+        use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+        use std::cell::RefCell as StdRef;
+
+        let (ann, rtyper, base, variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let helper = rtyper
+            .lowlevel_helper_function(
+                "ll_enum_isinstance_const",
+                vec![base_repr.lowleveltype().clone(), LowLevelType::Signed],
+                LowLevelType::Bool,
+            )
+            .expect("ll_enum_isinstance_const");
+        let opnames = helper_graph_opnames(&helper);
+        assert!(
+            opnames.iter().any(|n| n == "ptr_nonzero"),
+            "helper must null-check, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "getfield"),
+            "helper must read inst___discriminant, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "int_eq"),
+            "helper must compare the tag, ops={opnames:?}"
+        );
+
+        let classdesc = variant_cd.borrow().classdesc.clone();
+        let s_cls = SomeValue::PBC(SomePBC::new(vec![DescEntry::Class(classdesc)], false));
+        let v_obj = Variable::new();
+        v_obj.set_concretetype(Some(base_repr.lowleveltype().clone()));
+        let v_obj_h = Hlvalue::Variable(v_obj);
+        let v_cls = Variable::new();
+        v_cls.set_concretetype(Some(CLASSTYPE.clone()));
+        let v_result = Variable::new();
+        let spaceop = SpaceOperation::new(
+            "isinstance",
+            vec![v_obj_h.clone(), Hlvalue::Variable(v_cls)],
+            Hlvalue::Variable(v_result),
+        );
+        let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        hop.args_v.borrow_mut().push(v_obj_h);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Instance(SomeInstance {
+                base: SomeObject::default(),
+                classdef: Some(base),
+                can_be_none: true,
+                flags: Default::default(),
+            }));
+        hop.args_s.borrow_mut().push(s_cls);
+        hop.args_r.borrow_mut().push(Some(base_repr.clone()));
+
+        let out = base_repr
+            .rtype_isinstance(&hop)
+            .expect("nullable enum isinstance must rtype")
+            .expect("isinstance returns Bool");
+        assert!(matches!(out, Hlvalue::Variable(_)));
+        let ops = hop.llops.borrow();
+        let call = ops
+            .ops
+            .iter()
+            .find(|op| op.opname == "direct_call")
+            .expect("nullable variant isinstance gendirectcalls the helper");
+        let Hlvalue::Constant(c_func) = &call.args[0] else {
+            panic!("direct_call arg0 must be a function pointer constant");
+        };
+        let ConstValue::LLPtr(ptr) = &c_func.value else {
+            panic!("direct_call arg0 must carry LLPtr");
+        };
+        let Ok(_ptr_obj::Func(func)) = ptr._obj() else {
+            panic!("direct_call arg0 must point to a function");
+        };
+        assert_eq!(func._name, "ll_enum_isinstance_const");
+
+        let hop_leaf = {
+            let v_obj = Variable::new();
+            v_obj.set_concretetype(Some(variant_repr.lowleveltype().clone()));
+            let v_obj_h = Hlvalue::Variable(v_obj);
+            let v_result = Variable::new();
+            let spaceop = SpaceOperation::new(
+                "isinstance",
+                vec![v_obj_h.clone()],
+                Hlvalue::Variable(v_result),
+            );
+            let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+            let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops);
+            hop.args_v.borrow_mut().push(v_obj_h);
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Instance(SomeInstance {
+                    base: SomeObject::default(),
+                    classdef: Some(variant_cd.clone()),
+                    can_be_none: true,
+                    flags: Default::default(),
+                }));
+            let base_desc = variant_cd
+                .borrow()
+                .basedef
+                .as_ref()
+                .map(|bd| bd.borrow().classdesc.clone());
+            let classdesc = base_desc.expect("variant has a base");
+            hop.args_s.borrow_mut().push(SomeValue::PBC(SomePBC::new(
+                vec![DescEntry::Class(classdesc)],
+                false,
+            )));
+            hop.args_r.borrow_mut().push(Some(variant_repr.clone()));
+            hop
+        };
+        variant_repr
+            .rtype_isinstance(&hop_leaf)
+            .expect("nullable leaf isinstance base")
+            .expect("isinstance returns Bool");
+        let leaf_ops = hop_leaf.llops.borrow();
+        assert!(
+            leaf_ops.ops.iter().any(|op| op.opname == "ptr_nonzero"),
+            "leaf isinstance of the base is ptr_nonzero, ops={:?}",
+            leaf_ops.ops
+        );
+        assert!(
+            leaf_ops.ops.iter().all(|op| op.opname != "direct_call"),
+            "leaf isinstance of the base does not call the helper, ops={:?}",
+            leaf_ops.ops
+        );
+    }
+
+    #[test]
+    fn enum_common_repr_is_enum_base() {
+        let (_ann, _rtyper, _base, _variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let common_base = base_repr.common_repr().expect("base common_repr");
+        let common_variant = variant_repr.common_repr().expect("variant common_repr");
+        assert!(
+            Arc::ptr_eq(&common_base, &base_repr),
+            "enum base common_repr is itself"
+        );
+        assert!(
+            Arc::ptr_eq(&common_variant, &base_repr),
+            "enum variant common_repr is the enum base"
+        );
+    }
+
+    #[test]
+    fn enum_externalvsinternal_erases_to_enum_base() {
+        let (_ann, rtyper, _base, _variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let variant_dyn: Arc<dyn Repr> = variant_repr.clone();
+        let (external, internal) =
+            externalvsinternal(&rtyper, variant_dyn.clone(), false).expect("externalvsinternal");
+        assert!(
+            Arc::ptr_eq(&external, &variant_dyn),
+            "external repr stays the variant"
+        );
+        let base_dyn: Arc<dyn Repr> = base_repr.clone();
+        assert!(
+            Arc::ptr_eq(&internal, &base_dyn),
+            "internal repr of the variant is the enum base"
+        );
+        assert_eq!(
+            internal.lowleveltype(),
+            base_repr.lowleveltype(),
+            "internal lowleveltype matches the enum base"
+        );
+    }
+
+    #[test]
+    fn enum_root_convert_const_rejects_enum_variant() {
+        use crate::flowspace::model::HostObject;
+
+        let (_ann, rtyper, _base, variant_cd, _base_repr, _variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let class_host = variant_cd.borrow().classdesc.borrow().pyobj.clone();
+        let prebuilt = HostObject::new_instance(class_host, vec![]);
+        let root = getinstancerepr(&rtyper, None, Flavor::Gc).expect("classless root");
+        Repr::setup(root.as_ref()).expect("setup root");
+        let err = (root.as_ref() as &dyn Repr)
+            .convert_const(&ConstValue::HostObject(prebuilt))
+            .expect_err("enum variant cannot convert through classless InstanceRepr");
+        assert!(
+            err.to_string().contains("has no OBJECT root"),
+            "root convert_const error, got {err}"
         );
     }
 

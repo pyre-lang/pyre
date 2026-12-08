@@ -6478,6 +6478,17 @@ impl ClassesPBCRepr {
             };
             let classdef =
                 ClassDesc::getclassdef(desc, ()).map_err(|e| TyperError::message(e.to_string()))?;
+            let rinst = crate::translator::rtyper::rclass::getinstancerepr(
+                &hop.rtyper,
+                Some(&classdef),
+                crate::translator::rtyper::rclass::Flavor::Gc,
+            )?;
+            if rinst.enum_mode {
+                let name = classdef.borrow().name.clone();
+                return Err(TyperError::message(format!(
+                    "enum-mode {name} has no OBJECT root; ClassesPBCRepr._instantiate_runtime_class cannot cast OBJECTPTR"
+                )));
+            }
             let graph = classdef
                 .borrow()
                 .my_instantiate_graph

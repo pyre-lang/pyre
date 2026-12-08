@@ -399,7 +399,7 @@ fn transduce_op(
         // `GcArray` is `arraylen_gc` (`rewrite_op_getarraysize`).
         "getarraysize" => {
             if let Some(array) = gc_array_of_operand(&op.args[0]) {
-                let base = expect_var(&op.args[0]);
+                let base = materialize(out, block, &op.args[0]);
                 let result = expect_var(&op.result);
                 out.push_op_with_result_var(
                     block,
@@ -1686,6 +1686,25 @@ fn resolve_string(chars_alias: &HashMap<FVar, FVar>, arr: &Hlvalue) -> FVar {
         .expect("array operand was not a same-block getsubstruct(\"chars\") result")
 }
 
+/// `rewrite_op_getarrayitem` `ARRAY = op.args[0].concretetype.TO`:
+/// a Constant array operand carries the ARRAY on `Constant.concretetype`.
+fn hlvalue_concretetype(hlv: &Hlvalue) -> Option<LowLevelType> {
+    match hlv {
+        Hlvalue::Variable(v) => v.concretetype(),
+        Hlvalue::Constant(c) => c.concretetype.clone(),
+    }
+}
+
+/// A STR/UNICODE `chars` interior pointer is a Variable recorded by
+/// same-block `getsubstruct`; a Constant array is never that alias.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn is_chars_array_alias(chars_alias: &HashMap<FVar, FVar>, arr: &Hlvalue) -> bool {
+    hlvalue_as_var(arr).is_some_and(|v| chars_alias.contains_key(&v))
+}
+
 /// The ARRAY lltype constant `malloc_varsize` takes as `op.args[0]`
 /// (`rewrite_op_malloc_varsize` `op.args[0].value`).
 fn malloc_type_lltype(hlv: &Hlvalue) -> &LowLevelType {
@@ -1705,8 +1724,7 @@ fn malloc_type_lltype(hlv: &Hlvalue) -> &LowLevelType {
 /// `GcArray` carried by `v.concretetype` / `concretetype.TO`
 /// (`rewrite_op_getarrayitem` `ARRAY = op.args[0].concretetype.TO`).
 fn gc_array_of_operand(hlv: &Hlvalue) -> Option<Array> {
-    let var = hlvalue_as_var(hlv)?;
-    gc_array_from_lltype(&var.concretetype()?)
+    gc_array_from_lltype(&hlvalue_concretetype(hlv)?)
 }
 
 fn gc_array_from_lltype(ty: &LowLevelType) -> Option<Array> {
@@ -1726,8 +1744,7 @@ fn gc_array_from_lltype(ty: &LowLevelType) -> Option<Array> {
 /// Raw `Array` carried by `v.concretetype` / `concretetype.TO`
 /// (`Transformer.rewrite_op_getarrayitem` `ARRAY._gckind == 'raw'`).
 fn raw_array_of_operand(hlv: &Hlvalue) -> Option<Array> {
-    let var = hlvalue_as_var(hlv)?;
-    raw_array_from_lltype(&var.concretetype()?)
+    raw_array_from_lltype(&hlvalue_concretetype(hlv)?)
 }
 
 fn raw_array_from_lltype(ty: &LowLevelType) -> Option<Array> {
@@ -1748,8 +1765,7 @@ fn raw_array_from_lltype(ty: &LowLevelType) -> Option<Array> {
 /// `rewrite_op_setarrayitem`).  `malloc_type_lltype` produces the TYPE
 /// constant itself, not a Ptr; this helper is the operand-side Ptr.TO.
 fn array_type_of_operand(hlv: &Hlvalue) -> Option<LowLevelType> {
-    let var = hlvalue_as_var(hlv)?;
-    ptr_to(&var.concretetype()?)
+    ptr_to(&hlvalue_concretetype(hlv)?)
 }
 
 fn ptr_to(ty: &LowLevelType) -> Option<LowLevelType> {
@@ -1821,7 +1837,7 @@ fn emit_getarrayitem(
     family: &StrFamily,
 ) {
     if let Some(array) = gc_array_of_operand(&op.args[0]) {
-        let base = expect_var(&op.args[0]);
+        let base = materialize(out, block, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let result = expect_var(&op.result);
         out.push_op_with_result_var(
@@ -1839,14 +1855,14 @@ fn emit_getarrayitem(
             result,
         );
     } else if let Some(array) = raw_array_of_operand(&op.args[0])
-        .filter(|_| !chars_alias.contains_key(&expect_var(&op.args[0])))
+        .filter(|_| !is_chars_array_alias(chars_alias, &op.args[0]))
     {
         // `Transformer.rewrite_op_getarrayitem`: a standalone raw ARRAY
         // never uses `_pure`; a reference result is
         // `getarrayitem_raw_r not supported`.  STR/UNICODE `chars` is
         // also `GcKind::Raw`; a same-block `getsubstruct` alias stays
         // on the fusion arm below.
-        let base = expect_var(&op.args[0]);
+        let base = materialize(out, block, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let result = expect_var(&op.result);
         let item_ty = value_type_of(&result);
@@ -1894,7 +1910,7 @@ fn emit_setarrayitem(
     family: &StrFamily,
 ) {
     if let Some(array) = gc_array_of_operand(&op.args[0]) {
-        let base = expect_var(&op.args[0]);
+        let base = materialize(out, block, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let value = linkarg_from_hlvalue(&op.args[2]);
         out.push_op_var(
@@ -1912,7 +1928,7 @@ fn emit_setarrayitem(
             false,
         );
     } else if let Some(array) = raw_array_of_operand(&op.args[0])
-        .filter(|_| !chars_alias.contains_key(&expect_var(&op.args[0])))
+        .filter(|_| !is_chars_array_alias(chars_alias, &op.args[0]))
     {
         // `Transformer.rewrite_op_setarrayitem`: a standalone raw ARRAY
         // of references is `setarrayitem_raw_r not supported`.
@@ -1922,7 +1938,7 @@ fn emit_setarrayitem(
         if matches!(item_ty, ValueType::Ref(_)) {
             panic!("setarrayitem_raw_r not supported");
         }
-        let base = expect_var(&op.args[0]);
+        let base = materialize(out, block, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let value = linkarg_from_hlvalue(&op.args[2]);
         out.push_op_var(
@@ -5992,6 +6008,87 @@ mod tests {
         assert_eq!(
             kinds,
             vec!["arraylen_gc", "getarrayitem_gc", "setarrayitem_gc"]
+        );
+    }
+
+    /// `rewrite_op_getarrayitem`: `getarrayitem(Constant(GcArray), v)` of
+    /// an `immutable` / `nolength` CLASSTYPE table is
+    /// `getarrayitem_gc_i_pure`; the array operand stays a Constant
+    /// (or its materialized `{kind}_copy`).
+    #[test]
+    fn getarrayitem_on_constant_immutable_array_lowers() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelValue, MallocFlavor, malloc,
+        };
+        use crate::translator::rtyper::rclass::CLASSTYPE;
+
+        let array_type = Array::gc_with_hints(
+            CLASSTYPE.clone(),
+            vec![
+                ("nolength".into(), ConstValue::Bool(true)),
+                ("immutable".into(), ConstValue::Bool(true)),
+                ("static_immutable".into(), ConstValue::Bool(true)),
+            ],
+        );
+        let array_lltype = LowLevelType::Array(Box::new(array_type));
+        let mut table =
+            malloc(array_lltype.clone(), Some(1), MallocFlavor::Gc, true).expect("GcArray table");
+        let LowLevelType::Ptr(classtype_ptr) = CLASSTYPE.clone() else {
+            panic!("CLASSTYPE is Ptr");
+        };
+        let item = classtype_ptr._example();
+        assert!(item.nonzero(), "CLASSTYPE item is non-null");
+        table
+            .setitem(0, LowLevelValue::Ptr(Box::new(item)))
+            .expect("set CLASSTYPE item");
+        let ptr_ty = LowLevelType::Ptr(Box::new(
+            Ptr::from_container_type(array_lltype).expect("Ptr(GcArray)"),
+        ));
+        let table_const = constant_with_lltype(ConstValue::LLPtr(Box::new(table)), ptr_ty);
+
+        let i = variable_with_lltype("i", LowLevelType::Signed);
+        let startblock = Block::shared(vec![Hlvalue::Variable(i.clone())]);
+        let result = variable_with_lltype("cls", CLASSTYPE.clone());
+        let graph = FlowGraph::with_return_var(
+            "getarrayitem_on_constant_immutable_array_lowers",
+            startblock.clone(),
+            Hlvalue::Variable(result.clone()),
+        );
+        startblock.borrow_mut().operations.push(SpaceOperation::new(
+            "getarrayitem",
+            vec![table_const, Hlvalue::Variable(i)],
+            Hlvalue::Variable(result.clone()),
+        ));
+        close_return(&startblock, &graph, result);
+
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        let read = ops
+            .iter()
+            .find(|op| matches!(op.kind, OpKind::ArrayRead { .. }))
+            .unwrap_or_else(|| panic!("getarrayitem lowers to ArrayRead: {ops:?}"));
+        let OpKind::ArrayRead {
+            item_ty,
+            nolength,
+            gckind,
+            pure,
+            ..
+        } = &read.kind
+        else {
+            unreachable!();
+        };
+        assert_eq!(*item_ty, ValueType::Int);
+        assert!(*nolength);
+        assert_eq!(*gckind, crate::model::ArrayGcKind::Gc);
+        assert!(*pure, "immutable ARRAY is getarrayitem_gc_i_pure: {ops:?}");
+        assert!(
+            ops.iter().any(|op| op.result.as_ref()
+                == Some(match &read.kind {
+                    OpKind::ArrayRead { base, .. } => base,
+                    _ => unreachable!(),
+                })
+                && op_is_const_or_copy(op)),
+            "ArrayRead base is a materialized ref constant: {ops:?}"
         );
     }
 

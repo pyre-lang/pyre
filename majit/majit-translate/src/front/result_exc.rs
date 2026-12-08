@@ -4505,6 +4505,12 @@ pub(crate) struct OptionOkOrElseTrySite {
     pub pair_slice_niche: bool,
     /// `Option<NonZero*>`: the word itself, `None` is integer 0.
     pub scalar_niche: bool,
+    /// Int-banked niche (`Option<fn>` / raw Address): `rnone.py`
+    /// `rtype_is_None`. `None` is a ref-bank instance niche.
+    pub niche_int_null: Option<crate::model::NicheIntNull>,
+    /// Payload-class recast of None (`option_niche_null_cast`), the same
+    /// pair the `Rvalue::Discriminant` niche arm computes.
+    pub niche_null_cast: Option<(String, ValueType)>,
     /// Instance STRUCT of the receiver `Some`, when the TyRef is concrete.
     pub some_vsid: Option<majit_ir::descr::StructId>,
     /// Instance STRUCTs of the dest `Result` the combinator builds.
@@ -6516,18 +6522,14 @@ fn rewire_one_option_ok_or_else_try_site(
     let disc = graph.alloc_value_var();
     if site.pair_slice_niche {
         graph.push_niche_is_some(a_id, opt.clone().into_variable(), None, None, disc.clone());
-    } else if site.niche || site.scalar_niche {
-        let rhs = if site.scalar_niche {
-            graph
-                .push_op_var(
-                    a_id,
-                    crate::front::mir::nonzero_option_zero(&site.option_owner),
-                    true,
-                )
-                .expect("scalar None produces a value")
-        } else {
-            graph.push_null_mut_ptr(a_id)
-        };
+    } else if site.scalar_niche {
+        let rhs = graph
+            .push_op_var(
+                a_id,
+                crate::front::mir::nonzero_option_zero(&site.option_owner),
+                true,
+            )
+            .expect("scalar None produces a value");
         graph
             .block_mut(a_id)
             .operations
@@ -6540,6 +6542,19 @@ fn rewire_one_option_ok_or_else_try_site(
                     result_ty: ValueType::Int,
                 },
             });
+    } else if site.niche {
+        // `rnone.py` `rtype_is_None`. Same decision as the
+        // `Rvalue::Discriminant` niche arm: `push_niche_is_some` with
+        // this Option's `option_niche_int_null` / `option_niche_null_cast`
+        // (ConstNone for an instance payload; typed null when int-bank
+        // or `niche_is_none_uses_const_none` is false).
+        graph.push_niche_is_some(
+            a_id,
+            opt.clone().into_variable(),
+            site.niche_int_null.as_ref(),
+            site.niche_null_cast.as_ref(),
+            disc.clone(),
+        );
     } else {
         graph
             .block_mut(a_id)
@@ -22140,6 +22155,8 @@ mod option_ok_or_else_try_tests {
             niche: false,
             pair_slice_niche: false,
             scalar_niche: false,
+            niche_int_null: None,
+            niche_null_cast: None,
             some_vsid: None,
             ok_vsid: None,
             err_vsid: None,
@@ -22326,6 +22343,61 @@ mod option_ok_or_else_try_tests {
             saw_presence_test,
             "pair-slice Option did not test list presence; graph={}",
             graph.dump()
+        );
+    }
+
+    /// Instance-pointer niche `Option<&T>::ok_or_else(...)?`. The None
+    /// test is `rnone.py` `rtype_is_None` (`is_(opt, ConstNone)`), the
+    /// same decision as the `Rvalue::Discriminant` niche arm.
+    #[test]
+    fn ok_or_else_instance_niche_tests_none_with_const_none() {
+        let (mut graph, mut site) = ok_or_else_try_diamond();
+        let option = graph.block(graph.startblock).inputargs[0].clone();
+        site.option_owner = "core::option::Option<&MappedObj>".into();
+        site.some_owner = "core::option::Option<&MappedObj>::Some".into();
+        site.payload_ty = ValueType::Ref(Some("MappedObj".into()));
+        site.niche = true;
+        site.niche_null_cast = Some(("MappedObj".into(), ValueType::Ref(Some("MappedObj".into()))));
+
+        assert_eq!(
+            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true),
+            1
+        );
+
+        let mut const_none = Vec::new();
+        let mut is_rhs = None;
+        let mut saw_ne = false;
+        let mut saw_null_mut = false;
+        for block in &graph.blocks {
+            for op in &block.operations {
+                match &op.kind {
+                    OpKind::ConstNone => {
+                        if let Some(v) = &op.result {
+                            const_none.push(v.clone());
+                        }
+                    }
+                    OpKind::BinOp {
+                        op: name, lhs, rhs, ..
+                    } if name == "is_" && lhs == &option => {
+                        is_rhs = Some(rhs.clone());
+                    }
+                    OpKind::BinOp { op: name, .. } if name == "ne" => saw_ne = true,
+                    kind if crate::model::is_core_ptr_null_call(kind) => saw_null_mut = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            is_rhs
+                .as_ref()
+                .is_some_and(|rhs| const_none.iter().any(|c| c == rhs)),
+            "instance-niche ok_or_else must is_(opt, ConstNone); graph={}",
+            graph.dump()
+        );
+        assert!(!saw_ne, "instance-niche ok_or_else used BinOp(ne)");
+        assert!(
+            !saw_null_mut,
+            "instance-niche ok_or_else compared against core::ptr::null_mut"
         );
     }
 

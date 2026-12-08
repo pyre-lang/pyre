@@ -40,7 +40,7 @@ use crate::translator::rtyper::error::{TyperError, TyperWhere};
 use crate::translator::rtyper::exceptiondata::ExceptionData;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::lltypesystem::lltype::{
-    _ptr, LowLevelType, LowLevelValue, PtrTarget, getfunctionptr,
+    _ptr, GcKind, LowLevelType, LowLevelValue, PtrTarget, getfunctionptr,
 };
 use crate::translator::rtyper::lltypesystem::rgcref::GCRefRepr;
 use crate::translator::rtyper::rclass::{
@@ -3847,6 +3847,12 @@ fn lowlevel_helper_graph(
         "ll_issubclass" => lowlevel_issubclass_helper_graph(name, args, result),
         "ll_isinstance" => lowlevel_isinstance_helper_graph(rtyper, name, args, result),
         "ll_inst_type" => lowlevel_inst_type_helper_graph(name, args, result),
+        "ll_enum_getclass_canbenone" => {
+            lowlevel_enum_getclass_canbenone_helper_graph(name, args, result)
+        }
+        "ll_enum_isinstance_const" => {
+            lowlevel_enum_isinstance_const_helper_graph(name, args, result)
+        }
         "ll_type" => lowlevel_type_helper_graph(name, args, result),
         _ => Ok(synthetic_lowlevel_helper_graph(name, args, result)),
     }
@@ -4163,6 +4169,308 @@ fn lowlevel_inst_type_helper_graph(
     readblock.closeblock(vec![
         Link::new(
             vec![Hlvalue::Variable(typeptr)],
+            Some(graph.returnblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(graph, argnames, func))
+}
+
+fn ptr_pointee_type(lltype: &LowLevelType) -> Option<LowLevelType> {
+    let LowLevelType::Ptr(ptr) = lltype else {
+        return None;
+    };
+    match LowLevelType::from(ptr.TO.clone()) {
+        LowLevelType::ForwardReference(fwd) => fwd.resolved(),
+        other => Some(other),
+    }
+}
+
+/// Field lltype of `inst___discriminant` on a `Ptr` to an enum-base
+/// `GcStruct` (possibly still a resolved `ForwardReference`).
+fn enum_inst_discriminant_lltype(
+    name: &str,
+    inst_ptr: &LowLevelType,
+) -> Result<LowLevelType, TyperError> {
+    let pointee = ptr_pointee_type(inst_ptr).ok_or_else(|| {
+        TyperError::message(format!(
+            "{name} expects Ptr(enum base GcStruct), got {inst_ptr:?}"
+        ))
+    })?;
+    let LowLevelType::Struct(st) = pointee else {
+        return Err(TyperError::message(format!(
+            "{name} expects Ptr(enum base GcStruct), got pointee {pointee:?}"
+        )));
+    };
+    if st._gckind != GcKind::Gc {
+        return Err(TyperError::message(format!(
+            "{name} expects a GcStruct enum base, got {:?}",
+            st._gckind
+        )));
+    }
+    st.getattr_field_type("inst___discriminant").ok_or_else(|| {
+        TyperError::message(format!(
+            "{name}: enum base {} has no inst___discriminant",
+            st._name
+        ))
+    })
+}
+
+fn is_classtype_array_ptr(lltype: &LowLevelType) -> bool {
+    ptr_pointee_type(lltype).is_some_and(|pointee| match pointee {
+        LowLevelType::Array(array) => array.OF == *CLASSTYPE,
+        _ => false,
+    })
+}
+
+/// Op `signed_discriminant` → `llops.convertvar` from the discriminant
+/// field repr to `signed_repr` (`pair_integer_integer_convert_from_to`).
+/// `None` is identity (`lltype` is already Signed).
+fn convertvar_to_signed_op(lltype: &LowLevelType) -> Result<Option<&'static str>, TyperError> {
+    match lltype {
+        LowLevelType::Signed => Ok(None),
+        LowLevelType::Unsigned => Ok(Some("cast_uint_to_int")),
+        LowLevelType::SignedLongLong => Ok(Some("truncate_longlong_to_int")),
+        LowLevelType::UnsignedLongLong
+        | LowLevelType::SignedLongLongLong
+        | LowLevelType::UnsignedLongLongLong
+        | LowLevelType::Number(_) => Ok(Some("cast_primitive")),
+        other => Err(TyperError::message(format!(
+            "enum discriminant field {other:?} has no convertvar-to-Signed op"
+        ))),
+    }
+}
+
+fn emit_signed_enum_discriminant(
+    readblock: &BlockRef,
+    inst: Variable,
+    disc_lltype: &LowLevelType,
+) -> Result<Variable, TyperError> {
+    let v_raw = variable_with_lltype("tag", disc_lltype.clone());
+    readblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![
+            Hlvalue::Variable(inst),
+            void_field_const("inst___discriminant"),
+        ],
+        Hlvalue::Variable(v_raw.clone()),
+    ));
+    match convertvar_to_signed_op(disc_lltype)? {
+        None => Ok(v_raw),
+        Some(opname) => {
+            let v_tag = variable_with_lltype("v_tag", LowLevelType::Signed);
+            readblock.borrow_mut().operations.push(SpaceOperation::new(
+                opname,
+                vec![Hlvalue::Variable(v_raw)],
+                Hlvalue::Variable(v_tag.clone()),
+            ));
+            Ok(v_tag)
+        }
+    }
+}
+
+fn classtype_null_constant() -> Hlvalue {
+    let LowLevelType::Ptr(class_ptr) = CLASSTYPE.clone() else {
+        unreachable!("CLASSTYPE is a pointer")
+    };
+    constant_with_lltype(
+        ConstValue::LLPtr(Box::new(class_ptr.as_ref().clone()._defl())),
+        CLASSTYPE.clone(),
+    )
+}
+
+/// rtagged `ll_unboxed_getclass_canbenone` analog: a nullable enum-mode
+/// instance's class is the class-table entry at `inst___discriminant`.
+///
+/// ```python
+/// def ll_enum_getclass_canbenone(inst, table):
+///     if inst:
+///         return table[inst.inst___discriminant]
+///     return nullptr(CLASSTYPE)
+/// ```
+fn lowlevel_enum_getclass_canbenone_helper_graph(
+    name: &str,
+    args: &[LowLevelType],
+    result: &LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    if !(args.len() == 2 && result == &CLASSTYPE.clone() && is_classtype_array_ptr(&args[1])) {
+        return Err(TyperError::message(format!(
+            "{name} expects (Ptr(enum base GcStruct), Ptr(class table array)) -> CLASSTYPE, got ({args:?}) -> {result:?}"
+        )));
+    }
+    let disc_lltype = enum_inst_discriminant_lltype(name, &args[0])?;
+    let inst_lltype = args[0].clone();
+    let table_lltype = args[1].clone();
+    let null_type = classtype_null_constant();
+
+    let argnames = vec!["arg0".to_string(), "arg1".to_string()];
+    let inst0 = variable_with_lltype("arg0", inst_lltype.clone());
+    let table0 = variable_with_lltype("arg1", table_lltype.clone());
+    let is_nonnull = variable_with_lltype("is_nonnull", LowLevelType::Bool);
+    let inst1 = variable_with_lltype("inst", inst_lltype);
+    let table1 = variable_with_lltype("table", table_lltype);
+    let cls = variable_with_lltype("cls", CLASSTYPE.clone());
+    let return_var = variable_with_lltype("result", CLASSTYPE.clone());
+
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(inst0.clone()),
+        Hlvalue::Variable(table0.clone()),
+    ]);
+    let readblock = Block::shared(vec![
+        Hlvalue::Variable(inst1.clone()),
+        Hlvalue::Variable(table1.clone()),
+    ]);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(return_var),
+    );
+
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "ptr_nonzero",
+        vec![Hlvalue::Variable(inst0.clone())],
+        Hlvalue::Variable(is_nonnull.clone()),
+    ));
+    startblock.borrow_mut().exitswitch = Some(Hlvalue::Variable(is_nonnull));
+    startblock.closeblock(vec![
+        Link::new(
+            vec![Hlvalue::Variable(inst0), Hlvalue::Variable(table0)],
+            Some(readblock.clone()),
+            Some(constant_with_lltype(
+                ConstValue::Bool(true),
+                LowLevelType::Bool,
+            )),
+        )
+        .into_ref(),
+        Link::new(
+            vec![null_type],
+            Some(graph.returnblock.clone()),
+            Some(constant_with_lltype(
+                ConstValue::Bool(false),
+                LowLevelType::Bool,
+            )),
+        )
+        .into_ref(),
+    ]);
+
+    let v_tag = emit_signed_enum_discriminant(&readblock, inst1, &disc_lltype)?;
+    readblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getarrayitem",
+        vec![Hlvalue::Variable(table1), Hlvalue::Variable(v_tag)],
+        Hlvalue::Variable(cls.clone()),
+    ));
+    readblock.closeblock(vec![
+        Link::new(
+            vec![Hlvalue::Variable(cls)],
+            Some(graph.returnblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(graph, argnames, func))
+}
+
+/// rtagged `ll_unboxed_isinstance_const` analog: a nullable enum-mode
+/// instance compared against a constant variant tag.
+///
+/// ```python
+/// def ll_enum_isinstance_const(inst, tag):
+///     if not inst:
+///         return False
+///     return inst.inst___discriminant == tag
+/// ```
+fn lowlevel_enum_isinstance_const_helper_graph(
+    name: &str,
+    args: &[LowLevelType],
+    result: &LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    let disc_lltype = if args.len() == 2
+        && args[1] == LowLevelType::Signed
+        && *result == LowLevelType::Bool
+    {
+        enum_inst_discriminant_lltype(name, &args[0])
+    } else {
+        Err(TyperError::message(format!(
+            "{name} expects (Ptr(enum base GcStruct), Signed) -> Bool, got ({args:?}) -> {result:?}"
+        )))
+    }?;
+    let inst_lltype = args[0].clone();
+
+    let argnames = vec!["arg0".to_string(), "arg1".to_string()];
+    let inst0 = variable_with_lltype("arg0", inst_lltype.clone());
+    let tag0 = variable_with_lltype("arg1", LowLevelType::Signed);
+    let is_nonnull = variable_with_lltype("is_nonnull", LowLevelType::Bool);
+    let inst1 = variable_with_lltype("inst", inst_lltype);
+    let tag1 = variable_with_lltype("tag", LowLevelType::Signed);
+    let eq = variable_with_lltype("eq", LowLevelType::Bool);
+    let return_var = variable_with_lltype("result", LowLevelType::Bool);
+
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(inst0.clone()),
+        Hlvalue::Variable(tag0.clone()),
+    ]);
+    let readblock = Block::shared(vec![
+        Hlvalue::Variable(inst1.clone()),
+        Hlvalue::Variable(tag1.clone()),
+    ]);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(return_var),
+    );
+
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "ptr_nonzero",
+        vec![Hlvalue::Variable(inst0.clone())],
+        Hlvalue::Variable(is_nonnull.clone()),
+    ));
+    startblock.borrow_mut().exitswitch = Some(Hlvalue::Variable(is_nonnull));
+    startblock.closeblock(vec![
+        Link::new(
+            vec![Hlvalue::Variable(inst0), Hlvalue::Variable(tag0)],
+            Some(readblock.clone()),
+            Some(constant_with_lltype(
+                ConstValue::Bool(true),
+                LowLevelType::Bool,
+            )),
+        )
+        .into_ref(),
+        Link::new(
+            vec![constant_with_lltype(
+                ConstValue::Bool(false),
+                LowLevelType::Bool,
+            )],
+            Some(graph.returnblock.clone()),
+            Some(constant_with_lltype(
+                ConstValue::Bool(false),
+                LowLevelType::Bool,
+            )),
+        )
+        .into_ref(),
+    ]);
+
+    let v_tag = emit_signed_enum_discriminant(&readblock, inst1, &disc_lltype)?;
+    readblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_eq",
+        vec![Hlvalue::Variable(v_tag), Hlvalue::Variable(tag1)],
+        Hlvalue::Variable(eq.clone()),
+    ));
+    readblock.closeblock(vec![
+        Link::new(
+            vec![Hlvalue::Variable(eq)],
             Some(graph.returnblock.clone()),
             None,
         )
