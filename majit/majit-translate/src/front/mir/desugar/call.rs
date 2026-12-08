@@ -1202,6 +1202,43 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
 
+        // `v.extend_from_slice(window)` onto a CHAR list is `rlist.py`
+        // `ll_extend_with_str`: grow the dest and `ll_setitem_fast` from
+        // the CCHARP items. A pair-ABI splice would residualize the
+        // three words; intercept before that, the same place
+        // `<[u8]>::to_vec` of a window becomes `ll_charpsize2uintlist`.
+        if let CallFunc::Regular(reg) = &call.func
+            && args.len() == 2
+            && regular_call_name_path(reg, self.llbc).as_deref()
+                == Some("alloc::vec::<Impl>::extend_from_slice")
+            && first_arg_ty
+                .as_ref()
+                .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
+        {
+            let src_is_window = second_arg_ty.as_ref().is_some_and(|ty| {
+                tyref_is_u8_window(ty, self.llbc) || tyref_is_mut_u8_slice(ty, self.llbc)
+            });
+            if src_is_window
+                && let Some(src_len) = pair_lens
+                    .iter()
+                    .find(|(at, _)| *at == 1)
+                    .map(|(_, len)| len.clone())
+                    .or_else(|| self.window_len_companion(&args[1]))
+            {
+                self.emit_ll_extend_with_charp(mir_bb, args[0].clone(), args[1].clone(), src_len);
+                // `rffi.py` `get_raw_address_of_string`: the CCHARP is valid
+                // only while the owner lives. The normal call path emits
+                // these keepalives after the residual call.
+                self.emit_converted_window_owner_keepalives(mir_bb, converted_window_owners);
+                let bb_id = self.emit_bb(mir_bb);
+                self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+                let target_bb = self.block_id[target];
+                let link_args = self.edge_args(mir_bb, target)?;
+                self.graph.set_goto(bb_id, target_bb, link_args);
+                return Ok(());
+            }
+        }
+
         let op_kind = match (class, call.func) {
             (CallClass::Direct | CallClass::Trait, CallFunc::Regular(_))
                 if let Some(kind) = vec_extend_kind =>
@@ -6352,12 +6389,30 @@ impl<'a> Lowering<'a> {
                 // `extend_from_slice` of a `STR` onto `Vec<u8>` is the same
                 // copy: convert the source first, then the existing
                 // `list.extend` rewrite sees unsigned items.
-                if args.len() == 2
-                    && second_arg_is_string_byte_view
-                    && segments.last().map(String::as_str) == Some("extend_from_slice")
-                {
+                // FunDecl identity is the std `Vec` impl
+                // (`FlowContext.call_function` keeps `w_function`).
+                let std_extend_from_slice = is_std_vec_extend_from_slice(&segments)
+                    || regular_call_name_path(&reg, self.llbc)
+                        .as_deref()
+                        .is_some_and(is_std_vec_extend_from_slice_name);
+                if args.len() == 2 && second_arg_is_string_byte_view && std_extend_from_slice {
                     args[1] = self.emit_ll_str_to_u8_list(bb_id, args[1].clone());
                 }
+                // `v.extend_from_slice(s)` of a `Vec<u8>` source onto a CHAR
+                // list stays `list.extend` (`rtype_method_extend`). A window
+                // source is `rlist.py` `ll_extend_with_str` at the FunDecl
+                // intercept (`alloc::vec::<Impl>::extend_from_slice`): this
+                // Direct Regular arm is not reached when the FunDecl spells
+                // `&[u8]` (`pair_lens` takes the pair-ABI splice) or when
+                // the intercept already returned.
+                let extend_window_to_list = args.len() == 2
+                    && std_extend_from_slice
+                    && first_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
+                    && second_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc));
                 // `<[T]>::to_vec(slice)` copies the slice into an owned Vec —
                 // the RPython `list(slice)` builtin, whose `rtype_bltn_list`
                 // (`rlist.py`) `gendirectcall`s `ll_copy`. Retarget the
@@ -6375,8 +6430,8 @@ impl<'a> Lowering<'a> {
                 {
                     (vec!["list".to_string()], None)
                 } else if args.len() == 2
-                    && second_arg_is_string_byte_view
-                    && segments.last().map(String::as_str) == Some("extend_from_slice")
+                    && (second_arg_is_string_byte_view || extend_window_to_list)
+                    && std_extend_from_slice
                 {
                     (
                         vec![
@@ -6543,6 +6598,12 @@ impl<'a> Lowering<'a> {
                         self.graph.set_goto(bb_id, target_bb, link_args);
                         return Ok(());
                     }
+                    // `u8` is not a pair item (`raw_ptr_one_word_item_kind`
+                    // is None). Inlined `copy_from_slice` of a window is
+                    // lowered in `views.rs` when the call is still
+                    // `slice::copy_from_slice`. A raw `*u8` / usize
+                    // `copy_nonoverlapping` (`copy_longdouble`, cffi
+                    // `raw_read_u8`) stays HOST_ENV.
                 }
                 // A `Vec` of one-word items is the raw header `RustVecRepr`
                 // lowers; its constructors, `push`, and `as_ptr` /
@@ -6816,6 +6877,17 @@ impl<'a> Lowering<'a> {
                     return Ok(());
                 }
                 if self.try_lower_num_from(
+                    mir_bb,
+                    &reg.kind,
+                    &segments,
+                    &args,
+                    dest_local,
+                    &call.dest.ty,
+                    target,
+                )? {
+                    return Ok(());
+                }
+                if self.try_lower_from_le_bytes(
                     mir_bb,
                     &reg.kind,
                     &segments,
@@ -8240,6 +8312,52 @@ impl<'a> Lowering<'a> {
             op_kind
         };
 
+        // `[u8; N]` / `&[u8]` `PartialEq::{eq,ne}` is `ll_streq`
+        // (`AbstractStringRepr.rtype_ne`). Left as
+        // `core::array::equality::<Impl>::ne`, CallRegistry has no
+        // occupant (`occupant_is_same_callable` keys the FunDecl
+        // identity). Twin of the `<str as PartialEq>::eq` fold.
+        let op_kind = if let OpKind::Call { target, args, .. } = &op_kind
+            && args.len() == 2
+            && let CallTarget::FunctionPath {
+                segments,
+                resolved_path,
+                ..
+            } = target
+            && let Some(binop) = crate::front::mir::is_core_array_equality_segments(segments)
+                .or_else(|| {
+                    resolved_path.as_ref().and_then(|p| {
+                        crate::front::mir::is_core_array_equality_segments(&p.segments)
+                    })
+                })
+            && first_arg_ty
+                .as_ref()
+                .or(const_arg_ty.as_ref())
+                .is_some_and(|ty| {
+                    tyref_is_fixed_u8_list(ty, self.llbc)
+                        || tyref_slice_elem_is_u8(ty, self.llbc)
+                        || tyref_is_u8_window(ty, self.llbc)
+                        || tyref_is_mut_u8_slice(ty, self.llbc)
+                })
+            && second_arg_ty
+                .as_ref()
+                .or(second_const_arg_ty.as_ref())
+                .is_none_or(|ty| {
+                    tyref_is_fixed_u8_list(ty, self.llbc)
+                        || tyref_slice_elem_is_u8(ty, self.llbc)
+                        || tyref_is_u8_window(ty, self.llbc)
+                        || tyref_is_mut_u8_slice(ty, self.llbc)
+                }) {
+            OpKind::BinOp {
+                op: binop.to_string(),
+                lhs: args[0].clone().into_variable(),
+                rhs: args[1].clone().into_variable(),
+                result_ty: ValueType::Int,
+            }
+        } else {
+            op_kind
+        };
+
         // A `Method` `eq`/`ne` whose operands are already `SomeString`
         // (or a `[u8]` view of one) is the same `BinOp` as
         // `<str as PartialEq>::eq`.  Left as a method, the annotator
@@ -8250,11 +8368,24 @@ impl<'a> Lowering<'a> {
             && matches!(name.as_str(), "eq" | "ne")
             && first_arg_ty
                 .as_ref()
-                .is_some_and(|ty| self.tyref_compares_as_string(ty))
+                .or(const_arg_ty.as_ref())
+                .is_some_and(|ty| {
+                    self.tyref_compares_as_string(ty)
+                        || tyref_is_fixed_u8_list(ty, self.llbc)
+                        || tyref_slice_elem_is_u8(ty, self.llbc)
+                        || tyref_is_u8_window(ty, self.llbc)
+                        || tyref_is_mut_u8_slice(ty, self.llbc)
+                })
             && second_arg_ty
                 .as_ref()
-                .is_none_or(|ty| self.tyref_compares_as_string(ty))
-        {
+                .or(second_const_arg_ty.as_ref())
+                .is_none_or(|ty| {
+                    self.tyref_compares_as_string(ty)
+                        || tyref_is_fixed_u8_list(ty, self.llbc)
+                        || tyref_slice_elem_is_u8(ty, self.llbc)
+                        || tyref_is_u8_window(ty, self.llbc)
+                        || tyref_is_mut_u8_slice(ty, self.llbc)
+                }) {
             OpKind::BinOp {
                 op: name.clone(),
                 lhs: args[0].clone().into_variable(),
@@ -9388,14 +9519,14 @@ impl<'a> Lowering<'a> {
                     });
             }
         }
-        // Capture `Iterator::find(it, f)` / `position(it, f)` at the
-        // construction site. Dest is `Option`, not `bool`. A miss —
-        // dest that is not Option, or env that is not a closure ADT —
-        // leaves the residual.
+        // Capture `Iterator::find(it, f)` at the construction site.
+        // Dest is `Option`, not `bool`. A miss — dest that is not
+        // Option, or env that is not a closure ADT — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
             && let Some(find_kind) =
                 crate::front::iter_adapter::is_iterator_find_or_position_target(target)
+            && find_kind == crate::front::iter_adapter::IteratorFindKind::Find
             && let Some((option_owner, some_owner, dest_payload_ty)) =
                 self.resolve_option_consumer_owners(&call.dest.ty)
             && let Some(recv_ty) = first_arg_ty.as_ref()
@@ -9449,6 +9580,74 @@ impl<'a> Lowering<'a> {
                         niche_null_cast: self.option_niche_null_cast(&call.dest.ty),
                         payload_narrow_root,
                     });
+            }
+        }
+        // Capture `Iterator::position(it, f)` at the construction site,
+        // where the closure env is a concrete ADT.  The default body is
+        // polymorphic (Charon does not monomorphise per iterator item);
+        // `mergeinputargs` would union the index `r_uint` with the item
+        // (`ProfilerEntry`).  A miss — dest not `Option<usize>`, or env
+        // that does not resolve to a closure ADT — leaves the residual.
+        if let OpKind::Call { target, args, .. } = &op_kind
+            && args.len() == 2
+            && crate::front::iter_adapter::is_iterator_find_or_position_target(target)
+                == Some(crate::front::iter_adapter::IteratorFindKind::Position)
+            && let Some(pred_ty) = second_arg_ty.as_ref()
+            && let Some(env_def_id) = self
+                .tyref_adt_def_id(pred_ty)
+                .or_else(|| self.tyref_ref_adt_def_id(pred_ty))
+            && let Some(env_td) = self.llbc.type_by_id(env_def_id)
+            && type_decl_is_closure_env(env_td)
+        {
+            let dest_ty = if crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc) {
+                &call.dest.ty
+            } else {
+                dest_class_ty
+            };
+            if let Some((option_owner, some_owner, index_ty)) =
+                self.resolve_option_dest_owners(dest_ty)
+                && matches!(index_ty, ValueType::Int | ValueType::Unsigned)
+                && let Some(recv_ty) = first_arg_ty.as_ref()
+            {
+                let call_once_owner = closure_env_call_once_owner(env_td);
+                if !call_once_owner.is_empty() {
+                    let iter_ty = match self.tyref_peel_ref_to_pointee(recv_ty) {
+                        Some(ty) => ty,
+                        None => recv_ty.clone(),
+                    };
+                    let item_tyref = self
+                        .tyref_adt_type_arg(&iter_ty, 0)
+                        .unwrap_or_else(|| clone_tyref(&iter_ty));
+                    let payload_ty = tyref_to_value_type_with(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    );
+                    let payload_class_root = enum_payload_instance_class_root(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                    );
+                    let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
+                    self.iterator_position_sites.push(
+                        crate::front::iter_adapter::IteratorPositionSite {
+                            result_var: result_var.clone(),
+                            call_once_owner,
+                            payload_ty: payload_ty.clone(),
+                            payload_class_root,
+                            args_tuple_suffix,
+                            inner_item_ty: payload_ty,
+                            option_owner,
+                            some_owner,
+                            index_ty,
+                            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
+                            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
+                        },
+                    );
+                }
             }
         }
         // Transparent std wrappers (`Cell::{new,get}`, `Atomic*::new`,
@@ -10147,28 +10346,21 @@ impl<'a> Lowering<'a> {
                 target: CallTarget::Method { name, .. },
                 args,
                 ..
-            } => DiscCombinator::from_method(
-                name,
-                args.len(),
-                callee_name_path.as_deref(),
-                first_arg_ty.as_ref(),
-                self.llbc,
-            )
-            .map(|kind| (kind, args.as_slice())),
+            } => DiscCombinator::from_method(name, args.len(), callee_name_path.as_deref())
+                .map(|kind| (kind, args.as_slice())),
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
             } => segments.last().and_then(|leaf| {
                 let path = segments.join("::");
-                DiscCombinator::from_method(
-                    leaf,
-                    args.len(),
-                    Some(path.as_str()),
-                    first_arg_ty.as_ref(),
-                    self.llbc,
-                )
-                .map(|kind| (kind, args.as_slice()))
+                DiscCombinator::from_method(leaf, args.len(), Some(path.as_str()))
+                    .or_else(|| {
+                        callee_name_path
+                            .as_deref()
+                            .and_then(|p| DiscCombinator::from_method(leaf, args.len(), Some(p)))
+                    })
+                    .map(|kind| (kind, args.as_slice()))
             }),
             _ => None,
         };
@@ -10473,9 +10665,7 @@ impl<'a> Lowering<'a> {
             result: Some(result_var.clone()),
             kind: op_kind,
         });
-        for owner in converted_window_owners {
-            self.emit_keepalive(mir_bb, owner);
-        }
+        self.emit_converted_window_owner_keepalives(mir_bb, converted_window_owners);
         if dest_is_cell {
             self.emit_cell_store(mir_bb, dest_local, result_var.clone())?;
         }
@@ -12086,14 +12276,13 @@ impl Lowering<'_> {
         })
     }
 
-    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
-    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
-    fn emit_signed_word_fn_ptr_load(
+    /// Signed-word `raw_load` at `offset` (`FnPtrCell::get` at 0,
+    /// `OnceLock<fn>::get` at the LLBC payload offset).
+    fn emit_signed_word_load(
         &mut self,
         bb_id: crate::model::BlockId,
         base: Variable,
         offset: i64,
-        stamp_ty: &TyRef,
     ) -> Variable {
         let offset_v = self
             .graph
@@ -12105,13 +12294,6 @@ impl Lowering<'_> {
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        stamp_fn_ptr(
-            &res,
-            stamp_ty,
-            self.llbc,
-            self.static_addrs.error_carrier,
-            self.struct_fields,
-        );
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::RawLoad {
@@ -12122,6 +12304,26 @@ impl Lowering<'_> {
                 is_item_signed: true,
             },
         });
+        res
+    }
+
+    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
+    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
+    fn emit_signed_word_fn_ptr_load(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        offset: i64,
+        stamp_ty: &TyRef,
+    ) -> Variable {
+        let res = self.emit_signed_word_load(bb_id, base, offset);
+        stamp_fn_ptr(
+            &res,
+            stamp_ty,
+            self.llbc,
+            self.static_addrs.error_carrier,
+            self.struct_fields,
+        );
         res
     }
 }

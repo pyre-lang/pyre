@@ -2401,6 +2401,116 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
+    /// `i64::from_le_bytes([u8; 8])` / `u64::from_le_bytes` is the
+    /// little-endian integer load `rstruct` / `rffi.cast` emit for a
+    /// packed buffer. Core integer method bodies are Opaque, so a
+    /// residual FunctionPath blocks `unpack_simple_int`. Assemble the
+    /// unsigned sibling with `getarrayitem` + `lshift` + `or`, then
+    /// retype signed destinations (`rarithmetic.py` `intmask`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
+    )]
+    pub(in crate::front::mir) fn try_lower_from_le_bytes(
+        &mut self,
+        mir_bb: usize,
+        kind: &CallKind,
+        segments: &[String],
+        args: &[Variable],
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if crate::front::mir::num_impl_method_leaf(segments) != Some("from_le_bytes") {
+            return Ok(false);
+        }
+        let [bytes] = args else {
+            return Ok(false);
+        };
+        let CallKind::Fun(FunId::Regular { id }) = kind else {
+            return Ok(false);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(false);
+        };
+        let dest_signed = self
+            .tyref_literal_int_atom(dest_ty)
+            .or_else(|| self.tyref_literal_int_atom(&fd.signature.output));
+        let dest_unsigned = self
+            .tyref_literal_uint_atom(dest_ty)
+            .or_else(|| self.tyref_literal_uint_atom(&fd.signature.output));
+        let (width, signed) = match (dest_signed, dest_unsigned) {
+            (Some("I8"), None) => (1u32, true),
+            (Some("I16"), None) => (2, true),
+            (Some("I32"), None) => (4, true),
+            (Some("I64"), None) => (8, true),
+            (Some("Isize"), None) => (crate::layout::target_word_size() as u32, true),
+            (None, Some("U8")) => (1, false),
+            (None, Some("U16")) => (2, false),
+            (None, Some("U32")) => (4, false),
+            (None, Some("U64")) => (8, false),
+            (None, Some("Usize")) => (crate::layout::target_word_size() as u32, false),
+            _ => return Ok(false),
+        };
+        if let Some(src) = fd.signature.inputs.first()
+            && let Some((_, array_len)) = tyref_raw_array_parts(src, self.llbc)
+        {
+            if array_len != u64::from(width) {
+                return Ok(false);
+            }
+        }
+        let raw_array = fd
+            .signature
+            .inputs
+            .first()
+            .is_some_and(|ty| tyref_raw_array_parts(ty, self.llbc).is_some());
+        let (gckind, nolength) = if raw_array {
+            (crate::model::ArrayGcKind::Raw, true)
+        } else {
+            (crate::model::ArrayGcKind::Gc, false)
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
+            let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(result.clone()),
+                kind,
+            });
+            result
+        };
+        let mut byte_vars = Vec::with_capacity(width as usize);
+        for i in 0..width {
+            let idx = push_op(&mut self.graph, OpKind::ConstUInt(u64::from(i)));
+            byte_vars.push(push_op(
+                &mut self.graph,
+                OpKind::ArrayRead {
+                    base: bytes.clone(),
+                    index: idx,
+                    item_ty: ValueType::Unsigned,
+                    array_type_id: None,
+                    array: None,
+                    nolength,
+                    gckind,
+                    pure: true,
+                },
+            ));
+        }
+        let Some(res) = accumulate_from_le_bytes(
+            &mut self.graph,
+            bb_id,
+            &byte_vars,
+            signed,
+            crate::layout::target_signed_size(),
+        ) else {
+            return Ok(false);
+        };
+        self.local_var[dest_local] = Some(LocalValue::One(res));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
     /// Resolve a Result combinator on a receiver local recorded
     /// always-`Ok` (`const_discriminant_locals`, tag 0) to the receiver
     /// variable itself.  A tagged-pair Result dest no longer records
@@ -2630,5 +2740,193 @@ impl<'a> Lowering<'a> {
         let is_str_reinterpret =
             matches!(segments, [.., leaf] if leaf == "wtf8_key_as_str_unchecked");
         (is_wrap || is_str_reinterpret).then(|| arg.clone())
+    }
+}
+
+/// Little-endian byte fold. Signed values narrower than `lltype.Signed`
+/// apply `unpack_int` (`make_int_unpacker.unpack_int`): the high byte
+/// `x >= 128` subtracts 256 before the shift. Pointer width is not this
+/// width: wasm32 Signed is 8 while the pointer is 4, so i32 / isize still
+/// sign-extend. i64 / Signed-width signed and every unsigned width keep
+/// the unsigned fold plus `intmask` for signed dests.
+fn accumulate_from_le_bytes(
+    graph: &mut FunctionGraph,
+    bb_id: BlockId,
+    byte_vars: &[Variable],
+    signed: bool,
+    signed_lltype_width: usize,
+) -> Option<Variable> {
+    let width = byte_vars.len() as u32;
+    if width == 0 {
+        return None;
+    }
+    let narrow_signed = signed && (width as usize) < signed_lltype_width;
+    let acc_ty = if narrow_signed {
+        ValueType::Int
+    } else {
+        ValueType::Unsigned
+    };
+    let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
+        let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(result.clone()),
+            kind,
+        });
+        result
+    };
+    let mut acc: Option<Variable> = None;
+    for (i, byte) in byte_vars.iter().enumerate() {
+        let mut term_src = byte.clone();
+        if narrow_signed && i + 1 == width as usize {
+            // `unpack_int`: signed high byte `x >= 128` → `x -= 256`.
+            let seven = push_op(graph, OpKind::ConstUInt(7));
+            let sign = push_op(
+                graph,
+                OpKind::BinOp {
+                    op: "rshift".to_string(),
+                    lhs: term_src.clone(),
+                    rhs: seven,
+                    result_ty: ValueType::Unsigned,
+                },
+            );
+            let eight = push_op(graph, OpKind::ConstUInt(8));
+            let adj = push_op(
+                graph,
+                OpKind::BinOp {
+                    op: "lshift".to_string(),
+                    lhs: sign,
+                    rhs: eight,
+                    result_ty: ValueType::Unsigned,
+                },
+            );
+            term_src = push_op(
+                graph,
+                OpKind::BinOp {
+                    op: "sub".to_string(),
+                    lhs: term_src,
+                    rhs: adj,
+                    result_ty: acc_ty.clone(),
+                },
+            );
+        }
+        let term = if i == 0 {
+            term_src
+        } else {
+            let shift = push_op(graph, OpKind::ConstUInt(u64::from(8 * i as u32)));
+            push_op(
+                graph,
+                OpKind::BinOp {
+                    op: "lshift".to_string(),
+                    lhs: term_src,
+                    rhs: shift,
+                    result_ty: acc_ty.clone(),
+                },
+            )
+        };
+        acc = Some(match acc {
+            None => term,
+            Some(prev) => push_op(
+                graph,
+                OpKind::BinOp {
+                    op: "or".to_string(),
+                    lhs: prev,
+                    rhs: term,
+                    result_ty: acc_ty.clone(),
+                },
+            ),
+        });
+    }
+    let acc = acc?;
+    if signed {
+        let (kind, recast) = signedness_retype_op(graph, acc, true);
+        graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(recast.clone()),
+            kind,
+        });
+        Some(recast)
+    } else {
+        Some(acc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CallTarget, FunctionGraph, OpKind};
+
+    fn eval_startblock(graph: &FunctionGraph, result: &Variable) -> i64 {
+        let mut vals: std::collections::HashMap<Variable, i64> = std::collections::HashMap::new();
+        let block = graph.block(graph.startblock);
+        for op in &block.operations {
+            let dest = op.result.clone().expect("unpack op defines a result");
+            let value = match &op.kind {
+                OpKind::ConstUInt(n) => *n as i64,
+                OpKind::ConstInt(n) => *n,
+                OpKind::BinOp { op, lhs, rhs, .. } => {
+                    let l = *vals.get(lhs).expect("lhs");
+                    let r = *vals.get(rhs).expect("rhs");
+                    match op.as_str() {
+                        "rshift" => ((l as u64) >> (r as u32)) as i64,
+                        "lshift" => l.wrapping_shl(r as u32),
+                        "sub" => l.wrapping_sub(r),
+                        "or" => (l as u64 | r as u64) as i64,
+                        other => panic!("unexpected binop {other}"),
+                    }
+                }
+                OpKind::Call { target, args, .. } => {
+                    let name = match target {
+                        CallTarget::FunctionPath { segments, .. } => segments.last(),
+                        _ => None,
+                    };
+                    assert_eq!(name.map(String::as_str), Some("intmask"));
+                    *vals
+                        .get(&args[0].clone().into_variable())
+                        .expect("intmask arg")
+                }
+                other => panic!("unexpected unpack op {other:?}"),
+            };
+            vals.insert(dest, value);
+        }
+        *vals.get(result).expect("unpack result")
+    }
+
+    fn unpack_le_with(bytes: &[u8], signed: bool, signed_lltype_width: usize) -> i64 {
+        let mut graph = FunctionGraph::new("from_le_bytes");
+        let bb = graph.startblock;
+        let byte_vars: Vec<Variable> = bytes
+            .iter()
+            .map(|b| {
+                graph
+                    .push_op_var(bb, OpKind::ConstUInt(u64::from(*b)), true)
+                    .expect("byte")
+            })
+            .collect();
+        let result =
+            accumulate_from_le_bytes(&mut graph, bb, &byte_vars, signed, signed_lltype_width)
+                .expect("non-empty unpack");
+        eval_startblock(&graph, &result)
+    }
+
+    fn unpack_le(bytes: &[u8], signed: bool) -> i64 {
+        unpack_le_with(bytes, signed, crate::layout::target_signed_size())
+    }
+
+    #[test]
+    fn from_le_bytes_sign_extends_i8_i16_i32() {
+        assert_eq!(unpack_le(&[0xff], true), -1);
+        assert_eq!(unpack_le(&[0xff, 0xff], true), -1);
+        assert_eq!(unpack_le(&[0x00, 0x80], true), -32768);
+        assert_eq!(unpack_le(&[0xff, 0xff, 0xff, 0xff], true), -1);
+        assert_eq!(unpack_le(&[0x00, 0x00, 0x00, 0x80], true), i32::MIN as i64);
+    }
+
+    #[test]
+    fn from_le_bytes_sign_extends_i32_on_wasm32_and_native_signed() {
+        let wasm32_signed = crate::layout::signed_size_for("wasm32", 4);
+        assert_eq!(wasm32_signed, 8);
+        assert_eq!(unpack_le_with(&[0xff; 4], true, wasm32_signed), -1);
+        let native_signed = crate::layout::signed_size_for("x86_64", 8);
+        assert_eq!(native_signed, 8);
+        assert_eq!(unpack_le_with(&[0xff; 4], true, native_signed), -1);
     }
 }

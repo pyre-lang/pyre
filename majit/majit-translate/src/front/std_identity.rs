@@ -133,6 +133,7 @@ fn is_identity_wrapper_target(
     // `CallTarget::Method`.
     if is_std_cell_ref_deref_target(target, receiver_path)
         || is_std_cell_refcell_borrow_target(target, receiver_path)
+        || is_std_os_path_deref_target(target)
     {
         return true;
     }
@@ -186,6 +187,7 @@ fn is_identity_wrapper_target(
                 {
                     true
                 }
+                Some("new") if dest == Some("Rc") || path_has(segments, "Rc") => false,
                 Some("new") if path_has(segments, "atomic") => true,
                 Some("deref" | "deref_mut")
                     if matches!(recv, Some("Ref") | Some("RefMut") | Some("MutexGuard"))
@@ -249,6 +251,73 @@ fn impl_identity_is_std_cell_ref_deref(segment: &str) -> bool {
     ADTS.iter().any(|needle| identity.contains(needle))
 }
 
+/// Trait-impl identity of `Deref` / `DerefMut` for a std path/ffi string
+/// (`PathBuf` / `Path` / `OsString` / `OsStr`). `PathBuf` is matched
+/// before `Path` so the longer ADT wins.
+fn impl_identity_is_std_os_path_deref(segment: &str) -> bool {
+    let Some(identity) = segment
+        .strip_prefix("<impl ")
+        .and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    if !(identity.starts_with("core::ops::deref::Deref")
+        || identity.starts_with("std::ops::deref::Deref"))
+    {
+        return false;
+    }
+    const ADTS: &[&str] = &[
+        "std::path::PathBuf",
+        "path::PathBuf",
+        "std::ffi::os_str::OsString",
+        "std::ffi::OsString",
+        "os_str::OsString",
+        "std::path::Path",
+        "path::Path",
+        "std::ffi::os_str::OsStr",
+        "std::ffi::OsStr",
+        "os_str::OsStr",
+    ];
+    ADTS.iter().any(|needle| identity.contains(needle))
+}
+
+/// `Deref::deref` on `std::path::PathBuf` / `Path` / `OsString` / `OsStr`.
+///
+/// Callee identity is the std `Deref` / `DerefMut` impl segment
+/// (`FlowContext.call_function` calls the actual `w_function`). A
+/// `deref` leaf on a path/str receiver is not enough.
+fn is_std_os_path_deref_target(target: &CallTarget) -> bool {
+    let deref_leaf = match target {
+        CallTarget::FunctionPath { segments, .. } => {
+            matches!(function_leaf(segments), Some("deref" | "deref_mut"))
+        }
+        CallTarget::Method { name, .. } => matches!(name.as_str(), "deref" | "deref_mut"),
+        _ => false,
+    };
+    if !deref_leaf {
+        return false;
+    }
+    match target {
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => {
+            let segs = resolved_path
+                .as_ref()
+                .map(|path| path.segments.as_slice())
+                .unwrap_or(segments);
+            segs.iter().any(|s| impl_identity_is_std_os_path_deref(s))
+        }
+        CallTarget::Method { resolved_path, .. } => resolved_path.as_ref().is_some_and(|path| {
+            path.segments
+                .iter()
+                .any(|s| impl_identity_is_std_os_path_deref(s))
+        }),
+        _ => false,
+    }
+}
+
 /// `Deref::deref` / `DerefMut::deref_mut` on `core::cell::Ref` / `RefMut`.
 ///
 /// Keyed on the ADT path and on the trait-impl identity Charon records
@@ -302,6 +371,28 @@ fn impl_identity_is_std_cell_refcell(segment: &str) -> bool {
         "std::cell::RefCell>",
     ];
     ADTS.iter().any(|needle| identity.contains(needle))
+}
+
+/// Std `Cell::new`. The constructor's dest is the payload word
+/// (`tyref_std_cell_payload_value_type`); `RefCell::new` is a different
+/// ADT and stays a call when opaque.
+fn is_std_cell_new_target(target: &CallTarget, dest_path: Option<&str>) -> bool {
+    if !function_leaf_is(target, "new") {
+        return false;
+    }
+    if path_leaf(dest_path) == Some("RefCell") {
+        return false;
+    }
+    match target {
+        CallTarget::FunctionPath { segments, .. } => {
+            if !is_std_fn_path(segments) {
+                return false;
+            }
+            path_leaf(dest_path) == Some("Cell")
+                || (path_has(segments, "Cell") && !path_has(segments, "RefCell"))
+        }
+        _ => false,
+    }
 }
 
 /// `RefCell::borrow` / `borrow_mut`. `try_borrow` / `try_borrow_mut`
@@ -386,10 +477,11 @@ pub(crate) fn is_scalar_copy_width(
 /// wrapper's is that same identity. Any other visible payload is a field
 /// read (`getfield`) of `value` / `data`, or of the sole field when the
 /// banks differ. An opaque layout declines — aliasing the wrapper register
-/// would read the guard, not the payload — except when `banks_agree` and
-/// the call is a std `Ref`/`RefMut` deref or `RefCell` borrow: those ADTs
-/// type as T (`tyref_std_cell_payload_value_type`), so the wrapper word
-/// is the inner value and the borrow flag has no lltype counterpart.
+/// would read the guard, not the payload (`InstanceRepr.getfield`) — except
+/// when `banks_agree` and the wrapper *is* the payload: std `Ref`/`RefMut`
+/// deref, `RefCell` borrow, std path/ffi-string `Deref`, or `Cell::new`.
+/// Those ADTs type as T (`tyref_std_cell_payload_value_type` / `s_Str0`).
+/// `MutexGuard` deref keeps the call.
 ///
 /// `banks_agree` is the caller's verdict that the wrapper and the
 /// destination occupy the same register bank (`flatten.py getkind`).
@@ -464,13 +556,17 @@ pub(crate) fn lower_std_primitive_op(
             }
             return op_kind;
         }
-        // Opaque `Ref` / `RefMut` / `RefCell` have no field list
-        // (`TypeDeclKind::Opaque`). They type as T, so `banks_agree`
-        // is the identity verdict; do not bypass it.
-        if banks_agree
-            && (is_std_cell_ref_deref_target(target, receiver_path)
-                || is_std_cell_refcell_borrow_target(target, receiver_path))
-        {
+        // Opaque wrappers have no field list (`TypeDeclKind::Opaque`).
+        // Identity only when the wrapper word *is* the payload: `Ref` /
+        // `RefMut` deref, `RefCell` borrow (`tyref_std_cell_payload_value_type`),
+        // std path/ffi-string Deref (`rpath.py` `_posix_rnormpath` `s_Str0`),
+        // or `Cell::new`. `MutexGuard` deref is a field access
+        // (`InstanceRepr.getfield`).
+        let payload_is_wrapper = is_std_cell_ref_deref_target(target, receiver_path)
+            || is_std_cell_refcell_borrow_target(target, receiver_path)
+            || is_std_os_path_deref_target(target)
+            || is_std_cell_new_target(target, dest_path);
+        if banks_agree && payload_is_wrapper {
             return same_as(operand, result_ty.clone());
         }
         return op_kind;
@@ -1020,6 +1116,153 @@ mod tests {
     }
 
     #[test]
+    fn opaque_rc_new_is_not_identity() {
+        let v = dummy_var();
+        for segs in [
+            &["rc", "Rc", "new"][..],
+            &["alloc", "rc", "Rc", "new"][..],
+            &["alloc", "rc", "<Impl>", "new"][..],
+        ] {
+            let lowered = lower_std_primitive_op(
+                call(path(segs), vec![v.clone()], ValueType::Ref(None)),
+                None,
+                Some("alloc::rc::Rc"),
+                None,
+                None,
+                false,
+                true,
+                None,
+                false,
+            );
+            assert!(
+                matches!(&lowered, OpKind::Call { .. }),
+                "Rc::new is allocation (`rclass.py` ClassRepr), got {lowered:?} for {segs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_cell_new_is_identity_when_banks_agree() {
+        let v = dummy_var();
+        for segs in [
+            &["core", "cell", "Cell", "new"][..],
+            &["cell", "Cell", "new"][..],
+            &["core", "cell", "<Impl>", "new"][..],
+        ] {
+            let lowered = lower_std_primitive_op(
+                call(path(segs), vec![v.clone()], ValueType::Int),
+                None,
+                Some("core::cell::Cell"),
+                None,
+                None,
+                false,
+                true,
+                None,
+                false,
+            );
+            assert!(
+                matches!(&lowered, OpKind::UnaryOp { op, .. } if op == "same_as"),
+                "Opaque Cell::new is the payload word, got {lowered:?} for {segs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_pathbuf_deref_is_identity_when_banks_agree() {
+        let v = dummy_var();
+        let harvest = path(&[
+            "path",
+            "PathBuf",
+            "<impl core::ops::deref::Deref<std::path::PathBuf>>",
+            "deref",
+        ]);
+        let lowered = lower_std_primitive_op(
+            call(harvest, vec![v.clone()], ValueType::Str),
+            Some("std::path::PathBuf"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            false,
+        );
+        assert!(
+            matches!(&lowered, OpKind::UnaryOp { op, .. } if op == "same_as"),
+            "Opaque PathBuf Deref is s_Str0, got {lowered:?}"
+        );
+        let by_identity = lower_std_primitive_op(
+            call(
+                path(&[
+                    "path",
+                    "PathBuf",
+                    "<impl core::ops::deref::Deref<std::path::PathBuf>>",
+                    "deref",
+                ]),
+                vec![v.clone()],
+                ValueType::Str,
+            ),
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            false,
+        );
+        assert!(
+            matches!(&by_identity, OpKind::UnaryOp { op, .. } if op == "same_as"),
+            "Deref<std::path::PathBuf> identity aliases without receiver_path, got {by_identity:?}"
+        );
+        let leaf_only = lower_std_primitive_op(
+            call(
+                path(&["path", "PathBuf", "deref"]),
+                vec![v.clone()],
+                ValueType::Str,
+            ),
+            Some("std::path::PathBuf"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            false,
+        );
+        assert!(
+            matches!(&leaf_only, OpKind::Call { .. }),
+            "a deref leaf on a PathBuf receiver without the std Deref impl identity stays Call, got {leaf_only:?}"
+        );
+        let method_with_impl = lower_std_primitive_op(
+            call(
+                CallTarget::method("deref", Some("std::path::PathBuf".into())).with_resolved_path(
+                    crate::parse::CallPath::from_segments([
+                        "path",
+                        "PathBuf",
+                        "<impl core::ops::deref::Deref<std::path::PathBuf>>",
+                        "deref",
+                    ]),
+                ),
+                vec![v.clone()],
+                ValueType::Str,
+            ),
+            Some("std::path::PathBuf"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            false,
+        );
+        assert!(
+            matches!(&method_with_impl, OpKind::UnaryOp { op, .. } if op == "same_as"),
+            "Method deref with std Deref impl identity is same_as, got {method_with_impl:?}"
+        );
+    }
+
+    #[test]
     fn manually_drop_new_is_identity_after_std_prefix_peel() {
         let v = dummy_var();
         // Dest layout is the inner `T` after `bookkeeper` peels
@@ -1347,6 +1590,26 @@ mod tests {
             }
             other => panic!("expected a field read of MutexGuard.data, got {other:?}"),
         }
+
+        let opaque = lower_std_primitive_op(
+            call(
+                CallTarget::method("deref", Some("MutexGuard".into())),
+                vec![v.clone()],
+                ValueType::Ref(Some("Vec".into())),
+            ),
+            Some("sync::poison::mutex::MutexGuard"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            false,
+        );
+        assert!(
+            matches!(opaque, OpKind::Call { .. }),
+            "opaque MutexGuard deref keeps the call (`InstanceRepr.getfield`), got {opaque:?}"
+        );
     }
 
     #[test]

@@ -31,11 +31,12 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     Array, FuncType, LowLevelType, Ptr, PtrTarget, Struct, functionptr, signed_long_long,
 };
 use crate::translator::rtyper::lltypesystem::rbuilder::close_ovfcheck_block;
+use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
 use crate::translator::rtyper::lltypesystem::rstr::{
     jit_isconstant_intrinsic_funcptr, jit_isvirtual_intrinsic_funcptr, sub_helper_funcptr_constant,
 };
 use crate::translator::rtyper::rmodel::{
-    RTypeResult, Repr, ReprState, gc_flavor_const, inputconst_from_lltype,
+    PtrRepr, RTypeResult, Repr, ReprState, gc_flavor_const, inputconst_from_lltype,
 };
 use crate::translator::rtyper::rrustvec::{
     RUST_VEC_HINT, rust_vec_item_key_segment, rust_vec_item_kind_of_item, rust_vec_item_lltype,
@@ -565,6 +566,98 @@ pub fn rtype_newlist_hint(hop: &HighLevelOp) -> RTypeResult {
         )?
     };
     hop.gendirectcall(&helper, vec![v_hint])
+}
+
+/// `rlist.py` `ll_extend_with_str_slice_startonly` specialized to a
+/// CCHARP window: `gendirectcall` a minted helper over
+/// `(LIST, CCHARP, Signed)`.
+pub fn rtype_extend_with_charp(hop: &HighLevelOp) -> RTypeResult {
+    if hop.nb_args() != 3 {
+        return Err(TyperError::message(format!(
+            "rtype_extend_with_charp: expected (list, cp, count), got {}",
+            hop.nb_args()
+        )));
+    }
+    let r_list_arc = hop
+        .args_r
+        .borrow()
+        .first()
+        .cloned()
+        .flatten()
+        .ok_or_else(|| TyperError::message("rtype_extend_with_charp: args_r[0] missing"))?;
+    let any_r: &dyn std::any::Any = r_list_arc.as_ref();
+    let r_list = any_r.downcast_ref::<ListRepr>().ok_or_else(|| {
+        TyperError::message("rtype_extend_with_charp: args_r[0] is not a resized ListRepr")
+    })?;
+    let LowLevelType::Ptr(ccharp) = (*CCHARP).clone() else {
+        return Err(TyperError::message(
+            "rtype_extend_with_charp: CCHARP is not a Ptr",
+        ));
+    };
+    let r_cp = PtrRepr::new(*ccharp);
+    let vargs = hop.inputargs(vec![
+        ConvertedTo::Repr(r_list),
+        ConvertedTo::Repr(&r_cp),
+        ConvertedTo::LowLevelType(&LowLevelType::Signed),
+    ])?;
+    hop.exception_is_here()?;
+    let ptr_lltype = r_list.lltype.clone();
+    let item_lltype = r_list.item_repr.lowleveltype().clone();
+    let arraycopy = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
+    let resize_ge = {
+        let ptr = ptr_lltype.clone();
+        let item = item_lltype.clone();
+        hop.rtyper.lowlevel_helper_function_with_builder(
+            "_ll_list_resize_ge".to_string(),
+            vec![ptr_lltype.clone(), LowLevelType::Signed],
+            LowLevelType::Void,
+            move |rtyper, _args, _result| {
+                build_ll_list_resize_ge_helper_graph(
+                    rtyper,
+                    "_ll_list_resize_ge",
+                    ptr.clone(),
+                    item.clone(),
+                    &arraycopy,
+                )
+            },
+        )?
+    };
+    let setitem_fast = {
+        let ptr = ptr_lltype.clone();
+        let item = item_lltype.clone();
+        hop.rtyper.lowlevel_helper_function_with_builder(
+            "ll_setitem_fast".to_string(),
+            vec![
+                ptr_lltype.clone(),
+                LowLevelType::Signed,
+                item_lltype.clone(),
+            ],
+            LowLevelType::Void,
+            move |_rtyper, _args, _result| {
+                build_ll_setitem_fast_helper_graph("ll_setitem_fast", ptr.clone(), item.clone())
+            },
+        )?
+    };
+    let helper = {
+        let ptr = ptr_lltype.clone();
+        let item = item_lltype.clone();
+        hop.rtyper.lowlevel_helper_function_with_builder(
+            "ll_extend_with_charp".to_string(),
+            vec![ptr_lltype, (*CCHARP).clone(), LowLevelType::Signed],
+            LowLevelType::Void,
+            move |rtyper, _args, _result| {
+                build_ll_extend_with_charp_helper_graph(
+                    rtyper,
+                    "ll_extend_with_charp",
+                    ptr.clone(),
+                    item.clone(),
+                    &resize_ge,
+                    &setitem_fast,
+                )
+            },
+        )?
+    };
+    hop.gendirectcall(&helper, vargs)
 }
 
 /// Repr-generic body of [`rtype_newlist`], shared by the resized `ListRepr`
@@ -2067,12 +2160,12 @@ pub(crate) fn build_ll_fixed_setitem_fast_helper_graph(
 ///     return l.ll_items()[index]
 /// ```
 ///
-/// The `ll_assert` is a debug-only bound check (no production op). Unlike
+/// `ll_assert` lowers as `debug_assert` (`rtyper/debug.py`). Unlike
 /// [`build_ll_fixed_getitem_fast_helper_graph`] (whose receiver IS the
 /// `Ptr(GcArray)`), the resized receiver is the
-/// `Ptr(GcStruct("list", length, items))` header, so the body reads the
-/// `items` array out of the struct first: `getfield(l, "items")` →
-/// `getarrayitem(items, index) -> ITEM`.
+/// `Ptr(GcStruct("list", length, items))` header:
+/// `getfield(l, "length")` → `int_lt` → `debug_assert` →
+/// `getfield(l, "items")` → `getarrayitem(items, index) -> ITEM`.
 pub(crate) fn build_ll_getitem_fast_helper_graph(
     name: &str,
     ptr_lltype: LowLevelType,
@@ -2090,6 +2183,23 @@ pub(crate) fn build_ll_getitem_fast_helper_graph(
         startblock.clone(),
         Hlvalue::Variable(return_var),
     );
+
+    let v_len = variable_with_lltype("length", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(l_arg.clone()), void_field_const("length")],
+        Hlvalue::Variable(v_len.clone()),
+    ));
+    let in_bounds = variable_with_lltype("in_bounds", LowLevelType::Bool);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_lt",
+        vec![
+            Hlvalue::Variable(index_arg.clone()),
+            Hlvalue::Variable(v_len),
+        ],
+        Hlvalue::Variable(in_bounds.clone()),
+    ));
+    emit_debug_assert(&startblock, in_bounds, "getitem out of bounds");
 
     let items_ptr_lltype = LowLevelType::Ptr(Box::new(Ptr {
         TO: PtrTarget::Array(Array::gc(item_lltype.clone())),
@@ -2132,13 +2242,14 @@ pub(crate) fn build_ll_getitem_fast_helper_graph(
 ///
 /// ```python
 /// def ll_setitem_fast(l, index, item):
-///     ll_assert(index < l.ll_length(), "setitem out of bounds")
-///     l.ll_items()[index] = item
+///     ll_assert(index < l.length, "setitem out of bounds")
+///     l.items[index] = item
 /// ```
 ///
-/// The `ll_assert` is a debug-only bound check (no production op). The
-/// resized receiver reads the `items` array out of the
-/// `Ptr(GcStruct("list", length, items))` header first:
+/// `ll_assert` lowers as `debug_assert` (`rtyper/debug.py`). The resized
+/// receiver then reads the `items` array out of the
+/// `Ptr(GcStruct("list", length, items))` header:
+/// `getfield(l, "length")` → `int_lt` → `debug_assert` →
 /// `getfield(l, "items")` → `setarrayitem(items, index, item)`. The
 /// function falls off the end (`return None`), so the returnblock receives
 /// the `Void` `None` constant.
@@ -2161,6 +2272,23 @@ pub(crate) fn build_ll_setitem_fast_helper_graph(
         startblock.clone(),
         Hlvalue::Variable(return_var),
     );
+
+    let v_len = variable_with_lltype("length", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(l_arg.clone()), void_field_const("length")],
+        Hlvalue::Variable(v_len.clone()),
+    ));
+    let in_bounds = variable_with_lltype("in_bounds", LowLevelType::Bool);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_lt",
+        vec![
+            Hlvalue::Variable(index_arg.clone()),
+            Hlvalue::Variable(v_len),
+        ],
+        Hlvalue::Variable(in_bounds.clone()),
+    ));
+    emit_debug_assert(&startblock, in_bounds, "setitem out of bounds");
 
     let items_ptr_lltype = LowLevelType::Ptr(Box::new(Ptr {
         TO: PtrTarget::Array(Array::gc(item_lltype)),
@@ -5957,6 +6085,287 @@ fn build_ll_extend_helper_graph(
         vec!["l1".to_string(), "l2".to_string()],
         func,
     ))
+}
+
+/// `rlist.py` `ll_extend_with_str_slice_startonly` specialized to a
+/// CCHARP window (`count` is already `len2 - start`, `cp` is already
+/// offset). `len1 = lst.length`; `ovfcheck(len1 + count)` → MemoryError;
+/// `_ll_list_resize_ge(lst, newlength)`; then `raw_load(cp[i])` +
+/// `ll_setitem_fast(lst, j, c)` (`join_chars.rs` CCHARP byte load at
+/// the low level).
+fn build_ll_extend_with_charp_helper_graph(
+    rtyper: &RPythonTyper,
+    name: &str,
+    ptr_lltype: LowLevelType,
+    item_lltype: LowLevelType,
+    resize_ge: &LowLevelFunction,
+    setitem_fast: &LowLevelFunction,
+) -> Result<PyGraph, TyperError> {
+    let resize_const = sub_helper_funcptr_constant(rtyper, resize_ge)?;
+    let setitem_const = sub_helper_funcptr_constant(rtyper, setitem_fast)?;
+    let ccharp = (*CCHARP).clone();
+
+    let l_arg = variable_with_lltype("lst", ptr_lltype.clone());
+    let cp_arg = variable_with_lltype("cp", ccharp.clone());
+    let count_arg = variable_with_lltype("count", LowLevelType::Signed);
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(l_arg.clone()),
+        Hlvalue::Variable(cp_arg.clone()),
+        Hlvalue::Variable(count_arg.clone()),
+    ]);
+    let return_var = variable_with_lltype("result", LowLevelType::Void);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(return_var),
+    );
+
+    let len1 = variable_with_lltype("len1", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(l_arg.clone()), void_field_const("length")],
+        Hlvalue::Variable(len1.clone()),
+    ));
+    let newlength = variable_with_lltype("newlength", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_add_ovf",
+        vec![
+            Hlvalue::Variable(len1.clone()),
+            Hlvalue::Variable(count_arg.clone()),
+        ],
+        Hlvalue::Variable(newlength.clone()),
+    ));
+
+    let l_c = variable_with_lltype("lst", ptr_lltype.clone());
+    let cp_c = variable_with_lltype("cp", ccharp.clone());
+    let count_c = variable_with_lltype("count", LowLevelType::Signed);
+    let len1_c = variable_with_lltype("len1", LowLevelType::Signed);
+    let newlength_c = variable_with_lltype("newlength", LowLevelType::Signed);
+    let block_continue = Block::shared(vec![
+        Hlvalue::Variable(l_c.clone()),
+        Hlvalue::Variable(cp_c.clone()),
+        Hlvalue::Variable(count_c.clone()),
+        Hlvalue::Variable(len1_c.clone()),
+        Hlvalue::Variable(newlength_c.clone()),
+    ]);
+
+    let block_raise_memory_error = Block::shared(vec![]);
+    block_raise_memory_error.closeblock(vec![
+        Link::new(
+            exception_args("MemoryError")?,
+            Some(graph.exceptblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+    close_ovfcheck_block(
+        &startblock,
+        &exception_args("OverflowError")?,
+        &block_continue,
+        vec![
+            Hlvalue::Variable(l_arg),
+            Hlvalue::Variable(cp_arg),
+            Hlvalue::Variable(count_arg),
+            Hlvalue::Variable(len1),
+            Hlvalue::Variable(newlength),
+        ],
+        &block_raise_memory_error,
+        vec![],
+    );
+
+    let resize_void = variable_with_lltype("v", LowLevelType::Void);
+    block_continue
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "direct_call",
+            vec![
+                Hlvalue::Constant(resize_const),
+                Hlvalue::Variable(l_c.clone()),
+                Hlvalue::Variable(newlength_c),
+            ],
+            Hlvalue::Variable(resize_void),
+        ));
+
+    let l_cond = variable_with_lltype("lst", ptr_lltype.clone());
+    let cp_cond = variable_with_lltype("cp", ccharp.clone());
+    let count_cond = variable_with_lltype("count", LowLevelType::Signed);
+    let i_cond = variable_with_lltype("i", LowLevelType::Signed);
+    let j_cond = variable_with_lltype("j", LowLevelType::Signed);
+    let block_loop_cond = Block::shared(vec![
+        Hlvalue::Variable(l_cond.clone()),
+        Hlvalue::Variable(cp_cond.clone()),
+        Hlvalue::Variable(count_cond.clone()),
+        Hlvalue::Variable(i_cond.clone()),
+        Hlvalue::Variable(j_cond.clone()),
+    ]);
+
+    let l_body = variable_with_lltype("lst", ptr_lltype);
+    let cp_body = variable_with_lltype("cp", ccharp);
+    let count_body = variable_with_lltype("count", LowLevelType::Signed);
+    let i_body = variable_with_lltype("i", LowLevelType::Signed);
+    let j_body = variable_with_lltype("j", LowLevelType::Signed);
+    let block_loop_body = Block::shared(vec![
+        Hlvalue::Variable(l_body.clone()),
+        Hlvalue::Variable(cp_body.clone()),
+        Hlvalue::Variable(count_body.clone()),
+        Hlvalue::Variable(i_body.clone()),
+        Hlvalue::Variable(j_body.clone()),
+    ]);
+
+    block_continue.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_c),
+                Hlvalue::Variable(cp_c),
+                Hlvalue::Variable(count_c),
+                signed_const(0),
+                Hlvalue::Variable(len1_c),
+            ],
+            Some(block_loop_cond.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let cond = variable_with_lltype("cond", LowLevelType::Bool);
+    block_loop_cond
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "int_lt",
+            vec![
+                Hlvalue::Variable(i_cond.clone()),
+                Hlvalue::Variable(count_cond.clone()),
+            ],
+            Hlvalue::Variable(cond.clone()),
+        ));
+    block_loop_cond.borrow_mut().exitswitch = Some(Hlvalue::Variable(cond));
+    block_loop_cond.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_cond.clone()),
+                Hlvalue::Variable(cp_cond.clone()),
+                Hlvalue::Variable(count_cond.clone()),
+                Hlvalue::Variable(i_cond.clone()),
+                Hlvalue::Variable(j_cond.clone()),
+            ],
+            Some(block_loop_body.clone()),
+            Some(bool_const(true)),
+        )
+        .into_ref(),
+        Link::new(
+            vec![none_void_const()],
+            Some(graph.returnblock.clone()),
+            Some(bool_const(false)),
+        )
+        .into_ref(),
+    ]);
+
+    // `ll_extend_with_str_slice_startonly` `getstritem`: one CCHARP
+    // byte (`Char`). `rewrite_op_raw_load` takes the load width from
+    // the result concretetype, so a dest-item-typed load would read a
+    // word per byte.
+    let loaded = variable_with_lltype("c_char", LowLevelType::Char);
+    block_loop_body
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "raw_load",
+            vec![
+                Hlvalue::Variable(cp_body.clone()),
+                Hlvalue::Variable(i_body.clone()),
+            ],
+            Hlvalue::Variable(loaded.clone()),
+        ));
+    let c = convert_ccharp_byte_to_item(&block_loop_body, loaded, &item_lltype);
+    block_loop_body
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "direct_call",
+            vec![
+                Hlvalue::Constant(setitem_const),
+                Hlvalue::Variable(l_body.clone()),
+                Hlvalue::Variable(j_body.clone()),
+                Hlvalue::Variable(c),
+            ],
+            Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
+        ));
+    let i_next = variable_with_lltype("i_next", LowLevelType::Signed);
+    block_loop_body
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "int_add",
+            vec![Hlvalue::Variable(i_body), signed_const(1)],
+            Hlvalue::Variable(i_next.clone()),
+        ));
+    let j_next = variable_with_lltype("j_next", LowLevelType::Signed);
+    block_loop_body
+        .borrow_mut()
+        .operations
+        .push(SpaceOperation::new(
+            "int_add",
+            vec![Hlvalue::Variable(j_body), signed_const(1)],
+            Hlvalue::Variable(j_next.clone()),
+        ));
+    block_loop_body.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_body),
+                Hlvalue::Variable(cp_body),
+                Hlvalue::Variable(count_body),
+                Hlvalue::Variable(i_next),
+                Hlvalue::Variable(j_next),
+            ],
+            Some(block_loop_cond),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(
+        graph,
+        vec!["lst".to_string(), "cp".to_string(), "count".to_string()],
+        func,
+    ))
+}
+
+/// One CCHARP byte (`Char`) to the destination list item.
+/// `ll_extend_with_str_slice_startonly` `getstritem`; `jtransform.py`
+/// `rewrite_op_raw_load` uses the result concretetype as the load width.
+fn convert_ccharp_byte_to_item(
+    block: &BlockRef,
+    loaded: Variable,
+    item_lltype: &LowLevelType,
+) -> Variable {
+    if *item_lltype == LowLevelType::Char {
+        return loaded;
+    }
+    let as_int = variable_with_lltype("c_int", LowLevelType::Signed);
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        "cast_char_to_int",
+        vec![Hlvalue::Variable(loaded)],
+        Hlvalue::Variable(as_int.clone()),
+    ));
+    let opname = match item_lltype {
+        LowLevelType::Signed => return as_int,
+        LowLevelType::UniChar => "cast_int_to_unichar",
+        _ => "cast_int_to_uint",
+    };
+    let dest = variable_with_lltype("c", item_lltype.clone());
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        opname,
+        vec![Hlvalue::Variable(as_int)],
+        Hlvalue::Variable(dest.clone()),
+    ));
+    dest
 }
 
 /// Synthesise `RESLIST.ll_newlist(length)`
@@ -12832,6 +13241,211 @@ mod tests {
         assert!(ops._called_exception_is_here_or_cannot_occur);
     }
 
+    fn some_ccharp() -> SomeValue {
+        use crate::translator::rtyper::lltypesystem::lltype::SomePtr;
+        let LowLevelType::Ptr(ccharp) = (*CCHARP).clone() else {
+            panic!("CCHARP is a pointer");
+        };
+        SomeValue::Ptr(SomePtr::new(*ccharp))
+    }
+
+    #[test]
+    fn consider_extend_with_charp_some_list_ccharp_integer_is_no_result() {
+        use crate::flowspace::operation::{HLOperation, OpKind};
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let mut v_list = Variable::named("l");
+        let mut v_cp = Variable::named("cp");
+        let mut v_count = Variable::named("n");
+        // `ListItem.dont_change_any_more` is True when bookkeeper is None
+        // (`listdef.py` ListItem.__init__), so resize needs the annotator's
+        // bookkeeper (`binaryop.rs` consider_list_integer_getitem).
+        let listdef = ListDef::new(
+            Some(Rc::clone(&ann.bookkeeper)),
+            SomeValue::Impossible,
+            false,
+            false,
+        );
+        assert!(!listdef.listitem_rc().borrow().resized);
+        ann.setbinding(&mut v_list, SomeValue::List(SomeList::new(listdef.clone())));
+        ann.setbinding(&mut v_cp, some_ccharp());
+        ann.setbinding(&mut v_count, SomeValue::Integer(SomeInteger::default()));
+        let hl = HLOperation::new(
+            OpKind::ExtendWithCharp,
+            vec![
+                Hlvalue::Variable(v_list),
+                Hlvalue::Variable(v_cp),
+                Hlvalue::Variable(v_count),
+            ],
+        );
+        let r = hl.consider(&ann).expect("consider");
+        assert!(
+            r.is_none(),
+            "no-result consider (`annrpython.py consider_op` None → s_ImpossibleValue), got {r:?}"
+        );
+        assert!(
+            listdef.listitem_rc().borrow().resized,
+            "extend_with_charp marks the list resized"
+        );
+        match &listdef.listitem_rc().borrow().s_value {
+            SomeValue::Integer(si) => assert!(
+                si.unsigned,
+                "extend_with_charp generalizes the item with s_uint"
+            ),
+            other => panic!("extend_with_charp item should be s_uint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consider_extend_with_charp_some_none_count_is_error() {
+        use crate::flowspace::operation::{HLOperation, OpKind};
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let mut v_list = Variable::named("l");
+        let mut v_cp = Variable::named("cp");
+        let mut v_count = Variable::named("n");
+        let listdef = ListDef::new(
+            Some(Rc::clone(&ann.bookkeeper)),
+            SomeValue::Impossible,
+            false,
+            false,
+        );
+        ann.setbinding(&mut v_list, SomeValue::List(SomeList::new(listdef)));
+        ann.setbinding(&mut v_cp, some_ccharp());
+        ann.setbinding(&mut v_count, crate::annotator::model::s_none());
+        let hl = HLOperation::new(
+            OpKind::ExtendWithCharp,
+            vec![
+                Hlvalue::Variable(v_list),
+                Hlvalue::Variable(v_cp),
+                Hlvalue::Variable(v_count),
+            ],
+        );
+        hl.consider(&ann)
+            .expect_err("(SomeList, SomePtr, SomeNone) is an annotator error");
+    }
+
+    #[test]
+    fn translate_operation_extend_with_charp_mints_helper_with_resize_ge_and_setitem_fast() {
+        use crate::flowspace::model::SpaceOperation;
+        use std::cell::RefCell as StdRef;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let r_item: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        let r_list: Arc<dyn Repr> =
+            Arc::new(ListRepr::new(&rtyper, r_item).expect("ListRepr::new"));
+        let lst = Variable::new();
+        lst.set_concretetype(Some(r_list.lowleveltype().clone()));
+        let cp = Variable::new();
+        cp.set_concretetype(Some((*CCHARP).clone()));
+        let count = Variable::new();
+        count.set_concretetype(Some(LowLevelType::Signed));
+        let lst_h = Hlvalue::Variable(lst);
+        let cp_h = Hlvalue::Variable(cp);
+        let count_h = Hlvalue::Variable(count);
+        let result = Variable::new();
+        result.set_concretetype(Some(LowLevelType::Void));
+        let spaceop = SpaceOperation::new(
+            "extend_with_charp",
+            vec![lst_h.clone(), cp_h.clone(), count_h.clone()],
+            Hlvalue::Variable(result),
+        );
+        let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        hop.args_v.borrow_mut().extend([lst_h, cp_h, count_h]);
+        hop.args_s.borrow_mut().extend([
+            SomeValue::List(SomeList::new(ListDef::new(
+                None,
+                SomeValue::Integer(SomeInteger::new(false, false)),
+                true,
+                true,
+            ))),
+            some_ccharp(),
+            SomeValue::Integer(SomeInteger::new(false, false)),
+        ]);
+        let LowLevelType::Ptr(ccharp) = (*CCHARP).clone() else {
+            panic!("CCHARP is a pointer");
+        };
+        let r_cp: Arc<dyn Repr> = Arc::new(PtrRepr::new(*ccharp));
+        let r_count: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        hop.args_r
+            .borrow_mut()
+            .extend([Some(r_list), Some(r_cp), Some(r_count)]);
+
+        rtyper
+            .translate_operation(&hop)
+            .expect("extend_with_charp dispatch");
+        let ops = hop.llops.borrow();
+        assert!(
+            ops.ops.iter().any(|op| op.opname == "direct_call"),
+            "extend_with_charp must gendirectcall ll_extend_with_charp"
+        );
+        assert!(ops._called_exception_is_here_or_cannot_occur);
+        drop(ops);
+
+        let graphs = ann.translator.graphs.borrow().clone();
+        let helper = graphs
+            .iter()
+            .find(|g| g.borrow().name == "ll_extend_with_charp")
+            .expect("rtyped helper graph ll_extend_with_charp");
+        let inner = helper.borrow();
+        let (_, all_ops) = walk_ops(&inner.startblock);
+        assert!(
+            all_ops.iter().any(|op| op == "int_add_ovf"),
+            "helper ovfcheck(len1 + count), got {all_ops:?}"
+        );
+        let calls = direct_call_callees(&inner);
+        assert!(
+            calls.iter().any(|(_, name)| name == "_ll_list_resize_ge"),
+            "helper direct_call _ll_list_resize_ge, got {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, name)| name == "ll_setitem_fast"),
+            "helper direct_call ll_setitem_fast, got {calls:?}"
+        );
+        let mut saw_char_load = false;
+        let mut saw_cast_char = false;
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![inner.startblock.clone()];
+        while let Some(b) = stack.pop() {
+            if !seen.insert(Rc::as_ptr(&b) as usize) {
+                continue;
+            }
+            let bb = b.borrow();
+            for op in &bb.operations {
+                if op.opname == "raw_load" {
+                    let Hlvalue::Variable(v) = &op.result else {
+                        panic!("raw_load result is a Variable");
+                    };
+                    assert_eq!(
+                        v.concretetype(),
+                        Some(LowLevelType::Char),
+                        "CCHARP getstritem loads one Char, got {:?}",
+                        v.concretetype()
+                    );
+                    saw_char_load = true;
+                }
+                if op.opname == "cast_char_to_int" {
+                    saw_cast_char = true;
+                }
+            }
+            for link in &bb.exits {
+                if let Some(t) = link.borrow().target.clone() {
+                    stack.push(t);
+                }
+            }
+        }
+        assert!(saw_char_load, "helper raw_load is a Char byte");
+        assert!(
+            saw_cast_char,
+            "Char byte is cast_char_to_int toward the dest item"
+        );
+    }
+
     /// `translate_operation("newlist")` routes to [`rtype_newlist`], which
     /// lowers an N-element list display to `ll_newlist(N)` followed by one
     /// `ll_setitem_fast` per element (RPython `rtype_newlist` / `newlist`,
@@ -14511,10 +15125,11 @@ mod tests {
         );
     }
 
-    /// The resized `ll_getitem_fast` helper body reads the `items` array
-    /// out of the `length`/`items` header struct before indexing:
-    /// `getfield(l, "items")` → `getarrayitem(items, index)` (vs
-    /// `FixedSizeListRepr`'s single `getarrayitem` on the bare array).
+    /// The resized `ll_getitem_fast` helper body asserts
+    /// `index < l.length` (`lltypesystem/rlist.py` `ll_getitem_fast`)
+    /// then reads the `items` array out of the header:
+    /// `getfield(l, "length")` → `int_lt` → `debug_assert` →
+    /// `getfield(l, "items")` → `getarrayitem(items, index)`.
     #[test]
     fn build_ll_getitem_fast_helper_reads_items_then_getarrayitem() {
         let rtyper = fresh_rtyper();
@@ -14533,7 +15148,16 @@ mod tests {
             .iter()
             .map(|op| op.opname.clone())
             .collect();
-        assert_eq!(ops, vec!["getfield", "getarrayitem"]);
+        assert_eq!(
+            ops,
+            vec![
+                "getfield",
+                "int_lt",
+                "debug_assert",
+                "getfield",
+                "getarrayitem"
+            ]
+        );
     }
 
     /// The resized `ll_setitem_fast` helper body reads the `items` array
@@ -14557,7 +15181,16 @@ mod tests {
             .iter()
             .map(|op| op.opname.clone())
             .collect();
-        assert_eq!(ops, vec!["getfield", "setarrayitem"]);
+        assert_eq!(
+            ops,
+            vec![
+                "getfield",
+                "int_lt",
+                "debug_assert",
+                "getfield",
+                "setarrayitem"
+            ]
+        );
     }
 
     /// `slice.reverse()` rtypes through `rtype_method("reverse")` to a

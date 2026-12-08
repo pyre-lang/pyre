@@ -114,7 +114,7 @@ const SLICE_ITER_OWNERS: &[&[&str]] = &[&["slice", "iter", "Iter"], &["slice", "
 /// `Iter` / `IterMut` (`mir::trait_impl_identity_path`).  Owner + trait
 /// shape + leaf, not one literal of the whole path, so `Iter<v0>` and
 /// `IterMut<v1>` share the rule.
-fn iterator_trait_impl_identity_segment(segment: &str) -> bool {
+pub(crate) fn iterator_trait_impl_identity_segment(segment: &str) -> bool {
     let Some(inner) = segment
         .strip_prefix("<impl ")
         .and_then(|s| s.strip_suffix('>'))
@@ -251,9 +251,10 @@ fn is_alloc_vec_receiver_root(path: &str) -> bool {
 /// inputarg is traced to each predecessor's link arg in the matching slot
 /// (so the loop header's iterator phi resolves through its entry edge to
 /// the pre-loop `iter` op, while the back edge re-threads an already-seen
-/// var).  Conservative: a var produced by any other op (a reborrow, a
-/// foreign iterator constructor) is not followed, so the walk returns
-/// `true` only on a positively-confirmed `iter` source.
+/// var).  `same_as` is an identity copy and is followed. Conservative:
+/// a var produced by any other op (a reborrow, a foreign iterator
+/// constructor) is not followed, so the walk returns `true` only on a
+/// positively-confirmed `iter` source.
 pub(crate) fn originates_from_iter_op(graph: &FunctionGraph, var: &Variable) -> bool {
     iter_op_container_with(graph, &BackEdges::build(graph), var).is_some()
 }
@@ -384,6 +385,16 @@ pub(crate) fn walk_back_with<T>(
             let op = &graph.blocks[bi as usize].operations[oi as usize];
             if let Some(found) = probe(op) {
                 return Some(found);
+            }
+            // `same_as` is the identity copy (`peel_identity_var`); skip
+            // dest is `same_as(it)` so later `next` still sees the `iter`
+            // constructor (`originates_from_iter_op`).
+            if let OpKind::UnaryOp {
+                op: name, operand, ..
+            } = &op.kind
+                && name == "same_as"
+            {
+                stack.push(operand.clone());
             }
         }
         let (slot_start, slot_end) = edges.slot_range[vi];
@@ -721,7 +732,7 @@ fn forwarded_dead_slots(
 /// (`Exception` catch-all), narrowed to the single exception the loop
 /// catches.  `ConstValue::builtin` resolves the class to a `HostObject`,
 /// the `Constant(HostObject(class))` shape `annrpython::flowin` matches.
-fn stopiteration_exitcase() -> ExitCase {
+pub(crate) fn stopiteration_exitcase() -> ExitCase {
     ExitCase::Const(ConstValue::builtin("StopIteration"))
 }
 

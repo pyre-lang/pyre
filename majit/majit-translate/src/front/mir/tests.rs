@@ -8308,6 +8308,123 @@ fn keepalive_until_here_call_lowers_to_objectmodel_path() {
     );
 }
 
+/// `v.extend_from_slice(as_bytes(s))` intercepts to `ll_extend_with_charp`
+/// and must still `keepalive_until_here` the STR owner after that helper
+/// (`rffi.py` `get_raw_address_of_string`).
+#[test]
+fn window_extend_from_slice_keepalives_converted_source_owner() {
+    let utf8_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let utf8_ref = serde_json::json!({"Ref": ["Erased", utf8_adt, "Shared"]});
+    let shared = window_shared_slice();
+    let unit = serde_json::json!({"Tuple": []});
+    let u8_ty = window_u8();
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ref = serde_json::json!({"Ref": ["Erased", vec_ty, "Mut"]});
+    let utf8 = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "unicodeobject", "Utf8Str"], true),
+        "kind": {"Struct": [
+            {"name": "hash", "ty": {"Scalar": {"Integer": {"Signed": "Isize"}}}, "attr_info": null},
+            {"name": "length", "ty": window_usize(), "attr_info": null}
+        ]}
+    });
+    let vec_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_bytes = window_opaque_fun(
+        1,
+        &["core", "str", "<Impl>", "as_bytes"],
+        vec![utf8_ref.clone()],
+        shared.clone(),
+    );
+    let extend = window_opaque_fun(
+        2,
+        &["alloc", "vec", "<Impl>", "extend_from_slice"],
+        vec![vec_ref.clone(), shared.clone()],
+        unit.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_extend_keepalive"], true),
+        "signature": {"is_unsafe": false, "inputs": [vec_ref, utf8_ref], "output": unit},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &unit),
+                window_local(1, &vec_ref),
+                window_local(2, &utf8_ref),
+                window_local(3, &shared)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 2}), &utf8_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &shared), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &vec_ref)},
+                            {"Read": window_place(serde_json::json!({"Local": 3}), &shared)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 3, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![utf8, vec_decl], vec![caller, as_bytes, extend]);
+    let graph = crate::test_support::lower_function(&llbc, "window_extend_keepalive")
+        .expect("lower window extend_from_slice keepalive");
+    let family = str_header_family(&graph);
+    assert!(
+        !family.is_empty(),
+        "GET_RAW_ADDRESS_OF_STRING must name the STR header; graph={}",
+        graph.dump()
+    );
+    let call_idx = graph.blocks.iter().position(|block| {
+        block
+            .operations
+            .iter()
+            .any(|op| matches!(&op.kind, crate::model::OpKind::ExtendWithCharp { .. }))
+    });
+    let call_idx = call_idx.expect("extend_with_charp is in the lowered graph");
+    let call_block = &graph.blocks[call_idx];
+    let mut after_call = call_block
+        .operations
+        .iter()
+        .skip_while(|op| !matches!(&op.kind, crate::model::OpKind::ExtendWithCharp { .. }))
+        .skip(1);
+    let found = after_call
+        .any(|op| window_keepalive_operand(&op.kind).is_some_and(|v| family.contains(&v.id())));
+    assert!(
+        found,
+        "keepalive of the STR header must appear after extend_with_charp; graph={}",
+        graph.dump()
+    );
+}
+
 /// Converting a STR view to `(data, len)` for a window callee plants
 /// `keepalive` (`objectmodel.keepalive_until_here`) on the STR header
 /// after that call (`get_raw_address_of_string`).
@@ -41045,6 +41162,88 @@ fn pair_slice_copy_from_slice_is_arraycopy_of_the_destination_length() {
     );
 }
 
+/// `&mut [u8]::copy_from_slice` of bytearray `Vec<u8>` storage is
+/// `ll_slice_arraycopy_u8` (`rgc.ll_arraycopy` / `rlist.py`
+/// `ll_listsetslice`). The outer `buffered_writer::write_bytes` only
+/// builds the `with_lock` closure; the copy lives in that closure and
+/// in `interp_bytesio::write_bytes`.
+#[test]
+fn mut_u8_copy_from_slice_emits_ll_slice_arraycopy_u8() {
+    use crate::model::{CallTarget, OpKind};
+
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let names: Vec<String> = llbc
+        .iter_local_fns()
+        .map(|fd| fd.item_meta.name_path_str().to_string())
+        .filter(|p| {
+            p.contains("write_bytes")
+                && (p.contains("interp_bytesio")
+                    || ((p.contains("buffered_writer") || p.contains("buffered_random"))
+                        && p.contains("closure")))
+        })
+        .collect();
+    assert!(
+        !names.is_empty(),
+        "expected write_bytes bodies that contain copy_from_slice"
+    );
+    let helper: Vec<String> = majit_ir::rvec::SLICE_ARRAYCOPY_U8
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let mut seen: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    let mut hit = false;
+    for name in &names {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let calls: Vec<Vec<String>> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(segments.clone()),
+                _ => None,
+            })
+            .collect();
+        if calls.iter().any(|segments| segments == &helper) {
+            hit = true;
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|segments| segments.last().map(String::as_str) == Some("copy_from_slice")),
+            "{name} must not residual copy_from_slice; calls={calls:?}"
+        );
+        seen.push((name.clone(), calls));
+    }
+    assert!(
+        hit,
+        "write_bytes must Call ll_slice_arraycopy_u8; graphs={seen:?}"
+    );
+}
+
+/// `from_raw_parts_mut(p, n).copy_from_slice(...)` of a body-local
+/// `&mut [u8]` is a pair dest the producer populates (`slice::from_raw_parts_mut`).
+/// `memoryview_setitem` packed write is that producer/receiver pair
+/// (`from_raw_parts_mut(target, isz).copy_from_slice(&packed)`).
+#[test]
+fn mut_u8_from_raw_parts_mut_copy_from_slice_lowers() {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let names: Vec<String> = llbc
+        .iter_local_fns()
+        .map(|fd| fd.item_meta.name_path_str().to_string())
+        .filter(|p| p.contains("memoryview_setitem"))
+        .collect();
+    assert!(!names.is_empty(), "expected memoryview_setitem");
+    for name in &names {
+        crate::test_support::lower_function(llbc, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
 /// `<[T]>::as_ptr` / `as_mut_ptr` on a pair return the pointer word.
 #[test]
 fn pair_slice_as_ptr_is_the_pointer_word() {
@@ -51161,8 +51360,22 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         insert_graph_aliases(&mut graphs, path, stub, llbc, rlib, None);
     }
 
+    // Include GraphStore's exact FunDecl identity aliases. Memo stubs have no
+    // owner_root; recover their identity from the declared Cache method,
+    // just as FunctionDesc aliases refer to the same function object.
+    let cache_getorbuild_identities: Vec<_> = rlib
+        .iter_local_fns()
+        .filter(|fd| {
+            super::impl_method_owner_for_fundecl(rlib, fd)
+                == Some(("cache::Cache".into(), "getorbuild".into()))
+        })
+        .map(|fd| super::registered_path_for_fun_decl(rlib, fd).canonical_key())
+        .collect();
+    assert!(!cache_getorbuild_identities.is_empty());
     let is_rlib_cache_getorbuild = |key: &str| {
-        key.contains("cache::<Impl>::getorbuild") || key.contains("cache::Cache::getorbuild")
+        cache_getorbuild_identities.iter().any(|id| id == key)
+            || key.contains("cache::<Impl>::getorbuild")
+            || key.contains("cache::Cache::getorbuild")
     };
     let wrongly_memo: Vec<String> = graphs
         .iter_declared()

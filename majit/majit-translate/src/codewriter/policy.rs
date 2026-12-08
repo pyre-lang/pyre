@@ -660,6 +660,7 @@ pub fn collect_declared_value_types<'a>(kind: &'a OpKind, out: &mut Vec<&'a Valu
         | OpKind::NewTuple { .. }
         | OpKind::NewList { .. }
         | OpKind::GetSlice { .. }
+        | OpKind::ExtendWithCharp { .. }
         | OpKind::StoreThroughPtr { .. }
         | OpKind::LoweredBlackholeOp { .. } => {}
     }

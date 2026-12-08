@@ -53,8 +53,8 @@
 
 use crate::flowspace::model::{ConstValue, Variable};
 use crate::front::iter_next::{
-    BackEdges, is_iter_op_segments, is_iterator_next_target, originates_from_iter_op,
-    walk_back_to_source, walk_back_with,
+    BackEdges, is_iter_op_segments, is_iterator_next_target, next_op_segments,
+    originates_from_iter_op, stopiteration_exitcase, walk_back_to_source, walk_back_with,
 };
 use crate::front::option_variant::{
     close_goto_mixed, emit_narrow, emit_option_variant, reproduce_exit_args,
@@ -696,6 +696,40 @@ pub(crate) fn is_iterator_find_or_position_target(target: &CallTarget) -> Option
     }
 }
 
+/// A recognized `Iterator::position(it, f)` construction site. Types are
+/// resolved while the receiver iterator and the predicate closure are
+/// still MIR `TyRef`s; the post-pass only needs the closure's inherent
+/// `call_once` owner, the inner-item kind, and the `Option<usize>` owners.
+#[derive(Clone)]
+pub(crate) struct IteratorPositionSite {
+    /// The `position` call result (the `Option<usize>`) — locates block A.
+    pub result_var: Variable,
+    /// The closure env ADT `name_path` — the `call_once` inherent-method owner.
+    pub call_once_owner: String,
+    /// `I::Item` projected to a [`ValueType`] — the `next` element and the
+    /// `(x,)` args-tuple payload the synthesized `call_mut` writes.
+    pub payload_ty: ValueType,
+    /// Concrete class of a reference payload, matching
+    /// `InstanceRepr._setup_repr` (`rclass.py`) on the synthesized
+    /// `(x,)` tuple field.
+    pub payload_class_root: Option<String>,
+    /// `<X>` suffix for the closure `Args` tuple `(payload,)`.
+    pub args_tuple_suffix: String,
+    /// Element kind recorded beside the synthesized `next` so
+    /// `front::iter_next` can pick the list vs range answer.
+    pub inner_item_ty: ValueType,
+    /// The `Option` enum root `name_path` — the Some/None ctor owner.
+    pub option_owner: String,
+    /// The `Option::Some` variant `name_path` — the `__pos_0` payload owner.
+    pub some_owner: String,
+    /// `Option<usize>` payload kind (`Unsigned` / `Int`).
+    pub index_ty: ValueType,
+    /// Instance STRUCT of the built `Some`.
+    pub some_vsid: Option<majit_ir::descr::StructId>,
+    /// Instance STRUCT of the built `None`.
+    pub none_vsid: Option<majit_ir::descr::StructId>,
+}
+
 /// `true` iff `path` names the `Map` adapter ADT
 /// (`core::iter::adapters::map::Map`).
 pub(crate) fn is_map_adapter_path(path: &str) -> bool {
@@ -731,6 +765,24 @@ pub(crate) fn is_iterator_any_target(target: &CallTarget) -> bool {
         } => name == "any" && owner_root_is_core_iterator(root),
         CallTarget::FunctionPath { segments, .. } => {
             is_core_iterator_method_segments(segments, "any")
+        }
+        _ => false,
+    }
+}
+
+/// Residual `Iterator::skip` / `slice::iter::IterMut::skip` whose callee
+/// identity is the core trait method or a `core::` Iterator impl
+/// (`trait_default_call_segments`). `["slice","iter","IterMut","skip"]` is
+/// that crate-stripped spelling.
+pub(crate) fn is_iterator_skip_target(target: &CallTarget) -> bool {
+    match target {
+        CallTarget::Method {
+            name,
+            receiver_root: Some(root),
+            ..
+        } => name == "skip" && owner_root_is_core_iterator(root),
+        CallTarget::FunctionPath { segments, .. } => {
+            is_core_iterator_method_segments(segments, "skip")
         }
         _ => false,
     }
@@ -864,6 +916,289 @@ fn is_core_collect_segments(segments: &[String]) -> bool {
         return false;
     };
     is_vec_from_iter_owner(owner)
+}
+
+/// `Iterator::skip(it, n)` rewrites only when `it` originates from a
+/// slice/list iterator constructor (`is_concrete_iter_constructor` /
+/// `originates_from_iter_op` / `ll_listiter`, the same predicate the
+/// `for`-desugar uses for `rlist.py` `ListIteratorRepr`). For such a
+/// source, advancing at construction is observably identical to
+/// `W_ISlice`'s deferred `_ignore_items` (`interp_itertools.py`
+/// `W_ISlice.__init__` / `next_w` / `_ignore_items`): Rust's `&mut`/`&`
+/// borrow held by `Iter`/`IterMut` forbids mutating the slice before the
+/// first `next`, and the list iterator's `next` (`rlist.py` `ll_listnext`)
+/// has no side effect. The rewrite always runs the n-step `next` loop at
+/// the skip site (stopping at exhaustion) and makes the adapter
+/// `same_as(it)`. Any other source stays the residual `Iterator::skip`
+/// call.
+///
+/// The n-step body is `ListIteratorRepr.rtype_next` / `ll_listnext`
+/// (`[__iter_next]` LastException, `stopiteration_exitcase`): exhaustion
+/// is terminal (`W_ISlice._ignore_items` / `iterable = None`). Ops after
+/// the skip call stay on `done` with `same_as(it)`, the same continuation
+/// `Map::collect` / `Iterator::any` put on `done` (`reproduce_exit_args`).
+/// A for-loop's back edge is the original continuation target and stays
+/// a join.
+pub(crate) fn rewrite_iterator_skip_calls(graph: &mut FunctionGraph) -> usize {
+    let mut rewritten = 0;
+    let mut declined: Vec<Variable> = Vec::new();
+    loop {
+        let site = graph.blocks.iter().find_map(|block| {
+            block.operations.iter().enumerate().find_map(|(oi, op)| {
+                let OpKind::Call { target, args, .. } = &op.kind else {
+                    return None;
+                };
+                if !is_iterator_skip_target(target) || args.len() != 2 {
+                    return None;
+                }
+                let result = op.result.clone()?;
+                if declined.iter().any(|d| d == &result) {
+                    return None;
+                }
+                let it = args[0].clone().into_variable();
+                let n = args[1].clone().into_variable();
+                Some((block.id, oi, result, it, n))
+            })
+        });
+        let Some((block, oi, result, it, n)) = site else {
+            break;
+        };
+        let last = graph.block(block).operations.len() == oi + 1;
+        if last
+            && matches!(
+                graph.block(block).exitswitch,
+                Some(ExitSwitch::LastException)
+            )
+        {
+            declined.push(result);
+            continue;
+        }
+        if !var_in_block_scope(graph, block.0, &it) || !var_in_block_scope(graph, block.0, &n) {
+            declined.push(result);
+            continue;
+        }
+        if !originates_from_iter_op(graph, &it) {
+            declined.push(result);
+            continue;
+        }
+        rewrite_one_iterator_skip(graph, block, oi, result, it, n);
+        rewritten += 1;
+    }
+    rewritten
+}
+
+/// n-step `ll_listnext` loop at the skip site, then `same_as(it)` as the
+/// adapter. Exhaustion during skip is terminal (`W_ISlice._ignore_items` /
+/// `iterable = None`). Continuation ops stay on `done`.
+fn rewrite_one_iterator_skip(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    oi: usize,
+    result: Variable,
+    it: Variable,
+    n: Variable,
+) {
+    let after_ops = graph.block(block).operations[oi + 1..].to_vec();
+    let saved_exits = graph.block(block).exits.clone();
+    let saved_switch = graph.block(block).exitswitch.clone();
+    graph.block_mut(block).operations.truncate(oi + 1);
+    graph.block_mut(block).operations.pop();
+
+    let produced: std::collections::HashSet<Variable> = after_ops
+        .iter()
+        .filter_map(|op| op.result.clone())
+        .collect();
+    let mut extras: Vec<Variable> = Vec::new();
+    let mut n_live = false;
+    let consider = |v: &Variable, extras: &mut Vec<Variable>, n_live: &mut bool| {
+        if v == &n {
+            *n_live = true;
+        }
+        if v == &result || v == &it || v == &n || produced.contains(v) || extras.contains(v) {
+            return;
+        }
+        extras.push(v.clone());
+    };
+    for op in &after_ops {
+        for v in op_operand_vars(&op.kind) {
+            consider(&v, &mut extras, &mut n_live);
+        }
+    }
+    for exit in &saved_exits {
+        for arg in &exit.args {
+            if let LinkArg::Value(v) = arg {
+                consider(v, &mut extras, &mut n_live);
+            }
+        }
+        if let Some(LinkArg::Value(v)) = &exit.last_exception {
+            consider(v, &mut extras, &mut n_live);
+        }
+        if let Some(LinkArg::Value(v)) = &exit.last_exc_value {
+            consider(v, &mut extras, &mut n_live);
+        }
+    }
+
+    let i0 = graph.alloc_value_var();
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: Some(i0.clone()),
+        kind: OpKind::ConstInt(0),
+    });
+
+    let header_len = 3 + extras.len();
+    let (header, header_ins) = graph.create_block_with_arg_vars(header_len);
+    let (body, body_ins) = graph.create_block_with_arg_vars(header_len);
+    let done_len = 1 + extras.len() + usize::from(n_live);
+    let (done, done_ins) = graph.create_block_with_arg_vars(done_len);
+
+    let mut prefix_goto = vec![it.clone(), n.clone(), i0];
+    prefix_goto.extend(extras.iter().cloned());
+    graph.set_goto(block, header, prefix_goto);
+
+    let h_it = header_ins[0].clone();
+    let h_n = header_ins[1].clone();
+    let h_i = header_ins[2].clone();
+    let h_extras = header_ins[3..].to_vec();
+    let lt = graph.alloc_value_var();
+    graph.block_mut(header).operations.push(SpaceOperation {
+        result: Some(lt.clone()),
+        kind: OpKind::BinOp {
+            op: "lt".to_string(),
+            lhs: h_i.clone(),
+            rhs: h_n.clone(),
+            result_ty: ValueType::Int,
+        },
+    });
+    let mut body_args = vec![h_it.clone(), h_n.clone(), h_i.clone()];
+    body_args.extend(h_extras.iter().cloned());
+    let mut done_from_header = vec![h_it.clone()];
+    done_from_header.extend(h_extras.iter().cloned());
+    if n_live {
+        done_from_header.push(h_n.clone());
+    }
+    graph.set_branch(header, lt, body, body_args, done, done_from_header);
+
+    let b_it = body_ins[0].clone();
+    let b_n = body_ins[1].clone();
+    let b_i = body_ins[2].clone();
+    let b_extras = body_ins[3..].to_vec();
+    let one = graph.alloc_value_var();
+    graph.block_mut(body).operations.push(SpaceOperation {
+        result: Some(one.clone()),
+        kind: OpKind::ConstInt(1),
+    });
+    let i_next = graph.alloc_value_var();
+    graph.block_mut(body).operations.push(SpaceOperation {
+        result: Some(i_next.clone()),
+        kind: OpKind::BinOp {
+            op: "add".to_string(),
+            lhs: b_i,
+            rhs: one,
+            result_ty: ValueType::Int,
+        },
+    });
+    // Unused: `ll_listnext` yields the item; `_ignore_items` discards it.
+    // `ListIteratorRepr.rtype_next` types the result from the iterator
+    // repr (`rlist.py`), so this `result_ty` is the GC-element spelling
+    // the unused value carries until dead-code drop.
+    let item = graph.alloc_value_var();
+    graph.block_mut(body).operations.push(SpaceOperation {
+        result: Some(item),
+        kind: OpKind::Call {
+            target: CallTarget::FunctionPath {
+                segments: next_op_segments(),
+                resolved_path: None,
+                fun_decl_id: None,
+                specialization: crate::parse::GraphSpecialization::Regular,
+            },
+            args: crate::model::call_args(vec![b_it.clone()]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let mut header_from_body = vec![b_it.clone(), b_n.clone(), i_next];
+    header_from_body.extend(b_extras.iter().cloned());
+    let mut done_from_body = vec![b_it.clone()];
+    done_from_body.extend(b_extras.iter().cloned());
+    if n_live {
+        done_from_body.push(b_n.clone());
+    }
+    let stop_etype = graph.alloc_value_var();
+    let stop_evalue = graph.alloc_value_var();
+    let mut stopiter_link = Link::new_mixed(
+        done_from_body.into_iter().map(LinkArg::Value).collect(),
+        done,
+        Some(stopiteration_exitcase()),
+    )
+    .with_llexitcase_from_exitcase();
+    stopiter_link.last_exception = Some(LinkArg::Value(stop_etype));
+    stopiter_link.last_exc_value = Some(LinkArg::Value(stop_evalue));
+    graph.set_control_flow_metadata(
+        body,
+        Some(ExitSwitch::LastException),
+        vec![
+            Link::new_mixed(
+                header_from_body.into_iter().map(LinkArg::Value).collect(),
+                header,
+                None,
+            ),
+            stopiter_link,
+        ],
+    );
+
+    let d_it = done_ins[0].clone();
+    let d_extras = done_ins[1..1 + extras.len()].to_vec();
+    let d_n = n_live.then(|| done_ins.last().cloned().expect("n is live on done"));
+    graph.block_mut(done).operations.push(SpaceOperation {
+        result: Some(result.clone()),
+        kind: OpKind::UnaryOp {
+            op: "same_as".to_string(),
+            operand: d_it.clone(),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let remap = |var: &Variable| -> Variable {
+        if var == &result {
+            result.clone()
+        } else if var == &it {
+            d_it.clone()
+        } else if var == &n {
+            d_n.clone().expect("n is live on done")
+        } else if let Some(idx) = extras.iter().position(|e| e == var) {
+            d_extras[idx].clone()
+        } else {
+            var.clone()
+        }
+    };
+    let moved_ops: Vec<SpaceOperation> = after_ops
+        .iter()
+        .map(|op| SpaceOperation {
+            result: op.result.clone(),
+            kind: crate::inline::remap_op_kind(&op.kind, &remap),
+        })
+        .collect();
+    graph.block_mut(done).operations.extend(moved_ops);
+    let mut moved_exits = saved_exits;
+    for exit in &mut moved_exits {
+        for arg in &mut exit.args {
+            if let LinkArg::Value(var) = arg {
+                *var = remap(var);
+            }
+        }
+        if let Some(LinkArg::Value(var)) = &mut exit.last_exception {
+            *var = remap(var);
+        }
+        if let Some(LinkArg::Value(var)) = &mut exit.last_exc_value {
+            *var = remap(var);
+        }
+    }
+    let moved_switch = saved_switch.map(|switch| match switch {
+        ExitSwitch::Value(var) => ExitSwitch::Value(remap(&var)),
+        ExitSwitch::LastException => ExitSwitch::LastException,
+        ExitSwitch::Fused { opname, args } => ExitSwitch::Fused {
+            opname,
+            args: args.into_iter().map(|var| remap(&var)).collect(),
+        },
+    });
+    graph.set_control_flow_metadata(done, moved_switch, moved_exits);
 }
 
 pub(crate) fn is_map_ctor_target(target: &CallTarget) -> bool {
@@ -2107,13 +2442,317 @@ fn rewire_one_iterator_find_site(
     Ok(opt)
 }
 
+/// Rewrite every recorded `position(it, f)` into
+/// `i = 0; loop { next(it) -> None => None; Some(x) => if f(x) { Some(i) } else { i += 1; continue } }`.
+/// The synthesized `next` is returned so `front::iter_next` can fold it.
+/// Fail-safe: a structural mismatch leaves the residual `position` (census Skip).
+pub(crate) fn rewire_iterator_position_sites(
+    graph: &mut FunctionGraph,
+    sites: &[IteratorPositionSite],
+) -> Vec<(Variable, ValueType)> {
+    let mut next_results = Vec::new();
+    for site in sites {
+        if site.call_once_owner.is_empty() {
+            continue;
+        }
+        match rewire_one_iterator_position_site(graph, site) {
+            Ok(next_opt) => next_results.push((next_opt, site.inner_item_ty.clone())),
+            Err(decline) => {
+                crate::decline::record_reason(
+                    crate::decline::gate::ITER_ADAPTER,
+                    "iterator-position-site-declined",
+                    &decline,
+                    &graph.name,
+                );
+            }
+        }
+    }
+    next_results
+}
+
+fn rewire_one_iterator_position_site(
+    graph: &mut FunctionGraph,
+    site: &IteratorPositionSite,
+) -> Result<Variable, String> {
+    let name = graph.name.clone();
+    let a = graph
+        .blocks
+        .iter()
+        .position(|b| {
+            b.operations
+                .iter()
+                .any(|op| op.result.as_ref() == Some(&site.result_var))
+        })
+        .ok_or_else(|| format!("{name}: Iterator::position result var has no producer block"))?;
+    let ci = graph.blocks[a]
+        .operations
+        .iter()
+        .position(|op| op.result.as_ref() == Some(&site.result_var))
+        .ok_or_else(|| format!("{name}: Iterator::position call op not found in block {a}"))?;
+    if ci + 1 != graph.blocks[a].operations.len() {
+        return Err(format!(
+            "{name}: Iterator::position call is not the last op of block {a}"
+        ));
+    }
+    let (inner, env) = match &graph.blocks[a].operations[ci].kind {
+        OpKind::Call { args, .. } if args.len() == 2 => (
+            args[0].clone().into_variable(),
+            args[1].clone().into_variable(),
+        ),
+        other => {
+            return Err(format!(
+                "{name}: Iterator::position producer op is not a 2-arg call: {other:?}"
+            ));
+        }
+    };
+    let [exit] = graph.blocks[a].exits.as_slice() else {
+        return Err(format!(
+            "{name}: Iterator::position call block {a} does not have a single exit"
+        ));
+    };
+    if exit.exitcase.is_some() || exit.last_exception.is_some() || exit.last_exc_value.is_some() {
+        return Err(format!(
+            "{name}: Iterator::position call block {a} exit is not a plain goto"
+        ));
+    }
+    let saved_exit = exit.clone();
+    let b_target = saved_exit.target;
+    if !inner_is_list_or_range(graph, &inner) {
+        return Err(format!(
+            "{name}: Iterator::position inner is neither a list iter nor an exclusive Range"
+        ));
+    }
+    if !var_in_block_scope(graph, a, &inner) || !var_in_block_scope(graph, a, &env) {
+        return Err(format!(
+            "{name}: position(it, f) operands are not in scope at the call"
+        ));
+    }
+    let mut carried: Vec<Variable> = Vec::new();
+    for arg in &saved_exit.args {
+        if let LinkArg::Value(v) = arg
+            && *v != site.result_var
+            && !carried.contains(v)
+        {
+            carried.push(v.clone());
+        }
+    }
+    for v in &carried {
+        if !var_in_block_scope(graph, a, v) {
+            return Err(format!(
+                "{name}: position continuation value is not in scope at the call"
+            ));
+        }
+    }
+
+    graph.blocks[a].operations.remove(ci);
+    let emit_id = graph.blocks[a].id;
+    let zero = graph.alloc_value_var();
+    let zero_kind = match site.index_ty {
+        ValueType::Unsigned => OpKind::ConstUInt(0),
+        _ => OpKind::ConstInt(0),
+    };
+    graph.block_mut(emit_id).operations.push(SpaceOperation {
+        result: Some(zero.clone()),
+        kind: zero_kind,
+    });
+
+    let mut header_sources = vec![inner.clone(), env.clone(), zero.clone()];
+    for v in &carried {
+        if !header_sources.contains(v) {
+            header_sources.push(v.clone());
+        }
+    }
+    let (header, header_inputs) = graph.create_block_with_arg_vars(header_sources.len());
+    let it_h = header_inputs[0].clone();
+
+    let opt = graph.alloc_value_var();
+    graph.block_mut(header).operations.push(SpaceOperation {
+        result: Some(opt.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::method("next", None),
+            args: crate::model::call_args(vec![it_h]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+
+    let mut switch_sources = vec![opt.clone()];
+    switch_sources.extend(header_inputs.iter().cloned());
+    let (switch_bb, switch_inputs) = graph.create_block_with_arg_vars(switch_sources.len());
+    let opt_c = switch_inputs[0].clone();
+    close_goto_mixed(
+        graph,
+        header,
+        switch_bb,
+        switch_sources.iter().cloned().map(LinkArg::Value).collect(),
+    );
+
+    // Header sources are `[it, env, counter, ...carried]`; the body
+    // prepends the Option, so the slots are `[opt, it, env, counter, ...carried]`.
+    let mut done_none_sources = Vec::with_capacity(carried.len());
+    for v in &carried {
+        let idx = header_sources
+            .iter()
+            .position(|s| s == v)
+            .expect("carried position-call values are header sources");
+        done_none_sources.push(switch_inputs[1 + idx].clone());
+    }
+    let mut done_some_sources = vec![switch_inputs[3].clone()];
+    done_some_sources.extend(done_none_sources.iter().cloned());
+    let body_sources: Vec<Variable> = switch_inputs.clone();
+    let (body_bb, body_inputs) = graph.create_block_with_arg_vars(body_sources.len());
+    let (done_none, done_none_inputs) = graph.create_block_with_arg_vars(done_none_sources.len());
+    let (done_some, done_some_inputs) = graph.create_block_with_arg_vars(done_some_sources.len());
+
+    let disc = graph.alloc_value_var();
+    graph.block_mut(switch_bb).operations.push(SpaceOperation {
+        result: Some(disc.clone()),
+        kind: OpKind::FieldRead {
+            base: opt_c.clone(),
+            field: FieldDescriptor::new("__discriminant", None),
+            ty: ValueType::Int,
+            pure: true,
+        },
+    });
+    let none_link = Link::new_mixed(
+        done_none_sources
+            .iter()
+            .cloned()
+            .map(LinkArg::Value)
+            .collect(),
+        done_none,
+        Some(ExitCase::Const(ConstValue::Int(0))),
+    )
+    .with_llexitcase_from_exitcase();
+    let some_link = Link::new_mixed(
+        body_sources.iter().cloned().map(LinkArg::Value).collect(),
+        body_bb,
+        Some(ExitCase::Const(ConstValue::Int(1))),
+    )
+    .with_llexitcase_from_exitcase();
+    graph.set_control_flow_metadata(
+        switch_bb,
+        Some(ExitSwitch::Value(disc)),
+        vec![none_link, some_link],
+    );
+
+    let opt_b = body_inputs[0].clone();
+    let it_b = body_inputs[1].clone();
+    let env_b = body_inputs[2].clone();
+    let counter_b = body_inputs[3].clone();
+    let payload = graph.alloc_value_var();
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(payload.clone()),
+        kind: OpKind::FieldRead {
+            base: opt_b,
+            field: FieldDescriptor::new("__pos_0", None),
+            ty: site.payload_ty.clone(),
+            pure: true,
+        },
+    });
+    let call_result = emit_call_mut(
+        graph,
+        body_bb,
+        env_b.clone(),
+        Some((
+            payload,
+            site.payload_ty.clone(),
+            site.payload_class_root.clone(),
+        )),
+        &site.call_once_owner,
+        ValueType::Bool,
+        &site.args_tuple_suffix,
+    );
+    let one = graph.alloc_value_var();
+    let one_kind = match site.index_ty {
+        ValueType::Unsigned => OpKind::ConstUInt(1),
+        _ => OpKind::ConstInt(1),
+    };
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(one.clone()),
+        kind: one_kind,
+    });
+    let next_counter = graph.alloc_value_var();
+    graph.block_mut(body_bb).operations.push(SpaceOperation {
+        result: Some(next_counter.clone()),
+        kind: OpKind::BinOp {
+            op: "add".to_string(),
+            lhs: counter_b.clone(),
+            rhs: one,
+            result_ty: site.index_ty.clone(),
+        },
+    });
+    let mut true_args = vec![counter_b.clone()];
+    for v in &carried {
+        let idx = header_sources
+            .iter()
+            .position(|s| s == v)
+            .expect("carried position-call values are header sources");
+        true_args.push(body_inputs[1 + idx].clone());
+    }
+    let mut false_args = vec![it_b, env_b, next_counter];
+    false_args.extend(body_inputs.iter().skip(4).cloned());
+    graph.set_branch(
+        body_bb,
+        call_result,
+        done_some,
+        true_args,
+        header,
+        false_args,
+    );
+
+    let none_val = emit_option_variant(
+        graph,
+        done_none,
+        &site.option_owner,
+        0,
+        None,
+        site.none_vsid,
+    );
+    let none_link_args = reproduce_exit_args(
+        &saved_exit,
+        &site.result_var,
+        &none_val,
+        &carried,
+        &done_none_inputs,
+        &name,
+    )?;
+    close_goto_mixed(graph, done_none, b_target, none_link_args);
+
+    let some_counter = done_some_inputs[0].clone();
+    let some_val = emit_option_variant(
+        graph,
+        done_some,
+        &site.option_owner,
+        1,
+        Some((&site.some_owner, some_counter, site.index_ty.clone())),
+        site.some_vsid,
+    );
+    let some_link_args = reproduce_exit_args(
+        &saved_exit,
+        &site.result_var,
+        &some_val,
+        &carried,
+        &done_some_inputs[1..],
+        &name,
+    )?;
+    close_goto_mixed(graph, done_some, b_target, some_link_args);
+
+    close_goto_mixed(
+        graph,
+        emit_id,
+        header,
+        header_sources.into_iter().map(LinkArg::Value).collect(),
+    );
+    Ok(opt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::flowspace::model::{ConstValue, Variable};
     use crate::front::iter_next::{
-        is_iter_op_segments, is_vec_into_iter_segments, originates_from_iter_op,
-        rewire_next_call_sites,
+        is_iter_next_segments, is_iter_op_segments, is_iterator_next_target,
+        is_vec_into_iter_segments, originates_from_iter_op, rewire_next_call_sites,
     };
     use crate::model::{ExitCase, ExitSwitch, Link};
 
@@ -4445,6 +5084,28 @@ mod tests {
         }
     }
 
+    /// Production `identity_segments` / `FUN_DECL_IDENT` spelling of the
+    /// `impl Iterator for slice::iter::Iter` method. `resolved_path` is
+    /// this walk; harvest `segments` stay `slice::iter::Iter::any`.
+    fn iterator_any_identity_segments_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "any"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core",
+                "slice",
+                "iter",
+                "<Impl>",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "any",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
     fn iterator_any_site(result_var: Variable) -> IteratorAnySite {
         IteratorAnySite {
             result_var,
@@ -4532,6 +5193,843 @@ mod tests {
         assert!(!is_iterator_any_target(&map_collect_target()));
         assert!(!is_iterator_any_target(&iter_target()));
         assert!(!is_map_collect_target(&iterator_any_target()));
+        assert!(
+            is_iterator_any_target(&iterator_any_identity_segments_target()),
+            "FUN_DECL_IDENT slice::iter::<Impl>::<impl Iterator<Iter>>::any is Iterator::any"
+        );
+    }
+
+    fn iterator_skip_harvest_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "IterMut", "skip"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_skip_identity_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "IterMut", "skip"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core", "iter", "traits", "iterator", "Iterator", "skip",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_skip_placeholder_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "IterMut", "skip"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core", "iter", "traits", "iterator", "<Impl>", "skip",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    #[test]
+    fn iterator_skip_path_is_recognised() {
+        assert!(
+            is_iterator_skip_target(&iterator_skip_harvest_target()),
+            "unpack_int harvest [slice, iter, IterMut, skip]"
+        );
+        assert!(is_iterator_skip_target(&iterator_skip_identity_target()));
+        assert!(is_iterator_skip_target(&iterator_skip_placeholder_target()));
+        assert!(!is_iterator_skip_target(&CallTarget::method("skip", None)));
+        assert!(!is_iterator_skip_target(&iter_target()));
+        assert!(!is_iterator_any_target(&iterator_skip_harvest_target()));
+    }
+
+    #[test]
+    fn iterator_skip_requires_core_iterator_identity() {
+        assert!(!is_iterator_skip_target(&CallTarget::FunctionPath {
+            segments: ["mycrate", "<impl Iterator>", "skip"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }));
+        assert!(!is_iterator_skip_target(&CallTarget::FunctionPath {
+            segments: [
+                "slice",
+                "iter",
+                "Iter",
+                "<impl mycrate::iter::Iterator>",
+                "skip",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }));
+    }
+
+    fn iterator_next_path_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["core", "iter", "traits", "iterator", "Iterator", "next"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn skip_adapter_next_target() -> CallTarget {
+        // FUN_DECL_IDENT `core::iter::adapters::skip::<Impl>::<impl
+        // Iterator<Skip<v0>>>::next`.
+        CallTarget::FunctionPath {
+            segments: [
+                "core",
+                "iter",
+                "adapters",
+                "skip",
+                "<Impl>",
+                "<impl core::iter::traits::iterator::Iterator<core::iter::adapters::skip::Skip<v0>>>",
+                "next",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_count_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["core", "iter", "traits", "iterator", "Iterator", "count"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    /// Slice-source `it.skip(n)` whose dest is only `count()`ed.
+    fn build_skip_count_graph(skip_n: i64) -> FunctionGraph {
+        let mut g = FunctionGraph::new("test_iterator_skip_count");
+        let start = g.startblock;
+        let container = g.push_op_var(start, OpKind::ConstInt(0), true).unwrap();
+        let it = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let n = g
+            .push_op_var(start, OpKind::ConstInt(skip_n), true)
+            .unwrap();
+        let skipped = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: iterator_skip_harvest_target(),
+                    args: crate::model::call_args(vec![it, n]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let counted = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: iterator_count_target(),
+                    args: crate::model::call_args(vec![skipped]),
+                    result_ty: ValueType::Unsigned,
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(start, Some(counted));
+        g
+    }
+
+    /// `it.skip(n)` then `for x in dest { body }`. `next` is
+    /// `Skip::next` (the unpack for-loop spelling).
+    fn build_skip_for_loop(
+        consume: bool,
+        skip_n: i64,
+        write_fill: bool,
+    ) -> (FunctionGraph, Variable) {
+        let mut g = FunctionGraph::new("test_iterator_skip_for");
+        let start = g.startblock;
+        let container = g.push_op_var(start, OpKind::ConstInt(0), true).unwrap();
+        let it = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        if consume {
+            let _ = g
+                .push_op_var(
+                    start,
+                    OpKind::Call {
+                        target: iterator_next_path_target(),
+                        args: crate::model::call_args(vec![it.clone()]),
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        let n = g
+            .push_op_var(start, OpKind::ConstInt(skip_n), true)
+            .unwrap();
+        let skipped = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: iterator_skip_harvest_target(),
+                    args: crate::model::call_args(vec![it, n]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let fill = g.push_op_var(start, OpKind::ConstInt(0xff), true).unwrap();
+
+        let (h, h_args) = g.create_block_with_arg_vars(2);
+        let s_h = h_args[0].clone();
+        let fill_h = h_args[1].clone();
+        let opt = g
+            .push_op_var(
+                h,
+                OpKind::Call {
+                    target: skip_adapter_next_target(),
+                    args: crate::model::call_args(vec![s_h.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+
+        let (c, c_args) = g.create_block_with_arg_vars(3);
+        let opt_c = c_args[0].clone();
+        let s_c = c_args[1].clone();
+        let fill_c = c_args[2].clone();
+        let disc = g
+            .push_op_var(
+                c,
+                OpKind::FieldRead {
+                    base: opt_c.clone(),
+                    field: FieldDescriptor::new("__discriminant", None),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .unwrap();
+
+        let (some_t, some_args) = g.create_block_with_arg_vars(3);
+        let some_opt = some_args[0].clone();
+        let s_body = some_args[1].clone();
+        let fill_body = some_args[2].clone();
+        let elem = g
+            .push_op_var(
+                some_t,
+                OpKind::FieldRead {
+                    base: some_opt,
+                    field: FieldDescriptor::new("__pos_0", None),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .unwrap();
+        if write_fill {
+            g.block_mut(some_t).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: elem,
+                    field: FieldDescriptor::new("item", None),
+                    value: LinkArg::Value(fill_body.clone()),
+                    ty: ValueType::Int,
+                },
+            });
+        }
+        g.set_goto(some_t, h, vec![s_body, fill_body]);
+
+        let (none_t, _) = g.create_block_with_arg_vars(0);
+        g.set_return(none_t, None);
+
+        g.set_goto(start, h, vec![skipped, fill]);
+        g.set_goto(h, c, vec![opt.clone(), s_h, fill_h]);
+        g.block_mut(c).exitswitch = Some(ExitSwitch::Value(disc));
+        g.block_mut(c).exits = vec![
+            Link::new_mixed(
+                Vec::new(),
+                none_t,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            )
+            .with_prevblock(c),
+            Link::new_mixed(
+                vec![
+                    LinkArg::Value(opt_c),
+                    LinkArg::Value(s_c),
+                    LinkArg::Value(fill_c),
+                ],
+                some_t,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            )
+            .with_prevblock(c),
+        ];
+        (g, opt)
+    }
+
+    fn assert_operands_defined(graph: &FunctionGraph) {
+        for block in &graph.blocks {
+            if block.dead {
+                continue;
+            }
+            for op in &block.operations {
+                for var in op_operand_vars(&op.kind) {
+                    assert!(
+                        graph.variable_defined_in_block(block.id, &var),
+                        "{}: operand {} used before definition in {:?}",
+                        graph.name,
+                        var.name(),
+                        block.id
+                    );
+                }
+            }
+            if let Some(ExitSwitch::Value(v)) = &block.exitswitch {
+                assert!(
+                    graph.variable_defined_in_block(block.id, v),
+                    "{}: exitswitch used before definition in {:?}",
+                    graph.name,
+                    block.id
+                );
+            }
+            for (ei, link) in block.exits.iter().enumerate() {
+                for arg in &link.args {
+                    if Some(arg) == link.last_exception.as_ref()
+                        || Some(arg) == link.last_exc_value.as_ref()
+                    {
+                        continue;
+                    }
+                    if let LinkArg::Value(v) = arg {
+                        assert!(
+                            graph.variable_defined_in_block(block.id, v),
+                            "{}: link[{ei}] arg {} used before definition in {:?}",
+                            graph.name,
+                            v.name(),
+                            block.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Integer the graph returns: `count()` of the skip dest after the
+    /// n-step advance at the skip site.
+    fn eval_returned_int(graph: &FunctionGraph, items: &[i64]) -> i64 {
+        let mut vals: std::collections::HashMap<Variable, i64> = std::collections::HashMap::new();
+        let mut iters: std::collections::HashMap<Variable, usize> =
+            std::collections::HashMap::new();
+        let mut bi = graph.startblock;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            assert!(steps < 10_000, "eval_returned_int walked too long");
+            if bi == graph.returnblock {
+                panic!("returnblock has no incoming value in this walk");
+            }
+            let block = graph.block(bi);
+            let mut raised = false;
+            for op in &block.operations {
+                match &op.kind {
+                    OpKind::ConstInt(n) => {
+                        vals.insert(op.result.clone().unwrap(), *n);
+                    }
+                    OpKind::ConstUInt(n) => {
+                        vals.insert(op.result.clone().unwrap(), *n as i64);
+                    }
+                    OpKind::BinOp {
+                        op: name, lhs, rhs, ..
+                    } => {
+                        let l = *vals.get(lhs).unwrap_or(&0);
+                        let r = *vals.get(rhs).unwrap_or(&0);
+                        let v = match name.as_str() {
+                            "lt" => i64::from(l < r),
+                            "add" => l.wrapping_add(r),
+                            _ => panic!("unexpected binop {name}"),
+                        };
+                        vals.insert(op.result.clone().unwrap(), v);
+                    }
+                    OpKind::UnaryOp {
+                        op: name, operand, ..
+                    } if name == "bool" => {
+                        let v = *vals.get(operand).unwrap_or(&0);
+                        vals.insert(op.result.clone().unwrap(), i64::from(v != 0));
+                    }
+                    OpKind::UnaryOp {
+                        op: name, operand, ..
+                    } if name == "same_as" => {
+                        let dest = op.result.clone().unwrap();
+                        if let Some(pos) = iters.get(operand).copied() {
+                            iters.insert(dest.clone(), pos);
+                        }
+                        if let Some(v) = vals.get(operand).copied() {
+                            vals.insert(dest.clone(), v);
+                        }
+                        vals.entry(dest).or_insert(0);
+                    }
+                    OpKind::Call { target, args, .. } => {
+                        let dest = op.result.clone().unwrap();
+                        if let CallTarget::FunctionPath { segments, .. } = target {
+                            if is_iter_op_segments(segments) {
+                                iters.insert(dest, 0);
+                                continue;
+                            }
+                            if is_iter_next_segments(segments) || is_iterator_next_target(target) {
+                                let it = args[0].clone().into_variable();
+                                let pos = iters.get(&it).copied().unwrap_or(0);
+                                if pos >= items.len() {
+                                    raised = true;
+                                    break;
+                                }
+                                vals.insert(dest, items[pos]);
+                                iters.insert(it, pos + 1);
+                                continue;
+                            }
+                            if segments.last().map(String::as_str) == Some("count") {
+                                let it = args[0].clone().into_variable();
+                                let pos = iters.get(&it).copied().unwrap_or(0);
+                                let remaining = items.len().saturating_sub(pos) as i64;
+                                vals.insert(dest, remaining);
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if block.exits.is_empty() {
+                panic!("block {:?} has no exits", bi);
+            }
+            let link = if matches!(block.exitswitch, Some(ExitSwitch::LastException)) {
+                if raised {
+                    block
+                        .exits
+                        .iter()
+                        .find(|l| l.last_exception.is_some())
+                        .unwrap_or(&block.exits[1])
+                } else {
+                    &block.exits[0]
+                }
+            } else if let Some(ExitSwitch::Value(cond)) = &block.exitswitch {
+                let take_true = vals.get(cond).copied().unwrap_or(0) != 0;
+                if take_true {
+                    &block.exits[1]
+                } else {
+                    &block.exits[0]
+                }
+            } else {
+                &block.exits[0]
+            };
+            if link.target == graph.returnblock {
+                let LinkArg::Value(v) = &link.args[0] else {
+                    panic!("return has no value arg");
+                };
+                return *vals.get(v).expect("returned int is defined");
+            }
+            for (i, arg) in link.args.iter().enumerate() {
+                if let LinkArg::Value(v) = arg {
+                    let input = &graph.block(link.target).inputargs[i];
+                    if let Some(pos) = iters.get(v).copied() {
+                        iters.insert(input.clone(), pos);
+                    }
+                    if let Some(val) = vals.get(v).copied() {
+                        vals.insert(input.clone(), val);
+                    }
+                }
+            }
+            bi = link.target;
+        }
+    }
+
+    /// Yields of the skip adapter: `__iter_next` / `next` after the dest
+    /// `same_as` (`_ignore_items` runs before that `same_as`).
+    fn adapter_yields(graph: &FunctionGraph, items: &[i64]) -> Vec<i64> {
+        let mut vals: std::collections::HashMap<Variable, i64> = std::collections::HashMap::new();
+        let mut iters: std::collections::HashMap<Variable, usize> =
+            std::collections::HashMap::new();
+        let mut dest_ready = false;
+        let mut yielded = Vec::new();
+        let mut bi = graph.startblock;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            assert!(steps < 10_000, "adapter_yields walked too long");
+            if bi == graph.returnblock {
+                return yielded;
+            }
+            let block = graph.block(bi);
+            let mut raised = false;
+            for op in &block.operations {
+                match &op.kind {
+                    OpKind::ConstInt(n) => {
+                        vals.insert(op.result.clone().unwrap(), *n);
+                    }
+                    OpKind::ConstUInt(n) => {
+                        vals.insert(op.result.clone().unwrap(), *n as i64);
+                    }
+                    OpKind::BinOp {
+                        op: name, lhs, rhs, ..
+                    } => {
+                        let l = *vals.get(lhs).unwrap_or(&0);
+                        let r = *vals.get(rhs).unwrap_or(&0);
+                        let v = match name.as_str() {
+                            "lt" => i64::from(l < r),
+                            "add" => l.wrapping_add(r),
+                            _ => panic!("unexpected binop {name}"),
+                        };
+                        vals.insert(op.result.clone().unwrap(), v);
+                    }
+                    OpKind::UnaryOp {
+                        op: name, operand, ..
+                    } if name == "bool" => {
+                        let v = *vals.get(operand).unwrap_or(&0);
+                        vals.insert(op.result.clone().unwrap(), i64::from(v != 0));
+                    }
+                    OpKind::UnaryOp {
+                        op: name, operand, ..
+                    } if name == "same_as" => {
+                        let dest = op.result.clone().unwrap();
+                        if let Some(pos) = iters.get(operand).copied() {
+                            iters.insert(dest.clone(), pos);
+                        }
+                        if let Some(v) = vals.get(operand).copied() {
+                            vals.insert(dest.clone(), v);
+                        }
+                        vals.entry(dest).or_insert(0);
+                        dest_ready = true;
+                    }
+                    OpKind::Call { target, args, .. } => {
+                        let Some(dest) = op.result.clone() else {
+                            continue;
+                        };
+                        if let CallTarget::FunctionPath { segments, .. } = target {
+                            if is_iter_op_segments(segments) {
+                                iters.insert(dest, 0);
+                                continue;
+                            }
+                            if is_iter_next_segments(segments) || is_iterator_next_target(target) {
+                                let it = args[0].clone().into_variable();
+                                let pos = iters.get(&it).copied().unwrap_or(0);
+                                if pos >= items.len() {
+                                    raised = true;
+                                    break;
+                                }
+                                let item = items[pos];
+                                vals.insert(dest, item);
+                                iters.insert(it, pos + 1);
+                                if dest_ready {
+                                    yielded.push(item);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    OpKind::FieldRead { base, .. } => {
+                        if let Some(v) = vals.get(base).copied() {
+                            vals.insert(op.result.clone().unwrap(), v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if block.exits.is_empty() {
+                panic!("block {:?} has no exits", bi);
+            }
+            let link = if matches!(block.exitswitch, Some(ExitSwitch::LastException)) {
+                if raised {
+                    block
+                        .exits
+                        .iter()
+                        .find(|l| l.last_exception.is_some())
+                        .unwrap_or(&block.exits[1])
+                } else {
+                    &block.exits[0]
+                }
+            } else if let Some(ExitSwitch::Value(cond)) = &block.exitswitch {
+                let take_true = vals.get(cond).copied().unwrap_or(0) != 0;
+                if take_true {
+                    &block.exits[1]
+                } else {
+                    &block.exits[0]
+                }
+            } else {
+                &block.exits[0]
+            };
+            if link.target == graph.returnblock {
+                return yielded;
+            }
+            for (i, arg) in link.args.iter().enumerate() {
+                if let LinkArg::Value(v) = arg {
+                    let input = &graph.block(link.target).inputargs[i];
+                    if let Some(pos) = iters.get(v).copied() {
+                        iters.insert(input.clone(), pos);
+                    }
+                    if let Some(val) = vals.get(v).copied() {
+                        vals.insert(input.clone(), val);
+                    }
+                }
+            }
+            bi = link.target;
+        }
+    }
+
+    fn assert_skip_dest_same_as_iter(g: &FunctionGraph) {
+        assert_eq!(
+            count_calls(g, is_iterator_skip_target),
+            0,
+            "Iterator::skip residual must be gone"
+        );
+        assert_eq!(
+            count_calls(
+                g,
+                |t| matches!(t, CallTarget::FunctionPath { segments, .. } if segments == &["__getslice_rangefrom".to_string()])
+            ),
+            0,
+            "skip must not copy a suffix slice"
+        );
+        let skipped = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|space| match &space.kind {
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                    Some((space.result.clone()?, operand.clone()))
+                }
+                _ => None,
+            });
+        let (dest, operand) = skipped.expect("skip dest is same_as(it)");
+        assert!(
+            originates_from_iter_op(g, &dest),
+            "same_as dest still originates from iter"
+        );
+        assert!(originates_from_iter_op(g, &operand));
+    }
+
+    fn native_iter_next_count(g: &FunctionGraph) -> usize {
+        g.blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if is_iter_next_segments(segments)
+                )
+            })
+            .count()
+    }
+
+    /// Slice-source skip whose adapter is only `count()`ed keeps the
+    /// count: the source is advanced at the skip site before the use
+    /// (`ll_listnext` has no side effect; `W_ISlice._ignore_items` is
+    /// observably the same).
+    #[test]
+    fn skip_count_on_slice_source_advances_before_use() {
+        let mut g = build_skip_count_graph(1);
+        assert_eq!(rewrite_iterator_skip_calls(&mut g), 1);
+        assert_operands_defined(&g);
+        assert_skip_dest_same_as_iter(&g);
+        assert!(
+            native_iter_next_count(&g) >= 1,
+            "skip advances at the skip site"
+        );
+        assert_eq!(eval_returned_int(&g, &[10, 20, 30]), 2);
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.last().map(String::as_str) == Some("count")
+            )),
+            1,
+            "count residual stays"
+        );
+    }
+
+    /// A source that is not a slice/list iterator constructor keeps the
+    /// residual `Iterator::skip` call.
+    #[test]
+    fn skip_on_opaque_iterator_param_keeps_residual() {
+        let mut g = FunctionGraph::new("test_iterator_skip_opaque");
+        let start = g.startblock;
+        let it = g.alloc_value_var();
+        g.block_mut(start).inputargs.push(it.clone());
+        let n = g.push_op_var(start, OpKind::ConstInt(1), true).unwrap();
+        let skipped = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: iterator_skip_harvest_target(),
+                    args: crate::model::call_args(vec![it, n]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(start, Some(skipped));
+        assert!(
+            !originates_from_iter_op(&g, &g.block(start).inputargs[0]),
+            "param is not a list iterator"
+        );
+        assert_eq!(rewrite_iterator_skip_calls(&mut g), 0);
+        assert_eq!(
+            count_calls(&g, is_iterator_skip_target),
+            1,
+            "opaque skip must keep its call"
+        );
+    }
+
+    #[test]
+    fn skip_after_consuming_one_yields_the_rest() {
+        let (mut g, opt) = build_skip_for_loop(true, 1, false);
+        assert_eq!(rewrite_iterator_skip_calls(&mut g), 1);
+        assert_operands_defined(&g);
+        assert_skip_dest_same_as_iter(&g);
+        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        assert_eq!(folded, 1, "the skip for-loop next must fold");
+        assert_operands_defined(&g);
+        assert_eq!(adapter_yields(&g, &[10, 20, 30]), vec![30]);
+    }
+
+    #[test]
+    fn skip_past_the_end_yields_nothing() {
+        let (mut g, opt) = build_skip_for_loop(false, 10, false);
+        assert_eq!(rewrite_iterator_skip_calls(&mut g), 1);
+        assert_operands_defined(&g);
+        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        assert_eq!(folded, 1, "the skip for-loop next must fold");
+        assert_eq!(adapter_yields(&g, &[10, 20, 30]), Vec::<i64>::new());
+    }
+
+    /// An `impl Iterator` override of `skip` keeps its call.
+    #[test]
+    fn iterator_skip_override_keeps_its_call() {
+        let mut g = FunctionGraph::new("test_iterator_skip_override");
+        let start = g.startblock;
+        let container = g.push_op_var(start, OpKind::ConstInt(0), true).unwrap();
+        let it = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let n = g.push_op_var(start, OpKind::ConstInt(1), true).unwrap();
+        let skipped = g
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: ["mycrate", "<impl Iterator>", "skip"]
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect(),
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: crate::model::call_args(vec![it, n]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(start, Some(skipped));
+        assert_eq!(rewrite_iterator_skip_calls(&mut g), 0);
+        assert_eq!(
+            g.blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .filter(|op| matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("skip")
+                ))
+                .count(),
+            1,
+            "overridden skip must keep its call"
+        );
+    }
+
+    /// `for b in le.iter_mut().skip(size) { *b = fill }` (`unpack_int`).
+    #[test]
+    fn unpack_int_iter_mut_skip_fill_loop_lowers() {
+        let (mut g, opt) = build_skip_for_loop(false, 2, true);
+        assert_eq!(rewrite_iterator_skip_calls(&mut g), 1);
+        assert_operands_defined(&g);
+        assert_skip_dest_same_as_iter(&g);
+        assert!(
+            g.blocks.iter().any(|b| {
+                b.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, .. } if field.name == "item"
+                    )
+                })
+            }),
+            "the loop body writes fill"
+        );
+        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        assert_eq!(folded, 1, "unpack skip for-loop next must fold");
+        assert_operands_defined(&g);
+        assert_eq!(
+            count_calls(&g, is_iterator_skip_target),
+            0,
+            "IterMut::skip residual must be gone"
+        );
+        assert!(
+            native_iter_next_count(&g) >= 1,
+            "ignore and/or the for-loop use __iter_next"
+        );
+        assert_eq!(adapter_yields(&g, &[10, 20, 30, 40]), vec![30, 40]);
     }
 
     /// `xs.iter().any(f)` becomes `next` + `call_mut` + a bool early-exit
@@ -4896,5 +6394,251 @@ mod tests {
             1,
             "synthesized next on the inner iterator"
         );
+    }
+
+    fn iterator_position_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "position"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_position_production_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: [
+                "slice",
+                "iter",
+                "Iter",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "position",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_position_identity_segments_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "position"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core",
+                "slice",
+                "iter",
+                "<Impl>",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "position",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn iterator_position_site(result_var: Variable) -> IteratorPositionSite {
+        IteratorPositionSite {
+            result_var,
+            call_once_owner: "test::closure".into(),
+            payload_ty: ValueType::Int,
+            payload_class_root: None,
+            args_tuple_suffix: "<i64>".into(),
+            inner_item_ty: ValueType::Int,
+            option_owner: "core::option::Option".into(),
+            some_owner: "core::option::Option::Some".into(),
+            index_ty: ValueType::Unsigned,
+            some_vsid: None,
+            none_vsid: None,
+        }
+    }
+
+    fn build_iterator_position_two_blocks() -> (FunctionGraph, Variable) {
+        let mut g = FunctionGraph::new("test_iterator_position");
+        let n = g.startblock;
+        let container = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            "some".to_string(),
+                            "container".to_string(),
+                            "make".to_string(),
+                        ],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(7), true).unwrap();
+        let (a, a_args) = g.create_block_with_arg_vars(2);
+        let it_a = a_args[0].clone();
+        let env_a = a_args[1].clone();
+        let found = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: iterator_position_target(),
+                    args: crate::model::call_args(vec![it_a, env_a]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(n, a, vec![it.clone(), env.clone()]);
+        g.set_goto(a, b, vec![found.clone()]);
+        (g, found)
+    }
+
+    #[test]
+    fn iterator_position_path_is_recognised() {
+        assert_eq!(
+            is_iterator_find_or_position_target(&iterator_position_target()),
+            Some(IteratorFindKind::Position)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&iterator_position_production_target()),
+            Some(IteratorFindKind::Position)
+        );
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::method("position", None)).is_none()
+        );
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::function_path(["user", "position"]))
+                .is_none()
+        );
+        assert!(is_iterator_find_or_position_target(&iterator_any_target()).is_none());
+        assert!(!is_iterator_any_target(&iterator_position_target()));
+        assert_eq!(
+            is_iterator_find_or_position_target(&iterator_position_identity_segments_target()),
+            Some(IteratorFindKind::Position),
+            "FUN_DECL_IDENT slice::iter::<Impl>::<impl Iterator<Iter>>::position is Iterator::position"
+        );
+    }
+
+    /// A user function named `position` stays a residual Call.
+    #[test]
+    fn user_fn_named_position_stays_a_normal_call() {
+        let target = CallTarget::function_path(["user", "position"]);
+        assert!(
+            is_iterator_find_or_position_target(&target).is_none(),
+            "leaf name position is not Iterator::position"
+        );
+        let mut g = FunctionGraph::new("user_position");
+        let n = g.startblock;
+        let it = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(1), true).unwrap();
+        let found = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target,
+                    args: crate::model::call_args(vec![it, env]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(n, Some(found));
+        let nexts = rewire_iterator_position_sites(&mut g, &[]);
+        assert!(
+            nexts.is_empty(),
+            "capture does not fire for a user fn named position"
+        );
+        assert_eq!(
+            count_calls(&g, |t| is_iterator_find_or_position_target(t)
+                == Some(IteratorFindKind::Position)),
+            0,
+            "user fn named position is not Iterator::position"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.as_slice() == ["user", "position"]
+            )),
+            1,
+            "user fn named position stays a normal call"
+        );
+    }
+
+    /// `xs.iter().position(f)` becomes `next` + `call_mut` + an
+    /// `Option<usize>` early-exit (`SomeList.iter` / `SomeIterator.next`,
+    /// then the predicate). The Opaque `position` residual must not
+    /// survive.
+    #[test]
+    fn rewrite_lowers_iterator_position_to_next_call_mut_option() {
+        let (mut g, found) = build_iterator_position_two_blocks();
+        let nexts = rewire_iterator_position_sites(&mut g, &[iterator_position_site(found)]);
+        assert_eq!(nexts.len(), 1, "the position chain must fold");
+        assert_eq!(
+            count_calls(&g, |t| is_iterator_find_or_position_target(t)
+                == Some(IteratorFindKind::Position)),
+            0,
+            "Iterator::position residual must be gone"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "call_mut")
+            ),
+            1,
+            "the Some arm calls the closure through call_mut"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "next")
+            ),
+            1,
+            "synthesized next on the inner iterator"
+        );
+        let has_some = g.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if name == "Some"
+            )
+        });
+        let has_none = g.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if name == "None"
+            )
+        });
+        assert!(has_some, "found arm emits Option::Some");
+        assert!(has_none, "exhausted arm emits Option::None");
     }
 }

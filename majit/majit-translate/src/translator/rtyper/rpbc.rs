@@ -822,7 +822,7 @@ pub(crate) mod tests {
             })
             .expect("indirect call survives rtyping");
         assert_eq!(indirect.0, &funcptr);
-        assert_eq!(indirect.1.as_ref().map(Vec::len), Some(1));
+        assert_eq!(indirect.1.as_ref().map(|g| g.len()), Some(1));
         assert!(indirect.2.is_none(), "rtyper must consume the family key");
     }
 
@@ -880,7 +880,7 @@ pub(crate) mod tests {
             })
             .expect("indirect call survives family fill");
         assert_eq!(indirect.0, &funcptr);
-        assert_eq!(indirect.1.as_ref().map(Vec::len), Some(2));
+        assert_eq!(indirect.1.as_ref().map(|g| g.len()), Some(2));
         assert!(indirect.2.is_none(), "rtyper must consume the family key");
     }
 

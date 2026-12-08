@@ -20079,6 +20079,11 @@ fn remap_op_renamings(
         OpKind::GetSlice { args } => OpKind::GetSlice {
             args: args.iter().map(|a| remap_value(a, aliases)).collect(),
         },
+        OpKind::ExtendWithCharp { lst, cp, count } => OpKind::ExtendWithCharp {
+            lst: remap_value(lst, aliases),
+            cp: remap_value(cp, aliases),
+            count: remap_value(count, aliases),
+        },
         OpKind::LoweredBlackholeOp { opname, args } => OpKind::LoweredBlackholeOp {
             opname: opname.clone(),
             args: args

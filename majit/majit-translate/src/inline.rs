@@ -1157,6 +1157,11 @@ pub(crate) fn remap_op_kind(
         OpKind::GetSlice { args } => OpKind::GetSlice {
             args: args.iter().map(&remap_var).collect(),
         },
+        OpKind::ExtendWithCharp { lst, cp, count } => OpKind::ExtendWithCharp {
+            lst: remap_var(lst),
+            cp: remap_var(cp),
+            count: remap_var(count),
+        },
         OpKind::LoweredBlackholeOp { opname, args } => OpKind::LoweredBlackholeOp {
             opname: opname.clone(),
             args: args.iter().map(|a| a.map_value(remap_var)).collect(),
@@ -1232,6 +1237,9 @@ pub fn op_variable_refs(kind: &OpKind) -> Vec<crate::flowspace::model::Variable>
         // descriptors, not values.
         OpKind::NewListClear { length, .. } => vec![clone_var(length)],
         OpKind::GetSlice { args } => args.iter().map(clone_var).collect(),
+        OpKind::ExtendWithCharp { lst, cp, count } => {
+            vec![clone_var(lst), clone_var(cp), clone_var(count)]
+        }
         OpKind::LoweredBlackholeOp { args, .. } => args
             .iter()
             .filter_map(|a| a.as_variable().map(clone_var))
@@ -1490,7 +1498,8 @@ pub fn is_pure_op(kind: &OpKind) -> bool {
         // `newlist` subclasses `HLOperation` (`operation.py`), not
         // `PureOperation`; its DCE authorization comes from the high-level
         // `simplify.py CanRemove` list alone.
-        | OpKind::NewList { .. } => false,
+        | OpKind::NewList { .. }
+        | OpKind::ExtendWithCharp { .. } => false,
         // `OpKind::ConstInt` / `OpKind::ConstFloat` materialize a
         // `Variable` for a literal in pyre's IR.  There
         // is NO upstream `int_constant` op — RPython's `Constant` is
@@ -1657,7 +1666,7 @@ pub fn can_remove_op(kind: &OpKind) -> bool {
         // `getslice` is absent from `simplify.py CanRemove` and is
         // raising at `lloperation.py:578`, so
         // `enum_ops_without_sideeffects()` does not add it either.
-        OpKind::GetSlice { .. } => false,
+        OpKind::GetSlice { .. } | OpKind::ExtendWithCharp { .. } => false,
         // `front::mir`'s function-item define-op stands for a `Constant`
         // (`model.py`); one left unread after a combinator names the
         // function directly goes the way of a dead constant.

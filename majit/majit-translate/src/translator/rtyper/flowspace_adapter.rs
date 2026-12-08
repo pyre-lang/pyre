@@ -2153,6 +2153,9 @@ pub(crate) fn op_canraise(kind: &OpKind) -> bool {
         | OpKind::RawStore { .. }
         | OpKind::GcLoadIndexed { .. }
         | OpKind::LoadThroughPtr { .. } => false,
+        // `rlist.py` `ll_extend_with_str_slice_startonly`: ovfcheck and
+        // `_ll_resize_ge` malloc raise MemoryError.
+        OpKind::ExtendWithCharp { .. } => true,
         // `core::cmp::{eq..ge}` / `core::slice::{len,iter}` /
         // `core::num::wrapping_mul` lower to pure, non-raising flowspace
         // ops (see `nonraising_core_bridge_opname`); classify the
@@ -4001,6 +4004,18 @@ pub fn translate_op(
             Ok(vec![FlowspaceOp::new("getslice", hl_args, result)])
         }
 
+        // `rlist.py` `ll_extend_with_str_slice_startonly` as
+        // `extend_with_charp(lst, cp, count)`.
+        OpKind::ExtendWithCharp { lst, cp, count } => {
+            let hl_args = vec![
+                lookup_operand(value_map, lst, op, "lst")?,
+                lookup_operand(value_map, cp, op, "cp")?,
+                lookup_operand(value_map, count, op, "count")?,
+            ];
+            let result = resolve_result_hlvalue(op, value_map)?;
+            Ok(vec![FlowspaceOp::new("extend_with_charp", hl_args, result)])
+        }
+
         // ─── `New` / `NewWithVtable` — boxing GC allocation ───
         // The model-graph op carries the boxing struct leaf `owner` and flows
         // straight to the codewriter/assembler (`new_with_vtable`).  For the
@@ -5807,6 +5822,7 @@ fn opkind_variant_name(kind: &OpKind) -> &'static str {
         OpKind::NewTuple { .. } => "NewTuple",
         OpKind::NewList { .. } => "NewList",
         OpKind::GetSlice { .. } => "GetSlice",
+        OpKind::ExtendWithCharp { .. } => "ExtendWithCharp",
         OpKind::RawLoad { .. } => "RawLoad",
         OpKind::RawStore { .. } => "RawStore",
         OpKind::GcLoadIndexed { .. } => "GcLoadIndexed",
@@ -11498,7 +11514,8 @@ mod tests {
             &[Some(s_obj), Some(s_root)],
             &std::collections::HashMap::new(),
         )
-        .expect("string-root cast must accept a PyObject instance");
+        .expect("string-root cast must accept a PyObject instance")
+        .expect("cast analyser returns a cell");
         assert!(
             matches!(s_dest, SomeValue::String(_)),
             "w_str_get_wtf8 dest must annotate SomeString, got {s_dest:?}"
@@ -13421,6 +13438,33 @@ mod tests {
         assert_eq!(translated[0].opname, "newlist_hint");
         assert_eq!(translated[0].args, vec![hint]);
         assert_eq!(translated[0].result, result);
+        assert!(op_canraise(&op.kind));
+    }
+
+    #[test]
+    fn translate_extend_with_charp_becomes_extend_with_charp() {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_extend_with_charp_fixture");
+        let vars = mint_vars(&mut graph, 3);
+        let lst = Hlvalue::Variable(Variable::new());
+        let cp = Hlvalue::Variable(Variable::new());
+        let count = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[0].clone(), lst.clone());
+        value_map.insert(vars[1].clone(), cp.clone());
+        value_map.insert(vars[2].clone(), count.clone());
+        let op = SpaceOperation {
+            result: None,
+            kind: OpKind::ExtendWithCharp {
+                lst: vars[0].clone(),
+                cp: vars[1].clone(),
+                count: vars[2].clone(),
+            },
+        };
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("ExtendWithCharp must lower as extend_with_charp");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "extend_with_charp");
+        assert_eq!(translated[0].args, vec![lst, cp, count]);
         assert!(op_canraise(&op.kind));
     }
 

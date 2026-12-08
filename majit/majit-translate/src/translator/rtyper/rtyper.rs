@@ -711,11 +711,17 @@ impl RPythonTyper {
 
     /// RPython `RPythonTyper.getprimitiverepr(self, lltype)`
     /// (`rtyper.py`).
+    ///
+    /// Upstream gates on `isinstance(lltype, Primitive)`. `Address`
+    /// is `lltype.Primitive("Address", NULL)` (`llmemory.py`), so
+    /// `hop.inputargs(llmemory.Address, …)` (`rbuiltin.py`
+    /// `rtype_raw_memcopy`) resolves through this cache to
+    /// `AddressRepr`.
     pub fn getprimitiverepr(&self, lltype: &LowLevelType) -> Result<Arc<dyn Repr>, TyperError> {
         if let Some(repr) = self.primitive_to_repr.borrow().get(lltype) {
             return Ok(repr.clone());
         }
-        if !is_primitive_lowleveltype(lltype) {
+        if !lltype.is_primitive() {
             return Err(TyperError::message(format!(
                 "There is no primitive repr for {:?}",
                 lltype
@@ -2735,6 +2741,10 @@ impl RPythonTyper {
             // allocate resized-list storage from the hint while keeping the
             // logical length zero and preserving the MemoryError edge.
             "newlist_hint" => super::rlist::rtype_newlist_hint(hop),
+            // `rlist.py` `ll_extend_with_str_slice_startonly` specialized
+            // to a CCHARP window: mint `_ll_list_resize_ge` then fill
+            // with `ll_setitem_fast`.
+            "extend_with_charp" => super::rlist::rtype_extend_with_charp(hop),
             // rtyper.py — `translate_op_alloc_and_set` calls the
             // free function `rlist.rtype_alloc_and_set(hop)` (`ll_newlist`
             // + `ll_alloc_and_set`). No per-Repr dispatch.
@@ -2915,27 +2925,6 @@ impl RPythonTyper {
             hop.spaceop.opname
         )))
     }
-}
-
-fn is_primitive_lowleveltype(lltype: &LowLevelType) -> bool {
-    matches!(
-        lltype,
-        LowLevelType::Void
-            | LowLevelType::Signed
-            | LowLevelType::Unsigned
-            | LowLevelType::SignedLongLong
-            | LowLevelType::SignedLongLongLong
-            | LowLevelType::UnsignedLongLong
-            | LowLevelType::UnsignedLongLongLong
-            | LowLevelType::Bool
-            | LowLevelType::Float
-            | LowLevelType::SingleFloat
-            | LowLevelType::LongFloat
-            | LowLevelType::Char
-            | LowLevelType::UniChar
-            | LowLevelType::Address
-            | LowLevelType::Number(_)
-    )
 }
 
 // HighLevelOp — `rtyper.py`.
@@ -7706,6 +7695,19 @@ mod tests {
 
         let out = hop.inputarg(&repr, 0).unwrap();
         assert_eq!(out, arg);
+    }
+
+    #[test]
+    fn getprimitiverepr_of_address_is_address_repr() {
+        // `llmemory.py`: `Address = lltype.Primitive("Address", NULL)`.
+        // `rtyper.py getprimitiverepr` then `getrepr(SomeAddress)` is
+        // the `AddressRepr` singleton (`raddress.py`).
+        let rtyper = make_rtyper_rc();
+        let repr = rtyper
+            .getprimitiverepr(&LowLevelType::Address)
+            .expect("Address is Primitive");
+        assert_eq!(repr.class_name(), "AddressRepr");
+        assert_eq!(repr.lowleveltype(), &LowLevelType::Address);
     }
 
     #[test]

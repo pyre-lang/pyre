@@ -183,6 +183,9 @@ pub enum OpKind {
     /// Rust `try_vec_with_capacity` spelling can enter the same annotator and
     /// rtyper path without translating the Rust allocator body.
     NewListHint,
+    /// `rlist.py` `ll_extend_with_str_slice_startonly` specialized to a
+    /// CCHARP window: `extend_with_charp(lst, cp, count)`.
+    ExtendWithCharp,
     /// `StringBuilder()` / `UnicodeBuilder()` construction.  A pyre
     /// adaptation of the RPython `rlib.rstring` ExtRegistryEntry ctor
     /// (`simple_call` on the builder class → `SomeStringBuilder`,
@@ -396,6 +399,7 @@ impl OpKind {
             "newtuple" => OpKind::NewTuple,
             "newlist" => OpKind::NewList,
             "newlist_hint" => OpKind::NewListHint,
+            "extend_with_charp" => OpKind::ExtendWithCharp,
             "newstringbuilder" => OpKind::NewStringBuilder,
             "newrustvec" => OpKind::NewRustVec,
             "newrustvec_fixed" => OpKind::NewRustVecFixed,
@@ -510,6 +514,7 @@ impl OpKind {
             OpKind::NewTuple => "newtuple",
             OpKind::NewList => "newlist",
             OpKind::NewListHint => "newlist_hint",
+            OpKind::ExtendWithCharp => "extend_with_charp",
             OpKind::NewStringBuilder => "newstringbuilder",
             OpKind::NewRustVec => "newrustvec",
             OpKind::NewRustVecFixed => "newrustvec_fixed",
@@ -649,6 +654,9 @@ impl OpKind {
             // Pyre's synthetic spelling of the one-argument
             // `newlist_hint(sizehint)` ExtRegistry specialization.
             OpKind::NewListHint => Some(1),
+            // `rlist.py` `ll_extend_with_str_slice_startonly` as
+            // `extend_with_charp(lst, cp, count)`.
+            OpKind::ExtendWithCharp => Some(3),
         }
     }
 
@@ -778,6 +786,7 @@ impl OpKind {
             | OpKind::NewDict
             | OpKind::NewList
             | OpKind::NewListHint
+            | OpKind::ExtendWithCharp
             | OpKind::NewStringBuilder
             | OpKind::NewRustVec
             | OpKind::NewRustVecFixed
@@ -921,6 +930,7 @@ impl OpKind {
             | OpKind::NewTuple
             | OpKind::NewList
             | OpKind::NewListHint
+            | OpKind::ExtendWithCharp
             | OpKind::NewStringBuilder
             | OpKind::NewRustVec
             | OpKind::NewRustVecFixed
@@ -981,6 +991,9 @@ impl OpKind {
             // `hop.exception_is_here()`; allocation failure is the only
             // exception admitted by the fallible Rust source helper.
             OpKind::NewListHint => &[MemoryError],
+            // `rlist.py` `ll_extend_with_str_slice_startonly`:
+            // `ovfcheck` → MemoryError and `_ll_resize_ge` malloc.
+            OpKind::ExtendWithCharp => &[MemoryError],
 
             // operation.py:728-731.
             OpKind::GetItem | OpKind::GetItemIdx | OpKind::SetItem | OpKind::DelItem => {
@@ -2692,6 +2705,13 @@ pub(crate) struct Specialization {
     pub can_only_throw: CanOnlyThrow,
 }
 
+/// `rffi.py` `CCHARP`: `SomePtr` whose lltype is that pointer.
+fn some_ptr_is_ccharp(s_p: &crate::annotator::model::SomePtr) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+    matches!(&*CCHARP, LowLevelType::Ptr(inner) if s_p.ll_ptrtype == **inner)
+}
+
 fn annotator_error_from_panic(
     payload: &(dyn std::any::Any + Send),
 ) -> Option<crate::annotator::model::AnnotatorError> {
@@ -3019,6 +3039,39 @@ impl HLOperation {
                         list.listdef.resize()?;
                         Ok(Some(SomeValue::List(list)))
                     }
+                    // `rlist.py` `ll_extend_with_str_slice_startonly` as
+                    // `extend_with_charp(lst, cp, count)`: SomeList +
+                    // SomePtr(CCHARP) + SomeInteger. `unaryop.py`
+                    // `SomeList.method_extend` resizes then
+                    // `method_append` (`listdef.generalize(s_item)`).
+                    // The destination list is the unsigned u8 item the
+                    // front produces (`s_uint`).
+                    // `annrpython.py consider_op` None → `s_ImpossibleValue`.
+                    OpKind::ExtendWithCharp => {
+                        if args_s.len() != 3 {
+                            return Err(AnnotatorError::new(format!(
+                                "extend_with_charp: expected (list, cp, count), got {}",
+                                args_s.len()
+                            )));
+                        }
+                        match (&args_s[0], &args_s[1], &args_s[2]) {
+                            (SomeValue::List(s_l), SomeValue::Ptr(s_p), SomeValue::Integer(_))
+                                if some_ptr_is_ccharp(s_p) =>
+                            {
+                                s_l.listdef.resize()?;
+                                s_l.listdef
+                                    .generalize(&crate::annotator::model::s_uint())
+                                    .map_err(|e| AnnotatorError::new(e.to_string()))?;
+                                Ok(None)
+                            }
+                            _ => Err(AnnotatorError::new(format!(
+                                "extend_with_charp: expected (SomeList, SomePtr(CCHARP), SomeInteger), got ({:?}, {:?}, {:?})",
+                                args_s[0].tag(),
+                                args_s[1].tag(),
+                                args_s[2].tag()
+                            ))),
+                        }
+                    }
                     // `StringBuilder()` construction — the ExtRegistryEntry
                     // `compute_result_annotation` yields `SomeStringBuilder`
                     // (rlib/rstring.py).  The optional `init_size` arg (an
@@ -3268,6 +3321,22 @@ mod tests {
         assert_eq!(OpKind::NewStringBuilder.arity(), None);
         // Allocation with identity → not a PureOperation (never constfolds).
         assert!(!OpKind::NewStringBuilder.pure());
+    }
+
+    #[test]
+    fn extend_with_charp_opname_classification() {
+        assert_eq!(OpKind::ExtendWithCharp.opname(), "extend_with_charp");
+        assert_eq!(
+            OpKind::from_opname("extend_with_charp"),
+            Some(OpKind::ExtendWithCharp)
+        );
+        assert_eq!(OpKind::ExtendWithCharp.dispatch(), Dispatch::None);
+        assert_eq!(OpKind::ExtendWithCharp.arity(), Some(3));
+        assert!(!OpKind::ExtendWithCharp.pure());
+        assert_eq!(
+            OpKind::ExtendWithCharp.canraise(),
+            &[BuiltinException::MemoryError]
+        );
     }
 
     #[test]

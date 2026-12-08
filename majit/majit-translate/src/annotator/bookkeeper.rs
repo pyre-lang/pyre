@@ -197,9 +197,46 @@ impl std::hash::Hash for PositionKey {
 pub fn analyzer_for(
     reg: &mut HashMap<String, super::builtin::BuiltinAnalyzer>,
     qualname: &str,
-    analyser: super::builtin::BuiltinAnalyzer,
+    analyser: fn(
+        bk: &Rc<Bookkeeper>,
+        args_s: &[Option<crate::annotator::model::SomeValue>],
+        kwds_s: &HashMap<String, Option<crate::annotator::model::SomeValue>>,
+    ) -> Result<
+        crate::annotator::model::SomeValue,
+        crate::annotator::model::AnnotatorError,
+    >,
 ) {
-    if reg.insert(qualname.to_string(), analyser).is_some() {
+    if reg
+        .insert(
+            qualname.to_string(),
+            super::builtin::BuiltinAnalyzer::Value(analyser),
+        )
+        .is_some()
+    {
+        panic!("bookkeeper.rs: duplicate BUILTIN_ANALYZERS entry for {qualname}");
+    }
+}
+
+/// `@analyzer_for` of an analyser that falls off the end
+/// (`llmemory.py` `ann_raw_memcopy` /
+/// `RawMemmoveEntry.compute_result_annotation`). `consider_op` binds
+/// Impossible.
+pub fn analyzer_for_no_result(
+    reg: &mut HashMap<String, super::builtin::BuiltinAnalyzer>,
+    qualname: &str,
+    analyser: fn(
+        bk: &Rc<Bookkeeper>,
+        args_s: &[Option<crate::annotator::model::SomeValue>],
+        kwds_s: &HashMap<String, Option<crate::annotator::model::SomeValue>>,
+    ) -> Result<(), crate::annotator::model::AnnotatorError>,
+) {
+    if reg
+        .insert(
+            qualname.to_string(),
+            super::builtin::BuiltinAnalyzer::NoResult(analyser),
+        )
+        .is_some()
+    {
         panic!("bookkeeper.rs: duplicate BUILTIN_ANALYZERS entry for {qualname}");
     }
 }

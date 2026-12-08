@@ -1890,15 +1890,11 @@ pub enum OpKind {
     },
     /// Indirect call — `funcptr` is the `Variable` carrying the callable
     /// (`ClassRepr.getclsfield` of `{vtable}.method_*`). `args` are the
-    /// full call arguments, including the receiver. `graphs` mirrors the
-    /// trailing `c_graphs` constant from `rpbc.py`: `Some(full_family)`
+    /// full call arguments, including the receiver. `graphs` is the
+    /// per-call snapshot of the family row
+    /// (`rpbc.py FunctionReprBase.call`
+    /// `hop.inputconst(Void, row_of_graphs.values())`): `Some(full_family)`
     /// when known, `None` otherwise.
-    ///
-    /// RPython: `rpython/rtyper/rpbc.py`
-    /// ```python
-    /// vlist.append(hop.inputconst(Void, row_of_graphs.values()))
-    /// v = hop.genop('indirect_call', vlist, resulttype=rresult)
-    /// ```
     /// Lowered downstream by `jtransform.py rewrite_op_indirect_call`.
     IndirectCall {
         funcptr: crate::flowspace::model::Variable,
@@ -2334,6 +2330,17 @@ pub enum OpKind {
     /// the legacy walker keeps the residual `slice::index` call instead.
     GetSlice {
         args: Vec<crate::flowspace::model::Variable>,
+    },
+
+    /// `rlist.py` `ll_extend_with_str_slice_startonly` as one high-level
+    /// operation: `extend_with_charp(lst, cp, count)`. The rtyper mints
+    /// a low-level helper (`_ll_list_resize_ge` then `ll_setitem_fast`
+    /// of each CCHARP byte). Annotator: SomeList + SomePtr(CCHARP) +
+    /// SomeInteger, `listdef.resize()`, no result cell.
+    ExtendWithCharp {
+        lst: crate::flowspace::model::Variable,
+        cp: crate::flowspace::model::Variable,
+        count: crate::flowspace::model::Variable,
     },
 
     /// A pre-lowered, register-shaped blackhole opcode emitted by the
@@ -8746,6 +8753,7 @@ fn model_op_llop_name(kind: &OpKind) -> Option<&str> {
         }
         OpKind::RawFree { .. } => "free",
         OpKind::GetSlice { .. } => "getslice",
+        OpKind::ExtendWithCharp { .. } => "extend_with_charp",
         OpKind::BinOp { op, .. } | OpKind::UnaryOp { op, .. } => op.as_str(),
         _ => return None,
     })
@@ -8804,7 +8812,7 @@ pub(crate) fn rec_op_has_side_effects(
             let Some(graphs) = graphs else {
                 return true;
             };
-            for path in graphs {
+            for path in graphs.iter() {
                 let Some(graph) = lookup.indirect_graph(path) else {
                     return true;
                 };
@@ -10541,6 +10549,12 @@ pub struct FunctionGraph {
     /// synthetic and test graphs, which fall back to `source_identity` /
     /// `owner_root`.
     pub funcobj_identity: Option<String>,
+    /// FunDecl identity `CallPath` (`registered_path_for_fun_decl` /
+    /// `identity_path_for_fun_decl`). GraphStore records this on the slot
+    /// at insert (`flowspace/objspace.py` `build_flow` / `FunctionGraph.func`).
+    /// Shared so copies of the graph carry the same object. `None` on
+    /// synthetic graphs with no FunDecl.
+    pub func_identity_path: Option<std::rc::Rc<crate::parse::CallPath>>,
     /// Caller's LLBC-local `FunDecl.def_id` of the declaration this graph
     /// was lowered from. Unique within that artefact only; graph lookup
     /// uses the registered path, never this number. `None` for synthetic
@@ -10786,6 +10800,7 @@ pub fn copygraph(graph: &FunctionGraph) -> FunctionGraph {
         name: graph.name.clone(),
         source_identity: graph.source_identity.clone(),
         funcobj_identity: graph.funcobj_identity.clone(),
+        func_identity_path: graph.func_identity_path.clone(),
         fun_decl_id: graph.fun_decl_id,
         owner_root: graph.owner_root.clone(),
         startblock: graph.startblock,
@@ -10962,6 +10977,7 @@ impl FunctionGraph {
             owner_root: None,
             source_identity: None,
             funcobj_identity: None,
+            func_identity_path: None,
             fun_decl_id: None,
             hints: Vec::new(),
             access_directly: false,
@@ -11083,6 +11099,11 @@ impl FunctionGraph {
 
     pub fn with_funcobj_identity(mut self, identity: impl Into<String>) -> Self {
         self.funcobj_identity = Some(identity.into());
+        self
+    }
+
+    pub fn with_func_identity_path(mut self, path: crate::parse::CallPath) -> Self {
+        self.func_identity_path = Some(std::rc::Rc::new(path));
         self
     }
 
