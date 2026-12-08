@@ -3864,11 +3864,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::root_scope_pin_roots_jit_abi",
         pyre_object::gc_roots::root_scope_pin_roots_jit_abi,
     );
-    pa2!(
+    cpa2!(
         &mut entries,
         "pyre_object::gc_roots::publish_one_at",
-        "gc_roots::publish_one_at",
-        pyre_object::gc_roots::publish_one_at,
+        "pyre_object::publish_one_at",
+        pyre_object::gc_roots::__majit_call_target_publish_one_at,
     );
     cpa1!(
         &mut entries,
@@ -3901,17 +3901,17 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::w_dict_getitem_str_hashed_w",
         pyre_object::dictmultiobject::__majit_call_target_w_dict_getitem_str_hashed_w,
     );
-    pa2!(
+    cpa2!(
         &mut entries,
         "pyre_object::gc_roots::get_at",
-        "gc_roots::get_at",
-        pyre_object::gc_roots::get_at,
+        "pyre_object::get_at",
+        pyre_object::gc_roots::__majit_call_target_get_at,
     );
-    pa3!(
+    cpa3!(
         &mut entries,
         "pyre_object::gc_roots::normalize_at",
-        "gc_roots::normalize_at",
-        pyre_object::gc_roots::normalize_at,
+        "pyre_object::normalize_at",
+        pyre_object::gc_roots::__majit_call_target_normalize_at,
     );
     // `mark_prebuilt_roots_dirty` sets the static `PREBUILT_ROOTS_DIRTY` bit,
     // and `try_gc_add_root` dispatches the TLS `GC_ADD_ROOT_HOOK` — both through
@@ -12427,10 +12427,12 @@ mod tests {
     #[test]
     fn jit_trace_fnaddrs_covers_root_scope_publish_one() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let expected = pyre_object::gc_roots::publish_one_at as *const () as usize as i64;
-        assert_eq!(bindings["pyre_object::gc_roots::publish_one_at"], expected,);
-        assert_eq!(bindings["gc_roots::publish_one_at"], expected);
-        let normalize = pyre_object::gc_roots::normalize_at as *const () as usize as i64;
+        let expected =
+            pyre_object::gc_roots::__majit_call_target_publish_one_at as *const () as usize as i64;
+        assert_eq!(bindings["pyre_object::gc_roots::publish_one_at"], expected);
+        assert_eq!(bindings["pyre_object::publish_one_at"], expected);
+        let normalize =
+            pyre_object::gc_roots::__majit_call_target_normalize_at as *const () as usize as i64;
         assert_eq!(bindings["pyre_object::gc_roots::normalize_at"], normalize);
     }
 
