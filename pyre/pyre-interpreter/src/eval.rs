@@ -1350,14 +1350,8 @@ pub unsafe fn walk_pyframe_roots_area(
                     walk_raw_wrapped_function_roots(*slot, visitor);
                 };
                 crate::importing::walk_import_roots_area(area.import_roots, &mut forward);
-                // The `_mapdict_caches` LOAD_METHOD `w_method` slots
-                // (mapdict.py:1418) and the stamped `w_globals` slots
-                // (`pycode.py frame_stores_global`) used to ride here
-                // as per-thread areas.  Their holder is an immortal code
-                // object that outlives the stamping thread, so they moved to
-                // process-global walkers registered in `pyre-jit::eval`
-                // (`mapdict_method_cache_root_walker`,
-                // `w_globals_stamped_code_root_walker`).
+                // A pre-hook code object's `w_globals` and `_mapdict_caches`
+                // enrol through the write barrier (`remember_young_pointer`).
             }
         }
     }

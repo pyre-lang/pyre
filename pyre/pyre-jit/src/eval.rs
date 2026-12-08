@@ -6490,22 +6490,17 @@ fn walk_parked_exception_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 /// forwards, as one root source.
 ///
 /// Every holder here is `malloc_typed` or a plain static, so the marker skips
-/// it and this walk is the only path to its contents. All three are
-/// process-global rather than per-mutator for the same reason: each outlives
-/// the thread that filled it. `w_globals` (`pycode.py frame_stores_global
-/// frame_stores_global`) is first-store-wins and `_mapdict_caches[i].w_method`
-/// (mapdict.py:1418) is filled once — as per-mutator areas their slots would
-/// lose their root at that thread's `unregister_mutator` while the holder
-/// stayed live. Compiled `W_SRE_Pattern` objects are ordinary managed
-/// instances (`interp_sre.py SRE_Pattern__new__`); their fields are traced
-/// from the object, not from a side table.
+/// it and this walk is the only path to its contents. All are process-global
+/// rather than per-mutator for the same reason: each outlives the thread that
+/// filled it. A pre-hook `PyCode` enrols in `prebuilt_root_objects` on its
+/// first young store (`remember_young_pointer`); compiled `W_SRE_Pattern`
+/// objects are ordinary managed instances (`interp_sre.py SRE_Pattern__new__`)
+/// and their fields are traced from the object.
 fn walk_immortal_store_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     walk_rbigint_parts_cache(visitor);
     pyre_interpreter::module::_io::walk_autoflusher_roots(|slot| {
         visit_pyobject_root(slot, visitor)
     });
-    w_globals_stamped_code_root_walker(visitor);
-    mapdict_method_cache_root_walker(visitor);
     unsafe {
         pyre_interpreter::objspace::std::mapdict::walk_map_attr_cache(&mut |slot| {
             visit_pyobject_root(&mut *slot, visitor);
@@ -7744,18 +7739,6 @@ fn visit_pyobject_root(
     let gcref: &mut majit_ir::GcRef =
         unsafe { &mut *(slot as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef) };
     visitor(gcref);
-}
-
-fn w_globals_stamped_code_root_walker(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    pyre_interpreter::pycode::walk_w_globals_stamped_code_roots(&mut |slot| {
-        visit_pyobject_root(slot, visitor);
-    });
-}
-
-fn mapdict_method_cache_root_walker(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    pyre_interpreter::pycode::walk_mapdict_method_cache_gc(&mut |slot| {
-        visit_pyobject_root(slot, visitor);
-    });
 }
 
 // GREEN_KEY_ALIASES removed: compile.py:269 parity — cross-loop cut

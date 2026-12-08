@@ -688,11 +688,6 @@ fn lookup_typer_by_qualname(qualname: &str) -> Option<BuiltinTyperFn> {
         "dummy_family"
         | "pyre_object.nestedscope.dummy_family"
         | "pyre_object::nestedscope::dummy_family" => Some(rtype_dummy_family),
-        "register_w_globals_stamped_code"
-        | "pyre_interpreter.pycode.register_w_globals_stamped_code"
-        | "pyre_interpreter::pycode::register_w_globals_stamped_code" => {
-            Some(rtype_register_w_globals_stamped_code)
-        }
         "error.pin" | "pyre_interpreter.error.pin" | "pyre_interpreter::error::<Impl>::pin" => {
             Some(rtype_error_pin)
         }
@@ -1813,38 +1808,6 @@ pub fn rtype_dummy_family(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -
         vec![Hlvalue::Constant(v_func)],
         GenopResult::Repr(r_result),
     ))
-}
-
-/// Residual `register_w_globals_stamped_code(obj)` (`pycode.py`
-/// `frame_stores_global`). Body reads `W_GLOBALS_STAMPED_CODES`.
-/// `dont_look_inside`. Result is Void.
-pub fn rtype_register_w_globals_stamped_code(
-    hop: &HighLevelOp,
-    _kwds_i: &HashMap<String, usize>,
-) -> RTypeResult {
-    use crate::translator::rtyper::lltypesystem::lltype::{
-        self, FuncType, functionptr_with_external_name,
-    };
-    use crate::translator::rtyper::rtyper::GenopResult;
-
-    let r_arg = arg_repr(hop, 0)?;
-    let r_result = hop.r_result.borrow().clone().ok_or_else(|| {
-        TyperError::message("rtype_register_w_globals_stamped_code: r_result missing".to_string())
-    })?;
-    let funcptr = functionptr_with_external_name(
-        FuncType {
-            args: vec![r_arg.lowleveltype().clone()],
-            result: r_result.lowleveltype().clone(),
-        },
-        "register_w_globals_stamped_code",
-        Some("register_w_globals_stamped_code".to_string()),
-    );
-    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
-    hop.exception_cannot_occur()?;
-    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
-    let mut vlist = vec![Hlvalue::Constant(v_func)];
-    vlist.extend(hop.inputargs(vec![ConvertedTo::Repr(r_arg.as_ref())])?);
-    Ok(hop.genop("direct_call", vlist, GenopResult::Repr(r_result)))
 }
 
 /// Residual `PyError::pin(&mut self, roots) -> usize` (`error.py`
@@ -6286,7 +6249,6 @@ mod tests {
         assert!(lookup_typer_by_qualname("sys_exc_info_code").is_some());
         assert!(lookup_typer_by_qualname("sys_exc_info_direct_fn").is_some());
         assert!(lookup_typer_by_qualname("dummy_family").is_some());
-        assert!(lookup_typer_by_qualname("register_w_globals_stamped_code").is_some());
         assert!(lookup_typer_by_qualname("error.pin").is_some());
     }
 

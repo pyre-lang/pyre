@@ -445,25 +445,6 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "pyre_object::nestedscope::dummy_family",
         dummy_family_cell,
     );
-    // Residual `register_w_globals_stamped_code` (`pycode.py`
-    // `frame_stores_global`). Body reads `W_GLOBALS_STAMPED_CODES`
-    // OnceLock; looking inside lifts that static as a FunctionPath.
-    // `dont_look_inside`; result is None (`void`).
-    analyzer_for(
-        &mut reg,
-        "register_w_globals_stamped_code",
-        register_w_globals_stamped_code_void,
-    );
-    analyzer_for(
-        &mut reg,
-        "pyre_interpreter.pycode.register_w_globals_stamped_code",
-        register_w_globals_stamped_code_void,
-    );
-    analyzer_for(
-        &mut reg,
-        "pyre_interpreter::pycode::register_w_globals_stamped_code",
-        register_w_globals_stamped_code_void,
-    );
     // Residual `PyError::pin` (`error.py` / `shadowstack.py` `push_roots`).
     // Looking inside unions intern `MutRef<PyError>` with intern
     // `PyErrorObject` (`binaryop.py` `pairtype(SomeInstance, SomeInstance).union`
@@ -4146,25 +4127,6 @@ fn dummy_family_cell(
         return Err(AnnotatorError::new("dummy_family() expects no arguments"));
     }
     Ok(bk.project_struct_field_type("*const CellFamily"))
-}
-
-/// Residual `register_w_globals_stamped_code(obj)` (`pycode.py`
-/// `frame_stores_global`). Body reads `W_GLOBALS_STAMPED_CODES`
-/// OnceLock and inserts into a host HashSet; looking inside lifts
-/// that static as a FunctionPath with no CallRegistry entry.
-/// `dont_look_inside`. Result is None (`void`).
-fn register_w_globals_stamped_code_void(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "register_w_globals_stamped_code() expects one positional argument",
-        ));
-    }
-    let _ = arg_at(args_s, 0, "register_w_globals_stamped_code");
-    Ok(s_none())
 }
 
 /// Residual `PyError::pin(&mut self, roots) -> usize` (`error.py`
@@ -9495,23 +9457,6 @@ mod tests {
         assert!(
             matches!(result, SomeValue::Instance(_) | SomeValue::Ptr(_)),
             "dummy_family is *const CellFamily, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn register_w_globals_stamped_code_returns_none() {
-        let bk = bk();
-        let obj = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
-        let result = call_builtin(
-            &bk,
-            "register_w_globals_stamped_code",
-            &[Some(obj)],
-            &no_kwds(),
-        )
-        .expect("register_w_globals_stamped_code annotates");
-        assert!(
-            matches!(result, SomeValue::None_(_)),
-            "register_w_globals_stamped_code is void, got {result:?}"
         );
     }
 
