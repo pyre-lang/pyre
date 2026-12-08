@@ -18211,12 +18211,7 @@ struct UnpackIntoJitDriver;
 impl UnpackIntoJitDriver {
     /// `generator.py` `jitdriver.jit_merge_point(pycode=pycode)`.
     ///
-    /// Void, matching RPython `jit_marker` (`extregistry.py`
-    /// `hop.genop(..., resulttype=lltype.Void)`). Greens come first, then
-    /// the live reds `w_gen`, `w_list`, and the pinned generator-slot Int.
-    /// A compiled finish is parked as an Int kind
-    /// (`call.rs` `unpack_into_compiled_kind`) rather than returned from
-    /// this marker.
+    /// Return the portal result when compiled execution completes.
     #[inline]
     fn jit_merge_point(
         &self,
@@ -18224,8 +18219,8 @@ impl UnpackIntoJitDriver {
         w_gen: PyObjectRef,
         w_list: PyObjectRef,
         root_base: i64,
-    ) {
-        crate::call::unpack_into_merge_point(pycode, w_gen, w_list, root_base);
+    ) -> Option<Result<(), crate::PyError>> {
+        crate::call::unpack_into_merge_point(pycode, w_gen, w_list, root_base)
     }
 }
 
@@ -18265,12 +18260,7 @@ impl FilterJitDriver {
     /// `functional.py` `_filter_jitdriver`
     /// `filter_jitdriver.jit_merge_point(reverse=..., callable_greenkey=..., greenkey=...)`.
     ///
-    /// Void, matching RPython `jit_marker` (`extregistry.py`
-    /// `hop.genop(..., resulttype=lltype.Void)`). Greens come first, then
-    /// the live reds `w_iterable`, `w_predicate`, and the pinned
-    /// iterator-slot Int. A compiled finish is parked as an Int kind
-    /// (`call.rs` `filter_compiled_kind`) rather than returned from this
-    /// marker: an Option result here is leftover-Unknown as a loop phi.
+    /// Return the portal result when compiled execution completes.
     #[inline]
     fn jit_merge_point(
         &self,
@@ -18280,7 +18270,7 @@ impl FilterJitDriver {
         w_iterable: PyObjectRef,
         w_predicate: PyObjectRef,
         root_base: i64,
-    ) {
+    ) -> Option<Result<PyObjectRef, crate::PyError>> {
         crate::call::filter_merge_point(
             reverse,
             callable_greenkey,
@@ -18299,12 +18289,6 @@ const filter_driver: FilterJitDriver = FilterJitDriver;
 /// enter the split portal (`warmspot.py rewrite_jit_merge_point` →
 /// `portal_runner`).
 ///
-/// `dont_look_inside`: `W_Filter.next_w` unrolls one iteration then *calls*
-/// `_filter_jitdriver`, whose `while True` is a backedge without
-/// `_jit_unroll_safe_`. `policy.py look_inside_graph` rejects a graph that
-/// `contains_loop`, so a parent Python trace sees a residual call. The
-/// filter driver still traces `filter_jitdriver_portal_portal`.
-#[majit_macros::dont_look_inside]
 fn filter_jitdriver(w_iterable: PyObjectRef, w_predicate: PyObjectRef, reverse: bool) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = pyre_object::gc_roots::pin_roots(&[w_iterable, w_predicate]);
@@ -18322,32 +18306,13 @@ fn filter_jitdriver(w_iterable: PyObjectRef, w_predicate: PyObjectRef, reverse: 
     let _ = pyre_object::gc_roots::pin_root(callable_greenkey);
     let callable_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let greenkey = iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(root_base));
-    crate::call::filter_portal_runner(
+    filter_jitdriver_portal(
         i64::from(reverse),
         pyre_object::gc_roots::shadow_stack_get(callable_slot),
         greenkey,
         pyre_object::gc_roots::shadow_stack_get(root_base),
         pyre_object::gc_roots::shadow_stack_get(root_base + 1),
     )
-}
-
-/// Word ABI for [`filter_jitdriver`]. `W_Filter.next_w` calls
-/// `_filter_jitdriver`; `PyResult` is not ResidualRet. `jit_may_force`
-/// residualizes the portal so a parent Python trace does not inline the
-/// search loop (`warmspot.py rewrite_jit_merge_point` → `portal_runner`).
-#[majit_macros::jit_may_force]
-pub extern "C" fn filter_jitdriver_jit_abi(
-    w_iterable: PyObjectRef,
-    w_predicate: PyObjectRef,
-    reverse: i64,
-) -> PyObjectRef {
-    match filter_jitdriver(w_iterable, w_predicate, reverse != 0) {
-        Ok(obj) => obj,
-        Err(err) => {
-            crate::call::set_call_error(err.clone());
-            crate::runtime_ops::jit_publish_residual_error_ref(err)
-        }
-    }
 }
 
 /// Split-portal body of `_filter_jitdriver`: the loop that starts at
@@ -18370,24 +18335,15 @@ pub fn filter_jitdriver_portal(
             as i64;
     let pred_slot = root_base + 1;
     loop {
-        filter_driver.jit_merge_point(
+        if let Some(result) = filter_driver.jit_merge_point(
             reverse,
             pyre_object::gc_roots::shadow_stack_get((root_base + 2) as usize),
             pyre_object::gc_roots::shadow_stack_get((root_base + 3) as usize),
             pyre_object::gc_roots::shadow_stack_get(root_base as usize),
             pyre_object::gc_roots::shadow_stack_get(pred_slot as usize),
             root_base,
-        );
-        // `warmspot.py` `DoneWithThisFrameRef` / `ExitFrameWithExceptionRef`
-        // analogue: the marker is Void, so a compiled match is an Int kind
-        // parked by `filter_merge_point`. Extra residual vs PyPy; the
-        // helpers are `dont_look_inside` so the annotator sees i64.
-        let kind = crate::call::filter_compiled_kind();
-        if kind == 1 {
-            return Ok(crate::call::filter_compiled_obj());
-        }
-        if kind == 2 {
-            return Err(crate::call::filter_compiled_take_err());
+        ) {
+            return result;
         }
         let w_obj = next(pyre_object::gc_roots::shadow_stack_get(root_base as usize))?;
         let _item_roots = pyre_object::gc_roots::push_roots();
@@ -18565,7 +18521,7 @@ pub(crate) fn generator_unpack_into_w(
         }
         let pycode_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root((*frame_ptr).pycode as PyObjectRef);
-        crate::call::unpack_into_w_portal_runner(
+        unpack_into_w_portal(
             pyre_object::gc_roots::shadow_stack_get(pycode_slot),
             pyre_object::gc_roots::shadow_stack_get(base),
             pyre_object::gc_roots::shadow_stack_get(base + 1),
@@ -18589,22 +18545,13 @@ pub fn unpack_into_w_portal(
     let root_base = pyre_object::gc_roots::pin_roots(&[w_gen, w_list, pycode]) as i64;
     let list_slot = root_base + 1;
     loop {
-        unpack_into_driver.jit_merge_point(
+        if let Some(result) = unpack_into_driver.jit_merge_point(
             pyre_object::gc_roots::shadow_stack_get((root_base + 2) as usize),
             pyre_object::gc_roots::shadow_stack_get(root_base as usize),
             pyre_object::gc_roots::shadow_stack_get(list_slot as usize),
             root_base,
-        );
-        // `warmspot.py` `handle_jitexception` `DoneWithThisFrameVoid` /
-        // `ExitFrameWithExceptionRef`: the marker is Void, so a compiled
-        // finish is an Int kind parked by the jd6 enter. Extra residual vs
-        // PyPy; the helpers are `dont_look_inside` so the annotator sees i64.
-        let kind = crate::call::unpack_into_compiled_kind();
-        if kind == 1 {
-            return Ok(());
-        }
-        if kind == 2 {
-            return Err(crate::call::unpack_into_compiled_take_err());
+        ) {
+            return result;
         }
         unsafe {
             let gen_obj = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
@@ -23182,18 +23129,7 @@ fn filter_next_unroll(obj: PyObjectRef, reverse: bool) -> PyResult {
         }
         let (w_predicate, w_iterable) =
             filter_owner_fields(pyre_object::gc_roots::shadow_stack_get(obj_slot), reverse);
-        // `W_Filter.next_w` returns `_filter_jitdriver`. Residual of that
-        // call is the word ABI (`filter_jitdriver_jit_abi`). Null is
-        // `take_call_error` after `set_call_error`, matching
-        // `call_user_function_with_ctx`.
-        let w_found = filter_jitdriver_jit_abi(w_iterable, w_predicate, i64::from(reverse));
-        if w_found.is_null() {
-            let err = crate::call::take_call_error().unwrap_or_else(crate::PyError::stop_iteration);
-            crate::runtime_ops::jit_clear_published_exception();
-            Err(err)
-        } else {
-            Ok(w_found)
-        }
+        filter_jitdriver(w_iterable, w_predicate, reverse)
     }
 }
 

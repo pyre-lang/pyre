@@ -6813,6 +6813,11 @@ impl<'a> Transformer<'a> {
                 self.rewrite_raw_owned_setfield(graph, op, base, field, value, ty, graph_name)
             }
             OpKind::FieldWrite {
+                base, field, value, ..
+            } if self.native_vec_field(field).is_some() => self
+                .rewrite_native_vec_store(graph, base, field, value)
+                .unwrap_or(RewriteResult::Keep),
+            OpKind::FieldWrite {
                 field, value, ty, ..
             } if self.config.lower_virtualizable => {
                 self.rewrite_op_setfield(op, field, value, ty, graph_name, graph)
@@ -10943,6 +10948,230 @@ impl<'a> Transformer<'a> {
         RewriteResult::Replace(ops)
     }
 
+    /// A RustVecRepr value is a header pointer; an inlined native field is
+    /// the header itself. Like `rclass.InstanceRepr.setfield` converting
+    /// through the field repr, transfer every component at this boundary.
+    fn native_vec_field(&self, field: &FieldDescriptor) -> Option<(usize, bool)> {
+        if field.vec_part.is_some() || field.scalar_word.is_some() || field.inline_vec {
+            return None;
+        }
+        let cc = self.callcontrol.as_deref()?;
+        let owner = field.owner_root.as_deref()?;
+        let ty = cc.field_type(owner, &field.name)?;
+        let word = crate::layout::target_word_size();
+        let declared = cc.struct_field_entries(owner).and_then(|rows| {
+            rows.iter()
+                .find(|row| row.name == field.name)
+                .and_then(|row| row.native_vec)
+        });
+        let optional = if let Some(optional) = declared {
+            optional
+        } else {
+            if ty.trim_start().starts_with(['&', '*']) {
+                return None;
+            }
+            if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(ty, word).is_some() {
+                true
+            } else if majit_ir::rvec::rust_vec_item_kind_for_spelling(ty, word).is_some() {
+                false
+            } else {
+                return None;
+            }
+        };
+        if !optional && field.taken_by_address && declared.is_none() {
+            return None;
+        }
+        let descr = cc.fielddescrof(0, owner, field.owner_id, &field.name)?;
+        let offset = descr.as_field_descr()?.offset();
+        // A translated tuple/class can store the canonical header pointer.
+        // Only native storage reserves the whole by-value header.
+        let layout = cc.struct_layout_for(owner)?;
+        let end = layout
+            .fields
+            .iter()
+            .filter(|row| row.offset > offset)
+            .map(|row| row.offset)
+            .min()
+            .unwrap_or(layout.size);
+        if end < offset + 3 * word {
+            return None;
+        }
+        Some((offset, optional))
+    }
+
+    fn native_vec_word(field: &FieldDescriptor, base: usize, offset: usize) -> FieldDescriptor {
+        let mut word = field.clone();
+        word.name = format!("{}.__native_word_{offset}", field.name);
+        word.taken_by_address = false;
+        word.scalar_word = Some(crate::model::ScalarFieldWord {
+            offset: base + offset,
+            size: crate::layout::target_word_size(),
+            width: crate::model::ScalarFieldWidth::Unsigned,
+        });
+        word
+    }
+
+    fn native_vec_bin(
+        graph: &mut FunctionGraph,
+        ops: &mut Vec<SpaceOperation>,
+        name: &str,
+        lhs: crate::flowspace::model::Variable,
+        rhs: crate::flowspace::model::Variable,
+    ) -> crate::flowspace::model::Variable {
+        let result =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        ops.push(SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::BinOp {
+                op: name.into(),
+                lhs,
+                rhs,
+                result_ty: ValueType::Int,
+            },
+        });
+        result
+    }
+
+    fn rewrite_native_vec_store(
+        &mut self,
+        graph: &mut FunctionGraph,
+        base: &crate::flowspace::model::Variable,
+        field: &FieldDescriptor,
+        value: &LinkArg,
+    ) -> Option<RewriteResult> {
+        let (base_offset, optional) = self.native_vec_field(field)?;
+        let LinkArg::Value(value) = value else {
+            return None;
+        };
+        let word = crate::layout::target_word_size();
+        let layout = crate::vec_layout::layout_for_word(word);
+        let (value, mut ops) = self.coerce_operand_to_int(graph, value);
+        let mut source = value.clone();
+        let mut masks = None;
+        if optional {
+            let zero = raw_list_const_int(graph, &mut ops, 0);
+            let present = Self::native_vec_bin(graph, &mut ops, "ne", value.clone(), zero.clone());
+            let mask = Self::native_vec_bin(graph, &mut ops, "sub", zero, present);
+            let all = raw_list_const_int(graph, &mut ops, usize::MAX);
+            let inverse = Self::native_vec_bin(graph, &mut ops, "xor", mask.clone(), all);
+            // A null Option must never be dereferenced. The destination is
+            // live storage even for None; its old words are masked away.
+            let (address, cast) = self.coerce_operand_to_int(graph, base);
+            ops.extend(cast);
+            let offset = raw_list_const_int(graph, &mut ops, base_offset);
+            let address = Self::native_vec_bin(graph, &mut ops, "add", address, offset);
+            let fallback = Self::native_vec_bin(graph, &mut ops, "and", address, inverse.clone());
+            source = Self::native_vec_bin(graph, &mut ops, "or", value, fallback);
+            masks = Some((mask, inverse));
+        }
+        let mut words = Vec::new();
+        for offset in [layout.cap_offset, layout.ptr_offset, layout.len_offset] {
+            let mut value = raw_list_header_load(graph, &mut ops, &source, offset, word, None);
+            if let Some((mask, inverse)) = &masks {
+                value = Self::native_vec_bin(graph, &mut ops, "and", value, mask.clone());
+                let none = if offset == layout.cap_offset {
+                    1usize << (word * 8 - 1)
+                } else if offset == layout.ptr_offset {
+                    word
+                } else {
+                    0
+                };
+                let none = raw_list_const_int(graph, &mut ops, none);
+                let none = Self::native_vec_bin(graph, &mut ops, "and", none, inverse.clone());
+                value = Self::native_vec_bin(graph, &mut ops, "or", value, none);
+            }
+            words.push((offset, value));
+        }
+        for (offset, value) in words {
+            ops.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: base.clone(),
+                    field: Self::native_vec_word(field, base_offset, offset),
+                    value: LinkArg::Value(value),
+                    ty: ValueType::Unsigned,
+                },
+            });
+        }
+        Some(RewriteResult::Replace(ops))
+    }
+
+    fn rewrite_native_vec_read(
+        &mut self,
+        graph: &mut FunctionGraph,
+        op: &SpaceOperation,
+        field: &FieldDescriptor,
+        graph_name: &str,
+    ) -> Option<RewriteResult> {
+        let (base_offset, optional) = self.native_vec_field(field)?;
+        let OpKind::FieldRead { base, .. } = &op.kind else {
+            return None;
+        };
+        let result = op.result.as_ref()?;
+        let word = crate::layout::target_word_size();
+        let layout = crate::vec_layout::layout_for_word(word);
+        let mut ops = Vec::new();
+        let mut words = Vec::new();
+        for offset in [layout.cap_offset, layout.ptr_offset, layout.len_offset] {
+            let value = graph
+                .alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+            ops.push(SpaceOperation {
+                result: Some(value.clone()),
+                kind: OpKind::FieldRead {
+                    base: base.clone(),
+                    field: Self::native_vec_word(field, base_offset, offset),
+                    ty: ValueType::Unsigned,
+                    pure: false,
+                },
+            });
+            words.push((offset, value));
+        }
+        // Copy the by-value header before a collecting user of it. An
+        // interior raw pointer into a movable owner cannot escape here
+        // (`jtransform.Transformer.rewrite_op_getsubstruct`).
+        let header =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        let size = raw_list_const_int(graph, &mut ops, 3 * word);
+        let target = CallTarget::function_path(majit_ir::rvec::VEC_HEADER_MALLOC.split("::"));
+        let malloc = SpaceOperation {
+            result: Some(header.clone()),
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![size.clone()]),
+                result_ty: ValueType::Int,
+            },
+        };
+        match self.rewrite_op_direct_call(
+            &malloc,
+            &target,
+            &[size],
+            &ValueType::Int,
+            graph_name,
+            graph,
+        ) {
+            RewriteResult::Replace(malloc) => ops.extend(malloc),
+            RewriteResult::Keep => ops.push(malloc),
+            _ => unreachable!("raw header allocation cannot be an identity"),
+        }
+        for (offset, value) in &words {
+            raw_list_header_store(graph, &mut ops, &header, *offset, word, value.clone());
+        }
+        let value = if optional {
+            let none = raw_list_const_int(graph, &mut ops, 1usize << (word * 8 - 1));
+            let present = Self::native_vec_bin(graph, &mut ops, "ne", words[0].1.clone(), none);
+            let zero = raw_list_const_int(graph, &mut ops, 0);
+            let mask = Self::native_vec_bin(graph, &mut ops, "sub", zero, present);
+            Self::native_vec_bin(graph, &mut ops, "and", header, mask)
+        } else {
+            header
+        };
+        result.set_concretetype(Some(
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+        ));
+        self.aliases.insert(result.clone(), value);
+        Some(RewriteResult::Replace(ops))
+    }
+
     /// RPython `rpython/jit/codewriter/jtransform.py rewrite_op_getfield`.
     ///
     /// Virtualizable lowering takes precedence (RPython `self.vable_array_vars`
@@ -10976,6 +11205,10 @@ impl<'a> Transformer<'a> {
         graph_name: &str,
         graph: &mut FunctionGraph,
     ) -> RewriteResult {
+        if let Some(result) = self.rewrite_native_vec_read(graph, op, field, graph_name) {
+            return result;
+        }
+
         // jtransform.py `if self.is_typeptr_getset(op): return
         // self.handle_getfield_typeptr(op)` — checked before anything else,
         // as upstream does.  Upstream also folds a Constant receiver to its
@@ -31126,11 +31359,9 @@ mod tests {
             assert!(
                 ops.iter().any(|op| matches!(
                     &op.kind,
-                    OpKind::ConstFnAddr {
-                        value: 0x1000,
-                        symbolic: false,
-                        ..
-                    }
+                    OpKind::CallResidual { funcptr: CallFuncPtr::Target(target), .. }
+                        if cc.fnaddr_binding_for_target(target).addr == 0x1000
+                            && !cc.fnaddr_binding_for_target(target).symbolic
                 )),
                 "{name}: fnaddr is the HELPER_FNADDRS binding: {ops:?}"
             );
@@ -53771,6 +54002,141 @@ mod tests {
             &item,
         )));
         v
+    }
+
+    #[test]
+    fn native_vec_field_transfer_copies_all_three_words() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        let word = crate::layout::target_word_size();
+        let layout = crate::vec_layout::layout_for_word(word);
+        for optional in [false, true] {
+            let owner = "fixture::VecOwner";
+            let mut cc = CallControl::new();
+            let mut fields = crate::front::StructFieldRegistry::default();
+            fields.fields.insert(
+                owner.into(),
+                vec![
+                    crate::front::semantic::FieldRow::named(
+                        "items",
+                        if optional {
+                            "Option<Vec<PyObjectRef>>"
+                        } else {
+                            "*mut Vec<PyObjectRef>"
+                        },
+                    )
+                    .with_native_vec(Some(optional)),
+                ],
+            );
+            cc.set_struct_fields(fields);
+            cc.set_struct_layout(
+                majit_ir::descr::StructId::from_canonical(owner),
+                StructLayout {
+                    size: 4 * word,
+                    align: word,
+                    gckind: GcKind::Gc,
+                    repr_transparent: false,
+                    fields: vec![StructFieldLayout {
+                        name: "items".into(),
+                        offset: word,
+                        size: word,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::Type::Int,
+                        rank: None,
+                    }],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: Default::default(),
+                },
+            );
+            let mut graph = FunctionGraph::new("native_vec_roundtrip");
+            let base = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let source = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let field = FieldDescriptor::new("items", Some(owner.into()));
+            let config = GraphTransformConfig::default();
+            let mut t = Transformer::new(&config).with_callcontrol(&mut cc);
+            let Some(RewriteResult::Replace(ops)) = t.rewrite_native_vec_store(
+                &mut graph,
+                &base,
+                &field,
+                &LinkArg::Value(source.clone()),
+            ) else {
+                panic!("native field store");
+            };
+            let offsets: Vec<_> = ops
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::FieldWrite { field, .. } => Some(field.scalar_word.unwrap().offset),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                offsets,
+                vec![
+                    word + layout.cap_offset,
+                    word + layout.ptr_offset,
+                    word + layout.len_offset
+                ]
+            );
+            let loads: Vec<_> = ops
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::RawLoad { offset, .. } => Some(const_int_of(&ops, offset)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                loads,
+                vec![
+                    layout.cap_offset as i64,
+                    layout.ptr_offset as i64,
+                    layout.len_offset as i64
+                ]
+            );
+            if optional {
+                assert!(
+                    ops.iter()
+                        .any(|op| matches!(op.kind, OpKind::BinOp { ref op, .. } if op == "or")),
+                    "None must select live storage instead of dereferencing null"
+                );
+            }
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let read = SpaceOperation {
+                result: Some(result),
+                kind: OpKind::FieldRead {
+                    base,
+                    field: field.clone(),
+                    ty: ValueType::Unsigned,
+                    pure: false,
+                },
+            };
+            let Some(RewriteResult::Replace(ops)) =
+                t.rewrite_native_vec_read(&mut graph, &read, &field, "native_vec_roundtrip")
+            else {
+                panic!("native field read");
+            };
+            let offsets: Vec<_> = ops
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::FieldRead { field, .. } => Some(field.scalar_word.unwrap().offset),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                offsets,
+                vec![
+                    word + layout.cap_offset,
+                    word + layout.ptr_offset,
+                    word + layout.len_offset
+                ]
+            );
+            assert_eq!(
+                ops.iter()
+                    .filter(|op| matches!(op.kind, OpKind::RawStore { .. }))
+                    .count(),
+                3
+            );
+        }
     }
 
     fn const_int_of(ops: &[SpaceOperation], var: &crate::flowspace::model::Variable) -> i64 {

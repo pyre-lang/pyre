@@ -215,6 +215,16 @@ impl JitWordRet for crate::PyError {
     }
 }
 
+/// `annmodel.SomeInstance` with `can_be_None`: the carrier is a value,
+/// and None is the null pointer (`rclass.InstanceRepr.convert_const`).
+impl JitWordRet for Option<crate::PyError> {
+    type Reg = i64;
+
+    fn into_reg(self) -> Self::Reg {
+        self.map_or(0, JitWordRet::into_reg)
+    }
+}
+
 /// The residual word is `last_exc_value`: a `PyErrorObject *` or a
 /// `W_BaseException *`. `error_carrier_edges` `land_from_exc_object`
 /// rebuilds the carrier (`exceptiontransform.py` `except OperationError
@@ -342,6 +352,24 @@ mod tests {
     fn result_ok_i64() {
         let value: Result<i64, crate::PyError> = Ok(7);
         assert_eq!(value.into_reg(), 7);
+    }
+
+    #[test]
+    fn optional_error_residual_returns_the_value_without_raising() {
+        assert_eq!(None::<crate::PyError>.into_reg(), 0);
+        let err = crate::PyError::type_error("optional residual value");
+        let word = err.0.as_ptr() as usize as i64;
+        let previous = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get());
+        assert_eq!(Some(err).into_reg(), word);
+        assert_eq!(
+            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
+            previous
+        );
+        crate::call::set_call_error(crate::PyError::from_raw(word as _));
+        let addr = crate::residual_word_addr!(fn 0, crate::call::take_call_error);
+        let take: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
+        assert_eq!(take(), word);
+        assert_eq!(take(), 0);
     }
 
     #[test]

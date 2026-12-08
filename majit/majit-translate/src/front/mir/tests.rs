@@ -19689,6 +19689,31 @@ fn object_pointer_owned_vec_tys() -> (
     )
 }
 
+#[test]
+fn native_vec_field_metadata_survives_header_pointer_annotation() {
+    let (borrow, value, unit, types) = object_pointer_owned_vec_tys();
+    let llbc = std_extern_call_fixture_with_types(
+        "native_vec_field",
+        &["fixture", "consume"],
+        &[value.clone()],
+        unit,
+        types,
+    );
+    for (ty, expected) in [
+        (value.clone(), Some(false)),
+        (borrow, None),
+        (serde_json::json!({"RawPtr": [value, "Mut"]}), None),
+    ] {
+        let field: majit_charon_reader::ullbc::FieldDecl =
+            serde_json::from_value(serde_json::json!({"name": "items", "ty": ty})).unwrap();
+        let row = super::field_row_from_decl(0, &field, "*mut Vec<*mut u8>", &llbc);
+        assert_eq!(row.native_vec, expected);
+        let encoded = serde_json::to_vec(&row).unwrap();
+        let decoded: crate::front::semantic::FieldRow = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.native_vec, expected);
+    }
+}
+
 fn lower_vec_extend_call(
     caller: &str,
     callee: &[&str],
@@ -20041,10 +20066,13 @@ fn option_of_object_vec_as_deref_is_items_or_null_gcarray() {
         }),
         "overlay is one header word, not a tagged Option; ops={ops:?}"
     );
+    // `rlist.ListRepr` represents None as a null list pointer. A shared
+    // borrow of the lowered nullable header aliases that word; it does
+    // not add another pointer indirection inside the translated graph.
     assert!(
-        ops.iter()
+        !ops.iter()
             .any(|op| matches!(&op.kind, OpKind::RawLoad { .. })),
-        "interior &Option<Vec> as_deref loads the overlay word; ops={ops:?}"
+        "the nullable header argument is already the overlay word; ops={ops:?}"
     );
 }
 

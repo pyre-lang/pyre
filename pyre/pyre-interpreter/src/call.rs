@@ -716,7 +716,7 @@ type ListExtendMergeFn = fn(
     w_list: PyObjectRef,
     i: i64,
     root_base: i64,
-);
+) -> Option<Result<i64, crate::PyError>>;
 majit_gc::oncelock_fn_static!(static LIST_EXTEND_MERGE_HOOK: OnceLock<ListExtendMergeFn>);
 
 pub fn register_list_extend_merge_hook(f: ListExtendMergeFn) {
@@ -733,88 +733,10 @@ pub fn list_extend_merge_point(
     w_list: PyObjectRef,
     i: i64,
     root_base: i64,
-) {
-    if let Some(f) = LIST_EXTEND_MERGE_HOOK.get() {
-        f(strategy_type, greenkey, w_iterator, w_list, i, root_base);
-    }
-}
-
-thread_local! {
-    /// `DoneWithThisFrameInt` analogue for jd3. 0 = fall through into the
-    /// drain body; 1 = compiled append-count parked in [`LIST_EXTEND_COMPILED_I`];
-    /// 2 = compiled exception parked in [`LIST_EXTEND_COMPILED_EXC`]
-    /// (`warmspot.py` `handle_jitexception` / `ExitFrameWithExceptionRef`).
-    static LIST_EXTEND_COMPILED_KIND: Cell<i64> = const { Cell::new(0) };
-    /// Append count parked when [`LIST_EXTEND_COMPILED_KIND`] is 1.
-    static LIST_EXTEND_COMPILED_I: Cell<i64> = const { Cell::new(0) };
-    /// Exception parked when [`LIST_EXTEND_COMPILED_KIND`] is 2.
-    static LIST_EXTEND_COMPILED_EXC: Cell<i64> = const { Cell::new(0) };
-}
-
-/// `warmspot.py` `handle_jitexception` `DoneWithThisFrameInt`: the compiled
-/// `_do_extend_from_iterable` drain finished and returns `i`.
-pub fn park_list_extend_done(i: i64) {
-    LIST_EXTEND_COMPILED_KIND.with(|c| c.set(1));
-    LIST_EXTEND_COMPILED_I.with(|c| c.set(i));
-    LIST_EXTEND_COMPILED_EXC.with(|c| c.set(0));
-}
-
-/// `warmspot.py` `handle_jitexception` `ExitFrameWithExceptionRef`.
-pub fn park_list_extend_err(mut err: crate::PyError) {
-    LIST_EXTEND_COMPILED_KIND.with(|c| c.set(2));
-    LIST_EXTEND_COMPILED_I.with(|c| c.set(0));
-    LIST_EXTEND_COMPILED_EXC.with(|c| c.set(err.to_exc_object() as i64));
-}
-
-/// Int kind parked by a compiled jd3 enter. Clears the slot.
-///
-/// `dont_look_inside`: TLS `.with` is leftover-Unknown to the annotator.
-/// `extern "C"` so `jit_fnaddr.rs` `cp0!` can publish the word ABI.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn list_extend_compiled_kind() -> i64 {
-    LIST_EXTEND_COMPILED_KIND.with(|slot| {
-        let kind = slot.get();
-        slot.set(0);
-        kind
-    })
-}
-
-/// Append count parked when [`list_extend_compiled_kind`] was 1. Clears the slot.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn list_extend_compiled_i() -> i64 {
-    LIST_EXTEND_COMPILED_I.with(|slot| {
-        let i = slot.get();
-        slot.set(0);
-        i
-    })
-}
-
-/// Exception parked when [`list_extend_compiled_kind`] was 2. Clears the
-/// exception slot. `dont_look_inside` so the portal loop has no
-/// `Result<(), PyError>` shell.
-#[majit_macros::dont_look_inside]
-pub fn list_extend_compiled_take_err() -> crate::PyError {
-    let word = LIST_EXTEND_COMPILED_EXC.with(|slot| {
-        let word = slot.get();
-        slot.set(0);
-        word
-    });
-    unsafe { crate::PyError::from_exc_object(word as PyObjectRef) }
-}
-
-/// Shadow-stack root walker for the parked jd3 exception. The object is
-/// reachable from nothing else between the merge-point hook and the
-/// portal's kind check, and compilation in the hook can collect.
-pub fn walk_list_extend_compiled_exc(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    LIST_EXTEND_COMPILED_EXC.with(|slot| unsafe {
-        crate::eval::walk_raw_exception_cell_area(slot as *const _, visitor)
-    });
-}
-
-/// Address of this thread's parked-exception cell, for the per-mutator
-/// `PyFrameRootArea` (`rthread.py` `_trace_tlref`).
-pub(crate) fn capture_list_extend_compiled_exc_area() -> *const Cell<i64> {
-    LIST_EXTEND_COMPILED_EXC.with(|slot| slot as *const _)
+) -> Option<Result<i64, crate::PyError>> {
+    LIST_EXTEND_MERGE_HOOK
+        .get()
+        .and_then(|f| f(strategy_type, greenkey, w_iterator, w_list, i, root_base))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `_do_extend_jitdriver`.
@@ -847,14 +769,6 @@ pub fn list_extend_portal_runner(
 /// `greenkey` is `iterator_greenkey`; `w_iterable` and `w_predicate` are
 /// the pinned reds; `root_base` is the pinned iterator-slot Int red.
 ///
-/// The hook still returns `Option<PyResult>` (`DoneWithThisFrameRef` /
-/// `ExitFrameWithExceptionRef` in `warmspot.py` `ll_portal_runner`). The
-/// marker itself is Void (`rlib/jit.py`
-/// `ext_enter_leave_marker_compute_result_annotation` → `s_None`;
-/// `extregistry.py` `hop.genop('jit_marker', ..., resulttype=lltype.Void)`),
-/// so [`filter_merge_point`] parks the Option and the portal reads it as
-/// an Int kind after the marker. An Option result on the marker inside
-/// the portal loop is leftover-Unknown to the rtyper.
 type FilterMergeFn = fn(
     reverse: i64,
     callable_greenkey: PyObjectRef,
@@ -869,24 +783,8 @@ pub fn register_filter_merge_hook(f: FilterMergeFn) {
     let _ = FILTER_MERGE_HOOK.set(f);
 }
 
-thread_local! {
-    /// `DoneWithThisFrameRef` analogue for jd4. 0 = fall through into the
-    /// skip body; 1 = compiled match parked in [`FILTER_COMPILED_OBJ`];
-    /// 2 = compiled exception parked in [`FILTER_COMPILED_OBJ`]
-    /// (`warmspot.py` `ExitFrameWithExceptionRef`).
-    static FILTER_COMPILED_KIND: Cell<i64> = const { Cell::new(0) };
-    /// Matching object parked when [`FILTER_COMPILED_KIND`] is 1.
-    static FILTER_COMPILED_OBJ: Cell<i64> = const { Cell::new(0) };
-}
-
-/// Called from `FilterJitDriver::jit_merge_point`. Void, matching RPython
-/// `jit_marker`. The JIT hook's Option is parked for
-/// [`filter_compiled_kind`] / [`filter_compiled_obj`].
-///
-/// `dont_look_inside`: the TLS `.with` reads have no extractable graph
-/// (`stack_check.rs` `TL_JIT_PENDING_EXCEPTION`).
+/// Return a completed portal result, or continue the interpreted portal.
 #[inline]
-#[majit_macros::dont_look_inside]
 pub fn filter_merge_point(
     reverse: i64,
     callable_greenkey: PyObjectRef,
@@ -894,8 +792,8 @@ pub fn filter_merge_point(
     w_iterable: PyObjectRef,
     w_predicate: PyObjectRef,
     root_base: i64,
-) {
-    let parked = FILTER_MERGE_HOOK.get().and_then(|f| {
+) -> Option<Result<PyObjectRef, crate::PyError>> {
+    FILTER_MERGE_HOOK.get().and_then(|f| {
         f(
             reverse,
             callable_greenkey,
@@ -904,67 +802,7 @@ pub fn filter_merge_point(
             w_predicate,
             root_base,
         )
-    });
-    match parked {
-        None => {
-            FILTER_COMPILED_KIND.with(|c| c.set(0));
-            FILTER_COMPILED_OBJ.with(|c| c.set(0));
-        }
-        Some(Ok(obj)) => {
-            FILTER_COMPILED_KIND.with(|c| c.set(1));
-            FILTER_COMPILED_OBJ.with(|c| c.set(obj as i64));
-        }
-        Some(Err(mut err)) => {
-            FILTER_COMPILED_KIND.with(|c| c.set(2));
-            FILTER_COMPILED_OBJ.with(|c| c.set(err.to_exc_object() as i64));
-        }
-    }
-}
-
-/// Int kind parked by [`filter_merge_point`]. Clears the slot.
-///
-/// `dont_look_inside`: TLS `.with` is leftover-Unknown to the annotator.
-/// `extern "C"` so `jit_fnaddr.rs` `cp0!` can publish the word ABI.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn filter_compiled_kind() -> i64 {
-    FILTER_COMPILED_KIND.with(|slot| {
-        let kind = slot.get();
-        slot.set(0);
-        kind
     })
-}
-
-/// Matching object parked when [`filter_compiled_kind`] was 1. Clears the slot.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn filter_compiled_obj() -> PyObjectRef {
-    FILTER_COMPILED_OBJ.with(|slot| {
-        let obj = slot.get();
-        slot.set(0);
-        obj as PyObjectRef
-    })
-}
-
-/// Exception parked when [`filter_compiled_kind`] was 2. Clears the object
-/// slot. `dont_look_inside` so the portal loop has no `Result<(), PyError>`
-/// shell (`unpackiterable` host-boundary `drain_jit_pending_exception`).
-#[majit_macros::dont_look_inside]
-pub fn filter_compiled_take_err() -> crate::PyError {
-    unsafe { crate::PyError::from_exc_object(filter_compiled_obj()) }
-}
-
-/// Shadow-stack root walker for the parked jd4 match. The object is
-/// reachable from nothing else between the merge-point hook and the
-/// portal's kind check, and compilation in the hook can collect.
-pub fn walk_filter_compiled_obj(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    FILTER_COMPILED_OBJ.with(|slot| unsafe {
-        crate::eval::walk_raw_exception_cell_area(slot as *const _, visitor)
-    });
-}
-
-/// Address of this thread's parked-match cell, for the per-mutator
-/// `PyFrameRootArea` (`rthread.py` `_trace_tlref`).
-pub(crate) fn capture_filter_compiled_area() -> *const Cell<i64> {
-    FILTER_COMPILED_OBJ.with(|slot| slot as *const _)
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `filter_jitdriver`.
@@ -1012,90 +850,29 @@ pub fn filter_portal_runner(
 /// jd6 (`generator.py` `unpack_into`) merge-point hook.
 /// `pycode` is the green; `w_gen` and `w_list` are the pinned reds;
 /// `root_base` is the pinned generator-slot Int red.
-type UnpackIntoMergeFn =
-    fn(pycode: PyObjectRef, w_gen: PyObjectRef, w_list: PyObjectRef, root_base: i64);
+type UnpackIntoMergeFn = fn(
+    pycode: PyObjectRef,
+    w_gen: PyObjectRef,
+    w_list: PyObjectRef,
+    root_base: i64,
+) -> Option<Result<(), crate::PyError>>;
 majit_gc::oncelock_fn_static!(static UNPACK_INTO_MERGE_HOOK: OnceLock<UnpackIntoMergeFn>);
 
 pub fn register_unpack_into_merge_hook(f: UnpackIntoMergeFn) {
     let _ = UNPACK_INTO_MERGE_HOOK.set(f);
 }
 
-thread_local! {
-    /// `DoneWithThisFrameVoid` analogue for jd6. 0 = fall through into the
-    /// drain body; 1 = compiled drain finished; 2 = compiled exception
-    /// parked in [`UNPACK_INTO_COMPILED_EXC`]
-    /// (`warmspot.py` `handle_jitexception` / `ExitFrameWithExceptionRef`).
-    static UNPACK_INTO_COMPILED_KIND: Cell<i64> = const { Cell::new(0) };
-    /// Exception parked when [`UNPACK_INTO_COMPILED_KIND`] is 2.
-    static UNPACK_INTO_COMPILED_EXC: Cell<i64> = const { Cell::new(0) };
-}
-
-/// Called from `UnpackIntoJitDriver::jit_merge_point`. No-op until the JIT
-/// installs the hook.
+/// Return a completed portal result, or continue the interpreted portal.
 #[inline]
 pub fn unpack_into_merge_point(
     pycode: PyObjectRef,
     w_gen: PyObjectRef,
     w_list: PyObjectRef,
     root_base: i64,
-) {
-    if let Some(f) = UNPACK_INTO_MERGE_HOOK.get() {
-        f(pycode, w_gen, w_list, root_base);
-    }
-}
-
-/// `warmspot.py` `handle_jitexception` `DoneWithThisFrameVoid`: the compiled
-/// `unpack_into_w` drain finished.
-pub fn park_unpack_into_done() {
-    UNPACK_INTO_COMPILED_KIND.with(|c| c.set(1));
-    UNPACK_INTO_COMPILED_EXC.with(|c| c.set(0));
-}
-
-/// `warmspot.py` `handle_jitexception` `ExitFrameWithExceptionRef`.
-pub fn park_unpack_into_err(mut err: crate::PyError) {
-    UNPACK_INTO_COMPILED_KIND.with(|c| c.set(2));
-    UNPACK_INTO_COMPILED_EXC.with(|c| c.set(err.to_exc_object() as i64));
-}
-
-/// Int kind parked by a compiled jd6 enter. Clears the slot.
-///
-/// `dont_look_inside`: TLS `.with` is leftover-Unknown to the annotator.
-/// `extern "C"` so `jit_fnaddr.rs` `cp0!` can publish the word ABI.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn unpack_into_compiled_kind() -> i64 {
-    UNPACK_INTO_COMPILED_KIND.with(|slot| {
-        let kind = slot.get();
-        slot.set(0);
-        kind
-    })
-}
-
-/// Exception parked when [`unpack_into_compiled_kind`] was 2. Clears the
-/// exception slot. `dont_look_inside` so the portal loop has no
-/// `Result<(), PyError>` shell.
-#[majit_macros::dont_look_inside]
-pub fn unpack_into_compiled_take_err() -> crate::PyError {
-    let word = UNPACK_INTO_COMPILED_EXC.with(|slot| {
-        let word = slot.get();
-        slot.set(0);
-        word
-    });
-    unsafe { crate::PyError::from_exc_object(word as PyObjectRef) }
-}
-
-/// Shadow-stack root walker for the parked jd6 exception. The object is
-/// reachable from nothing else between the merge-point hook and the
-/// portal's kind check, and compilation in the hook can collect.
-pub fn walk_unpack_into_compiled_exc(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    UNPACK_INTO_COMPILED_EXC.with(|slot| unsafe {
-        crate::eval::walk_raw_exception_cell_area(slot as *const _, visitor)
-    });
-}
-
-/// Address of this thread's parked-exception cell, for the per-mutator
-/// `PyFrameRootArea` (`rthread.py` `_trace_tlref`).
-pub(crate) fn capture_unpack_into_compiled_exc_area() -> *const Cell<i64> {
-    UNPACK_INTO_COMPILED_EXC.with(|slot| slot as *const _)
+) -> Option<Result<(), crate::PyError>> {
+    UNPACK_INTO_MERGE_HOOK
+        .get()
+        .and_then(|f| f(pycode, w_gen, w_list, root_base))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `unpack_into`.

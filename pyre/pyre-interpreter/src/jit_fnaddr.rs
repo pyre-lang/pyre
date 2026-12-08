@@ -87,6 +87,11 @@ impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
 /// `PyError` is `#[repr(transparent)]` over `NonNull<PyObject>` — one `'r'` word.
 impl ResidualSlot for crate::PyError {}
+// The transparent NonNull carrier supplies the null niche. This is a
+// returned value (`rclass.InstanceRepr.convert_const`), not an exception exit.
+impl ResidualRet for Option<crate::PyError> {}
+const _: () =
+    assert!(std::mem::size_of::<Option<crate::PyError>>() == std::mem::size_of::<usize>());
 
 /// `RootScope` is one `usize` (`gc_roots.rs` `root_scope_payload_is_one_word`).
 /// The CALL_KW `_match_signature` walk residual-calls `push_roots`; without a
@@ -1310,6 +1315,17 @@ pub mod word_publish {
         }
         fn into_reg(self) -> i64 {
             self.as_raw() as usize as i64
+        }
+    }
+
+    impl WordAbi for Option<crate::PyError> {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        unsafe fn from_reg(reg: i64) -> Self {
+            (reg != 0).then(|| crate::PyError::from_raw(reg as usize as _))
+        }
+        fn into_reg(self) -> i64 {
+            crate::jit_word_adapter::JitWordRet::into_reg(self)
         }
     }
 
@@ -7370,9 +7386,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::call::set_call_error",
         crate::call::set_call_error,
     );
-    // `take_call_error` deliberately remains unpublished: it returns an error
-    // as a value, so routing it through `BH_LAST_EXC_VALUE` would convert the
-    // returned value into a raise.
+    // `SomeInstance.can_be_None`: return the nullable error carrier as a
+    // value. The generic word adapter does not publish an exception for it.
+    p0!(
+        &mut entries,
+        "pyre_interpreter::call::take_call_error",
+        crate::call::take_call_error,
+    );
     p0!(
         &mut entries,
         "pyre_interpreter::call::clear_call_error",
@@ -7421,47 +7441,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::stack_check::drain_jit_pending_exception",
         crate::stack_check::drain_jit_pending_exception_jit_abi,
     );
-    // jd3 `DoneWithThisFrameInt` analogue: Void marker then Int kind /
-    // parked append-count. Both helpers are `dont_look_inside` TLS takes
-    // (`call.rs` `list_extend_compiled_kind` / `list_extend_compiled_i`).
-    cp0!(
-        &mut entries,
-        "pyre_interpreter::call::list_extend_compiled_kind",
-        crate::call::list_extend_compiled_kind,
-    );
-    cp0!(
-        &mut entries,
-        "pyre_interpreter::call::list_extend_compiled_i",
-        crate::call::list_extend_compiled_i,
-    );
-    // jd4 `DoneWithThisFrameRef` analogue: Void marker then Int kind /
-    // parked object. Both helpers are `dont_look_inside` TLS takes
-    // (`call.rs` `filter_compiled_kind` / `filter_compiled_obj`).
-    cp0!(
-        &mut entries,
-        "pyre_interpreter::call::filter_compiled_kind",
-        crate::call::filter_compiled_kind,
-    );
-    cpa0!(
-        &mut entries,
-        "pyre_interpreter::call::filter_compiled_obj",
-        "pyre_interpreter::filter_compiled_obj",
-        crate::call::filter_compiled_obj,
-    );
-    cpa3!(
-        &mut entries,
-        "pyre_interpreter::baseobjspace::filter_jitdriver_jit_abi",
-        "pyre_interpreter::filter_jitdriver_jit_abi",
-        crate::baseobjspace::filter_jitdriver_jit_abi,
-    );
-    // jd6 `DoneWithThisFrameVoid` analogue: Void marker then Int kind.
-    // `dont_look_inside` TLS take (`call.rs` `unpack_into_compiled_kind`).
-    cp0!(
-        &mut entries,
-        "pyre_interpreter::call::unpack_into_compiled_kind",
-        crate::call::unpack_into_compiled_kind,
-    );
-
     // `ncells` / `npure_cellvars` take a `CodeObject` and carry
     // `#[elidable_cannot_raise]`.  `call.rs:has_cannot_raise_assertion`
     // only honours the assertion when `function_fnaddrs.contains_key(p)`,

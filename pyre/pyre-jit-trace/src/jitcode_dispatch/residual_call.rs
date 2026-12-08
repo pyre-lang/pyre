@@ -88,20 +88,6 @@ static COMPARE_VALUE_FROM_TAG_FNADDRS: std::sync::LazyLock<std::collections::Has
 static NEWUTF8_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| fnaddr_set(|name| name.ends_with("w_str_from_storage_and_length")));
 
-/// `W_Filter.next_w` residual of `_filter_jitdriver` (`jit_may_force` word
-/// ABI). `rewrite_jit_merge_point` classifies that call recursive; the
-/// codewriter residualizes this wrapper instead of `portal_runner_adr`.
-static FILTER_JITDRIVER_JIT_ABI_FNADDR: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
-    walker_published_fnaddr(
-        &[
-            "pyre_interpreter::baseobjspace::filter_jitdriver_jit_abi",
-            "pyre_interpreter::filter_jitdriver_jit_abi",
-        ],
-        pyre_interpreter::residual_word_addr!(3, pyre_interpreter::filter_jitdriver_jit_abi,)
-            as i64,
-    )
-});
-
 /// Residuals that only materialise a `PyError` into a `W_BaseException` (or
 /// the reverse).
 ///
@@ -5278,14 +5264,10 @@ fn records_inside_transparent_helper(addr: i64) -> bool {
 }
 
 /// Portal-runner residual: `portal_runner_adr` (`do_recursive_call` /
-/// `direct_assembler_call`) or the filter next_w ABI wrapper that
-/// residualizes `_filter_jitdriver`.
+/// `direct_assembler_call`).
 fn is_jitdriver_portal_residual(addr: i64) -> bool {
     if addr <= 0 {
         return false;
-    }
-    if addr == *FILTER_JITDRIVER_JIT_ABI_FNADDR {
-        return true;
     }
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return false;

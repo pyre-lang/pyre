@@ -920,7 +920,7 @@ fn do_extend_from_iterable(
     let greenkey = crate::baseobjspace::iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(
         root_base + 1,
     ));
-    let n = crate::call::list_extend_portal_runner(
+    let n = list_extend_portal(
         greenkey,
         pyre_object::gc_roots::shadow_stack_get(root_base + 1),
         pyre_object::gc_roots::shadow_stack_get(root_base),
@@ -968,7 +968,7 @@ impl ListExtendJitDriver {
         w_list: PyObjectRef,
         i: i64,
         root_base: i64,
-    ) {
+    ) -> Option<Result<i64, crate::PyError>> {
         crate::call::list_extend_merge_point(
             strategy_type,
             greenkey,
@@ -976,7 +976,7 @@ impl ListExtendJitDriver {
             w_list,
             i,
             root_base,
-        );
+        )
     }
 }
 
@@ -1009,24 +1009,15 @@ pub fn list_extend_portal(
                 list_slot as usize,
             )) as i64
         };
-        list_extend_driver.jit_merge_point(
+        if let Some(result) = list_extend_driver.jit_merge_point(
             strategy_type,
             pyre_object::gc_roots::shadow_stack_get((root_base + 2) as usize),
             pyre_object::gc_roots::shadow_stack_get(root_base as usize),
             pyre_object::gc_roots::shadow_stack_get(list_slot as usize),
             i,
             root_base,
-        );
-        // `warmspot.py` `handle_jitexception` `DoneWithThisFrameInt` /
-        // `ExitFrameWithExceptionRef`: the marker is Void, so a compiled
-        // finish is an Int kind parked by the jd3 enter. Extra residual vs
-        // PyPy; the helpers are `dont_look_inside` so the annotator sees i64.
-        let kind = crate::call::list_extend_compiled_kind();
-        if kind == 1 {
-            return Ok(crate::call::list_extend_compiled_i());
-        }
-        if kind == 2 {
-            return Err(crate::call::list_extend_compiled_take_err());
+        ) {
+            return result;
         }
         match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(root_base as usize))
         {

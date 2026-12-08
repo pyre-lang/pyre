@@ -7118,7 +7118,19 @@ fn field_row_from_decl(
     ty: impl Into<String>,
     llbc: &Llbc,
 ) -> crate::front::semantic::FieldRow {
+    let declared = tyref_node(&field.ty, llbc).and_then(|node| strip_ty_indirections(node, llbc));
+    let native_vec =
+        if declared.is_some_and(|node| node.get("Ref").is_some() || node.get("RawPtr").is_some()) {
+            None
+        } else if views::tyref_rust_vec_item_kind(&field.ty, llbc).is_some() {
+            Some(false)
+        } else if views::tyref_option_of_rust_vec_item_kind(&field.ty, llbc).is_some() {
+            Some(true)
+        } else {
+            None
+        };
     field_decl_row(index, field, ty)
+        .with_native_vec(native_vec)
         .with_atomic(lltype::tyref_atomic_arg(&field.ty, llbc).is_some())
         .with_fieldless_enum(
             lltype::tyref_is_fieldless_enum_free(&field.ty, llbc)

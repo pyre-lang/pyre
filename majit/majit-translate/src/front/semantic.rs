@@ -241,6 +241,10 @@ pub struct FieldRow {
     pub is_fieldless_enum: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_rustc_pointer_niche: bool,
+    /// Native by-value Vec storage; true is Option<Vec>. The annotation
+    /// spelling may be a header pointer, but the field contains three words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_vec: Option<bool>,
 }
 
 impl FieldRow {
@@ -253,6 +257,7 @@ impl FieldRow {
             raw_owned: None,
             is_fieldless_enum: false,
             is_rustc_pointer_niche: false,
+            native_vec: None,
         }
     }
 
@@ -265,7 +270,13 @@ impl FieldRow {
             raw_owned: None,
             is_fieldless_enum: false,
             is_rustc_pointer_niche: false,
+            native_vec: None,
         }
+    }
+
+    pub fn with_native_vec(mut self, optional: Option<bool>) -> Self {
+        self.native_vec = optional;
+        self
     }
 
     pub fn with_atomic(mut self, is_atomic: bool) -> Self {
@@ -338,6 +349,8 @@ impl<'de> Deserialize<'de> for FieldRow {
                 is_fieldless_enum: bool,
                 #[serde(default)]
                 is_rustc_pointer_niche: bool,
+                #[serde(default)]
+                native_vec: Option<bool>,
             },
         }
         match De::deserialize(deserializer)? {
@@ -350,6 +363,7 @@ impl<'de> Deserialize<'de> for FieldRow {
                 raw_owned,
                 is_fieldless_enum,
                 is_rustc_pointer_niche,
+                native_vec,
             } => Ok(Self {
                 name,
                 ty,
@@ -358,6 +372,7 @@ impl<'de> Deserialize<'de> for FieldRow {
                 raw_owned,
                 is_fieldless_enum,
                 is_rustc_pointer_niche,
+                native_vec,
             }),
         }
     }
