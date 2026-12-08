@@ -981,10 +981,12 @@ jobs:
     # thing it needs from the rest of CI is the extracted LLBC, which is an
     # artifact download.
     #
-    # The job is the acceptance test (19-34 min), the GC root bracket gate
-    # (1-2 min) and the skip-subject ratchet (15-23 min): 36-53 min on the
-    # runs of 2026-10-19, and one run whose acceptance test took 34 min was
-    # cancelled at 60 inside the ratchet.
+    # The job is the acceptance test (18-34 min), the whole-artefact census
+    # tests (8 min), and the GC root bracket gate (4 min). The skip-subject
+    # ratchet moved to `pyre-check-linux` (dynasm), which already runs the
+    # release `pyre-jit-trace` prepass over the same Linux LLBC set, avoiding
+    # ~20 min of duplicate `pyre-interpreter`/`pyre-module`/`pyre-jit-trace`
+    # compilation and prepass work here.
     timeout-minutes: 75
     steps:
     - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -1054,40 +1056,6 @@ jobs:
       run: |
         cargo build -p majit-translate --release --example gc-root-reachability
         python3 scripts/check-gc-root-brackets.py
-
-    # The graphs the two-phase rtyper prepass still Skips to the legacy walker
-    # (#346), held to a shrinking list of names rather than a count: a family
-    # closed and a family reopened cancel in a total, and the reopening is the
-    # one worth catching.
-    #
-    # The reading costs a build script rerun, not a second pipeline: the
-    # prepass already runs inside `pyre-jit-trace`'s, and MAJIT_DECLINE_LOG
-    # only asks the gate it already passes through to print what it declined.
-    # This job is where that is cheapest -- the artefacts are on disk and
-    # `majit-translate` is warm from the acceptance test above.
-    #
-    # The baseline is per platform, and only this job measures one, so a fresh
-    # platform has none and the gate says so rather than passing. The refreshed
-    # file is uploaded below so seeding it is a download, not a Linux box.
-    - name: Check the rtyper skip subjects
-      id: rtyper-skip
-      run: python3 scripts/check-rtyper-skip-subjects.py
-    # Scoped to the step above, not to the job: an earlier step failing leaves
-    # no census on disk, and refreshing then would report a second failure
-    # about the first one's absence.
-    - name: Refresh the skip-subject baseline for download
-      if: failure() && steps.rtyper-skip.outcome == 'failure'
-      # `--no-build` reads the stderr the failed step already produced, so this
-      # re-reads the run that failed rather than measuring a second one.
-      run: python3 scripts/check-rtyper-skip-subjects.py --no-build --update
-    - name: Upload the refreshed skip-subject baseline
-      if: failure() && steps.rtyper-skip.outcome == 'failure'
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      with:
-        name: rtyper-skip-subjects-${{ runner.os }}-${{ runner.arch }}
-        path: majit/rtyper-skip-subjects.*.txt
-        retention-days: 7
-        if-no-files-found: error
 
   codspeed-benchmarks:
     name: CodSpeed benchmarks (ubuntu-24.04)
@@ -1362,6 +1330,7 @@ jobs:
       shell: bash
       run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
     - name: Build pyre backends
+      id: build-pyre
       # Split from the run below only so that the two are timed apart. One
       # invocation reports one duration for a build plus a measurement, and
       # this job's 90-minute cap bounds their sum, so nothing today says which
@@ -1393,9 +1362,18 @@ jobs:
       # Linux dynasm leg carries wasm too, because it is the leg that
       # installed the wasm32 target and the one whose release `pyre-dynasm`
       # the wasm codegen tests below need.
+      #
+      # On Linux dynasm, arm `MAJIT_DECLINE_LOG=1` so the release
+      # `pyre-jit-trace` prepass that already runs here emits the decline
+      # census into `target/release/build/pyre-jit-trace/*/run/stderr` (wasm32
+      # writes under `target/wasm32-unknown-unknown/release/build/`). The
+      # skip-subject ratchet step below then reads it with `--no-build` in
+      # under a second instead of re-running the ~20 min prepass in
+      # `dispatcher-graph-linux`.
       env:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
+        MAJIT_DECLINE_LOG: ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && '1' || '' }}
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} --build=only
     - name: Upload generated JIT cache (non-Linux)
       # Hand `pyre-dynasm`'s release-built `pyre-jit-trace` prepass cache to
@@ -1598,6 +1576,38 @@ jobs:
       run: |
         sudo sysctl -w vm.overcommit_memory=1 || echo "note: could not relax overcommit; fork-heavy modules may report ENOMEM"
         ${{ steps.cpython.outputs.python-path }} pyre/cpython_tests/run.py --backend dynasm --baseline pyre/cpython_tests/baseline.json --jobs 3 --timeout 600
+    # The graphs the two-phase rtyper prepass still Skips to the legacy walker
+    # (#346), held to a shrinking list of names rather than a count: a family
+    # closed and a family reopened cancel in a total, and the reopening is the
+    # one worth catching.
+    #
+    # Reads the build-script stderr `Build pyre backends` just emitted under
+    # `MAJIT_DECLINE_LOG=1` (`--no-build`), so this gate costs <1 s instead of
+    # ~20 min of duplicate release compilation + prepass in
+    # `dispatcher-graph-linux`. Placed last so a skip-subject drift never skips
+    # any runtime suite step and `--update` never dirties the working tree for
+    # earlier steps, while `!cancelled()` ensures an earlier runtime failure
+    # never hides a skip-subject regression.
+    - name: Check the rtyper skip subjects
+      id: rtyper-skip
+      if: ${{ !cancelled() && runner.os == 'Linux' && matrix.backend == 'dynasm' && steps.build-pyre.outcome == 'success' }}
+      run: python3 scripts/check-rtyper-skip-subjects.py --no-build
+    # Scoped to the step above, not to the job: an earlier step failing leaves
+    # no census on disk, and refreshing then would report a second failure
+    # about the first one's absence.
+    - name: Refresh the skip-subject baseline for download
+      if: ${{ failure() && steps.rtyper-skip.outcome == 'failure' }}
+      # `--no-build` reads the stderr the failed step already produced, so this
+      # re-reads the run that failed rather than measuring a second one.
+      run: python3 scripts/check-rtyper-skip-subjects.py --no-build --update
+    - name: Upload the refreshed skip-subject baseline
+      if: ${{ failure() && steps.rtyper-skip.outcome == 'failure' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: rtyper-skip-subjects-${{ runner.os }}-${{ runner.arch }}
+        path: majit/rtyper-skip-subjects.*.txt
+        retention-days: 7
+        if-no-files-found: error
     - name: Print macOS crash reports
       # A pyre binary killed by a signal leaves only `exited -11` in the
       # runner output above. macOS's ReportCrash writes the faulting thread's
