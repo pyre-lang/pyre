@@ -12073,11 +12073,13 @@ fn mut_u8_local_len_shadow(arg_count: u64, window: bool) -> Option<usize> {
     .expect("mut u8 Locals");
     let llbc = window_llbc(vec![], vec![]);
     super::pair_len_shadows_of(
+        "test",
         &locals,
         &llbc,
         &[false, false],
         &[false, false],
         &[false, false],
+        &[],
         &[],
         &[false, false],
         &[false, window],

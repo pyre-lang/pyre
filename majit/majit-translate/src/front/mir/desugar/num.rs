@@ -2509,6 +2509,7 @@ impl<'a> Lowering<'a> {
                     nolength,
                     gckind,
                     pure: true,
+                    taken_by_address: false,
                 },
             ));
         }
