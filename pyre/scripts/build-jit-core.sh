@@ -14,9 +14,13 @@ fi
 python3 pyre/scripts/extract-llbc.py majit-rlib pyre-object pyre-interpreter pyre-jit
 # Without `pyre-module`, `pyre-jit-trace`'s prepass neither links nor hashes
 # `pyre-module` and does not read its artefact.
+PREPASS_FEATURE=prepass
+if [ "${PYRE_PREPASS_CACHE_ONLY:-0}" = "1" ]; then
+    PREPASS_FEATURE=cache-restore
+fi
 if [ "$MODE" = check ]; then
-    exec cargo check -p pyrex --bin pyre-dynasm --no-default-features --features dynasm,mimalloc
+    exec cargo check -p pyrex --bin pyre-dynasm --no-default-features --features "dynasm,${PREPASS_FEATURE},mimalloc"
 fi
 # The `jit-core` profile writes `target/jit-core/pyre-dynasm`; measure it with
 # `python3 pyre/check.py --build no --backend dynasm target/jit-core/pyre-dynasm`.
-exec cargo build --profile jit-core -p pyrex --bin pyre-dynasm --no-default-features --features dynasm,mimalloc
+exec cargo build --profile jit-core -p pyrex --bin pyre-dynasm --no-default-features --features "dynasm,${PREPASS_FEATURE},mimalloc"

@@ -7,15 +7,21 @@ repository.workspace = true
 description = "JIT compiler integration for pyre interpreter"
 
 [features]
-default = ["dynasm", "prepass", "pyre-module"]
+default = ["dynasm", "prepass", "pyre-module", "prepass-module"]
 # The binary links `pyre-module`; the prepass then translates its modules too.
 pyre-module = ["pyre-jit-trace/pyre-module"]
+# Cache-only restore mode for `pyre-jit-trace`: restores pre-built generated
+# tables from the content cache without compiling host `majit-translate` /
+# `pyre-interpreter` / `pyre-module` build-dependencies.
+cache-restore = ["pyre-jit-trace/cache-restore"]
 # `pyre-jit-trace`'s translation prepass. Forwarded rather than inherited
 # through that dependency's defaults so an LLBC extraction pass of this crate
-# (`--no-default-features --features dynasm`) can leave it off; every other
-# build wants it, and a dependant that turns this crate's defaults off must
-# name it (`pyre-wasm` does).
+# (`--no-default-features --features dynasm`) or a `cache-restore` build can
+# leave it off; every other build wants it, and a dependant that turns this
+# crate's defaults off must name `prepass` / `prepass-module` or
+# `cache-restore`.
 prepass = ["pyre-jit-trace/prepass"]
+prepass-module = ["pyre-module", "prepass", "pyre-jit-trace/prepass-module"]
 cranelift = ["majit-backend-cranelift", "majit-metainterp/cranelift", "pyre-jit-trace/cranelift"]
 dynasm = ["majit-backend-dynasm", "majit-metainterp/dynasm", "pyre-jit-trace/dynasm"]
 # Build opt-in majit audit instrumentation. Individual audits remain selected

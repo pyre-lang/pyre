@@ -7,16 +7,39 @@ repository.workspace = true
 description = "Trace-time JIT for pyre — MIFrame and tracing logic"
 
 [features]
-default = ["dynasm", "prepass", "pyre-module"]
+default = ["dynasm", "prepass", "pyre-module", "prepass-module"]
 cranelift = ["dep:majit-backend-cranelift", "majit-metainterp/cranelift"]
 dynasm = ["dep:majit-backend-dynasm", "majit-metainterp/dynasm"]
+# Pure marker: controls whether `pyre-module` is part of the translated LLBC
+# set, codegen cache key, and runtime descriptor surface. Does not pull host
+# `pyre-module` into the build script on its own: `prepass-module` adds that
+# build-dependency for full prepass builds, while `cache-restore` restores
+# pre-built product tables without compiling host `pyre-module` or
+# `pyre-interpreter`.
+pyre-module = []
+# Lightweight build-script mode that validates LLBC freshness, computes the
+# exact same content key as `prepass`, and restores generated tables from an
+# existing cache entry without compiling `majit-translate` or host copies of
+# `pyre-interpreter` / `pyre-module`.
+cache-restore = ["dep:walkdir", "dep:memmap2", "dep:memchr"]
 # The build script's translation prepass over the LLBC set, and with it the
 # build-dependencies that prepass alone needs (a host copy of the interpreter
-# stack, compiled at the build-override opt-level). Off, the script writes
-# compile-only placeholders and refuses unless `MAJIT_LLBC_EXTRACTION=1`, so
-# the only build that legitimately drops it is a Charon extraction pass of
-# `pyre-jit` — which is exactly where the host copy was dead weight.
-prepass = ["dep:pyre-interpreter", "dep:majit-translate", "dep:mimalloc", "dep:syn", "dep:walkdir", "dep:memmap2", "dep:memchr"]
+# stack, compiled at the build-override opt-level). Off (with `cache-restore`
+# also off), the script writes compile-only placeholders and refuses unless
+# `MAJIT_LLBC_EXTRACTION=1`, so an extraction pass of `pyre-jit` avoids
+# compiling the host copy.
+prepass = [
+    "cache-restore",
+    "dep:pyre-interpreter",
+    "dep:majit-translate",
+    "dep:mimalloc",
+    "dep:syn",
+    "dep:serde_json",
+]
+# Links host `pyre-module` into the `prepass` build script so `#[pyre_methods]`
+# wrappers join `BUILTIN_WRAPPER_DESCRIPTORS` during translation. Required
+# whenever both `prepass` and `pyre-module` are active.
+prepass-module = ["prepass", "pyre-module", "dep:pyre-module"]
 # Keep JIT-side module references in lockstep with the interpreter's sandbox
 # build, which drops the modules that reach the OS directly.
 sandbox = ["pyre-interpreter/sandbox", "pyre-module?/sandbox"]
@@ -55,7 +78,8 @@ ctor = { workspace = true }
 majit-backend-wasm = { path = "../../majit/majit-backend-wasm", version = "0.0.2", default-features = false }
 
 [build-dependencies]
-# `majit-ir` and `bincode` serve the placeholders too; the rest is `prepass`.
+# `majit-ir` and `bincode` serve the placeholders too; `walkdir`, `memmap2`,
+# and `memchr` also serve `cache-restore`; the rest is `prepass`.
 majit-ir = { workspace = true }
 majit-translate = { workspace = true, optional = true }
 mimalloc = { version = "0.1", optional = true }
@@ -65,13 +89,13 @@ pyre-interpreter = { workspace = true, features = ["host_env", "dynasm"], option
 # Same process as `jit_trace_fnaddrs()`: without this crate the
 # `#[pyre_methods]` wrappers that moved out of the interpreter never
 # join `BUILTIN_WRAPPER_DESCRIPTORS`, and every hot call to those
-# builtins takes the `no jitcode for address` residual. Its implicit
-# feature is the translation's `usemodules`: only a build that links
-# `pyre-module` translates `pyre-module.ullbc` with the core, so a build
-# without it is unaffected by any `pyre-module` edit.
+# builtins takes the `no jitcode for address` residual. Linked only under
+# `prepass-module`; the `pyre-module` feature alone selects the translated
+# `usemodules` set and cache key so `cache-restore` product builds avoid
+# compiling host `pyre-module` and `pyre-interpreter`.
 pyre-module = { workspace = true, optional = true, features = ["host_env"] }
 serde = { workspace = true, features = ["rc"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 bincode = { workspace = true }
 syn = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }

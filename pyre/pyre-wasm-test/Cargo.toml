@@ -8,6 +8,12 @@ publish = false
 name = "pyre-wasm-test"
 path = "src/main.rs"
 
+[features]
+default = ["prepass", "prepass-module"]
+cache-restore = ["pyre-jit/cache-restore"]
+prepass = ["pyre-jit/prepass"]
+prepass-module = ["pyre-jit/prepass-module"]
+
 [dependencies]
 pyre-object = { workspace = true }
 pyre-interpreter = { workspace = true, features = ["host_env"] }
@@ -19,6 +25,6 @@ pyre-module = { workspace = true, features = ["host_env"] }
 # `--no-default-features` does not reach a feature written into a dependency —
 # and feature unification would carry it to every other member, so a
 # `cargo test --all --features dynasm` would build the other backend's
-# toolchain as well. The features named are the crate's own defaults, which
-# the workspace entry turns off so that `pyre-module` can be forwarded.
-pyre-jit = { workspace = true, features = ["dynasm", "prepass", "pyre-module"] }
+# toolchain as well. `prepass-module` lives in `[features]` above rather than
+# here so a workspace `cache-restore` build does not pull `prepass` back in.
+pyre-jit = { workspace = true, features = ["dynasm", "pyre-module"] }

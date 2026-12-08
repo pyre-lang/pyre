@@ -546,10 +546,12 @@ mod tests {
 
     #[test]
     fn prepass_does_not_walk_the_whole_workspace() {
-        let src = read_to_string(&crate_root().join("build/prepass.rs"));
-        assert!(
-            !src.contains(r#"for workspace_dir in ["majit", "pyre"]"#),
-            "codegen_cache_key must not walk every workspace crate"
-        );
+        for rel in ["build/prepass.rs", "build/cache_restore.rs"] {
+            let src = read_to_string(&crate_root().join(rel));
+            assert!(
+                !src.contains(r#"for workspace_dir in ["majit", "pyre"]"#),
+                "codegen_cache_key in {rel} must not walk every workspace crate"
+            );
+        }
     }
 }

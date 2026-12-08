@@ -426,7 +426,7 @@ CARGO_CONFIG = {
         "extra": [
             "--no-default-features",
             "--features",
-            "dynasm,cpyext,pyre-module,mimalloc",
+            "dynasm,cpyext,pyre-module,prepass-module,mimalloc",
         ],
         "bin": "pyre-dynasm",
     },
@@ -434,7 +434,7 @@ CARGO_CONFIG = {
         # The core: no `pyre-module`, so its build neither compiles nor
         # translates the builtin modules that crate owns.  `mimalloc` for the
         # reason the dynasm leg gives, and so both legs measure one allocator.
-        "extra": ["--no-default-features", "--features", "cranelift,mimalloc"],
+        "extra": ["--no-default-features", "--features", "cranelift,prepass,mimalloc"],
         "bin": "pyre-cranelift",
     },
     # The wasm backend is not a `pyrex` binary: it is the wasm32 build of
@@ -4858,9 +4858,22 @@ class Check:
             return self.build_wasm_backend()
         print(f"Building {cfg['bin']} (release, backend={backend})...")
         open_build_window()
+        extra = list(cfg["extra"])
+        if os.environ.get("PYRE_PREPASS_CACHE_ONLY") == "1":
+            # Reuse an existing prepass cache entry without compiling host
+            # `majit-translate`, `pyre-interpreter`, or `pyre-module`
+            # build-dependencies. `build_recipe_digest` stays unchanged because
+            # the generated tables are identical to a `prepass` build.
+            for idx, arg in enumerate(extra):
+                if idx > 0 and extra[idx - 1] == "--features":
+                    features = [
+                        "cache-restore" if f in ("prepass", "prepass-module") else f
+                        for f in arg.split(",")
+                    ]
+                    extra[idx] = ",".join(features)
         cmd = [
             "cargo", "build", "--release", "-p", "pyrex",
-            "--bin", cfg["bin"], *cfg["extra"],
+            "--bin", cfg["bin"], *extra,
         ]
         print("  $ " + " ".join(cmd))
         cargo_path = shutil.which("cargo") or "(not found on PATH)"

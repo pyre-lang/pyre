@@ -1229,7 +1229,7 @@ def main() -> int:
     binary = binary.resolve()
     if not args.list and not binary.exists():
         print(f"error: interpreter not found: {binary}", file=sys.stderr)
-        features = args.backend
+        features = f"{args.backend},pyre-module,prepass-module"
         if sys.platform in ("darwin", "linux"):
             features += ",cpyext"
         print("       build it with: cargo build --release -p pyrex --bin "

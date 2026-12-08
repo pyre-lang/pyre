@@ -718,14 +718,25 @@ jobs:
       # features differently, so the run step recompiled them.
       run: |
         extra_excludes=()
+        prepass_feature="prepass-module"
         if [ "${{ runner.os }}" != "Linux" ]; then
           # Platform-independent translator and LLBC JSON parser tests (~1.06M
           # LOC, 8,500+ unit tests, ~20+ min on macOS/Windows) are covered by
           # `cargo-test-linux` and `dispatcher-graph-linux`. Keep every
           # OS/arch/backend crate and every `pyre-*` crate on all platforms.
           extra_excludes+=(--exclude majit-translate --exclude majit-charon-reader)
+          # When `pyre-check-{macos,windows}` provided the prepass cache,
+          # restore directly in `cache-restore` mode so `pyre-jit-trace`'s
+          # build script skips compiling host `majit-translate`,
+          # `pyre-interpreter`, and `pyre-module`. Fall back to `prepass-module`
+          # if the cache artifact was absent.
+          shopt -s nullglob
+          cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
+          if [ "${#cache_entries[@]}" -gt 0 ]; then
+            prepass_feature="cache-restore"
+          fi
         fi
-        cargo test --all --no-run --no-default-features --features dynasm,cpyext,pyre-module \
+        cargo test --all --no-run --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
           --exclude majit-backend-wasm "${extra_excludes[@]}"
 
     - name: Run cargo tests (dynasm)
@@ -746,12 +757,18 @@ jobs:
       # serially below on Linux/Windows. See the in-script comment.
       run: |
         extra_excludes=()
+        prepass_feature="prepass-module"
         if [ "${{ runner.os }}" != "Linux" ]; then
           # Must match `Build test binaries (dynasm)` above so Cargo reuses the
           # compiled targets without re-resolving workspace features.
           extra_excludes+=(--exclude majit-translate --exclude majit-charon-reader)
+          shopt -s nullglob
+          cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
+          if [ "${#cache_entries[@]}" -gt 0 ]; then
+            prepass_feature="cache-restore"
+          fi
         fi
-        cargo test --all --no-default-features --features dynasm,cpyext,pyre-module \
+        cargo test --all --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
           --exclude majit-backend-wasm "${extra_excludes[@]}"
         # The lib suite shares process-global fail-descr / CALL_ASSEMBLER /
         # extra-root walkers and per-thread MiniMark boxes. On macOS that
@@ -801,7 +818,7 @@ jobs:
       # placeholder path. Measured locally, 139s and 281s for those two
       # forms against 3s for this one, with 0 crates compiled.
       run: |
-        cargo test --all --no-default-features --features dynasm,cpyext,pyre-module \
+        cargo test --all --no-default-features --features dynasm,cpyext,pyre-module,prepass-module \
           --test llbc_fingerprint_format_test -- --ignored
 
     - name: Only frame construction accesses PyFrame virtualizable fields without a pointer (Linux only)
@@ -829,7 +846,7 @@ jobs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        cargo test --all --no-default-features --features dynasm,cpyext,pyre-module \
+        cargo test --all --no-default-features --features dynasm,cpyext,pyre-module,prepass-module \
           --test vable_projection_census -- --ignored --exact \
           framebox_new_is_the_only_non_deref_pyframe_vable_projection
 
@@ -1166,11 +1183,21 @@ jobs:
         path: target/pyre-jit-trace-cache
     - name: Build pyre-dynasm
       if: ${{ steps.environment.outputs.match != 'false' }}
+      shell: bash
       # Through check.py rather than a bare cargo line so the feature set the
       # benchmarks measure is the one check.py scores, named in one place.
       # `--build=only` also stamps the artefact, so what CodSpeed measures is
-      # provably built from this tree.
-      run: python3 pyre/check.py --backend dynasm --build=only
+      # provably built from this tree. When `cargo-test-linux` supplied the
+      # prepass cache, `PYRE_PREPASS_CACHE_ONLY=1` selects `cache-restore` so
+      # release `majit-translate`, host `pyre-interpreter`, and host
+      # `pyre-module` are never compiled.
+      run: |
+        shopt -s nullglob
+        cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
+        if [ "${#cache_entries[@]}" -gt 0 ]; then
+          export PYRE_PREPASS_CACHE_ONLY=1
+        fi
+        python3 pyre/check.py --backend dynasm --build=only
     - name: Run the benchmarks
       if: ${{ steps.environment.outputs.match != 'false' }}
       uses: CodSpeedHQ/action@373d6868929f444bc08d901fd0eb0ad52a8875ea # v4

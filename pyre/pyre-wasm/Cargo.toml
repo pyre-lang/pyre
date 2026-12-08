@@ -22,6 +22,7 @@ default = []
 web = [
     "dep:wasm-bindgen",
     "pyre-jit/wasm-web",
+    "pyre-jit/prepass-module",
     "getrandom/wasm_js",
     "pyre-interpreter/wasm_vfs",
 ]
@@ -33,7 +34,17 @@ web = [
 # `__getrandom_v03_custom` shim in `src/lib.rs`), selected by building with
 # `--cfg getrandom_backend="custom"`, so the module carries no wasm-bindgen
 # imports a non-JS embedder could not satisfy.
-wasm-host = ["pyre-jit/wasm-host", "dep:majit-backend", "dep:majit-backend-wasm", "dep:majit-metainterp", "dep:pyre-jit-trace"]
+wasm-host = [
+    "pyre-jit/wasm-host",
+    "pyre-jit/prepass-module",
+    "dep:majit-backend",
+    "dep:majit-backend-wasm",
+    "dep:majit-metainterp",
+    "dep:pyre-jit-trace",
+]
+cache-restore = ["pyre-jit/cache-restore"]
+prepass = ["pyre-jit/prepass"]
+prepass-module = ["pyre-jit/prepass-module"]
 # Forwards `majit-gc/gc_stress` into the guest. Off by default so the
 # shipping wasm-host module keeps its inline nursery bump; a stress run
 # rebuilds with `--features wasm-host,gc_stress` and then opts in at
@@ -53,9 +64,10 @@ rustpython-wtf8 = { workspace = true }
 # Specified directly (not via workspace inheritance) so default-features
 # can be turned off — drops the native `dynasm` backend, which does not
 # build for wasm32; on wasm32 the JIT backend is selected by target_arch.
-# `prepass` is named because defaults are off: without it `pyre-jit-trace`'s
-# build script emits placeholder JIT tables and refuses the build.
-pyre-jit = { path = "../pyre-jit", version = "0.0.2", default-features = false, features = ["prepass", "pyre-module"] }
+# `prepass-module` is enabled by the `web` and `wasm-host` features rather than
+# unconditionally here, so a host `cargo test --all --no-default-features
+# --features ...,cache-restore` does not pull `prepass` through `pyre-wasm`.
+pyre-jit = { path = "../pyre-jit", version = "0.0.2", default-features = false, features = ["pyre-module"] }
 wasm-bindgen = { workspace = true, optional = true }
 getrandom = { workspace = true }
 # Only the `wasm-host` build installs `install_residual_host_call`, the host

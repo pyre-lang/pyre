@@ -1,19 +1,30 @@
 //! Build script for `pyre-jit-trace`.
 //!
-//! Two outputs, never both: the translation prepass in `build/prepass.rs`
-//! (the `prepass` feature, on by default), or compile-only placeholders for
-//! the same `include!` / `include_bytes!` sites.
+//! Three modes, never mixed:
+//! - the full translation prepass in `build/prepass.rs` (feature `prepass`, on
+//!   by default), which restores from cache on a hit or runs `majit-translate`
+//!   on a miss;
+//! - lightweight cache-only restore in `build/cache_restore.rs` (feature
+//!   `cache-restore` without `prepass`), which validates LLBC freshness,
+//!   computes the exact same content key, and restores an existing entry
+//!   without compiling `majit-translate` or host copies of `pyre-interpreter` /
+//!   `pyre-module`;
+//! - compile-only placeholders for the same `include!` / `include_bytes!`
+//!   sites, used solely when `MAJIT_LLBC_EXTRACTION=1`.
 //!
 //! The placeholders exist for LLBC extraction. Charon compiling `pyre-jit`
 //! must compile its `pyre-jit-trace` dependency before `pyre-jit.ullbc`
 //! exists, so nothing here can run then — and nothing needs to: the
 //! artefacts only have to satisfy rustc so `pyre-jit`'s MIR is exposed. The
 //! prepass itself is the reason this script build-depends on
-//! `pyre-interpreter`, `majit-translate`, and under its feature `pyre-module`;
-//! behind the `prepass` feature those are optional, so an extraction pass
-//! (`--no-default-features`) does not compile a host copy of the interpreter
-//! stack whose only purpose would be to write empty files.
+//! `pyre-interpreter`, `majit-translate`, and under `prepass-module`
+//! `pyre-module`; behind the `prepass` / `prepass-module` features those are
+//! optional, so neither an extraction pass (`--no-default-features`) nor a
+//! `cache-restore` build compiles a host copy of the interpreter stack.
 
+#[cfg(feature = "cache-restore")]
+#[path = "build/cache_restore.rs"]
+mod cache_restore;
 #[cfg(feature = "prepass")]
 #[path = "build/prepass.rs"]
 mod prepass;
@@ -36,18 +47,19 @@ fn main() {
     }
     let extracting =
         std::env::var_os("MAJIT_LLBC_EXTRACTION").as_deref() == Some(std::ffi::OsStr::new("1"));
-    #[cfg(not(feature = "prepass"))]
+    #[cfg(not(feature = "cache-restore"))]
     if !extracting {
         // A consumer that turned `pyre-jit-trace`'s default features off
-        // without enabling `prepass` would otherwise link a JIT with no
-        // jitcodes and find out at runtime. `pyre-jit` forwards the feature;
-        // a crate that depends on `pyre-jit` with `default-features = false`
-        // must name `pyre-jit/prepass` itself.
+        // without enabling `prepass` or `cache-restore` would otherwise link a
+        // JIT with no jitcodes and find out at runtime. `pyre-jit` forwards
+        // both features; a crate that depends on `pyre-jit` with
+        // `default-features = false` must name `pyre-jit/prepass` (or
+        // `pyre-jit/prepass-module` / `pyre-jit/cache-restore`) itself.
         println!(
-            "cargo::error=pyre-jit-trace is built without the `prepass` feature and \
+            "cargo::error=pyre-jit-trace is built without `prepass` or `cache-restore` and \
              MAJIT_LLBC_EXTRACTION is not set: the generated JIT tables would be empty \
-             placeholders. Enable `pyre-jit/prepass` (in `pyre-jit`'s defaults) on this \
-             dependency edge."
+             placeholders. Enable `prepass` (or `prepass-module` when `pyre-module` is \
+             enabled), or `cache-restore` to reuse an existing prepass cache entry."
         );
         std::process::exit(1);
     }
@@ -57,6 +69,8 @@ fn main() {
     }
     #[cfg(feature = "prepass")]
     prepass::main();
+    #[cfg(all(feature = "cache-restore", not(feature = "prepass")))]
+    cache_restore::restore_only_main();
 }
 
 /// Compile-only stand-ins for every prepass output.

@@ -31,10 +31,18 @@ name = "allocsites"
 path = "examples/allocsites.rs"
 
 [features]
-default = ["dynasm", "host_env", "mimalloc", "pyre-module"]
+default = ["dynasm", "host_env", "mimalloc", "pyre-module", "prepass", "prepass-module"]
 # The builtin modules `pyre-module` owns. Off, the launcher is the
-# fast-building core: `--no-default-features --features dynasm,mimalloc`.
+# fast-building core: `--no-default-features --features dynasm,prepass,mimalloc`.
 pyre-module = ["dep:pyre-module", "pyre-jit/pyre-module"]
+# Prepass build modes forwarded to `pyre-jit` / `pyre-jit-trace`:
+# - `prepass`: core prepass (no host `pyre-module` build-dep)
+# - `prepass-module`: product prepass (links host `pyre-module` build-dep)
+# - `cache-restore`: restore pre-built generated tables from the content cache
+#   without compiling host `majit-translate`, `pyre-interpreter`, or `pyre-module`.
+cache-restore = ["pyre-jit/cache-restore"]
+prepass = ["pyre-jit/prepass"]
+prepass-module = ["pyre-module", "prepass", "pyre-jit/prepass-module"]
 host_env = ["pyre-interpreter/host_env", "pyre-module?/host_env"]
 # The native launchers run the interpreter's importlib bootstrap.  Keep the
 # caller and the interpreter owner under the same cfg when defaults are off;
@@ -70,10 +78,11 @@ pyre-interpreter = { workspace = true }
 # `host_env` arrives through this package's features. A core build leaves
 # the `pyre-module` feature off. Workspace `pyre-module` has defaults off.
 pyre-module = { workspace = true, optional = true }
-# `prepass` is on for every launcher. The backend feature (`dynasm` /
-# `cranelift`) is forwarded by this package's own features, so a
-# cranelift-only build does not also compile dynasm.
-pyre-jit = { workspace = true, features = ["prepass"] }
+# `prepass` / `prepass-module` / `cache-restore` and the backend feature
+# (`dynasm` / `cranelift`) are forwarded by this package's own features, so a
+# cranelift-only build does not compile dynasm and a `cache-restore` build does
+# not pull host `majit-translate` / `pyre-interpreter` / `pyre-module`.
+pyre-jit = { workspace = true }
 majit-metainterp = { workspace = true }
 majit-gc = { workspace = true }
 majit-rlib = { workspace = true }

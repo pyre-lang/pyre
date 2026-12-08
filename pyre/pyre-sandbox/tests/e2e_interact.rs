@@ -49,7 +49,7 @@ fn build_sandbox_pyre() -> (PathBuf, PathBuf) {
             "pyre-dynasm",
             "--no-default-features",
             "--features",
-            "dynasm",
+            "dynasm,prepass",
         ])
         .status()
         .expect("spawn cargo build for sandbox controller");

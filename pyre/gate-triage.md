@@ -120,12 +120,17 @@ Kept as-is; listed for completeness.
   admission it gated became unconditional. The live default-OFF arms left in
   §6a2 are wasm A/Bs, kept as the switched-off side of a one-binary
   comparison rather than as experiments.
-- **Config / value / master switches (~16)** — tuning, paths, modes; keep:
+- **Config / value / master switches (~17)** — tuning, paths, modes; keep:
   `MAJIT_MIR_FRONTEND_LLBC`, `PYRE_WASM_ENGINE`, `_FUEL`, `_MODULE`, `_NO_CACHE`,
   `PYRE_GC_INTERP`, `PYRE_JIT`, `PYRE_NO_JIT`, `PYRE_STDLIB`,
   `PYRE_CHECK_PYPY3`, `PYRE_CHECK_PYTHON3`, `PYRE_SANDBOX_NO_SECCOMP`,
-  `PYRE_MAX_MEMORY`,
+  `PYRE_MAX_MEMORY`, `PYRE_PREPASS_CACHE_ONLY`,
   `PYRE_SHARED_BUILD`, `PYRE_SYNTH_PYPY`, `PYRE_SYNTH_PYRE`, `PYRE_SYNTH_PYTHON`.
+  `PYRE_PREPASS_CACHE_ONLY` (default OFF, read by `pyre/check.py` and
+  `pyre/scripts/build-jit-core.sh`): when set to `1`, selects
+  `pyre-jit-trace`'s `cache-restore` feature instead of `prepass` /
+  `prepass-module`, reusing an existing prepass cache entry without compiling
+  host `majit-translate`, `pyre-interpreter`, or `pyre-module`.
 - **Test harness (3)**: `MAJIT_MIR_STRESS_LLBC`,
   `PYRE_TYPEOBJECT_DEADLOCK_CHILD`, `PYRE_TYPEOBJECT_CONTENDED_DEADLOCK_CHILD`.
   The latter two are the child-process handshakes for
