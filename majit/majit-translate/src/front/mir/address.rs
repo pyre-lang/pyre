@@ -326,10 +326,6 @@ impl<'a> OopspecFns<'a> {
     pub(in crate::front::mir) fn contains(&self, path: &str) -> bool {
         self.local.contains(path) || self.program.contains(path)
     }
-
-    pub(in crate::front::mir) fn program(&self) -> &'a std::collections::HashSet<String> {
-        self.program
-    }
 }
 
 fn fun_decl_has_oopspec(fd: &FunDecl, oopspec_fns: &OopspecFns<'_>) -> bool {

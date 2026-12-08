@@ -578,8 +578,7 @@ impl BindingGraphCache {
         graphs
     }
 
-    #[cfg(test)]
-    pub(crate) fn entry_failed(&self, key: &BindingCacheKey) -> bool {
+    pub(crate) fn is_failed(&self, key: &BindingCacheKey) -> bool {
         self.entries.get(key).is_some_and(|entry| entry.failed)
     }
 }
@@ -727,7 +726,7 @@ mod tests {
         cache.insert_in_progress(callee.clone(), None);
         cache.register_notify(&callee, caller.clone());
         cache.mark_failed(&callee);
-        assert!(cache.entry_failed(&callee));
+        assert!(cache.is_failed(&callee));
         assert!(cache.get(&callee).is_some());
         assert!(cache.get(&callee).and_then(|e| e.graph.as_ref()).is_none());
         assert_eq!(cache.pop_pending_generation(0), Some(caller));
@@ -891,7 +890,7 @@ mod tests {
                 .is_none(),
             "failed rebuild is no graph"
         );
-        assert!(cache.borrow().entry_failed(&root));
+        assert!(cache.borrow().is_failed(&root));
         assert!(
             cache
                 .borrow()
@@ -918,7 +917,7 @@ mod tests {
             }
         })
         .expect("drain");
-        assert!(cache.borrow().entry_failed(&callee));
+        assert!(cache.borrow().is_failed(&callee));
         assert!(
             cache
                 .borrow()

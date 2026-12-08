@@ -731,6 +731,15 @@ impl<'a> Lowering<'a> {
                 Some(crate::model::GraphReturnBinding::One)
             }
         };
+        // One graph decision (`find_all_graphs` / `callparse`): BindingKey
+        // graph vs residual. Address preservation and the Call postfix
+        // follow this key; dest rewrite still reads `callee_return_binding`.
+        let spec_bindings = self.binding_graph_key_of_call(
+            &call.func,
+            &look_inside_fds,
+            callee_return_binding.as_ref(),
+            &call_bindings,
+        );
         // Captured before `call.args` is consumed. A constant word
         // (`RBigInt::from(1)`) has no place type; its `ty` is what the
         // constructor residual below classifies.
@@ -1003,7 +1012,7 @@ impl<'a> Lowering<'a> {
             // Look-inside BindingKey args are `bindinputargs` words
             // (`InteriorPtrRepr` parent / ScalarAddress address). Escape
             // deref (`scalar_address_escape_value`) is residual only.
-            if callee_return_binding.is_some()
+            if !spec_bindings.is_all_one()
                 && let Some(local) = operand_local(Some(&op))
                 && !matches!(
                     self.param_binding_of_local(local)?,
@@ -1024,9 +1033,10 @@ impl<'a> Lowering<'a> {
         // BindingKey ScalarAddress / FieldInterior args already pass
         // `defined_local` (`bindinputargs`). Residual cell spills stay
         // (`raw_scalar_borrow_spills`).
+        let spliced_arg_positions = spliced_param_positions(arg_locals.len(), &pair_lens);
         let mut raw_scalar_spills = Vec::new();
         for spill in self.raw_scalar_borrow_spills(&call.func, &call_arg_tys, &arg_locals) {
-            let keep = if callee_return_binding.is_none() {
+            let keep = if spec_bindings.is_all_one() {
                 true
             } else if let Some(local) = arg_locals.get(spill.index).copied().flatten() {
                 matches!(
@@ -6355,33 +6365,8 @@ impl<'a> Lowering<'a> {
                 // and any `.field` projection on it panics at
                 // `unaryop.rs` (lib test
                 // `generic_handler_graphs_keep_symbolic_fnaddr_surface`).
-                // No graph is residual (`find_all_graphs`): do not enqueue a
-                // BindingKey copy or rewrite the target (`call.py`). An
-                // Opaque import whose defining crate has the body is that
-                // function object (`bookkeeper.py` `getdesc`); enqueue
-                // its BindingKey copy. `apply_binding_key_to_call_target`
-                // names the graph (`FunctionDesc.specialize`).
-                let spec_bindings = if look_inside_fds.is_empty() {
-                    let mut defining = false;
-                    if let Some(cross) = self.cross_crate
-                        && let CallKind::Fun(FunId::Regular { id }) = &reg.kind
-                        && let Some(fd) = self.llbc.fn_by_id(*id)
-                    {
-                        let path = fd.item_meta.name_path();
-                        cross.with_crates(&mut |crates| {
-                            defining =
-                                crate::front::clause_spec::unique_local_unstructured(crates, &path)
-                                    .is_some();
-                        });
-                    }
-                    if defining {
-                        call_bindings.clone()
-                    } else {
-                        crate::front::repr_binding::BindingKey::all_one()
-                    }
-                } else {
-                    call_bindings.clone()
-                };
+                // `spec_bindings` is the graph decision computed above
+                // (`find_all_graphs` / `callparse`). Residual is all-One.
                 let (segments, method_hint) =
                     self.call_target_segments(mir_bb, &reg, first_arg_ty.as_ref(), &spec_bindings)?;
                 let original_segments = segments.clone();
@@ -7688,7 +7673,7 @@ impl<'a> Lowering<'a> {
                             }
                             let same_callee = segments == original_segments
                                 && method_hint == original_method_hint;
-                            let mut target = match method_hint {
+                            let target = match method_hint {
                                 Some((owner_root, leaf, _)) if !args.is_empty() => {
                                     // Method is this FunDecl: stamp its registered
                                     // path so `target_to_path` does not use the
@@ -7767,15 +7752,6 @@ impl<'a> Lowering<'a> {
                                     target
                                 }
                             };
-                            if look_inside_fds.is_empty()
-                                && !spec_bindings.is_all_one()
-                                && same_callee
-                            {
-                                crate::front::repr_binding::apply_binding_key_to_call_target(
-                                    &mut target,
-                                    &spec_bindings,
-                                );
-                            }
                             target
                         };
                         if self.graph.name.ends_with("pyobject_from_constant_addr")
@@ -10462,45 +10438,37 @@ impl<'a> Lowering<'a> {
         // against the spec header (`getcalldescr`). No graph uses the
         // residual dest path (`dest_scalar_kind`).
         let dest_from_return =
-            if matches!(&op_kind, OpKind::Call { .. } | OpKind::IndirectCall { .. })
-                && let Some(return_binding) = &callee_return_binding
-            {
-                if !call_bindings.is_all_one() {
+            if matches!(&op_kind, OpKind::Call { .. } | OpKind::IndirectCall { .. }) {
+                if !spec_bindings.is_all_one() {
                     match &mut op_kind {
                         OpKind::Call { args, target, .. } => {
-                            self.rewrite_look_inside_binding_args(mir_bb, args, &arg_locals)?;
+                            self.rewrite_look_inside_binding_args(
+                                mir_bb,
+                                args,
+                                &arg_locals,
+                                &spliced_arg_positions,
+                            )?;
                             crate::front::repr_binding::apply_binding_key_to_call_target(
                                 target,
-                                &call_bindings,
+                                &spec_bindings,
                             );
                         }
                         OpKind::IndirectCall { args, .. } => {
-                            for (i, local) in arg_locals.iter().enumerate() {
-                                let Some(local) = *local else {
-                                    continue;
-                                };
-                                let Some(slot) = args.get_mut(i) else {
-                                    continue;
-                                };
-                                match self.param_binding_of_local(local)? {
-                                    crate::front::repr_binding::ParamBinding::One => {}
-                                    crate::front::repr_binding::ParamBinding::ScalarAddress(_) => {
-                                        let word = self.defined_local(mir_bb, local)?;
-                                        crate::front::repr_binding::stamp_scalar_address_word(
-                                            &word,
-                                        );
-                                        *slot = word;
-                                    }
-                                    crate::front::repr_binding::ParamBinding::FieldInterior(_) => {
-                                        *slot = self.defined_local(mir_bb, local)?;
-                                    }
-                                }
-                            }
+                            self.rewrite_look_inside_binding_args(
+                                mir_bb,
+                                args,
+                                &arg_locals,
+                                &spliced_arg_positions,
+                            )?;
                         }
                         _ => {}
                     }
                 }
-                Some(self.dest_from_return_binding(result_var.clone(), return_binding)?)
+                if let Some(return_binding) = &callee_return_binding {
+                    Some(self.dest_from_return_binding(result_var.clone(), return_binding)?)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -10899,6 +10867,55 @@ impl<'a> Lowering<'a> {
         self.cross_crate = Some(cross);
     }
 
+    /// BindingKey of the graph this call names (`find_all_graphs` /
+    /// `callparse`). Look-inside with a return binding, or an Opaque
+    /// import whose defining crate has the body (`bookkeeper.py`
+    /// `getdesc`), selects `call_bindings`. Failed look-inside and
+    /// residual stay all-One: no address word, no postfix.
+    fn binding_graph_key_of_call(
+        &self,
+        func: &CallFunc,
+        look_inside_fds: &[&FunDecl],
+        callee_return_binding: Option<&crate::model::GraphReturnBinding>,
+        call_bindings: &crate::front::repr_binding::BindingKey,
+    ) -> crate::front::repr_binding::BindingKey {
+        if !look_inside_fds.is_empty() {
+            if callee_return_binding.is_some() {
+                return call_bindings.clone();
+            }
+            return crate::front::repr_binding::BindingKey::all_one();
+        }
+        if self.call_names_defining_crate_body(func) {
+            return call_bindings.clone();
+        }
+        crate::front::repr_binding::BindingKey::all_one()
+    }
+
+    /// Opaque import whose defining crate carries the unstructured body
+    /// (`unique_local_unstructured` / `FunctionDesc.cachedgraph`).
+    fn call_names_defining_crate_body(&self, func: &CallFunc) -> bool {
+        let Some(cross) = self.cross_crate else {
+            return false;
+        };
+        let CallFunc::Regular(RegularCall {
+            kind: CallKind::Fun(FunId::Regular { id }),
+            ..
+        }) = func
+        else {
+            return false;
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return false;
+        };
+        let path = fd.item_meta.name_path();
+        let mut defining = false;
+        cross.with_crates(&mut |crates| {
+            defining =
+                crate::front::clause_spec::unique_local_unstructured(crates, &path).is_some();
+        });
+        defining
+    }
+
     /// FunDecls this call looks inside (`find_all_graphs`). Empty is
     /// residual: no graph, or a family that mixes residual candidates
     /// (`FunctionsPBCRepr.call`). Direct `Fun` and resolved `Trait` are
@@ -11109,14 +11126,19 @@ impl<'a> Lowering<'a> {
     ///
     /// `description.py` `ClassDesc.lookup` / `MethodDesc`: rustc has
     /// already selected the impl, so the call is that impl's graph.
-    /// Specialization (`FunctionDesc.cachedgraph`) is only queued from
-    /// a spec body; a non-spec caller still names the impl method.
+    /// Specialization identity is impl + method generics merged
+    /// (`FunctionDesc.cachedgraph` / `recursivecall`); the same
+    /// `SpecRequest` / `spec_leaf` names the graph return inference
+    /// analyzed and the emitted target (`rpbc.py` call family).
     pub(in crate::front::mir) fn specialized_trait_target(
         &self,
         payload: &serde_json::Value,
+        method_generics: &serde_json::Value,
         bindings: &crate::front::repr_binding::BindingKey,
     ) -> Option<(Vec<String>, Option<(String, String, Option<String>)>)> {
-        let (fn_id, generics) = crate::front::clause_spec::trait_impl_method(payload, self.llbc)?;
+        let (fn_id, impl_generics) =
+            crate::front::clause_spec::trait_impl_method(payload, self.llbc)?;
+        let generics = merge_impl_and_method_generics(&impl_generics, method_generics);
         let fd = self.llbc.fn_by_id(fn_id)?;
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
         // Naming that graph residualizes the unspecialized Into path;
@@ -11146,12 +11168,7 @@ impl<'a> Lowering<'a> {
         }
         let path = fd.item_meta.name_path_str();
         let leaf = path.rsplit("::").next().unwrap_or("fn");
-        // BindingKey copies are `specialize_argtype` from any caller.
-        // Type-instantiation copies stay spec-body-only (`cachedgraph`
-        // of the generic method).
-        if (!bindings.is_all_one() || self.spec_body)
-            && let Some(segments) = self.enqueue_spec(fd, &generics, bindings.clone())
-        {
+        if let Some(segments) = self.enqueue_spec(fd, &generics, bindings.clone()) {
             return Some((segments, None));
         }
         Some((spec_segments(self.llbc, fd, leaf), None))
@@ -11543,7 +11560,7 @@ impl<'a> Lowering<'a> {
                 if let Some(IntoDevirt::Target { segments, .. }) = self.blanket_into_devirt(reg) {
                     return Ok((segments, None));
                 }
-                if let Some(target) = self.specialized_trait_target(v, bindings) {
+                if let Some(target) = self.specialized_trait_target(v, &reg.generics, bindings) {
                     return Ok(target);
                 }
                 // `Vec<T>` as `Clone::clone` is `rlist.py` `ll_copy` when

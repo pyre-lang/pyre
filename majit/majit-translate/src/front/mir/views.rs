@@ -5838,6 +5838,26 @@ pub(in crate::front::mir) fn splice_pair_lens(
     out
 }
 
+/// Call-arg index of each MIR parameter after [`splice_pair_lens`].
+/// Same walk as the splice (`callparse.getrinputs` /
+/// `InputParam::{Whole, Data, Length}` / `pygraph_initial_block`).
+pub(in crate::front::mir) fn spliced_param_positions(
+    n_params: usize,
+    pair_lens: &[(usize, Variable)],
+) -> Vec<usize> {
+    let mut lens = pair_lens.iter().peekable();
+    let mut positions = Vec::with_capacity(n_params);
+    let mut out_len = 0;
+    for index in 0..n_params {
+        positions.push(out_len);
+        out_len += 1;
+        if lens.next_if(|(at, _)| *at == index).is_some() {
+            out_len += 1;
+        }
+    }
+    positions
+}
+
 /// Item kinds whose `&[T]` / `&mut [T]` locals the front end carries as the
 /// `(ptr, len)` pair: the pointer in the local itself and the length in its
 /// shadow slot (see [`pair_len_shadows`]).
