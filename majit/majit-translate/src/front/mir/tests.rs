@@ -19872,13 +19872,8 @@ fn rust_vec_dest_to_vec_is_ll_slice_to_vec() {
     );
 }
 
-/// One-word `&[PyObjectRef]` `to_vec` is `rlist.py` `ll_copy` of a
-/// `FixedSizeListRepr` GcArray: `ll_newemptylist` then `ll_extend`
-/// (`ll_vec_extend_r`). The source is the array word, not a CCHARP
-/// window (`rgc.nonmoving_raw_ptr_for_resizable_list`).
 #[test]
-fn object_gcarray_to_vec_is_ll_copy_via_extend() {
-    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+fn object_gcarray_to_vec_calls_native_copy() {
     let generics = |types: Vec<serde_json::Value>| {
         serde_json::json!({
             "regions": [], "types": types, "const_generics": [], "trait_refs": []
@@ -19910,57 +19905,19 @@ fn object_gcarray_to_vec_is_ll_copy_via_extend() {
     );
     let graph = crate::test_support::lower_function(&llbc, "to_vec_of_object_gcarray")
         .expect("lower object GcArray to_vec");
-    let empty: Vec<String> = vec_helper_path(VecOp::NewEmpty, VecItemKind::Ref)
-        .split("::")
-        .map(str::to_string)
-        .collect();
-    let extend: Vec<String> = vec_helper_path(VecOp::Extend, VecItemKind::Ref)
-        .split("::")
-        .map(str::to_string)
-        .collect();
     let ops = graph_ops(&graph);
     assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if *segments == empty && args.is_empty()
-        )),
-        "GcArray to_vec must call {empty:?}; ops={ops:?}"
+        ops.iter().any(|op| matches!(&op.kind,
+        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
+            if segments.join("::") == "pyre_interpreter::argument::copy_object_slice"
+                && args.len() == 1)),
+        "native copy missing: {ops:?}"
     );
     assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if *segments == extend && args.len() == 2
-        )),
-        "GcArray to_vec must call {extend:?} with two args; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| call_is_leaf(op, "to_vec")),
-        "to_vec must not remain residual; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| call_is_leaf(op, "list")),
-        "rust-vec dest must not retarget to list; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(
-            |op| call_is_leaf(op, "__majit_nonmoving_raw_ptr_for_resizable_list")
-                || call_is_leaf(op, "nonmoving_raw_ptr_for_resizable_list")
-        ),
-        "GcArray to_vec must not emit a CCHARP window; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| call_is_leaf(op, "ll_slice_to_vec_r")
-            || call_is_leaf(op, "ll_vec_items_r")
-            || call_is_leaf(op, "ll_vec_length_r")),
-        "GcArray to_vec must not project a rust-vec pair; ops={ops:?}"
+        !ops.iter()
+            .any(|op| call_is_leaf(op, "ll_vec_newemptylist_r")
+                || call_is_leaf(op, "ll_vec_extend_r")),
+        "copy must execute natively: {ops:?}"
     );
 }
 

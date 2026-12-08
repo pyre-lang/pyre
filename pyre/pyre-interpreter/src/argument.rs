@@ -2977,7 +2977,7 @@ pub(crate) fn match_keywords_multiple_values_err_jit_abi(w_name: PyObjectRef) ->
 /// Copy `n` shadow-stack words starting at `base`. A for-loop, not an
 /// iterator adapter: RPython has no closures, and `_match_signature`
 /// must stay a graph the two-phase prepass can annotate.
-fn copy_object_slice(src: &[PyObjectRef]) -> Vec<PyObjectRef> {
+pub(crate) fn copy_object_slice(src: &[PyObjectRef]) -> Vec<PyObjectRef> {
     let n = src.len();
     let mut out = Vec::with_capacity(n);
     for i in 0..n {

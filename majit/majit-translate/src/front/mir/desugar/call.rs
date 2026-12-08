@@ -1283,10 +1283,8 @@ impl<'a> Lowering<'a> {
         // `<[T]>::to_vec` into a one-word `Vec<T>` header is `rlist.py`
         // `ll_copy`. Pair slices already take `lower_pair_call`. A Vec
         // header projects `(items, length)` into `ll_slice_to_vec_*`. A
-        // one-word object GcArray (`FixedObjectArray::to_vec` /
-        // `&[PyObjectRef]`) is `ll_newemptylist` then `ll_extend`
-        // (`ll_vec_extend_r` / `vec_extend_gcarray_kind`): the array
-        // word is `l2`, not a CCHARP window.
+        // one-word object GcArray calls the native slice-copy adapter;
+        // its word denotes an array, not a CCHARP window.
         if let CallFunc::Regular(reg) = &call.func
             && args.len() == 1
             && regular_call_is_slice_to_vec(reg, self.llbc)
@@ -1301,27 +1299,16 @@ impl<'a> Lowering<'a> {
                 && window_recv_len.is_none()
                 && !src_is_rust_vec
             {
+                // Preserve the native copy and its ownership contract;
+                // `Transformer.handle_residual_call` supplies its fnaddr.
                 let result = self.emit_path_call(
                     mir_bb,
-                    majit_ir::rvec::vec_helper_path(majit_ir::rvec::VecOp::NewEmpty, kind),
-                    vec![],
+                    "pyre_interpreter::argument::copy_object_slice",
+                    vec![src],
                     self.value_type_of(&call.dest.ty),
                 );
                 stamp_rust_vec_header(&result, &call.dest.ty, self.llbc);
                 let bb_id = self.emit_bb(mir_bb);
-                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                    result: None,
-                    kind: OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: rust_vec_helper_segments(majit_ir::rvec::VecOp::Extend, kind),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                        },
-                        args: crate::model::call_args(vec![result.clone(), src]),
-                        result_ty: ValueType::Void,
-                    },
-                });
                 self.local_var[dest_local] = Some(LocalValue::One(result));
                 let target_bb = self.block_id[target];
                 let link_args = self.edge_args(mir_bb, target)?;

@@ -189,7 +189,7 @@ fn word_slice_param_emits_gcarray_copy_adapter() {
 }
 
 #[test]
-fn pyerror_refs_borrow_reconstructed_handles_alongside_word_slices() {
+fn pyerror_refs_use_shared_handles_and_mutable_native_slots() {
     let error_ref = |mutable| TyShape::Ref {
         mutable,
         sized: true,
@@ -338,4 +338,22 @@ fn borrowed_scalar_adt_reconstructs_from_the_payload_word() {
         "payload-word &RootScope must not dereference the register as an address: {generated}"
     );
     assert!(summary.contains("2 emitted, 0 skipped"));
+}
+
+#[test]
+fn owned_word_vec_result_emits_native_header_conversion() {
+    let target = public_target(
+        "pyre_interpreter::native_slice_copy",
+        "w>w",
+        vec![shared_slice(word_ptr())],
+        TyShape::Adt {
+            path: "alloc::vec::Vec".into(),
+            args: vec![word_ptr()],
+        },
+    );
+    let (generated, summary) = generate(&[target]);
+    assert!(summary.contains("1 emitted, 0 skipped"), "{summary}");
+    assert!(generated.contains("JitWordRet::into_reg"));
+    assert!(generated.contains("gcarray_copy_items(a0)"));
+    assert!(generated.contains("::pyre_interpreter::native_slice_copy"));
 }

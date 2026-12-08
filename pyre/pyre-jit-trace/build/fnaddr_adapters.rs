@@ -258,10 +258,17 @@ fn shape_fits_abi_arg(ty: &TyShape, abi: char) -> bool {
     }
 }
 
+// Owned vectors use the raw native header address (`RustVecRepr`). Limit
+// generated conversions to the machine-word items that representation models.
+fn is_word_vec(ty: &TyShape) -> bool {
+    matches!(ty, TyShape::Adt { path, args }
+        if path == "alloc::vec::Vec" && args.first().is_some_and(shape_is_machine_word_item))
+}
+
 fn shape_fits_abi_ret(ty: &TyShape, abi: char) -> bool {
     match abi {
         'v' => matches!(ty, TyShape::Unit),
-        'w' => shape_fits_word(ty) || is_pyerror_adt(ty),
+        'w' => shape_fits_word(ty) || is_pyerror_adt(ty) || is_word_vec(ty),
         'f' => matches!(ty, TyShape::Float { bits: 64 }),
         _ => false,
     }

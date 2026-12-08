@@ -2730,6 +2730,14 @@ pub fn dyn_impl_vtable_for(impl_key: &str, trait_leaf: &str) -> Option<*const ()
     })
 }
 
+/// `Transformer.handle_residual_call` calls the native graph. Slice arguments
+/// arrive as a GcArray word; the owned result is a native Vec header address.
+extern "C" fn copy_object_slice_word(array: i64) -> i64 {
+    use crate::jit_word_adapter::JitWordRet;
+    let items = unsafe { crate::jit_word_adapter::gcarray_copy_items(array) };
+    crate::argument::copy_object_slice(&items).into_reg()
+}
+
 /// Build-time equivalent of `#[jit_module]::__majit_helper_trace_fnaddrs()`.
 ///
 /// The registry includes both the module-qualified path produced by the
@@ -7386,6 +7394,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::call::set_call_error",
         crate::call::set_call_error,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::argument::copy_object_slice",
+        "argument::copy_object_slice",
+        copy_object_slice_word,
+    );
     // `SomeInstance.can_be_None`: return the nullable error carrier as a
     // value. The generic word adapter does not publish an exception for it.
     p0!(
@@ -9532,6 +9546,30 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_slice_copy_residual_returns_an_owned_vec_header() {
+        #[repr(C)]
+        struct Array {
+            len: usize,
+            items: [pyre_object::PyObjectRef; 2],
+        }
+        let array = Array {
+            len: 2,
+            items: [
+                std::ptr::null_mut(),
+                0x1000usize as pyre_object::PyObjectRef,
+            ],
+        };
+        let word = super::copy_object_slice_word(&array as *const Array as usize as i64);
+        let result = unsafe { Box::from_raw(word as usize as *mut Vec<pyre_object::PyObjectRef>) };
+        assert_eq!(&**result, &array.items);
+        assert_ne!(result.as_ptr(), array.items.as_ptr());
+        let bindings = super::jit_trace_fnaddrs();
+        assert!(bindings.iter().any(|(path, addr)| *path
+            == "pyre_interpreter::argument::copy_object_slice"
+            && *addr == super::copy_object_slice_word as *const () as usize as i64));
+    }
+
     use super::*;
     use std::collections::HashMap;
 

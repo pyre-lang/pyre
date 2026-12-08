@@ -13265,16 +13265,6 @@ fn lower_unstructured_body(
                 func_hints,
             )?;
         }
-        // `rlist.py` `ll_copy`: a `NewHint(len(src))` + `for i in 0..n { push(src[i]) }`
-        // loop is the counted append `look_inside_graph` declines. Fold it to
-        // `NewEmpty` + `Extend` (the object-GcArray `to_vec` residual) so the
-        // callee is loop-free. Fail-safe: a mismatch leaves the loop.
-        let vec_copy_rewritten =
-            crate::front::vec_copy::rewire_indexed_gcarray_copy_loops(&mut lo.graph);
-        if vec_copy_rewritten > 0 {
-            crate::model::clear_unreachable_blocks(&mut lo.graph);
-            crate::model::prune_dead_phis(&mut lo.graph);
-        }
         crate::front::dyn_fat::retarget_fat_dyn_method_bases(&mut lo.graph, llbc);
         // Field reads emitted while blocks were still being closed name a
         // base defined only in a predecessor. Thread once every edge exists.

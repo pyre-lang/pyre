@@ -150,6 +150,16 @@ impl<T> JitWordRet for Option<NonNull<T>> {
     }
 }
 
+/// `RustVecRepr` represents an owned vector by the address of its native
+/// three-word header. Transfer ownership to that raw header; generated
+/// field transfers and `ll_vec_free_*` use the same native layout.
+impl<T> JitWordRet for Vec<T> {
+    type Reg = i64;
+    fn into_reg(self) -> Self::Reg {
+        Box::into_raw(Box::new(self)) as usize as i64
+    }
+}
+
 /// Rebuild a shared reference from a residual register.
 impl<'a, T: Sized> JitWordArg for &'a T {
     type Reg = i64;
@@ -311,6 +321,19 @@ pub unsafe fn gcarray_copy_items<T: Copy>(word: i64) -> Vec<T> {
 mod tests {
     use super::{JitWordArg, JitWordRet};
     use core::ptr::NonNull;
+
+    #[test]
+    fn owned_vec_result_transfers_all_native_header_words() {
+        let mut original = Vec::with_capacity(7);
+        original.extend([11usize, 23, 47]);
+        let items = original.as_ptr();
+        let capacity = original.capacity();
+        let word = original.into_reg();
+        let result = unsafe { Box::from_raw(word as usize as *mut Vec<usize>) };
+        assert_eq!(result.as_ptr(), items);
+        assert_eq!(result.capacity(), capacity);
+        assert_eq!(&**result, &[11, 23, 47]);
+    }
 
     #[test]
     fn i64_round_trip() {
