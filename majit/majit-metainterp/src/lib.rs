@@ -94,7 +94,7 @@ pub(crate) static CONST_PTR_TABLE_TEST_LOCK: parking_lot::Mutex<()> = parking_lo
 
 pub mod blackhole;
 pub mod box_trace;
-pub(crate) mod call_descr;
+pub mod call_descr;
 pub(crate) mod compile;
 pub mod counter;
 /// The `indexmap` this crate's public signatures are written against.
@@ -2501,13 +2501,6 @@ mod struct_type_id_spellings {
                 id,
                 super::__majit_struct_type_id::<Reexported>(gc),
                 "re-exported X gc={gc}"
-            );
-            let type_name = core::any::type_name::<crate::a::X>();
-            let definition = type_name.split_once("::").map(|(_, rest)| rest).unwrap();
-            assert_eq!(
-                id,
-                majit_translate::codewriter::assembler::definition_path_type_id(definition, gc),
-                "codewriter hasher gc={gc}"
             );
         }
     }

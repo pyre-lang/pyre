@@ -366,7 +366,7 @@ impl RuntimeBhDescr {
     /// resolved variant. Rewriting it through `&mut self` would need a stand-in
     /// entry to hold the slot while the box moves out, and any stand-in is
     /// both an allocation and a descriptor the pool never meant to contain.
-    pub(crate) fn into_resolved(self) -> Self {
+    pub fn into_resolved(self) -> Self {
         match self {
             Self::Descr(canonical)
                 if matches!(

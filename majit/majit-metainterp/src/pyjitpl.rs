@@ -31293,104 +31293,6 @@ mod metainterp_static_data_tests {
     }
 
     #[test]
-    fn finish_setup_copies_assembler_liveness_and_insns() {
-        // pyjitpl.py — MetaInterpStaticData.finish_setup(codewriter)
-        // pulls `asm.insns` and `asm.all_liveness` into the staticdata
-        // mirror.  Build a small CodeWriter, register two liveness
-        // entries on its assembler, and make sure finish_setup mirrors
-        // both halves.
-        use majit_translate::codewriter::call::CallControl;
-        use majit_translate::codewriter::codewriter::CodeWriter;
-
-        let mut codewriter = CodeWriter::new();
-        let mut scratch = Vec::<u8>::new();
-        // assembler.py _encode_liveness — first entry pos = 0.
-        codewriter
-            .assembler
-            ._encode_liveness(&[0, 1], &[2], &[], &mut scratch);
-        // Second call with the same key should reuse pos = 0 (dedup).
-        codewriter
-            .assembler
-            ._encode_liveness(&[0, 1], &[2], &[], &mut scratch);
-        // Third call with a different key advances pos.
-        codewriter
-            .assembler
-            ._encode_liveness(&[3], &[], &[5], &mut scratch);
-        let expected_liveness = codewriter.assembler.all_liveness().to_vec();
-        let expected_liveness_len = expected_liveness.len();
-        assert!(
-            expected_liveness_len > 0,
-            "scaffolding sanity: assembler must have emitted liveness bytes"
-        );
-
-        let callcontrol = CallControl::new();
-        let mut sd = MetaInterpStaticData::new();
-        sd.finish_setup(&codewriter.with_callcontrol(&callcontrol));
-
-        // pyjitpl.py `self.liveness_info = "".join(asm.all_liveness)`
-        assert_eq!(sd.liveness_info, expected_liveness);
-        // pyjitpl.py `self.setup_insns(asm.insns)` — the assembler
-        // was driven only through `_encode_liveness`, so no opcode
-        // names were registered yet; the staticdata mirror must reflect
-        // that empty state.
-        assert!(sd.opcode_names.is_empty());
-    }
-
-    #[test]
-    fn finish_setup_copies_has_libffi_call() {
-        use majit_translate::codewriter::call::CallControl;
-        use majit_translate::codewriter::codewriter::CodeWriter;
-
-        let mut callcontrol = CallControl::new();
-        callcontrol.has_libffi_call = true;
-        let mut sd = MetaInterpStaticData::new();
-        sd.finish_setup(&CodeWriter::new().with_callcontrol(&callcontrol));
-
-        assert!(sd.has_libffi_call);
-    }
-
-    #[test]
-    fn metainterp_finish_setup_publishes_canonical_liveness() {
-        // warmspot.py `self.metainterp_sd.finish_setup(self.codewriter)`
-        // — the orthodox lifecycle ports as `Arc::get_mut` while the
-        // staticdata Arc still has refcount 1 (immediately after
-        // `MetaInterp::new`).  Verify the wrapper drives the bytes all
-        // the way to `staticdata.liveness_info` without panicking.
-        use majit_translate::codewriter::call::CallControl;
-        use majit_translate::codewriter::codewriter::CodeWriter;
-
-        let mut codewriter = CodeWriter::new();
-        let mut scratch = Vec::<u8>::new();
-        codewriter
-            .assembler
-            ._encode_liveness(&[0, 1, 2], &[3], &[], &mut scratch);
-        let expected = codewriter.assembler.all_liveness().to_vec();
-
-        let callcontrol = CallControl::new();
-        let meta = MetaInterp::<()>::new(0);
-        // warmspot.py hands one `cpu` object around. Boxing `MetaInterp.backend`
-        // keeps that heap address across the `JitDriver { meta }` move.
-        let cpu_ptr = meta.blackhole_cpu() as *const dyn majit_backend::Backend as *const ();
-        let mut meta = meta;
-        assert_eq!(
-            meta.blackhole_cpu() as *const dyn majit_backend::Backend as *const (),
-            cpu_ptr,
-            "MetaInterp.backend heap address is stable across a move",
-        );
-        meta.finish_setup_descrs_for_jitdrivers();
-        meta.finish_setup(&codewriter.with_callcontrol(&callcontrol));
-
-        assert_eq!(meta.staticdata.liveness_info, expected);
-        assert!(
-            meta.staticdata
-                .blackholeinterpbuilder
-                .borrow_mut()
-                .has_cpu(),
-            "finish_setup install_wired rebinds BlackholeInterpBuilder.cpu"
-        );
-    }
-
-    #[test]
     fn install_blackhole_builder_constructor_rebinds_cpu() {
         fn empty() -> crate::blackhole::BlackholeInterpBuilder {
             crate::blackhole::BlackholeInterpBuilder::new()
@@ -31404,23 +31306,6 @@ mod metainterp_static_data_tests {
                 .has_cpu(),
             "install_blackhole_builder_constructor rebinds BlackholeInterpBuilder.cpu"
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "called after `staticdata` was cloned")]
-    fn metainterp_finish_setup_panics_after_staticdata_clone() {
-        // The Rust `Arc::get_mut` adaptation only matches RPython's
-        // single-owner invariant while the refcount is 1; once
-        // anything has cloned `self.staticdata`, the wrapper must fail
-        // loudly so the convergence violation surfaces at the call
-        // site.
-        use majit_translate::codewriter::call::CallControl;
-        use majit_translate::codewriter::codewriter::CodeWriter;
-
-        let mut meta = MetaInterp::<()>::new(0);
-        meta.finish_setup_descrs_for_jitdrivers();
-        let _share: std::sync::Arc<MetaInterpStaticData> = meta.staticdata.clone();
-        meta.finish_setup(&CodeWriter::new().with_callcontrol(&CallControl::new()));
     }
 
     #[test]

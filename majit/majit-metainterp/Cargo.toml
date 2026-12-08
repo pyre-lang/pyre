@@ -74,7 +74,6 @@ ctor = { workspace = true }
 majit-backend-wasm = { path = "../majit-backend-wasm", version = "0.0.2", default-features = false }
 
 [dev-dependencies]
-majit-translate = { workspace = true }
 bincode = { workspace = true }
 majit-macros = { workspace = true }
 # `install_jitframe_gc` is behind `gc_box`. This edge turns that feature on

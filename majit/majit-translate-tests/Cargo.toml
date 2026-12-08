@@ -1,0 +1,21 @@
+[package]
+name = "majit-translate-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Cross-crate integration tests between majit-translate and majit-metainterp"
+
+[features]
+# Backend selection is mandatory, matching `majit-metainterp`.
+cranelift = ["majit-metainterp/cranelift"]
+dynasm = ["majit-metainterp/dynasm"]
+
+[dev-dependencies]
+majit-backend = { workspace = true }
+majit-ir = { workspace = true }
+majit-jitcode = { workspace = true }
+majit-metainterp = { workspace = true }
+majit-rlib = { workspace = true }
+majit-translate = { workspace = true }

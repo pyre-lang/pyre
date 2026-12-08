@@ -879,7 +879,7 @@ fn make_call_descr_sized(
 
 /// Resolve the serialized half of an Assembler.descrs call entry once.
 /// pyjitpl.py do_residual_call records that same descriptor on every use.
-pub(crate) fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> DescrRef {
+pub fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> DescrRef {
     let type_of = |class| match class {
         'i' | 'S' => Type::Int,
         'r' => Type::Ref,
@@ -1511,28 +1511,6 @@ mod result_erased_intern_tests {
         assert!(
             std::sync::Arc::ptr_eq(&interned, &re),
             "from_call_descr must keep RESULT_ERASED so re-intern hits the same Arc"
-        );
-    }
-
-    /// The metainterp intern (`call_descr_from_bh`) and the codewriter intern
-    /// (`CallDescriptor::to_descr_ref`) share `_cache_call` for one Address
-    /// RESULT.
-    #[test]
-    fn metainterp_and_codewriter_share_an_address_result_descr() {
-        let extra = EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None);
-        let mut descriptor =
-            majit_translate::CallDescriptor::from_signature(&[Type::Int], Type::Int, extra);
-        descriptor.result_signed = false;
-        descriptor.result_erased = CallResultErasedKey::Address;
-        let from_codewriter = descriptor.to_descr_ref();
-        let from_metainterp = call_descr_from_bh(&descriptor.to_bh_calldescr());
-        assert_eq!(
-            from_codewriter.as_call_descr().unwrap().result_erased(),
-            CallResultErasedKey::Address
-        );
-        assert!(
-            std::sync::Arc::ptr_eq(&from_codewriter, &from_metainterp),
-            "one RESULT_ERASED Address signature is one CallDescr"
         );
     }
 

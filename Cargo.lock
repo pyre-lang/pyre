@@ -2143,7 +2143,6 @@ dependencies = [
  "majit-metainterp",
  "majit-rlib",
  "majit-trace",
- "majit-translate",
  "parking_lot",
  "rustc-hash",
  "smallvec",
@@ -2215,6 +2214,18 @@ dependencies = [
  "tempfile",
  "vecset",
  "walkdir",
+]
+
+[[package]]
+name = "majit-translate-tests"
+version = "0.0.2"
+dependencies = [
+ "majit-backend",
+ "majit-ir",
+ "majit-jitcode",
+ "majit-metainterp",
+ "majit-rlib",
+ "majit-translate",
 ]
 
 [[package]]

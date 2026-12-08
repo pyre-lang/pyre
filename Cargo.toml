@@ -23,6 +23,7 @@ members = [
     "majit/majit-metainterp",
     "majit/majit-rlib",
     "majit/majit-translate",
+    "majit/majit-translate-tests",
     "majit/majit-jitcode",
     "majit/majit-config",
     "majit/majit-charon-reader",

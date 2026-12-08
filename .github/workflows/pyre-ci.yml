@@ -724,7 +724,7 @@ jobs:
           # LOC, 8,500+ unit tests, ~20+ min on macOS/Windows) are covered by
           # `cargo-test-linux` and `dispatcher-graph-linux`. Keep every
           # OS/arch/backend crate and every `pyre-*` crate on all platforms.
-          extra_excludes+=(--exclude majit-translate --exclude majit-charon-reader)
+          extra_excludes+=(--exclude majit-translate --exclude majit-translate-tests --exclude majit-charon-reader)
           # When `pyre-check-{macos,windows}` provided the prepass cache,
           # restore directly in `cache-restore` mode so `pyre-jit-trace`'s
           # build script skips compiling host `majit-translate`,
@@ -761,7 +761,7 @@ jobs:
         if [ "${{ runner.os }}" != "Linux" ]; then
           # Must match `Build test binaries (dynasm)` above so Cargo reuses the
           # compiled targets without re-resolving workspace features.
-          extra_excludes+=(--exclude majit-translate --exclude majit-charon-reader)
+          extra_excludes+=(--exclude majit-translate --exclude majit-translate-tests --exclude majit-charon-reader)
           shopt -s nullglob
           cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
           if [ "${#cache_entries[@]}" -gt 0 ]; then
