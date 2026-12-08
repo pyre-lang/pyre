@@ -18,7 +18,7 @@ use std::io::Write;
 pub struct ExceptionNormalization {
     pub w_type: PyObjectRef,
     pub w_value: PyObjectRef,
-    pub _application_traceback: Option<PyObjectRef>,
+    pub _application_traceback: PyObjectRef,
 }
 
 /// Test whether a live exception object is an instance of StopIteration.
@@ -72,7 +72,7 @@ impl ExceptionNormalization {
         Self {
             w_type,
             w_value,
-            _application_traceback: None,
+            _application_traceback: pyre_object::PY_NULL,
         }
     }
 
@@ -208,7 +208,8 @@ impl ExceptionNormalization {
                 // `w_value.w_traceback = tb` when `w_value` is a
                 // `W_BaseException`, otherwise falls through to the
                 // generic `space.setattr(w_value, "__traceback__", tb)`.
-                if let Some(tb) = self._application_traceback {
+                if !self._application_traceback.is_null() {
+                    let tb = self._application_traceback;
                     if pyre_object::is_exception(w_value) && crate::pytraceback::is_pytraceback(tb)
                     {
                         pyre_object::interp_exceptions::w_exception_set_traceback(w_value, tb);

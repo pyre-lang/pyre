@@ -604,6 +604,15 @@ fn dict_pop_discard(dict: PyObjectRef, key: PyObjectRef) -> Result<(), crate::Py
 /// or the completed-import 1: a true bind may copy the loaded child onto
 /// an already-finished parent.
 ///
+/// Fast check for `PyImport_ImportModuleLevelObject` / `_PyImport_ClearLazySubmodule`:
+/// when no lazy submodules are pending, `clear_lazy_submodule` is a no-op and
+/// look-inside `__import__` avoids a `CallMayForce` residual.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn has_lazy_pending_submodules() -> bool {
+    let pending = crate::module::sys::state::lazy_pending_submodules();
+    !pending.is_null() && unsafe { pyre_object::dictmultiobject::w_dict_len(pending) } != 0
+}
+
 /// Residual from look-inside `__import__` (`PyImport_ImportModuleLevelObject`'s
 /// cached-initialized arm); `getattr_str` on `__spec__` must stay off that graph.
 #[majit_macros::dont_look_inside]

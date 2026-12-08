@@ -73,7 +73,7 @@ fn descr_to_bh_field_descr_from_field(
         // is the parent's arbitrated answer, not an unresolved claim.
         index_in_parent: Some(f.index_in_parent()),
         parent: None,
-        name: f.field_name().to_string(),
+        name: String::new(),
         owner: String::new(),
         load_is_acquire: f.stored_load_is_acquire(),
         store_is_release: f.stored_store_is_release(),
@@ -4070,7 +4070,8 @@ impl TraceCtx {
         input_values: &[Value],
         array_lengths: &[usize],
     ) {
-        let mut boxes = input_oprefs.to_vec();
+        let mut boxes = Vec::with_capacity(input_oprefs.len() + 1);
+        boxes.extend_from_slice(input_oprefs);
         boxes.push(vable_ref); // virtualizable_boxes[-1] = vable identity
         if input_values.is_empty() {
             // Caller has no live concrete values (e.g. bridge-entry rebuild
@@ -4084,10 +4085,9 @@ impl TraceCtx {
                 input_values.len(),
                 "init_virtualizable_boxes: OpRef and Value slices must match",
             );
-            let mut values = input_values.to_vec();
-            values.push(vable_ref_value);
             self.virtualizable_live_null_slots = Some(vec![false; boxes.len()]);
-            self.stamp_virtualizable_boxes(&boxes, &values);
+            self.stamp_virtualizable_boxes(input_oprefs, input_values);
+            let _ = self.try_set_opref_concrete(vable_ref, vable_ref_value);
         }
         self.virtualizable_boxes = Some(boxes);
         self.retain_or_store_vinfo(info);
@@ -7179,12 +7179,13 @@ impl TraceCtx {
         cpu: &dyn crate::cpu::Cpu,
         vable_opref: OpRef,
         vable_struct_ptr: i64,
-        fielddescr: DescrRef,
+        fielddescr: impl std::borrow::Borrow<DescrRef>,
     ) -> (OpRef, Option<Value>) {
+        let fielddescr = fielddescr.borrow();
         if nonstandard {
             // self.opimpl_getfield_gc_i(box, fielddescr) →
             // _opimpl_getfield_gc_any_pureornot (pyjitpl.py).
-            let record_descr = self.vable_static_record_descr(&fielddescr);
+            let record_descr = self.vable_static_record_descr(fielddescr);
             let field_index = record_descr.index();
             if let Some(cached) = self.heapcache_getfield_cached(vable_opref, field_index) {
                 // pyjitpl.py:934-945 sanity check: run the live field
@@ -7255,7 +7256,7 @@ impl TraceCtx {
         let index = self
             .virtualizable_info
             .as_ref()
-            .and_then(|info| info.static_field_by_descr(&fielddescr));
+            .and_then(|info| info.static_field_by_descr(fielddescr));
         if let Some(idx) = index
             && let Some((op, value)) = self.vable_box_result_at(idx)
         {
@@ -7266,7 +7267,7 @@ impl TraceCtx {
         let op = self.execute_and_record(
             Some(cpu),
             OpCode::GetfieldGcI,
-            Some(fielddescr),
+            Some(fielddescr.clone()),
             &[vable_opref],
             None,
             0,
@@ -7528,12 +7529,13 @@ impl TraceCtx {
         cpu: &dyn crate::cpu::Cpu,
         vable_opref: OpRef,
         vable_struct_ptr: i64,
-        fielddescr: DescrRef,
+        fielddescr: impl std::borrow::Borrow<DescrRef>,
     ) -> (OpRef, Option<Value>) {
+        let fielddescr = fielddescr.borrow();
         if nonstandard {
             // self.opimpl_getfield_gc_r(box, fielddescr) →
             // _opimpl_getfield_gc_any_pureornot (pyjitpl.py).
-            let record_descr = self.vable_static_record_descr(&fielddescr);
+            let record_descr = self.vable_static_record_descr(fielddescr);
             let field_index = record_descr.index();
             if let Some(cached) = self.heapcache_getfield_cached(vable_opref, field_index) {
                 // pyjitpl.py:934-945 + :938-939 sanity check (ref arm):
@@ -7592,7 +7594,7 @@ impl TraceCtx {
         let index = self
             .virtualizable_info
             .as_ref()
-            .and_then(|info| info.static_field_by_descr(&fielddescr));
+            .and_then(|info| info.static_field_by_descr(fielddescr));
         if let Some(idx) = index
             && let Some((op, value)) = self.vable_box_result_at(idx)
         {
@@ -7601,7 +7603,7 @@ impl TraceCtx {
         let op = self.execute_and_record(
             Some(cpu),
             OpCode::GetfieldGcR,
-            Some(fielddescr),
+            Some(fielddescr.clone()),
             &[vable_opref],
             None,
             0,
@@ -7643,12 +7645,13 @@ impl TraceCtx {
         cpu: &dyn crate::cpu::Cpu,
         vable_opref: OpRef,
         vable_struct_ptr: i64,
-        fielddescr: DescrRef,
+        fielddescr: impl std::borrow::Borrow<DescrRef>,
     ) -> (OpRef, Option<Value>) {
+        let fielddescr = fielddescr.borrow();
         if nonstandard {
             // self.opimpl_getfield_gc_f(box, fielddescr) →
             // _opimpl_getfield_gc_any_pureornot (pyjitpl.py).
-            let record_descr = self.vable_static_record_descr(&fielddescr);
+            let record_descr = self.vable_static_record_descr(fielddescr);
             let field_index = record_descr.index();
             if let Some(cached) = self.heapcache_getfield_cached(vable_opref, field_index) {
                 // pyjitpl.py:941-945 sanity check (float arm):
@@ -7708,7 +7711,7 @@ impl TraceCtx {
         let index = self
             .virtualizable_info
             .as_ref()
-            .and_then(|info| info.static_field_by_descr(&fielddescr));
+            .and_then(|info| info.static_field_by_descr(fielddescr));
         if let Some(idx) = index
             && let Some((op, value)) = self.vable_box_result_at(idx)
         {
@@ -7717,7 +7720,7 @@ impl TraceCtx {
         let op = self.execute_and_record(
             Some(cpu),
             OpCode::GetfieldGcF,
-            Some(fielddescr),
+            Some(fielddescr.clone()),
             &[vable_opref],
             None,
             0,

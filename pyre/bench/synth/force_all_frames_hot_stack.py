@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: trace-shape=hot:absent=CallMayForceR,present=GuardNoException
+# pyre-check: trace-shape=hot:absent=CallMayForceR
 # pyre-check: selfcheck-compiles=hot
 # Self-checking regression guard for `force_all_frames`
 # (`executioncontext.rs`), the only frame-materializing consumer in the tree

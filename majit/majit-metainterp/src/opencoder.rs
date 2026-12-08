@@ -182,9 +182,6 @@ impl TraceOpsBuf {
                 let src = (live.0 as *const u8).add(TRACE_OPS_CHARS);
                 std::ptr::copy_nonoverlapping(src, dst, src_len);
             }
-            if len > src_len {
-                std::ptr::write_bytes(dst.add(src_len), 0, len - src_len);
-            }
         }
         let _ = needs_write_barrier;
         Self {
@@ -2020,8 +2017,17 @@ impl Trace {
         // can reserve more inputargs than that
         // (`create_empty_history` after `initialize_virtualizable`).
         let all_descr_len = metainterp_sd.all_descrs().lock().len() as u32;
+        let ops = TraceOpsBuf::new(INIT_SIZE.max(max_num_inputargs as usize));
+        if max_num_inputargs > 0 {
+            // SAFETY: `ops` has capacity >= `max_num_inputargs`. Zero only the
+            // unused inputarg prefix `[0..max_num_inputargs)` instead of the
+            // entire 4 KiB buffer on every short aborted trace.
+            unsafe {
+                std::ptr::write_bytes(ops.chars(), 0, max_num_inputargs as usize);
+            }
+        }
         let mut t = Trace {
-            _ops: TraceOpsBuf::new(INIT_SIZE.max(max_num_inputargs as usize)),
+            _ops: ops,
             _pos: max_num_inputargs as usize,
             _count: max_num_inputargs,
             _index: max_num_inputargs,

@@ -263,8 +263,10 @@ pub fn resume_py_pc_for_jitcode_word(jitcode_index: i32, pc_word: i32) -> i32 {
     if let Some(ft) = after_call_resume_py_pc(jitcode_index, pc_word as usize) {
         return ft as i32;
     }
-    match crate::state::pyjitcode_for_jitcode_index(jitcode_index)
-        .and_then(|pjc| pjc.forward_py_pc_for_jitcode_pc(pc_word as usize))
+    match crate::state::with_jitcode_payload_at(jitcode_index, |pjc| {
+        pjc.forward_py_pc_for_jitcode_pc(pc_word as usize)
+    })
+    .flatten()
     {
         Some(twin) => twin as i32,
         None => trivia_normalized_py_pc_for_jitcode_pc(jitcode_index, pc_word),

@@ -1066,9 +1066,37 @@ pub fn compute_blackhole_may_reject_unresolved_call(
                 };
                 let funcptr_reg = funcptr_reg as usize;
                 let unresolved = if funcptr_reg < num_regs_i {
-                    register_sources[funcptr_reg]
-                        .iter()
-                        .any(|&target| is_symbolic_fnaddr(target))
+                    // CodeWriter loads a residual call's constant fnaddr via an
+                    // immediately preceding `int_copy(const_src, funcptr_reg)`.
+                    // When `pc` is not a jump/catch target (`alllabels`), that
+                    // single constant is the only value reaching `funcptr_reg`
+                    // at `pc`, avoiding false positives from symbolic constants
+                    // copied into the same register on unrelated branches.
+                    let immediate_const = jitcode
+                        .alllabels
+                        .as_ref()
+                        .is_some_and(|labels| !labels.contains(&pc))
+                        .then(|| pc.checked_sub(3))
+                        .flatten()
+                        .filter(|prev| starts.contains(prev))
+                        .and_then(|prev| {
+                            if jitcode.code.get(prev) == Some(&insns::BC_MOVE_I)
+                                && jitcode.code.get(prev + 2).copied().map(usize::from)
+                                    == Some(funcptr_reg)
+                            {
+                                let src = *jitcode.code.get(prev + 1)? as usize;
+                                src.checked_sub(num_regs_i)
+                                    .and_then(|ci| jitcode.constants_i.get(ci).copied())
+                            } else {
+                                None
+                            }
+                        });
+                    match immediate_const {
+                        Some(target) => is_symbolic_fnaddr(target),
+                        None => register_sources[funcptr_reg]
+                            .iter()
+                            .any(|&target| is_symbolic_fnaddr(target)),
+                    }
                 } else {
                     jitcode
                         .constants_i

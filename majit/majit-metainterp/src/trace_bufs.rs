@@ -276,7 +276,9 @@ impl CharList {
         let h = self.header();
         let (len, cap) = Self::len_cap(h);
         if len + extra > cap {
-            self.realloc_items(list_overallocate(len + extra));
+            let grown = list_overallocate(len + extra);
+            let new_cap = if cap == 0 { grown.max(64) } else { grown };
+            self.realloc_items(new_cap);
             self.header()
         } else {
             h
@@ -392,7 +394,6 @@ impl CharList {
             }
             unsafe {
                 *(fresh.0 as *mut usize) = new_cap;
-                std::ptr::write_bytes((fresh.0 as *mut u8).add(WORD), 0, new_cap);
             }
             let _ = needs;
             fresh.0
