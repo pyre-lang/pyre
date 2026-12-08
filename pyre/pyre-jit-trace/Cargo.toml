@@ -54,8 +54,9 @@ test-support = []
 parking_lot = { workspace = true }
 bitflags = { workspace = true }
 indexmap = { workspace = true }
-pyre-object = { workspace = true, features = ["fnaddr-publication"] }
-pyre-interpreter = { workspace = true, features = ["host_env", "fnaddr-publication"] }
+smallvec = { workspace = true }
+pyre-object = { workspace = true }
+pyre-interpreter = { workspace = true, features = ["host_env"] }
 rustpython-wtf8 = { workspace = true }
 linkme = { workspace = true }
 ctor = { workspace = true }

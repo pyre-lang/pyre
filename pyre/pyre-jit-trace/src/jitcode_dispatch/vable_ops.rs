@@ -104,7 +104,7 @@ fn replace_box_in_parent_frame(parent: &mut InlineParentFrame, oldbox: OpRef, ne
         bank.replace_active_box(oldbox, newbox);
     }
     if let Some(blackhole) = parent.blackhole.as_mut() {
-        for (_, value) in &mut blackhole.float_values {
+        for (_, value) in &mut std::rc::Rc::make_mut(blackhole).float_values {
             replace_slots(std::slice::from_mut(value), oldbox, newbox);
         }
     }
@@ -125,7 +125,7 @@ pub(crate) fn replace_box_in_paused_frames(
     }
     for frame in &mut session.framestack {
         let call_entry = match &mut frame.helper_call_entry {
-            HelperCallEntry::Frame(entry) => Some(entry),
+            HelperCallEntry::Frame(entry) => Some(entry.as_mut()),
             HelperCallEntry::Unavailable | HelperCallEntry::CallerBoundary => None,
         };
         for parent in frame.parents.iter_mut().chain(call_entry) {
@@ -134,7 +134,7 @@ pub(crate) fn replace_box_in_paused_frames(
     }
     if let Some(level) = session.pending_helper_level.as_mut() {
         let call_entry = match &mut level.call_entry {
-            HelperCallEntry::Frame(entry) => Some(entry),
+            HelperCallEntry::Frame(entry) => Some(entry.as_mut()),
             HelperCallEntry::Unavailable | HelperCallEntry::CallerBoundary => None,
         };
         for parent in level.parents.iter_mut().chain(call_entry) {
@@ -921,7 +921,7 @@ pub(crate) fn getfield_vable_via_metainterp<Sym: WalkSym>(
         }
         return Err(DispatchError::VableBoxNotSeeded { pc: op.pc });
     }
-    let descr = read_descr(code, op, 1, ctx)?;
+    let descr = read_descr_ref(code, op, 1, ctx)?;
     // R7 parity: RPython `opimpl_getfield_vable_{i,r,f}(box, fielddescr,
     // pc)` threads orgpc through `_nonstandard_virtualizable(pc, ...)`
     // (pyjitpl.py).  Pyre's walker has the matching
@@ -939,7 +939,7 @@ pub(crate) fn getfield_vable_via_metainterp<Sym: WalkSym>(
     // then `PTR_EQ` / `GUARD_VALUE` on the PendingEq path. A pointer-equal
     // copy of the portal frame is still a distinct Box, so it records.
     let (result, shadow_value) = with_replace_frames(ctx, |ctx| {
-        let nonstandard = walker_nonstandard_virtualizable(ctx, pc, obj, &descr)?;
+        let nonstandard = walker_nonstandard_virtualizable(ctx, pc, obj, descr)?;
         // Concrete struct pointer for pyjitpl.py cache-hit sanity
         // check.  The walker keeps a parallel concrete Ref-bank shadow;
         // thread the same live pointer that RPython's `box.getref_base()`
@@ -962,7 +962,7 @@ pub(crate) fn getfield_vable_via_metainterp<Sym: WalkSym>(
         // `opimpl_getfield_vable_*` (`pyjitpl.py`) reaches that heapcache read
         // through `_nonstandard_virtualizable`; a miss falls through to
         // `vable_getfield_*_checked`.
-        if nonstandard && let Some(cached) = seeded_virtual_frame_getfield(ctx, obj, &descr) {
+        if nonstandard && let Some(cached) = seeded_virtual_frame_getfield(ctx, obj, descr) {
             return Ok((cached, ctx.trace_ctx.concrete_of_opref(cached)));
         }
         Ok(match dst_bank {
@@ -971,21 +971,21 @@ pub(crate) fn getfield_vable_via_metainterp<Sym: WalkSym>(
                 cpu.as_ref(),
                 obj,
                 vable_struct_ptr,
-                descr.clone(),
+                descr,
             ),
             'r' => ctx.trace_ctx.vable_getfield_ref_checked(
                 nonstandard,
                 cpu.as_ref(),
                 obj,
                 vable_struct_ptr,
-                descr.clone(),
+                descr,
             ),
             'f' => ctx.trace_ctx.vable_getfield_float_checked(
                 nonstandard,
                 cpu.as_ref(),
                 obj,
                 vable_struct_ptr,
-                descr.clone(),
+                descr,
             ),
             _ => unreachable!("dst_bank must be 'i', 'r' or 'f'"),
         })

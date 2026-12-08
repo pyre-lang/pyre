@@ -205,7 +205,12 @@ use majit_ir::{DescrRef, OopSpecIndex, OpCode, OpRef, Type, Value};
 /// Per-function and test pools remain ordinary slices; the build-time global
 /// pool implements the same interface with one memoized entry per index.
 pub trait DescrRefTable {
-    fn at(&self, index: usize) -> Option<DescrRef>;
+    fn get(&self, index: usize) -> Option<&DescrRef>;
+
+    fn at(&self, index: usize) -> Option<DescrRef> {
+        self.get(index).cloned()
+    }
+
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
@@ -214,8 +219,8 @@ pub trait DescrRefTable {
 }
 
 impl<T: AsRef<[DescrRef]> + ?Sized> DescrRefTable for T {
-    fn at(&self, index: usize) -> Option<DescrRef> {
-        self.as_ref().get(index).cloned()
+    fn get(&self, index: usize) -> Option<&DescrRef> {
+        self.as_ref().get(index)
     }
 
     fn len(&self) -> usize {
@@ -248,12 +253,16 @@ mod vable_ops;
 mod frame_state;
 mod register_bank;
 mod register_list;
+#[cfg(test)]
 pub(crate) use frame_state::WalkFrameStateRoot;
 pub use frame_state::{CurrentOpPc, WalkFrameState, WalkFrameStateData};
 pub use register_bank::RegisterBank;
 use register_bank::RegisterValues;
-pub(crate) use register_bank::{FrontendBoxArea, RegisterBankRoot, walk_frontend_box};
+pub(crate) use register_bank::walk_frontend_box;
+#[cfg(test)]
+pub(crate) use register_bank::{FrontendBoxArea, RegisterBankRoot};
 pub use register_list::RegisterList;
+#[cfg(test)]
 pub(crate) use register_list::RegisterListRoot;
 pub(crate) use vable_ops::*;
 mod heapcache_ops;
@@ -691,7 +700,7 @@ pub(crate) enum HelperCallEntry {
     /// The root portal's CALL boundary.
     CallerBoundary,
     /// The inlined Python caller at the CALL's entry.
-    Frame(InlineParentFrame),
+    Frame(Box<InlineParentFrame>),
 }
 
 /// Whether a descended helper's return is the result of the call op that
@@ -5891,12 +5900,22 @@ pub fn step<Sym: WalkSym>(
     pc: usize,
     ctx: &mut WalkContext<'_, '_, Sym>,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let decoded = decode_op_at(code, pc);
+    step_with_decoded(decoded, code, pc, ctx)
+}
+
+fn step_with_decoded<Sym: WalkSym>(
+    decoded: Option<DecodedOp>,
+    code: &[u8],
+    pc: usize,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
     // `MIFrame._get_opimpl_method` (`pyjitpl.py`) sets `self.pc = position`
     // before the opimpl. `live_after_jit_pc` is this step's residual-call
     // analogue; a sticky value from a previous opcode is not this frame's
     // current pc.
     ctx.live_after_jit_pc = usize::MAX;
-    let op: DecodedOp = decode_op_at(code, pc).ok_or(DispatchError::UndecodableOpcode { pc })?;
+    let op: DecodedOp = decoded.ok_or(DispatchError::UndecodableOpcode { pc })?;
     residual_call::clear_residual_pc_advanced(ctx);
     #[cfg(test)]
     if let Some(error) = inline_call::maybe_test_helper_step_abort(
@@ -6251,6 +6270,7 @@ pub fn walk<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let mut pc = start_pc;
+    let decode_snap = crate::jitcode_runtime::current_decode_snap();
     loop {
         // A sub-walk error recovered inside an earlier opcode must not make a
         // later abort of this frame decline. The flag is raised again only
@@ -6273,7 +6293,9 @@ pub fn walk<Sym: WalkSym>(
         // without a driver. It reads neither `live_after_jit_pc` nor
         // `clear_residual_pc_advanced`. Parked-completed after the pc
         // filter is residual replay of a child that `finishframe`d.
-        let helper_child_returned = decode_op_at(code, pc).is_some_and(|op| {
+        let decoded = decode_snap
+            .and_then(|snap| crate::jitcode_runtime::decode_op_at_with_snap(snap, code, pc));
+        let helper_child_returned = decoded.as_ref().is_some_and(|op| {
             let parked_completed = inline_call::note_subwalk_driver_step::<Sym>(
                 op.opname,
                 pc,
@@ -6281,7 +6303,7 @@ pub fn walk<Sym: WalkSym>(
             );
             ctx.fbw_mode.transparent_helper_subwalk && parked_completed
         });
-        let (outcome, next_pc) = match step(code, pc, ctx) {
+        let (outcome, next_pc) = match step_with_decoded(decoded, code, pc, ctx) {
             Ok(stepped) => {
                 // `MetaInterp._interpret` checks the trace limit after
                 // `run_one_step` returns normally. A helper error recovered
@@ -7221,23 +7243,34 @@ fn reads_last_exc_before_next_catch(code: &[u8], position: usize) -> bool {
 /// the descr from [`WalkContext::descr_refs`]. RPython equivalent:
 /// `BlackholeInterpreter.descrs[code[pc] | (code[pc+1] << 8)]`
 /// (`blackhole.py` setup + per-`bhimpl_*` site).
+#[inline]
+fn read_descr_ref<'a, Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    operand_offset: usize,
+    ctx: &WalkContext<'a, '_, Sym>,
+) -> Result<&'a DescrRef, DispatchError> {
+    let lo = code[op.pc + 1 + operand_offset] as usize;
+    let hi = code[op.pc + 1 + operand_offset + 1] as usize;
+    let index = lo | (hi << 8);
+    crate::jitcode_runtime::record_descr_demand(index);
+    ctx.descr_refs
+        .get(index)
+        .ok_or(DispatchError::DescrIndexOutOfRange {
+            pc: op.pc,
+            index,
+            len: ctx.descr_refs.len(),
+        })
+}
+
+#[inline]
 fn read_descr<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Result<DescrRef, DispatchError> {
-    let lo = code[op.pc + 1 + operand_offset] as usize;
-    let hi = code[op.pc + 1 + operand_offset + 1] as usize;
-    let index = lo | (hi << 8);
-    crate::jitcode_runtime::record_descr_demand(index);
-    ctx.descr_refs
-        .at(index)
-        .ok_or(DispatchError::DescrIndexOutOfRange {
-            pc: op.pc,
-            index,
-            len: ctx.descr_refs.len(),
-        })
+    read_descr_ref(code, op, operand_offset, ctx).cloned()
 }
 
 fn concrete_int_for_switch<Sym: WalkSym>(
@@ -7281,10 +7314,10 @@ fn read_ref_var_list<Sym: WalkSym>(
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> Result<(Vec<OpRef>, usize), DispatchError> {
+) -> Result<(smallvec::SmallVec<[OpRef; 8]>, usize), DispatchError> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
-    let mut out = Vec::with_capacity(len);
+    let mut out = smallvec::SmallVec::with_capacity(len);
     for i in 0..len {
         let reg = code[len_pc + 1 + i] as usize;
         let opref = ctx
@@ -7912,20 +7945,20 @@ fn read_ref_var_list_concrete<Sym: WalkSym>(
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> Vec<ConcreteValue> {
+) -> smallvec::SmallVec<[ConcreteValue; 8]> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
-    (0..len)
-        .map(|i| {
-            let reg = code[len_pc + 1 + i] as usize;
-            ctx.frame_state
-                .borrow()
-                .concrete_registers_r
-                .get(reg)
-                .copied()
-                .unwrap_or(ConcreteValue::Null)
-        })
-        .collect()
+    let mut out = smallvec::SmallVec::with_capacity(len);
+    if len == 0 {
+        return out;
+    }
+    let state = ctx.frame_state.borrow();
+    let concretes = state.concrete_registers_r.as_slice();
+    for i in 0..len {
+        let reg = code[len_pc + 1 + i] as usize;
+        out.push(concretes.get(reg).copied().unwrap_or(ConcreteValue::Null));
+    }
+    out
 }
 
 /// Read concrete shadow values for an Int-bank variadic operand list.
@@ -7939,18 +7972,20 @@ fn read_int_var_list_concrete<Sym: WalkSym>(
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> Vec<ConcreteValue> {
+) -> smallvec::SmallVec<[ConcreteValue; 8]> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
-    (0..len)
-        .map(|i| {
-            let reg = code[len_pc + 1 + i] as usize;
+    let mut out = smallvec::SmallVec::with_capacity(len);
+    for i in 0..len {
+        let reg = code[len_pc + 1 + i] as usize;
+        out.push(
             ctx.concrete_registers_i
                 .get(reg)
                 .copied()
-                .unwrap_or(ConcreteValue::Null)
-        })
-        .collect()
+                .unwrap_or(ConcreteValue::Null),
+        );
+    }
+    out
 }
 
 /// Read an Int-bank variadic operand list (`I` argcode). Same shape as
@@ -7963,10 +7998,10 @@ fn read_int_var_list<Sym: WalkSym>(
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> Result<(Vec<OpRef>, usize), DispatchError> {
+) -> Result<(smallvec::SmallVec<[OpRef; 8]>, usize), DispatchError> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
-    let mut out = Vec::with_capacity(len);
+    let mut out = smallvec::SmallVec::with_capacity(len);
     for i in 0..len {
         let reg = code[len_pc + 1 + i] as usize;
         let opref = ctx
@@ -7990,10 +8025,10 @@ fn read_float_var_list<Sym: WalkSym>(
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> Result<(Vec<OpRef>, usize), DispatchError> {
+) -> Result<(smallvec::SmallVec<[OpRef; 8]>, usize), DispatchError> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
-    let mut out = Vec::with_capacity(len);
+    let mut out = smallvec::SmallVec::with_capacity(len);
     for i in 0..len {
         let reg = code[len_pc + 1 + i] as usize;
         let opref = ctx
@@ -8986,23 +9021,52 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     } else {
         Some(unsafe { &*sym.jitcode() })
     };
-    let payload = jc.map(|j| &j.payload);
-    let live_header = payload.and_then(|payload| {
-        let jit_pc = resolved_live_pc
-            .or_else(|| payload.resolve_resume_pc_with_jitcode_pc(carried_jitcode_pc, op_live))?;
-        let off = payload.jitcode.get_live_vars_info(jit_pc, op_live);
-        if off + 2 >= all_liveness.len() {
-            return None;
-        }
-        Some((
-            all_liveness[off] as u32,
-            all_liveness[off + 1] as u32,
-            all_liveness[off + 2] as u32,
-            off + 3,
-        ))
-    });
-    let (length_i, length_r, length_f, mut live_cursor) = live_header.unwrap_or((0, 0, 0, 0));
+    let carried_marker = jc
+        .filter(|jc| {
+            carried_jitcode_pc >= 0
+                && !jc.payload.is_skeleton()
+                && jc.index == outer_jitcode_index as i32
+        })
+        .and_then(|jc| jc.payload.op_marker_facts_at(carried_jitcode_pc as usize));
+    let live_banks_arc;
+    let live_banks_ref: Option<&crate::state::FrameLivenessRegIndices> =
+        if let Some(cached) = carried_marker.and_then(|m| m.liveness_reg_indices.get()) {
+            Some(cached.as_ref())
+        } else {
+            live_banks_arc = crate::state::try_frame_liveness_reg_indices_cached(
+                outer_jitcode_index as i32,
+                carried_jitcode_pc,
+            );
+            live_banks_arc.as_deref()
+        };
+    let (live_int, live_ref, live_float): (&[u32], &[u32], &[u32]) = match live_banks_ref {
+        Some(b) => (&b.int, &b.ref_, &b.float),
+        None => (&[], &[], &[]),
+    };
+    let (length_i, length_r, length_f) = (
+        live_int.len() as u32,
+        live_ref.len() as u32,
+        live_float.len() as u32,
+    );
     active.reserve((length_i + length_r + length_f) as usize);
+    let hide_dest_locals =
+        if let Some(&cached) = carried_marker.and_then(|m| m.resume_pc_hides_pop_dests.get()) {
+            cached
+        } else {
+            crate::state::resume_pc_hides_pop_dests(outer_jitcode_index as i32, carried_jitcode_pc)
+        };
+    let mut pop_dest_colors: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
+    if hide_dest_locals {
+        if let Some(cached) = carried_marker.and_then(|m| m.leftover_pop_slot_colors.get()) {
+            pop_dest_colors.extend(cached.iter().map(|&(_, color)| color));
+        } else {
+            pop_dest_colors.extend(crate::state::pop_dest_ref_colors(
+                outer_jitcode_index as i32,
+                carried_jitcode_pc,
+            ));
+        }
+    }
+    let use_carried_map = carried_jitcode_pc >= 0;
     // RPython `pyjitpl.py _get_list_of_active_boxes` reads
     // `self.registers_X[index]` directly per liveness index.  Pyre
     // diverges on the Ref bank for portal-owner frames: the
@@ -9022,9 +9086,10 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // `semantic_ref_slot_for_reg_color`, read the vable shadow for
     // portal-owner frames, and route the two portal red regs through
     // `sym.frame` / `sym.execution_context` directly.
-    let (nlocals, valid_stack_only, owns_vable, portal_frame_reg, portal_ec_reg) = match payload {
+    let (nlocals, valid_stack_only, owns_vable, portal_frame_reg, portal_ec_reg) = match jc {
         None => (0usize, 0usize, false, u16::MAX, u16::MAX),
-        Some(payload) => {
+        Some(jc) => {
+            let payload = &jc.payload;
             // Operand-stack depth at the snapshot coordinate. The liveness
             // banks (`frame_liveness_reg_indices_by_bank_at`) are read at
             // that coordinate too, so the per-PC color→slot window
@@ -9034,16 +9099,12 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
             // captures at the jump's own `-live-` (`generate_guard(resumepc=orgpc)`,
             // pyjitpl.py `opimpl_goto_if_not`), so this depth is the jump's
             // live set (condition included).
-            let stack_depth_at_pc = if payload.code_ptr.is_null() {
+            let stack_depth_at_pc = if use_carried_map || payload.code_ptr.is_null() {
                 0usize
-            } else if carried_jitcode_pc >= 0 {
-                // Replaced by `carried_stack_only` when `use_carried_map`.
-                0
             } else {
                 match (entry_twin, entry_jitcode_pc >= 0) {
                     (OuterActiveBoxesEntryTwin::Plain, true) => {
-                        crate::state::stack_depth_at_resume_live_from(
-                            payload,
+                        crate::state::stack_depth_at_resume_live(
                             outer_jitcode_index as i32,
                             entry_jitcode_pc,
                             payload
@@ -9083,31 +9144,23 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // `pcdep_by_jit_pc` hit is that coordinate's own row; an absent
     // coordinate inherits the predecessor row (`pcdep_for_jitcode_pc`,
     // `jitcode.py get_live_vars_info` walking BACK onto a `-live-`).
-    let entry_pcdep_owned: std::borrow::Cow<'_, [(u8, u16, u16)]> =
-        match (payload, entry_twin, entry_jitcode_pc >= 0) {
-            (Some(payload), OuterActiveBoxesEntryTwin::Plain, true) => {
-                payload.pcdep_for_snapshot_entry(entry_jitcode_pc as usize)
-            }
-            (Some(payload), OuterActiveBoxesEntryTwin::Trivia, true) => payload
+    let entry_pcdep_entries: &[(u8, u16, u16)] = if use_carried_map {
+        &[]
+    } else {
+        match (jc, entry_twin, entry_jitcode_pc >= 0) {
+            (Some(jc), OuterActiveBoxesEntryTwin::Plain, true) => jc
+                .payload
+                .pcdep_for_snapshot_entry_slice(entry_jitcode_pc as usize),
+            (Some(jc), OuterActiveBoxesEntryTwin::Trivia, true) => jc
+                .payload
                 .pcdep_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
-                .map(std::borrow::Cow::Owned)
-                .unwrap_or_default(),
-            _ => std::borrow::Cow::Borrowed(&[]),
-        };
-    let entry_pcdep_entries: &[(u8, u16, u16)] = &entry_pcdep_owned;
-    let hide_dest_locals = match payload {
-        Some(payload) => crate::state::resume_pc_hides_pop_dests_from(
-            payload,
-            outer_jitcode_index as i32,
-            carried_jitcode_pc,
-        ),
-        None => {
-            crate::state::resume_pc_hides_pop_dests(outer_jitcode_index as i32, carried_jitcode_pc)
+                .unwrap_or(&[]),
+            _ => &[],
         }
     };
-    let (carried_pcdep_entries, carried_stack_only) = match payload {
-        None => (Vec::new(), 0usize),
-        Some(payload) => {
+    let (carried_pcdep_entries, carried_stack_only) = match jc {
+        None => (&[] as &[(u8, u16, u16)], 0usize),
+        Some(jc) => {
             let cjc = carried_jitcode_pc;
             let entries = if cjc >= 0 {
                 payload
@@ -9119,15 +9172,12 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
             let depth = if payload.code_ptr.is_null() {
                 0usize
             } else if cjc >= 0 {
-                let published =
-                    payload.depth_for_jitcode_pc_pred(cjc as usize).unwrap_or(0) as usize;
+                let published = jc
+                    .payload
+                    .depth_for_jitcode_pc_pred(cjc as usize)
+                    .unwrap_or(0) as usize;
                 if hide_dest_locals {
-                    crate::state::stack_depth_at_resume_live_hiding(
-                        payload,
-                        outer_jitcode_index as i32,
-                        cjc,
-                        published,
-                    )
+                    published.saturating_sub(pop_dest_colors.len())
                 } else {
                     published
                 }
@@ -9145,8 +9195,7 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // live colors through the op-start map. Decode
     // (`bridge_semantic_maps_at_with_jitcode_pc`) already keys Plain pcdep
     // at the carried word.
-    let use_carried_map = carried_jitcode_pc >= 0;
-    let mut valid_stack_only = if use_carried_map {
+    let valid_stack_only = if use_carried_map {
         carried_stack_only
     } else {
         valid_stack_only
@@ -9163,10 +9212,14 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
         nlocals,
         &carried_pcdep_entries,
     ));
-    valid_stack_only = valid_stack_only.max(crate::state::pcdep_ref_stack_span(
-        nlocals,
-        pcdep_entries_ref,
-    ));
+    let valid_stack_only = if use_carried_map {
+        carried_stack_only
+    } else {
+        valid_stack_only.max(crate::state::pcdep_ref_stack_span(
+            nlocals,
+            pcdep_entries_ref,
+        ))
+    };
     let published_vsd = resume_snapshot::published_snapshot_valuestackdepth(trace_ctx);
     let pcdep_opt: Option<&[(u8, u16, u16)]> =
         (!pcdep_entries_ref.is_empty()).then_some(pcdep_entries_ref);
@@ -9179,30 +9232,6 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // keeps those dests in leftover (`pop_slot_color_by_py_pc` keyed by
     // the CALL exact py) and must hide them too: otherwise CONST_NULL
     // dest walk loses to the local shadow (`InputArgRef` `self`).
-    // Dest colors are consulted only when hide is set
-    // (`snapshot_ref_slot_for_reg_color`).
-    let pop_dest_colors = if hide_dest_locals {
-        match payload {
-            Some(payload) => crate::state::pop_dest_ref_colors_from(
-                payload,
-                outer_jitcode_index as i32,
-                carried_jitcode_pc,
-            ),
-            None => {
-                crate::state::pop_dest_ref_colors(outer_jitcode_index as i32, carried_jitcode_pc)
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let mut hide_dest = [false; 256];
-    if hide_dest_locals {
-        for &c in &pop_dest_colors {
-            if let Some(slot) = hide_dest.get_mut(c as usize) {
-                *slot = true;
-            }
-        }
-    }
 
     // Int / Float bank diagnostic panic: pyre's banks are sized to the
     // jitcode's `num_regs_X`, which the codewriter co-publishes with the
@@ -9240,51 +9269,21 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
               {int_hint})"
         )
     };
-    let mut carried_color_slots = [u16::MAX; 256];
-    crate::state::fill_pcdep_ref_color_slots(
-        nlocals,
-        carried_stack_only,
-        &carried_pcdep_entries,
-        &mut carried_color_slots,
-    );
-    // Carried resume uses one color→slot row for both lookups
-    // (`get_list_of_active_boxes` at that `-live-`).
-    let mut entry_color_slots = [u16::MAX; 256];
-    let entry_slots: &[u16; 256] = if use_carried_map {
-        &carried_color_slots
-    } else {
-        crate::state::fill_pcdep_ref_color_slots(
-            nlocals,
-            valid_stack_only,
-            pcdep_opt.unwrap_or(&[]),
-            &mut entry_color_slots,
-        );
-        &entry_color_slots
-    };
-    use majit_jitcode::liveness::LivenessIterator;
-    if length_i != 0 {
-        // SAFETY: `all_liveness` bank at `live_cursor` is a complete
-        // `encode_liveness` record (`liveness.py` `LivenessIterator.__init__`).
-        let mut it = unsafe { LivenessIterator::new(live_cursor, length_i, &all_liveness) };
-        while let Some(idx) = it.next() {
-            let v = regs_i
-                .get_box(idx as usize)
-                .unwrap_or_else(|| panic!("{}", dump_ctx("int", idx)));
-            if v == OpRef::NONE {
-                panic!("{}", dump_ctx("int", idx));
-            }
-            active.push(v);
+    for &idx in live_int {
+        let v = regs_i
+            .get_box(idx as usize)
+            .unwrap_or_else(|| panic!("{}", dump_ctx("int", idx)));
+        if v == OpRef::NONE {
+            panic!("{}", dump_ctx("int", idx));
         }
-        live_cursor = it.offset();
+        active.push(v);
     }
     // `get_list_of_active_boxes` (`pyjitpl.py`) reads `self.registers_X[index]`
     // at the resume `-live-`. The Python operand stack is `virtualizable_boxes`
     // (`_opimpl_setarrayitem_vable` / `synchronize_virtualizable_at`) plus
     // those live registers.
-    if length_r != 0 {
-        // SAFETY: complete `all_liveness` bank (`LivenessIterator.__init__`).
-        let mut it = unsafe { LivenessIterator::new(live_cursor, length_r, &all_liveness) };
-        while let Some(idx) = it.next() {
+    if !live_ref.is_empty() {
+        for &idx in live_ref {
             let color = idx as usize;
             // Semantic slot this color owns at the carried coordinate's `-live-`.
             // Where it equals the sourced slot, `regs_r[color]` is
@@ -9300,12 +9299,18 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
                     .get_box(color)
                     .unwrap_or_else(|| panic!("{}", dump_ctx("ref", idx)))
             };
-            let semantic_idx = crate::state::snapshot_ref_slot_from_color_table(
-                entry_slots,
-                &hide_dest,
-                hide_dest_locals,
-                color,
-            );
+            let semantic_idx = if use_carried_map {
+                carried_owned_slot
+            } else {
+                crate::state::snapshot_ref_slot_for_reg_color(
+                    nlocals,
+                    valid_stack_only,
+                    pcdep_opt.unwrap_or(&[]),
+                    &pop_dest_colors,
+                    hide_dest_locals,
+                    color,
+                )
+            };
             // Portal-red routing applies only to the force-alived SCRATCH case
             // (`filter_liveness_in_place` keeps `portal_frame_reg`/`portal_ec_reg`
             // in every `-live-` R-bank even where the color names no frame slot).
@@ -9522,20 +9527,15 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
             }
             active.push(value);
         }
-        live_cursor = it.offset();
     }
-    if length_f != 0 {
-        // SAFETY: complete `all_liveness` bank (`LivenessIterator.__init__`).
-        let mut it = unsafe { LivenessIterator::new(live_cursor, length_f, &all_liveness) };
-        while let Some(idx) = it.next() {
-            let v = regs_f
-                .get_box(idx as usize)
-                .unwrap_or_else(|| panic!("{}", dump_ctx("float", idx)));
-            if v == OpRef::NONE {
-                panic!("{}", dump_ctx("float", idx));
-            }
-            active.push(v);
+    for &idx in live_float {
+        let v = regs_f
+            .get_box(idx as usize)
+            .unwrap_or_else(|| panic!("{}", dump_ctx("float", idx)));
+        if v == OpRef::NONE {
+            panic!("{}", dump_ctx("float", idx));
         }
+        active.push(v);
     }
 }
 
@@ -9725,7 +9725,7 @@ struct InlineParentFrame {
     /// `MIFrame` if a force aborts in a descendant residual call.  Captured
     /// while the caller's register banks are still live; `None` is a
     /// best-effort decline that leaves the existing guard snapshot usable.
-    blackhole: Option<InlineParentBlackhole>,
+    blackhole: Option<std::rc::Rc<InlineParentBlackhole>>,
     /// Authoritative derivation of the caller's Python resume pc.  The
     /// Python-native consumers resolve this at their boundary.
     resume_coord: ParentResumeCoord,
@@ -9794,7 +9794,22 @@ pub(crate) fn call_result_register(jitcode_index: u32, resume_pc: usize) -> Call
     let Some(payload) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return CallResultRegister::Unknown;
     };
-    call_result_register_in(payload.jitcode.code.as_slice(), resume_pc)
+    let code = payload.jitcode.code.as_slice();
+    let ops = payload.decoded_ops();
+    if let Ok(idx) = ops.binary_search_by_key(&resume_pc, |op| op.next_pc) {
+        return match ops[idx].result_argcode() {
+            'v' => CallResultRegister::Void,
+            bank => code
+                .get(resume_pc - 1)
+                .map_or(CallResultRegister::Unknown, |&color| {
+                    CallResultRegister::Reg(bank, color as usize)
+                }),
+        };
+    }
+    if merge_point_assembler_resume(code, resume_pc) {
+        return CallResultRegister::Void;
+    }
+    CallResultRegister::Unknown
 }
 
 /// [`call_result_register`] over a jitcode's `code` bytes.
@@ -9880,28 +9895,32 @@ pub(crate) fn call_result_slot(
         CallResultRegister::Void => return CallResultSlot::Dead,
         CallResultRegister::Unknown => return CallResultSlot::Unknown,
     };
-    let Some(live) = crate::state::try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
+    crate::state::with_frame_liveness_reg_indices_cached(
         jitcode_index as i32,
         resume_pc as i32,
-    ) else {
-        return CallResultSlot::Unknown;
-    };
-    if nboxes != live.int.len() + live.ref_.len() + live.float.len() {
-        return CallResultSlot::Unknown;
-    }
-    let (offset, colors) = match bank {
-        'i' => (0, &live.int),
-        'r' => (live.int.len(), &live.ref_),
-        'f' => (live.int.len() + live.ref_.len(), &live.float),
-        _ => return CallResultSlot::Unknown,
-    };
-    match colors.iter().position(|&c| c as usize == color) {
-        Some(pos) => CallResultSlot::At(offset + pos),
-        None => CallResultSlot::Dead,
-    }
+        |live| {
+            let Some(live) = live else {
+                return CallResultSlot::Unknown;
+            };
+            if nboxes != live.int.len() + live.ref_.len() + live.float.len() {
+                return CallResultSlot::Unknown;
+            }
+            let (offset, colors) = match bank {
+                'i' => (0, &live.int),
+                'r' => (live.int.len(), &live.ref_),
+                'f' => (live.int.len() + live.ref_.len(), &live.float),
+                _ => return CallResultSlot::Unknown,
+            };
+            match colors.iter().position(|&c| c as usize == color) {
+                Some(pos) => CallResultSlot::At(offset + pos),
+                None => CallResultSlot::Dead,
+            }
+        },
+    )
 }
 
 impl InlineParentFrame {
+    #[inline]
     fn attach_live_caller(
         mut self,
         registers_r: &RegisterBank,
@@ -9930,6 +9949,7 @@ impl InlineParentFrame {
         }
     }
 
+    #[inline]
     fn with_caller_py_pc(mut self, jitcode_index: u32, call_jit_pc: usize) -> Self {
         self.caller_py_pc = crate::py_coord::containing_py_pc_for_jitcode_pc_public(
             jitcode_index as i32,
@@ -10173,7 +10193,7 @@ fn walk_inline_parent_frame(
     walk_paused_register_bank(&parent.registers_i, visitor);
     walk_paused_register_bank(&parent.registers_f, visitor);
     if let Some(blackhole) = parent.blackhole.as_mut() {
-        for (_, value) in &mut blackhole.ref_values {
+        for (_, value) in &mut std::rc::Rc::make_mut(blackhole).ref_values {
             let mut root = majit_ir::GcRef(*value as usize);
             visitor(&mut root);
             *value = root.0 as pyre_object::PyObjectRef;
@@ -10256,7 +10276,7 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
             frame.w_code = ptr as usize;
         }
         let call_entry = match &mut frame.helper_call_entry {
-            HelperCallEntry::Frame(entry) => Some(entry),
+            HelperCallEntry::Frame(entry) => Some(entry.as_mut()),
             HelperCallEntry::Unavailable | HelperCallEntry::CallerBoundary => None,
         };
         for parent in frame.parents.iter_mut().chain(call_entry) {
@@ -10265,7 +10285,7 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
     }
     if let Some(level) = session.pending_helper_level.as_mut() {
         let call_entry = match &mut level.call_entry {
-            HelperCallEntry::Frame(entry) => Some(entry),
+            HelperCallEntry::Frame(entry) => Some(entry.as_mut()),
             HelperCallEntry::Unavailable | HelperCallEntry::CallerBoundary => None,
         };
         for parent in level.parents.iter_mut().chain(call_entry) {
@@ -18942,35 +18962,82 @@ fn handle<Sym: WalkSym>(
             // whose kind counts disagree with the payload still fails loud.
             let payload_green_counts = (gi.len(), gr.len(), gf.len());
             let payload_red_counts = (ri.len(), rr.len(), rf.len());
-            let (green_spec, red_types, green_kind_counts, red_kind_counts, no_loop_header) = {
-                let schema_of = |jitdriver_sd: &majit_metainterp::JitDriverStaticData| {
-                    (!jitdriver_sd.vars.is_empty()
-                        && jitdriver_sd.green_kind_counts() == payload_green_counts
-                        && jitdriver_sd.red_kind_counts() == payload_red_counts)
-                        .then(|| {
-                            (
-                                jitdriver_sd.green_args_spec(),
-                                jitdriver_sd.red_arg_types_as_ir_types(),
-                                jitdriver_sd.green_kind_counts(),
-                                jitdriver_sd.red_kind_counts(),
-                                jitdriver_sd.no_loop_header,
-                            )
-                        })
-                };
-                if let Some(schema) = ctx
+            let mut green_spec: smallvec::SmallVec<[majit_ir::GreenType; 8]> =
+                smallvec::SmallVec::new();
+            let mut red_types: smallvec::SmallVec<[Type; 8]> = smallvec::SmallVec::new();
+            let fill_specs = |jd: &majit_metainterp::JitDriverStaticData,
+                              green_spec: &mut smallvec::SmallVec<[majit_ir::GreenType; 8]>,
+                              red_types: &mut smallvec::SmallVec<[Type; 8]>|
+             -> bool {
+                if jd.vars.is_empty() {
+                    return false;
+                }
+                let mut g = (0usize, 0usize, 0usize);
+                let mut r = (0usize, 0usize, 0usize);
+                green_spec.clear();
+                red_types.clear();
+                for var in &jd.vars {
+                    match var.kind {
+                        majit_ir::VarKind::Green => {
+                            match var.tp {
+                                majit_ir::Type::Int => g.0 += 1,
+                                majit_ir::Type::Ref => g.1 += 1,
+                                majit_ir::Type::Float => g.2 += 1,
+                                majit_ir::Type::Void => {}
+                            }
+                            green_spec.push(
+                                var.green_type
+                                    .unwrap_or_else(|| majit_ir::GreenType::from(var.tp)),
+                            );
+                        }
+                        majit_ir::VarKind::Red => match var.tp {
+                            majit_ir::Type::Int => r.0 += 1,
+                            majit_ir::Type::Ref => r.1 += 1,
+                            majit_ir::Type::Float => r.2 += 1,
+                            majit_ir::Type::Void => {}
+                        },
+                    }
+                }
+                if g != payload_green_counts || r != payload_red_counts {
+                    return false;
+                }
+                for &c in &jd.red_args_types {
+                    red_types.push(match c {
+                        'i' => Type::Int,
+                        'r' => Type::Ref,
+                        'f' => Type::Float,
+                        'v' => Type::Void,
+                        other => panic!(
+                            "JitDriverStaticData::red_args_types: unknown history kind char {:?}",
+                            other
+                        ),
+                    });
+                }
+                true
+            };
+            let no_loop_header = {
+                if let Some(no_loop_header) = ctx
                     .trace_ctx
                     .metainterp_sd()
-                    .with_jitdriver_sd(jdindex, schema_of)
+                    .with_jitdriver_sd(jdindex, |jd| {
+                        fill_specs(jd, &mut green_spec, &mut red_types)
+                            .then_some(jd.no_loop_header)
+                    })
                     .flatten()
                 {
-                    schema
-                } else if let Some(schema) = crate::driver::try_driver_pair().and_then(|(d, _)| {
-                    d.meta_interp()
-                        .staticdata
-                        .with_jitdriver_sd(jdindex, schema_of)
-                        .flatten()
-                }) {
-                    schema
+                    no_loop_header
+                } else if let Some(no_loop_header) =
+                    crate::driver::try_driver_pair().and_then(|(d, _)| {
+                        d.meta_interp()
+                            .staticdata
+                            .with_jitdriver_sd(jdindex, |jd| {
+                                fill_specs(jd, &mut green_spec, &mut red_types)
+                                    .then_some(jd.no_loop_header)
+                            })
+                            .flatten()
+                    })
+                {
+                    no_loop_header
                 } else if ctx
                     .trace_ctx
                     .metainterp_sd()
@@ -18979,32 +19046,25 @@ fn handle<Sym: WalkSym>(
                 {
                     return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
                 } else {
-                    let green_spec = std::iter::repeat_n(majit_ir::GreenType::Int, gi.len())
-                        .chain(std::iter::repeat_n(majit_ir::GreenType::Ref, gr.len()))
-                        .chain(std::iter::repeat_n(majit_ir::GreenType::Float, gf.len()))
-                        .collect::<Vec<_>>();
-                    let red_types = std::iter::repeat_n(Type::Int, ri.len())
-                        .chain(std::iter::repeat_n(Type::Ref, rr.len()))
-                        .chain(std::iter::repeat_n(Type::Float, rf.len()))
-                        .collect::<Vec<_>>();
-                    (
-                        green_spec,
-                        red_types,
-                        payload_green_counts,
-                        payload_red_counts,
-                        false,
-                    )
+                    green_spec.clear();
+                    green_spec.extend(std::iter::repeat_n(majit_ir::GreenType::Int, gi.len()));
+                    green_spec.extend(std::iter::repeat_n(majit_ir::GreenType::Ref, gr.len()));
+                    green_spec.extend(std::iter::repeat_n(majit_ir::GreenType::Float, gf.len()));
+                    red_types.clear();
+                    red_types.extend(std::iter::repeat_n(Type::Int, ri.len()));
+                    red_types.extend(std::iter::repeat_n(Type::Ref, rr.len()));
+                    red_types.extend(std::iter::repeat_n(Type::Float, rf.len()));
+                    false
                 }
             };
-            if green_kind_counts != payload_green_counts || red_kind_counts != payload_red_counts {
-                return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
-            }
 
             let mut green_i = 0usize;
             let mut green_r = 0usize;
             let mut green_f = 0usize;
-            let mut green_ops = Vec::with_capacity(green_spec.len());
-            let mut green_values = Vec::with_capacity(green_spec.len());
+            let mut green_ops: smallvec::SmallVec<[OpRef; 8]> =
+                smallvec::SmallVec::with_capacity(green_spec.len());
+            let mut green_values: smallvec::SmallVec<[i64; 8]> =
+                smallvec::SmallVec::with_capacity(green_spec.len());
             for green_type in &green_spec {
                 let Some(bank) = recursive_call_bank(majit_ir::green_type_to_ir(*green_type))
                 else {
@@ -19031,7 +19091,8 @@ fn handle<Sym: WalkSym>(
             let mut red_i = 0usize;
             let mut red_r = 0usize;
             let mut red_f = 0usize;
-            let mut red_ops = Vec::with_capacity(red_types.len());
+            let mut red_ops: smallvec::SmallVec<[OpRef; 8]> =
+                smallvec::SmallVec::with_capacity(red_types.len());
             for red_type in &red_types {
                 let Some(bank) = recursive_call_bank(*red_type) else {
                     return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
@@ -19096,9 +19157,20 @@ fn handle<Sym: WalkSym>(
             // empty-history Continue must not see this record, or a retrace
             // at a header that already has targets would auto-close here.
             let any_operation = ctx.trace_ctx.num_ops() > 0;
-            let portal_call_depth = ctx.trace_ctx.portal_call_depth() as usize;
-            let current_call_id = ctx.trace_ctx.current_call_id();
-            let mut debug_args = Vec::with_capacity(3 + green_ops.len());
+            let portal_call_depth = ctx
+                .trace_ctx
+                .portal_call_depth_fn
+                .as_ref()
+                .map(|f| f() as usize)
+                .unwrap_or(0);
+            let current_call_id = ctx
+                .trace_ctx
+                .current_call_id_fn
+                .as_ref()
+                .map(|f| f())
+                .unwrap_or(0);
+            let mut debug_args: smallvec::SmallVec<[OpRef; 8]> =
+                smallvec::SmallVec::with_capacity(3 + green_ops.len());
             debug_args.push(ctx.trace_ctx.const_int(jdindex as i64));
             debug_args.push(ctx.trace_ctx.const_int(portal_call_depth as i64));
             debug_args.push(ctx.trace_ctx.const_int(current_call_id as i64));
@@ -19169,7 +19241,7 @@ fn handle<Sym: WalkSym>(
                             is_being_profiled: false,
                             generatorentry_green: true,
                             jd_index: jdindex,
-                            reds: red_ops,
+                            reds: red_ops.into_vec(),
                             red_i_regs,
                             red_r_regs: red_r_regs.clone(),
                             red_f_regs,

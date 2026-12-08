@@ -6030,27 +6030,35 @@ impl<M: Clone> MetaInterp<M> {
         // box, recovering the same `original_boxes += read_boxes(...)` shape.
         // `vinfo.read_boxes(cpu, virtualizable, startindex)` — always
         // the heap object unwrap produced, never an expanded live_values tail.
-        let vable_values: Vec<Value> = if !virtualizable_ptr.is_null() {
-            let boxes = unsafe { info.read_boxes(virtualizable_ptr as *const u8, &array_lengths) };
-            boxes
-                .into_iter()
-                .zip(info.box_types(&array_lengths))
-                .map(|(bits, ty)| heap_value_for(ty, bits))
-                .collect()
+        let mut vable_values: smallvec::SmallVec<[Value; 32]> =
+            smallvec::SmallVec::with_capacity(total_vable);
+        if !virtualizable_ptr.is_null() {
+            unsafe {
+                info.for_each_box(
+                    virtualizable_ptr as *const u8,
+                    &array_lengths,
+                    |ty, bits| {
+                        vable_values.push(heap_value_for(ty, bits));
+                    },
+                );
+            }
         } else if has_expanded_tail {
-            live_values[num_reds..num_reds + total_vable].to_vec()
+            vable_values.extend_from_slice(&live_values[num_reds..num_reds + total_vable]);
         } else {
             return;
-        };
-        let mut vable_oprefs = Vec::with_capacity(total_vable);
+        }
+        let mut vable_oprefs: smallvec::SmallVec<[OpRef; 32]> =
+            smallvec::SmallVec::with_capacity(vable_values.len());
         if has_expanded_tail {
-            for i in 0..total_vable {
+            for (i, value) in vable_values.iter().enumerate() {
                 vable_oprefs.push(OpRef::input_arg_typed(
                     (num_reds + i) as u32,
-                    vable_values[i].get_type(),
+                    value.get_type(),
                 ));
             }
         } else {
+            ctx.recorder.reserve_inputargs(vable_values.len());
+            ctx.initial_inputarg_consts.reserve(vable_values.len());
             for value in &vable_values {
                 let opref = ctx.recorder.record_input_arg(value.get_type());
                 // history.py/268/314 — Const{Int,Float,Ptr}.value

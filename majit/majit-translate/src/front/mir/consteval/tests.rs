@@ -2561,6 +2561,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         &empty_hints,
         crate::front::repr_binding::BindingKey::all_one(),
         None,
+        String::new(),
         Some((types.as_slice(), [].as_slice())),
     )
     .expect("lower spec body");
@@ -2915,6 +2916,7 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         &empty_hints,
         crate::front::repr_binding::BindingKey::all_one(),
         None,
+        String::new(),
         None,
     )
     .expect("lower caller");
@@ -3134,6 +3136,7 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
             &empty_hints,
             crate::front::repr_binding::BindingKey::all_one(),
             None,
+            String::new(),
             None,
         )
         .expect("lower caller")
@@ -3306,6 +3309,7 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
         &empty_hints,
         crate::front::repr_binding::BindingKey::all_one(),
         None,
+        String::new(),
         None,
     )
     .expect("lower caller");
@@ -3453,6 +3457,7 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
             &empty_hints,
             crate::front::repr_binding::BindingKey::all_one(),
             None,
+            String::new(),
             None,
         )
         .expect("lower caller")
@@ -3627,6 +3632,7 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         &empty_hints,
         crate::front::repr_binding::BindingKey::all_one(),
         None,
+        String::new(),
         None,
     )
     .expect("lower caller");
@@ -3837,6 +3843,7 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         &empty_hints,
         crate::front::repr_binding::BindingKey::all_one(),
         None,
+        String::new(),
         None,
     )
     .expect("lower caller");

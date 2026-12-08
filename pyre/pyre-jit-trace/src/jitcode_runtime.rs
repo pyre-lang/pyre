@@ -1637,13 +1637,12 @@ struct DecodeInsn {
     key: &'static str,
     opname: &'static str,
     argcodes: &'static str,
-    /// Extra bytes after the opcode when `argcodes` has no variable-length
-    /// field (`I`/`R`/`F`/`P`). `None` means `decode_op_at` must walk
-    /// `argcodes`. `live/` stores `OFFSET_SIZE` here (`bhimpl_live`).
-    fixed_extra: Option<u8>,
+    /// Fixed instruction byte length (including the opcode byte), or `0` when
+    /// `argcodes` contains a variable-length register list (`I`, `R`, `F`).
+    fixed_len: u8,
 }
 
-struct DecodeSnap {
+pub(crate) struct DecodeSnap {
     by_byte: [Option<DecodeInsn>; 256],
 }
 
@@ -1676,16 +1675,46 @@ fn fixed_argcodes_extra(argcodes: &str) -> Option<u8> {
 
 fn decode_insn_from_key(key: &'static str) -> DecodeInsn {
     let (opname, argcodes) = split_key(key);
-    let fixed_extra = if opname == "live" {
-        Some(majit_jitcode::liveness::OFFSET_SIZE as u8)
+    let fixed_len = if opname == "live" {
+        (1 + majit_jitcode::liveness::OFFSET_SIZE) as u8
     } else {
-        fixed_argcodes_extra(argcodes)
+        let mut len: usize = 1;
+        let mut bytes = argcodes.as_bytes().iter().copied();
+        let mut variable = false;
+        while let Some(b) = bytes.next() {
+            match b {
+                b'i' | b'c' | b'r' | b'f' => len += 1,
+                b'L' => len += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
+                b'd' | b'j' => len += 2,
+                b'I' | b'R' | b'F' => {
+                    variable = true;
+                    break;
+                }
+                b'>' => {
+                    if matches!(bytes.next(), Some(b'i' | b'r' | b'f')) {
+                        len += 1;
+                    } else {
+                        variable = true;
+                        break;
+                    }
+                }
+                _ => {
+                    variable = true;
+                    break;
+                }
+            }
+        }
+        if variable || len > u8::MAX as usize {
+            0
+        } else {
+            len as u8
+        }
     };
     DecodeInsn {
         key,
         opname,
         argcodes,
-        fixed_extra,
+        fixed_len,
     }
 }
 
@@ -1713,7 +1742,8 @@ fn rebuild_decode_snap() {
     let _old = DECODE_SNAP.swap(Box::into_raw(snap), Ordering::Release);
 }
 
-fn insn_for_opcode_byte(byte: u8) -> Option<DecodeInsn> {
+#[inline]
+pub(crate) fn current_decode_snap() -> Option<&'static DecodeSnap> {
     let mut ptr = DECODE_SNAP.load(Ordering::Acquire);
     if ptr.is_null() {
         rebuild_decode_snap();
@@ -1722,7 +1752,7 @@ fn insn_for_opcode_byte(byte: u8) -> Option<DecodeInsn> {
             return None;
         }
     }
-    unsafe { (*ptr).by_byte[byte as usize] }
+    Some(unsafe { &*ptr })
 }
 
 /// RPython `setup_insns(insns)` — full opname → opcode-byte table.
@@ -3218,29 +3248,30 @@ fn descr_ref_cells() -> &'static [OnceLock<DescrRef>] {
 /// ids before a CallDescr can ask for one.  Once that ordering has
 /// completed, Size/Field/Array reuse the cached `Arc` and Call/JitCode
 /// mint on this first request (`descr.py get_call_descr`).
-pub fn descr_ref_at(index: usize) -> Option<DescrRef> {
+pub fn descr_ref_borrow(index: usize) -> Option<&'static DescrRef> {
     rehydrate_build_descr_raw_sets();
     let cell = descr_ref_cells().get(index)?;
-    Some(
-        cell.get_or_init(|| {
-            let bh = load_descr_uncached(index);
-            match bh {
-                BhDescr::Call { calldescr } => rehydrated_call_descr_ref(calldescr),
-                // RPython `Transformer.handle_regular_call` uses the
-                // callee's JitCode itself as the inline_call descriptor,
-                // not its residual-call signature. Preserve its body index.
-                other => crate::descr::make_descr_from_bh(&other),
-            }
-        })
-        .clone(),
-    )
+    Some(cell.get_or_init(|| {
+        let bh = load_descr_uncached(index);
+        match bh {
+            BhDescr::Call { calldescr } => rehydrated_call_descr_ref(calldescr),
+            // RPython `Transformer.handle_regular_call` uses the
+            // callee's JitCode itself as the inline_call descriptor,
+            // not its residual-call signature. Preserve its body index.
+            other => crate::descr::make_descr_from_bh(&other),
+        }
+    }))
+}
+
+pub fn descr_ref_at(index: usize) -> Option<DescrRef> {
+    descr_ref_borrow(index).cloned()
 }
 
 struct LazyDescrRefTable;
 
 impl crate::jitcode_dispatch::DescrRefTable for LazyDescrRefTable {
-    fn at(&self, index: usize) -> Option<DescrRef> {
-        descr_ref_at(index)
+    fn get(&self, index: usize) -> Option<&DescrRef> {
+        descr_ref_borrow(index)
     }
 
     fn len(&self) -> usize {
@@ -3453,6 +3484,7 @@ fn descr_demand_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("PYRE_DESCR_DEMAND").is_some())
 }
 
+#[inline]
 pub fn record_descr_demand(index: usize) {
     if descr_demand_enabled() {
         DESCR_DEMAND.lock().insert(index);
@@ -3960,18 +3992,29 @@ fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize>
 ///   '>' + ('i'|'r'|'f') -> 1 byte (result destination register)
 /// ```
 ///
-/// `live/` advances by `liveness::OFFSET_SIZE` (`bhimpl_live`).
+/// `live/` is special-cased to advance by `liveness::OFFSET_SIZE` per
+/// `blackhole.py` (`bhimpl_live(pc): return pc + OFFSET_SIZE`).
+#[inline]
 pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
+    let snap = current_decode_snap()?;
+    decode_op_at_with_snap(snap, code, pc)
+}
+
+#[inline]
+pub(crate) fn decode_op_at_with_snap(
+    snap: &DecodeSnap,
+    code: &[u8],
+    pc: usize,
+) -> Option<DecodedOp> {
     let opcode_byte = *code.get(pc)?;
-    let insn = insn_for_opcode_byte(opcode_byte)?;
+    let insn = snap.by_byte[opcode_byte as usize].as_ref()?;
     let key = insn.key;
     let opname = insn.opname;
     let argcodes = insn.argcodes;
 
-    let mut cursor = pc + 1;
-    if let Some(extra) = insn.fixed_extra {
-        cursor += extra as usize;
-        if cursor > code.len() {
+    if insn.fixed_len != 0 {
+        let next_pc = pc + insn.fixed_len as usize;
+        if next_pc > code.len() {
             return None;
         }
         return Some(DecodedOp {
@@ -3979,27 +4022,28 @@ pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
             opname,
             argcodes,
             pc,
-            next_pc: cursor,
+            next_pc,
         });
     }
 
-    let mut chars = argcodes.chars();
-    while let Some(c) = chars.next() {
+    let mut cursor = pc + 1;
+    let mut bytes = argcodes.as_bytes().iter().copied();
+    while let Some(c) = bytes.next() {
         match c {
-            'i' | 'c' | 'r' | 'f' => cursor += 1,
-            'L' => cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
-            'd' | 'j' => cursor += 2,
-            'I' | 'R' | 'F' => {
+            b'i' | b'c' | b'r' | b'f' => cursor += 1,
+            b'L' => cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
+            b'd' | b'j' => cursor += 2,
+            b'I' | b'R' | b'F' => {
                 // blackhole.py:139-143: varlist opens with a 1-byte length,
                 // followed by that many 1-byte register indices.
                 let list_len = *code.get(cursor)? as usize;
                 cursor += 1 + list_len;
             }
-            '>' => {
+            b'>' => {
                 // blackhole.py:185-209: result destination is 1 byte,
                 // following `>i`, `>r`, or `>f`.
-                let rt = chars.next()?;
-                if !matches!(rt, 'i' | 'r' | 'f') {
+                let rt = bytes.next()?;
+                if !matches!(rt, b'i' | b'r' | b'f') {
                     return None;
                 }
                 cursor += 1;
@@ -4008,7 +4052,7 @@ pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
             // helper-side opnames.  Each `*_pyre/P` opname carries its
             // own flat payload shape; see `pyre_p_payload_len` for the
             // table.
-            'P' => {
+            b'P' => {
                 cursor += pyre_p_payload_len(opname, code, cursor)?;
             }
             _ => return None,
