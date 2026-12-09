@@ -1694,38 +1694,32 @@ impl JitDriverStaticData {
         sd
     }
 
-    /// `warmspot.py:1013-1017` `jd.portal_calldescr = self.cpu.calldescrof(
+    /// `warmspot.py` `jd.portal_calldescr = self.cpu.calldescrof(
     ///     jd._PTR_PORTAL_FUNCTYPE.TO, ...ARGS, ...RESULT, EffectInfo.MOST_GENERAL)`.
+    /// `calldescrof` is `descr.py get_call_descr`, memoized in `_cache_call`.
     ///
     /// Populates `self.portal_calldescr` from `self.vars` (green + red
-    /// types, in declaration order) and `self.result_type`.  Idempotent:
-    /// a fresh descriptor is built every call so subsequent mutations of
-    /// `result_type` propagate.
+    /// types, in declaration order) and `self.result_type`. A later call
+    /// after `result_type` changes returns the descr for the new result
+    /// type: the cache key includes `RESULT`.
     pub fn build_portal_calldescr(&mut self) {
-        use majit_ir::{EffectInfo, SimpleCallDescr};
-        use std::sync::atomic::{AtomicU32, Ordering};
-        // `warmspot.py` passes `EffectInfo.MOST_GENERAL` — the portal
-        // runner can do anything.
-        static NEXT_IDX: AtomicU32 = AtomicU32::new(0x4100_0000);
-        let idx = NEXT_IDX.fetch_add(1, Ordering::Relaxed);
         // `warmspot.py` `jd._PTR_PORTAL_FUNCTYPE.TO.ARGS`: the full
         // argument list of the portal runner, i.e. green + red (same
         // order as `vars`).  pyre keeps the same layout via `VarKind`.
         let arg_types: Vec<Type> = self.vars.iter().map(|v| v.tp).collect();
-        // `descr.py:478` `result_signed = True` for signed ints; pyre
+        // `descr.py` `result_signed = True` for signed ints; pyre
         // defaults to signed since `Type::Int` is the 64-bit signed slot.
         let result_size = match self.result_type {
             Type::Void => 0,
             _ => 8,
         };
-        let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleCallDescr::new(
-            idx,
+        let descr = majit_ir::descr::gc_cache().lock().get_call_descr(
             arg_types,
             self.result_type,
             true,
             result_size,
-            EffectInfo::MOST_GENERAL,
-        ));
+            majit_ir::EffectInfo::MOST_GENERAL,
+        );
         self.portal_calldescr = Some(descr);
     }
 
@@ -1928,6 +1922,52 @@ impl JitDriverStaticData {
     /// [`Self::virtualizable_arg_index`].
     pub fn flat_entry_contract(&self) -> Option<FlatEntryContract> {
         self.flat_entry
+    }
+}
+
+#[cfg(test)]
+mod portal_calldescr_cache_tests {
+    use super::JitDriverStaticData;
+    use majit_ir::Type;
+    use std::sync::Arc;
+
+    /// `warmspot.py` `cpu.calldescrof` → `descr.py get_call_descr`: the
+    /// same `(ARGS, RESULT, MOST_GENERAL)` key returns the same object.
+    #[test]
+    fn build_portal_calldescr_interns_in_gc_cache() {
+        let mut jd = JitDriverStaticData::new(vec![("g", Type::Int)], vec![("r", Type::Ref)]);
+        jd.build_portal_calldescr();
+        let first = jd
+            .portal_calldescr
+            .clone()
+            .expect("portal_calldescr after first build");
+        jd.build_portal_calldescr();
+        let second = jd
+            .portal_calldescr
+            .clone()
+            .expect("portal_calldescr after second build");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "same vars/result_type must reuse the _cache_call descr"
+        );
+
+        jd.result_type = Type::Int;
+        jd.build_portal_calldescr();
+        let third = jd
+            .portal_calldescr
+            .clone()
+            .expect("portal_calldescr after result_type change");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "a different RESULT is a different get_call_descr key"
+        );
+        assert_eq!(
+            third
+                .as_call_descr()
+                .expect("portal_calldescr is a CallDescr")
+                .result_type(),
+            Type::Int
+        );
     }
 }
 

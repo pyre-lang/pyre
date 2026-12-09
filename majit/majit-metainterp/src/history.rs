@@ -4482,10 +4482,10 @@ impl TraceCtx {
     /// `call_family_typed` variant preserving the caller-supplied
     /// `EffectInfo`. Mirrors `pyjitpl.py do_residual_call`
     /// parity (see `call_typed_with_effect` for the full rationale).
-    /// Routes through a fresh `MetaCallDescr` (`make_call_descr_with_effect`)
-    /// instead of the static-`EffectInfo` `MetaCallMayForceDescr`, so
-    /// `oopspecindex`, `read/write_descrs_*`, and
-    /// `call_release_gil_target` survive into the trace IR.
+    /// Routes through `make_call_descr_with_effect` instead of
+    /// `make_call_may_force_descr`, so `oopspecindex`,
+    /// `read/write_descrs_*`, and `call_release_gil_target` survive into
+    /// the trace IR.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
