@@ -406,6 +406,7 @@ fn ensure_workspace_llbc_env() {
         .join("..");
     let llbc_dir = workspace_root.join("target").join("llbc");
     let required = [
+        "majit-rlib.ullbc",
         "pyre-object.ullbc",
         "pyre-interpreter.ullbc",
         "pyre-jit.ullbc",

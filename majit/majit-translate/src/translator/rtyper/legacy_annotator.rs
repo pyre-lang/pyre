@@ -1305,6 +1305,23 @@ fn classed_input_incoming(
     {
         return None;
     }
+    // A declared-Gc varsize container (`*mut TypedItemsBlock`) is `SomePtr`
+    // (`rptr.py` `PtrRepr`), matching `derive_subject_inputcells` and
+    // `lltype_for_named_ref`. Falling through to
+    // `getuniqueclassdef_for_struct_root(root)` would intern a synthetic
+    // `*mut TypedItemsBlock` rclass instance and trip jtransform's
+    // `rewrite_op_ptr_eq_or_ne` against `Ptr(GcStruct TypedItemsBlock)`.
+    if let Some(s_ptr) = bk.gc_struct_ptr_annotation(root) {
+        return Some(Incoming::Annotation(Rc::new(s_ptr)));
+    }
+    if crate::annotator::bookkeeper::struct_root_has_no_classdef(
+        &peeled,
+        bk.struct_fields.borrow().as_deref(),
+    )
+    .is_some()
+    {
+        return None;
+    }
     let can_be_none = peel_one_pointer(root).is_some() || peel_ref_instance_root(root).1;
     let cd = bk.getuniqueclassdef_for_struct_root(root).ok()?;
     let s = SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
@@ -3247,6 +3264,101 @@ mod tests {
             other => panic!("expected classed SomeInstance, got {other:?}"),
         }
         assert_ne!(read_binding(&ctx_var), ValueType::Void);
+    }
+
+    #[test]
+    fn raw_mut_ptr_gc_varsize_input_is_someptr_not_rclass_instance() {
+        // `dealloc_typed_items_block(block: *mut TypedItemsBlock)` compares
+        // its Input formal against `ll_prebuilt_empty_int_items_block()`
+        // (`Ptr(GcStruct TypedItemsBlock)`). The legacy walker must annotate
+        // the `*mut TypedItemsBlock` Input as `SomePtr(Ptr(GcStruct))` instead
+        // of interning a synthetic `*mut TypedItemsBlock` ClassDef.
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
+
+        let owner = "TypedItemsBlock";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+
+        let bk = Rc::new(Bookkeeper::new());
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            owner.to_string(),
+            vec![
+                ("capacity".to_string(), "usize".to_string()),
+                ("items".to_string(), "[u64; 0]".to_string()),
+            ],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 8,
+                align: 8,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "capacity".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "items".into(),
+                        offset: 8,
+                        size: 0,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+
+        let mut graph = FunctionGraph::new("dealloc_typed_items_block");
+        let entry = graph.startblock;
+        let block_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "block".into(),
+                    ty: ValueType::Ref(Some("*mut TypedItemsBlock".into())),
+                    class_root: Some("*mut TypedItemsBlock".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(block_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+
+        match read_binding_some(&block_var).as_deref() {
+            Some(SomeValue::Ptr(ptr)) => match &ptr.ll_ptrtype.TO {
+                PtrTarget::Struct(st) => {
+                    assert_eq!(st._name, owner);
+                    assert_eq!(st._gckind, GcKind::Gc);
+                }
+                other => panic!("expected Ptr(GcStruct), got {other:?}"),
+            },
+            other => panic!("expected SomePtr for *mut TypedItemsBlock, got {other:?}"),
+        }
+        assert!(
+            !bk.struct_root_classes()
+                .contains_key("*mut TypedItemsBlock"),
+            "must not mint a synthetic *mut TypedItemsBlock ClassDef"
+        );
     }
 
     #[test]
