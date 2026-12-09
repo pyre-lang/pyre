@@ -1091,14 +1091,6 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         opt: usize,
     ) -> Result<(), LowerError> {
-        if self.bound_local_var(opt).is_some_and(|var| {
-            matches!(
-                var.annotation.borrow().as_deref(),
-                Some(crate::annotator::model::SomeValue::Tuple(_))
-            )
-        }) {
-            return Ok(());
-        }
         let iter = self.repeat_enumerate_option_iter(opt).ok_or_else(|| {
             LowerError::Unsupported(format!(
                 "bb{mir_bb}: enumerate option local {opt} has no iterator"
@@ -1193,6 +1185,7 @@ impl<'a> Lowering<'a> {
                 .then(|| op.result.clone())
                 .flatten()
         }) {
+            stamp_enumerate_counter(&existing);
             return Ok(existing);
         }
         let res = self
@@ -1207,6 +1200,7 @@ impl<'a> Lowering<'a> {
                 pure: false,
             },
         });
+        stamp_enumerate_counter(&res);
         Ok(res)
     }
 

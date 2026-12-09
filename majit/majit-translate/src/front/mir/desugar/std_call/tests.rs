@@ -202,6 +202,122 @@ fn emit_item_interior_stamps_annotation_when_parent_array_is_known() {
     });
 }
 
+fn tuple_pos_field(name: &str) -> super::super::AggregateField {
+    super::super::AggregateField {
+        name: name.into(),
+        void: false,
+        harvested_llptr: None,
+        narrow_root: None,
+        window: false,
+        dyn_fat: false,
+        raw_u8: false,
+        str_value: false,
+        list_of_str: false,
+        raw_owned_root: None,
+        owner_root: None,
+        cell_address: false,
+        peeled_shared_primitive: false,
+        by_value_struct: None,
+    }
+}
+
+/// `NewTuple.consider` of an enumerate payload: counter is
+/// `SomeInteger`, item is `emit_item_interior`'s annotation, the
+/// tuple itself is not pre-stamped, and a `FrameState.copy` across a
+/// block boundary does not invent `SomeObject`.
+#[test]
+fn enumerate_tuple_annotation_matches_newtuple_consider_across_block() {
+    use super::super::AggregateCtor;
+    use crate::annotator::model::{SomeTuple, SomeValue};
+    use crate::front::mir::stamp_enumerate_counter;
+    use crate::model::CallTarget;
+
+    fn consider_from_operands(items: &[crate::flowspace::model::Variable]) -> SomeTuple {
+        SomeTuple::new(
+            items
+                .iter()
+                .map(|item| {
+                    item.annotation
+                        .borrow()
+                        .as_deref()
+                        .expect("operands carry producer annotations")
+                        .clone()
+                })
+                .collect(),
+        )
+    }
+    use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, Ptr, PtrTarget};
+
+    let item = LowLevelType::Struct(Box::new(
+        crate::translator::rtyper::lltypesystem::lltype::Struct::new(
+            "Entry",
+            vec![("n".to_string(), LowLevelType::Signed)],
+        ),
+    ));
+    let array = Array::gc(item.clone());
+    let parent = LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Array(array.clone()),
+    }));
+    let item_ty =
+        TyRef::Other(serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}).into());
+    let usize_ty =
+        TyRef::Other(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}).into());
+    let (llbc, _) = deref_impl_fixture(&["fixture", "Item"]);
+    with_fixture_lowering_mut(&llbc, |lo| {
+        let array_ptr = lo.graph.alloc_value_var();
+        array_ptr.set_concretetype(Some(parent));
+        let index = lo.graph.alloc_value_var();
+        stamp_enumerate_counter(&index);
+        let bb0 = lo.graph.startblock;
+        let interior = lo.emit_item_interior(bb0, array_ptr, index.clone(), &item_ty);
+        let ctor = AggregateCtor {
+            target: CallTarget::synthetic_transparent_ctor("Tuple<usize,GCREF>"),
+            result_owner: "Tuple<usize,GCREF>".into(),
+            owner_id: None,
+            owner_path: Vec::new(),
+            ctor_name: "Tuple".into(),
+            fields: vec![tuple_pos_field("__pos_0"), tuple_pos_field("__pos_1")],
+        };
+        let tuple = lo.emit_tuple_ctor_with_typed_fields(
+            bb0,
+            &ctor,
+            &[index.clone(), interior.clone()],
+            &[usize_ty, item_ty.clone()],
+        );
+        assert!(
+            tuple.annotation.borrow().is_none(),
+            "newtuple consider owns the tuple annotation, got {:?}",
+            tuple.annotation.borrow()
+        );
+        let considered = consider_from_operands(&[index.clone(), interior.clone()]);
+        assert!(matches!(considered.items[0], SomeValue::Integer(_)));
+        assert!(matches!(considered.items[1], SomeValue::InteriorPtr(_)));
+        assert!(
+            considered
+                .items
+                .iter()
+                .all(|item| !matches!(item, SomeValue::Object(_))),
+            "NewTuple.consider must not invent SomeObject, got {:?}",
+            considered.items
+        );
+        assert_eq!(
+            considered.items[1],
+            interior.annotation.borrow().as_deref().unwrap().clone()
+        );
+
+        let bb1 = lo.graph.create_block();
+        let copied = lo.graph.alloc_value_var();
+        lo.graph.push_inputarg_var(bb1, copied.clone());
+        assert!(
+            copied.annotation.borrow().is_none(),
+            "FrameState.copy leaves the tuple unannotated, got {:?}",
+            copied.annotation.borrow()
+        );
+        let saved = consider_from_operands(&[index, interior]);
+        assert_eq!(saved.items, considered.items);
+    });
+}
+
 /// A user `foo::Vec` Deref impl is not identity. The leaf `Vec` would
 /// alias it with `alloc::vec::Vec`; the declaration path does not.
 #[test]

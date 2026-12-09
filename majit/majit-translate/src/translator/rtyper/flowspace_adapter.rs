@@ -251,9 +251,10 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
     // `NoneRepr` Void (`fn_null_constant`) and is not a fn-ptr, so this
     // copy is a no-op (`copy_fn_ptr_concretetype`).
     crate::model::FunctionGraph::copy_fn_ptr_concretetype(legacy_var, &var);
-    // The frontend keeps logical InteriorPtr metadata for field paths while
-    // emitting its lowered carrier. The adapter must expose that carrier's
-    // annotation, just as ann_malloc/ann_cast_int_to_ptr do.
+    // The annotator holds `SomeInteriorPtr` (`llannotation.py`);
+    // `InteriorPtrRepr.lowleveltype` is the carrier (`rptr.py`
+    // `InteriorPtrRepr.__init__`). Copy the carrier as concretetype
+    // and keep the source annotation on the twin.
     copy_interior_ptr_concretetype(legacy_var, &var);
     var
 }
@@ -261,8 +262,8 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
 /// Carry an already-lowered interior reference across the adapter boundary.
 /// `rptr.py InteriorPtrRepr.__init__` / `llannotation.py annotation_to_lltype`
 /// use Ptr(Interior {ptr: Ptr(PARENTTYPE), index: Signed}) for indexed
-/// references, or Ptr(PARENTTYPE) without an index. Preserve the frontend's
-/// logical annotation on the source variable; it still owns field offsets.
+/// references, or Ptr(PARENTTYPE) without an index. The twin keeps
+/// `SomeInteriorPtr`; only `concretetype` is the carrier.
 fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
@@ -289,15 +290,7 @@ fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
         }
         _ => return,
     };
-    dst.set_concretetype(Some(ty.clone()));
-    if matches!(
-        src.annotation.borrow().as_deref(),
-        Some(SomeValue::InteriorPtr(_))
-    ) {
-        *dst.annotation.borrow_mut() = Some(Rc::new(
-            crate::translator::rtyper::llannotation::lltype_to_annotation(ty),
-        ));
-    }
+    dst.set_concretetype(Some(ty));
 }
 
 /// Input seed for a function-pointer spelling (`llannotation.py`
@@ -8745,12 +8738,13 @@ mod tests {
             let allocated_twin = seed_variable(&allocated);
             assert_eq!(
                 allocated_twin.annotation.borrow().as_deref(),
-                Some(&s_allocated)
+                allocated.annotation.borrow().as_deref()
             );
             assert!(matches!(
-                allocated.annotation.borrow().as_deref(),
+                allocated_twin.annotation.borrow().as_deref(),
                 Some(SomeValue::InteriorPtr(_))
             ));
+            assert_eq!(allocated_twin.concretetype(), Some(carrier.clone()));
             carriers.push(carrier);
         }
         assert_ne!(
@@ -8777,6 +8771,59 @@ mod tests {
         *source.annotation.borrow_mut() =
             Some(Rc::new(SomeValue::InteriorPtr(SomeInteriorPtr::new(field))));
         assert_eq!(seed_variable(&source).concretetype(), Some(expected));
+    }
+
+    #[test]
+    fn seeded_enumerate_tuple_operands_agree_with_newtuple_consider() {
+        // `NewTuple.consider` / `TupleRepr.newtuple`: the twin of each
+        // operand keeps the producer's annotation, so consider of the
+        // twins matches consider of the sources.
+        use crate::annotator::model::{SomeInteger, SomeTuple, SomeValue};
+        use crate::translator::rtyper::llannotation::SomeInteriorPtr;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, InteriorOffset, InteriorPtr, Struct,
+        };
+
+        let item = LowLevelType::Struct(Box::new(Struct::new(
+            "Entry",
+            vec![("n".into(), LowLevelType::Signed)],
+        )));
+        let interior = InteriorPtr {
+            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(item)))),
+            TO: Box::new(LowLevelType::Signed),
+            offsets: vec![InteriorOffset::Index(0)],
+        };
+        let carrier = interior.repr_lowleveltype().unwrap();
+        let index = Variable::new();
+        *index.annotation.borrow_mut() =
+            Some(Rc::new(SomeValue::Integer(SomeInteger::new(false, true))));
+        let item_var = Variable::new();
+        item_var.set_concretetype(Some(carrier.clone()));
+        *item_var.annotation.borrow_mut() = Some(Rc::new(SomeValue::InteriorPtr(
+            SomeInteriorPtr::new(interior),
+        )));
+
+        let source_tuple = SomeTuple::new(vec![
+            index.annotation.borrow().as_deref().unwrap().clone(),
+            item_var.annotation.borrow().as_deref().unwrap().clone(),
+        ]);
+        assert!(matches!(source_tuple.items[0], SomeValue::Integer(_)));
+        assert!(matches!(source_tuple.items[1], SomeValue::InteriorPtr(_)));
+        assert!(
+            source_tuple
+                .items
+                .iter()
+                .all(|item| !matches!(item, SomeValue::Object(_)))
+        );
+
+        let twin_index = seed_variable(&index);
+        let twin_item = seed_variable(&item_var);
+        let twin_tuple = SomeTuple::new(vec![
+            twin_index.annotation.borrow().as_deref().unwrap().clone(),
+            twin_item.annotation.borrow().as_deref().unwrap().clone(),
+        ]);
+        assert_eq!(twin_tuple.items, source_tuple.items);
+        assert_eq!(twin_item.concretetype(), Some(carrier));
     }
 
     #[test]

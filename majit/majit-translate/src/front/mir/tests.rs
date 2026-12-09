@@ -40386,6 +40386,57 @@ fn var_traces_to_repeat(graph: &crate::model::FunctionGraph, start: u64, repeat_
     false
 }
 
+/// `*slot = v` after `slot = enumerate_tuple.__pos_1`. Lowering leaves
+/// `StoreThroughPtr` of that getitem; `pairtype(SomeTuple, SomeInteger).getitem`
+/// / `rewrite_op_setarrayitem` run after annotation.
+fn enumerate_tuple_store_traces_repeat(
+    graph: &crate::model::FunctionGraph,
+    store: &SpaceOperation,
+    repeat_id: u64,
+) -> bool {
+    use crate::model::OpKind;
+    let OpKind::StoreThroughPtr { ptr, .. } = &store.kind else {
+        return false;
+    };
+    let ops = graph_ops(graph);
+    let Some(tuple) = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldRead { base, field, .. }
+            if op.result.as_ref().map(|var| var.id()) == Some(ptr.id())
+                && field.name == "__pos_1"
+                && field
+                    .owner_root
+                    .as_deref()
+                    .is_some_and(majit_ir::descr::is_shaped_tuple_name) =>
+        {
+            Some(base.id())
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(interior) = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if base.id() == tuple && field.name == "__pos_1" => {
+            value.as_variable().map(|var| var.id())
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(array) = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if base.id() == interior && field.name == "ptr" => {
+            value.as_variable().map(|var| var.id())
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    var_traces_to_repeat(graph, array, repeat_id)
+}
+
 fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
     use crate::model::{ArrayGcKind, CallTarget, OpKind};
     let ops = graph_ops(graph);
@@ -40427,28 +40478,42 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
             )
         })
         .collect();
-    assert_eq!(stores.len(), 1, "one GC array store; ops={ops:?}");
-    let OpKind::ArrayWrite { base, .. } = &stores[0].kind else {
-        unreachable!("filtered ArrayWrite");
-    };
-    assert!(
-        var_traces_to_repeat(graph, base.id(), repeat_id),
-        "GC array store base must be the Repeat array; base={} repeat={repeat_id}",
-        base.id()
+    let through: Vec<&SpaceOperation> = ops
+        .iter()
+        .copied()
+        .filter(|op| {
+            matches!(&op.kind, OpKind::StoreThroughPtr { .. })
+                && enumerate_tuple_store_traces_repeat(graph, op, repeat_id)
+        })
+        .collect();
+    assert_eq!(
+        stores.len() + through.len(),
+        1,
+        "one GC array store or getitem StoreThroughPtr; ops={ops:?}"
     );
-    // `ListIteratorRepr` keeps the traced array; after Interior SROA the
-    // store still names that pointer (`rewrite_op_setarrayitem`).
-    assert!(
-        matches!(
-            base.concretetype(),
-            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ref parent))
-                if matches!(
-                    parent.TO,
-                    crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
-                )
-        ),
-        "iterator items stay Ptr(GcArray); base={base:?}"
-    );
+    if let Some(store) = stores.first() {
+        let OpKind::ArrayWrite { base, .. } = &store.kind else {
+            unreachable!("filtered ArrayWrite");
+        };
+        assert!(
+            var_traces_to_repeat(graph, base.id(), repeat_id),
+            "GC array store base must be the Repeat array; base={} repeat={repeat_id}",
+            base.id()
+        );
+        // `ListIteratorRepr` keeps the traced array; after Interior SROA the
+        // store still names that pointer (`rewrite_op_setarrayitem`).
+        assert!(
+            matches!(
+                base.concretetype(),
+                Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ref parent))
+                    if matches!(
+                        parent.TO,
+                        crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
+                    )
+            ),
+            "iterator items stay Ptr(GcArray); base={base:?}"
+        );
+    }
     // `EnumerateIteratorRepr.rtype_next` yields the index as `__pos_0`
     // of the `Some` payload; the item is the GC array store above.
     assert!(
@@ -40516,8 +40581,8 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
 }
 
 /// `[T; N]` Repeat of an object pointer, then `&mut arr[..n].iter_mut().enumerate()`
-/// and `*slot = v`. The store is `setarrayitem_gc` on the GC array
-/// (`FixedSizeListRepr` / `InteriorPtrRepr` / `rewrite_op_setarrayitem`),
+/// and `*slot = v`. The store is `setarrayitem_gc` on the GC array after
+/// `getitem` (`FixedSizeListRepr` / `InteriorPtrRepr` / `rewrite_op_setarrayitem`),
 /// not a raw store of an integer items address.
 #[test]
 fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
@@ -42256,6 +42321,87 @@ fn repeat_object_array_enumerate_keeps_counter_and_backing_index() {
             .chain(gc_indexes.iter())
             .any(|&id| var_traces_to_const_uint(&graph, id, 2)),
         "enumerate item uses backing start 2; interior={indexes:?} gc={gc_indexes:?} ops={ops:?}"
+    );
+    use crate::annotator::model::{SomeTuple, SomeValue};
+    let mut tuple_items: Option<Vec<crate::flowspace::model::Variable>> = None;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if !majit_ir::descr::is_shaped_tuple_name(name) {
+                continue;
+            }
+            let Some(tuple) = op.result.as_ref() else {
+                continue;
+            };
+            let mut by_index = Vec::new();
+            for write in &block.operations {
+                let OpKind::FieldWrite {
+                    base, field, value, ..
+                } = &write.kind
+                else {
+                    continue;
+                };
+                if base.id() != tuple.id() {
+                    continue;
+                }
+                let Some(idx) = field
+                    .name
+                    .strip_prefix("__pos_")
+                    .and_then(|rest| rest.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                let Some(var) = value.as_variable() else {
+                    continue;
+                };
+                by_index.push((idx, var.clone()));
+            }
+            by_index.sort_by_key(|(idx, _)| *idx);
+            if by_index.len() == 2 && by_index[0].0 == 0 && by_index[1].0 == 1 {
+                tuple_items = Some(by_index.into_iter().map(|(_, var)| var).collect());
+                break;
+            }
+        }
+        if tuple_items.is_some() {
+            break;
+        }
+    }
+    let items = tuple_items.expect("enumerate newtuple writes both items");
+    let considered = SomeTuple::new(
+        items
+            .iter()
+            .map(|item| {
+                item.annotation
+                    .borrow()
+                    .as_deref()
+                    .expect("enumerate operands carry producer annotations")
+                    .clone()
+            })
+            .collect(),
+    );
+    assert!(
+        matches!(considered.items[0], SomeValue::Integer(_)),
+        "enumerate counter is SomeInteger, got {:?}",
+        considered.items[0]
+    );
+    assert!(
+        !matches!(considered.items[1], SomeValue::Object(_)),
+        "enumerate item is the producer annotation, got {:?}",
+        considered.items[1]
+    );
+    assert!(
+        considered
+            .items
+            .iter()
+            .all(|item| !matches!(item, SomeValue::Object(_))),
+        "NewTuple.consider must not invent SomeObject, got {:?}",
+        considered.items
     );
 }
 
