@@ -1,5 +1,6 @@
-# pyre-check: max-pypy-ratio=5.2
-# macOS dynasm reads 1.4x; the floor, a fourth of the ceiling, sits under it.
+# pyre-check: max-pypy-ratio=4.0
+# Native readings span macOS dynasm 1.2x to ubuntu cranelift 2.3x; the floor,
+# a fourth of the ceiling, sits under the lowest of them.
 # pyre-check: skip-cpython
 # cpython 2.40s vs pyre 0.64s (3.8x on the ubuntu runner), and it is not
 # gated on — only pypy is.
