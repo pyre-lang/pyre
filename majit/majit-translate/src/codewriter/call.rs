@@ -23084,6 +23084,7 @@ mod tests {
                     "mutate_value_lock".into(),
                     "AtomicPtr<QuasiImmutLock>".into(),
                 ),
+                ("mutate_other".into(), "AtomicPtr<QuasiImmut>".into()),
             ],
             &HashSet::new(),
             &HashMap::new(),
@@ -23105,8 +23106,16 @@ mod tests {
             .iter()
             .find(|field| field.name == "mutate_value_lock")
             .expect("mutate_value_lock row");
-        assert_eq!(lock.flag, ArrayFlag::Unsigned);
-        assert_eq!(lock.field_type, Type::Int);
+        assert_eq!(lock.flag, ArrayFlag::Pointer);
+        assert_eq!(lock.field_type, Type::Ref);
+        assert_eq!(lock.size, crate::layout::target_word_size());
+        let other = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_other")
+            .expect("mutate_other row");
+        assert_eq!(other.flag, ArrayFlag::Unsigned);
+        assert_eq!(other.field_type, Type::Int);
     }
 
     /// `engine::Request.pattern_codes` is `&[u32]` (two words). Sequential

@@ -34430,7 +34430,9 @@ fn named_const_bare_null_ptr_reads_as_the_inline_null() {
     );
 }
 
-/// A `static` AtomicPtr null keeps today's residual 0-arg Call.
+/// A `static` AtomicPtr null is not folded to `null_raw` by
+/// `named_const_null_ptr_ty`; it lowers to the static's sentinel address
+/// (`immutable_static_addr_op`).
 #[test]
 fn static_atomic_null_is_not_folded() {
     let (types, r_ptr, host_ptr, host_adt, atomic_ty) = r_host_atomic_types();
@@ -34481,8 +34483,17 @@ fn static_atomic_null_is_not_folded() {
     let graph = lower_interior(&llbc, "store_from_static");
     let ops = graph_ops(&graph);
     assert!(
-        has_nullary_path_leaf(&ops, "S"),
-        "static read must stay a residual 0-arg Call; graph={}",
+        !has_nullary_path_leaf(&ops, "null_raw") && !has_nullary_path_leaf(&ops, "null_mut"),
+        "static AtomicPtr must not fold to a null-pointer call; graph={}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::ConstRefAddr(addr)
+                if addr == crate::front::mir::consteval::immutable_static_sentinel_addr(1)
+        )),
+        "static AtomicPtr must lower through immutable_static_addr_op; graph={}",
         graph.dump()
     );
 }

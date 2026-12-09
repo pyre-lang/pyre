@@ -10488,7 +10488,7 @@ fn run_two_phase_prepass_inner(
         call_registry,
         function_graphs,
         builtin_wrapper_graphs,
-        &mut phase_a_reasons,
+        &mut lazy_regular.phase_a_reasons.borrow_mut(),
     );
 
     check_access_directly_sanity(call_registry, candidate_graphs, function_graphs, portals);
