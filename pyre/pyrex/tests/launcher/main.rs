@@ -15,6 +15,7 @@ mod exec_namespace_constptr_intern_gc_roots;
 mod float_nan_compare_inverse;
 mod gil_env_switch;
 mod heap_limit_memory_error;
+mod heap_type_ready_rooting;
 mod heap_type_slots_rooting;
 mod io_file_read_seek_rooting;
 mod jit_trace_shape;

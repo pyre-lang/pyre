@@ -50,7 +50,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::annotator::model::SomeObjectTrait;
+use crate::annotator::model::{SomeObjectTrait, SomeValue, unionof};
 use crate::codewriter::type_state::{ConcreteType, valuetype_to_concrete};
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{
@@ -58,7 +58,7 @@ use crate::flowspace::model::{
     GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, SpaceOperation, Variable,
 };
 use crate::flowspace::pygraph::PyGraph;
-use crate::model::{FunctionGraph as LegacyGraph, OpKind, ValueType};
+use crate::model::{FunctionGraph as LegacyGraph, LinkArg, OpKind, ValueType};
 use crate::translator::backendopt::inline::collect_called_graphs;
 use crate::translator::rtyper::call_registry::{
     CallRegistry, FunctionEntry, FunctionPathKey, GraphStoreTdcCut, SubjectTdcPlan,
@@ -8592,6 +8592,315 @@ fn phase_a_try_drive(
     }
 }
 
+fn legacy_call_op_args(op: &crate::model::SpaceOperation) -> Option<Vec<LinkArg>> {
+    match &op.kind {
+        OpKind::Call { args, .. } => Some(args.clone()),
+        OpKind::IndirectCall { args, .. } => {
+            Some(args.iter().cloned().map(LinkArg::from).collect())
+        }
+        _ => None,
+    }
+}
+
+fn legacy_op_defining<'a>(
+    legacy: &'a LegacyGraph,
+    var: &Variable,
+) -> Option<&'a crate::model::SpaceOperation> {
+    legacy.blocks.iter().find_map(|block| {
+        block
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref() == Some(var))
+    })
+}
+
+/// `bookkeeper.py immutablevalue` of a GraphStore const-define
+/// (`legacy_const_define_hlvalue`: `ConstInt` / `ConstBool` / `__str_const` / …).
+fn annotation_from_legacy_const_op(
+    op: &crate::model::SpaceOperation,
+    call_registry: &CallRegistry,
+) -> Option<SomeValue> {
+    let hl = crate::translator::rtyper::flowspace_adapter::legacy_const_define_hlvalue(
+        op,
+        Some(call_registry),
+    )
+    .ok()
+    .flatten()?;
+    let Hlvalue::Constant(c) = hl else {
+        return None;
+    };
+    call_registry.bookkeeper().immutablevalue(&c.value).ok()
+}
+
+fn annotation_from_legacy_call_arg(
+    caller_body: &LegacyGraph,
+    arg: &LinkArg,
+    call_registry: &CallRegistry,
+) -> Option<SomeValue> {
+    match arg {
+        LinkArg::Const(c) => call_registry.bookkeeper().immutablevalue(&c.value).ok(),
+        LinkArg::Value(var) => {
+            let op = legacy_op_defining(caller_body, var)?;
+            annotation_from_legacy_const_op(op, call_registry)
+        }
+    }
+}
+
+/// One cell per formal: a lowered constant's `immutablevalue`, else the
+/// declared noconst formal (`derive_subject_inputcells`).
+fn recover_legacy_call_cells(
+    caller_body: &LegacyGraph,
+    args: &[LinkArg],
+    formals: &[SomeValue],
+    call_registry: &CallRegistry,
+) -> Vec<SomeValue> {
+    let n = formals.len().min(args.len());
+    (0..n)
+        .map(|i| {
+            annotation_from_legacy_call_arg(caller_body, &args[i], call_registry)
+                .unwrap_or_else(|| formals[i].clone())
+        })
+        .collect()
+}
+
+fn startblock_input_cells(graph: &crate::flowspace::model::GraphRef) -> Option<Vec<SomeValue>> {
+    let g = graph.borrow();
+    let start = g.startblock.borrow();
+    let mut cells = Vec::with_capacity(start.inputargs.len());
+    for a in &start.inputargs {
+        let Hlvalue::Variable(v) = a else {
+            return None;
+        };
+        cells.push(v.annotation.borrow().as_ref()?.as_ref().clone());
+    }
+    Some(cells)
+}
+
+/// `annrpython.py mergeinputargs`: `unionof` per startblock inputarg.
+/// `Ok(None)` when every position is unchanged. `unionof` raising is an
+/// annotation error (`UnionError`); the caller treats that site as a
+/// failed re-drive.
+fn union_startblock_cells(
+    current: &[SomeValue],
+    recovered: &[SomeValue],
+) -> Result<Option<Vec<SomeValue>>, TyperError> {
+    let mut unioned = Vec::with_capacity(current.len());
+    let mut changed = false;
+    for (i, old) in current.iter().enumerate() {
+        let Some(incoming) = recovered.get(i) else {
+            unioned.push(old.clone());
+            continue;
+        };
+        let merged = unionof([old, incoming])
+            .map_err(|err| TyperError::message(format!("UnionError in mergeinputargs: {err}")))?;
+        if merged != *old {
+            changed = true;
+        }
+        unioned.push(merged);
+    }
+    Ok(changed.then_some(unioned))
+}
+
+fn record_legacy_redrive_failure(
+    call_registry: &CallRegistry,
+    function_graphs: &crate::codewriter::call::GraphStore,
+    path: crate::parse::CallPath,
+    graph_key: GraphKey,
+    reason: String,
+    phase_a_reasons: &mut Vec<String>,
+    pending: &mut Vec<crate::parse::CallPath>,
+    session_at_entry: &SubjectSessionSnapshot,
+) {
+    record_phase_a_skip(
+        call_registry,
+        function_graphs,
+        &path,
+        reason,
+        phase_a_reasons,
+    );
+    // This subject already exists, unlike a failed first drive. Its old,
+    // narrower annotation must not publish a TDC cut or a typed body
+    // after the failed reflow.
+    call_registry.two_phase().rtype_skipped.insert(graph_key);
+    pending.push(path);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unpoison_failed_subject_callees(call_registry, session_at_entry, function_graphs, true);
+    }));
+}
+
+/// `annrpython.py recursivecall` → `addpendingblock` → `mergeinputargs`,
+/// then `complete_pending_blocks`. Same AddedBlocksGuard rollback as
+/// `drive_lifted_subject`.
+fn recursivecall_unioned_startblock(
+    call_registry: &CallRegistry,
+    graph: &crate::flowspace::model::GraphRef,
+    cells: &[SomeValue],
+) -> Result<(), TyperError> {
+    let (annotator, _) = call_registry.ensure_session()?;
+    let _subject_block_scope = annotator.enter_added_blocks_scope();
+    let startblock = graph.borrow().startblock.clone();
+    let cells_opt: Vec<Option<SomeValue>> = cells.iter().cloned().map(Some).collect();
+    annotator.addpendingblock(graph, &startblock, &cells_opt);
+    annotator
+        .complete_pending_blocks_and_specializations()
+        .map_err(|err| TyperError::message(format!("complete_pending_blocks failed: {err}")))?;
+    annotator
+        .raise_if_subject_blocked()
+        .map_err(|err| TyperError::message(format!("complete_pending_blocks failed: {err}")))?;
+    call_registry
+        .bookkeeper()
+        .compute_at_fixpoint()
+        .map_err(|err| TyperError::message(format!("compute_at_fixpoint failed: {err}")))?;
+    _subject_block_scope.commit();
+    Ok(())
+}
+
+/// Annotate leftover call sites from the legacy-lowered part of the
+/// program before simplifying the shared graphs. A failed caller's
+/// annotation scope rolls back its input unions, but its source calls
+/// still execute. Consequently a callee cannot keep constants inferred
+/// only from the successful callers.
+///
+/// `annrpython.py RPythonAnnotator.recursivecall` unions the caller's
+/// argument cells onto `graph.startblock` through `addpendingblock` /
+/// `mergeinputargs`. Upstream aborts on annotation failure, so it never
+/// has executable annotate-skipped callers. Cutover still emits those
+/// callers through the legacy lowerer; this bridge is `recursivecall`
+/// from those leftover GraphStore sites. Remove it with the legacy
+/// lowering, leaving all calls to flow through `recursivecall`.
+fn annotate_legacy_callee_entries(
+    call_registry: &CallRegistry,
+    function_graphs: &crate::codewriter::call::GraphStore,
+    builtin_wrapper_graphs: &[crate::parse::CallPath],
+    phase_a_reasons: &mut Vec<String>,
+) {
+    let mut pending: Vec<_> = call_registry
+        .two_phase()
+        .annotate_skipped
+        .keys()
+        .cloned()
+        .collect();
+    let mut scanned = HashSet::new();
+    let mut formals_cache: HashMap<crate::parse::CallPath, Vec<SomeValue>> = HashMap::new();
+    while !pending.is_empty() {
+        pending.sort_by_cached_key(|path| path.display_name());
+        let callers = std::mem::take(&mut pending);
+        let mut sites: Vec<(crate::parse::CallPath, Vec<SomeValue>)> = Vec::new();
+        for caller in callers {
+            if !scanned.insert(caller.clone()) {
+                continue;
+            }
+            let Some(caller_body) = function_graphs.get(&caller) else {
+                continue;
+            };
+            for block in &caller_body.blocks {
+                for op in &block.operations {
+                    let Some(args) = legacy_call_op_args(op) else {
+                        continue;
+                    };
+                    for callee in crate::codewriter::call::CallControl::graphs_from_call_op(
+                        op,
+                        builtin_wrapper_graphs,
+                        |t| function_graphs.registered_direct_callee(t),
+                        |_, _| Vec::new(),
+                    ) {
+                        let path = function_graphs.canonical_path(&callee);
+                        {
+                            let tp = call_registry.two_phase();
+                            if tp.annotate_skipped.contains_key(&path)
+                                || !tp.subjects.contains_key(&path)
+                            {
+                                continue;
+                            }
+                        }
+                        if !formals_cache.contains_key(&path) {
+                            let Some(legacy) = function_graphs.get(&path) else {
+                                continue;
+                            };
+                            let Ok(formals) = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
+                                &legacy,
+                                Some(call_registry.bookkeeper()),
+                            ) else {
+                                continue;
+                            };
+                            formals_cache.insert(path.clone(), formals);
+                        }
+                        let Some(formals) = formals_cache.get(&path) else {
+                            continue;
+                        };
+                        let recovered =
+                            recover_legacy_call_cells(&caller_body, &args, formals, call_registry);
+                        sites.push((path, recovered));
+                    }
+                }
+            }
+        }
+        for (path, recovered) in sites {
+            let (graph, graph_key) = {
+                let tp = call_registry.two_phase();
+                if tp.annotate_skipped.contains_key(&path) {
+                    continue;
+                }
+                let Some(subject) = tp.subjects.get(&path) else {
+                    continue;
+                };
+                (subject.graph.clone(), subject.graph_key.clone())
+            };
+            let Some(current) = startblock_input_cells(&graph) else {
+                continue;
+            };
+            let unioned = match union_startblock_cells(&current, &recovered) {
+                Ok(None) => continue,
+                Ok(Some(unioned)) => unioned,
+                Err(err) => {
+                    let session_at_entry = SubjectSessionSnapshot::capture(call_registry);
+                    record_legacy_redrive_failure(
+                        call_registry,
+                        function_graphs,
+                        path,
+                        graph_key,
+                        format!("annotate Err: {err:?}"),
+                        phase_a_reasons,
+                        &mut pending,
+                        &session_at_entry,
+                    );
+                    continue;
+                }
+            };
+            let session_at_entry = SubjectSessionSnapshot::capture(call_registry);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                recursivecall_unioned_startblock(call_registry, &graph, &unioned)
+            }));
+            match attempt {
+                Ok(Ok(())) => {}
+                other => {
+                    if let Some(reason) = phase_a_failure_reason(&other) {
+                        record_legacy_redrive_failure(
+                            call_registry,
+                            function_graphs,
+                            path,
+                            graph_key,
+                            reason,
+                            phase_a_reasons,
+                            &mut pending,
+                            &session_at_entry,
+                        );
+                    } else {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            unpoison_failed_subject_callees(
+                                call_registry,
+                                &session_at_entry,
+                                function_graphs,
+                                true,
+                            );
+                        }));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whole-program two-phase rtyper prepass.
 ///
 /// Mirrors upstream `translator.annotate()` → `rtyper.specialize()`
@@ -9847,6 +10156,13 @@ fn run_two_phase_prepass_inner(
     );
     eprintln!(
         "[PREPASS entry-vs-callee] roots={n_roots} callees={n_callees} leftovers={n_leftovers} batches={n_batches} occupied-key-fallbacks={occupied_key_fallbacks}"
+    );
+
+    annotate_legacy_callee_entries(
+        call_registry,
+        function_graphs,
+        builtin_wrapper_graphs,
+        &mut phase_a_reasons,
     );
 
     check_access_directly_sanity(call_registry, candidate_graphs, function_graphs, portals);
@@ -14440,6 +14756,115 @@ mod tests {
         };
         graph.blocks = vec![startblock, returnblock, exceptblock];
         graph
+    }
+
+    #[test]
+    fn legacy_caller_generalizes_shared_callee_before_simplify() {
+        let _lock = anchor_lock();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let shared = crate::parse::CallPath::from_segments(["owner", "shared"]);
+        let isolated = crate::parse::CallPath::from_segments(["owner", "isolated"]);
+        let same = crate::parse::CallPath::from_segments(["owner", "same_const"]);
+        let caller = crate::parse::CallPath::from_segments(["owner", "legacy_caller"]);
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        for (path, name) in [
+            (&shared, "shared"),
+            (&isolated, "isolated"),
+            (&same, "same_const"),
+        ] {
+            let source = int_identity_getter(name);
+            // Production MIR inputs start unannotated; this older fixture
+            // also seeds a general cell for its standalone rtype tests.
+            *source.block(source.startblock).inputargs[0]
+                .annotation
+                .borrow_mut() = None;
+            graphs.insert(path.clone(), source);
+        }
+        let mut source = LegacyGraph::new("legacy_caller");
+        let bb = source.startblock;
+        let other = source.push_op_var(bb, OpKind::ConstInt(5), true).unwrap();
+        let same_arg = source.push_op_var(bb, OpKind::ConstInt(2), true).unwrap();
+        let result = source
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["owner", "shared"]),
+                    args: crate::model::call_args(vec![other]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let _same_result = source
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["owner", "same_const"]),
+                    args: crate::model::call_args(vec![same_arg]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        source.set_return(bb, Some(result));
+        graphs.insert(caller.clone(), source);
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+            .expect("register callable identities");
+        let (annotator, _) = registry.ensure_session().unwrap();
+
+        // A successful caller supplied 2. The failed caller's attempt to
+        // supply 5 was rolled back, but its legacy call remains executable.
+        let mut inputs = Vec::new();
+        for path in [&shared, &isolated, &same] {
+            let legacy = graphs.get(path).unwrap();
+            let RegularSeed::Cached(lifted) =
+                seed_regular_lift(&legacy, &registry, &graphs, path).unwrap()
+            else {
+                panic!("fixture must share its FunctionDesc cache graph");
+            };
+            let graph = lifted.graph.clone();
+            let start = graph.borrow().startblock.clone();
+            let cell = annotator
+                .bookkeeper
+                .immutablevalue(&ConstValue::Int(2))
+                .unwrap();
+            annotator.addpendingblock(&graph, &start, &[Some(cell)]);
+            annotator.complete_pending_blocks().unwrap();
+            inputs.push(graph.borrow().getargs()[0].clone());
+            registry.two_phase().insert_subject(
+                path.clone(),
+                crate::translator::rtyper::call_registry::TwoPhaseSubject {
+                    graph_key: GraphKey::of(&graph),
+                    graph,
+                    pygraph: None,
+                    value_to_var: lifted.value_to_var,
+                    value_to_var_candidates: lifted.value_to_var_candidates,
+                    constant_concretetypes: lifted.constant_concretetypes,
+                    constant_hlvalues: lifted.constant_hlvalues,
+                    block_map: lifted.block_map,
+                },
+            );
+        }
+        registry
+            .two_phase()
+            .annotate_skipped
+            .insert(caller, "fixture: caller annotation rolled back".into());
+        assert!(annotator.annotation(&inputs[0]).unwrap().const_().is_some());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        assert!(
+            annotator.annotation(&inputs[0]).unwrap().const_().is_none(),
+            "the executable legacy call must generalize the same cached callee"
+        );
+        assert!(
+            annotator.annotation(&inputs[1]).unwrap().const_().is_some(),
+            "a callee reached only by annotated callers keeps inferred constants"
+        );
+        assert!(
+            annotator.annotation(&inputs[2]).unwrap().const_().is_some(),
+            "a callee whose annotate-skipped caller passes the same constant is not re-driven"
+        );
+        assert!(registry.two_phase().annotate_skipped.get(&shared).is_none());
     }
 
     /// Two-phase AccessDirect getter: seeding records the subject's own

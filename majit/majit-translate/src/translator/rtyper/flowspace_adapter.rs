@@ -5988,7 +5988,7 @@ fn constant_from_constvalue(value: ConstValue) -> Constant {
     }
 }
 
-fn legacy_const_define_hlvalue(
+pub(crate) fn legacy_const_define_hlvalue(
     op: &SpaceOperation,
     call_registry: Option<&crate::translator::rtyper::call_registry::CallRegistry>,
 ) -> Result<Option<Hlvalue>, TyperError> {
