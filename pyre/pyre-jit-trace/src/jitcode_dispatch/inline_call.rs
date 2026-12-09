@@ -1863,7 +1863,6 @@ pub(crate) fn helper_resume_must_execute_reaches_blocker(
         pc,
         entry_array_len,
         HelperResumeScan::MustExecute,
-        None,
     )
 }
 
@@ -3739,6 +3738,7 @@ fn scan_loaded_body(
         entry_array_lengths,
         &mut jitcode_fnaddr_for_descr,
         loaded.descr_refs,
+        HelperResumeScan::Cfg,
         loaded.decoded,
     )
 }

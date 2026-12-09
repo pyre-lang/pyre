@@ -1664,10 +1664,11 @@ pub(crate) fn is_shadow_stack_bracket_close(kind: &OpKind) -> bool {
 }
 
 /// A user `Drop::drop` or Charon drop-glue call `lower_drop_as_glue_call`
-/// emitted. Leaf `drop` is the Drop trait method (`drop_method_id`);
-/// leaf `drop_in_place` / `drop_glue` is Charon's Builtin DropGlue
-/// (`builtin_path_label`). Result/exception rewrites replay it on the
-/// raise edge (`FinallyBlock.handle`).
+/// emitted. Leaf `drop` is the Drop trait method (`drop_method_id`, which
+/// always sits under an `<Impl>` / `<impl ...>` segment, unlike free
+/// `core::mem::drop`); leaf `drop_in_place` / `drop_glue` is Charon's
+/// Builtin DropGlue (`builtin_path_label`). Result/exception rewrites
+/// replay it on the raise edge (`FinallyBlock.handle`).
 pub(crate) fn is_user_drop_glue_call(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call {
@@ -1675,7 +1676,11 @@ pub(crate) fn is_user_drop_glue_call(kind: &OpKind) -> bool {
             ..
         } => {
             let leaf = segments.last().map(String::as_str);
-            matches!(leaf, Some("drop" | "drop_in_place" | "drop_glue"))
+            matches!(leaf, Some("drop_in_place" | "drop_glue"))
+                || (leaf == Some("drop")
+                    && segments
+                        .iter()
+                        .any(|s| s == "<Impl>" || s.starts_with("<impl ")))
         }
         OpKind::Call {
             target: CallTarget::Method { name, .. },
