@@ -5473,22 +5473,10 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// Home-crate `dont_look_inside` may live only in the unioned
-    /// `func_hints` bag (`CrateLoweringState` / `with_merged_func_hints`).
+    /// Home-crate `dont_look_inside` is unioned into `self.dont_look_inside`
+    /// (`CrateLoweringState` / `with_merged_func_hints`).
     fn callee_is_dont_look_inside(&self, fd: &FunDecl) -> bool {
-        if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) {
-            return true;
-        }
-        let Some(hints) = self.func_hints else {
-            return false;
-        };
-        crate::front::llbc_hints::fun_decl_hint_keys(self.llbc, fd)
-            .iter()
-            .any(|key| {
-                hints
-                    .get(key)
-                    .is_some_and(|hs| hs.iter().any(|hint| hint == "dont_look_inside"))
-            })
+        fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
     }
 
     /// The declaration of a callee that takes or returns pair slices: its

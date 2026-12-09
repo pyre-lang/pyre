@@ -9167,7 +9167,7 @@ impl<'a> Lowering<'a> {
     /// Copy a `Vec<PyObjectRef>` header into the destination
     /// `FixedSizeListRepr` GcArray (`rlist.py`; `Vec::as_slice` uses the
     /// same helper).
-    fn emit_gcarray_from_pyobject_vec_header(
+    fn emit_gcarray_from_ref_vec_header(
         &mut self,
         block: BlockId,
         header: Variable,
@@ -9341,7 +9341,7 @@ impl<'a> Lowering<'a> {
             std::slice::from_ref(&header),
             &[],
             |this, some_bb, mapped| {
-                this.emit_gcarray_from_pyobject_vec_header(some_bb, mapped[0].clone(), &list_root)
+                this.emit_gcarray_from_ref_vec_header(some_bb, mapped[0].clone(), &list_root)
             },
             |this, none_bb, _| emit_niche_null(&mut this.graph, none_bb, None, &null_cast),
         )?;

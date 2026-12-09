@@ -7145,6 +7145,7 @@ fn bh_all_field_specs_for_struct_into(
                         index as u32,
                         root_owner,
                         &format!("{field_key}.__native_word_{part}"),
+                        declaring_struct_key,
                         base_offset + native.offset + part,
                         word,
                         majit_ir::Type::Int,

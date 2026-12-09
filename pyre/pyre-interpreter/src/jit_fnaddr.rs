@@ -4945,15 +4945,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         crate::call::eval_current_frame_raw,
     );
     // Generator completion residualizes `PyFrame::clear_references`. The
-    // symbolic path the codewriter records is the impl-method key.
+    // symbolic path the codewriter records is the impl-method key; the
+    // `pyre_interpreter::` spellings are registered via `pa1!` below.
     p1!(
         &mut entries,
         "pyframe::PyFrame::clear_references",
-        crate::pyframe::PyFrame::clear_references,
-    );
-    p1!(
-        &mut entries,
-        "pyre_interpreter::pyframe::PyFrame::clear_references",
         crate::pyframe::PyFrame::clear_references,
     );
     p1!(
@@ -5019,17 +5015,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         &mut entries,
         "pyre_interpreter::pycode::w_code_get_w_globals",
         crate::pycode::w_code_get_w_globals,
-    );
-    // `pycode.py frame_stores_global` is a field store. This helper is the
-    // pyre-only stamped-globals registry for bootstrap wrappers; it takes a
-    // process-global Mutex HashSet and is `dont_look_inside`. Void + `"r"`
-    // is ResidualRet-safe. Bind it so a walked `createframe` residual is a
-    // real address rather than a symbolic abort.
-    pa1!(
-        &mut entries,
-        "pyre_interpreter::pycode::register_w_globals_stamped_code",
-        "pyre_interpreter::register_w_globals_stamped_code",
-        crate::pycode::register_w_globals_stamped_code,
     );
     // `name_idx` is `u32 -> u32`. The word bridge is what the residual reads.
     cp1!(
@@ -12208,16 +12193,6 @@ mod tests {
             &bindings,
             "pyre_interpreter::pycode::w_code_get_w_globals",
             crate::pycode::w_code_get_w_globals as *const () as usize as i64,
-        );
-        assert_occupied_binding(
-            &bindings,
-            "pyre_interpreter::pycode::register_w_globals_stamped_code",
-            crate::pycode::register_w_globals_stamped_code as *const () as usize as i64,
-        );
-        assert_occupied_binding(
-            &bindings,
-            "pyre_interpreter::register_w_globals_stamped_code",
-            crate::pycode::register_w_globals_stamped_code as *const () as usize as i64,
         );
         assert_occupied_binding(
             &bindings,

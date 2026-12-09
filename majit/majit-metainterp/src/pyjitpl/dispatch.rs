@@ -7690,8 +7690,8 @@ mod tests {
 
     /// The empty-`all_fielddescrs` twin of
     /// `type_id_less_parents_do_not_share_one_size_descr`. That branch derives the
-    /// parent from `size`/`vtable` alone (`descr.py:238 parent_descr =
-    /// get_size_descr(gccache, STRUCT, vtable)`), so under `Struct(0)` the
+    /// parent from `size`/`vtable` alone (`descr.py` `get_field_descr`:
+    /// `parent_descr = get_size_descr(gccache, STRUCT, vtable)`), so under `Struct(0)` the
     /// second resolution reads back the first one's published size slot.
     #[test]
     fn type_id_less_parents_without_a_field_list_do_not_share_one_size_descr() {
