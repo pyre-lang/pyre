@@ -8986,69 +8986,87 @@ impl CallControl {
         })?;
         let mut offset: usize = 0;
         let mut leaf = None;
-        for row in fields {
-            let fname = &row.name;
-            let fty = &row.ty;
-            let layout_size = self
-                .struct_layout_for(fty)
-                .map(|layout| layout.size)
-                .filter(|&s| s > 0);
-            let (flag, ir_type, field_size) =
-                get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
-            // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
-            // open with `if FIELD is lltype.Void: continue`, so a zero-sized
-            // field is in neither the descr list nor the positional census.
-            // Matching one here is the single way this walk and the walker
-            // `field_pos_in` calls can disagree about what a field is: the
-            // mint would ask for a number the census refuses to assign.
-            // `()` / `PhantomData` reach this arm as a `()`-payload enum
-            // variant's `__pos_<i>` row.
-            if ir_type == majit_ir::value::Type::Void {
-                continue;
+        if let Some((base_field, suffix)) = field_name.rsplit_once(".__native_word_")
+            && let Ok(part) = suffix.parse::<usize>()
+            && let Some(native) = self.native_vec_field_layout(owner_root, base_field)
+        {
+            let word = crate::layout::target_word_size();
+            let vec = crate::vec_layout::layout_for_word(word);
+            if [vec.cap_offset, vec.ptr_offset, vec.len_offset].contains(&part) {
+                leaf = Some((
+                    majit_ir::descr::ArrayFlag::Unsigned,
+                    majit_ir::value::Type::Int,
+                    word,
+                    native.offset + part,
+                ));
             }
-            if fname == "typeptr" {
-                // heaptracker.py:102-103: `if name == 'typeptr': continue`
-                continue;
-            }
-            // heaptracker.py:108-110: a by-value nested struct field is not
-            // itself a leaf descr — `get_fielddescr_index_in` recurses into
-            // it, so it contributes its inner leaves' bytes, never matching
-            // as this `field_name` (an inner-field access resolves on the
-            // inner struct directly).  Checked before the name match to
-            // mirror the upstream `elif isinstance(FIELD, lltype.Struct)`
-            // ordering.  A pointer-to-struct field has a `*`/`&`/`Box<…>`
-            // type string, so `is_known_struct` is false and it stays a
-            // single pointer leaf.
-            if self.is_known_struct(fty) {
-                // Dotted `outer.inner` on the GC owner names a leaf of a
-                // by-value nested struct. Geometry is the flattened
-                // offset (`heaptracker.py all_fielddescrs`). The mint
-                // tail rekeys an offset-zero first-field leaf as
-                // `(Parent, x)` (`descr.py get_field_descr`).
-                if let Some(tail) = field_name
-                    .strip_prefix(fname.as_str())
-                    .and_then(|rest| rest.strip_prefix('.'))
-                    && let Some((flag, ir_type, field_size, inner)) =
-                        self.nested_struct_leaf(fty, tail)
-                {
-                    let at = self
-                        .layout_field_offset(
-                            owner_id.or_else(|| majit_ir::descr::struct_id_for_name(owner_root)),
-                            owner_root,
-                            fname,
-                        )
-                        .unwrap_or(offset);
-                    leaf = Some((flag, ir_type, field_size, at.saturating_add(inner)));
+        }
+        if leaf.is_none() {
+            for row in fields {
+                let fname = &row.name;
+                let fty = &row.ty;
+                let layout_size = self
+                    .struct_layout_for(fty)
+                    .map(|layout| layout.size)
+                    .filter(|&s| s > 0);
+                let (flag, ir_type, field_size) =
+                    get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
+                // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
+                // open with `if FIELD is lltype.Void: continue`, so a zero-sized
+                // field is in neither the descr list nor the positional census.
+                // Matching one here is the single way this walk and the walker
+                // `field_pos_in` calls can disagree about what a field is: the
+                // mint would ask for a number the census refuses to assign.
+                // `()` / `PhantomData` reach this arm as a `()`-payload enum
+                // variant's `__pos_<i>` row.
+                if ir_type == majit_ir::value::Type::Void {
+                    continue;
+                }
+                if fname == "typeptr" {
+                    // heaptracker.py:102-103: `if name == 'typeptr': continue`
+                    continue;
+                }
+                // heaptracker.py:108-110: a by-value nested struct field is not
+                // itself a leaf descr — `get_fielddescr_index_in` recurses into
+                // it, so it contributes its inner leaves' bytes, never matching
+                // as this `field_name` (an inner-field access resolves on the
+                // inner struct directly).  Checked before the name match to
+                // mirror the upstream `elif isinstance(FIELD, lltype.Struct)`
+                // ordering.  A pointer-to-struct field has a `*`/`&`/`Box<…>`
+                // type string, so `is_known_struct` is false and it stays a
+                // single pointer leaf.
+                if self.is_known_struct(fty) {
+                    // Dotted `outer.inner` on the GC owner names a leaf of a
+                    // by-value nested struct. Geometry is the flattened
+                    // offset (`heaptracker.py all_fielddescrs`). The mint
+                    // tail rekeys an offset-zero first-field leaf as
+                    // `(Parent, x)` (`descr.py get_field_descr`).
+                    if let Some(tail) = field_name
+                        .strip_prefix(fname.as_str())
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        && let Some((flag, ir_type, field_size, inner)) =
+                            self.nested_struct_leaf(fty, tail)
+                    {
+                        let at = self
+                            .layout_field_offset(
+                                owner_id
+                                    .or_else(|| majit_ir::descr::struct_id_for_name(owner_root)),
+                                owner_root,
+                                fname,
+                            )
+                            .unwrap_or(offset);
+                        leaf = Some((flag, ir_type, field_size, at.saturating_add(inner)));
+                        break;
+                    }
+                    offset = offset.saturating_add(compute_struct_size(self, fty));
+                    continue;
+                }
+                if fname == field_name {
+                    leaf = Some((flag, ir_type, field_size, offset));
                     break;
                 }
-                offset = offset.saturating_add(compute_struct_size(self, fty));
-                continue;
+                offset = offset.saturating_add(field_size);
             }
-            if fname == field_name {
-                leaf = Some((flag, ir_type, field_size, offset));
-                break;
-            }
-            offset = offset.saturating_add(field_size);
         }
         let (flag, ir_type, field_size, offset) = leaf?;
         // `heaptracker.py all_fielddescrs` + `descr.py get_field_descr`:
@@ -9180,7 +9198,10 @@ impl CallControl {
                     })
             })
             .unwrap_or((flag, ir_type, field_size));
-        let rank = self.field_immutability(Some(owner_root), field_name);
+        let rank_field = field_name
+            .rsplit_once(".__native_word_")
+            .map_or(field_name, |(base, _)| base);
+        let rank = self.field_immutability(Some(owner_root), rank_field);
         // descr.py get_field_descr is_pure = STRUCT._immutable_field(fieldname) != False
         let is_immutable = rank.is_some();
         let is_quasi_immutable = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
@@ -17487,6 +17508,49 @@ impl CallControl {
         tag: RwTag,
         field: &crate::model::FieldDescriptor,
     ) -> ReadWriteEffects {
+        if let Some(owner) = field.owner_root.as_deref()
+            && self.native_vec_field_layout(owner, &field.name).is_some()
+        {
+            // An inline native `Vec`/`Option<Vec>` field is lowered into three
+            // per-word scalar descriptors (`assembler.rs`
+            // `bh_all_field_specs_for_struct_into`, `jtransform.rs`
+            // `rewrite_native_vec_store` / `rewrite_native_vec_read`). Record
+            // those three word fields so `OptHeap` invalidates cached word
+            // loads across residual calls that rewrite the field (such as
+            // `Arguments::freeze_gc_arrays`).
+            let vec = crate::vec_layout::layout_for_word(crate::layout::target_word_size());
+            let mut result = ReadWriteEffects::bottom_result();
+            for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                let word_name = format!("{}.__native_word_{part}", field.name);
+                let index = self
+                    .descr_indices
+                    .field_index(&field.owner_root, &word_name);
+                result.insert(
+                    RwKey::field(tag, index, field.owner_id),
+                    RwOperand::Field {
+                        owner_root: field.owner_root.clone(),
+                        owner_id: field.owner_id,
+                        name: word_name,
+                    },
+                );
+            }
+            for (outer, dotted) in self.by_value_embedding_leaves(owner, &field.name) {
+                let owner_root = Some(outer);
+                for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                    let word_name = format!("{dotted}.__native_word_{part}");
+                    let index = self.descr_indices.field_index(&owner_root, &word_name);
+                    result.insert(
+                        RwKey::field(tag, index, None),
+                        RwOperand::Field {
+                            owner_root: owner_root.clone(),
+                            owner_id: None,
+                            name: word_name,
+                        },
+                    );
+                }
+            }
+            return result;
+        }
         let index = self
             .descr_indices
             .field_index(&field.owner_root, &field.name);
@@ -17528,6 +17592,23 @@ impl CallControl {
         // the GC owner storing that struct inline.
         leaves.extend(self.by_value_embedding_leaves(owner, &field.name));
         for (outer, dotted) in leaves {
+            if self.native_vec_field_layout(&outer, &dotted).is_some() {
+                let vec = crate::vec_layout::layout_for_word(crate::layout::target_word_size());
+                let owner_root = Some(outer);
+                for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                    let word_name = format!("{dotted}.__native_word_{part}");
+                    let index = self.descr_indices.field_index(&owner_root, &word_name);
+                    result.insert(
+                        RwKey::field(tag, index, None),
+                        RwOperand::Field {
+                            owner_root: owner_root.clone(),
+                            owner_id: None,
+                            name: word_name,
+                        },
+                    );
+                }
+                continue;
+            }
             let owner_root = Some(outer);
             let index = self.descr_indices.field_index(&owner_root, &dotted);
             result.insert(
@@ -42952,5 +43033,67 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(converted_raise("da", graph), CanRaise::No);
+    }
+
+    #[test]
+    fn native_vec_readwrite_struct_result_expands_three_word_descrs() {
+        use crate::front::semantic::FieldRow;
+        let word = crate::layout::target_word_size();
+        let owner = "fixture::EffectNativeVec";
+        let mut cc = CallControl::new();
+        let mut registry = crate::front::StructFieldRegistry::default();
+        registry.fields.insert(
+            owner.into(),
+            vec![
+                FieldRow::named("items", "Option<Vec<*mut u8>>").with_native_vec(Some(true)),
+                FieldRow::named("tail", "usize"),
+            ],
+        );
+        cc.set_struct_fields(registry);
+        let mut layout = StructLayout::from_type_strings(
+            &[
+                ("items".into(), "usize".into()),
+                ("tail".into(), "usize".into()),
+            ],
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        layout.fields[1].offset = 3 * word;
+        layout.size = 4 * word;
+        cc.set_struct_layout(majit_ir::descr::StructId::from_canonical(owner), layout);
+
+        let field = crate::model::FieldDescriptor::new("items", Some(owner.into()));
+        let rw = cc.readwrite_struct_result(RwTag::Struct, &field);
+        let ReadWriteEffects::Set(entries) = rw else {
+            panic!("expected concrete ReadWriteEffects::Set");
+        };
+        let mut names: Vec<String> = entries
+            .values()
+            .filter_map(|op| match op.as_ref() {
+                RwOperand::Field { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        let mut expected: Vec<String> = [0, word, 2 * word]
+            .into_iter()
+            .map(|part| format!("items.__native_word_{part}"))
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+
+        for (index, part) in [0, word, 2 * word].into_iter().enumerate() {
+            let name = format!("items.__native_word_{part}");
+            let (descr, _) = cc
+                .fielddescrof_concrete(0, owner, None, &name)
+                .unwrap_or_else(|| panic!("fielddescrof_concrete must resolve {name}"));
+            let field_descr = descr.as_field_descr().expect("field descr");
+            assert_eq!(field_descr.offset(), part);
+            assert_eq!(field_descr.index_in_parent(), index);
+        }
     }
 }

@@ -80,6 +80,38 @@ fn measure_indices() -> (usize, usize, usize) {
     (ptr_index, len_index, cap_index)
 }
 
+/// Discriminant word stored at `cap_offset` for `Option<Vec<T>>::None`
+/// on a target whose pointer is `word` bytes.
+///
+/// `RawVecInner.cap` has valid range `0..=isize::MAX` (`UsizeNoHighBit`);
+/// `rustc_abi::Niche::reserve` assigns `None` to `valid_start.wrapping_sub(1)`,
+/// i.e. all-ones in `word` bytes (`usize::MAX` on 64-bit, `u32::MAX` on 32-bit).
+/// Verified once against the host's `Option<Vec<u8>>::None` representation.
+pub fn option_none_cap_niche(word: usize) -> usize {
+    static VERIFIED: OnceLock<()> = OnceLock::new();
+    VERIFIED.get_or_init(|| {
+        const WORD: usize = std::mem::size_of::<usize>();
+        const {
+            assert!(std::mem::size_of::<Option<Vec<u8>>>() == 3 * WORD);
+        }
+        let (_, _, cap_index) = component_indices();
+        let none: Option<Vec<u8>> = None;
+        let words = unsafe {
+            std::slice::from_raw_parts((&none as *const Option<Vec<u8>>).cast::<usize>(), 3)
+        };
+        assert_eq!(
+            words[cap_index],
+            usize::MAX,
+            "Option<Vec<u8>>::None cap niche must be usize::MAX"
+        );
+    });
+    if word >= std::mem::size_of::<usize>() {
+        usize::MAX
+    } else {
+        (1usize << (word * 8)) - 1
+    }
+}
+
 /// Pointer and length offsets of a `&[T]` / `*const [T]` value.
 ///
 /// A slice reference is the two words `(ptr, len)`. Their order is taken
@@ -249,5 +281,27 @@ mod tests {
         }
         assert!(!spelling_is_alloc_vec("&mut Vec<i64>"));
         assert!(spelling_is_alloc_vec("Vec<i64>"));
+    }
+
+    #[test]
+    fn option_none_cap_niche_matches_host_option_vec_none() {
+        let host_word = std::mem::size_of::<usize>();
+        let probed = super::probe();
+        let none_ptr: Option<Vec<*mut u8>> = None;
+        let none_bytes: Option<Vec<u8>> = None;
+        let cap_ptr = unsafe {
+            let base = (&none_ptr as *const Option<Vec<*mut u8>>).cast::<u8>();
+            base.add(probed.cap_offset).cast::<usize>().read_unaligned()
+        };
+        let cap_bytes = unsafe {
+            let base = (&none_bytes as *const Option<Vec<u8>>).cast::<u8>();
+            base.add(probed.cap_offset).cast::<usize>().read_unaligned()
+        };
+        assert_eq!(cap_ptr, super::option_none_cap_niche(host_word));
+        assert_eq!(cap_bytes, super::option_none_cap_niche(host_word));
+        assert_eq!(super::option_none_cap_niche(4), u32::MAX as usize);
+        if host_word == 8 {
+            assert_eq!(super::option_none_cap_niche(8), usize::MAX);
+        }
     }
 }

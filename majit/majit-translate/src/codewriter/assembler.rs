@@ -10247,6 +10247,14 @@ mod tests {
             }
             assert_eq!(spec.all_fielddescrs[3].field_key(), "tail");
             assert_eq!(spec.all_fielddescrs[3].index_in_parent, 3);
+            for (index, part) in [0, word, 2 * word].into_iter().enumerate() {
+                let name = format!("items.__native_word_{part}");
+                assert_eq!(
+                    crate::codewriter::heaptracker::get_fielddescr_index_in(&cc, owner, &name, 0),
+                    index as isize,
+                    "heaptracker index_in_parent must agree with BhSizeSpec for {name}"
+                );
+            }
         }
     }
 

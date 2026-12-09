@@ -299,6 +299,7 @@ impl GraphBodyProvider {
             raw_alloc_flavor_structs,
             state.struct_fields(),
         );
+        llbc.release_body_cache();
         let krate = self.wrap_crate(llbc, state);
         let functions = self.declare_crate(&krate, module_filter.as_ref(), None);
         let mut program = krate.state.finish(functions);
@@ -352,6 +353,7 @@ impl GraphBodyProvider {
         let empty_raw = HashSet::new();
         let (stubs, foreign) =
             self.collect_residual_stubs(&llbc, &gc_struct_ids, &empty_raw, state.struct_fields());
+        llbc.release_body_cache();
         let krate = self.wrap_crate(llbc, state);
         let functions = self.declare_crate(&krate, None, Some(&function_filter));
         let mut program = krate.state.finish(functions);
@@ -663,7 +665,7 @@ impl ProvidedCrate {
         declared: &FunctionGraph,
     ) -> Option<FunctionGraph> {
         let fd = self.llbc.fn_by_id(def_id)?;
-        self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
+        let built = self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
             Ok(graph) => {
                 let _ = lowering.drain_binding_graphs();
                 let key = crate::front::repr_binding::BindingCacheKey::harvest(
@@ -686,7 +688,9 @@ impl ProvidedCrate {
                 lowering.record_decl_failure(fd, error);
                 None
             }
-        })
+        });
+        fd.release_unstructured_shared();
+        built
     }
 }
 

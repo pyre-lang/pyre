@@ -7800,6 +7800,18 @@ impl Bookkeeper {
         if let Some(s_vec) = self.project_rust_vec(t) {
             return s_vec;
         }
+        // An `Option<Vec<T>>` of one-word items is lowered as a single Signed
+        // word (header address or 0 for None; `option_rust_vec_store_operand`,
+        // `rewrite_native_vec_store` / `rewrite_native_vec_read`), not a
+        // ClassDef instance.
+        if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+            t,
+            crate::layout::target_word_size(),
+        )
+        .is_some()
+        {
+            return super::model::s_int();
+        }
         // `pyre_object::PyObjectRef` is a Rust type alias for
         // `*mut pyobject::PyObject`.  Charon expands aliases in MIR type
         // nodes, but the source-derived struct-field registry deliberately

@@ -18743,9 +18743,8 @@ fn handle<Sym: WalkSym>(
             }
 
             let generatorentry = jdindex == crate::genentry_state::GENERATORENTRY_JD_INDEX;
-            let portal_greens = if generatorentry {
-                None
-            } else if jdindex == crate::state::PyreJitState::PYPYJIT_JD_INDEX {
+            let pypyjit = jdindex == crate::state::PyreJitState::PYPYJIT_JD_INDEX;
+            let portal_greens = if pypyjit {
                 let (Some(&pc_green), Some(&profile_green), Some(&code_green)) =
                     (green_ops.first(), green_ops.get(1), green_ops.get(2))
                 else {
@@ -18766,7 +18765,7 @@ fn handle<Sym: WalkSym>(
                 };
                 Some((pc_green, code_green, next_instr, is_being_profiled))
             } else {
-                return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
+                None
             };
 
             // `MIFrame.opimpl_jit_merge_point` (`pyjitpl.py`) reads
@@ -18915,6 +18914,57 @@ fn handle<Sym: WalkSym>(
                     op.next_pc,
                     no_loop_header,
                     || generatorentry_assembler_token(pycode_ptr as usize),
+                ) {
+                    return Ok(outcome);
+                }
+                return Ok((DispatchOutcome::Continue, op.next_pc));
+            }
+
+            // Non-pypyjit, non-generatorentry novable drivers (`unpackiterable`,
+            // `tuplehash`, `list_extend`, `filter`, `unpack_into`) enter this
+            // walker only as nested portals (`recursive_call_inline_or_assembler`
+            // -> `run_driver_portal_subwalk`). Follow `MIFrame.opimpl_jit_merge_point`
+            // (`pyjitpl.py`): segmented-trace check, `seen_loop_header_for_jdindex`
+            // / `no_loop_header` auto-stamp, `should_unroll_one_iteration`, then
+            // surface `SubLoopCalleeCallAssembler` so `finish_recursive_inline`
+            // closes the nested portal frame and the caller records
+            // `do_recursive_call(..., assembler_call=True)` (`direct_assembler_call`)
+            // + `leave_portal_frame`.
+            if !pypyjit {
+                if let Some(outcome) = maybe_segment_at_debug_merge_point(ctx, op.pc, 0)? {
+                    return Ok((outcome, op.next_pc));
+                }
+                if ctx.trace_ctx.seen_loop_header_for_jdindex < 0 {
+                    // pyjitpl.py `if not any_operation: return`.
+                    if !any_operation {
+                        return Ok((DispatchOutcome::Continue, op.next_pc));
+                    }
+                    if no_loop_header {
+                        ctx.trace_ctx.seen_loop_header_for_jdindex = jdindex as i32;
+                        ctx.trace_ctx.seen_loop_header_jit_pc = None;
+                    } else {
+                        // pyjitpl.py `if not jitdriver_sd.no_loop_header: if portal_call_depth: return`.
+                        return Ok((DispatchOutcome::Continue, op.next_pc));
+                    }
+                }
+                assert!(
+                    ctx.trace_ctx.seen_loop_header_for_jdindex == jdindex as i32,
+                    "found a loop_header for a JitDriver that does not match \
+                     the following jit_merge_point's"
+                );
+                if ctx.is_top_level {
+                    return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
+                }
+                if let Some(outcome) = try_surface_inline_subloop_for_greenboxes(
+                    ctx,
+                    jdindex,
+                    &green_values,
+                    0,
+                    false,
+                    op.pc,
+                    op.next_pc,
+                    no_loop_header,
+                    || None,
                 ) {
                     return Ok(outcome);
                 }

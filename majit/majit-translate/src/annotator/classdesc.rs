@@ -615,6 +615,13 @@ fn register_struct_fields_with_layout_impl(
             if majit_ir::rvec::rust_vec_item_kind_for_spelling(ty, word).is_some() {
                 continue;
             }
+            if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(ty, word).is_some() {
+                entry.insert(
+                    name.clone(),
+                    force_annotation_from_shell(&super::model::s_int()),
+                );
+                continue;
+            }
             if crate::fat_ptr_layout::spelling_is_dyn_fat_field(ty) {
                 entry.insert(
                     name.clone(),

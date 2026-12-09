@@ -963,14 +963,24 @@ pub(in crate::front::mir) fn option_rust_vec_store_operand(
     value: &Variable,
 ) -> Variable {
     if let Some(ct) = value.concretetype() {
-        match crate::model::try_getkind(&ct, true, true, true) {
-            Ok(crate::model::ConcreteType::Signed) => return value.clone(),
-            Ok(crate::model::ConcreteType::Void) => {
-                return graph
-                    .push_op_var(block, OpKind::ConstInt(0), true)
-                    .expect("ConstInt");
+        // `try_getkind` maps raw pointers (including `Ptr(Struct(raw) "RustVec")`
+        // stamped by `stamp_rust_vec_header`) to `Signed`, but the annotator
+        // types those as `SomeRustVec` rather than `SomeInteger`. Emit
+        // `cast_ptr_to_int` for any pointer so `Some(vec)` and `None` (`0`)
+        // unify as `SomeInteger` (`rbuiltin.py rtype_cast_ptr_to_int`).
+        if !matches!(
+            ct,
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(_)
+        ) {
+            match crate::model::try_getkind(&ct, true, true, true) {
+                Ok(crate::model::ConcreteType::Signed) => return value.clone(),
+                Ok(crate::model::ConcreteType::Void) => {
+                    return graph
+                        .push_op_var(block, OpKind::ConstInt(0), true)
+                        .expect("ConstInt");
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     crate::front::mir::push_cast_ptr_to_int(graph, block, value.clone())

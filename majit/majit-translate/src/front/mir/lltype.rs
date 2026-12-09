@@ -21881,7 +21881,7 @@ pub(in crate::front::mir) fn graph_is_string_items_owner(name: &str) -> bool {
 /// question its name asks for the whole family, and it becomes live the
 /// moment either body spells the offset itself — but do not read a passing
 /// `offset_leaf` assertion over those two graphs as evidence that it fired.
-pub(in crate::front::mir) fn graph_is_items_block_base_accessor(name: &str) -> bool {
+pub(crate) fn graph_is_items_block_base_accessor(name: &str) -> bool {
     is_object_items_block_base_accessor(name)
         || is_typed_items_block_base_accessor(name)
         || is_typed_array_base_adapter(name)

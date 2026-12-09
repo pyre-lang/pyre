@@ -644,7 +644,18 @@ fn symbolic_fnaddr_targets_from(
                         .collect(),
                 };
             let (decl_path, decl) = match found.as_slice() {
-                [i] => (Some(decls[*i].0.clone()), Some(decls[*i].1.clone())),
+                // `front::mir` (`is_items_block_base_ptr_add`) collapses
+                // `.add(*_ITEMS_OFFSET)` in these accessors so the translated
+                // graph returns the block header pointer for downstream
+                // `getarrayitem_gc` / `setarrayitem_gc` descrs. Calling the
+                // unmodified native Rust function instead returns
+                // `block + offset` and shifts blackhole array accesses by one
+                // element (`blackhole.py` `bhimpl_inline_call_r_r`).
+                [i] if !front::mir::graph_is_items_block_base_accessor(path)
+                    && !front::mir::graph_is_items_block_base_accessor(&decls[*i].0) =>
+                {
+                    (Some(decls[*i].0.clone()), Some(decls[*i].1.clone()))
+                }
                 _ => (None, None),
             };
             // `lltype.getfunctionptr(graph)` exposes the graph's own

@@ -4807,7 +4807,11 @@ where
                 //     CALL_ASSEMBLER recorder. `set_int_reg(result_dst)`
                 //     inside binds the result on the CALLER frame
                 //     (make_result_of_lastop parity, pyjitpl.py).
-                let action = self.exec_recursive_call_assembler(
+                //     Pass the callee merge point's already-read reds so
+                //     split-portal drivers with `portal_runner_adr` emit a
+                //     direct CALL_ASSEMBLER over those reds (`pyjitpl.py`
+                //     `opimpl_jit_merge_point` → `do_recursive_call`).
+                let action = self.exec_recursive_call_assembler_from_merge_point(
                     ctx,
                     sym,
                     _runtime,
@@ -4815,6 +4819,11 @@ where
                     jdindex,
                     result_dst,
                     &green_values,
+                    mp_green_ints.len(),
+                    mp_green_refs.len(),
+                    mp_green_floats.len(),
+                    &redboxes,
+                    &walk_reds,
                 );
                 if matches!(action, TraceAction::Abort) && ctx.symbolic_residual_abort {
                     // `MIFrame.opimpl_jit_merge_point` has already executed

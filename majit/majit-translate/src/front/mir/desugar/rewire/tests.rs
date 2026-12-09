@@ -2238,3 +2238,40 @@ fn emit_aggregate_ctor_stores_option_of_rust_vec_as_unsigned() {
         "Option<Vec> ctor must not abort"
     );
 }
+
+#[test]
+fn option_rust_vec_store_operand_casts_raw_rustvec_ptr_to_int() {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget, Struct};
+    let mut graph = FunctionGraph::new("option_rust_vec_cast_ptr");
+    let block = graph.startblock;
+    let rust_vec_ty = LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Struct(Struct::new("RustVec", Vec::new())),
+    }));
+    let ptr_var = graph
+        .push_op_var(block, OpKind::ConstInt(0x1234), true)
+        .expect("ptr_var");
+    ptr_var.set_concretetype(Some(rust_vec_ty));
+    let casted = super::option_rust_vec_store_operand(&mut graph, block, &ptr_var);
+    assert_ne!(
+        casted.id(),
+        ptr_var.id(),
+        "Ptr(RustVec) must be cast_ptr_to_int so Option<Vec> joins Integer without UnionError"
+    );
+    assert!(
+        graph.blocks[block.0].operations.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("cast_ptr_to_int")
+        )),
+        "expected cast_ptr_to_int op for Ptr(RustVec) Option<Vec> payload"
+    );
+
+    let int_var = graph
+        .push_op_var(block, OpKind::ConstInt(42), true)
+        .expect("int_var");
+    int_var.set_concretetype(Some(LowLevelType::Signed));
+    let kept = super::option_rust_vec_store_operand(&mut graph, block, &int_var);
+    assert_eq!(kept.id(), int_var.id());
+}

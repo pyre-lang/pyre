@@ -3956,6 +3956,7 @@ where
                 &reds_i,
                 &reds_r,
                 &reds_f,
+                None,
             );
         }
         // pc-aligned portal runtimes (dispatch.rs test fixtures) wire
@@ -4065,13 +4066,15 @@ where
         refuse_unexecuted_recursive_call(ctx, self.frames.current_mut())
     }
 
-    /// pyjitpl.py `do_recursive_call(assembler_call=True)` for a
-    /// `BC_RECURSIVE_CALL_*` opcode whose inline decision was
-    /// `CallAssembler`.  Greens-only opcodes (`#[jit_interp]`
-    /// `lower_recursive_portal_call` `args = &[]`) keep the fresh-frame
-    /// path. Merge-point cuts (`opimpl_jit_merge_point`) enter here.
+    /// pyjitpl.py `do_recursive_call(assembler_call=True)` for a merge-point
+    /// cut (`opimpl_jit_merge_point` at `portal_call_depth > 0`).
+    ///
+    /// Carries the popped callee merge point's already-read red boxes and
+    /// concrete values so split-portal drivers with `portal_runner_adr` emit a
+    /// `CALL_ASSEMBLER` over those reds instead of failing the greens-only
+    /// fresh-frame path.
     #[allow(clippy::too_many_arguments)]
-    fn exec_recursive_call_assembler(
+    fn exec_recursive_call_assembler_from_merge_point(
         &mut self,
         ctx: &mut TraceCtx,
         sym: &mut S,
@@ -4080,6 +4083,11 @@ where
         jd_index: usize,
         result_dst: Option<usize>,
         green_values: &[i64],
+        n_green_i: usize,
+        n_green_r: usize,
+        n_green_f: usize,
+        redboxes: &[(OpRef, majit_ir::Type)],
+        walk_reds: &[majit_ir::Value],
     ) -> TraceAction {
         self.exec_recursive_call_assembler_inner(
             ctx,
@@ -4089,12 +4097,13 @@ where
             jd_index,
             result_dst,
             green_values,
-            0,
-            0,
-            0,
+            n_green_i,
+            n_green_r,
+            n_green_f,
             &[],
             &[],
             &[],
+            Some((redboxes, walk_reds)),
         )
     }
 
@@ -4119,6 +4128,7 @@ where
         reds_i: &[usize],
         reds_r: &[usize],
         reds_f: &[usize],
+        pre_read_reds: Option<(&[(OpRef, majit_ir::Type)], &[majit_ir::Value])>,
     ) -> TraceAction {
         // Validate the (result_kind, result_dst) pairing: the three typed
         // kinds carry a destination register, `Void` carries none.  Any
@@ -4153,6 +4163,11 @@ where
                 jd.and_then(|jd| jd.portal_calldescr.clone()),
             )
         };
+        let merge_point_has_portal_reds = pre_read_reds
+            .is_some_and(|(boxes, vals)| !boxes.is_empty() && boxes.len() == vals.len())
+            && portal_runner_adr != 0
+            && portal_calldescr.is_some();
+        let use_portal_reds = opcode_has_reds || merge_point_has_portal_reds;
 
         // Differing values first: opcode reds vs greens-only fresh frame.
         // The compiled caller loop cannot `New` a host state through the IR,
@@ -4181,7 +4196,7 @@ where
         let mut portal_raw_f = Vec::new();
         let mut portal_arg_classes = String::new();
         let _fresh_owner: Option<Box<dyn std::any::Any>>;
-        if opcode_has_reds {
+        if use_portal_reds {
             // `do_recursive_call`: `allboxes = greenboxes + redboxes`,
             // `funcbox = ConstInt(portal_runner_adr)`. `direct_assembler_call`
             // records CALL_ASSEMBLER over the red boxes. No fresh allocation.
@@ -4201,27 +4216,53 @@ where
             portal_raw_i.extend_from_slice(&green_values[..n_green_i]);
             portal_raw_r.extend_from_slice(&green_values[n_green_i..n_green_i + n_green_r]);
             portal_raw_f.extend_from_slice(&green_values[n_green_i + n_green_r..]);
-            args.reserve(reds_i.len() + reds_r.len() + reds_f.len());
-            for &src in reds_i {
-                let (op, concrete) = self.read_int_reg(ctx, src);
-                args.push(op);
-                arg_types.push(majit_ir::Type::Int);
-                red_values.push(majit_ir::Value::Int(concrete));
-                portal_raw_i.push(concrete);
-            }
-            for &src in reds_r {
-                let (op, concrete) = self.read_ref_reg(ctx, src);
-                args.push(op);
-                arg_types.push(majit_ir::Type::Ref);
-                red_values.push(majit_ir::Value::Ref(majit_ir::GcRef(concrete as usize)));
-                portal_raw_r.push(concrete);
-            }
-            for &src in reds_f {
-                let (op, concrete) = self.read_float_reg(ctx, src);
-                args.push(op);
-                arg_types.push(majit_ir::Type::Float);
-                red_values.push(majit_ir::Value::Float(f64::from_bits(concrete as u64)));
-                portal_raw_f.push(concrete);
+            if let Some((red_boxes, red_vals)) = pre_read_reds
+                && merge_point_has_portal_reds
+            {
+                args.reserve(red_boxes.len());
+                for (&(op, ty), &val) in red_boxes.iter().zip(red_vals.iter()) {
+                    args.push(op);
+                    arg_types.push(ty);
+                    red_values.push(val);
+                    match (ty, val) {
+                        (majit_ir::Type::Int, majit_ir::Value::Int(v)) => portal_raw_i.push(v),
+                        (majit_ir::Type::Ref, majit_ir::Value::Ref(r)) => {
+                            portal_raw_r.push(r.0 as i64)
+                        }
+                        (majit_ir::Type::Float, majit_ir::Value::Float(f)) => {
+                            portal_raw_f.push(f.to_bits() as i64)
+                        }
+                        _ => {
+                            return refuse_unexecuted_recursive_call(
+                                ctx,
+                                self.frames.current_mut(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                args.reserve(reds_i.len() + reds_r.len() + reds_f.len());
+                for &src in reds_i {
+                    let (op, concrete) = self.read_int_reg(ctx, src);
+                    args.push(op);
+                    arg_types.push(majit_ir::Type::Int);
+                    red_values.push(majit_ir::Value::Int(concrete));
+                    portal_raw_i.push(concrete);
+                }
+                for &src in reds_r {
+                    let (op, concrete) = self.read_ref_reg(ctx, src);
+                    args.push(op);
+                    arg_types.push(majit_ir::Type::Ref);
+                    red_values.push(majit_ir::Value::Ref(majit_ir::GcRef(concrete as usize)));
+                    portal_raw_r.push(concrete);
+                }
+                for &src in reds_f {
+                    let (op, concrete) = self.read_float_reg(ctx, src);
+                    args.push(op);
+                    arg_types.push(majit_ir::Type::Float);
+                    red_values.push(majit_ir::Value::Float(f64::from_bits(concrete as u64)));
+                    portal_raw_f.push(concrete);
+                }
             }
             _fresh_owner = None;
         } else {
@@ -4305,7 +4346,7 @@ where
         // `bh_call_*_by_classes` the `BC_RESIDUAL_CALL_*` handlers use
         // (`do_residual_call` / `cpu.bh_call_*`). Greens-only keeps the
         // JITFRAME-ABI `execute_recursive_assembler_*` seam.
-        let concrete = if opcode_has_reds {
+        let concrete = if use_portal_reds {
             residual_call_may_force_by_classes(
                 result_kind,
                 portal_runner_adr as usize,

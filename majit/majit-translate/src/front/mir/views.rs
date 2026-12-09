@@ -1996,6 +1996,14 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
         header: Variable,
     ) -> Result<Variable, LowerError> {
+        let bb_id = self.emit_bb(mir_bb);
+        // `gcarray_from_pyobject_vec` is also called from `Option<Vec>::as_deref`
+        // with an int-banked header address (`SomeInteger`). Cast the `RustVec`
+        // header to `SomeInteger` unconditionally (`lltype.cast_ptr_to_int`
+        // accepts `RustVecRepr` in `rbuiltin.rs`) so every call site unifies
+        // on `SomeInteger` (`gcarray_from_pyobject_vec_jit_abi` takes the header
+        // address word).
+        let header = crate::front::mir::push_cast_ptr_to_int(&mut self.graph, bb_id, header);
         let view = self.emit_path_call(
             mir_bb,
             "pyre_object::gc_roots::gcarray_from_pyobject_vec",
@@ -2010,7 +2018,6 @@ impl<'a> Lowering<'a> {
         // that ListDef (`Bookkeeper.newlist`). The helper's stub body
         // returns `null_mut`, which would otherwise bind
         // `SomeInstance(classdef=None)` and fail `union` with List.
-        let bb_id = self.emit_bb(mir_bb);
         let dest_ty = {
             let local = self.body.locals.locals.get(dest_local).ok_or_else(|| {
                 LowerError::Unsupported(format!(

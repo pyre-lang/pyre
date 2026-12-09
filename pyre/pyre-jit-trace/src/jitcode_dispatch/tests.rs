@@ -39188,6 +39188,113 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
     assert_eq!(next_pc, code.len());
 }
 
+/// Nested non-pypyjit, non-generatorentry novable drivers (e.g. `filter`, jd5)
+/// entered via `recursive_call_inline_or_assembler` must follow
+/// `MIFrame.opimpl_jit_merge_point` (`pyjitpl.py`) and surface
+/// `SubLoopCalleeCallAssembler` rather than aborting with
+/// `JitMergePointGreenKeyUnresolved`.
+#[test]
+fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
+    crate::state::ensure_trace_test_driver();
+    let jd_index = crate::filter_state::FILTER_JD_INDEX;
+    {
+        let (driver, _) = crate::driver::driver_pair();
+        let meta = driver.meta_interp_mut();
+        let _ = meta.warm_state_for_driver(jd_index);
+        let slot_ok = meta
+            .staticdata
+            .jitdrivers_sd
+            .get(jd_index)
+            .is_some_and(|jd| {
+                jd.green_kind_counts() == (1, 2, 0) && jd.red_kind_counts() == (3, 0, 0)
+            });
+        if !slot_ok {
+            let mut descriptor = crate::filter_state::FilterJitState::filter_driver_descriptor();
+            descriptor.index = Some(jd_index);
+            if let Some(slot) = meta.jitdriver_sd_mut(jd_index) {
+                descriptor.warmstate = slot.warmstate.clone();
+                *slot = descriptor;
+            }
+            meta.finish_setup_descrs_for_jitdrivers();
+        }
+    }
+
+    let jmp_byte = *insns_opname_to_byte()
+        .get("jit_merge_point/cIRFIRF")
+        .expect("`jit_merge_point/cIRFIRF` must be in insns table");
+    let code = [
+        jmp_byte,
+        jd_index as u8,
+        0x01,
+        0x00, // green Ints: reverse=i0
+        0x02,
+        0x00,
+        0x01, // green Refs: callable_greenkey=r0, greenkey=r1
+        0x00, // green Floats
+        0x03,
+        0x01,
+        0x02,
+        0x03, // red Ints: root_base=i1, pred_slot=i2, saved=i3
+        0x00, // red Refs
+        0x00, // red Floats
+    ];
+    let mut tc = fresh_trace_ctx();
+    let _ = dummy_int_add_box(&mut tc);
+    assert!(tc.num_ops() > 0);
+    let reverse = tc.const_int(0);
+    let root_base = tc.const_int(4);
+    let pred_slot = tc.const_int(5);
+    let saved = tc.const_int(4);
+    let callable_gk = tc.const_ref(0x1_0000);
+    let iter_gk = tc.const_ref(0x2_0000);
+    let regs_i = RegisterBank::new([reverse, root_base, pred_slot, saved]);
+    let regs_r = RegisterBank::new([callable_gk, iter_gk]);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &regs_i,
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: false,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect(
+        "nested filter jit_merge_point must not abort with JitMergePointGreenKeyUnresolved",
+    );
+    assert_eq!(next_pc, code.len());
+    assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
+    assert!(
+        matches!(
+            outcome,
+            DispatchOutcome::SubLoopCalleeCallAssembler {
+                token: None,
+                target_pc: 0
+            }
+        ),
+        "expected SubLoopCalleeCallAssembler for nested novable merge point, got {outcome:?}"
+    );
+}
+
 /// Empty history at a generatorentry merge stays inert
 /// (`pyjitpl.py` `if not any_operation: return`), including a top-level walk.
 #[test]

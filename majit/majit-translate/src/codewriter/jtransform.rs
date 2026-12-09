@@ -11035,9 +11035,7 @@ impl<'a> Transformer<'a> {
             if let Some((mask, inverse)) = &masks {
                 value = Self::native_vec_bin(graph, &mut ops, "and", value, mask.clone());
                 let none = if offset == layout.cap_offset {
-                    1usize << (word * 8 - 1)
-                } else if offset == layout.ptr_offset {
-                    word
+                    crate::vec_layout::option_none_cap_niche(word)
                 } else {
                     0
                 };
@@ -11163,7 +11161,11 @@ impl<'a> Transformer<'a> {
             raw_list_header_store(graph, &mut ops, &header, *offset, word, value.clone());
         }
         let value = if optional {
-            let none = raw_list_const_int(graph, &mut ops, 1usize << (word * 8 - 1));
+            let none = raw_list_const_int(
+                graph,
+                &mut ops,
+                crate::vec_layout::option_none_cap_niche(word),
+            );
             let present = Self::native_vec_bin(graph, &mut ops, "ne", words[0].1.clone(), none);
             let zero = raw_list_const_int(graph, &mut ops, 0);
             let mask = Self::native_vec_bin(graph, &mut ops, "sub", zero, present);
@@ -54100,10 +54102,17 @@ mod tests {
                 ]
             );
             if optional {
+                let none_niche = crate::vec_layout::option_none_cap_niche(word) as i64;
                 assert!(
                     ops.iter()
                         .any(|op| matches!(op.kind, OpKind::BinOp { ref op, .. } if op == "or")),
                     "None must select live storage instead of dereferencing null"
+                );
+                assert!(
+                    ops.iter().any(
+                        |op| matches!(op.kind, OpKind::ConstInt(value) if value == none_niche)
+                    ),
+                    "None cap sentinel must match host Option<Vec<T>>::None niche ({none_niche:#x})"
                 );
             }
             let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
@@ -54121,6 +54130,15 @@ mod tests {
             else {
                 panic!("native field read");
             };
+            if optional {
+                let none_niche = crate::vec_layout::option_none_cap_niche(word) as i64;
+                assert!(
+                    ops.iter().any(
+                        |op| matches!(op.kind, OpKind::ConstInt(value) if value == none_niche)
+                    ),
+                    "Option<Vec<T>> read must test host None cap niche ({none_niche:#x})"
+                );
+            }
             let offsets: Vec<_> = ops
                 .iter()
                 .filter_map(|op| match &op.kind {
