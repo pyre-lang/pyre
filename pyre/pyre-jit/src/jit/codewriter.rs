@@ -1,4 +1,3 @@
-use parking_lot::Mutex;
 /// Python bytecode → JitCode compiler.
 ///
 /// RPython: rpython/jit/codewriter/codewriter.py
@@ -21,6 +20,7 @@ use std::sync::Arc;
 
 use vecset::{VecMap, VecSet};
 
+use majit_ir::Descr;
 use pyre_jit_trace::{PyJitCode, PyJitCodeMetadata};
 
 use super::assembler::Assembler;
@@ -29,7 +29,7 @@ use pyre_interpreter::bytecode::{CodeFlags, CodeObject, Instruction, OpArgState,
 use pyre_interpreter::runtime_ops::{binary_op_tag, compare_op_tag};
 
 use super::flatten::{
-    CallDescrStub, CallFlavor, GraphFlattener, Kind, ResKind, SSARepr, fully_bound_callee_body,
+    CallFlavor, GraphFlattener, Kind, ResKind, SSARepr, fully_bound_callee_body,
     inline_call_targets, slot_for_call_flavor,
 };
 
@@ -2687,7 +2687,7 @@ fn vable_getfield_ref_graph_args(
 ///     kinds are present + whether `reskind == ResKind::Float`;
 ///   - argv `[Const(fn_idx), ListI?, ListR?, ListF?, Descr(stub)]`,
 ///     each `ListX` present iff that letter appears in `kinds`;
-///   - the trailing descr is an interned `Arc<CallDescrStub>` from
+///   - the trailing descr is the interned `get_call_descr` Arc from
 ///     [`super::flatten::intern_call_descr_stub`] .
 ///
 /// Returns the fresh result `Variable` if `reskind != Void`; callers
@@ -7640,9 +7640,11 @@ fn filter_liveness_in_place(
                     SsaOperand::Descr(descr)
                         if matches!(
                             &**descr,
-                            super::flatten::DescrOperand::CallDescrStub(stub)
-                                if stub.effect_info.runtime_helper
-                                    == majit_ir::RuntimeHelperKind::LoadAttr
+                            super::flatten::DescrOperand::CallDescrStub(cd)
+                                if cd.as_call_descr().is_some_and(|call|
+                                    call.get_extra_info().runtime_helper
+                                        == majit_ir::RuntimeHelperKind::LoadAttr
+                                )
                         )
                 )
             });
@@ -8281,18 +8283,6 @@ pub struct CodeWriter {
     /// mint `&mut CallControl` through [`Self::callcontrol`] — matches
     /// the legacy `JITCODE_CACHE` interior-mutability contract.
     callcontrol: UnsafeCell<super::call::CallControl>,
-    /// RPython: `gc_ll_descr.gc_cache._cache_call`
-    /// (`backend/llsupport/descr.py GcCache.__init__` +
-    /// `:665-673 get_call_descr`).  RPython's call descr cache is a
-    /// per-`GcCache` instance dict keyed by `(arg_classes, result_type,
-    /// result_signed, RESULT_ERASED, extrainfo)` and reached via
-    /// `cpu.gc_ll_descr.gc_cache`.  pyre owns the cache here so each
-    /// `CodeWriter` instance carries its own cache, mirroring the
-    /// per-instance ownership upstream.  See
-    /// [`super::flatten::intern_call_descr_stub`] for the `Option<Kind>`
-    /// → `result_type` mapping.
-    call_descr_stub_cache:
-        Mutex<HashMap<(majit_ir::EffectInfo, Vec<Kind>, Option<Kind>), Arc<CallDescrStub>>>,
 }
 
 impl CodeWriter {
@@ -8311,43 +8301,19 @@ impl CodeWriter {
         Self {
             assembler: RefCell::new(Assembler::resuming_build_time_liveness()),
             callcontrol: UnsafeCell::new(super::call::CallControl::new(cpu, Vec::new())),
-            call_descr_stub_cache: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Intern a [`CallDescrStub`] by `(effect_info, arg_kinds,
-    /// result_kind)` into this CodeWriter's instance cache and return
-    /// the shared `Arc` upcast to `majit_ir::DescrRef`.  Mirrors
-    /// `gc_ll_descr.gc_cache.get_call_descr(arg_classes, result_type,
-    /// result_signed, RESULT_ERASED, extrainfo)` upstream.  See
-    /// [`super::flatten::intern_call_descr_stub`] (free-function
-    /// forwarder used by graph-side recorders) and
-    /// `call_descr_stub_cache` field docstring for the parity mapping.
+    /// Intern a residual-call descr through `descr.py get_call_descr`
+    /// (`GcCache._cache_call`). See
+    /// [`super::flatten::intern_call_descr_stub`].
     pub fn intern_call_descr_stub(
         &self,
         effect_info: majit_ir::EffectInfo,
         arg_kinds: Vec<Kind>,
         result_kind: Option<Kind>,
     ) -> majit_ir::DescrRef {
-        // `descr.py` keys `get_call_descr` on
-        // `(arg_classes, result_type, result_signed, RESULT_ERASED, extrainfo)`
-        // and `descr.py` writes `result_type` onto the constructed
-        // CallDescr. Pyre mirrors the redundancy: the cache key carries
-        // `result_kind` AND the stored stub carries it too, so the
-        // assembler can cross-validate the descr's `result_kind` against
-        // the opname-tail-derived `ResKind` at dispatch time
-        // (`assembler.rs`'s `dispatch_residual_call`).
-        let key = (effect_info, arg_kinds, result_kind);
-        let mut cache = self.call_descr_stub_cache.lock();
-        let arc = cache.entry(key.clone()).or_insert_with(|| {
-            Arc::new(CallDescrStub {
-                effect_info: key.0.clone(),
-                arg_kinds: key.1.clone(),
-                result_kind: key.2,
-                void_word_abi: false,
-            })
-        });
-        arc.clone() as Arc<dyn majit_ir::Descr>
+        super::flatten::intern_call_descr_stub(effect_info, arg_kinds, result_kind)
     }
 
     /// `codewriter.py` `self.cpu = cpu`.
@@ -20021,16 +19987,16 @@ mod tests {
 
     #[test]
     fn list_append_void_stub_uses_void_abi() {
+        use majit_ir::Descr;
         let writer = CodeWriter::new();
         let mut effect_info = super::super::flatten::effect_info_for_call_flavor(CallFlavor::Plain);
         effect_info.runtime_helper = majit_ir::RuntimeHelperKind::ListAppendValue;
         let descr = writer.intern_call_descr_stub(effect_info, vec![Kind::Ref, Kind::Ref], None);
-        let stub = descr
-            .as_any()
-            .and_then(|descr| descr.downcast_ref::<CallDescrStub>())
-            .expect("interned call descr must remain a CallDescrStub");
-
-        assert!(!stub.void_word_abi);
+        let call = descr
+            .as_call_descr()
+            .expect("interned call descr must be a CallDescr");
+        assert_eq!(call.result_type(), majit_ir::Type::Void);
+        assert!(!super::super::flatten::call_descr_void_word_abi(call));
     }
 
     #[test]

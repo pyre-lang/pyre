@@ -80,6 +80,27 @@ impl Kind {
         }
     }
 
+    /// `descr.py` arg class / `Type` for this kind. Void is not a `Kind`
+    /// (`flatten.py KINDS`); a void result is `Option<Kind>::None`.
+    pub fn to_ir_type(self) -> majit_ir::Type {
+        match self {
+            Kind::Int => majit_ir::Type::Int,
+            Kind::Ref => majit_ir::Type::Ref,
+            Kind::Float => majit_ir::Type::Float,
+        }
+    }
+
+    /// Inverse of [`Kind::to_ir_type`]. `Type::Void` is a void result,
+    /// not a register kind.
+    pub fn from_ir_type(tp: majit_ir::Type) -> Option<Kind> {
+        match tp {
+            majit_ir::Type::Int => Some(Kind::Int),
+            majit_ir::Type::Ref => Some(Kind::Ref),
+            majit_ir::Type::Float => Some(Kind::Float),
+            majit_ir::Type::Void => None,
+        }
+    }
+
     /// Dense slot index `0..3` for indexing `[T; 3]` arrays keyed by
     /// `Kind`.  Pyre uses `[T; 3]` rather than `HashMap<Kind, T>`: the
     /// RPython `regallocs` dict has
@@ -424,24 +445,13 @@ pub enum DescrOperand {
     SwitchDict(SwitchDictDescr),
     /// `rpython/jit/codewriter/jtransform.py rewrite_call` appends
     /// an `AbstractDescr` (the `calldescr`) at the end of every
-    /// `residual_call_*` / `inline_call_*` arg list. The descr carries
-    /// `EffectInfo` that downstream (`rpython/jit/metainterp/optimizeopt/
-    /// rewrite.py`) consults to pick between `call_may_force_*`,
-    /// `call_release_gil_*`, `call_loopinvariant_*`, `call_pure_*`, and
-    /// `call_assembler_*`, plus `arg_types` that `bh_call_*` reads to
-    /// reconstruct the C-function parameter order.
-    ///
-    /// pyre does not (yet) thread `EffectInfo` through the codewriter
-    /// layer, so this variant stands in for the calldescr and carries the
-    /// flavor plus per-arg kind sequence directly. The assembler dispatch
-    /// consumes both: flavor picks the same builder method the optimizeopt
-    /// layer would have selected; `arg_kinds` lets `dispatch_op` re-
-    /// interleave the kind-separated `ListOfKind` sublists into pyre's
-    /// flat `&[JitCallArg]` call order (pyre helpers have varied param
-    /// sequences — `ref,int`, `int,ref,ref`, `ref,ref,int` etc.). SSARepr
-    /// shape still matches upstream 1:1: one descr operand per residual
-    /// call, final argument position.
-    CallDescrStub(CallDescrStub),
+    /// `residual_call_*` / `inline_call_*` arg list. The descr is the
+    /// interned `descr.py get_call_descr` object (`GcCache._cache_call`):
+    /// `EffectInfo` picks `call_may_force_*` / `call_release_gil_*` /
+    /// `call_loopinvariant_*` / `call_pure_*` / `call_assembler_*`, and
+    /// `arg_types` lets `bh_call_*` rebuild C-function parameter order
+    /// from the kind-separated `ListOfKind` pools.
+    CallDescrStub(majit_ir::DescrRef),
     /// `rpython/jit/metainterp/virtualizable.py` `VirtualizableInfo
     /// .array_field_descrs[i]` — the `FieldDescr` for the frame field
     /// holding a virtualizable array's pointer.  RPython
@@ -472,110 +482,82 @@ pub enum DescrOperand {
     VableStaticField(u16),
 }
 
-/// Pyre-local stand-in for `rpython/jit/codewriter/effectinfo.py
-/// AbstractDescr` on a residual call. Upstream's calldescr carries both
-/// the flavor (EffectInfo) and the ordered arg-types used by `bh_call_*`
-/// to rebuild the C-function parameter list from `args_i` / `args_r` /
-/// `args_f` pools (`rpython/jit/backend/llsupport/llmodel.py bh_call_i
-/// bh_call_*` + `calldescr.call_stub_*`). pyre needs both pieces at
-/// dispatch time.
-///
-/// `effect_info` carries the
-/// upstream-shape `EffectInfo` derived from the producer's
-/// [`CallFlavor`] at emit time via [`effect_info_for_call_flavor`].
-/// `dispatch_residual_call` derives its branch from
-/// [`dispatch_kind_for_effect_info`] applied to `effect_info`.
-/// The redundant `flavor` field was dropped: codewriter sites still take a
-/// `CallFlavor` parameter as construction-site shorthand, but the stub
-/// stores only the canonical `EffectInfo` form. `arg_kinds` stays for
-/// the per-arg `JitCallArg` reassembly until upstream `descr.arg_types()`
-/// (`majit-ir/src/descr.rs::SimpleCallDescr.arg_types`) becomes the
-/// canonical source — that flip waits until pyre's residual_call SSARepr
-/// trailing slot stores `Arc<SimpleCallDescr>` in place of this stub.
-#[derive(Debug, Clone)]
-pub struct CallDescrStub {
-    /// Upstream-shape `EffectInfo` — the canonical dispatch source read
-    /// by `dispatch_residual_call` via [`dispatch_kind_for_effect_info`]
-    /// (`assembler.rs`).
-    pub effect_info: majit_ir::EffectInfo,
-    /// Per-arg kind sequence in C-function parameter order. Exact length
-    /// equals the sum of the int/ref/float `ListOfKind` sublists for the
-    /// same residual_call Insn.
-    pub arg_kinds: Vec<Kind>,
-    /// `descr.py:665` carries `result_type` on both the cache key and
-    /// the constructed `CallDescr`. Pyre mirrors that redundancy so
-    /// `dispatch_residual_call` (`assembler.rs`) can cross-check
-    /// the descr-side answer against the opname-tail-derived `ResKind`
-    /// it would have computed independently — RPython's invariant is
-    /// that the two MUST agree per `descr.create_call_stub` /
-    /// `descr.result_type` round-trip in `descr.py`.
-    pub result_kind: Option<Kind>,
-    /// True when a void-recorded residual call targets an `extern "C"`
-    /// helper that returns an ignored machine word.  The opname tail and
-    /// `result_kind` remain void; this bit preserves the callee's low-level
-    /// ABI through `BhCallDescr` so signature-exact backends can select the
-    /// word-returning call type and discard its result.
-    pub void_word_abi: bool,
+/// `descr.py get_call_descr` layout for a residual-call `Kind` signature.
+/// Signed iff `Int`; size 0 for `Void` and 8 otherwise — the same
+/// spelling as `call.rs` `result_layout_key`.
+fn residual_call_result_layout(result_type: majit_ir::Type) -> (bool, usize) {
+    let result_signed = result_type == majit_ir::Type::Int;
+    let result_size = match result_type {
+        majit_ir::Type::Void => 0,
+        _ => 8,
+    };
+    (result_signed, result_size)
 }
 
-/// Make [`CallDescrStub`] addressable through `majit_ir::DescrRef` so the
-/// graph layer can carry it as a `flow::SpaceOperationArg::Descr` arg
-/// when graph-side `residual_call_*` recorders land.  Other
-/// `Descr` trait methods take their default values — the stub is not
-/// indexed in the `JitCode.descrs` table, has no fail/size/array
-/// downcast, and only needs to be downcast-recognisable from
-/// `flatten_descr_by_ptr` via `as_any`.
-impl Descr for CallDescrStub {
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
-    }
-
-    fn repr(&self) -> String {
-        format!(
-            "CallDescrStub(ei={:?}, kinds={:?}, result={:?}, void_word_abi={})",
-            self.effect_info.extraeffect, self.arg_kinds, self.result_kind, self.void_word_abi,
-        )
-    }
+/// Argument kinds of a residual-call `CallDescr`, in C-function order.
+/// Each `Type` on the descr is Int/Ref/Float (`flatten.py KINDS`); Void
+/// is a result, not an argument kind.
+pub fn call_descr_arg_kinds(cd: &dyn majit_ir::descr::CallDescr) -> Vec<Kind> {
+    cd.arg_types()
+        .iter()
+        .map(|tp| {
+            Kind::from_ir_type(*tp).unwrap_or_else(|| {
+                panic!("CallDescr arg_types contains Void; residual args are KINDS only")
+            })
+        })
+        .collect()
 }
 
-/// Intern a [`CallDescrStub`] by `(effect_info, arg_kinds, result_kind)`
-/// and return the shared `Arc` upcast to `majit_ir::DescrRef` so it can
-/// sit inside `flow::SpaceOperationArg::Descr(DescrByPtr(_))`.  The
-/// first call for a given key allocates; subsequent calls return the
-/// cached `Arc`.
+/// Result kind of a residual-call `CallDescr`. `Type::Void` is `None`,
+/// matching `ResKind::to_kind`.
+pub fn call_descr_result_kind(cd: &dyn majit_ir::descr::CallDescr) -> Option<Kind> {
+    Kind::from_ir_type(cd.result_type())
+}
+
+/// `call.rs` `to_bh_calldescr`: a void result returned in a machine word
+/// is `result_type == 'v' && result_size == 8`.
+pub fn call_descr_void_word_abi(cd: &dyn majit_ir::descr::CallDescr) -> bool {
+    cd.result_type() == majit_ir::Type::Void && cd.result_size() == 8
+}
+
+/// Intern a residual-call descr in `GcCache._cache_call` (`descr.py
+/// get_call_descr`) and wrap it as the trailing SSARepr descr operand.
+fn residual_call_descr_operand(
+    effect_info: majit_ir::EffectInfo,
+    arg_kinds: Vec<Kind>,
+    result_kind: Option<Kind>,
+) -> Operand {
+    Operand::descr(DescrOperand::CallDescrStub(intern_call_descr_stub(
+        effect_info,
+        arg_kinds,
+        result_kind,
+    )))
+}
+
+/// Intern a residual-call descr through `descr.py get_call_descr`
+/// (`GcCache._cache_call`). The key is `(arg_classes, result_type,
+/// result_signed, RESULT_ERASED, extrainfo)` — the same spelling
+/// `call.rs` `result_layout_key` / `CallControl.getcalldescr` →
+/// `cpu.calldescrof` uses, so one signature is one Arc.
 ///
 /// `result_kind` is `Some(Kind)` for typed-result residual_call shapes
 /// and `None` for the void-result `residual_call_*_v` form.
-///
-/// The cache lives on the active [`super::codewriter::CodeWriter`]
-/// instance (per-instance like RPython's
-/// `gc_ll_descr.gc_cache._cache_call`, `backend/llsupport/descr.py GcCache`),
-/// reached via the thread-local `CodeWriter::instance()` singleton.
-/// Each entry shares its `Arc` across the inline SSARepr emitter
-/// (the `build_*_residual_call_*_insn` family below) and the graph-side
-/// `record_residual_call_graph_op` so a single allocation backs both
-/// layers per call signature.  RPython parity table:
-///
-/// | RPython slot       | pyre slot                                |
-/// |--------------------|------------------------------------------|
-/// | `arg_classes`      | `Vec<Kind>`                              |
-/// | `result_type`      | `Option<Kind>` (None = void)             |
-/// | `result_signed`    | implicit `true` for `Kind::Int`          |
-/// | `RESULT_ERASED`    | implicit `true` for `Kind::Ref` (gcref)  |
-/// | `extrainfo`        | `EffectInfo`                             |
-///
-/// `EffectInfo`'s manual `Hash` (`majit-ir/src/effectinfo.rs`) skips the
-/// same fields its `PartialEq` skips (`single_write_descr_array`,
-/// `extradescrs`) so the cache key stays stable for stub-flavor inputs.
 pub fn intern_call_descr_stub(
     effect_info: majit_ir::EffectInfo,
     arg_kinds: Vec<Kind>,
     result_kind: Option<Kind>,
 ) -> majit_ir::DescrRef {
-    super::codewriter::CodeWriter::instance().intern_call_descr_stub(
+    let arg_types: Vec<majit_ir::Type> = arg_kinds.iter().copied().map(Kind::to_ir_type).collect();
+    let result_type = result_kind
+        .map(Kind::to_ir_type)
+        .unwrap_or(majit_ir::Type::Void);
+    let (result_signed, result_size) = residual_call_result_layout(result_type);
+    majit_ir::descr::gc_cache().lock().get_call_descr(
+        arg_types,
+        result_type,
+        result_signed,
+        result_size,
         effect_info,
-        arg_kinds,
-        result_kind,
     )
 }
 
@@ -2768,7 +2750,7 @@ fn regalloc_color(
 /// upstream's only `may_call_jitcodes=True` caller, so the residual gate
 /// is exactly `calldescr_canraise` = `effect_info.check_can_raise(false)`
 /// (`call.py calldescr_canraise` -> `effectinfo.py
-/// check_can_raise`), read off the trailing `CallDescrStub` operand.
+/// check_can_raise`), read off the trailing CallDescr operand.
 pub(super) fn insn_needs_trailing_live(insn: &Insn) -> bool {
     let Insn::Op { opname, args, .. } = insn else {
         return false;
@@ -2789,7 +2771,7 @@ pub(super) fn insn_needs_trailing_live(insn: &Insn) -> bool {
 /// exception edge (and the structural `[op, -live-]` tail).
 ///
 /// * `residual_call_*` — `call.py calldescr_canraise`, read off
-///   the recorded `CallDescrStub` descr operand (the graph-side twin of
+///   the recorded CallDescr operand (the graph-side twin of
 ///   [`insn_needs_trailing_live`]'s emitted-stream rule).
 /// * `inline_call_*` — always (`jtransform.py handle_regular_call`).
 /// * pre-rtype HLOps — the `calldescr_canraise` of the residual call the
@@ -2806,9 +2788,8 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
         return op.args.iter().any(|arg| match arg {
             super::flow::SpaceOperationArg::Descr(descr) => descr
                 .0
-                .as_any()
-                .and_then(|any| any.downcast_ref::<CallDescrStub>())
-                .is_some_and(|stub| stub.effect_info.check_can_raise(false)),
+                .as_call_descr()
+                .is_some_and(|cd| cd.get_extra_info().check_can_raise(false)),
             _ => false,
         });
     }
@@ -2891,7 +2872,7 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
 
 /// `call.py calldescr_canraise` — `calldescr.get_extra_info()
 /// .check_can_raise()` (default `ignore_memoryerror=False`).  Reads the
-/// `EffectInfo` off the residual call's trailing `CallDescrStub` operand;
+/// `EffectInfo` off the residual call's trailing CallDescr operand;
 /// every `build_residual_call_*` appends exactly one.  A residual_call
 /// with no such operand is a malformed shape this measurement-only path
 /// treats as non-raising (no trailing `-live-`).
@@ -2899,7 +2880,12 @@ fn residual_call_can_raise(args: &[Operand]) -> bool {
     args.iter()
         .find_map(|arg| match arg {
             Operand::Descr(descr) => match descr.as_ref() {
-                DescrOperand::CallDescrStub(stub) => Some(stub.effect_info.check_can_raise(false)),
+                DescrOperand::CallDescrStub(cd) => Some(
+                    cd.as_call_descr()
+                        .expect("residual CallDescrStub holds a CallDescr")
+                        .get_extra_info()
+                        .check_can_raise(false),
+                ),
                 _ => None,
             },
             _ => None,
@@ -3395,12 +3381,11 @@ where
 ///    get/setarrayitem ops (`jtransform.py rewrite_op_getfield` /
 ///    `rewrite_op_setfield`, `do_fixed_list_getitem` /
 ///    `do_fixed_list_setitem`).
-/// 2. `as_any` downcast to pyre's local [`CallDescrStub`], for graph-
-///    side `residual_call_*` recorders that thread the
-///    interned stub via [`intern_call_descr_stub`].  The downcast
-///    clones the stub value into the SSA-side `DescrOperand` so the
-///    consumer (`assembler::dispatch_residual_call`) sees the same
-///    shape it would from a direct inline emit.
+/// 2. `as_call_descr` for graph-side `residual_call_*` recorders that
+///    thread the interned `get_call_descr` Arc via
+///    [`intern_call_descr_stub`]. The same Arc sits in the SSA-side
+///    `DescrOperand` so `assembler::dispatch_residual_call` reads the
+///    CallDescr trait.
 ///
 /// Other concrete descr flavors (`Bh`, `SwitchDict`) are constructed
 /// directly at the SSARepr-emit site rather than going through
@@ -3429,16 +3414,11 @@ fn flatten_descr_by_ptr(descr: &super::flow::DescrByPtr) -> Operand {
             return Operand::descr_vable_static_field(idx);
         }
     }
-    // CallDescrStub recognition: any Arc<dyn Descr> whose `as_any`
-    // downcasts to pyre's `CallDescrStub`.  The graph-side
-    // `residual_call_*` recorder threads the interned stub from
-    // `intern_call_descr_stub`; the lowered SSA `Operand` must
-    // structurally match what the `build_*_residual_call_*_insn` family emits inline
-    // (clone the stub value into a fresh `Rc<DescrOperand>`).
-    if let Some(any) = descr_ref.as_any() {
-        if let Some(stub) = any.downcast_ref::<CallDescrStub>() {
-            return Operand::descr(DescrOperand::CallDescrStub(stub.clone()));
-        }
+    // Residual-call CallDescr: the graph-side `residual_call_*`
+    // recorder threads the interned `get_call_descr` Arc from
+    // `intern_call_descr_stub`; keep that Arc on the SSA Operand.
+    if descr_ref.as_call_descr().is_some() {
+        return Operand::descr(DescrOperand::CallDescrStub(descr_ref.clone()));
     }
     // RPython `flatten.py emit_descr`: an ordinary FieldDescr carried by a
     // graph operation is interned as-is.  Preserve the complete descriptor
@@ -3517,7 +3497,7 @@ fn flatten_descr_by_ptr(descr: &super::flow::DescrByPtr) -> Operand {
     panic!(
         "flatten_descr_by_ptr: unmapped DescrByPtr {} — only PyFrame vinfo \
          array_field / array / static_field descrs, FieldDescr, ArrayDescr, \
-         CallDescrStub, and JitCode descrs are recognised today",
+         CallDescr, and JitCode descrs are recognised today",
         descr_ref.repr()
     )
 }
@@ -4168,12 +4148,11 @@ fn build_residual_call_ir_r_insn_from_operands(
     // `has_oopspec()` stays false for ordinary calls). `RuntimeHelperKind::None`
     // for callers that are not a recognized specialization.
     effect_info.runtime_helper = runtime_helper;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -4202,12 +4181,7 @@ fn build_residual_call_ir_r_insn_from_ref_list(
     arg_kinds.push(Kind::Int);
     let mut effect_info = effect_info_for_call_flavor(flavor);
     effect_info.runtime_helper = runtime_helper;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds,
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand = residual_call_descr_operand(effect_info, arg_kinds, Some(Kind::Ref));
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -4457,12 +4431,11 @@ fn build_load_global_fn_insn_from_operands(
     // recognition reader is dev-gated and default-off (see
     // RuntimeHelperKind::LoadGlobal).
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadGlobal;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -4492,12 +4465,11 @@ pub fn build_load_attr_fn_residual_call_ir_r_insn(
     dst_reg: u16,
 ) -> Insn {
     let effect_info = effect_info_for_call_flavor(CallFlavor::MayForce);
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -4534,12 +4506,11 @@ pub fn build_load_method_self_fn_residual_call_ir_r_insn(
 ) -> Insn {
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::PlainCannotRaise);
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadMethodSelf;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -5420,12 +5391,7 @@ fn build_residual_call_r_r_insn_with_effect_info(
     dst_reg: Register,
 ) -> Insn {
     let arg_kinds = vec![Kind::Ref; ref_operands.len()];
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds,
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand = residual_call_descr_operand(effect_info, arg_kinds, Some(Kind::Ref));
     Insn::op_with_result(
         "residual_call_r_r",
         vec![
@@ -5551,12 +5517,7 @@ fn build_residual_call_ir_r_insn_from_int_only_operands(
     // full-body walker emits the virtualizable `new_with_vtable` +
     // `setfield_gc` form instead of an opaque CanRaise residual.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::BoxInt;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand = residual_call_descr_operand(effect_info, vec![Kind::Int], Some(Kind::Ref));
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -5581,12 +5542,8 @@ pub fn build_one_int_one_ref_fn_residual_call_ir_r_insn(
     dst_reg: u16,
 ) -> Insn {
     let effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Int, Kind::Ref],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand =
+        residual_call_descr_operand(effect_info, vec![Kind::Int, Kind::Ref], Some(Kind::Ref));
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -5631,12 +5588,7 @@ pub fn build_build_slice_fn_residual_call_ir_r_insn(
         args_i.push(Operand::ConstInt(0));
     }
     let effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds,
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand = residual_call_descr_operand(effect_info, arg_kinds, Some(Kind::Ref));
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -5755,12 +5707,7 @@ fn build_residual_call_r_i_insn_from_operands(
     // `int_is_true`, eliding the may-force call's GUARD_NOT_FORCED /
     // GUARD_NO_EXCEPTION (mirrors the StoreSubscr / BinaryOp tags).
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::Truth;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Ref],
-        result_kind: Some(Kind::Int),
-        void_word_abi: false,
-    }));
+    let descr_operand = residual_call_descr_operand(effect_info, vec![Kind::Ref], Some(Kind::Int));
     Insn::op_with_result(
         "residual_call_r_i",
         vec![
@@ -6184,12 +6131,11 @@ where
     // falls back to this same residual, so tagging is behaviour-preserving when
     // the fold is disabled or the receiver shape is unsupported.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadAttr;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6238,12 +6184,8 @@ where
     // behaviour-preserving when the fold is disabled or the receiver shape is
     // unsupported.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadSpecial;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand =
+        residual_call_descr_operand(effect_info, vec![Kind::Ref, Kind::Int], Some(Kind::Ref));
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6298,12 +6240,11 @@ where
     // recognition vehicle (the walker crate cannot match the helper by
     // fnaddr); a decline falls back to this same residual.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadFastCheck;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6342,12 +6283,8 @@ where
     };
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::PlainCannotRaise);
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::UnboundLocalError;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand =
+        residual_call_descr_operand(effect_info, vec![Kind::Ref, Kind::Int], Some(Kind::Ref));
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6396,12 +6333,11 @@ where
     // a plain unboxed same-type integer store with the non-forcing raw write.
     // A declined fold continues with this unchanged MayForce residual.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::StoreAttr;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: None,
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
+        None,
+    );
     Some(Insn::op(
         "residual_call_ir_v",
         vec![
@@ -6499,12 +6435,11 @@ where
         _ => return None,
     };
     let effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Int, Kind::Ref, Kind::Ref, Kind::Ref],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Int, Kind::Ref, Kind::Ref, Kind::Ref],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6597,12 +6532,11 @@ where
     // Recognition tag for the walker's `Cell.get` fold; carries no replay-safety
     // standing of its own.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadDeref;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6702,12 +6636,11 @@ where
         _ => return None,
     };
     let effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6791,12 +6724,11 @@ where
     };
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::SetFunctionAttribute;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -7457,12 +7389,8 @@ where
     }
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::MayForce);
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::ConvertValue;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand =
+        residual_call_descr_operand(effect_info, vec![Kind::Ref, Kind::Int], Some(Kind::Ref));
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -7580,12 +7508,7 @@ where
         _ => return None,
     };
     let effect_info = effect_info_for_call_flavor(CallFlavor::MayForce);
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand = residual_call_descr_operand(effect_info, vec![Kind::Int], Some(Kind::Ref));
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -7635,12 +7558,11 @@ where
     // to the getattr half.  A decline falls through to `bh_import_from_fn`,
     // which still runs the fallback and the ImportError raise.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadAttr;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -7688,12 +7610,11 @@ where
         _ => return None,
     };
     let effect_info = effect_info_for_call_flavor(CallFlavor::MayForce);
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -7750,9 +7671,9 @@ where
     // `__getattribute__` binds a descriptor whose `__get__` may run Python, and
     // an unfolded residual still reaches the nested-residual backstop.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadSuperAttr;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![
+        vec![
             Kind::Ref,
             Kind::Ref,
             Kind::Ref,
@@ -7761,9 +7682,8 @@ where
             Kind::Int,
             Kind::Int,
         ],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -7819,12 +7739,8 @@ where
     // same shape (reads heap, never raises).
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::PlainCannotRaise);
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::SuperAttrUnwrap;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand =
+        residual_call_descr_operand(effect_info, vec![Kind::Ref, Kind::Int], Some(Kind::Ref));
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -8015,12 +7931,8 @@ where
     // construction.  A declined fold continues with this unchanged MayForce
     // residual — the tag mirror of `lower_setattr_hlop_to_insn`.
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::DeleteAttr;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: None,
-        void_word_abi: false,
-    }));
+    let descr_operand =
+        residual_call_descr_operand(effect_info, vec![Kind::Ref, Kind::Ref, Kind::Int], None);
     Some(Insn::op(
         "residual_call_ir_v",
         vec![
@@ -8071,12 +7983,11 @@ where
     };
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::PlainCannotRaise);
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadMethodSelf;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
+    let descr_operand = residual_call_descr_operand(
         effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+        vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -8234,12 +8145,7 @@ fn build_residual_call_r_v_insn_from_operands(
     let arg_kinds = vec![Kind::Ref; ref_operands.len()];
     let mut effect_info = effect_info_for_call_flavor(flavor);
     effect_info.runtime_helper = runtime_helper;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds,
-        result_kind: None,
-        void_word_abi: false,
-    }));
+    let descr_operand = residual_call_descr_operand(effect_info, arg_kinds, None);
     Insn::op(
         "residual_call_r_v",
         vec![
@@ -8340,12 +8246,8 @@ fn build_residual_call_ir_r_single_ref_plain_insn_from_operands(
 ) -> Insn {
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
     effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadConst;
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-        effect_info,
-        arg_kinds: vec![Kind::Ref, Kind::Int],
-        result_kind: Some(Kind::Ref),
-        void_word_abi: false,
-    }));
+    let descr_operand =
+        residual_call_descr_operand(effect_info, vec![Kind::Ref, Kind::Int], Some(Kind::Ref));
     Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -8362,6 +8264,7 @@ fn build_residual_call_ir_r_single_ref_plain_insn_from_operands(
 mod tests {
     use super::*;
     use crate::jit::flow::{FlowListOfKind, VariableId};
+    use majit_ir::Descr;
 
     #[test]
     fn block_label_name_yields_distinct_per_block() {
@@ -8503,6 +8406,27 @@ mod tests {
             "intern_call_descr_stub must dedupe by (effect_info, arg_kinds, result_kind)"
         );
 
+        let cached = majit_ir::descr::gc_cache().lock().get_call_descr(
+            vec![majit_ir::Type::Int, majit_ir::Type::Ref],
+            majit_ir::Type::Ref,
+            false,
+            8,
+            ei.clone(),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &cached),
+            "intern_call_descr_stub and get_call_descr share _cache_call"
+        );
+        let callcontrol = majit_metainterp::make_call_descr_with_effect(
+            &[majit_ir::Type::Int, majit_ir::Type::Ref],
+            majit_ir::Type::Ref,
+            ei.clone(),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &callcontrol),
+            "stub path and CallControl getcalldescr (call.rs → cpu.calldescrof → get_call_descr) share one _cache_call entry"
+        );
+
         // Different arg_kinds → distinct Arc.
         let c = intern_call_descr_stub(ei.clone(), vec![Kind::Ref, Kind::Int], Some(Kind::Ref));
         assert!(
@@ -8539,9 +8463,10 @@ mod tests {
         let by_ptr = super::super::flow::DescrByPtr(arc);
         match flatten_descr_by_ptr(&by_ptr) {
             Operand::Descr(rc) => match &*rc {
-                DescrOperand::CallDescrStub(stub) => {
-                    assert_eq!(stub.effect_info, ei);
-                    assert_eq!(stub.arg_kinds, kinds);
+                DescrOperand::CallDescrStub(descr) => {
+                    let cd = descr.as_call_descr().expect("CallDescr");
+                    assert_eq!(cd.get_extra_info(), &ei);
+                    assert_eq!(call_descr_arg_kinds(cd), kinds);
                 }
                 other => panic!("expected DescrOperand::CallDescrStub, got {other:?}"),
             },
@@ -10427,7 +10352,10 @@ mod tests {
                 match &args[3] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
-                            assert_eq!(stub.arg_kinds, vec![Kind::Ref, Kind::Ref, Kind::Int]);
+                            assert_eq!(
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                                vec![Kind::Ref, Kind::Ref, Kind::Int]
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -10812,7 +10740,10 @@ mod tests {
                 match &args[2] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
-                            assert_eq!(stub.arg_kinds, vec![Kind::Ref]);
+                            assert_eq!(
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                                vec![Kind::Ref]
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -10914,7 +10845,10 @@ mod tests {
                 match &args[2] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
-                            assert_eq!(stub.arg_kinds, vec![Kind::Ref, Kind::Ref, Kind::Ref]);
+                            assert_eq!(
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                                vec![Kind::Ref, Kind::Ref, Kind::Ref]
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -10975,7 +10909,7 @@ mod tests {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.arg_kinds,
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
                                 vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Ref]
                             );
                         }
@@ -11061,7 +10995,10 @@ mod tests {
             })
             .expect("lowered SETITEM must carry a CallDescrStub descr");
         assert_eq!(
-            stub.effect_info.runtime_helper,
+            stub.as_call_descr()
+                .unwrap()
+                .get_extra_info()
+                .runtime_helper,
             majit_ir::RuntimeHelperKind::StoreSubscr
         );
     }
@@ -11293,10 +11230,16 @@ mod tests {
                 match &args[3] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
-                            assert_eq!(stub.arg_kinds, vec![Kind::Ref, Kind::Int]);
+                            assert_eq!(
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                                vec![Kind::Ref, Kind::Int]
+                            );
                             let mut expected_ei = effect_info_for_call_flavor(CallFlavor::Plain);
                             expected_ei.runtime_helper = majit_ir::RuntimeHelperKind::LoadConst;
-                            assert_eq!(stub.effect_info, expected_ei);
+                            assert_eq!(
+                                stub.as_call_descr().unwrap().get_extra_info().clone(),
+                                expected_ei
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -11359,10 +11302,16 @@ mod tests {
                 match &args[3] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
-                            assert_eq!(stub.arg_kinds, vec![Kind::Ref, Kind::Int]);
+                            assert_eq!(
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                                vec![Kind::Ref, Kind::Int]
+                            );
                             let mut expected_ei = effect_info_for_call_flavor(CallFlavor::Plain);
                             expected_ei.runtime_helper = majit_ir::RuntimeHelperKind::LoadConst;
-                            assert_eq!(stub.effect_info, expected_ei);
+                            assert_eq!(
+                                stub.as_call_descr().unwrap().get_extra_info().clone(),
+                                expected_ei
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -11497,10 +11446,10 @@ mod tests {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.arg_kinds,
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
                                 vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int]
                             );
-                            assert_eq!(stub.effect_info, {
+                            assert_eq!(stub.as_call_descr().unwrap().get_extra_info().clone(), {
                                 let mut ei = effect_info_for_call_flavor(CallFlavor::Plain);
                                 ei.runtime_helper = majit_ir::RuntimeHelperKind::LoadGlobal;
                                 ei
@@ -11631,10 +11580,10 @@ mod tests {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.arg_kinds,
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
                                 vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Int]
                             );
-                            assert_eq!(stub.effect_info, {
+                            assert_eq!(stub.as_call_descr().unwrap().get_extra_info().clone(), {
                                 let mut ei = effect_info_for_call_flavor(CallFlavor::Plain);
                                 ei.runtime_helper = majit_ir::RuntimeHelperKind::LoadGlobal;
                                 ei
@@ -11712,7 +11661,9 @@ mod tests {
         let bin_descr = match &bin {
             Insn::Op { args, .. } => match &args[3] {
                 Operand::Descr(rc) => match &**rc {
-                    DescrOperand::CallDescrStub(stub) => stub.effect_info.clone(),
+                    DescrOperand::CallDescrStub(stub) => {
+                        stub.as_call_descr().unwrap().get_extra_info().clone()
+                    }
                     _ => panic!("BINARY_OP descr is not CallDescrStub"),
                 },
                 _ => panic!("BINARY_OP args[3] is not Descr"),
@@ -11722,7 +11673,9 @@ mod tests {
         let glob_descr = match &glob {
             Insn::Op { args, .. } => match &args[3] {
                 Operand::Descr(rc) => match &**rc {
-                    DescrOperand::CallDescrStub(stub) => stub.effect_info.clone(),
+                    DescrOperand::CallDescrStub(stub) => {
+                        stub.as_call_descr().unwrap().get_extra_info().clone()
+                    }
                     _ => panic!("LoadGlobal descr is not CallDescrStub"),
                 },
                 _ => panic!("LoadGlobal args[3] is not Descr"),
@@ -11826,12 +11779,15 @@ mod tests {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.arg_kinds,
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
                                 vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Ref]
                             );
                             let mut expected_ei = majit_ir::EffectInfo::MOST_GENERAL;
                             expected_ei.runtime_helper = majit_ir::RuntimeHelperKind::CallFn;
-                            assert_eq!(stub.effect_info, expected_ei);
+                            assert_eq!(
+                                stub.as_call_descr().unwrap().get_extra_info().clone(),
+                                expected_ei
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -11862,7 +11818,10 @@ mod tests {
             }
             if let Operand::Descr(rc) = &args[2] {
                 if let DescrOperand::CallDescrStub(stub) = &**rc {
-                    assert_eq!(stub.arg_kinds, vec![Kind::Ref, Kind::Ref]);
+                    assert_eq!(
+                        call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                        vec![Kind::Ref, Kind::Ref]
+                    );
                 } else {
                     panic!("expected CallDescrStub");
                 }
@@ -11886,7 +11845,10 @@ mod tests {
             }
             if let Operand::Descr(rc) = &args[2] {
                 if let DescrOperand::CallDescrStub(stub) = &**rc {
-                    assert_eq!(stub.arg_kinds, vec![Kind::Ref; 10]);
+                    assert_eq!(
+                        call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                        vec![Kind::Ref; 10]
+                    );
                 } else {
                     panic!("expected CallDescrStub");
                 }
@@ -12002,10 +11964,16 @@ mod tests {
                 match &args[3] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
-                            assert_eq!(stub.arg_kinds, vec![Kind::Int]);
+                            assert_eq!(
+                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                                vec![Kind::Int]
+                            );
                             let mut expected_ei = effect_info_for_call_flavor(CallFlavor::Plain);
                             expected_ei.runtime_helper = majit_ir::RuntimeHelperKind::BoxInt;
-                            assert_eq!(stub.effect_info, expected_ei);
+                            assert_eq!(
+                                stub.as_call_descr().unwrap().get_extra_info().clone(),
+                                expected_ei
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -12148,9 +12116,12 @@ mod tests {
                 }
                 if let Operand::Descr(rc) = &args[2] {
                     if let DescrOperand::CallDescrStub(stub) = &**rc {
-                        assert_eq!(stub.arg_kinds, vec![Kind::Ref, Kind::Ref, Kind::Ref]);
                         assert_eq!(
-                            stub.effect_info,
+                            call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                            vec![Kind::Ref, Kind::Ref, Kind::Ref]
+                        );
+                        assert_eq!(
+                            stub.as_call_descr().unwrap().get_extra_info().clone(),
                             effect_info_for_call_flavor(CallFlavor::MayForce),
                         );
                     } else {
@@ -12227,9 +12198,12 @@ mod tests {
                 }
                 if let Operand::Descr(rc) = &args[2] {
                     if let DescrOperand::CallDescrStub(stub) = &**rc {
-                        assert_eq!(stub.arg_kinds, Vec::<Kind>::new());
                         assert_eq!(
-                            stub.effect_info,
+                            call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                            Vec::<Kind>::new()
+                        );
+                        assert_eq!(
+                            stub.as_call_descr().unwrap().get_extra_info().clone(),
                             effect_info_for_call_flavor(CallFlavor::PlainCannotRaiseNoHeap),
                         );
                     } else {
@@ -12278,9 +12252,12 @@ mod tests {
                 }
                 if let Operand::Descr(rc) = &args[2] {
                     if let DescrOperand::CallDescrStub(stub) = &**rc {
-                        assert_eq!(stub.arg_kinds, vec![Kind::Ref]);
                         assert_eq!(
-                            stub.effect_info,
+                            call_descr_arg_kinds(stub.as_call_descr().unwrap()),
+                            vec![Kind::Ref]
+                        );
+                        assert_eq!(
+                            stub.as_call_descr().unwrap().get_extra_info().clone(),
                             effect_info_for_call_flavor(CallFlavor::PlainCannotRaiseNoHeap),
                         );
                     } else {
@@ -13205,11 +13182,18 @@ mod tests {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.effect_info.runtime_helper,
+                                stub.as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .runtime_helper,
                                 majit_ir::RuntimeHelperKind::NewEmptyDict
                             );
                             assert!(
-                                !stub.effect_info.check_forces_virtual_or_virtualizable(),
+                                !stub
+                                    .as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .check_forces_virtual_or_virtualizable(),
                                 "empty dict must not MayForce"
                             );
                         }
@@ -13927,11 +13911,16 @@ mod tests {
                                 effect_info_for_call_flavor(CallFlavor::PlainCannotRaise);
                             expected_ei.runtime_helper = majit_ir::RuntimeHelperKind::StoreDeref;
                             assert_eq!(
-                                stub.effect_info, expected_ei,
+                                stub.as_call_descr().unwrap().get_extra_info().clone(),
+                                expected_ei,
                                 "STORE_DEREF residual must carry PlainCannotRaise + StoreDeref tag"
                             );
                             assert!(
-                                !stub.effect_info.check_can_raise(false),
+                                !stub
+                                    .as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .check_can_raise(false),
                                 "cannot-raise residual must omit the trailing GUARD_NO_EXCEPTION"
                             );
                         }
@@ -15140,7 +15129,10 @@ mod tests {
                     Operand::Descr(descr) => match &**descr {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.effect_info.runtime_helper,
+                                stub.as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .runtime_helper,
                                 majit_ir::RuntimeHelperKind::LoadImportLocals
                             );
                             // A `CannotRaise` shape here would advertise
@@ -15150,14 +15142,21 @@ mod tests {
                             // raw-set fallback on the readonly side, and
                             // `compute_bitstrings` never runs on this path.
                             assert_eq!(
-                                stub.effect_info.extraeffect,
+                                stub.as_call_descr().unwrap().get_extra_info().extraeffect,
                                 majit_ir::ExtraEffect::RandomEffects
                             );
                             assert_eq!(
-                                dispatch_kind_for_effect_info(&stub.effect_info),
+                                dispatch_kind_for_effect_info(
+                                    stub.as_call_descr().unwrap().get_extra_info()
+                                ),
                                 CallFlavor::MayForce
                             );
-                            assert!(stub.effect_info.has_random_effects());
+                            assert!(
+                                stub.as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .has_random_effects()
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -15213,18 +15212,29 @@ mod tests {
                     Operand::Descr(descr) => match &**descr {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.effect_info.runtime_helper,
+                                stub.as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .runtime_helper,
                                 majit_ir::RuntimeHelperKind::LoadImport
                             );
                             assert_eq!(
-                                stub.effect_info.extraeffect,
+                                stub.as_call_descr().unwrap().get_extra_info().extraeffect,
                                 majit_ir::ExtraEffect::CanRaise
                             );
                             assert_eq!(
-                                dispatch_kind_for_effect_info(&stub.effect_info),
+                                dispatch_kind_for_effect_info(
+                                    stub.as_call_descr().unwrap().get_extra_info()
+                                ),
                                 CallFlavor::CanRaise
                             );
-                            assert!(!stub.effect_info.has_random_effects());
+                            assert!(
+                                !stub
+                                    .as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .has_random_effects()
+                            );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
                     },
@@ -15319,7 +15329,10 @@ mod tests {
                     Operand::Descr(descr) => match descr.as_ref() {
                         DescrOperand::CallDescrStub(stub) => {
                             assert_eq!(
-                                stub.effect_info.runtime_helper,
+                                stub.as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .runtime_helper,
                                 majit_ir::RuntimeHelperKind::LoadAttr,
                                 "import_from residual is getattr + fallback"
                             );
@@ -15456,11 +15469,14 @@ mod tests {
                             // an unprovable live-heap write and poisons the
                             // enclosing callee out of its inline.
                             assert_eq!(
-                                stub.effect_info.extraeffect,
+                                stub.as_call_descr().unwrap().get_extra_info().extraeffect,
                                 majit_ir::ExtraEffect::RandomEffects
                             );
                             assert_eq!(
-                                stub.effect_info.runtime_helper,
+                                stub.as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .runtime_helper,
                                 majit_ir::RuntimeHelperKind::LoadSuperAttr
                             );
                         }
@@ -15660,11 +15676,14 @@ mod tests {
                             // LOAD_SUPER_ATTR, and would wipe the trace's
                             // heap-field cache.
                             assert_eq!(
-                                stub.effect_info.extraeffect,
+                                stub.as_call_descr().unwrap().get_extra_info().extraeffect,
                                 majit_ir::ExtraEffect::CannotRaise
                             );
                             assert_eq!(
-                                stub.effect_info.runtime_helper,
+                                stub.as_call_descr()
+                                    .unwrap()
+                                    .get_extra_info()
+                                    .runtime_helper,
                                 majit_ir::RuntimeHelperKind::SuperAttrUnwrap
                             );
                         }
