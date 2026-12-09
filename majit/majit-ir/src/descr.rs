@@ -8010,6 +8010,10 @@ pub enum FieldlessShell {
     LayoutUnknown,
     /// A host group publishes the list afterwards through `register_keyed_size`.
     HostGroupPending,
+    /// `pyjitpl.py execute_new` / `blackhole.py bhimpl_new`: the Size descr
+    /// recorded on `New` / `NewWithVtable` ships only size + vtable + STRUCT
+    /// identity (`size_descr_ref_from_bh` fieldless tail).
+    ExecuteNew,
 }
 
 /// Simple concrete SizeDescr.
