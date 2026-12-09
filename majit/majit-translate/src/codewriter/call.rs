@@ -9023,10 +9023,10 @@ impl CallControl {
                     continue;
                 }
                 if fname == "typeptr" {
-                    // heaptracker.py:102-103: `if name == 'typeptr': continue`
+                    // heaptracker.py `get_fielddescr_index_in`: `if name == 'typeptr': continue`
                     continue;
                 }
-                // heaptracker.py:108-110: a by-value nested struct field is not
+                // heaptracker.py `get_fielddescr_index_in`: a by-value nested struct field is not
                 // itself a leaf descr — `get_fielddescr_index_in` recurses into
                 // it, so it contributes its inner leaves' bytes, never matching
                 // as this `field_name` (an inner-field access resolves on the

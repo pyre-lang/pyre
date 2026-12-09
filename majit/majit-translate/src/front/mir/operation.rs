@@ -7354,7 +7354,7 @@ impl<'a> Lowering<'a> {
                         // slice-index / field read keeps this ctor + FieldWrite path.
                         if is_core_ops_range_adt_ctor(&ctor.owner_path, &ctor.ctor_name, "Range")
                             && arg_vars.len() == 2
-                            && self.aggregate_head_is_int_range(&kind)
+                            && let Some((narrow, unsigned)) = self.aggregate_head_int_range(&kind)
                         {
                             // `0..n` is `Range<usize>` after the per-instantiation
                             // suffix. The for-loop divert matches the ctor result,
@@ -7363,7 +7363,10 @@ impl<'a> Lowering<'a> {
                             self.range_iter_new_sites.push(
                                 crate::front::range_iter::RangeNewSite {
                                     result_var: res.clone(),
-                                    kind: crate::front::range_iter::RangeSiteKind::Exclusive,
+                                    kind: crate::front::range_iter::RangeSiteKind::Exclusive {
+                                        narrow,
+                                        unsigned,
+                                    },
                                 },
                             );
                             self.slice_index_range_sites.push(
@@ -16220,17 +16223,16 @@ impl<'a> Lowering<'a> {
     /// when the bounds are literal consts); a non-int element, a non-object
     /// head (bare `type_id`, no generics), or a non-`Range` owner declines,
     /// leaving the ordinary ADT ctor path.
-    pub(in crate::front::mir) fn aggregate_head_is_int_range(
+    pub(in crate::front::mir) fn aggregate_head_int_range(
         &self,
         kind: &serde_json::Value,
-    ) -> bool {
+    ) -> Option<(bool, bool)> {
         kind.as_object()
             .and_then(|m| m.get("Adt"))
             .and_then(|v| v.as_array())
             .and_then(|a| a.first())
             .and_then(|v| v.as_object())
             .and_then(|head| self.int_range_head_narrow(head, "core::ops::range::Range"))
-            .is_some()
     }
 
     /// The `TypeDeclRef` (`{"id", "generics", "builtin"}`) of a field

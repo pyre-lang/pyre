@@ -74,8 +74,12 @@ enum IterKind {
         item_ty: ValueType,
         array_type_id: Option<String>,
     },
-    /// `__majit_range(start, stop)`: the index is the item.
-    Range { start: Variable, stop: Variable },
+    /// `__majit_range(start, stop[, step])`: the index is the item.
+    Range {
+        start: Variable,
+        stop: Variable,
+        step: i64,
+    },
     /// `__majit_enumerate(lst)`: the item is the `(index, lst[index])`
     /// tuple.
     Enumerate {
@@ -137,6 +141,7 @@ fn lower_site(graph: &mut FunctionGraph, d: usize, anchor_idx: usize) -> Result<
                 return None;
             }
             is_marker_call(&op.kind, RANGE, 2)
+                .or_else(|| is_marker_call(&op.kind, RANGE, 3))
                 .or_else(|| is_marker_call(&op.kind, ENUMERATE, 1))
                 .map(|args| (ri, args))
         });
@@ -150,7 +155,25 @@ fn lower_site(graph: &mut FunctionGraph, d: usize, anchor_idx: usize) -> Result<
             [start, stop] => IterKind::Range {
                 start: start.clone(),
                 stop: stop.clone(),
+                step: 1,
             },
+            [start, stop, step_var] => {
+                let Some(step) = graph.blocks[d].operations.iter().find_map(|op| {
+                    (op.result.as_ref() == Some(step_var))
+                        .then_some(&op.kind)
+                        .and_then(|k| match k {
+                            OpKind::ConstInt(n) if *n != 0 => Some(*n),
+                            _ => None,
+                        })
+                }) else {
+                    return Err("range step is not a nonzero constant".into());
+                };
+                IterKind::Range {
+                    start: start.clone(),
+                    stop: stop.clone(),
+                    step,
+                }
+            }
             [list] => {
                 let Some((item_ty, array_type_id)) = array_identity_of_base(graph, list) else {
                     return Err("enumerated container has no array identity".into());
@@ -161,7 +184,7 @@ fn lower_site(graph: &mut FunctionGraph, d: usize, anchor_idx: usize) -> Result<
                     array_type_id,
                 }
             }
-            _ => unreachable!("marker arities are 1 and 2"),
+            _ => unreachable!("marker arities are 1, 2, and 3"),
         }
     } else {
         let Some((item_ty, array_type_id)) = array_identity_of_base(graph, &x) else {
@@ -419,11 +442,15 @@ fn lower_site(graph: &mut FunctionGraph, d: usize, anchor_idx: usize) -> Result<
             }
             IterKind::Range { .. } => site.iter_arg.clone(),
         };
+        let cmp_op = match &kind {
+            IterKind::Range { step, .. } if *step < 0 => "gt",
+            _ => "lt",
+        };
         let cond = push(
             graph,
             a,
             OpKind::BinOp {
-                op: "lt".into(),
+                op: cmp_op.into(),
                 lhs: idx_a.clone(),
                 rhs: bound,
                 result_ty: ValueType::Bool,
@@ -559,15 +586,19 @@ fn lower_site(graph: &mut FunctionGraph, d: usize, anchor_idx: usize) -> Result<
                 }
             }
         }
-        let one = push(graph, bp, OpKind::ConstInt(1));
-        FunctionGraph::set_concretetype_of_inline(&one, ConcreteType::Signed);
+        let step_val = match &kind {
+            IterKind::Range { step, .. } => *step,
+            _ => 1,
+        };
+        let step_const = push(graph, bp, OpKind::ConstInt(step_val));
+        FunctionGraph::set_concretetype_of_inline(&step_const, ConcreteType::Signed);
         let next_idx = push(
             graph,
             bp,
             OpKind::BinOp {
                 op: "add".into(),
                 lhs: bp_idx,
-                rhs: one,
+                rhs: step_const,
                 result_ty: ValueType::Int,
             },
         );
@@ -734,6 +765,7 @@ mod tests {
                 is_slice_iter_call(&op.kind)
                     || is_marker_call(&op.kind, "__iter_next", 1).is_some()
                     || is_marker_call(&op.kind, RANGE, 2).is_some()
+                    || is_marker_call(&op.kind, RANGE, 3).is_some()
                     || is_marker_call(&op.kind, ENUMERATE, 1).is_some()
             })
             .count()
@@ -1092,5 +1124,72 @@ mod tests {
         let before = marker_count(&g);
         lower_iterators(&mut g);
         assert_eq!(marker_count(&g), before);
+    }
+
+    #[test]
+    fn a_negative_step_range_loop_uses_gt_and_negative_step() {
+        let mut g = FunctionGraph::new("f_rev");
+        let d = g.startblock;
+        let start = g.alloc_value_var();
+        let stop = g.alloc_value_var();
+        g.push_inputarg_var(d, start.clone());
+        g.push_inputarg_var(d, stop.clone());
+        let neg_one = g.alloc_value_var();
+        g.push_op_with_result_var(d, OpKind::ConstInt(-1), neg_one.clone());
+        let r = g.alloc_value_var();
+        g.push_op_with_result_var(
+            d,
+            call(&[RANGE], vec![start.clone(), stop.clone(), neg_one]),
+            r.clone(),
+        );
+        let it = g.alloc_value_var();
+        g.push_op_with_result_var(d, call(&["core", "slice", "iter"], vec![r]), it.clone());
+
+        let (head, head_args) = g.create_block_with_arg_vars(1);
+        g.set_goto(d, head, vec![it]);
+        let item = g.alloc_value_var();
+        g.push_op_with_result_var(
+            head,
+            call(&["__iter_next"], vec![head_args[0].clone()]),
+            item.clone(),
+        );
+        let (body, body_args) = g.create_block_with_arg_vars(2);
+        let (done, _) = g.create_block_with_arg_vars(0);
+        let some_link = Link::new_mixed(
+            vec![
+                LinkArg::Value(head_args[0].clone()),
+                LinkArg::Value(item.clone()),
+            ],
+            body,
+            None,
+        );
+        let stop_link = Link::new_mixed(vec![], done, Some(stopiteration()));
+        g.set_control_flow_metadata(
+            head,
+            Some(ExitSwitch::LastException),
+            vec![some_link, stop_link],
+        );
+        g.set_goto(body, head, vec![body_args[0].clone()]);
+        g.set_return(done, None);
+
+        assert_eq!(marker_count(&g), 3);
+        lower_iterators(&mut g);
+        assert_eq!(marker_count(&g), 0);
+
+        let head_block = g.block(head);
+        assert!(
+            head_block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "gt")),
+            "negative step range must compare with gt"
+        );
+        let bp = g.block(head_block.exits[1].target);
+        assert!(
+            bp.operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstInt(-1))),
+            "negative step range must advance by -1"
+        );
     }
 }

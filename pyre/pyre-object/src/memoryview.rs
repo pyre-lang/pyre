@@ -88,6 +88,10 @@ pub fn bufferview_alloc(view: BufferView) -> *const BufferView {
 /// from the shadow stack (post-relocation) and attaches the box with
 /// [`w_memoryview_set_view`].  Falls back to `malloc_typed` when no GC hook
 /// is installed (unit tests).
+/// Residualised (`@dont_look_inside`) because it allocates via raw
+/// `try_gc_alloc_nursery_raw` rather than `NewWithVtable`; looking inside
+/// would let `jtransform.rs rewrite_op_setfield` drop the `ob_type` store.
+#[majit_macros::dont_look_inside]
 pub fn w_memoryview_alloc_header(released: bool, owns_export: bool) -> PyObjectRef {
     let payload = W_MemoryView {
         ob: PyObject {

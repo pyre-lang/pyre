@@ -94,11 +94,23 @@ pub(crate) fn is_range_inclusive_new_segments(segments: &[String]) -> bool {
             .is_some_and(|leaf| leaf == "new" || leaf.starts_with("new__spec_"))
 }
 
+/// `true` iff `segments` names `ops::range::Range::rev`, including a
+/// specialized leaf (`rev__spec_…`).
+pub(crate) fn is_range_rev_segments(segments: &[String]) -> bool {
+    segments.len() >= 2
+        && segments[segments.len() - 2] == "Range"
+        && segments
+            .last()
+            .is_some_and(|leaf| leaf == "rev" || leaf.starts_with("rev__spec_"))
+}
+
 /// How a captured int-range site was constructed in MIR.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RangeSiteKind {
     /// `a..b` aggregate: `SyntheticTransparentCtor` + `start`/`end` FieldWrites.
-    Exclusive,
+    /// `narrow` / `unsigned` record element width/signedness for the `.rev()`
+    /// underflow gate (`start - 1` / `end - 1` on Signed).
+    Exclusive { narrow: bool, unsigned: bool },
     /// `RangeInclusive::new(a, b)` call. `narrow` is true when the element
     /// integer type is narrower than 64 bits, so `b + 1` cannot overflow the
     /// Signed lowering. `unsigned` is the element signedness recorded by
@@ -227,37 +239,263 @@ fn rewire_one_range_iter_site(
 
     // 2. Backward-trace the iterator operand to a captured int-range
     //    site (the reflexive `into_iter` aliases the range value into
-    //    the loop iterator, so the trace reaches the ctor / `new` result var).
-    let site = range_sites
+    //    the loop iterator, so the trace reaches the ctor / `new` result var),
+    //    or through a single `Range::rev(r)` adapter for `(a..b).rev()`.
+    if let Some(site) = range_sites
         .iter()
         .find(|s| range_iter_origin_matches(flow, &iter_arg, &s.result_var))
-        .ok_or_else(|| {
-            format!(
-                "{name}: next() iterator does not originate from a captured int-Range aggregate"
-            )
-        })?;
-    let res = site.result_var.clone();
-    let kind = site.kind;
+    {
+        let res = site.result_var.clone();
+        let kind = site.kind;
 
-    // 3. Consumer gate: the range value must feed ONLY its own construction
-    //    (`FieldWrite`) and this for-loop's `next`.  A `v[a..b]` slice-index,
-    //    a `.start` read, or a stored range reads it as a different op
-    //    operand — diverting it to a `SomeList`/iterator would break that
-    //    consumer, so decline.
-    if !range_feeds_only_forloop(graph, flow, &res, next_opt) {
+        // 3. Consumer gate: the range value must feed ONLY its own construction
+        //    (`FieldWrite`) and this for-loop's `next`.  A `v[a..b]` slice-index,
+        //    a `.start` read, or a stored range reads it as a different op
+        //    operand — diverting it to a `SomeList`/iterator would break that
+        //    consumer, so decline.
+        if !range_feeds_only_forloop(graph, flow, &res, next_opt) {
+            return Err(format!(
+                "{name}: range value has a non-iteration consumer — declining"
+            ));
+        }
+
+        let iter_phi = (*iter_arg).clone();
+        match kind {
+            RangeSiteKind::Exclusive { .. } => rewire_exclusive_range_iter(graph, &name, &res)?,
+            RangeSiteKind::Inclusive { narrow, unsigned } => {
+                rewire_inclusive_range_iter(graph, &name, &res, narrow, unsigned)?
+            }
+        }
+        fix_iterator_phi_links(graph, flow, &res, &iter_phi);
+        return Ok(());
+    }
+
+    // 2b. Reversed exclusive range `(a..b).rev()` → `range(b - 1, a - 1, -1)`
+    //     + `iter` (`rrange.py` `ll_rangenext_down`).
+    if let Some((site, rev_var)) =
+        find_reversed_exclusive_range_site(graph, flow, &iter_arg, range_sites)
+    {
+        let res = site.result_var.clone();
+        let RangeSiteKind::Exclusive { narrow, unsigned } = site.kind else {
+            return Err(format!("{name}: Range::rev on non-exclusive range"));
+        };
+        if !range_feeds_only_forloop(graph, flow, &res, &rev_var) {
+            return Err(format!(
+                "{name}: reversed range value has a consumer other than Range::rev — declining"
+            ));
+        }
+        if !range_feeds_only_forloop(graph, flow, &rev_var, next_opt) {
+            return Err(format!(
+                "{name}: Range::rev result has a non-iteration consumer — declining"
+            ));
+        }
+        let iter_phi = (*iter_arg).clone();
+        rewire_reversed_exclusive_range_iter(graph, &name, &res, &rev_var, narrow, unsigned)?;
+        fix_iterator_phi_links(graph, flow, &rev_var, &iter_phi);
+        return Ok(());
+    }
+
+    Err(format!(
+        "{name}: next() iterator does not originate from a captured int-Range aggregate"
+    ))
+}
+
+/// Locate a `Range::rev(r)` call whose result flows into `iter_arg` and whose
+/// operand `r` flows from a captured exclusive int-range site.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn find_reversed_exclusive_range_site<'a>(
+    graph: &FunctionGraph,
+    flow: &ValueFlow,
+    iter_arg: &Variable,
+    range_sites: &'a [RangeNewSite],
+) -> Option<(&'a RangeNewSite, Variable)> {
+    let mut visited: HashSet<Variable> = HashSet::new();
+    let mut stack: Vec<Variable> = vec![iter_arg.clone()];
+    while let Some(v) = stack.pop() {
+        if !visited.insert(v.clone()) {
+            continue;
+        }
+        for op in graph.blocks.iter().flat_map(|b| &b.operations) {
+            if op.result.as_ref() != Some(&v) {
+                continue;
+            }
+            if let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+                && is_range_rev_segments(segments)
+                && args.len() == 1
+                && let Some(src) = args[0].as_variable()
+                && let Some(site) = range_sites.iter().find(|s| {
+                    matches!(s.kind, RangeSiteKind::Exclusive { .. })
+                        && range_iter_origin_matches(flow, src, &s.result_var)
+                })
+            {
+                return Some((site, v));
+            }
+        }
+        if let Some(srcs) = flow.back.get(&v) {
+            stack.extend(srcs.iter().cloned());
+        }
+    }
+    None
+}
+
+/// `(a..b).rev()` → `range(b - 1, a - 1, -1)` + `iter` (`rrange.py`
+/// `rtype_builtin_range` / `ll_rangenext_down`).
+fn rewire_reversed_exclusive_range_iter(
+    graph: &mut FunctionGraph,
+    name: &str,
+    res: &Variable,
+    rev_var: &Variable,
+    narrow: bool,
+    unsigned: bool,
+) -> Result<(), String> {
+    let (start, end) = live_range_bounds(graph, res).ok_or_else(|| {
+        format!("{name}: reversed range construction has no unique live start/end FieldWrite pair")
+    })?;
+    if !graph_defines(graph, &start) || !graph_defines(graph, &end) {
         return Err(format!(
-            "{name}: range value has a non-iteration consumer — declining"
+            "{name}: reversed range bounds are not defined in the graph"
+        ));
+    }
+    // Underflow gate for `end - 1` / `start - 1` on Signed: narrow (< 64-bit)
+    // and unsigned (`0..=i64::MAX`) bounds are >= 0 or > i64::MIN, so `- 1`
+    // cannot underflow Signed. Wide signed requires both bounds strictly
+    // above `i64::MIN`.
+    if !narrow && !unsigned {
+        let bound_safe = |v: &Variable| {
+            graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .find_map(|op| {
+                    (op.result.as_ref() == Some(v))
+                        .then_some(&op.kind)
+                        .and_then(|k| match k {
+                            OpKind::ConstInt(n) => Some(*n > i64::MIN),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(false)
+        };
+        if !bound_safe(&start) || !bound_safe(&end) {
+            return Err(format!(
+                "{name}: 64-bit signed reversed range bound may underflow a-1/b-1"
+            ));
+        }
+    }
+    let (cb, _ctor_idx) = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(bi, b)| {
+            b.operations
+                .iter()
+                .position(|op| {
+                    op.result.as_ref() == Some(res)
+                        && matches!(
+                            &op.kind,
+                            OpKind::Call {
+                                target: CallTarget::SyntheticTransparentCtor { .. },
+                                ..
+                            }
+                        )
+                })
+                .map(|oi| (bi, oi))
+        })
+        .ok_or_else(|| format!("{name}: reversed range aggregate ctor op vanished"))?;
+    let (rev_bi, _rev_oi) = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(bi, b)| {
+            b.operations
+                .iter()
+                .position(|op| op.result.as_ref() == Some(rev_var))
+                .map(|oi| (bi, oi))
+        })
+        .ok_or_else(|| format!("{name}: Range::rev op vanished"))?;
+    if cb != rev_bi
+        && !(graph.variable_defined_in_block(crate::model::BlockId(rev_bi), &start)
+            && graph.variable_defined_in_block(crate::model::BlockId(rev_bi), &end))
+    {
+        return Err(format!(
+            "{name}: reversed range bounds are not in scope at Range::rev block"
         ));
     }
 
-    let iter_phi = (*iter_arg).clone();
-    match kind {
-        RangeSiteKind::Exclusive => rewire_exclusive_range_iter(graph, &name, &res)?,
-        RangeSiteKind::Inclusive { narrow, unsigned } => {
-            rewire_inclusive_range_iter(graph, &name, &res, narrow, unsigned)?
-        }
+    // Sweep FieldWrites on `res` and remove the Range ctor itself.
+    for b in &mut graph.blocks {
+        b.operations.retain(|op| {
+            !matches!(&op.kind, OpKind::FieldWrite { base, .. } if base == res)
+                && op.result.as_ref() != Some(res)
+        });
     }
-    fix_iterator_phi_links(graph, flow, &res, &iter_phi);
+
+    let rev_oi = graph.blocks[rev_bi]
+        .operations
+        .iter()
+        .position(|op| op.result.as_ref() == Some(rev_var))
+        .ok_or_else(|| format!("{name}: Range::rev op vanished after sweep"))?;
+    let mut insert_at = rev_oi;
+    let one = graph.alloc_value_var();
+    graph.blocks[rev_bi].operations.insert(
+        insert_at,
+        SpaceOperation {
+            result: Some(one.clone()),
+            kind: OpKind::ConstInt(1),
+        },
+    );
+    insert_at += 1;
+    let rev_start = graph.alloc_value_var();
+    graph.blocks[rev_bi].operations.insert(
+        insert_at,
+        SpaceOperation {
+            result: Some(rev_start.clone()),
+            kind: OpKind::BinOp {
+                op: "sub".to_string(),
+                lhs: end,
+                rhs: one.clone(),
+                result_ty: ValueType::Int,
+            },
+        },
+    );
+    insert_at += 1;
+    let rev_stop = graph.alloc_value_var();
+    graph.blocks[rev_bi].operations.insert(
+        insert_at,
+        SpaceOperation {
+            result: Some(rev_stop.clone()),
+            kind: OpKind::BinOp {
+                op: "sub".to_string(),
+                lhs: start,
+                rhs: one,
+                result_ty: ValueType::Int,
+            },
+        },
+    );
+    insert_at += 1;
+    let neg_one = graph.alloc_value_var();
+    graph.blocks[rev_bi].operations.insert(
+        insert_at,
+        SpaceOperation {
+            result: Some(neg_one.clone()),
+            kind: OpKind::ConstInt(-1),
+        },
+    );
+    insert_at += 1;
+    let tmp = graph.alloc_value_var();
+    graph.blocks[rev_bi].operations.insert(
+        insert_at,
+        range_builtin_call_with_step(tmp.clone(), rev_start, rev_stop, neg_one),
+    );
+    insert_at += 1;
+    graph.blocks[rev_bi].operations[insert_at] = slice_iter_call(rev_var.clone(), tmp);
     Ok(())
 }
 
@@ -806,6 +1044,29 @@ pub(crate) fn range_builtin_call(
     }
 }
 
+/// `t = range(start, end, step)` — 3-arg `builtin_range` for `(a..b).rev()`
+/// (`rrange.py` `ll_rangenext_down`).
+pub(crate) fn range_builtin_call_with_step(
+    result: Variable,
+    start: Variable,
+    end: Variable,
+    step: Variable,
+) -> SpaceOperation {
+    SpaceOperation {
+        result: Some(result),
+        kind: OpKind::Call {
+            target: CallTarget::FunctionPath {
+                segments: vec![crate::runtime_names::shims::RANGE.to_string()],
+                resolved_path: None,
+                fun_decl_id: None,
+                specialization: crate::parse::GraphSpecialization::Regular,
+            },
+            args: crate::model::call_args(vec![start, end, step]),
+            result_ty: ValueType::Ref(None),
+        },
+    }
+}
+
 /// `r = iter(t)` — the `["core","slice","iter"]` bridge op (the same
 /// constructor the slice/Vec for-loop uses); on the range-`SomeList`
 /// receiver `Repr::rtype_iter` selects `RangeIteratorRepr`.
@@ -970,7 +1231,10 @@ mod tests {
             &mut g,
             &[RangeNewSite {
                 result_var: range.clone(),
-                kind: RangeSiteKind::Exclusive,
+                kind: RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
             }],
             &[opt],
         );
@@ -1454,7 +1718,10 @@ mod tests {
             &mut g,
             &[RangeNewSite {
                 result_var: range.clone(),
-                kind: RangeSiteKind::Exclusive,
+                kind: RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
             }],
             &[opt],
         );
@@ -1525,7 +1792,10 @@ mod tests {
             &mut g,
             &[RangeNewSite {
                 result_var: range.clone(),
-                kind: RangeSiteKind::Exclusive,
+                kind: RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
             }],
             &[opt],
         );
@@ -1632,7 +1902,10 @@ mod tests {
             &mut g,
             &[RangeNewSite {
                 result_var: range.clone(),
-                kind: RangeSiteKind::Exclusive,
+                kind: RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
             }],
             &[opt],
         );
@@ -1947,7 +2220,10 @@ mod tests {
             &mut g,
             &[RangeNewSite {
                 result_var: range.clone(),
-                kind: RangeSiteKind::Exclusive,
+                kind: RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
             }],
             &[opt],
         );
@@ -2017,7 +2293,10 @@ mod tests {
             &mut g,
             &[RangeNewSite {
                 result_var: range.clone(),
-                kind: RangeSiteKind::Exclusive,
+                kind: RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
             }],
             &[opt],
         );
@@ -2032,5 +2311,93 @@ mod tests {
             matches!(latch_arg, LinkArg::Value(v) if v == &carried),
             "latch must keep the carried iterator, got {latch_arg:?}"
         );
+    }
+
+    #[test]
+    fn reversed_exclusive_range_diverts_to_step_minus_one_range_iter() {
+        let mut g = FunctionGraph::new("build_string_rev");
+        let n = g.startblock;
+        let a = g.alloc_value_var();
+        let b = g.alloc_value_var();
+        g.push_inputarg_var(n, a.clone());
+        g.push_inputarg_var(n, b.clone());
+        let range = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor("ops::range::Range<usize>"),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("ops::range::Range<usize>".to_string())),
+                },
+                true,
+            )
+            .unwrap();
+        g.block_mut(n).operations.push(SpaceOperation {
+            result: None,
+            kind: field_write(&range, "start", &a),
+        });
+        g.block_mut(n).operations.push(SpaceOperation {
+            result: None,
+            kind: field_write(&range, "end", &b),
+        });
+        let rev = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["ops", "range", "Range", "rev"]),
+                    args: crate::model::call_args(vec![range.clone()]),
+                    result_ty: ValueType::Ref(Some("iter::adapters::rev::Rev".to_string())),
+                },
+                true,
+            )
+            .unwrap();
+
+        let (h, h_args) = g.create_block_with_arg_vars(1);
+        let it_phi = h_args[0].clone();
+        let opt = g
+            .push_op_var(
+                h,
+                OpKind::Call {
+                    target: CallTarget::function_path(["iter", "adapters", "rev", "Rev", "next"]),
+                    args: crate::model::call_args(vec![it_phi.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(h, Some(opt.clone()));
+        g.set_goto(n, h, vec![rev.clone()]);
+
+        let rewritten = rewire_range_iter_sites(
+            &mut g,
+            &[RangeNewSite {
+                result_var: range.clone(),
+                kind: RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            }],
+            &[opt],
+        );
+        assert_eq!(rewritten, 1, "reversed range for-loop must divert");
+        assert_eq!(
+            count_calls_ending(&g, &[crate::runtime_names::shims::RANGE]),
+            1,
+            "expected one 3-arg __majit_range call"
+        );
+        assert_eq!(
+            count_calls_ending(&g, &["Range", "rev"]),
+            0,
+            "ops::range::Range::rev must be eliminated"
+        );
+        let range_arity = g.block(n).operations.iter().find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments == &[crate::runtime_names::shims::RANGE.to_string()] => Some(args.len()),
+            _ => None,
+        });
+        assert_eq!(range_arity, Some(3), "reversed range must pass step=-1");
     }
 }

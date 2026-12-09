@@ -14074,7 +14074,11 @@ pub(in crate::front::mir) fn object_pointer_slice_list_root(
     let item = pointee.get("Slice")?.as_array()?.first()?;
     let item = strip_ty_indirections(item, llbc)?;
     let root = raw_ptr_pointee_class_root(item, llbc)
-        .or_else(|| adt_node_class_root_identity(item, llbc, no_tombstoned_leaves()))?;
+        .or_else(|| adt_node_class_root_identity(item, llbc, no_tombstoned_leaves()))
+        .or_else(|| {
+            object_pointer_item_spelling(&charon_type_value_to_ast_string(item, llbc, 0))
+                .then(|| W_ROOT_CLASS_ROOT.to_string())
+        })?;
     Some(format!("[{root}]"))
 }
 
@@ -14095,7 +14099,11 @@ pub(in crate::front::mir) fn object_pointer_gcarray_list_root(
     let item = node.get("Slice")?.as_array()?.first()?;
     let item = strip_ty_indirections(item, llbc)?;
     let root = raw_ptr_pointee_class_root(item, llbc)
-        .or_else(|| adt_node_class_root_identity(item, llbc, no_tombstoned_leaves()))?;
+        .or_else(|| adt_node_class_root_identity(item, llbc, no_tombstoned_leaves()))
+        .or_else(|| {
+            object_pointer_item_spelling(&charon_type_value_to_ast_string(item, llbc, 0))
+                .then(|| W_ROOT_CLASS_ROOT.to_string())
+        })?;
     Some(format!("[{root}]"))
 }
 

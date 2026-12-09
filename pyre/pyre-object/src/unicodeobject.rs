@@ -621,6 +621,10 @@ pub fn w_str_from_wtf8_managed(value: Wtf8Buf) -> PyObjectRef {
 
 /// Nursery `str` from borrowed WTF-8. `objspace.py` `newutf8` copies the bytes
 /// once into the STR payload (`rstr.mallocstr`); the caller keeps its buffer.
+/// Residualised (`@dont_look_inside`), matching `w_str_from_codepoint` and
+/// `w_str_slice_codepoints`: allocates via raw `try_gc_alloc_nursery_raw` and
+/// loops over UTF-8 codepoints.
+#[majit_macros::dont_look_inside]
 pub fn w_str_from_wtf8_managed_borrowed(value: &Wtf8) -> PyObjectRef {
     if !crate::gc_interp::enabled() || lowlevel_str_gc_type_id() == 0 {
         return w_str_from_wtf8_ref(value);

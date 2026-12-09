@@ -3491,6 +3491,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::baseobjspace::filterfalse_next_w",
         crate::opcode_ops::jit_baseobjspace_filterfalse_next_w,
     );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::opcode_ops::load_common_constant_value",
+        crate::opcode_ops::jit_opcode_ops_load_common_constant_value,
+    );
     cp2!(
         &mut entries,
         "pyre_interpreter::opcode_ops::list_extend_value",

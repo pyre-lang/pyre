@@ -10559,12 +10559,43 @@ pub(in crate::front::mir) fn is_core_slice_reverse(segments: &[String]) -> bool 
 
 /// Item kind of the `Vec` of one-word items whose `deref` / `deref_mut`
 /// call defines MIR `local`.
+/// Item kind of the one-word `Vec` whose `Deref` / `DerefMut` / `as_mut_slice`
+/// call defines MIR `local` (possibly through Charon forwarding copies /
+/// reborrows matching [`rust_vec_deref_reverse_only_watched`]).
 pub(in crate::front::mir) fn local_is_rust_vec_deref(
     body: &Unstructured,
     llbc: &Llbc,
     local: usize,
 ) -> Option<majit_ir::rvec::VecItemKind> {
     let forward_blocks = forward_reachable_mask(llbc, body);
+    let mut origin = local;
+    let mut visited = bit_set::BitSet::new();
+    while visited.insert(origin) {
+        let mut next = None;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                if matches!(place.kind, PlaceKind::Local(i) if i as usize == origin)
+                    && let Some(src) = slice_forward_source(rvalue)
+                {
+                    next = Some(src);
+                    break;
+                }
+            }
+            if next.is_some() {
+                break;
+            }
+        }
+        match next {
+            Some(src) => origin = src,
+            None => break,
+        }
+    }
     body.body().iter().enumerate().find_map(|(bb_idx, bb)| {
         if !forward_blocks[bb_idx] {
             return None;
@@ -10572,7 +10603,7 @@ pub(in crate::front::mir) fn local_is_rust_vec_deref(
         let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
             return None;
         };
-        if !matches!(call.dest.kind, PlaceKind::Local(i) if i as usize == local) {
+        if !matches!(call.dest.kind, PlaceKind::Local(i) if i as usize == origin) {
             return None;
         }
         let CallFunc::Regular(reg) = &call.func else {

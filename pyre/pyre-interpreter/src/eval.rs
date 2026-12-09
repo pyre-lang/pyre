@@ -6773,8 +6773,8 @@ impl OpcodeStepExecutor for PyFrame {
         // the first head item ends on top.
         let anchor = FrameAnchor::new(self);
         let slots = crate::runtime_ops::unpack_ex_slots(before, after, value)?;
-        for item in slots.into_iter().rev() {
-            Self::push_anchored(&anchor, item)?;
+        for i in (0..slots.len()).rev() {
+            Self::push_anchored(&anchor, slots[i])?;
         }
         Ok(())
     }

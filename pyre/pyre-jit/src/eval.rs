@@ -12654,6 +12654,7 @@ fn drive_list_extend_trace(
     if !matches!(action, BackEdgeAction::StartedTracing) {
         return None;
     }
+    let greenkey_raw = roots.get(base);
     {
         use majit_metainterp::JitState;
         let trace_meta = pyre_jit_trace::extend_state::ExtendJitState {
@@ -12940,6 +12941,8 @@ fn drive_filter_trace(
     // `pyframe.py run` else is `execute_frame(None)`.
     // `run_compiled_filter` returned above.
     let _plain = pyre_interpreter::call::force_plain_eval();
+    let callable_greenkey = roots.get(base);
+    let greenkey_raw = roots.get(base + 1);
     let meta = driver.meta_interp_mut();
     {
         use majit_metainterp::JitState;
@@ -13652,6 +13655,7 @@ fn drive_unpack_into_trace(
     if !matches!(action, BackEdgeAction::StartedTracing) {
         return None;
     }
+    let pycode = roots.get(base);
     {
         use majit_metainterp::JitState;
         let trace_meta = pyre_jit_trace::unpack_into_state::UnpackIntoJitState { pycode }

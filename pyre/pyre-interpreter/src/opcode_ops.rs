@@ -814,6 +814,13 @@ pub fn common_constant_is_prebuilt(cc: crate::bytecode::CommonConstant) -> bool 
 /// handler and the JIT residual `bh_load_common_constant_fn` so both
 /// resolve identical objects (immortal type/exception classes for the
 /// class variants; a freshly built builtin function for `all`/`any`).
+///
+/// Residualised (`@dont_look_inside`, `rlib/jit.py`) and bound via
+/// `jit_opcode_ops_load_common_constant_value`: the `all`/`any`/fallback arms
+/// call private `gateway::builtin_code_new_full` (itself `dont_look_inside`),
+/// so stepping into this body during tracing or blackhole resume would hit an
+/// unbound symbolic fnaddr.
+#[majit_macros::dont_look_inside]
 pub fn load_common_constant_value(cc: crate::bytecode::CommonConstant) -> PyObjectRef {
     use crate::bytecode::CommonConstant;
     match cc {
@@ -1880,6 +1887,16 @@ pub extern "C" fn jit_opcode_ops_list_extend_value(
     match list_extend_value(list, iterable) {
         Ok(()) => 0,
         Err(err) => crate::runtime_ops::jit_publish_residual_error(err),
+    }
+}
+
+/// C-ABI residual entry for [`load_common_constant_value`]: the JIT passes
+/// `CommonConstant` as its `i64` discriminant.
+#[inline(never)]
+pub extern "C" fn jit_opcode_ops_load_common_constant_value(disc: i64) -> PyObjectRef {
+    match crate::bytecode::CommonConstant::try_from(disc as u8) {
+        Ok(cc) => load_common_constant_value(cc),
+        Err(_) => pyre_object::w_none(),
     }
 }
 
