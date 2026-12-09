@@ -353,6 +353,7 @@ mod tests {
         majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
             field_key: "payload".to_string(),
+            declaring_struct_key: 0,
             name: "payload".to_string(),
             offset,
             field_size: 8,

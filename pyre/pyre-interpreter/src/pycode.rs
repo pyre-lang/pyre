@@ -598,7 +598,9 @@ pub const _immutable_fields_Signature: &str =
     "co_nlocals",
     "co_stacksize",
     "co_nfreevars",
-    "co_flags"
+    "co_flags",
+    "co_firstlineno_raw",
+    "w_filename"
 )]
 pub struct PyCode {
     pub ob_header: PyObject,
@@ -4484,6 +4486,28 @@ pub unsafe fn w_code_set_w_globals(obj: PyObjectRef, w_globals: PyObjectRef) {
     }
 }
 
+/// The publication half of [`w_code_frame_stores_global`]: `rclass.py
+/// hook_setfield` ahead of the store to `"w_globals?"`, under the watcher
+/// lock. Takes the code object so no flow graph names the hidden word.
+///
+/// # Safety
+/// `code` is a live `PyCode`; `w_globals` is live for the call.
+#[majit_macros::dont_look_inside]
+unsafe fn publish_code_w_globals(
+    code: PyObjectRef,
+    w_globals: PyObjectRef,
+) -> Result<(), PyObjectRef> {
+    let code = code as *mut PyCode;
+    unsafe {
+        pyre_object::quasiimmut::publish_quasi_immut_cas(
+            &(*code).mutate_w_globals,
+            std::ptr::addr_of_mut!((*code).w_globals),
+            pyre_object::PY_NULL,
+            w_globals,
+        )
+    }
+}
+
 /// PyPy: `PyCode.frame_stores_global(w_globals)`.
 #[inline]
 /// # Safety
@@ -4517,19 +4541,11 @@ pub unsafe fn w_code_frame_stores_global(obj: PyObjectRef, w_globals: PyObjectRe
         let rooted =
             publish_code_slot_store_rooting(roots.get(root_base), &[roots.get(root_base + 1)]);
         let obj = rooted.owner();
-        let code = obj as *mut PyCode;
         let w_globals = rooted.get(0);
         // `rclass.py hook_setfield` ahead of the store to `pycode.py`
         // `"w_globals?"`. The null check, the sweep and the store share the
         // watcher lock. A lost race must not sweep the winner's watcher.
-        match unsafe {
-            pyre_object::quasiimmut::publish_quasi_immut_cas(
-                &(*code).mutate_w_globals,
-                std::ptr::addr_of_mut!((*code).w_globals),
-                pyre_object::PY_NULL,
-                w_globals,
-            )
-        } {
+        match unsafe { publish_code_w_globals(obj, w_globals) } {
             Ok(()) => return false,
             Err(winner) => published = winner,
         }

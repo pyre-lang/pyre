@@ -10,7 +10,11 @@
 use crate::pyobject::*;
 
 /// Python boolean object.
+///
+/// `W_IntObject._immutable_fields_ = ['intval']`; `W_BoolObject` inherits
+/// that slot with no override, so the packed harvest lists `intval` here too.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("intval")]
 pub struct W_BoolObject {
     pub ob_header: PyObject,
     pub intval: i64,

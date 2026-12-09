@@ -2455,8 +2455,8 @@ pub fn w_module_dict_new() -> PyObjectRef {
         mstrategy: roots.get(strategy_ref_slot) as *mut DictStrategyRef,
         keys_version: 0,
         clear_gen: 0,
-        mutate_mstrategy: crate::quasiimmut::null_mutate_word(),
-        mutate_mstrategy_lock: crate::quasiimmut::null_mutate_lock(),
+        mutate_mstrategy: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_mstrategy_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
     }) as PyObjectRef
 }
 

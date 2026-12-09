@@ -139,6 +139,88 @@ impl<'a> Lowering<'a> {
         Some(res)
     }
 
+    /// Pointer type of a `NamedConst` whose initializer is `null_mut()` /
+    /// `null()`, optionally passed through `Atomic*::new`. `lltype.nullptr(T)`
+    /// is a prebuilt constant; the read lowers as the inline spelling does.
+    pub(in crate::front::mir) fn named_const_null_ptr_ty(&self, def_id: u64) -> Option<TyRef> {
+        let gd = self.llbc.global_by_id(def_id)?;
+        if gd.global_kind_str() != Some("NamedConst") {
+            return None;
+        }
+        let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
+        let body = self.llbc.fn_by_id(init_id)?.unstructured()?;
+        let blocks = body.body();
+        let n_blocks = blocks.len();
+        let mut bb = 0usize;
+        let mut cur: Option<u64> = None;
+        let mut ty: Option<TyRef> = None;
+        for _ in 0..n_blocks {
+            let block = blocks.get(bb)?;
+            for stmt in &block.statements {
+                match stmt.stmt_kind_ref() {
+                    Ok(StmtKind::StorageLive(_)) | Ok(StmtKind::StorageDead(_)) => {}
+                    _ => return None,
+                }
+            }
+            match block.term_ref(self.llbc) {
+                Ok(TermKind::Call { call, target, .. }) if cur.is_none() => {
+                    if !call.args.is_empty() {
+                        return None;
+                    }
+                    let CallFunc::Regular(reg) = &call.func else {
+                        return None;
+                    };
+                    let path = regular_call_name_path(reg, self.llbc)?;
+                    if !is_core_ptr_null_fun_path(&path) {
+                        return None;
+                    }
+                    let PlaceKind::Local(n) = call.dest.kind else {
+                        return None;
+                    };
+                    cur = Some(n);
+                    ty = Some(call.dest.ty.clone());
+                    bb = *target as usize;
+                }
+                Ok(TermKind::Call { call, target, .. }) => {
+                    let cur_local = cur?;
+                    if call.args.len() != 1 {
+                        return None;
+                    }
+                    let place = match &call.args[0] {
+                        Operand::Move(p) | Operand::Copy(p) => p,
+                        Operand::Const(_) => return None,
+                    };
+                    let PlaceKind::Local(src) = place.kind else {
+                        return None;
+                    };
+                    if src != cur_local {
+                        return None;
+                    }
+                    let CallFunc::Regular(reg) = &call.func else {
+                        return None;
+                    };
+                    if !self.is_atomic_new_identity(reg) {
+                        return None;
+                    }
+                    let PlaceKind::Local(m) = call.dest.kind else {
+                        return None;
+                    };
+                    cur = Some(m);
+                    bb = *target as usize;
+                }
+                Ok(TermKind::Goto { target }) if cur.is_some() => {
+                    bb = *target as usize;
+                }
+                Ok(TermKind::Return) => {
+                    let cur_local = cur?;
+                    return (cur_local == 0).then_some(ty?);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Fold a `NamedConst` global whose initializer builds a fixed-size
     /// array of integer literals (`OP_STACKDEL: [i32; N] = [c0, c1, …]`),
     /// or borrows that literal (`HEX: &[u8; N] = b"..."`),

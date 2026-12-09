@@ -14402,6 +14402,15 @@ impl<'a> Lowering<'a> {
                 if let Some(res) = self.emit_named_const_value(mir_bb, id, &place_ty) {
                     return Ok(res);
                 }
+                // `lltype.nullptr(T)` held in a const: the same value the inline
+                // `null_mut()` spelling lowers to.
+                if let Some(ptr_ty) = self.named_const_null_ptr_ty(id)
+                    && self.raw_adt_ptr_null_spelling(&ptr_ty).is_some()
+                    && let Some((_bb, res)) =
+                        self.raw_adt_ptr_null_value(mir_bb, &ptr_ty, "core::ptr::null_mut")
+                {
+                    return Ok(res);
+                }
                 // rustc promotes `(a..=b)` to an `AnonConst` whose init is
                 // `RangeInclusive::new(const, const)` plus a `&` return.
                 // `promoted_init_from_body` requires a 1-BB assign+return,

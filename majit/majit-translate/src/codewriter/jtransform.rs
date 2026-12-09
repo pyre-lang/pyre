@@ -1039,6 +1039,12 @@ const NULL_PTR_BUILTIN_QUALNAMES: &[&str] = &[
 /// away when those graphs are Match.
 const NULL_FN_BUILTIN_QUALNAMES: &[&str] = &["core.ptr.null_fn"];
 
+/// Raw-address / flavor-raw `lltype.nullptr(T)` (`rbuiltin.py`
+/// `rtype_null_raw`, `annotator/builtin.rs` `raw_ptr_null_constant`).
+/// The front emits `core.ptr.null_raw` with an optional ByteStr class-root
+/// spelling; `history.getkind` of that `Ptr` is `'int'`.
+const NULL_RAW_BUILTIN_QUALNAMES: &[&str] = &["core.ptr.null_raw"];
+
 /// Whether a 0-arg `FunctionPath` call names a `HOST_ENV` builtin whose
 /// `HostObject::qualname` is in `qualnames`.
 ///
@@ -1080,10 +1086,16 @@ fn resolves_to_null_fn_builtin(segments: &[String]) -> bool {
     resolves_to_host_qualname(segments, NULL_FN_BUILTIN_QUALNAMES)
 }
 
+/// Whether a `FunctionPath` call names `core.ptr.null_raw`.
+fn resolves_to_null_raw_builtin(segments: &[String]) -> bool {
+    resolves_to_host_qualname(segments, NULL_RAW_BUILTIN_QUALNAMES)
+}
+
 /// Result banks on which `ptr::null_fn()` is `lltype.nullptr(FUNC)`.
 ///
 /// Function pointers live in the int bank (`history.getkind` of
 /// `Ptr(FuncType)`). A Skip-path IntegerRepr is Signed / Unsigned / Bool.
+/// `null_raw` uses the same banks (`rtype_null_raw` of a raw `Ptr`).
 fn is_null_fn_result(result_ty: &ValueType) -> bool {
     matches!(
         result_ty,
@@ -2018,15 +2030,17 @@ fn const_kind_of_op(kind: &OpKind) -> Option<ConstKind> {
             ConstValue::None
         }
         // Spelling `ByteStr` is a Constant (`call_arg_vars` skips it), so the
-        // unrewritten `null_fn` Call is still a 0-Variable nullptr. Falsy
-        // Signed 0 lets `_rewrite_equality` fold `is_` / `eq` against it.
+        // unrewritten `null_fn` / `null_raw` Call is still a 0-Variable
+        // nullptr. Falsy Signed 0 lets `_rewrite_equality` fold `is_` / `eq`
+        // against it.
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             args,
             result_ty,
         } if crate::model::call_arg_vars(args).is_empty()
             && is_null_fn_result(result_ty)
-            && resolves_to_null_fn_builtin(segments) =>
+            && (resolves_to_null_fn_builtin(segments)
+                || resolves_to_null_raw_builtin(segments)) =>
         {
             ConstValue::Int(0)
         }
@@ -11619,6 +11633,32 @@ impl<'a> Transformer<'a> {
         RewriteResult::Replace(ops)
     }
 
+    /// Constant 0 of int kind, or a null pointer constant, including an
+    /// Identity of either (`renamings` / `renamings_constants`).
+    fn stored_value_is_constant_null(&self, graph: &FunctionGraph, value: &LinkArg) -> bool {
+        if crate::model::link_arg_is_int_zero(graph, value) {
+            return true;
+        }
+        match value {
+            LinkArg::Const(c) => ConstKind::from_constant(c).is_null_ref(),
+            LinkArg::Value(variable) => {
+                renamed_constant_of(graph, variable, &self.aliases, &self.renamings_constants)
+                    .is_some_and(|kind| {
+                        kind.is_null_ref()
+                            || matches!(
+                                kind,
+                                ConstKind::Value(
+                                    crate::flowspace::model::ConstValue::Int(0)
+                                        | crate::flowspace::model::ConstValue::UInt(0)
+                                        | crate::flowspace::model::ConstValue::Int128(0)
+                                        | crate::flowspace::model::ConstValue::UInt128(0)
+                                )
+                            )
+                    })
+            }
+        }
+    }
+
     /// RPython: rewrite_op_setfield
     fn rewrite_op_setfield(
         &mut self,
@@ -11642,6 +11682,21 @@ impl<'a> Transformer<'a> {
                 .callcontrol
                 .as_deref()
                 .is_some_and(|cc| crate::codewriter::heaptracker::is_typeptr_field(cc, field))
+        {
+            self.notes.push(GraphTransformNote {
+                function: graph_name.to_string(),
+                detail: format!("rewrite: setfield({}) → dropped", field.name),
+            });
+            return RewriteResult::Replace(Vec::new());
+        }
+        // The mutate word is initialised by `new` (`rewrite.py clear_gc_fields`,
+        // `_bh_malloc` clear), as typeptr is.
+        if matches!(&op.kind, OpKind::FieldWrite { .. })
+            && self
+                .callcontrol
+                .as_deref()
+                .is_some_and(|cc| cc.field_is_mutate_word(field.owner_root.as_deref(), &field.name))
+            && self.stored_value_is_constant_null(graph, value)
         {
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
@@ -13684,17 +13739,18 @@ impl<'a> Transformer<'a> {
                 kind: OpKind::ConstRefNull,
             }]);
         }
-        // `rbuiltin.py rtype_const_result` (`lltype.nullptr(FUNC)`):
-        // `history.getkind` of `Ptr(FuncType)` is `'int'`. Pyre's rtyper
-        // types an ephemeral oracle rather than rewriting the surviving
-        // model graph, so the `direct_call` of `core.ptr.null_fn` is still
-        // here. Fold it to Signed 0 — the int-bank twin of ConstRefNull
-        // above. A spelling `ByteStr` is a Constant (`call_arg_vars`
-        // already dropped it from `args`).
+        // `rbuiltin.py rtype_const_result` (`lltype.nullptr(FUNC)`) and
+        // `rtype_null_raw` (`lltype.nullptr(T)` of a raw / flavor-raw
+        // pointee): `history.getkind` of that `Ptr` is `'int'`. Pyre's
+        // rtyper types an ephemeral oracle rather than rewriting the
+        // surviving model graph, so the `direct_call` of `core.ptr.null_fn`
+        // / `core.ptr.null_raw` is still here. Fold it to Signed 0 — the
+        // int-bank twin of ConstRefNull above. A spelling `ByteStr` is a
+        // Constant (`call_arg_vars` already dropped it from `args`).
         if let CallTarget::FunctionPath { segments, .. } = target
             && args.is_empty()
             && is_null_fn_result(result_ty)
-            && resolves_to_null_fn_builtin(segments)
+            && (resolves_to_null_fn_builtin(segments) || resolves_to_null_raw_builtin(segments))
         {
             if let Some(result) = &op.result {
                 result.set_concretetype(Some(
@@ -43073,6 +43129,17 @@ mod tests {
         )
     }
 
+    fn is_null_raw_call_kind(kind: &OpKind) -> bool {
+        matches!(
+            kind,
+            OpKind::Call { target, .. }
+                if matches!(
+                    target.path_segments().as_deref(),
+                    Some(["core", "ptr", "null_raw"])
+                )
+        )
+    }
+
     fn op_is_int_zero_test(kind: &OpKind) -> bool {
         match kind {
             OpKind::ConstInt(0) => true,
@@ -43170,6 +43237,99 @@ mod tests {
                 .flat_map(|block| &block.operations)
                 .any(|op| is_null_fn_call_kind(&op.kind)),
             "null_fn Call must not survive"
+        );
+    }
+
+    /// `rtype_null_raw` (`lltype.nullptr(T)`): the front's `null_raw`
+    /// Call is still on the graph. Fold it to Signed 0 — the int-bank
+    /// twin of ConstRefNull.
+    #[test]
+    fn ptr_null_raw_rewrites_to_int_constant_zero() {
+        let config = GraphTransformConfig::default();
+        let mut graph = FunctionGraph::new("ptr_null_raw_untyped");
+        let entry = graph.startblock;
+        let result_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["core", "ptr", "null_raw"]),
+                    args: crate::model::call_args(vec![]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::Signed);
+        graph.set_return(entry, Some(result_var.clone()));
+
+        let result = transform_graph(&graph, &config);
+        let folded = result
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result_var))
+            .expect("null_raw result must survive as a constant definition");
+        assert!(
+            matches!(folded.kind, OpKind::ConstInt(0)),
+            "untyped null_raw stayed {:?}",
+            folded.kind
+        );
+        assert!(
+            !result
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| is_null_raw_call_kind(&op.kind)),
+            "null_raw Call must not survive"
+        );
+    }
+
+    /// Spelled `null_raw` carries a ByteStr class-root; `call_arg_vars`
+    /// drops it, so the rewrite is the same Signed 0.
+    #[test]
+    fn ptr_null_raw_spelled_rewrites_to_int_constant_zero() {
+        use crate::flowspace::model::ConstValue;
+
+        let config = GraphTransformConfig::default();
+        let mut graph = FunctionGraph::new("ptr_null_raw_spelled");
+        let entry = graph.startblock;
+        let result_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["core", "ptr", "null_raw"]),
+                    args: vec![LinkArg::from(ConstValue::byte_str("R"))],
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::Signed);
+        graph.set_return(entry, Some(result_var.clone()));
+
+        let result = transform_graph(&graph, &config);
+        let folded = result
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result_var))
+            .expect("spelled null_raw result must survive as a constant definition");
+        assert!(
+            matches!(folded.kind, OpKind::ConstInt(0)),
+            "spelled null_raw stayed {:?}",
+            folded.kind
+        );
+        assert!(
+            !result
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| is_null_raw_call_kind(&op.kind)),
+            "null_raw Call must not survive"
         );
     }
 
@@ -50292,6 +50452,145 @@ mod tests {
                 })
             }),
             "typeptr store on new_with_vtable must drop"
+        );
+    }
+
+    fn install_quasi_layout(cc: &mut crate::call::CallControl, owner: &str, field: &str) {
+        let layout = crate::call::StructLayout {
+            size: 8,
+            align: 8,
+            gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+            repr_transparent: false,
+            fields: vec![crate::call::StructFieldLayout {
+                name: field.to_string(),
+                offset: 0,
+                size: 8,
+                flag: majit_ir::descr::ArrayFlag::Pointer,
+                field_type: majit_ir::value::Type::Ref,
+                rank: Some(crate::model::ImmutableRank::QuasiImmutable),
+            }],
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        cc.set_struct_layout(majit_ir::descr::StructId::from_canonical(owner), layout);
+    }
+
+    /// Constant-null store of a mutate word drops, as typeptr does
+    /// (`rewrite.py clear_gc_fields` / `_bh_malloc` clear).
+    #[test]
+    fn rewrite_op_setfield_drops_constant_null_mutate_word() {
+        use crate::call::CallControl;
+
+        let mut cc = CallControl::new();
+        install_quasi_layout(&mut cc, "ModuleDictStrategy", "version");
+
+        let mut graph = FunctionGraph::new("new");
+        let bb = graph.startblock;
+        let obj = graph
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "strategy".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let zero = graph.push_op_var(bb, OpKind::ConstInt(0), true).unwrap();
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base: obj.clone(),
+                field: crate::model::FieldDescriptor::new(
+                    "mutate_version",
+                    Some("ModuleDictStrategy".into()),
+                ),
+                value: LinkArg::Value(zero),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+        graph.set_return(bb, Some(obj));
+        let result = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            result.graph.blocks.iter().all(|block| {
+                block.operations.iter().all(|op| {
+                    !matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, .. } if field.name == "mutate_version"
+                    )
+                })
+            }),
+            "constant-null mutate_version store must drop"
+        );
+    }
+
+    /// A non-null store to a mutate word is not dropped.
+    #[test]
+    fn rewrite_op_setfield_keeps_non_null_mutate_word_store() {
+        use crate::call::CallControl;
+
+        let mut cc = CallControl::new();
+        install_quasi_layout(&mut cc, "ModuleDictStrategy", "version");
+
+        let mut graph = FunctionGraph::new("publish_version");
+        let bb = graph.startblock;
+        let obj = graph
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "strategy".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let watcher = graph
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "watcher".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base: obj,
+                field: crate::model::FieldDescriptor::new(
+                    "mutate_version",
+                    Some("ModuleDictStrategy".into()),
+                ),
+                value: LinkArg::from(watcher),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        graph.set_return(bb, None);
+        let result = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            result.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, .. } if field.name == "mutate_version"
+                    )
+                })
+            }),
+            "non-null mutate_version store must remain"
         );
     }
 

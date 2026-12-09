@@ -654,107 +654,11 @@ pub enum PendingLoopExit {
     ExitFrameWithException(crate::PyError),
 }
 
-/// Clone of the `w_tracefunc?` hidden word pair that starts empty.  A copied
-/// execution context must not keep the source's compiled-loop watchers.
-///
-/// `repr(C)` two-word wrapper: the field offset of
-/// `ExecutionContext.mutate_w_tracefunc` is the mutate word
-/// (`quasiimmut.py get_mutate_field_name` of pyre `w_tracefunc`).
-#[repr(C)]
-struct WTracefuncWatchers {
-    mutate_w_tracefunc: AtomicPtr<QuasiImmut>,
-    mutate_w_tracefunc_lock: AtomicPtr<QuasiImmutLock>,
-}
-
-pyre_object::quasi_immut_words!(
-    WTracefuncWatchers,
-    mutate_w_tracefunc,
-    mutate_w_tracefunc_lock
-);
-
-impl WTracefuncWatchers {
-    #[inline]
-    fn field(&self) -> QuasiImmutField<'_> {
-        QuasiImmutField::new(&self.mutate_w_tracefunc, &self.mutate_w_tracefunc_lock)
-    }
-}
-
-/// Twin of [`WTracefuncWatchers`] for `profilefunc?`. The field offset of
-/// `ExecutionContext.mutate_profilefunc` is the mutate word
-/// (`quasiimmut.py get_mutate_field_name` of pyre `profilefunc`).
-#[repr(C)]
-struct ProfilefuncWatchers {
-    mutate_profilefunc: AtomicPtr<QuasiImmut>,
-    mutate_profilefunc_lock: AtomicPtr<QuasiImmutLock>,
-}
-
-pyre_object::quasi_immut_words!(
-    ProfilefuncWatchers,
-    mutate_profilefunc,
-    mutate_profilefunc_lock
-);
-
-impl ProfilefuncWatchers {
-    #[inline]
-    fn field(&self) -> QuasiImmutField<'_> {
-        QuasiImmutField::new(&self.mutate_profilefunc, &self.mutate_profilefunc_lock)
-    }
-}
-
-const _: () =
-    assert!(std::mem::size_of::<WTracefuncWatchers>() == 2 * std::mem::size_of::<usize>());
-const _: () =
-    assert!(std::mem::size_of::<ProfilefuncWatchers>() == 2 * std::mem::size_of::<usize>());
-
-impl Default for WTracefuncWatchers {
-    fn default() -> Self {
-        Self {
-            mutate_w_tracefunc: null_mutate_word(),
-            mutate_w_tracefunc_lock: null_mutate_lock(),
-        }
-    }
-}
-
-impl Clone for WTracefuncWatchers {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
-impl Drop for WTracefuncWatchers {
-    fn drop(&mut self) {
-        // SAFETY: `&mut self` is exclusive and drop glue runs once.
-        unsafe { self.field().reclaim() };
-    }
-}
-
-impl Default for ProfilefuncWatchers {
-    fn default() -> Self {
-        Self {
-            mutate_profilefunc: null_mutate_word(),
-            mutate_profilefunc_lock: null_mutate_lock(),
-        }
-    }
-}
-
-impl Clone for ProfilefuncWatchers {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
-impl Drop for ProfilefuncWatchers {
-    fn drop(&mut self) {
-        // SAFETY: `&mut self` is exclusive and drop glue runs once.
-        unsafe { self.field().reclaim() };
-    }
-}
-
 /// `executioncontext.py ExecutionContext._immutable_fields_` lists
-/// `w_tracefunc?` and `profilefunc?`. The struct is `repr(Rust)`;
+/// `w_tracefunc?` and `profilefunc?`. The struct is `repr(C)`;
 /// `EC_DESCR_GROUP` ranks fields by `offset_of!`, not declaration order.
+#[repr(C)]
 #[majit_macros::jit_immutable_fields("w_tracefunc?", "profilefunc?")]
-#[derive(Clone)]
 pub struct ExecutionContext {
     space: PyObjectRef,
     topframeref: *mut PyFrame,
@@ -762,9 +666,9 @@ pub struct ExecutionContext {
     /// Hidden `mutate_w_tracefunc` (`quasiimmut.py get_mutate_field_name` of
     /// pyre `w_tracefunc`; `executioncontext.py _immutable_fields_ =
     /// ['w_tracefunc?']`). [`Clone`] yields an empty field so a copied EC
-    /// does not inherit the source's loop watchers. The wrapper is
-    /// `repr(C)`, so this offset is the mutate word.
-    mutate_w_tracefunc: WTracefuncWatchers,
+    /// does not inherit the source's loop watchers.
+    mutate_w_tracefunc: AtomicPtr<QuasiImmut>,
+    mutate_w_tracefunc_lock: AtomicPtr<QuasiImmutLock>,
     pub is_tracing: i32,
     compiler: PyObjectRef,
     /// pypy/interpreter/executioncontext.py:320 — function pointer to
@@ -774,9 +678,9 @@ pub struct ExecutionContext {
     pub profilefunc: Option<ProfileFunc>,
     /// Hidden `mutate_profilefunc` (`quasiimmut.py get_mutate_field_name` of
     /// pyre `profilefunc`; `executioncontext.py _immutable_fields_ =
-    /// ['profilefunc?']`). The wrapper is `repr(C)`, so this offset is
-    /// the mutate word.
-    mutate_profilefunc: ProfilefuncWatchers,
+    /// ['profilefunc?']`).
+    mutate_profilefunc: AtomicPtr<QuasiImmut>,
+    mutate_profilefunc_lock: AtomicPtr<QuasiImmutLock>,
     w_profilefuncarg: PyObjectRef,
     pub thread_disappeared: bool,
     w_async_exception_type: PyObjectRef,
@@ -888,6 +792,17 @@ pub struct ExecutionContext {
     /// not keep the parent's cell.
     pub root_stack_slot: Cell<usize>,
 }
+
+pyre_object::quasi_immut_words!(
+    ExecutionContext,
+    mutate_w_tracefunc,
+    mutate_w_tracefunc_lock
+);
+pyre_object::quasi_immut_words!(
+    ExecutionContext,
+    mutate_profilefunc,
+    mutate_profilefunc_lock
+);
 
 pub type PyExecutionContext = ExecutionContext;
 
@@ -1077,8 +992,7 @@ pub const EC_W_TRACEFUNC_OFFSET: usize = std::mem::offset_of!(ExecutionContext, 
 /// `w_tracefunc?` fails after `settrace`.
 pub const EC_PROFILEFUNC_OFFSET: usize = std::mem::offset_of!(ExecutionContext, profilefunc);
 
-/// Byte offset of `mutate_w_tracefunc` within `ExecutionContext`. The
-/// wrapper is `repr(C)`, so this is the mutate word.
+/// Byte offset of `mutate_w_tracefunc` within `ExecutionContext`.
 pub const EC_MUTATE_W_TRACEFUNC_OFFSET: usize =
     std::mem::offset_of!(ExecutionContext, mutate_w_tracefunc);
 
@@ -1133,6 +1047,60 @@ pub const EC_SIZE: usize = std::mem::size_of::<ExecutionContext>();
 impl Default for ExecutionContext {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Clone for ExecutionContext {
+    fn clone(&self) -> Self {
+        Self {
+            space: self.space,
+            topframeref: self.topframeref,
+            w_tracefunc: self.w_tracefunc,
+            mutate_w_tracefunc: null_mutate_word(),
+            mutate_w_tracefunc_lock: null_mutate_lock(),
+            is_tracing: self.is_tracing,
+            compiler: self.compiler,
+            profilefunc: self.profilefunc,
+            mutate_profilefunc: null_mutate_word(),
+            mutate_profilefunc_lock: null_mutate_lock(),
+            w_profilefuncarg: self.w_profilefuncarg,
+            thread_disappeared: self.thread_disappeared,
+            w_async_exception_type: self.w_async_exception_type,
+            signals_enabled: self.signals_enabled,
+            trace_all_generation: self.trace_all_generation,
+            profile_all_generation: self.profile_all_generation,
+            thread_local_refs: self.thread_local_refs.clone(),
+            actionflag: self.actionflag,
+            check_signal_action: self.check_signal_action,
+            sys_exc_value: self.sys_exc_value,
+            pending_loop_exit: self.pending_loop_exit.clone(),
+            coroutine_origin_tracking_depth: self.coroutine_origin_tracking_depth,
+            current_gen_or_coroutine: self.current_gen_or_coroutine,
+            w_asyncgen_firstiter_fn: self.w_asyncgen_firstiter_fn,
+            w_asyncgen_finalizer_fn: self.w_asyncgen_finalizer_fn,
+            contextvar_context: self.contextvar_context,
+            py_repr: self.py_repr,
+            repr_active: self.repr_active.clone(),
+            lazy_imports_resolving: self.lazy_imports_resolving.clone(),
+            py_recursion_depth: self.py_recursion_depth,
+            accounted_activation: self.accounted_activation,
+            genentry_note_armed: self.genentry_note_armed,
+            genentry_note_finished: self.genentry_note_finished,
+            genentry_note_is_err: self.genentry_note_is_err,
+            genentry_note_gen: self.genentry_note_gen,
+            genentry_note_word: self.genentry_note_word,
+            root_stack_slot: self.root_stack_slot.clone(),
+        }
+    }
+}
+
+impl Drop for ExecutionContext {
+    fn drop(&mut self) {
+        // SAFETY: `&mut self` is exclusive and drop glue runs once.
+        unsafe {
+            self.w_tracefunc_watchers().reclaim();
+            self.profilefunc_watchers().reclaim();
+        }
     }
 }
 
@@ -1393,11 +1361,13 @@ impl ExecutionContext {
             space: pyre_object::PY_NULL,
             topframeref: std::ptr::null_mut(),
             w_tracefunc: pyre_object::PY_NULL,
-            mutate_w_tracefunc: WTracefuncWatchers::default(),
+            mutate_w_tracefunc: null_mutate_word(),
+            mutate_w_tracefunc_lock: null_mutate_lock(),
             is_tracing: 0,
             compiler: pyre_object::PY_NULL,
             profilefunc: None,
-            mutate_profilefunc: ProfilefuncWatchers::default(),
+            mutate_profilefunc: null_mutate_word(),
+            mutate_profilefunc_lock: null_mutate_lock(),
             w_profilefuncarg: pyre_object::PY_NULL,
             thread_disappeared: false,
             w_async_exception_type: pyre_object::PY_NULL,
@@ -2197,7 +2167,7 @@ impl ExecutionContext {
             pyre_object::gc_hook::try_gc_write_barrier(
                 self as *const Self as pyre_object::gc_hook::GCREF,
             );
-            pyre_object::quasi_immut_store!(self.mutate_w_tracefunc.field() =>
+            pyre_object::quasi_immut_store!(self.w_tracefunc_watchers() =>
                 self.w_tracefunc = pyre_object::PY_NULL;
             );
             return;
@@ -2214,7 +2184,7 @@ impl ExecutionContext {
         pyre_object::gc_hook::try_gc_write_barrier(
             self as *const Self as pyre_object::gc_hook::GCREF,
         );
-        pyre_object::quasi_immut_store!(self.mutate_w_tracefunc.field() =>
+        pyre_object::quasi_immut_store!(self.w_tracefunc_watchers() =>
             self.w_tracefunc = w_func;
         );
         crate::call::set_jit_param("trace_limit", 10000);
@@ -2227,19 +2197,28 @@ impl ExecutionContext {
 
     /// `quasiimmut.py get_current_qmut_instance` for `w_tracefunc?`.
     pub fn current_w_tracefunc_qmut(&self) -> std::sync::Arc<pyre_object::quasiimmut::QuasiImmut> {
-        self.mutate_w_tracefunc.field().get_current_qmut_instance()
+        self.w_tracefunc_watchers().get_current_qmut_instance()
     }
 
     /// `quasiimmut.py get_current_qmut_instance` for `profilefunc?`.
     pub fn current_profilefunc_qmut(&self) -> std::sync::Arc<pyre_object::quasiimmut::QuasiImmut> {
-        self.mutate_profilefunc.field().get_current_qmut_instance()
+        self.profilefunc_watchers().get_current_qmut_instance()
+    }
+
+    #[inline]
+    fn w_tracefunc_watchers(&self) -> QuasiImmutField<'_> {
+        QuasiImmutField::new(&self.mutate_w_tracefunc, &self.mutate_w_tracefunc_lock)
+    }
+    #[inline]
+    fn profilefunc_watchers(&self) -> QuasiImmutField<'_> {
+        QuasiImmutField::new(&self.mutate_profilefunc, &self.mutate_profilefunc_lock)
     }
 
     fn store_profilefunc(&mut self, func: Option<ProfileFunc>, w_arg: PyObjectRef) {
         pyre_object::gc_hook::try_gc_write_barrier(
             self as *const Self as pyre_object::gc_hook::GCREF,
         );
-        pyre_object::quasi_immut_store!(self.mutate_profilefunc.field() =>
+        pyre_object::quasi_immut_store!(self.profilefunc_watchers() =>
             self.profilefunc = func;
             self.w_profilefuncarg = w_arg;
         );

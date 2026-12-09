@@ -1030,6 +1030,7 @@ impl JitCodeBuilder {
                         // the structural slot the optimizer indexes by.
                         index: u32::MAX,
                         field_key: name.to_string(),
+                        declaring_struct_key: 0,
                         name: name.to_string(),
                         offset,
                         field_size,

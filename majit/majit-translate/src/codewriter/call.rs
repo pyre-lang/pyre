@@ -6082,6 +6082,22 @@ impl StructFieldLayout {
     }
 }
 
+/// `rclass.py InstanceRepr._setup_repr`: `mutate_<q>` (and the lock word
+/// after it) exists for each quasi-immutable `<q>` of the same STRUCT.
+pub(crate) fn is_mutate_word(
+    rank_of: impl Fn(&str) -> Option<crate::model::ImmutableRank>,
+    field_name: &str,
+) -> bool {
+    let Some(rest) = field_name.strip_prefix("mutate_") else {
+        return false;
+    };
+    if rank_of(rest).is_some_and(|r| r.is_quasi_immutable()) {
+        return true;
+    }
+    rest.strip_suffix("_lock")
+        .is_some_and(|plain| rank_of(plain).is_some_and(|r| r.is_quasi_immutable()))
+}
+
 /// RPython `isinstance(FIELD, lltype.Struct)` parity for the textual type
 /// carrier used by the Rust front end.  A spelling can occur in the global
 /// declaration census as well as in a field row, but pointer wrappers remain
@@ -6132,6 +6148,20 @@ fn gcarray_of_elem(elem: &str) -> String {
 fn atomic_ptr_pointee(type_name: &str) -> Option<&str> {
     let (base, args) = type_name.split_once('<')?;
     (outer_type_leaf(base) == "AtomicPtr")
+        .then(|| args.strip_suffix('>'))
+        .flatten()
+}
+
+/// Payload spelling of a `Cell<T>` / `UnsafeCell<T>` field. Both are
+/// `repr(transparent)` over `T`, and lltype has no cell: the field is `T`.
+/// A pointer or reference to a cell is the pointer field, not the payload.
+fn transparent_cell_payload(type_name: &str) -> Option<&str> {
+    let type_name = type_name.trim_start();
+    if type_name.starts_with('*') || type_name.starts_with('&') {
+        return None;
+    }
+    let (base, args) = type_name.split_once('<')?;
+    matches!(outer_type_leaf(base), "Cell" | "UnsafeCell")
         .then(|| args.strip_suffix('>'))
         .flatten()
 }
@@ -6419,6 +6449,20 @@ impl StructLayout {
         }
     }
 
+    /// `rclass.py InstanceRepr._setup_repr`: `mutate_<q>` exists when this
+    /// STRUCT ranks `<q>` quasi-immutable. The rank lives on field `<q>`.
+    pub fn field_is_mutate_word(&self, name: &str) -> bool {
+        is_mutate_word(
+            |q| {
+                self.fields
+                    .iter()
+                    .find(|field| field.name == q)
+                    .and_then(|field| field.rank)
+            },
+            name,
+        )
+    }
+
     /// Build a StructLayout from type-string heuristic.
     /// Used at pipeline init to populate struct_layouts from struct_fields.
     /// The runtime can later override with actual layout via set_struct_layout().
@@ -6508,6 +6552,18 @@ impl StructLayout {
                 known_struct_sizes,
                 raw_alloc_flavor_structs,
             );
+            // `rclass.py InstanceRepr._setup_repr` types the hidden word
+            // `OBJECTPTR`; `get_type_flag` of the host `AtomicPtr` does not.
+            let (flag, field_type, field_size) =
+                if is_mutate_word(|q| immutable_field_ranks.get(q).copied(), name) {
+                    (
+                        majit_ir::descr::ArrayFlag::Pointer,
+                        majit_ir::value::Type::Ref,
+                        crate::layout::target_word_size(),
+                    )
+                } else {
+                    (flag, field_type, field_size)
+                };
             let rank = immutable_field_ranks.get(name).copied();
             if field_type == majit_ir::value::Type::Void || field_size == 0 {
                 // `lltype.Void` still occupies a `_names` slot
@@ -6674,6 +6730,18 @@ impl StructLayout {
                 known_struct_sizes,
                 raw_alloc_flavor_structs,
             );
+            // `rclass.py InstanceRepr._setup_repr` types the hidden word
+            // `OBJECTPTR`; `get_type_flag` of the host `AtomicPtr` does not.
+            let (flag, field_type, field_size) =
+                if is_mutate_word(|q| immutable_field_ranks.get(q).copied(), name) {
+                    (
+                        majit_ir::descr::ArrayFlag::Pointer,
+                        majit_ir::value::Type::Ref,
+                        crate::layout::target_word_size(),
+                    )
+                } else {
+                    (flag, field_type, field_size)
+                };
             let rank = immutable_field_ranks.get(name).copied();
             let size = if field_type == majit_ir::value::Type::Void || field_size == 0 {
                 0
@@ -7186,6 +7254,15 @@ impl CallControl {
             return self.rank_for_owner_spelling(stripped.as_ref(), field_name);
         }
         None
+    }
+
+    /// True when `field_name` is a rtyper-owned mutate word of `owner`.
+    /// `STRUCT._immutable_field` is the owner's layout rank of `<q>`.
+    pub fn field_is_mutate_word(&self, owner_root: Option<&str>, field_name: &str) -> bool {
+        owner_root.is_some_and(|owner| {
+            self.struct_layout_for(owner)
+                .is_some_and(|layout| layout.field_is_mutate_word(field_name))
+        })
     }
 
     fn rank_for_owner_spelling(
@@ -8646,6 +8723,33 @@ impl CallControl {
         Some((descr as majit_ir::descr::DescrRef, member))
     }
 
+    /// Intern packed `all_fielddescrs` in walker order (`descr.py`
+    /// `get_field_descr`). A nonzero `declaring_struct_key` is the nested
+    /// STRUCT; key 0 uses `child_cache_key`. Non-first nested STRUCTs can
+    /// sit between parent-owned leaves, so this is not a prefix split.
+    fn intern_packed_size_fields(
+        child_cache_key: u64,
+        rows: &[crate::jitcode::BhFieldSpec],
+    ) -> (
+        Vec<std::sync::Arc<majit_ir::descr::SimpleFieldDescr>>,
+        Vec<std::sync::Arc<majit_ir::descr::SimpleFieldDescr>>,
+    ) {
+        let mut listed = Vec::new();
+        let mut own = Vec::new();
+        {
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            for row in rows {
+                let key = majit_ir::descr::LLType::Struct(row.packed_struct_key(child_cache_key));
+                let fd = gc.get_field_descr_declaring_spec(key, &row.field_descr_spec());
+                if row.declaring_struct_key == 0 {
+                    own.push(fd.clone());
+                }
+                listed.push(fd);
+            }
+        }
+        (listed, own)
+    }
+
     /// descr.py get_size_descr(gccache, STRUCT): `cache[STRUCT]` on a hit;
     /// on a miss the SizeDescr is minted together with its
     /// `heaptracker.all_fielddescrs` list.
@@ -8656,7 +8760,7 @@ impl CallControl {
         struct_key: &majit_ir::descr::LLType,
         struct_size: usize,
     ) -> majit_ir::descr::DescrRef {
-        let mut gc = majit_ir::descr::gc_cache().lock();
+        let gc = majit_ir::descr::gc_cache().lock();
         if let Some(hit) = gc._cache_size.get(struct_key) {
             return hit.clone();
         }
@@ -8667,27 +8771,26 @@ impl CallControl {
                 let majit_ir::descr::LLType::Struct(cache_key) = struct_key else {
                     unreachable!("get_size_descr keys a STRUCT");
                 };
-                let specs: Vec<_> = spec
-                    .all_fielddescrs
-                    .iter()
-                    .map(|f| f.simple_field_spec())
-                    .collect();
-                majit_ir::descr::gc_cache()
-                    .lock()
-                    .get_size_descr_listed(
-                        u32::MAX,
-                        spec.size,
-                        0,
-                        *cache_key,
-                        0,
-                        spec.is_gc_managed,
-                        spec.headerless,
-                        self.size_descr_immutable_flag(owner_root, owner_id),
-                        &specs,
-                        &[],
-                        &[],
-                    )
-                    .size_descr as majit_ir::descr::DescrRef
+                let (listed, own) =
+                    Self::intern_packed_size_fields(*cache_key, &spec.all_fielddescrs);
+                let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
+                    u32::MAX,
+                    spec.size,
+                    0,
+                    *cache_key,
+                    0,
+                    spec.is_gc_managed,
+                    spec.headerless,
+                    self.size_descr_immutable_flag(owner_root, owner_id),
+                    &[],
+                    &[],
+                    &listed,
+                );
+                let parent: majit_ir::descr::DescrRef = group.size_descr.clone();
+                for fd in &own {
+                    fd.set_parent_descr(&parent);
+                }
+                group.size_descr as majit_ir::descr::DescrRef
             }
             spec => {
                 let why = if spec.is_some() {
@@ -8772,11 +8875,11 @@ impl CallControl {
             // type string, so `is_known_struct` is false and it stays a
             // single pointer leaf.
             if self.is_known_struct(fty) {
-                // pyre names a leaf of a by-value nested struct with the
-                // dotted `outer.inner` spelling on the outer GC owner
-                // (`heaptracker.py all_fielddescrs` flattens the nested
-                // STRUCT's leaves into the owner). Resolve that leaf here
-                // so the owner's `(STRUCT, fieldname)` descr exists.
+                // Dotted `outer.inner` on the GC owner names a leaf of a
+                // by-value nested struct. Geometry is the flattened
+                // offset (`heaptracker.py all_fielddescrs`). The mint
+                // tail rekeys an offset-zero first-field leaf as
+                // `(Parent, x)` (`descr.py get_field_descr`).
                 if let Some(tail) = field_name
                     .strip_prefix(fname.as_str())
                     .and_then(|rest| rest.strip_prefix('.'))
@@ -8803,6 +8906,22 @@ impl CallControl {
             offset = offset.saturating_add(field_size);
         }
         let (flag, ir_type, field_size, offset) = leaf?;
+        // `heaptracker.py all_fielddescrs` + `descr.py get_field_descr`:
+        // a dotted leaf on the offset-zero first-field chain is the
+        // nested STRUCT's own field, so the mint tail keys
+        // `(Parent, x)` rather than `(Child, "base.x")`.
+        // `rclass.py InstanceRepr.getfield` casts to that base.
+        let declaring = crate::codewriter::heaptracker::declaring_owner_of_dotted_leaf(
+            self, owner_root, field_name,
+        );
+        let (owner_root, field_name, owner_id) = match &declaring {
+            Some((declaring_owner, local_leaf)) => (
+                declaring_owner.as_str(),
+                local_leaf.as_str(),
+                majit_ir::descr::struct_id_for_name(declaring_owner),
+            ),
+            None => (owner_root, field_name, owner_id),
+        };
         // `descr.py get_field_descr(gccache, STRUCT,
         // fieldname)` cache-or-mint: a `(STRUCT, fieldname)`
         // cache hit returns the runtime
@@ -19133,6 +19252,11 @@ pub(crate) fn get_type_flag_known(
             let (flag, item_type, elem_size) = get_type_flag(elem, raw_alloc_flavor_structs);
             (flag, item_type, elem_size.saturating_mul(len))
         }
+        // A cell is its payload (`descr.py get_type_flag` reads the field's
+        // own lltype). An unknown payload stays the unknown-name arm.
+        s if let Some(inner) = transparent_cell_payload(s) => {
+            return get_type_flag_known(inner, raw_alloc_flavor_structs);
+        }
         s if let Some(leaf) = atomic_wrapper_leaf(s, raw_alloc_flavor_structs) => leaf,
         // descr.py get_type_flag reads FLAG_* off the lltype. A linked
         // `repr(transparent)` wrapper is that inner scalar; the assembler
@@ -19190,6 +19314,9 @@ pub(crate) fn type_align(type_str: &str, raw_alloc_flavor_structs: &HashSet<Stri
         } else {
             type_align(elem, raw_alloc_flavor_structs)
         };
+    }
+    if let Some(inner) = transparent_cell_payload(type_str) {
+        return type_align(inner, raw_alloc_flavor_structs);
     }
     if crate::vec_layout::field_layout_is_inline_vec(type_str)
         || crate::fat_ptr_layout::spelling_is_fat_ptr(type_str)
@@ -21192,6 +21319,185 @@ mod tests {
             cc.field_immutability(Some("other::CodeObject<ConstantData>"), "varnames"),
             None
         );
+    }
+
+    /// `rclass.py InstanceRepr._setup_repr` names `mutate_<q>` only when
+    /// `<q>` carries the quasi-immutable rank on the owning STRUCT.
+    #[test]
+    fn is_mutate_word_requires_quasi_rank_on_owner() {
+        use crate::model::ImmutableRank;
+
+        let rank_of = |q: &str| match q {
+            "fget" | "x_lock" => Some(ImmutableRank::QuasiImmutable),
+            "caches" => Some(ImmutableRank::Immutable),
+            _ => None,
+        };
+        assert!(is_mutate_word(rank_of, "mutate_fget"));
+        assert!(is_mutate_word(rank_of, "mutate_fget_lock"));
+        assert!(is_mutate_word(rank_of, "mutate_x_lock"));
+        assert!(is_mutate_word(rank_of, "mutate_x_lock_lock"));
+        assert!(!is_mutate_word(rank_of, "fget"));
+        assert!(!is_mutate_word(rank_of, "mutate_foo"));
+        assert!(!is_mutate_word(rank_of, "mutate_caches"));
+        assert!(!is_mutate_word(rank_of, "mutate_caches_lock"));
+        assert!(!is_mutate_word(rank_of, "base.mutate_fget"));
+        assert!(!is_mutate_word(|_| None, "mutate_fget"));
+    }
+
+    /// After the layout exists, the owner's fields carry the rank.
+    #[test]
+    fn field_is_mutate_word_uses_owner_layout_ranks() {
+        use crate::model::ImmutableRank;
+
+        let mut ranks = HashMap::new();
+        ranks.insert("fget".to_string(), ImmutableRank::QuasiImmutable);
+        ranks.insert("caches".to_string(), ImmutableRank::Immutable);
+        let raw: HashSet<String> = ["QuasiImmut", "QuasiImmutLock"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("fget".into(), "*mut ()".into()),
+                ("mutate_fget".into(), "AtomicPtr<QuasiImmut>".into()),
+                (
+                    "mutate_fget_lock".into(),
+                    "AtomicPtr<QuasiImmutLock>".into(),
+                ),
+                ("caches".into(), "*mut ()".into()),
+                ("mutate_caches".into(), "AtomicPtr<QuasiImmut>".into()),
+            ],
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &ranks,
+            &raw,
+            &HashMap::new(),
+        );
+        assert!(layout.field_is_mutate_word("mutate_fget"));
+        assert!(layout.field_is_mutate_word("mutate_fget_lock"));
+        assert!(!layout.field_is_mutate_word("mutate_caches"));
+        assert!(!layout.field_is_mutate_word("fget"));
+        assert!(!layout.field_is_mutate_word("base.mutate_fget"));
+
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            majit_ir::descr::StructId::from_canonical("W_Property"),
+            layout,
+        );
+        assert!(cc.field_is_mutate_word(Some("W_Property"), "mutate_fget"));
+        assert!(cc.field_is_mutate_word(Some("W_Property"), "mutate_fget_lock"));
+        assert!(!cc.field_is_mutate_word(Some("W_Property"), "mutate_caches"));
+        assert!(!cc.field_is_mutate_word(Some("W_PropertyUser"), "mutate_fget"));
+        assert!(!cc.field_is_mutate_word(None, "mutate_fget"));
+    }
+
+    /// Host `AtomicPtr` of a raw pointee is Unsigned/Int; a mutate word
+    /// of a `?` field is `OBJECTPTR` (`InstanceRepr._setup_repr`).
+    #[test]
+    fn from_type_strings_retypes_mutate_word_as_objectptr() {
+        use crate::model::ImmutableRank;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let raw: HashSet<String> = ["QuasiImmut", "QuasiImmutLock"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut ranks = HashMap::new();
+        ranks.insert("version".to_string(), ImmutableRank::QuasiImmutable);
+        ranks.insert("caches".to_string(), ImmutableRank::Immutable);
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("mutate_version".into(), "AtomicPtr<QuasiImmut>".into()),
+                (
+                    "mutate_version_lock".into(),
+                    "AtomicPtr<QuasiImmutLock>".into(),
+                ),
+                ("mutate_caches".into(), "AtomicPtr<QuasiImmut>".into()),
+                ("mutate_foo".into(), "AtomicPtr<QuasiImmut>".into()),
+            ],
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &ranks,
+            &raw,
+            &HashMap::new(),
+        );
+        let version = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_version")
+            .expect("mutate_version");
+        assert_eq!(version.flag, ArrayFlag::Pointer);
+        assert_eq!(version.field_type, Type::Ref);
+        assert_eq!(version.size, word);
+        assert_eq!(version.rank, None);
+        let lock = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_version_lock")
+            .expect("mutate_version_lock");
+        assert_eq!(lock.flag, ArrayFlag::Pointer);
+        assert_eq!(lock.field_type, Type::Ref);
+        assert_eq!(lock.size, word);
+        let caches = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_caches")
+            .expect("mutate_caches");
+        assert_eq!(caches.flag, ArrayFlag::Unsigned);
+        assert_eq!(caches.field_type, Type::Int);
+        let foo = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_foo")
+            .expect("mutate_foo");
+        assert_eq!(foo.flag, ArrayFlag::Unsigned);
+        assert_eq!(foo.field_type, Type::Int);
+        assert!(layout.holds_gc_pointer());
+    }
+
+    /// Exact-layout synthesis of a missing mutate row uses the same
+    /// `OBJECTPTR` triple.
+    #[test]
+    fn apply_exact_layout_retypes_synthesised_mutate_word() {
+        use crate::model::ImmutableRank;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let mut layout = StructLayout {
+            size: 0,
+            align: 8,
+            gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+            repr_transparent: false,
+            fields: Vec::new(),
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        let raw: HashSet<String> = ["QuasiImmut"].into_iter().map(str::to_string).collect();
+        let mut ranks = HashMap::new();
+        ranks.insert("version".to_string(), ImmutableRank::QuasiImmutable);
+        layout.apply_exact_layout(
+            &[("mutate_version".into(), "AtomicPtr<QuasiImmut>".into())],
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [("mutate_version".to_string(), 0u64)],
+            )),
+            Some(word as u64),
+            &HashSet::new(),
+            &HashMap::new(),
+            &ranks,
+            &raw,
+        );
+        assert_eq!(layout.fields.len(), 1);
+        assert_eq!(layout.fields[0].name, "mutate_version");
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Pointer);
+        assert_eq!(layout.fields[0].field_type, Type::Ref);
+        assert_eq!(layout.fields[0].size, word);
+        assert_eq!(layout.fields[0].rank, None);
     }
     use crate::model::{
         BlockId, CallTarget, ExitSwitch, FunctionGraph, Link, LinkArg, ValueType,
@@ -23922,6 +24228,47 @@ mod tests {
         assert_eq!(flag, ArrayFlag::Pointer);
         assert_eq!(ty, majit_ir::value::Type::Ref);
         assert_eq!(size, word);
+    }
+
+    /// A by-value `Cell<T>` / `UnsafeCell<T>` is T (`descr.py get_type_flag`
+    /// reads the field's own lltype). A pointer to a cell stays a pointer.
+    #[test]
+    fn get_type_flag_peels_a_transparent_cell_to_its_payload() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+        let empty = HashSet::new();
+        let word = crate::layout::target_word_size();
+        assert_eq!(
+            get_type_flag("Cell<bool>", &empty),
+            (ArrayFlag::Unsigned, Type::Int, 1)
+        );
+        assert_eq!(
+            get_type_flag("core::cell::Cell<usize>", &empty),
+            (ArrayFlag::Unsigned, Type::Int, word)
+        );
+        assert_eq!(
+            get_type_flag("Cell<*mut u8>", &empty),
+            get_type_flag("*mut u8", &empty)
+        );
+        assert_eq!(
+            get_type_flag("UnsafeCell<i32>", &empty),
+            (ArrayFlag::Signed, Type::Int, 4)
+        );
+        assert_eq!(
+            get_type_flag("RefCell<bool>", &empty),
+            unknown_type_flag("RefCell<bool>", None)
+        );
+        assert!(get_type_flag_known("RefCell<bool>", &empty).is_none());
+        let pointer = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(get_type_flag("*const cell::Cell<i64>", &empty), pointer);
+        assert_eq!(
+            get_type_flag("*const cell::UnsafeCell<Vec<*mut u8>>", &empty),
+            pointer
+        );
+        assert_eq!(
+            type_align("cell::UnsafeCell<[i64;33]>", &empty),
+            type_align("[i64;33]", &empty)
+        );
     }
 
     /// `BuildHasherDefault<H>` is `PhantomData` (`hash.rs`); RPython's
@@ -37764,6 +38111,177 @@ mod tests {
                 .any(|row| std::ptr::addr_eq(std::sync::Arc::as_ptr(row), fd)),
             "returned descr is the listed row"
         );
+    }
+
+    fn g9s2_cc(rows: &[(&str, &[(&str, &str)])]) -> CallControl {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        let mut known = std::collections::HashSet::new();
+        for (owner, fs) in rows {
+            known.insert((*owner).to_string());
+            fields.fields.insert(
+                (*owner).to_string(),
+                fs.iter()
+                    .map(|(n, t)| ((*n).to_string(), (*t).to_string()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        cc.set_known_struct_names(known);
+        cc.set_struct_fields(fields);
+        cc
+    }
+
+    fn g9s2_struct_key(owner: &str) -> majit_ir::descr::LLType {
+        majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(
+            &majit_ir::descr::canonical_struct_name(owner),
+        ))
+    }
+
+    fn g9s2_assert_field_identity(
+        member: &majit_ir::effectinfo::DescrSetMember,
+        fd: &dyn majit_ir::descr::FieldDescr,
+        owner: &str,
+        local: &str,
+    ) {
+        let key = g9s2_struct_key(owner);
+        match member {
+            majit_ir::effectinfo::DescrSetMember::Field {
+                struct_id,
+                field_name,
+            } => {
+                assert_eq!(majit_ir::descr::LLType::Struct(*struct_id), key);
+                assert_eq!(field_name, local);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fd.field_key(), local);
+        let parent = fd.get_parent_descr().expect("parent size descr");
+        assert_eq!(parent.as_size_descr().expect("size descr").cache_key(), {
+            let majit_ir::descr::LLType::Struct(id) = key else {
+                unreachable!("g9s2_struct_key is LLType::Struct")
+            };
+            id
+        });
+    }
+
+    /// `child.base.x` on the offset-zero first-field chain is
+    /// `get_field_descr(Parent, x)`.
+    #[test]
+    fn fielddescrof_inherited_dotted_leaf_is_parent_owned_one_hop() {
+        use crate::model::ImmutableRank;
+        let parent = "g9s2_hop1_Parent";
+        let child = "g9s2_hop1_Child";
+        let mut cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (child, &[("base", parent), ("y", "i64")]),
+        ]);
+        cc.immutable_fields_by_struct.insert(
+            parent.to_string(),
+            vec![("x".to_string(), ImmutableRank::Immutable)],
+        );
+        let (from_parent, parent_member) = cc
+            .fielddescrof_keyed(0, parent, None, "x")
+            .expect("direct Parent.x");
+        let (from_child, child_member) = cc
+            .fielddescrof_keyed(1, child, None, "base.x")
+            .expect("inherited Child.base.x");
+        let fd = from_child.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&child_member, fd, parent, "x");
+        g9s2_assert_field_identity(
+            &parent_member,
+            from_parent.as_field_descr().expect("parent field"),
+            parent,
+            "x",
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&from_parent, &from_child),
+            "inherited leaf shares the Parent cache Arc"
+        );
+        assert!(fd.is_immutable(), "immutability is Parent.x");
+    }
+
+    #[test]
+    fn fielddescrof_inherited_dotted_leaf_is_parent_owned_two_hops() {
+        let parent = "g9s2_hop2_Parent";
+        let mid = "g9s2_hop2_Mid";
+        let child = "g9s2_hop2_Child";
+        let cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (mid, &[("base", parent)]),
+            (child, &[("base", mid), ("y", "i64")]),
+        ]);
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, None, "base.base.x")
+            .expect("two-hop inherited leaf");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, parent, "x");
+    }
+
+    #[test]
+    fn fielddescrof_first_field_at_nonzero_offset_stays_child_owned() {
+        use crate::codewriter::call::{StructFieldLayout, StructLayout};
+        let parent = "g9s2_nz_Parent";
+        let child = "g9s2_nz_Child";
+        let mut cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (child, &[("base", parent), ("y", "i64")]),
+        ]);
+        let child_id = majit_ir::descr::StructId::from_canonical(child);
+        cc.set_struct_layout(
+            child_id,
+            StructLayout {
+                size: 16,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "base".to_string(),
+                    offset: 8,
+                    size: 8,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, Some(child_id), "base.x")
+            .expect("nonzero-offset first nested leaf");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, child, "base.x");
+    }
+
+    #[test]
+    fn fielddescrof_non_first_nested_struct_stays_child_owned() {
+        let nested = "g9s2_nf_Nested";
+        let child = "g9s2_nf_Child";
+        let cc = g9s2_cc(&[
+            (nested, &[("x", "i64")]),
+            (child, &[("y", "i64"), ("nested", nested)]),
+        ]);
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, None, "nested.x")
+            .expect("non-first nested leaf");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, child, "nested.x");
+    }
+
+    #[test]
+    fn fielddescrof_direct_field_stays_on_the_enclosing_struct() {
+        let parent = "g9s2_df_Parent";
+        let child = "g9s2_df_Child";
+        let cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (child, &[("base", parent), ("y", "i64")]),
+        ]);
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, None, "y")
+            .expect("direct child field");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, child, "y");
     }
 
     /// The embedded object header contributes no slot, the way recursing

@@ -4,10 +4,11 @@ use crate::pyobject::*;
 use pyre_macros::pyre_class;
 
 #[pyre_class("slice", type_id = 17, static_name = "SLICE")]
+#[majit_macros::jit_immutable_fields("w_start", "w_stop", "w_step")]
 pub struct W_SliceObject {
-    pub start: PyObjectRef,
-    pub stop: PyObjectRef,
-    pub step: PyObjectRef,
+    pub w_start: PyObjectRef,
+    pub w_stop: PyObjectRef,
+    pub w_step: PyObjectRef,
 }
 
 /// Field offsets of the inline `PyObjectRef` slots within
@@ -15,9 +16,9 @@ pub struct W_SliceObject {
 /// emit field-access IR; the macro emits its own
 /// `W_SLICE_GC_PTR_OFFSETS` aggregate that does NOT depend on these
 /// per-field consts, so they live here only for IR-construction use.
-pub const SLICE_START_OFFSET: usize = std::mem::offset_of!(W_SliceObject, start);
-pub const SLICE_STOP_OFFSET: usize = std::mem::offset_of!(W_SliceObject, stop);
-pub const SLICE_STEP_OFFSET: usize = std::mem::offset_of!(W_SliceObject, step);
+pub const SLICE_START_OFFSET: usize = std::mem::offset_of!(W_SliceObject, w_start);
+pub const SLICE_STOP_OFFSET: usize = std::mem::offset_of!(W_SliceObject, w_stop);
+pub const SLICE_STEP_OFFSET: usize = std::mem::offset_of!(W_SliceObject, w_step);
 
 pub fn w_slice_new(start: PyObjectRef, stop: PyObjectRef, step: PyObjectRef) -> PyObjectRef {
     w_slice_new_in(start, stop, step)
@@ -27,7 +28,7 @@ fn w_slice_new_in(start: PyObjectRef, stop: PyObjectRef, step: PyObjectRef) -> P
     // `gct_fv_gc_malloc` bracket pattern (`framework.py`): pin the
     // three bounds across the GC malloc and re-read their relocated
     // addresses afterwards (a minor collection inside the malloc may move
-    // them). A slice whose `start`/`stop`/`step` is reachable only through
+    // them). A slice whose `w_start`/`w_stop`/`w_step` is reachable only through
     // it must be GC-traced; a `malloc_typed` slice is invisible to
     // mark-sweep, whereas `register_pyre_class` registers this layout's
     // `ptr_offsets`, so mark-sweep follows the bounds. The write barrier
@@ -49,9 +50,9 @@ fn w_slice_new_in(start: PyObjectRef, stop: PyObjectRef, step: PyObjectRef) -> P
                 raw as *mut W_SliceObject,
                 W_SliceObject {
                     ob: header,
-                    start,
-                    stop,
-                    step,
+                    w_start: start,
+                    w_stop: stop,
+                    w_step: step,
                 },
             );
         }
@@ -63,9 +64,9 @@ fn w_slice_new_in(start: PyObjectRef, stop: PyObjectRef, step: PyObjectRef) -> P
     }
     W_SliceObject::allocate(W_SliceObject {
         ob: header,
-        start,
-        stop,
-        step,
+        w_start: start,
+        w_stop: stop,
+        w_step: step,
     })
 }
 
@@ -85,21 +86,21 @@ pub unsafe fn is_slice(obj: PyObjectRef) -> bool {
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_slice_get_start(obj: PyObjectRef) -> PyObjectRef {
-    unsafe { (*(obj as *const W_SliceObject)).start }
+    unsafe { (*(obj as *const W_SliceObject)).w_start }
 }
 
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_slice_get_stop(obj: PyObjectRef) -> PyObjectRef {
-    unsafe { (*(obj as *const W_SliceObject)).stop }
+    unsafe { (*(obj as *const W_SliceObject)).w_stop }
 }
 
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_slice_get_step(obj: PyObjectRef) -> PyObjectRef {
-    unsafe { (*(obj as *const W_SliceObject)).step }
+    unsafe { (*(obj as *const W_SliceObject)).w_step }
 }
 
 #[cfg(test)]

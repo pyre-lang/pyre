@@ -567,7 +567,11 @@ unsafe impl Sync for RBigInt {}
 /// one `call_pure_r` yielding this pointer plus two `getfield_gc_r`. Rust
 /// returns `(RBigInt, RBigInt)` by value, which has no address the JIT can name
 /// — hence this explicit struct, whose two fields are the traced edges.
+///
+/// `rtuple.py TUPLE_TYPE` stamps `hints={'immutable': True}`; every field of
+/// that `GcStruct` is immutable (`lltype.Struct._immutable_field`).
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("item0", "item1")]
 pub struct RBigIntPair {
     pub item0: *mut RBigInt,
     pub item1: *mut RBigInt,

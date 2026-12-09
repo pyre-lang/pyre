@@ -2321,6 +2321,16 @@ pub struct BhFieldSpec {
     pub index: u32,
     #[serde(default)]
     pub field_key: String,
+    /// Descriptor owner for this row (`heaptracker.py all_fielddescrs`,
+    /// `descr.py get_field_descr`).
+    ///
+    /// `all_fielddescrs` recurses into a nested STRUCT and calls
+    /// `get_field_descr` with that nested STRUCT, so the cache key is
+    /// `(Parent, x)` rather than `(Child, "base.x")`. 0 means the enclosing
+    /// `BhSizeSpec.type_id` is the declaring STRUCT; a nonzero value is the
+    /// `LLType::Struct` key of the STRUCT that declares this row.
+    #[serde(default)]
+    pub declaring_struct_key: u64,
     pub name: String,
     pub offset: usize,
     pub field_size: usize,
@@ -2366,8 +2376,23 @@ impl BhFieldSpec {
         }
     }
 
-    /// The `get_field_descr` arguments this serialized row stands for.
-    pub fn simple_field_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
+    /// STRUCT key this packed row interned under (`descr.py` `get_field_descr`).
+    ///
+    /// A nonzero `declaring_struct_key` is that nested STRUCT; 0 is the
+    /// enclosing size record's `type_id`.
+    pub fn packed_struct_key(&self, size_type_id: u64) -> u64 {
+        if self.declaring_struct_key != 0 {
+            self.declaring_struct_key
+        } else {
+            size_type_id
+        }
+    }
+
+    /// Geometry of this row as a `SimpleFieldDescrSpec`.
+    ///
+    /// Does not check `declaring_struct_key`. A parented row must be interned
+    /// under [`Self::packed_struct_key`] rather than treated as a local spec.
+    pub fn field_descr_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
         majit_ir::descr::SimpleFieldDescrSpec {
             index: self.index,
             field_key: self.field_key().to_string(),
@@ -2389,6 +2414,18 @@ impl BhFieldSpec {
         }
     }
 
+    /// The `get_field_descr` arguments this serialized row stands for.
+    /// Valid only for a row already known to be local: a nonzero
+    /// `declaring_struct_key` is the nested STRUCT `all_fielddescrs` passed
+    /// to `get_field_descr`, and must be resolved before this conversion.
+    pub fn simple_field_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
+        debug_assert_eq!(
+            self.declaring_struct_key, 0,
+            "simple_field_spec is a local-row conversion; a parent key must be routed first"
+        );
+        self.field_descr_spec()
+    }
+
     /// Whether two serialized field rows describe the same PyPy
     /// `FieldDescr` layout.  `GcCache.get_field_descr` keys the descriptor
     /// by `(STRUCT, fieldname)`; its synthesized `name` is only the printable
@@ -2398,8 +2435,11 @@ impl BhFieldSpec {
     pub fn same_descr_layout(&self, other: &Self) -> bool {
         // Identity is `(STRUCT, fieldname)` plus geometry. `index` is the
         // analyzer serialization handle, not HeapCache identity, and must
-        // not collapse or split layouts across processes.
+        // not collapse or split layouts across processes. Two otherwise
+        // identical rows owned by different STRUCTs are not one descriptor
+        // (`descr.py get_field_descr` caches by `(STRUCT, fieldname)`).
         self.field_key() == other.field_key()
+            && self.declaring_struct_key == other.declaring_struct_key
             && self.offset == other.offset
             && self.field_size == other.field_size
             && self.field_type == other.field_type
@@ -2463,6 +2503,7 @@ impl BhFieldSpec {
         Self {
             index: fd.index(),
             field_key: fd.field_key().to_string(),
+            declaring_struct_key: 0,
             name: fd.field_name().to_string(),
             offset: fd.offset(),
             field_size: fd.field_size(),
@@ -2611,6 +2652,7 @@ impl BhSizeSpec {
             push_u32(out, field.index);
             push_str(out, &field.name);
             push_str(out, &field.field_key);
+            push_u64(out, field.declaring_struct_key);
             push_u64(
                 out,
                 u64::try_from(field.offset).expect("field offset exceeds u64"),
@@ -2657,6 +2699,7 @@ impl BhSizeSpec {
             let index = cursor.u32();
             let name = cursor.string();
             let field_key = cursor.string();
+            let declaring_struct_key = cursor.u64();
             let offset = cursor.usize_word();
             let field_size = cursor.usize_word();
             let field_type = majit_ir::value::Type::from_char(cursor.u8() as char);
@@ -2676,6 +2719,7 @@ impl BhSizeSpec {
             all_fielddescrs.push(BhFieldSpec {
                 index,
                 field_key,
+                declaring_struct_key,
                 name,
                 offset,
                 field_size,
@@ -2752,6 +2796,7 @@ impl BhSizeSpec {
             let index = cursor.u32();
             let name = cursor.str_ref();
             let field_key = cursor.str_ref();
+            let declaring_struct_key = cursor.u64();
             let offset = cursor.usize_word();
             let field_size = cursor.usize_word();
             let field_type = majit_ir::value::Type::from_char(cursor.u8() as char);
@@ -2772,6 +2817,7 @@ impl BhSizeSpec {
                 index,
                 name,
                 field_key,
+                declaring_struct_key,
                 offset,
                 field_size,
                 field_type,
@@ -2827,6 +2873,9 @@ pub struct StaticParentField {
     pub index: u32,
     pub name: &'static str,
     pub field_key: &'static str,
+    /// Same meaning as `BhFieldSpec.declaring_struct_key`: 0 is the
+    /// enclosing layout's `type_id`; nonzero is the declaring STRUCT.
+    pub declaring_struct_key: u64,
     pub offset: usize,
     pub field_size: usize,
     pub field_type: majit_ir::value::Type,
@@ -2838,6 +2887,44 @@ pub struct StaticParentField {
     pub is_class_word: Option<bool>,
     pub load_is_acquire: bool,
     pub store_is_release: bool,
+}
+
+impl StaticParentField {
+    /// STRUCT key this packed row interned under (`descr.py` `get_field_descr`).
+    pub fn packed_struct_key(&self, size_type_id: u64) -> u64 {
+        if self.declaring_struct_key != 0 {
+            self.declaring_struct_key
+        } else {
+            size_type_id
+        }
+    }
+
+    /// Geometry of this row as a `SimpleFieldDescrSpec`.
+    ///
+    /// A parented row must be interned under [`Self::packed_struct_key`].
+    pub fn field_descr_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
+        let field_key = if self.field_key.is_empty() {
+            self.name.rsplit('.').next().unwrap_or(self.name)
+        } else {
+            self.field_key
+        };
+        majit_ir::descr::SimpleFieldDescrSpec {
+            index: self.index,
+            field_key: field_key.to_string(),
+            is_class_word: self.is_class_word,
+            name: self.name.to_string(),
+            offset: self.offset,
+            field_size: self.field_size,
+            field_type: self.field_type,
+            is_immutable: self.is_immutable,
+            is_quasi_immutable: self.is_quasi_immutable,
+            flag: self.field_flag,
+            virtualizable: false,
+            index_in_parent: self.index_in_parent,
+            load_is_acquire: self.load_is_acquire,
+            store_is_release: self.store_is_release,
+        }
+    }
 }
 
 fn push_u32(out: &mut Vec<u8>, value: u32) {
@@ -2965,6 +3052,7 @@ mod layout_pack_tests {
                 all_fielddescrs: vec![BhFieldSpec {
                     index: 1,
                     field_key: "intval".to_string(),
+                    declaring_struct_key: 0,
                     name: "W_IntObject.intval".to_string(),
                     offset: 16,
                     field_size: 8,
@@ -3027,6 +3115,121 @@ mod layout_pack_tests {
             assert_eq!(static_consumed, leaked.len());
             assert_eq!(layout.owner, "INT_TYPE");
         }
+    }
+
+    #[test]
+    fn pack_roundtrip_keeps_a_nonzero_declaring_struct_key() {
+        let spec = BhSizeSpec {
+            size: 24,
+            type_id: 0xabc,
+            vtable: 0,
+            owner: String::new(),
+            is_gc_managed: true,
+            headerless: false,
+            is_immutable: true,
+            all_fielddescrs: vec![BhFieldSpec {
+                index: 1,
+                field_key: "intval".to_string(),
+                declaring_struct_key: 0xfeed_face_cafe,
+                name: "W_IntObject.intval".to_string(),
+                offset: 16,
+                field_size: 8,
+                field_type: majit_ir::value::Type::Int,
+                field_flag: majit_ir::descr::ArrayFlag::Signed,
+                is_field_signed: true,
+                is_immutable: false,
+                is_quasi_immutable: true,
+                index_in_parent: 0,
+                is_class_word: Some(false),
+                load_is_acquire: false,
+                store_is_release: false,
+            }],
+        };
+        let mut bytes = Vec::new();
+        spec.pack_into(&mut bytes);
+        let (decoded, consumed) = BhSizeSpec::unpack_from(&bytes);
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, spec);
+        assert_eq!(
+            decoded.all_fielddescrs[0].declaring_struct_key,
+            0xfeed_face_cafe
+        );
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let (layout, static_consumed) = BhSizeSpec::read_static(leaked);
+        assert_eq!(static_consumed, leaked.len());
+        assert_eq!(layout.fields[0].declaring_struct_key, 0xfeed_face_cafe);
+    }
+
+    #[test]
+    fn old_style_serde_field_spec_defaults_declaring_struct_key_to_zero() {
+        use serde::de::{Deserialize, IntoDeserializer, value};
+
+        #[derive(Clone)]
+        enum Cell {
+            U64(u64),
+            Bool(bool),
+            Str(&'static str),
+        }
+
+        impl<'de> IntoDeserializer<'de, value::Error> for Cell {
+            type Deserializer = Self;
+            fn into_deserializer(self) -> Self {
+                self
+            }
+        }
+
+        impl<'de> serde::Deserializer<'de> for Cell {
+            type Error = value::Error;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self {
+                    Cell::U64(n) => visitor.visit_u64(n),
+                    Cell::Bool(b) => visitor.visit_bool(b),
+                    Cell::Str(s) => visitor.visit_borrowed_str(s),
+                }
+            }
+
+            fn deserialize_enum<V: serde::de::Visitor<'de>>(
+                self,
+                _name: &'static str,
+                _variants: &'static [&'static str],
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self {
+                    Cell::Str(s) => visitor.visit_enum(s.into_deserializer()),
+                    other => other.deserialize_any(visitor),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct identifier ignored_any
+            }
+        }
+
+        let fields = [
+            ("index", Cell::U64(1)),
+            ("field_key", Cell::Str("intval")),
+            ("name", Cell::Str("W_IntObject.intval")),
+            ("offset", Cell::U64(16)),
+            ("field_size", Cell::U64(8)),
+            ("field_type", Cell::Str("Int")),
+            ("field_flag", Cell::Str("Signed")),
+            ("is_field_signed", Cell::Bool(true)),
+            ("is_immutable", Cell::Bool(false)),
+            ("is_quasi_immutable", Cell::Bool(true)),
+            ("index_in_parent", Cell::U64(0)),
+        ];
+        let decoded = BhFieldSpec::deserialize(value::MapDeserializer::<_, value::Error>::new(
+            fields.into_iter(),
+        ))
+        .expect("old-style serde input omits declaring_struct_key");
+        assert_eq!(decoded.declaring_struct_key, 0);
+        assert_eq!(decoded.field_key(), "intval");
     }
 }
 
@@ -4165,6 +4368,7 @@ pub fn bh_field_spec_from_descr(fd: &dyn majit_ir::descr::FieldDescr) -> BhField
     BhFieldSpec {
         index: fd.index(),
         field_key: fd.field_key().to_string(),
+        declaring_struct_key: 0,
         name: fd.field_name().to_string(),
         offset: fd.offset(),
         field_size: fd.field_size(),
@@ -4383,6 +4587,7 @@ mod tests {
         BhFieldSpec {
             index: 7,
             field_key: "value".to_string(),
+            declaring_struct_key: 0,
             name: name.to_string(),
             offset: 8,
             field_size: 8,
@@ -4501,6 +4706,17 @@ mod tests {
         };
         assert!(header.same_descr_layout(&undeclared));
         assert!(!payload.same_descr_layout(&undeclared));
+    }
+
+    #[test]
+    fn bh_field_layout_splits_on_declaring_struct_key() {
+        let local = test_bh_field("W_IntObject.intval");
+        let mut parented = local.clone();
+        parented.declaring_struct_key = 0x1111;
+        assert!(
+            !local.same_descr_layout(&parented),
+            "rows owned by different STRUCTs are not one descriptor"
+        );
     }
 
     #[test]

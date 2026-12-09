@@ -378,6 +378,143 @@ impl<'a> Lowering<'a> {
     /// flexible GcArray wrapper pointee returns `false` for
     /// [`Self::try_lower_gcarray_ptr_null`]; any other pointee returns
     /// `false` and keeps the unspelled `null_mut`.
+    /// The null value `try_lower_raw_adt_ptr_null` gives a pointer of type
+    /// `dest_ty`, emitted into `mir_bb`'s block. `None` when no arm claims it.
+    pub(in crate::front::mir) fn raw_adt_ptr_null_value(
+        &mut self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        path: &str,
+    ) -> Option<(BlockId, Variable)> {
+        // Default of a raw `*u8` is `ptr::null_mut()` (`rffi.py` `CCHARP`).
+        if !is_core_ptr_null_fun_path(path)
+            && !(is_core_default_path(path) && tyref_is_raw_u8_ptr(dest_ty, self.llbc))
+        {
+            return None;
+        }
+        // The accessor body collapses onto the GC block (`rlist.py` `ll_items`),
+        // so its null arm stays in the same Ref bank as the block arm.
+        if tyref_is_raw_u8_ptr(dest_ty, self.llbc)
+            && !graph_is_items_block_base_accessor(&self.graph.name)
+        {
+            let bb_id = self.emit_bb(mir_bb);
+            let res = emit_ccharp_nullptr(&mut self.graph, bb_id);
+            return Some((bb_id, res));
+        }
+        // `null_mut()` dest `*mut c_void` / `type HKEY = *mut c_void` is
+        // `cast_int_to_ptr(VOIDP, 0)` (`rffi.py` `VOIDP` /
+        // `ann_cast_int_to_ptr` → `SomePtr(VOIDP)`). A GC `null_mut` is
+        // classdef-less `SomeInstance` (`ptr_null_constant`) and cannot
+        // union with the SomePtr int-handle arm (`as_hkey`).
+        if tyref_is_raw_c_void_ptr(dest_ty, self.llbc) {
+            let bb_id = self.emit_bb(mir_bb);
+            let res = emit_voidp_nullptr(&mut self.graph, bb_id);
+            return Some((bb_id, res));
+        }
+        // `null_mut()` dest `void **` (`rffi.py` `VOIDPP`).
+        if tyref_is_raw_c_void_pp(dest_ty, self.llbc) {
+            let bb_id = self.emit_bb(mir_bb);
+            let res = emit_voidpp_nullptr(&mut self.graph, bb_id);
+            return Some((bb_id, res));
+        }
+        // A GC string pointer (`*mut Utf8Str`) is `SomeString`. `null_mut`
+        // annotates as a classdef-less `SomeInstance` (`ptr_null_constant`).
+        // Recast onto the str-family pointee the way `option_niche_null_cast`
+        // recasts Option-string None (`push_niche_null`);
+        // `cast_instance_intrinsic` then carries the operand's `can_be_none`.
+        // The return merge is `SomeString ∪ SomeString`, not
+        // `Instance(classdef-less) ∪ String`.
+        if let Some(spelling) = tyref_raw_ptr_to_str_family_spelling(dest_ty, self.llbc) {
+            let pointee = spelling
+                .strip_prefix("*mut ")
+                .or_else(|| spelling.strip_prefix("*const "))
+                .unwrap_or(spelling.as_str())
+                .trim()
+                .to_string();
+            let recast_ty = self.value_type_of(dest_ty);
+            let bb_id = self.emit_bb(mir_bb);
+            let res = self
+                .graph
+                .push_niche_null(bb_id, Some(&(pointee, recast_ty)));
+            return Some((bb_id, res));
+        }
+        // `null_mut()` dest GCREF (`*mut GCREFOpaque` / `header::GCREF` /
+        // `llmemory.GCREF`) is `_some_erased` (`rerased.py`) /
+        // `cast_instance_to_gcref` (`annlowlevel.py`). `ptr_null_constant`
+        // is a non-constant classdef-less `SomeInstance`; recast onto
+        // GCREF the way the Utf8Str dest recast recasts onto SomeString.
+        // `cast_instance_intrinsic` then returns
+        // `lltype_to_annotation(GCREF)` (`SomePtr`), not a constant
+        // nullptr. Family union is `SomePtr ∪ SomePtr`, not
+        // `Instance(None) ∪ SomePtr`.
+        if tyref_is_gcref_spelling(dest_ty, self.llbc) {
+            // `recast_instance_to_gcref` / `cast_instance_call("GCREF")`
+            // stamps `ValueType::Ref(Some("GCREF"))` so a later
+            // GCREF→GCREF aliases (`src_already_gcref`).
+            // `tyref_to_value_type_with` keeps `GCREFOpaque` / `*mut u8`
+            // as `Ref(None)`; only VOIDP and `ty_is_raw_address` are Int.
+            let recast_ty = ValueType::Ref(Some("GCREF".to_string()));
+            let bb_id = self.emit_bb(mir_bb);
+            let res = self
+                .graph
+                .push_niche_null(bb_id, Some(&("GCREF".to_string(), recast_ty)));
+            return Some((bb_id, res));
+        }
+        // `null_mut()` dest `*mut ItemsBlock` is the object-item GcArray
+        // (`rlist.py` `FixedSizeListRepr` / `ll_fixed_items`). Residual
+        // `ptr_null_constant` of that root is a classdef-less Instance
+        // (`getuniqueclassdef_for_struct_root` refuses ItemsBlock). Recast
+        // onto the pointee the way the Utf8Str dest recast recasts onto
+        // SomeString; `cast_instance_intrinsic` projects it as `SomeList`
+        // (`project_cast_root`). Family union is `SomeList ∪ SomeList`,
+        // not `Instance(classdef-less) ∪ List`. `rlist.py`
+        // `AbstractBaseListRepr.convert_const(None)` is `null_const()` /
+        // `BaseListRepr.null_const` `nullptr(self.LIST)`; `model.py`
+        // `SomeList.noneify` is the list itself. Takes precedence over
+        // the spelled-GC tail (`push_null_gc_ptr_with_spelling`).
+        if let Some(cast) = self.object_items_list_ptr_null_cast(dest_ty) {
+            let bb_id = self.emit_bb(mir_bb);
+            let res = self.graph.push_niche_null(bb_id, Some(&cast));
+            return Some((bb_id, res));
+        }
+        if let Some(spelling) = self.raw_adt_ptr_null_spelling(dest_ty) {
+            let bb_id = self.emit_bb(mir_bb);
+            let res = self
+                .graph
+                .push_null_raw_ptr_with_spelling(bb_id, spelling.as_deref());
+            return Some((bb_id, res));
+        }
+        // A declared two-field `{integer, [T; 0]}` GcArray
+        // (`TypedItemsBlock`) is `lltype.nullptr(GcArray(ITEM))`:
+        // `try_lower_gcarray_ptr_null` emits `cast_int_to_ptr`. A spelled
+        // `core.ptr.null_mut` of the wrapper class would steal that dest.
+        if self.tyref_is_scalar_flexible_gcarray(dest_ty) {
+            return None;
+        }
+        if !is_core_ptr_null_fun_path(path) {
+            return None;
+        }
+        // A flexible GcArray wrapper pointee is left to
+        // `try_lower_gcarray_ptr_null` (`lltype.nullptr(GcArray(ITEM))`).
+        if self.tyref_scalar_flexible_gcarray_item(dest_ty).is_some() {
+            return None;
+        }
+        let Some(root) = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves) else {
+            return None;
+        };
+        let dest_vt = self.value_type_of(dest_ty);
+        if dest_vt != ValueType::Ref(Some(root.clone())) {
+            return None;
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let res = self.graph.push_null_gc_ptr_with_spelling(
+            bb_id,
+            &root,
+            ValueType::Ref(Some(root.clone())),
+        );
+        Some((bb_id, res))
+    }
+
     pub(in crate::front::mir) fn try_lower_raw_adt_ptr_null(
         &mut self,
         mir_bb: usize,
@@ -394,164 +531,9 @@ impl<'a> Lowering<'a> {
         let Some(path) = regular_call_name_path(reg, self.llbc) else {
             return Ok(false);
         };
-        // Default of a raw `*u8` is `ptr::null_mut()` (`rffi.py` `CCHARP`).
-        if !is_core_ptr_null_fun_path(&path)
-            && !(is_core_default_path(&path) && tyref_is_raw_u8_ptr(&call.dest.ty, self.llbc))
-        {
-            return Ok(false);
-        }
-        // The accessor body collapses onto the GC block (`rlist.py` `ll_items`),
-        // so its null arm stays in the same Ref bank as the block arm.
-        if tyref_is_raw_u8_ptr(&call.dest.ty, self.llbc)
-            && !graph_is_items_block_base_accessor(&self.graph.name)
-        {
-            let bb_id = self.emit_bb(mir_bb);
-            let res = emit_ccharp_nullptr(&mut self.graph, bb_id);
-            self.local_var[dest_local] = Some(LocalValue::One(res));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
-        // `null_mut()` dest `*mut c_void` / `type HKEY = *mut c_void` is
-        // `cast_int_to_ptr(VOIDP, 0)` (`rffi.py` `VOIDP` /
-        // `ann_cast_int_to_ptr` → `SomePtr(VOIDP)`). A GC `null_mut` is
-        // classdef-less `SomeInstance` (`ptr_null_constant`) and cannot
-        // union with the SomePtr int-handle arm (`as_hkey`).
-        if tyref_is_raw_c_void_ptr(&call.dest.ty, self.llbc) {
-            let bb_id = self.emit_bb(mir_bb);
-            let res = emit_voidp_nullptr(&mut self.graph, bb_id);
-            self.local_var[dest_local] = Some(LocalValue::One(res));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
-        // `null_mut()` dest `void **` (`rffi.py` `VOIDPP`).
-        if tyref_is_raw_c_void_pp(&call.dest.ty, self.llbc) {
-            let bb_id = self.emit_bb(mir_bb);
-            let res = emit_voidpp_nullptr(&mut self.graph, bb_id);
-            self.local_var[dest_local] = Some(LocalValue::One(res));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
-        // A GC string pointer (`*mut Utf8Str`) is `SomeString`. `null_mut`
-        // annotates as a classdef-less `SomeInstance` (`ptr_null_constant`).
-        // Recast onto the str-family pointee the way `option_niche_null_cast`
-        // recasts Option-string None (`push_niche_null`);
-        // `cast_instance_intrinsic` then carries the operand's `can_be_none`.
-        // The return merge is `SomeString ∪ SomeString`, not
-        // `Instance(classdef-less) ∪ String`.
-        if let Some(spelling) = tyref_raw_ptr_to_str_family_spelling(&call.dest.ty, self.llbc) {
-            let pointee = spelling
-                .strip_prefix("*mut ")
-                .or_else(|| spelling.strip_prefix("*const "))
-                .unwrap_or(spelling.as_str())
-                .trim()
-                .to_string();
-            let recast_ty = self.value_type_of(&call.dest.ty);
-            let bb_id = self.emit_bb(mir_bb);
-            let res = self
-                .graph
-                .push_niche_null(bb_id, Some(&(pointee, recast_ty)));
-            self.local_var[dest_local] = Some(LocalValue::One(res));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
-        // `null_mut()` dest GCREF (`*mut GCREFOpaque` / `header::GCREF` /
-        // `llmemory.GCREF`) is `_some_erased` (`rerased.py`) /
-        // `cast_instance_to_gcref` (`annlowlevel.py`). `ptr_null_constant`
-        // is a non-constant classdef-less `SomeInstance`; recast onto
-        // GCREF the way the Utf8Str dest recast recasts onto SomeString.
-        // `cast_instance_intrinsic` then returns
-        // `lltype_to_annotation(GCREF)` (`SomePtr`), not a constant
-        // nullptr. Family union is `SomePtr ∪ SomePtr`, not
-        // `Instance(None) ∪ SomePtr`.
-        if tyref_is_gcref_spelling(&call.dest.ty, self.llbc) {
-            // `recast_instance_to_gcref` / `cast_instance_call("GCREF")`
-            // stamps `ValueType::Ref(Some("GCREF"))` so a later
-            // GCREF→GCREF aliases (`src_already_gcref`).
-            // `tyref_to_value_type_with` keeps `GCREFOpaque` / `*mut u8`
-            // as `Ref(None)`; only VOIDP and `ty_is_raw_address` are Int.
-            let recast_ty = ValueType::Ref(Some("GCREF".to_string()));
-            let bb_id = self.emit_bb(mir_bb);
-            let res = self
-                .graph
-                .push_niche_null(bb_id, Some(&("GCREF".to_string(), recast_ty)));
-            self.local_var[dest_local] = Some(LocalValue::One(res));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
-        // `null_mut()` dest `*mut ItemsBlock` is the object-item GcArray
-        // (`rlist.py` `FixedSizeListRepr` / `ll_fixed_items`). Residual
-        // `ptr_null_constant` of that root is a classdef-less Instance
-        // (`getuniqueclassdef_for_struct_root` refuses ItemsBlock). Recast
-        // onto the pointee the way the Utf8Str dest recast recasts onto
-        // SomeString; `cast_instance_intrinsic` projects it as `SomeList`
-        // (`project_cast_root`). Family union is `SomeList ∪ SomeList`,
-        // not `Instance(classdef-less) ∪ List`. `rlist.py`
-        // `AbstractBaseListRepr.convert_const(None)` is `null_const()` /
-        // `BaseListRepr.null_const` `nullptr(self.LIST)`; `model.py`
-        // `SomeList.noneify` is the list itself. Takes precedence over
-        // the spelled-GC tail (`push_null_gc_ptr_with_spelling`).
-        if let Some(cast) = self.object_items_list_ptr_null_cast(&call.dest.ty) {
-            let bb_id = self.emit_bb(mir_bb);
-            let res = self.graph.push_niche_null(bb_id, Some(&cast));
-            self.local_var[dest_local] = Some(LocalValue::One(res));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
-        if let Some(spelling) = self.raw_adt_ptr_null_spelling(&call.dest.ty) {
-            let bb_id = self.emit_bb(mir_bb);
-            let res = self
-                .graph
-                .push_null_raw_ptr_with_spelling(bb_id, spelling.as_deref());
-            self.local_var[dest_local] = Some(LocalValue::One(res));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
-        // A declared two-field `{integer, [T; 0]}` GcArray
-        // (`TypedItemsBlock`) is `lltype.nullptr(GcArray(ITEM))`:
-        // `try_lower_gcarray_ptr_null` emits `cast_int_to_ptr`. A spelled
-        // `core.ptr.null_mut` of the wrapper class would steal that dest.
-        if self.tyref_is_scalar_flexible_gcarray(&call.dest.ty) {
-            return Ok(false);
-        }
-        if !is_core_ptr_null_fun_path(&path) {
-            return Ok(false);
-        }
-        // A flexible GcArray wrapper pointee is left to
-        // `try_lower_gcarray_ptr_null` (`lltype.nullptr(GcArray(ITEM))`).
-        if self
-            .tyref_scalar_flexible_gcarray_item(&call.dest.ty)
-            .is_some()
-        {
-            return Ok(false);
-        }
-        let Some(root) = tyref_class_root_with(&call.dest.ty, self.llbc, self.tombstoned_leaves)
-        else {
+        let Some((bb_id, res)) = self.raw_adt_ptr_null_value(mir_bb, &call.dest.ty, &path) else {
             return Ok(false);
         };
-        let dest_vt = self.value_type_of(&call.dest.ty);
-        if dest_vt != ValueType::Ref(Some(root.clone())) {
-            return Ok(false);
-        }
-        let bb_id = self.emit_bb(mir_bb);
-        let res = self.graph.push_null_gc_ptr_with_spelling(
-            bb_id,
-            &root,
-            ValueType::Ref(Some(root.clone())),
-        );
         self.local_var[dest_local] = Some(LocalValue::One(res));
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;

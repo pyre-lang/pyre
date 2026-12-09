@@ -209,6 +209,12 @@ pub const fn null_mutate_lock() -> AtomicPtr<QuasiImmutLock> {
     AtomicPtr::new(std::ptr::null_mut())
 }
 
+/// Initial value of an owner's `mutate_<name>` word.
+pub const NULL_MUTATE_WORD: AtomicPtr<QuasiImmut> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Initial value of the lock word declared immediately after it.
+pub const NULL_MUTATE_LOCK: AtomicPtr<QuasiImmutLock> = AtomicPtr::new(std::ptr::null_mut());
+
 /// `offset_of!(Owner, lock) == offset_of!(Owner, word) + WORD`: the pair `from_mutate_word` relies on.
 #[macro_export]
 macro_rules! quasi_immut_words {

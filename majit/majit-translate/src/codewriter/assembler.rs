@@ -5693,10 +5693,22 @@ fn bh_field_lookup(cc: &CallControl, field: &crate::model::FieldDescriptor) -> B
         let full_name = bh_field_name(owner, &field.name);
         // `descr.py get_field_descr` is `getattr(STRUCT, fieldname)`:
         // only the STRUCT's own field, never a nested `inner.fieldname`.
-        if let Some(spec) = parent_spec
-            .all_fielddescrs
-            .iter()
-            .find(|spec| spec.name == full_name || spec.field_key() == field.name)
+        // Parent-owned flattened rows use the nested STRUCT's local name
+        // (`all_fielddescrs` / `get_field_descr`); they match a dotted
+        // inherited path via `declaring_owner_of_dotted_leaf`, not
+        // `getattr(Child, "x")`.
+        if let Some(spec) = parent_spec.all_fielddescrs.iter().find(|spec| {
+            spec.declaring_struct_key == 0
+                && (spec.name == full_name || spec.field_key() == field.name)
+        }) {
+            return BhFieldLookup::Parent(spec.clone());
+        }
+        if let Some((_, local)) =
+            crate::codewriter::heaptracker::declaring_owner_of_dotted_leaf(cc, owner, &field.name)
+            && let Some(spec) = parent_spec
+                .all_fielddescrs
+                .iter()
+                .find(|spec| spec.declaring_struct_key != 0 && spec.field_key() == local)
         {
             return BhFieldLookup::Parent(spec.clone());
         }
@@ -5889,6 +5901,7 @@ fn bh_field_spec_from_parts(
     index: u32,
     owner: &str,
     field_name: &str,
+    declaring_struct_key: u64,
     offset: usize,
     field_size: usize,
     field_type: majit_ir::value::Type,
@@ -5903,6 +5916,7 @@ fn bh_field_spec_from_parts(
     crate::jitcode::BhFieldSpec {
         index,
         field_key: field_name.to_string(),
+        declaring_struct_key,
         name: bh_field_name(owner, field_name),
         offset,
         field_size,
@@ -5992,6 +6006,14 @@ fn bh_size_type_id(owner: &str, layout_owner: &str, is_gc_managed: bool) -> u64 
     } else {
         definition_path_type_id(layout_owner, is_gc_managed)
     }
+}
+
+/// `LLType::Struct` key of a nested declaring owner (`descr.py`
+/// `get_field_descr` cache[STRUCT]). Same hasher `BhSizeSpec.type_id`
+/// uses for that spelling.
+fn bh_declaring_struct_key(cc: &CallControl, owner: &str) -> u64 {
+    let (is_gc_managed, _) = cc.struct_storage_for(owner).unwrap_or((true, false));
+    bh_size_type_id(owner, owner, is_gc_managed)
 }
 
 /// Hash a crate-stripped definition path for a low-level struct identity.
@@ -6319,6 +6341,7 @@ fn minted_exception_instance_layout(
                 index as u32,
                 class_key,
                 field.name.as_ref(),
+                0,
                 offset,
                 field.size,
                 ty,
@@ -6557,6 +6580,7 @@ pub(crate) fn bh_size_spec_for(
                 template_owner,
                 "__discriminant",
                 0,
+                0,
                 8,
                 majit_ir::value::Type::Int,
                 majit_ir::descr::ArrayFlag::Signed,
@@ -6584,6 +6608,7 @@ pub(crate) fn bh_size_spec_for(
             index as u32,
             template_owner,
             "__pos_0",
+            0,
             8,
             8,
             majit_ir::value::Type::Ref,
@@ -6739,6 +6764,7 @@ fn inherited_enum_tag_spec(
         0,
         &canonical_variant_owner,
         "__discriminant",
+        0,
         tag.offset,
         tag.field_size,
         tag.field_type,
@@ -6764,7 +6790,7 @@ fn bh_all_field_specs_for_struct_id(
     owner_sid: Option<majit_ir::descr::StructId>,
 ) -> Vec<crate::jitcode::BhFieldSpec> {
     let mut specs = Vec::new();
-    bh_all_field_specs_for_struct_into(cc, owner, owner, "", 0, &mut specs, owner_sid);
+    bh_all_field_specs_for_struct_into(cc, owner, owner, "", 0, &mut specs, owner_sid, 0);
     specs
 }
 
@@ -6776,6 +6802,64 @@ fn bh_all_field_specs_for_struct_id(
 /// the payload from SizeDescr.
 fn bh_nested_struct_to_flatten(cc: &CallControl, type_str: &str) -> bool {
     !crate::vec_layout::field_layout_is_inline_vec(type_str) && cc.is_known_struct(type_str)
+}
+
+/// Recurse into a nested STRUCT. Offset-zero first-field hops reset the
+/// leaf spelling and set `declaring_struct_key` to that nested STRUCT
+/// (`heaptracker.py all_fielddescrs` + `descr.py get_field_descr`).
+/// Any other nested STRUCT keeps the dotted child prefix and key 0.
+fn bh_flatten_nested_struct_into(
+    cc: &CallControl,
+    root_owner: &str,
+    owner: &str,
+    field_prefix: &str,
+    field_name: &str,
+    inner_owner: &str,
+    nested_offset: usize,
+    specs: &mut Vec<crate::jitcode::BhFieldSpec>,
+) {
+    let on_first_chain = field_prefix.is_empty()
+        && crate::codewriter::heaptracker::first_offset_zero_nested_struct(cc, owner, field_name)
+            .is_some();
+    if on_first_chain {
+        let nested_key = bh_declaring_struct_key(cc, inner_owner);
+        bh_all_field_specs_for_struct_into(
+            cc,
+            root_owner,
+            inner_owner,
+            "",
+            nested_offset,
+            specs,
+            None,
+            nested_key,
+        );
+    } else {
+        let nested_prefix = format!("{field_prefix}{field_name}.");
+        bh_all_field_specs_for_struct_into(
+            cc,
+            root_owner,
+            inner_owner,
+            &nested_prefix,
+            nested_offset,
+            specs,
+            None,
+            0,
+        );
+    }
+}
+
+fn bh_skip_flattened_field(
+    cc: &CallControl,
+    root_owner: &str,
+    owner: &str,
+    emit_key: &str,
+    local_name: &str,
+    declaring_struct_key: u64,
+) -> bool {
+    crate::codewriter::heaptracker::is_header_word(cc, root_owner, emit_key)
+        || (declaring_struct_key != 0
+            && crate::codewriter::heaptracker::is_header_word(cc, owner, local_name))
+        || local_name.starts_with("c__pad")
 }
 
 /// Build the variant-owned portion of the explicit `Result<T, PyError>` /
@@ -6821,6 +6905,7 @@ fn bh_result_variant_field_specs(
             index as u32,
             owner,
             field_name,
+            0,
             offset,
             field_size,
             field_type,
@@ -6854,7 +6939,13 @@ fn bh_all_field_specs_for_struct_into(
     base_offset: usize,
     specs: &mut Vec<crate::jitcode::BhFieldSpec>,
     owner_sid: Option<majit_ir::descr::StructId>,
+    declaring_struct_key: u64,
 ) {
+    let emit_owner = if declaring_struct_key != 0 {
+        owner
+    } else {
+        root_owner
+    };
     let layout = if let Some(sid) = owner_sid {
         cc.struct_layout_for_id(sid)
     } else {
@@ -6881,8 +6972,14 @@ fn bh_all_field_specs_for_struct_into(
             // leaf of this flattened list (`descr.py get_field_descr`).
             let field_key = format!("{field_prefix}{}", fl.name);
             if fl.field_type == majit_ir::value::Type::Void
-                || crate::codewriter::heaptracker::is_header_word(cc, root_owner, &field_key)
-                || fl.name.starts_with("c__pad")
+                || bh_skip_flattened_field(
+                    cc,
+                    root_owner,
+                    owner,
+                    &field_key,
+                    &fl.name,
+                    declaring_struct_key,
+                )
             {
                 continue;
             }
@@ -6898,15 +6995,15 @@ fn bh_all_field_specs_for_struct_into(
                     .map(|row| row.ty.as_str())
                     && bh_nested_struct_to_flatten(cc, inner_owner)
                 {
-                    let nested_prefix = format!("{field_prefix}{}.", fl.name);
-                    bh_all_field_specs_for_struct_into(
+                    bh_flatten_nested_struct_into(
                         cc,
                         root_owner,
+                        owner,
+                        field_prefix,
+                        &fl.name,
                         inner_owner,
-                        &nested_prefix,
                         base_offset + fl.offset,
                         specs,
-                        None,
                     );
                     continue;
                 }
@@ -6924,8 +7021,9 @@ fn bh_all_field_specs_for_struct_into(
                 .any(|row| row.is_atomic && row.name == fl.name);
             specs.push(bh_field_spec_from_parts(
                 index_in_parent as u32,
-                root_owner,
+                emit_owner,
                 &field_key,
+                declaring_struct_key,
                 base_offset + fl.offset,
                 fl.size,
                 field_type,
@@ -6972,9 +7070,14 @@ fn bh_all_field_specs_for_struct_into(
         let align = scalar_align(field_size);
         offset = (offset + align - 1) & !(align - 1);
         let field_key = format!("{field_prefix}{field_name}");
-        let is_skipped_field =
-            crate::codewriter::heaptracker::is_header_word(cc, root_owner, &field_key)
-                || field_name.starts_with("c__pad");
+        let is_skipped_field = bh_skip_flattened_field(
+            cc,
+            root_owner,
+            owner,
+            &field_key,
+            field_name,
+            declaring_struct_key,
+        );
         if !is_skipped_field {
             if field_flag == majit_ir::descr::ArrayFlag::Struct
                 && bh_nested_struct_to_flatten(cc, field_type_str)
@@ -6982,15 +7085,15 @@ fn bh_all_field_specs_for_struct_into(
                 // `heaptracker.py` recursive flatten for nested structs.
                 // `field_type_str` is the inner owner name in this textual
                 // path.
-                let nested_prefix = format!("{field_prefix}{field_name}.");
-                bh_all_field_specs_for_struct_into(
+                bh_flatten_nested_struct_into(
                     cc,
                     root_owner,
+                    owner,
+                    field_prefix,
+                    field_name,
                     field_type_str,
-                    &nested_prefix,
                     base_offset + offset,
                     specs,
-                    None,
                 );
             } else {
                 let index_in_parent = specs.len();
@@ -7005,8 +7108,9 @@ fn bh_all_field_specs_for_struct_into(
                 let is_quasi = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
                 specs.push(bh_field_spec_from_parts(
                     index_in_parent as u32,
-                    root_owner,
+                    emit_owner,
                     &field_key,
+                    declaring_struct_key,
                     base_offset + offset,
                     field_size,
                     field_type,
@@ -8352,6 +8456,84 @@ mod tests {
                 .any(|k| k == "ob_header.ob_type" || k == "ob_type"),
             "first-field-chain typeptr stays out of flatten: {float_keys:?}"
         );
+    }
+
+    fn g9s3_layout_cc(rows: &[(&str, &[(&str, &str)])]) -> crate::call::CallControl {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        let mut known = std::collections::HashSet::new();
+        for (owner, fs) in rows {
+            known.insert((*owner).to_string());
+            fields.fields.insert(
+                (*owner).to_string(),
+                fs.iter()
+                    .map(|(n, t)| ((*n).to_string(), (*t).to_string()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        cc.set_known_struct_names(known);
+        cc.set_struct_fields(fields);
+        cc
+    }
+
+    /// Offset-zero first nested STRUCT emits `(Parent, x)` with the child's
+    /// absolute offset and flattened slot (`all_fielddescrs` / `get_field_descr`).
+    #[test]
+    fn walker_emits_parent_owned_row_for_offset_zero_first_nested() {
+        let cc = g9s3_layout_cc(&[
+            ("g9s3_w_Parent", &[("x", "i64")]),
+            ("g9s3_w_Child", &[("base", "g9s3_w_Parent"), ("y", "i64")]),
+        ]);
+        let specs = bh_all_field_specs_for_struct(&cc, "g9s3_w_Child");
+        assert_eq!(specs.len(), 2, "{specs:?}");
+        let parent_key = bh_declaring_struct_key(&cc, "g9s3_w_Parent");
+        assert_ne!(parent_key, 0);
+        assert_eq!(specs[0].field_key(), "x");
+        assert_eq!(specs[0].declaring_struct_key, parent_key);
+        assert_eq!(specs[0].offset, 0);
+        assert_eq!(specs[0].index_in_parent, 0);
+        assert_eq!(specs[1].field_key(), "y");
+        assert_eq!(specs[1].declaring_struct_key, 0);
+        assert_eq!(specs[1].offset, 8);
+        assert_eq!(specs[1].index_in_parent, 1);
+    }
+
+    #[test]
+    fn walker_replaces_declaring_key_on_a_second_first_chain_hop() {
+        let cc = g9s3_layout_cc(&[
+            ("g9s3_w2_Parent", &[("x", "i64")]),
+            ("g9s3_w2_Mid", &[("base", "g9s3_w2_Parent")]),
+            ("g9s3_w2_Child", &[("base", "g9s3_w2_Mid"), ("y", "i64")]),
+        ]);
+        let specs = bh_all_field_specs_for_struct(&cc, "g9s3_w2_Child");
+        let parent_key = bh_declaring_struct_key(&cc, "g9s3_w2_Parent");
+        assert_eq!(specs[0].field_key(), "x");
+        assert_eq!(specs[0].declaring_struct_key, parent_key);
+        assert_eq!(specs[0].offset, 0);
+        assert_eq!(specs[0].index_in_parent, 0);
+        assert_eq!(specs[1].field_key(), "y");
+        assert_eq!(specs[1].declaring_struct_key, 0);
+    }
+
+    /// A later nested STRUCT keeps the dotted child spelling and key 0
+    /// (`Transformer.rewrite_op_getsubstruct` still accepts only raw owners).
+    #[test]
+    fn walker_keeps_non_first_nested_child_owned() {
+        let cc = g9s3_layout_cc(&[
+            ("g9s3_wnf_Nested", &[("x", "i64")]),
+            (
+                "g9s3_wnf_Child",
+                &[("y", "i64"), ("nested", "g9s3_wnf_Nested")],
+            ),
+        ]);
+        let specs = bh_all_field_specs_for_struct(&cc, "g9s3_wnf_Child");
+        assert_eq!(specs.len(), 2, "{specs:?}");
+        assert_eq!(specs[0].field_key(), "y");
+        assert_eq!(specs[0].declaring_struct_key, 0);
+        assert_eq!(specs[1].field_key(), "nested.x");
+        assert_eq!(specs[1].declaring_struct_key, 0);
+        assert_eq!(specs[1].offset, 8);
+        assert_eq!(specs[1].index_in_parent, 1);
     }
 
     /// `descr.py get_type_flag` of the canonical RustVec header-pointer

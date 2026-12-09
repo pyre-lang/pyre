@@ -4751,6 +4751,7 @@ mod tests {
                 all_fielddescrs: vec![BhFieldSpec {
                     index: 0,
                     field_key: "slot".to_string(),
+                    declaring_struct_key: 0,
                     name: "Packed.slot".to_string(),
                     offset: 16,
                     field_size: 8,

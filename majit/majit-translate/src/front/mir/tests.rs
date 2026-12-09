@@ -32987,6 +32987,665 @@ fn null_mut_of_raw_struct_is_null_raw_without_cast() {
     );
 }
 
+fn sparse_by_def_id(entries: Vec<(u64, serde_json::Value)>) -> Vec<serde_json::Value> {
+    let max = entries.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    let mut out = vec![serde_json::Value::Null; max as usize + 1];
+    for (id, value) in entries {
+        out[id as usize] = value;
+    }
+    out
+}
+
+fn interior_global_place(id: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "kind": {"Global": {"generics": empty_generics(), "id": id}},
+        "ty": ty
+    })
+}
+
+fn interior_storage_live(local: u64) -> serde_json::Value {
+    interior_stmt(serde_json::json!({"StorageLive": local}))
+}
+
+fn interior_storage_dead(local: u64) -> serde_json::Value {
+    interior_stmt(serde_json::json!({"StorageDead": local}))
+}
+
+fn flavor_raw_r_global(def_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": interior_meta(&["fixture", "_alloc_flavor_R"], true),
+        "global_kind": "NamedConst",
+        "value": {"Value": [1, [{"Str": "raw"}, {"Ref": [
+            "Erased",
+            {"Scalar": {"Integer": {"Unsigned": "U8"}}},
+            "Shared"
+        ]}]]}
+    })
+}
+
+fn named_const_ptr_global(
+    def_id: u64,
+    leaf: &str,
+    global_kind: serde_json::Value,
+    ty: &serde_json::Value,
+    init: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": interior_meta(&["fixture", leaf], true),
+        "global_kind": global_kind,
+        "ty": ty,
+        "value": {"Value": [0, [{"Call": [
+            {"kind": {"Fun": init}, "generics": empty_generics()},
+            []
+        ]}, ty]]}
+    })
+}
+
+fn with_global_initializer(mut fun: serde_json::Value, global_id: u64) -> serde_json::Value {
+    fun["src"] = serde_json::json!({"GlobalInitializer": {"id": global_id}});
+    fun
+}
+
+fn atomic_ptr_ty(atomic_id: u64, r_ptr: &serde_json::Value) -> serde_json::Value {
+    interior_adt_with(atomic_id, vec![r_ptr.clone()])
+}
+
+fn r_host_atomic_types() -> (
+    Vec<serde_json::Value>,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+) {
+    let r_adt = interior_adt(0);
+    let host_adt = interior_adt(1);
+    let r_ptr = interior_raw_mut(r_adt.clone());
+    let host_ptr = interior_raw_mut(host_adt.clone());
+    let atomic_ty = atomic_ptr_ty(2, &r_ptr);
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "R"],
+            &[("tag", interior_i64())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Host"],
+            &[("word", r_ptr.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        serde_json::json!({
+            "def_id": 2,
+            "item_meta": interior_meta(&["core", "sync", "atomic", "Atomic"], false),
+            "kind": "Opaque"
+        }),
+    ];
+    (types, r_ptr, host_ptr, host_adt, atomic_ty)
+}
+
+fn null_mut_atomic_init(
+    def_id: u64,
+    leaf: &str,
+    null_mut_fun: u64,
+    atomic_new_fun: u64,
+    r_ptr: &serde_json::Value,
+    atomic_ty: &serde_json::Value,
+    unwind: u64,
+) -> serde_json::Value {
+    with_global_initializer(
+        interior_fun_at(
+            def_id,
+            &["fixture", leaf],
+            0,
+            vec![],
+            atomic_ty.clone(),
+            vec![
+                interior_local(0, None, atomic_ty),
+                interior_local(1, None, r_ptr),
+            ],
+            vec![
+                interior_bb(
+                    vec![interior_storage_live(0), interior_storage_live(1)],
+                    interior_call(null_mut_fun, vec![], interior_place(1, r_ptr), 1, unwind),
+                ),
+                interior_bb(
+                    vec![],
+                    interior_call(
+                        atomic_new_fun,
+                        vec![serde_json::json!({"Move": interior_place(1, r_ptr)})],
+                        interior_place(0, atomic_ty),
+                        2,
+                        unwind,
+                    ),
+                ),
+                interior_bb(vec![interior_storage_dead(1)], interior_return()),
+                interior_bb(vec![], interior_unwind()),
+            ],
+        ),
+        1,
+    )
+}
+
+fn store_from_global(
+    def_id: u64,
+    name: &str,
+    host_ptr: &serde_json::Value,
+    host_adt: &serde_json::Value,
+    field_ty: &serde_json::Value,
+    global_id: u64,
+    global_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let unit = interior_unit_ty();
+    interior_fun_at(
+        def_id,
+        &["fixture", name],
+        1,
+        vec![host_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("h"), host_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_field(1, host_ptr, host_adt, field_ty, 0),
+                interior_use(interior_global_place(global_id, global_ty)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn store_from_inline_atomic_null(
+    def_id: u64,
+    null_mut_fun: u64,
+    atomic_new_fun: u64,
+    host_ptr: &serde_json::Value,
+    host_adt: &serde_json::Value,
+    r_ptr: &serde_json::Value,
+    atomic_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let unit = interior_unit_ty();
+    interior_fun_at(
+        def_id,
+        &["fixture", "store_from_inline"],
+        1,
+        vec![host_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("h"), host_ptr),
+            interior_local(2, None, r_ptr),
+            interior_local(3, None, atomic_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(null_mut_fun, vec![], interior_place(2, r_ptr), 1, 3),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(
+                    atomic_new_fun,
+                    vec![serde_json::json!({"Move": interior_place(2, r_ptr)})],
+                    interior_place(3, atomic_ty),
+                    2,
+                    3,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_field(1, host_ptr, host_adt, r_ptr, 0),
+                    interior_use(interior_place(3, atomic_ty)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn field_write_value<'a>(
+    ops: &[&'a crate::model::SpaceOperation],
+    field: &str,
+) -> crate::flowspace::model::Variable {
+    ops.iter()
+        .find_map(|op| match &op.kind {
+            crate::model::OpKind::FieldWrite {
+                field: f, value, ..
+            } if f.name == field => value.as_variable().cloned(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected FieldWrite {field}; ops={ops:?}"))
+}
+
+fn defining_op<'a>(
+    ops: &[&'a crate::model::SpaceOperation],
+    var: &crate::flowspace::model::Variable,
+) -> &'a crate::model::SpaceOperation {
+    ops.iter()
+        .copied()
+        .find(|op| op.result.as_ref() == Some(var))
+        .unwrap_or_else(|| panic!("no defining op for {var:?}; ops={ops:?}"))
+}
+
+fn call_target_and_ty(
+    op: &crate::model::SpaceOperation,
+) -> (&crate::model::CallTarget, &crate::model::ValueType) {
+    match &op.kind {
+        crate::model::OpKind::Call {
+            target, result_ty, ..
+        } => (target, result_ty),
+        other => panic!("expected Call, got {other:?}"),
+    }
+}
+
+fn has_nullary_path_leaf(ops: &[&crate::model::SpaceOperation], leaf: &str) -> bool {
+    ops.iter().any(|op| match &op.kind {
+        crate::model::OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if args.is_empty() => segments.last().map(String::as_str) == Some(leaf),
+        _ => false,
+    })
+}
+
+/// `const C: AtomicPtr<R> = AtomicPtr::new(null_mut())` of a flavor-raw `R`
+/// reads as the inline `null_mut` / `AtomicPtr::new` spelling.
+#[test]
+fn named_const_atomic_null_reads_as_the_inline_null() {
+    let (types, r_ptr, host_ptr, host_adt, atomic_ty) = r_host_atomic_types();
+    let null_mut = interior_opaque(2, &["core", "ptr", "null_mut"], vec![], r_ptr.clone());
+    let atomic_new = interior_opaque(
+        3,
+        &["core", "sync", "atomic", "<Impl>", "new"],
+        vec![r_ptr.clone()],
+        atomic_ty.clone(),
+    );
+    let init = null_mut_atomic_init(4, "C", 2, 3, &r_ptr, &atomic_ty, 3);
+    let from_const = store_from_global(
+        0,
+        "store_from_const",
+        &host_ptr,
+        &host_adt,
+        &r_ptr,
+        1,
+        &atomic_ty,
+    );
+    let from_inline =
+        store_from_inline_atomic_null(1, 2, 3, &host_ptr, &host_adt, &r_ptr, &atomic_ty);
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        types,
+        sparse_by_def_id(vec![
+            (0, from_const),
+            (1, from_inline),
+            (2, null_mut),
+            (3, atomic_new),
+            (4, init),
+        ]),
+        sparse_by_def_id(vec![
+            (0, flavor_raw_r_global(0)),
+            (
+                1,
+                named_const_ptr_global(1, "C", serde_json::json!("NamedConst"), &atomic_ty, 4),
+            ),
+        ]),
+    );
+    let const_graph = lower_interior(&llbc, "store_from_const");
+    let inline_graph = lower_interior(&llbc, "store_from_inline");
+    let const_ops = graph_ops(&const_graph);
+    let inline_ops = graph_ops(&inline_graph);
+    let const_stored = defining_op(&const_ops, &field_write_value(&const_ops, "word"));
+    let inline_stored = defining_op(&inline_ops, &field_write_value(&inline_ops, "word"));
+    let (const_target, const_ty) = call_target_and_ty(const_stored);
+    let (inline_target, inline_ty) = call_target_and_ty(inline_stored);
+    assert_eq!(
+        const_target.to_string(),
+        inline_target.to_string(),
+        "const vs inline stored op; const={} inline={}",
+        const_graph.dump(),
+        inline_graph.dump()
+    );
+    assert_eq!(
+        const_ty,
+        inline_ty,
+        "const vs inline stored result_ty; const={} inline={}",
+        const_graph.dump(),
+        inline_graph.dump()
+    );
+    assert!(
+        !has_nullary_path_leaf(&const_ops, "C"),
+        "const read must not residualize C; graph={}",
+        const_graph.dump()
+    );
+    assert!(
+        !has_nullary_path_leaf(&inline_ops, "C"),
+        "inline path must not residualize C; graph={}",
+        inline_graph.dump()
+    );
+}
+
+/// `const P: *mut R = null_mut()` of a flavor-raw `R` reads as the inline
+/// `null_mut` spelling.
+#[test]
+fn named_const_bare_null_ptr_reads_as_the_inline_null() {
+    let (types, r_ptr, host_ptr, host_adt, _atomic_ty) = r_host_atomic_types();
+    let unit = interior_unit_ty();
+    let null_mut = interior_opaque(2, &["core", "ptr", "null_mut"], vec![], r_ptr.clone());
+    let init = with_global_initializer(
+        interior_fun_at(
+            3,
+            &["fixture", "P"],
+            0,
+            vec![],
+            r_ptr.clone(),
+            vec![interior_local(0, None, &r_ptr)],
+            vec![
+                interior_bb(
+                    vec![interior_storage_live(0)],
+                    interior_call(2, vec![], interior_place(0, &r_ptr), 1, 2),
+                ),
+                interior_bb(vec![], interior_return()),
+                interior_bb(vec![], interior_unwind()),
+            ],
+        ),
+        1,
+    );
+    let from_const = store_from_global(
+        0,
+        "store_from_const",
+        &host_ptr,
+        &host_adt,
+        &r_ptr,
+        1,
+        &r_ptr,
+    );
+    let from_inline = interior_fun_at(
+        1,
+        &["fixture", "store_from_inline"],
+        1,
+        vec![host_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("h"), &host_ptr),
+            interior_local(2, None, &r_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(2, vec![], interior_place(2, &r_ptr), 1, 2),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_field(1, &host_ptr, &host_adt, &r_ptr, 0),
+                    interior_use(interior_place(2, &r_ptr)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        types,
+        sparse_by_def_id(vec![
+            (0, from_const),
+            (1, from_inline),
+            (2, null_mut),
+            (3, init),
+        ]),
+        sparse_by_def_id(vec![
+            (0, flavor_raw_r_global(0)),
+            (
+                1,
+                named_const_ptr_global(1, "P", serde_json::json!("NamedConst"), &r_ptr, 3),
+            ),
+        ]),
+    );
+    let const_graph = lower_interior(&llbc, "store_from_const");
+    let inline_graph = lower_interior(&llbc, "store_from_inline");
+    let const_ops = graph_ops(&const_graph);
+    let inline_ops = graph_ops(&inline_graph);
+    let const_stored = defining_op(&const_ops, &field_write_value(&const_ops, "word"));
+    let inline_stored = defining_op(&inline_ops, &field_write_value(&inline_ops, "word"));
+    let (const_target, const_ty) = call_target_and_ty(const_stored);
+    let (inline_target, inline_ty) = call_target_and_ty(inline_stored);
+    assert_eq!(
+        const_target.to_string(),
+        inline_target.to_string(),
+        "const vs inline stored op; const={} inline={}",
+        const_graph.dump(),
+        inline_graph.dump()
+    );
+    assert_eq!(
+        const_ty,
+        inline_ty,
+        "const vs inline stored result_ty; const={} inline={}",
+        const_graph.dump(),
+        inline_graph.dump()
+    );
+    assert!(
+        !has_nullary_path_leaf(&const_ops, "P"),
+        "const read must not residualize P; graph={}",
+        const_graph.dump()
+    );
+}
+
+/// A `static` AtomicPtr null keeps today's residual 0-arg Call.
+#[test]
+fn static_atomic_null_is_not_folded() {
+    let (types, r_ptr, host_ptr, host_adt, atomic_ty) = r_host_atomic_types();
+    let null_mut = interior_opaque(2, &["core", "ptr", "null_mut"], vec![], r_ptr.clone());
+    let atomic_new = interior_opaque(
+        3,
+        &["core", "sync", "atomic", "<Impl>", "new"],
+        vec![r_ptr.clone()],
+        atomic_ty.clone(),
+    );
+    let init = null_mut_atomic_init(4, "S", 2, 3, &r_ptr, &atomic_ty, 3);
+    let from_static = store_from_global(
+        0,
+        "store_from_static",
+        &host_ptr,
+        &host_adt,
+        &r_ptr,
+        1,
+        &atomic_ty,
+    );
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        types,
+        sparse_by_def_id(vec![
+            (0, from_static),
+            (2, null_mut),
+            (3, atomic_new),
+            (4, init),
+        ]),
+        sparse_by_def_id(vec![
+            (0, flavor_raw_r_global(0)),
+            (
+                1,
+                named_const_ptr_global(
+                    1,
+                    "S",
+                    serde_json::json!({"Static": {
+                        "is_mut": false,
+                        "is_safe": true,
+                        "is_thread_local": false
+                    }}),
+                    &atomic_ty,
+                    4,
+                ),
+            ),
+        ]),
+    );
+    let graph = lower_interior(&llbc, "store_from_static");
+    let ops = graph_ops(&graph);
+    assert!(
+        has_nullary_path_leaf(&ops, "S"),
+        "static read must stay a residual 0-arg Call; graph={}",
+        graph.dump()
+    );
+}
+
+/// Initializer `wrap(null_mut())` with a non-atomic `const fn wrap` stays
+/// the residual call.
+#[test]
+fn named_const_null_through_another_call_is_not_folded() {
+    let (types, r_ptr, host_ptr, host_adt, _atomic_ty) = r_host_atomic_types();
+    let null_mut = interior_opaque(2, &["core", "ptr", "null_mut"], vec![], r_ptr.clone());
+    let wrap = interior_opaque(3, &["fixture", "wrap"], vec![r_ptr.clone()], r_ptr.clone());
+    let init = with_global_initializer(
+        interior_fun_at(
+            4,
+            &["fixture", "C"],
+            0,
+            vec![],
+            r_ptr.clone(),
+            vec![
+                interior_local(0, None, &r_ptr),
+                interior_local(1, None, &r_ptr),
+            ],
+            vec![
+                interior_bb(
+                    vec![interior_storage_live(0), interior_storage_live(1)],
+                    interior_call(2, vec![], interior_place(1, &r_ptr), 1, 3),
+                ),
+                interior_bb(
+                    vec![],
+                    interior_call(
+                        3,
+                        vec![serde_json::json!({"Move": interior_place(1, &r_ptr)})],
+                        interior_place(0, &r_ptr),
+                        2,
+                        3,
+                    ),
+                ),
+                interior_bb(vec![interior_storage_dead(1)], interior_return()),
+                interior_bb(vec![], interior_unwind()),
+            ],
+        ),
+        1,
+    );
+    let from_const = store_from_global(
+        0,
+        "store_from_const",
+        &host_ptr,
+        &host_adt,
+        &r_ptr,
+        1,
+        &r_ptr,
+    );
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        types,
+        sparse_by_def_id(vec![(0, from_const), (2, null_mut), (3, wrap), (4, init)]),
+        sparse_by_def_id(vec![
+            (0, flavor_raw_r_global(0)),
+            (
+                1,
+                named_const_ptr_global(1, "C", serde_json::json!("NamedConst"), &r_ptr, 4),
+            ),
+        ]),
+    );
+    let graph = lower_interior(&llbc, "store_from_const");
+    let ops = graph_ops(&graph);
+    assert!(
+        has_nullary_path_leaf(&ops, "C"),
+        "wrap(null_mut()) must stay residual; graph={}",
+        graph.dump()
+    );
+}
+
+/// A GC-pointee `const G: *mut GcStruct = null_mut()` is unchanged here
+/// (the raw-pointee E3 restriction).
+#[test]
+fn named_const_gc_pointee_null_is_not_folded_here() {
+    let gc_adt = interior_adt(0);
+    let host_adt = interior_adt(1);
+    let g_ptr = interior_raw_mut(gc_adt.clone());
+    let host_ptr = interior_raw_mut(host_adt.clone());
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "GcStruct"],
+            &[("tag", interior_i64())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Host"],
+            &[("word", g_ptr.clone())],
+            8,
+            &[0],
+            false,
+        ),
+    ];
+    let null_mut = interior_opaque(2, &["core", "ptr", "null_mut"], vec![], g_ptr.clone());
+    let init = with_global_initializer(
+        interior_fun_at(
+            3,
+            &["fixture", "G"],
+            0,
+            vec![],
+            g_ptr.clone(),
+            vec![interior_local(0, None, &g_ptr)],
+            vec![
+                interior_bb(
+                    vec![interior_storage_live(0)],
+                    interior_call(2, vec![], interior_place(0, &g_ptr), 1, 2),
+                ),
+                interior_bb(vec![], interior_return()),
+                interior_bb(vec![], interior_unwind()),
+            ],
+        ),
+        1,
+    );
+    let from_const = store_from_global(
+        0,
+        "store_from_const",
+        &host_ptr,
+        &host_adt,
+        &g_ptr,
+        1,
+        &g_ptr,
+    );
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        types,
+        sparse_by_def_id(vec![(0, from_const), (2, null_mut), (3, init)]),
+        sparse_by_def_id(vec![(
+            1,
+            named_const_ptr_global(1, "G", serde_json::json!("NamedConst"), &g_ptr, 3),
+        )]),
+    );
+    let graph = lower_interior(&llbc, "store_from_const");
+    let ops = graph_ops(&graph);
+    assert!(
+        has_nullary_path_leaf(&ops, "G"),
+        "GC-pointee const must stay residual; graph={}",
+        graph.dump()
+    );
+}
+
 fn c_void_opaque_decl(def_id: u64) -> serde_json::Value {
     serde_json::json!({
         "def_id": def_id,

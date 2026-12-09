@@ -305,6 +305,82 @@ pub(crate) fn is_header_word(cc: &CallControl, struct_name: &str, field_name: &s
     })
 }
 
+/// Registered layout offset of `field` on `owner`, or 0 when that row
+/// was never installed (`symbolic.get_field_token` of `_names[0]`).
+fn first_field_registered_offset(cc: &CallControl, owner: &str, field: &str) -> usize {
+    cc.struct_layout_for(owner)
+        .and_then(|layout| {
+            layout
+                .fields
+                .iter()
+                .find(|row| row.name == field)
+                .map(|row| row.offset)
+        })
+        .unwrap_or(0)
+}
+
+/// Next nested STRUCT on the offset-zero first-field chain.
+///
+/// `callcontrol_first_field` is `STRUCT._names[0]`, the same ordered
+/// source [`is_header_word`] uses. `lltype` inlines a GcStruct only as
+/// that first field (`has_gcstruct_a_vtable` / `_first_struct_owned`).
+/// The hop is taken only when that field's registered layout offset is
+/// 0; a first field sitting later in the allocation stays off the chain.
+pub(crate) fn first_offset_zero_nested_struct(
+    cc: &CallControl,
+    owner: &str,
+    component: &str,
+) -> Option<String> {
+    let owner = majit_ir::descr::canonical_struct_name(owner);
+    let (first_name, nested) = callcontrol_first_field(cc, &owner)?;
+    if first_name != component {
+        return None;
+    }
+    let nested = nested?;
+    if first_field_registered_offset(cc, &owner, &first_name) != 0 {
+        return None;
+    }
+    Some(nested)
+}
+
+/// Declaring STRUCT and local leaf of a dotted field on the offset-zero
+/// first-field chain.
+///
+/// `heaptracker.py all_fielddescrs` recurses into a nested STRUCT and
+/// calls `descr.py get_field_descr` with that nested STRUCT, so the
+/// cache key is `(Parent, x)` rather than `(Child, "base.x")`.
+/// `rclass.py InstanceRepr.getfield` casts to the base before the read.
+/// Further first-chain hops replace the owner with the deepest declaring
+/// STRUCT.
+///
+/// A later nested STRUCT, or a first field whose layout offset is not 0,
+/// stays on the child spelling (`Transformer.rewrite_op_getsubstruct`
+/// still accepts only raw owners).
+pub(crate) fn declaring_owner_of_dotted_leaf(
+    cc: &CallControl,
+    owner: &str,
+    field_path: &str,
+) -> Option<(String, String)> {
+    if !field_path.contains('.') {
+        return None;
+    }
+    let mut cursor = majit_ir::descr::canonical_struct_name(owner);
+    let mut remaining = field_path;
+    let mut hops = 0usize;
+    while let Some((component, rest)) = remaining.split_once('.') {
+        let Some(next) = first_offset_zero_nested_struct(cc, &cursor, component) else {
+            break;
+        };
+        cursor = majit_ir::descr::canonical_struct_name(&next);
+        remaining = rest;
+        hops += 1;
+    }
+    if hops == 0 || remaining.is_empty() || remaining.contains('.') {
+        return None;
+    }
+    Some((cursor, remaining.to_string()))
+}
+
 pub fn all_fielddescrs(
     gccache: &CallControl,
     struct_name: &str,
@@ -672,6 +748,112 @@ mod tests {
             "pyframe::GcFramePrefix",
             "frame.ob_header.ob_type"
         ));
+    }
+
+    fn layout_named_field_at(
+        name: &str,
+        offset: usize,
+        size: usize,
+    ) -> crate::codewriter::call::StructLayout {
+        use crate::codewriter::call::{StructFieldLayout, StructLayout};
+        StructLayout {
+            size: offset + size,
+            align: 8,
+            gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+            repr_transparent: false,
+            fields: vec![StructFieldLayout {
+                name: name.to_string(),
+                offset,
+                size,
+                flag: majit_ir::descr::ArrayFlag::Struct,
+                field_type: majit_ir::value::Type::Ref,
+                rank: None,
+            }],
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Offset-zero first nested STRUCT is the declaring owner of its
+    /// local leaf (`all_fielddescrs` / `get_field_descr`).
+    #[test]
+    fn first_offset_zero_nested_struct_one_parent_hop() {
+        let cc = layout_cc(&[
+            ("g9s2_q_Parent", &[("x", "i64")]),
+            ("g9s2_q_Child", &[("base", "g9s2_q_Parent"), ("y", "i64")]),
+        ]);
+        assert_eq!(
+            first_offset_zero_nested_struct(&cc, "g9s2_q_Child", "base").as_deref(),
+            Some("g9s2_q_Parent")
+        );
+        assert_eq!(
+            declaring_owner_of_dotted_leaf(&cc, "g9s2_q_Child", "base.x"),
+            Some(("g9s2_q_Parent".into(), "x".into()))
+        );
+        assert_eq!(
+            first_offset_zero_nested_struct(&cc, "g9s2_q_Child", "y"),
+            None
+        );
+    }
+
+    #[test]
+    fn first_offset_zero_nested_struct_two_parent_hops() {
+        let cc = layout_cc(&[
+            ("g9s2_q2_Parent", &[("x", "i64")]),
+            ("g9s2_q2_Mid", &[("base", "g9s2_q2_Parent")]),
+            ("g9s2_q2_Child", &[("base", "g9s2_q2_Mid"), ("y", "i64")]),
+        ]);
+        assert_eq!(
+            declaring_owner_of_dotted_leaf(&cc, "g9s2_q2_Child", "base.base.x"),
+            Some(("g9s2_q2_Parent".into(), "x".into()))
+        );
+    }
+
+    #[test]
+    fn first_offset_zero_nested_struct_stays_off_a_nonzero_offset_first_field() {
+        let mut cc = layout_cc(&[
+            ("g9s2_qnz_Parent", &[("x", "i64")]),
+            (
+                "g9s2_qnz_Child",
+                &[("base", "g9s2_qnz_Parent"), ("y", "i64")],
+            ),
+        ]);
+        cc.set_struct_layout(
+            majit_ir::descr::StructId::from_canonical("g9s2_qnz_Child"),
+            layout_named_field_at("base", 8, 8),
+        );
+        assert_eq!(
+            first_offset_zero_nested_struct(&cc, "g9s2_qnz_Child", "base"),
+            None
+        );
+        assert_eq!(
+            declaring_owner_of_dotted_leaf(&cc, "g9s2_qnz_Child", "base.x"),
+            None
+        );
+    }
+
+    #[test]
+    fn first_offset_zero_nested_struct_skips_a_non_first_nested_struct() {
+        let cc = layout_cc(&[
+            ("g9s2_qnf_Nested", &[("x", "i64")]),
+            (
+                "g9s2_qnf_Child",
+                &[("y", "i64"), ("nested", "g9s2_qnf_Nested")],
+            ),
+        ]);
+        assert_eq!(
+            first_offset_zero_nested_struct(&cc, "g9s2_qnf_Child", "nested"),
+            None
+        );
+        assert_eq!(
+            declaring_owner_of_dotted_leaf(&cc, "g9s2_qnf_Child", "nested.x"),
+            None
+        );
+        assert_eq!(
+            declaring_owner_of_dotted_leaf(&cc, "g9s2_qnf_Child", "y"),
+            None
+        );
     }
 
     /// `rclass.py OBJECT` is the STRUCT whose own first field is the

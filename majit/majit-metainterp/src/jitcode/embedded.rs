@@ -359,6 +359,7 @@ mod tests {
                 all_fielddescrs: vec![BhFieldSpec {
                     index: 0,
                     field_key: "depth".into(),
+                    declaring_struct_key: 0,
                     name: "Frame.depth".into(),
                     offset: 0,
                     field_size: 8,

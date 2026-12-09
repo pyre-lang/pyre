@@ -3571,6 +3571,35 @@ impl GcCache {
         )
     }
 
+    /// `descr.py get_field_descr(gccache, STRUCT, fieldname)` for a spec
+    /// whose declaring STRUCT is `struct_key`.
+    ///
+    /// A packed parent-owned row is interned under that nested STRUCT, not
+    /// under the child's size record. First insert owns the descriptor.
+    pub fn get_field_descr_declaring_spec(
+        &mut self,
+        struct_key: LLType,
+        spec: &SimpleFieldDescrSpec,
+    ) -> Arc<SimpleFieldDescr> {
+        self.get_field_descr_declaring(
+            struct_key,
+            &spec.field_key,
+            Some(spec.name.as_str()),
+            spec.offset,
+            spec.field_size,
+            spec.field_type,
+            spec.is_immutable,
+            spec.is_quasi_immutable,
+            spec.flag,
+            spec.index,
+            spec.virtualizable,
+            Some(spec.index_in_parent),
+            spec.is_class_word,
+            spec.load_is_acquire,
+            spec.store_is_release,
+        )
+    }
+
     /// Cache-miss half of [`Self::get_field_descr_declaring`].
     ///
     /// `descr.py` `get_field_descr` stores one display name and one fieldname
@@ -11572,6 +11601,46 @@ mod register_keyed_size_authority_tests {
             (FIELD_HEAPCACHE_INDEX_MIN..=FIELD_HEAPCACHE_INDEX_MAX).contains(&first.index()),
             "interned FIELD HeapCache id, got {:#x}",
             first.index()
+        );
+    }
+
+    /// A packed parent-owned row interned under `LLType::Struct(key)` is
+    /// `cache[STRUCT][fieldname]` for that declaring STRUCT, not the child.
+    #[test]
+    fn get_field_descr_declaring_spec_interns_under_the_struct_key() {
+        let mut gc = GcCache::new();
+        let parent = LLType::Struct(path_hash("g9s3_ir_Parent"));
+        let spec = SimpleFieldDescrSpec {
+            index: 0,
+            field_key: "x".into(),
+            name: "g9s3_ir_Parent.x".into(),
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Int,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            flag: ArrayFlag::Signed,
+            virtualizable: false,
+            is_class_word: Some(false),
+            index_in_parent: 0,
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let first = gc.get_field_descr_declaring_spec(parent.clone(), &spec);
+        let second = gc.get_field_descr_declaring_spec(parent.clone(), &spec);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(
+            gc._cache_field
+                .get(&parent)
+                .and_then(|inner| inner.get("x"))
+                .is_some()
+        );
+        let child = LLType::Struct(path_hash("g9s3_ir_Child"));
+        assert!(
+            gc._cache_field
+                .get(&child)
+                .and_then(|inner| inner.get("x"))
+                .is_none()
         );
     }
 

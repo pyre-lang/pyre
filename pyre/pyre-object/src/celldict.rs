@@ -928,8 +928,8 @@ impl ModuleDictStrategy {
         Self {
             version: VersionTag::fresh(),
             caches: parking_lot::Mutex::new(None),
-            mutate_version: crate::quasiimmut::null_mutate_word(),
-            mutate_version_lock: crate::quasiimmut::null_mutate_lock(),
+            mutate_version: crate::quasiimmut::NULL_MUTATE_WORD,
+            mutate_version_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
         }
     }
 

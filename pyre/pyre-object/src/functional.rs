@@ -683,6 +683,7 @@ pub unsafe fn w_range_iter_has_next(obj: PyObjectRef) -> bool {
 /// store — `step` is the constant 1 and `remaining` is derived as
 /// `stop - current`.
 #[pyre_class("range_iterator", type_id = 157, static_name = "RANGE_ITER_STEP_ONE")]
+#[majit_macros::jit_immutable_fields("stop")]
 pub struct W_IntRangeStepOneIterator {
     pub current: i64,
     pub stop: i64,
@@ -712,6 +713,7 @@ pub unsafe fn w_range_iter_step_one_next(obj: PyObjectRef) -> PyObjectRef {
 ///
 /// Layout: `[ob_type | current: i64 | stop: i64]`
 #[pyre_class("range_iterator", type_id = 158, static_name = "RANGE_ITER_ONE_ARG")]
+#[majit_macros::jit_immutable_fields("stop")]
 pub struct W_IntRangeOneArgIterator {
     pub current: i64,
     pub stop: i64,
