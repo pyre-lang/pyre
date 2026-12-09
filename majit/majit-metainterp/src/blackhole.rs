@@ -5447,7 +5447,7 @@ mod tests {
         fn convert_and_run_cast_ptr_int_is_identity_on_an_even_word() {
             use crate::pyjitpl::{MIFrame, MIFrameStack};
             use majit_ir::OpRef;
-            use majit_translate::insns;
+            use majit_jitcode::insns;
 
             const PTR: i64 = 0x1000;
             assert_eq!(PTR & 1, 0, "fixture: the word must be even");

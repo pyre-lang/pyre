@@ -347,28 +347,35 @@ impl DictStrategy for IdentityDictStrategy {
 
     /// `dictmultiobject.py AbstractTypedStrategy.getitem` —
     /// O(1) identity-keyed lookup.
-    unsafe fn getitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> PyObjectRef {
+    unsafe fn getitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> PyObjectRef {
         if Self::is_correct_type(w_key) {
             return w_dict_lookup_identity_strategy(w_dict, w_key).unwrap_or(PY_NULL);
         }
         // `identitydict.py _never_equal_to` → always False, so
         // mismatched keys always promote and retry.
-        self.switch_to_object_strategy(w_dict);
+        crate::with_roots!(w_dict, w_key => self.switch_to_object_strategy(w_dict));
         crate::dictmultiobject::w_dict_lookup(w_dict, w_key).unwrap_or(PY_NULL)
     }
 
     /// `dictmultiobject.py setitem` — identity-keyed insert;
     /// on mismatch, promote to Object.
-    unsafe fn setitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef, w_value: PyObjectRef) {
+    unsafe fn setitem(
+        &self,
+        mut w_dict: PyObjectRef,
+        mut w_key: PyObjectRef,
+        mut w_value: PyObjectRef,
+    ) {
         if Self::is_correct_type(w_key) {
-            crate::dictmultiobject::dict_write_barrier(w_dict);
-            if w_dict_store_identity_strategy(w_dict, w_key, w_value) {
+            let fresh = crate::with_roots!(w_dict => {
+                w_dict_store_identity_strategy(w_dict, w_key, w_value)
+            });
+            if fresh {
                 crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
             }
-
+            crate::dictmultiobject::dict_write_barrier(w_dict);
             return;
         }
-        self.switch_to_object_strategy(w_dict);
+        crate::with_roots!(w_dict, w_key, w_value => self.switch_to_object_strategy(w_dict));
         crate::dictmultiobject::w_dict_store(w_dict, w_key, w_value);
     }
 
@@ -377,19 +384,22 @@ impl DictStrategy for IdentityDictStrategy {
     /// non-identity `__eq__` / `__hash__`, so OVERRIDES_EQ_CMP_OR_HASH).
     unsafe fn setitem_str(
         &self,
-        w_dict: PyObjectRef,
+        mut w_dict: PyObjectRef,
         key: *mut crate::unicodeobject::Utf8Str,
-        w_value: PyObjectRef,
+        mut w_value: PyObjectRef,
     ) {
-        let key_bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(key) };
+        let mut key_ref = key as PyObjectRef;
+        crate::with_roots!(w_dict, w_value, key_ref => self.switch_to_object_strategy(w_dict));
+        let key_bytes = unsafe {
+            crate::unicodeobject::utf8_payload_bytes(key_ref as *mut crate::unicodeobject::Utf8Str)
+        };
         let key = unsafe { std::str::from_utf8_unchecked(key_bytes) };
-        self.switch_to_object_strategy(w_dict);
         crate::dictmultiobject::w_dict_setitem_str(w_dict, key, w_value);
     }
 
     /// `dictmultiobject.py delitem` — identity-keyed remove;
     /// on mismatch, promote to Object.
-    unsafe fn delitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> bool {
+    unsafe fn delitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> bool {
         if Self::is_correct_type(w_key) {
             let removed = w_dict_delete_identity_strategy(w_dict, w_key);
             if removed {
@@ -397,7 +407,7 @@ impl DictStrategy for IdentityDictStrategy {
             }
             return removed;
         }
-        self.switch_to_object_strategy(w_dict);
+        crate::with_roots!(w_dict, w_key => self.switch_to_object_strategy(w_dict));
         crate::dictmultiobject::w_dict_delitem(w_dict, w_key)
     }
 

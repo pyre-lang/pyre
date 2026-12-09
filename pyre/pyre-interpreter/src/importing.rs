@@ -4079,12 +4079,14 @@ pub fn set_sys_module(name: &str, module: PyObjectRef) {
     let dict = sys_modules_dict();
     if !dict.is_null() {
         let roots = pyre_object::gc_roots::push_roots();
-        let dict_slot = roots.base();
-        let _ = roots.pin_root(dict);
+        // Publish both existing pointers before `w_str_new_managed(name)`:
+        // minting the key string can trigger a minor collection and relocate
+        // `module` as well as `dict`.
+        let base = pyre_object::gc_roots::pin_roots(&[dict, module]);
+        let dict_slot = base;
+        let module_slot = base + 1;
         let key_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = roots.pin_root(pyre_object::w_str_new_managed(name));
-        let module_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(module);
         unsafe {
             pyre_object::w_dict_store(
                 roots.get(dict_slot),
@@ -4275,6 +4277,13 @@ pub(crate) unsafe fn walk_process_import_roots(visitor: &mut dyn FnMut(&mut PyOb
     if !w_import.is_null() {
         visitor(&mut w_import);
         DEFAULT_IMPORTLIB_IMPORT.store(w_import as usize, Ordering::Release);
+    }
+    for slot in SYS_MODULES.lock().values_mut() {
+        if *slot != 0 {
+            let mut w_mod = *slot as PyObjectRef;
+            visitor(&mut w_mod);
+            *slot = w_mod as usize;
+        }
     }
     // `space.builtin_modules`. An immortal module is traced through
     // `prebuilt_root_objects`; a managed one is traced through its own
@@ -4587,8 +4596,16 @@ pub fn set_sys_modules_dict(dict: PyObjectRef) {
     let roots = pyre_object::gc_roots::push_roots();
     let dict_slot = roots.base();
     let _ = roots.pin_root(dict);
-    // Populate with all modules already in the cache.
-    for (name, &module) in SYS_MODULES.lock().iter() {
+    // Populate with all modules already in the cache. Snapshot the keys and
+    // drop the lock before any allocating store so `walk_process_import_roots`
+    // can lock `SYS_MODULES` during a minor collection without deadlocking,
+    // and re-read each entry after dropping the lock so earlier collections'
+    // forwarding updates are observed.
+    let names: Vec<String> = SYS_MODULES.lock().keys().cloned().collect();
+    for name in &names {
+        let Some(module) = SYS_MODULES.lock().get(name).copied() else {
+            continue;
+        };
         // Key and module pins live across this one store. The modules dict
         // stays on `roots`.
         let _pyre_store_roots = pyre_object::gc_roots::push_roots();
