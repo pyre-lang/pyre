@@ -4060,6 +4060,27 @@ fn emit_jump_absolute_slow_residual(
     (slow, slow_state)
 }
 
+/// `cpu.arraydescrof(rffi.CArray(AtomicIsize))` for `ActionFlag._ticker`
+/// (`signals.c pypysig_counter`). `descr.py get_array_descr` keys
+/// `_cache_array` on that ARRAY.
+fn action_ticker_word_descr() -> majit_ir::DescrRef {
+    pyre_jit_trace::descr::raw_carray_atomic_descr(
+        majit_ir::Type::Int,
+        majit_ir::eval_breaker_word::ACTION_TICKER_WORD_SIZE,
+        true,
+    )
+}
+
+/// `cpu.arraydescrof(rffi.CArray(AtomicUsize))` for `EVAL_BREAKER_WORD`.
+/// `descr.py get_array_descr` keys `_cache_array` on that ARRAY.
+fn eval_breaker_word_descr() -> majit_ir::DescrRef {
+    pyre_jit_trace::descr::raw_carray_atomic_descr(
+        majit_ir::Type::Int,
+        majit_ir::eval_breaker_word::EVAL_BREAKER_WORD_SIZE,
+        false,
+    )
+}
+
 fn emit_action_ticker_ops(
     graph: &mut super::flow::FunctionGraph,
     ticker_block: &super::flow::BlockRef,
@@ -4086,12 +4107,7 @@ fn emit_action_ticker_ops(
         Kind::Int,
         py_pc as i64,
     );
-    let ticker_descr = majit_ir::make_array_descr_signed(
-        0,
-        majit_ir::eval_breaker_word::ACTION_TICKER_WORD_SIZE,
-        majit_ir::Type::Int,
-        true,
-    );
+    let ticker_descr = action_ticker_word_descr();
     let old = emit_graph_op_with_result(
         graph,
         ticker_block,
@@ -4159,12 +4175,7 @@ fn emit_eval_breaker_diamond(
         Kind::Int,
         py_pc as i64,
     );
-    let descr = majit_ir::make_array_descr_signed(
-        0,
-        majit_ir::eval_breaker_word::EVAL_BREAKER_WORD_SIZE,
-        majit_ir::Type::Int,
-        true,
-    );
+    let descr = eval_breaker_word_descr();
     let word = emit_graph_op_with_result(
         graph,
         &poll_block.block(),
@@ -19957,6 +19968,56 @@ mod tests {
     use pyre_interpreter::bytecode::{CodeObject, ConstantData};
     use pyre_interpreter::compile_exec;
     use std::sync::Arc;
+
+    fn assert_raw_carray_word_layout(descr: &majit_ir::DescrRef, item_size: usize, signed: bool) {
+        use majit_ir::Descr;
+        let ad = descr.as_array_descr().expect("ArrayDescr");
+        assert_eq!(ad.base_size(), 0);
+        assert_eq!(ad.item_size(), item_size);
+        assert_eq!(ad.is_item_signed(), signed);
+        assert!(ad.is_array_of_primitives());
+        assert!(ad.len_descr().is_none());
+    }
+
+    #[test]
+    fn action_ticker_word_descr_is_the_atomic_carray_arc() {
+        use majit_ir::Descr;
+        let a = super::action_ticker_word_descr();
+        let b = super::action_ticker_word_descr();
+        let helper = pyre_jit_trace::descr::raw_carray_atomic_descr(
+            majit_ir::Type::Int,
+            majit_ir::eval_breaker_word::ACTION_TICKER_WORD_SIZE,
+            true,
+        );
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &helper));
+        assert_raw_carray_word_layout(
+            &a,
+            majit_ir::eval_breaker_word::ACTION_TICKER_WORD_SIZE,
+            true,
+        );
+    }
+
+    #[test]
+    fn eval_breaker_word_descr_is_the_atomic_carray_arc() {
+        use majit_ir::Descr;
+        let a = super::eval_breaker_word_descr();
+        let b = super::eval_breaker_word_descr();
+        let helper = pyre_jit_trace::descr::raw_carray_atomic_descr(
+            majit_ir::Type::Int,
+            majit_ir::eval_breaker_word::EVAL_BREAKER_WORD_SIZE,
+            false,
+        );
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &helper));
+        assert_raw_carray_word_layout(
+            &a,
+            majit_ir::eval_breaker_word::EVAL_BREAKER_WORD_SIZE,
+            false,
+        );
+        let ticker = super::action_ticker_word_descr();
+        assert!(!Arc::ptr_eq(&a, &ticker));
+    }
 
     #[test]
     fn list_append_void_stub_uses_void_abi() {

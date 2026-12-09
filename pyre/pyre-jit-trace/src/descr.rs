@@ -433,6 +433,37 @@ pub fn raw_carray_descr(item_type: Type, item_size: usize, is_item_signed: bool)
     )
 }
 
+/// `cpu.arraydescrof(rffi.CArray(Atomic*))` for a raw C array whose item
+/// is an `Atomic*` word.
+///
+/// `descr.py get_array_descr` keys `_cache_array` on the ARRAY;
+/// `raw_carray_atomic_array_type_id` is that ARRAY, so this never shares
+/// a slot with [`raw_carray_descr`]. Acquire is a property of the ARRAY
+/// (`intern_bh_array_descr` spells the atomic identity when
+/// `load_is_acquire`).
+pub fn raw_carray_atomic_descr(
+    item_type: Type,
+    item_size: usize,
+    is_item_signed: bool,
+) -> DescrRef {
+    get_or_create_array_descr_with_full_id(
+        0,
+        item_size,
+        0,
+        item_type,
+        is_item_signed,
+        None,
+        Some(majit_ir::descr::raw_carray_atomic_array_type_id(
+            item_type,
+            item_size,
+            is_item_signed,
+        )),
+        true,
+        false,
+        0,
+    )
+}
+
 impl Descr for PyreFieldDescr {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -14404,6 +14435,70 @@ mod tests {
             Arc::ptr_eq(&dispatched, &bridged),
             "make_descr_from_bh must reuse the dispatch-interned ARRAY"
         );
+    }
+
+    fn assert_raw_carray_word_layout(descr: &DescrRef, item_size: usize, signed: bool) {
+        let ad = descr.as_array_descr().expect("ArrayDescr");
+        assert_eq!(ad.base_size(), 0);
+        assert_eq!(ad.item_size(), item_size);
+        assert_eq!(ad.is_item_signed(), signed);
+        assert!(ad.is_array_of_primitives());
+        assert!(ad.len_descr().is_none());
+    }
+
+    #[test]
+    fn raw_carray_atomic_descr_reuses_gccache_and_is_not_plain() {
+        use majit_ir::descr::{ArrayFlag, SimpleArrayDescr, array_cache_key, gc_cache};
+        use std::sync::Arc;
+
+        let item_size = 15;
+        let atid = majit_ir::descr::raw_carray_atomic_array_type_id(Type::Int, item_size, false);
+        let cache_key = array_cache_key(0, Some(atid.as_str()), 0);
+        assert_ne!(cache_key, 0);
+        let interned = {
+            let mut gc = gc_cache().lock();
+            gc.intern_array_descr_with(majit_ir::descr::LLType::Array(cache_key), true, || {
+                let mut ad = SimpleArrayDescr::with_flag(
+                    u32::MAX,
+                    0,
+                    item_size,
+                    0,
+                    Type::Int,
+                    ArrayFlag::Unsigned,
+                );
+                ad.set_is_gc_managed(false);
+                ad.set_cache_key(cache_key);
+                Arc::new(ad.with_load_is_acquire(true))
+            })
+        };
+        let factory = raw_carray_atomic_descr(Type::Int, item_size, false);
+        let again = raw_carray_atomic_descr(Type::Int, item_size, false);
+        assert!(
+            Arc::ptr_eq(&interned, &factory),
+            "raw_carray_atomic_descr must reuse the interned ARRAY"
+        );
+        assert!(Arc::ptr_eq(&factory, &again));
+        assert_raw_carray_word_layout(&factory, item_size, false);
+        assert!(
+            factory
+                .as_array_descr()
+                .expect("ArrayDescr")
+                .load_is_acquire()
+        );
+        let plain = raw_carray_descr(Type::Int, item_size, false);
+        assert!(!Arc::ptr_eq(&factory, &plain));
+    }
+
+    #[test]
+    fn recursion_limit_word_descr_is_the_atomic_carray_arc() {
+        use std::sync::Arc;
+        let item_size = pyre_interpreter::module::sys::state::RECURSION_LIMIT_WORD_SIZE;
+        let a = crate::jitcode_dispatch::recursion_limit_word_descr();
+        let b = crate::jitcode_dispatch::recursion_limit_word_descr();
+        let helper = raw_carray_atomic_descr(Type::Int, item_size, false);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &helper));
+        assert_raw_carray_word_layout(&a, item_size, false);
     }
 
     #[test]

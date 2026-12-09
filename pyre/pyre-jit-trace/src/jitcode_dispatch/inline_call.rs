@@ -9135,18 +9135,12 @@ fn open_inline_activations(session: &std::cell::RefCell<WalkSession>) -> u32 {
 /// candidate for CSE against the value the recording observed, which would
 /// bake the limit in force at trace time into the fragment and leave
 /// `sys.setrecursionlimit` unable to reach it.
-fn recursion_limit_word_descr() -> DescrRef {
-    static DESCR: std::sync::OnceLock<DescrRef> = std::sync::OnceLock::new();
-    DESCR
-        .get_or_init(|| {
-            majit_ir::descr::make_array_descr_signed(
-                0,
-                pyre_interpreter::module::sys::state::RECURSION_LIMIT_WORD_SIZE,
-                Type::Int,
-                true,
-            )
-        })
-        .clone()
+pub(crate) fn recursion_limit_word_descr() -> DescrRef {
+    crate::descr::raw_carray_atomic_descr(
+        Type::Int,
+        pyre_interpreter::module::sys::state::RECURSION_LIMIT_WORD_SIZE,
+        false,
+    )
 }
 
 /// `pyframe.py execute_frame`'s activation entry, in the form a trace carries.
