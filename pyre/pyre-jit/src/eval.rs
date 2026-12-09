@@ -17838,14 +17838,14 @@ fn materialize_virtual_from_rd(
             typedescr: &'a Option<majit_ir::DescrRef>,
         },
     }
-    let (kind, fielddescrs, fieldnums, descr_size) = match entry.as_ref() {
+    let (kind, fielddescrs, fieldnums, descr_size, type_id) = match entry.as_ref() {
         majit_ir::RdVirtualInfo::VirtualInfo {
             descr,
+            type_id,
             known_class,
             fielddescrs,
             fieldnums,
             descr_size,
-            ..
         } => (
             VirtualKind::Instance {
                 descr,
@@ -17854,18 +17854,20 @@ fn materialize_virtual_from_rd(
             fielddescrs.as_slice(),
             fieldnums.as_slice(),
             *descr_size,
+            *type_id,
         ),
         majit_ir::RdVirtualInfo::VStructInfo {
             typedescr,
+            type_id,
             fielddescrs,
             fieldnums,
             descr_size,
-            ..
         } => (
             VirtualKind::Struct { typedescr },
             fielddescrs.as_slice(),
             fieldnums.as_slice(),
             *descr_size,
+            *type_id,
         ),
         _ => unreachable!(),
     };
@@ -17895,19 +17897,19 @@ fn materialize_virtual_from_rd(
             } else if ob_type == float_type_addr {
                 pyre_object::floatobject::w_float_new(0.0) as usize
             } else if ob_type != 0 {
-                // resume.py: allocate_with_vtable(descr=self.descr).
+                // resume.py VirtualInfo.allocate: allocate_with_vtable(descr=self.descr).
+                // EncodedResumeData.rd_virtuals (compile.py storage.rd_virtuals)
+                // keeps the live SizeDescr; there is no mint fallback.
                 if let Some(d) = descr {
                     allocate_with_vtable(
                         d.as_size_descr()
                             .expect("VirtualInfo descr must be SizeDescr"),
                     )
                 } else {
-                    // Fallback: no live descr (decoded from EncodedResumeData).
-                    debug_assert!(descr_size > 0, "VirtualInfo must have descr_size");
-                    let size = if descr_size > 0 { descr_size } else { 16 };
-                    let fallback =
-                        majit_ir::make_size_descr_with_vtable(0, size, 0, ob_type as usize);
-                    allocate_with_vtable(fallback.as_size_descr().unwrap())
+                    panic!(
+                        "resume.py VirtualInfo.allocate: self.descr is required \
+                         (type_id={type_id} descr_size={descr_size})"
+                    );
                 }
             } else {
                 if majit_metainterp::majit_log_enabled() {
@@ -17918,22 +17920,19 @@ fn materialize_virtual_from_rd(
                 return Value::Ref(majit_ir::GcRef::NULL);
             }
         }
-        // resume.py: VStructInfo.allocate → allocate_struct(self.typedescr)
+        // resume.py VStructInfo.allocate → allocate_struct(self.typedescr).
+        // EncodedResumeData.rd_virtuals keeps the live SizeDescr.
         VirtualKind::Struct { typedescr, .. } => {
             if let Some(td) = typedescr {
                 let sd = td
                     .as_size_descr()
                     .expect("VStruct typedescr must be SizeDescr");
                 allocate_struct(sd)
-            } else if descr_size > 0 {
-                let fallback = majit_ir::make_size_descr_full(0, descr_size, 0);
-                let sd = fallback.as_size_descr().unwrap();
-                allocate_struct(sd)
             } else {
-                if majit_metainterp::majit_log_enabled() {
-                    eprintln!("[jit] materialize_virtual: vidx={vidx} Struct with no typedescr",);
-                }
-                return Value::Ref(majit_ir::GcRef::NULL);
+                panic!(
+                    "resume.py VStructInfo.allocate: self.typedescr is required \
+                     (type_id={type_id} descr_size={descr_size})"
+                );
             }
         }
     };
@@ -20284,6 +20283,111 @@ mod tests {
             after_obj.value,
             cache.live_ptr(0) as i64,
             "store must hit the forwarded failarg_refs slot"
+        );
+    }
+
+    /// Spy SizeDescr: `allocate_with_vtable` / `allocate_struct` call `size()`.
+    /// A mint fallback would never touch this object.
+    #[derive(Debug)]
+    struct LiveSizeDescr {
+        used: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        nbytes: usize,
+        vtable: usize,
+    }
+
+    impl majit_ir::descr::Descr for LiveSizeDescr {
+        fn as_size_descr(&self) -> Option<&dyn majit_ir::descr::SizeDescr> {
+            Some(self)
+        }
+    }
+
+    impl majit_ir::descr::SizeDescr for LiveSizeDescr {
+        fn size(&self) -> usize {
+            self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.nbytes
+        }
+        fn type_id(&self) -> u32 {
+            7
+        }
+        fn is_immutable(&self) -> bool {
+            false
+        }
+        fn is_gc_managed(&self) -> bool {
+            false
+        }
+        fn vtable(&self) -> usize {
+            self.vtable
+        }
+    }
+
+    fn live_size_descr(
+        nbytes: usize,
+        vtable: usize,
+    ) -> (
+        majit_ir::DescrRef,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let descr: majit_ir::DescrRef = std::sync::Arc::new(LiveSizeDescr {
+            used: used.clone(),
+            nbytes,
+            vtable,
+        });
+        (descr, used)
+    }
+
+    /// resume.py VirtualInfo.allocate uses self.descr. The formerly-fallback
+    /// Instance path must call through the live SizeDescr, not a minted copy.
+    #[test]
+    fn materialize_virtual_instance_uses_the_live_descr() {
+        init_gc_subsystem();
+        let _ = driver_pair();
+        let vtable = 0x1111_0000usize;
+        assert_ne!(vtable as i64, &pyre_object::INT_TYPE as *const _ as i64);
+        assert_ne!(vtable as i64, &pyre_object::FLOAT_TYPE as *const _ as i64);
+        let (descr, used) = live_size_descr(32, vtable);
+        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            descr: Some(descr),
+            type_id: 7,
+            known_class: Some(vtable as i64),
+            fielddescrs: Vec::new(),
+            fieldnums: Vec::new(),
+            descr_size: 32,
+        })];
+        let mut cache = DirectVirtualsCache::new(1);
+        let value = materialize_virtual_from_rd(0, &[], 0, &[], Some(&virtuals), &mut cache, None);
+        match value {
+            Value::Ref(r) => assert_ne!(r.0, 0, "live descr must allocate"),
+            other => panic!("expected Ref, got {other:?}"),
+        }
+        assert!(
+            used.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "allocate_with_vtable must call live descr.size()"
+        );
+    }
+
+    /// resume.py VStructInfo.allocate uses self.typedescr.
+    #[test]
+    fn materialize_virtual_struct_uses_the_live_typedescr() {
+        init_gc_subsystem();
+        let _ = driver_pair();
+        let (descr, used) = live_size_descr(24, 0);
+        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStructInfo {
+            typedescr: Some(descr),
+            type_id: 7,
+            fielddescrs: Vec::new(),
+            fieldnums: Vec::new(),
+            descr_size: 24,
+        })];
+        let mut cache = DirectVirtualsCache::new(1);
+        let value = materialize_virtual_from_rd(0, &[], 0, &[], Some(&virtuals), &mut cache, None);
+        match value {
+            Value::Ref(r) => assert_ne!(r.0, 0, "live typedescr must allocate"),
+            other => panic!("expected Ref, got {other:?}"),
+        }
+        assert!(
+            used.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "allocate_struct must call live typedescr.size()"
         );
     }
 
