@@ -20,10 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::super::flowspace::model::{
     Block, BlockKey, BlockRef, GraphKey, GraphRef, Hlvalue, LinkKey, LinkRef, Variable, checkgraph,
 };
-use super::bookkeeper::{Bookkeeper, ImmutableCacheKey, PositionKey};
+use super::bookkeeper::{Bookkeeper, EmulatedPbcCallKey, ImmutableCacheKey, PositionKey};
 use super::classdesc::{ClassAttrJournal, ClassDef};
 use super::listdef::{ItemOwner, ListItem, ListItemJournal};
-use super::model::{SomeValue, TLS, UnionError, unionof};
+use super::model::{SomePBC, SomeValue, TLS, UnionError, unionof};
 use super::policy::{AnnotatorPolicy, PolicyHandle};
 use crate::tool::ansi_print::AnsiLogger;
 use crate::translator::translator::TranslationContext;
@@ -438,7 +438,14 @@ impl Drop for DrainBlocksScope<'_> {
 /// `annotated_at_entry` snapshots the `annotated` keyset at scope open;
 /// unless [`commit`](Self::commit) marks the drive successful, the drop
 /// evicts every block this subject added from `annotated` / `all_blocks`
-/// / `blocked_blocks` and prunes the matching `genpendingblocks` entries.
+/// / `blocked_blocks`.  [`RPythonAnnotator::enter_subject_scope`] parks
+/// the session `genpendingblocks` / `emulated_pbc_calls` (foreign work
+/// this subject must not drain or inherit); uncommitted drop restores
+/// those maps exactly and discards the subject's local queue, the
+/// `complete_helpers` / `MixLevelHelperAnnotator.finish_annotate` shape.
+/// [`RPythonAnnotator::enter_added_blocks_scope`] leaves the parked
+/// fields `None` and still prunes `genpendingblocks` entries whose
+/// blocks were not annotated at entry.
 /// Without this, a half-annotated leftover poisons every later subject's
 /// session-global `specialize_more_blocks` walk: a `None` (False)
 /// sentinel crashes `specialize_block` (in `rtyper.rs`), and a processed
@@ -462,6 +469,11 @@ pub(crate) struct AddedBlocksGuard<'a> {
     /// restoring this map, Phase B `bindingrepr`s that result.
     links_followed_at_entry: IndexMap<LinkKey, LinkRef>,
     committed: std::cell::Cell<bool>,
+    /// Session `genpendingblocks` parked by [`RPythonAnnotator::enter_subject_scope`].
+    /// `None` for [`RPythonAnnotator::enter_added_blocks_scope`].
+    parked_pending: Option<Vec<IndexMap<BlockKey, (BlockRef, GraphRef)>>>,
+    /// Session `emulated_pbc_calls` parked with `parked_pending`.
+    parked_emulated_pbc_calls: Option<IndexMap<EmulatedPbcCallKey, (SomePBC, Vec<SomeValue>)>>,
 }
 
 impl<'a> AddedBlocksGuard<'a> {
@@ -495,6 +507,31 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                 && let Some(inner) = inner_slot.as_ref()
             {
                 outer.keep_committed_helper(inner);
+            }
+            // Subject leftovers stay; parked foreign work is re-inserted
+            // if absent (`complete_helpers` / `MixLevelHelperAnnotator.finish_annotate`).
+            if let Some(parked) = self.parked_pending.take() {
+                if let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut() {
+                    while pending.len() < parked.len() {
+                        pending.push(IndexMap::new());
+                    }
+                    for (g, parked_gen) in parked.into_iter().enumerate() {
+                        for (k, v) in parked_gen {
+                            if !pending[g].contains_key(&k) {
+                                pending[g].insert(k, v);
+                            }
+                        }
+                    }
+                }
+                if let Some(parked_calls) = self.parked_emulated_pbc_calls.take()
+                    && let Ok(mut calls) = self.ann.bookkeeper.emulated_pbc_calls.try_borrow_mut()
+                {
+                    for (k, v) in parked_calls {
+                        if !calls.contains_key(&k) {
+                            calls.insert(k, v);
+                        }
+                    }
+                }
             }
         } else {
             // Roll the shared list item back before restoring op results.
@@ -550,7 +587,7 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                         *var.annotation.borrow_mut() = annotation.clone();
                     }
                 }
-                if !snapshots.is_empty() {
+                if !snapshots.is_empty() && self.parked_pending.is_none() {
                     for generation in self.ann.genpendingblocks.borrow_mut().iter_mut() {
                         generation.retain(|bkey, _| !snapshots.contains_key(bkey));
                     }
@@ -617,11 +654,27 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                         self.annotated_at_entry.contains(k) || !annotated.contains_key(k)
                     });
                     annotated.retain(|k, _| self.annotated_at_entry.contains(k));
-                    if let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut() {
+                    // Subject scopes restore the parked queue exactly
+                    // below; this retain is only for helper scopes.
+                    if self.parked_pending.is_none()
+                        && let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut()
+                    {
                         for g in pending.iter_mut() {
                             g.retain(|k, _| self.annotated_at_entry.contains(k));
                         }
                     }
+                }
+            }
+            // Discard this subject's local queue. The parked maps are
+            // foreign work S must not drain or inherit.
+            if let Some(parked) = self.parked_pending.take() {
+                if let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut() {
+                    *pending = parked;
+                }
+                if let Some(parked_calls) = self.parked_emulated_pbc_calls.take()
+                    && let Ok(mut calls) = self.ann.bookkeeper.emulated_pbc_calls.try_borrow_mut()
+                {
+                    *calls = parked_calls;
                 }
             }
         }
@@ -1248,6 +1301,8 @@ impl RPythonAnnotator {
             annotated_at_entry: std::collections::HashSet::new(),
             links_followed_at_entry: self.links_followed.borrow().clone(),
             committed: std::cell::Cell::new(true),
+            parked_pending: None,
+            parked_emulated_pbc_calls: None,
         };
         self.complete()?;
         // upstream annrpython.py passes `block_subset=self.added_blocks`
@@ -1872,7 +1927,33 @@ impl RPythonAnnotator {
             annotated_at_entry,
             links_followed_at_entry,
             committed: std::cell::Cell::new(false),
+            parked_pending: None,
+            parked_emulated_pbc_calls: None,
         }
+    }
+
+    /// Dual-gate per-subject pending frontier.
+    ///
+    /// [`Self::enter_added_blocks_scope`] plus parking the session-wide
+    /// `genpendingblocks` and `bookkeeper.emulated_pbc_calls`. The parked
+    /// queue is foreign work this subject must not drain or inherit.
+    /// Matches `complete_helpers` (`annrpython.py`) isolating a helper's
+    /// `added_blocks`, and `MixLevelHelperAnnotator.finish_annotate`
+    /// (`annlowlevel.py`) seeding the helper batch then completing it
+    /// once. Nested helper scopes still call
+    /// [`Self::enter_added_blocks_scope`] and leave these parked fields
+    /// `None`.
+    pub(crate) fn enter_subject_scope(&self) -> AddedBlocksGuard<'_> {
+        let mut guard = self.enter_added_blocks_scope();
+        guard.parked_pending = Some(std::mem::replace(
+            &mut *self.genpendingblocks.borrow_mut(),
+            vec![IndexMap::new()],
+        ));
+        guard.parked_emulated_pbc_calls = Some(std::mem::replace(
+            &mut *self.bookkeeper.emulated_pbc_calls.borrow_mut(),
+            IndexMap::new(),
+        ));
+        guard
     }
 
     pub(crate) fn note_listitem_mutation(&self, li: &Rc<RefCell<ListItem>>) {
@@ -4709,6 +4790,59 @@ mod tests {
             !ann.genpendingblocks.borrow()[0].contains_key(&added_key),
             "this subject's pending key must be evicted"
         );
+    }
+
+    #[test]
+    fn subject_scope_parks_and_restores_foreign_pending() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let foreign_graph = mk_graph("foreign", 0);
+        let foreign = foreign_graph.borrow().startblock.clone();
+        let foreign_key = BlockKey::of(&foreign);
+        ann.genpendingblocks.borrow_mut()[0].insert(
+            foreign_key.clone(),
+            (foreign.clone(), Rc::clone(&foreign_graph)),
+        );
+
+        let added_graph = mk_graph("subject", 0);
+        let added = added_graph.borrow().startblock.clone();
+        let added_key = BlockKey::of(&added);
+        {
+            let scope = ann.enter_subject_scope();
+            assert!(
+                ann.genpendingblocks.borrow().iter().all(|g| g.is_empty()),
+                "subject scope must park the foreign pending queue"
+            );
+            ann.genpendingblocks.borrow_mut()[0]
+                .insert(added_key.clone(), (added.clone(), Rc::clone(&added_graph)));
+            drop(scope);
+        }
+        {
+            let pending = ann.genpendingblocks.borrow();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].len(), 1);
+            assert!(
+                pending[0].contains_key(&foreign_key),
+                "uncommitted subject scope restores the parked queue exactly"
+            );
+        }
+
+        {
+            let scope = ann.enter_subject_scope();
+            assert!(
+                ann.genpendingblocks.borrow().iter().all(|g| g.is_empty()),
+                "subject scope must park the foreign pending queue"
+            );
+            ann.genpendingblocks.borrow_mut()[0]
+                .insert(added_key.clone(), (added.clone(), Rc::clone(&added_graph)));
+            scope.commit();
+            drop(scope);
+        }
+        {
+            let pending = ann.genpendingblocks.borrow();
+            assert!(pending[0].contains_key(&foreign_key));
+            assert!(pending[0].contains_key(&added_key));
+            assert_eq!(pending[0].len(), 2);
+        }
     }
 
     /// Uncommit must restore a raising graph to a never-annotated

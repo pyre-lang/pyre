@@ -1918,7 +1918,7 @@ pub(crate) fn prepare_force_quasi_immutable_abort<Sym: WalkSym>(
     };
 }
 
-/// Whether the blackhole may stop inside this codeless level instead of
+/// Whether the blackhole may stop inside this remaining level instead of
 /// finishing it.
 ///
 /// `blackhole.py bhimpl_inline_call_*` calls `jitcode.fnaddr` and every
@@ -1944,7 +1944,7 @@ pub(crate) fn prepare_force_quasi_immutable_abort<Sym: WalkSym>(
 /// callee's exception to the landing catch (`_run_forever`).
 /// An `OperatorTail` opens with an `inline_call_*` that only names the
 /// return register and never runs.
-pub(crate) fn codeless_level_may_stop_blackhole(
+pub(crate) fn level_may_stop_blackhole(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
 ) -> bool {
@@ -1978,7 +1978,7 @@ pub(crate) fn spliced_helpers_may_stop_blackhole(helpers: &[AbortHandoffFrame]) 
             .unwrap_or(true)
     });
     for helper in helpers.iter().rev() {
-        if codeless_level_may_stop_blackhole(&helper.miframe, deeper_may_raise) {
+        if level_may_stop_blackhole(&helper.miframe, deeper_may_raise) {
             return true;
         }
         deeper_may_raise = level_may_raise(&helper.miframe, deeper_may_raise);
@@ -2139,9 +2139,12 @@ fn reachable_op_labels(
 /// Read-only counterpart of every adopter gate that can reject a latched
 /// multi-frame image.  `ABORT_TOO_LONG` runs after the opcode's effects, so it
 /// may publish the image only when the later handoff cannot fall back to entry
-/// replay.  RPython needs no split preflight: its per-frame red virtualizable
-/// is already the live MIFrame state copied by
-/// `convert_and_run_from_pyjitpl`.
+/// replay.  RPython needs no split preflight: `SwitchToBlackhole`
+/// (`pyjitpl.py`) leaves the live framestack in place and
+/// `convert_and_run_from_pyjitpl` (`blackhole.py`) continues every frame from
+/// its current pc. Pyre's `BailToInterpreter` has no such handoff: a non-root
+/// reject resumes the root's stamped CALL, so a remaining non-root level that
+/// may stop cannot be published.
 fn multi_frame_blackhole_preflight<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     framestack: &majit_metainterp::MIFrameStack,
@@ -2194,8 +2197,8 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
         // MIFrame so `_setup_return_value_r` (`blackhole.py`) lands the
         // callee return in this level. `convert_and_run_from_pyjitpl`
         // copies every framestack level, including one without a
-        // virtualizable. The remaining-body scan runs innermost-first
-        // below, once every Python level has been checked.
+        // virtualizable. The remaining-body scan below covers every
+        // non-root level, Python and MAX.
         if frame_reg == u16::MAX {
             continue;
         }
@@ -2252,7 +2255,9 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
 
     // Innermost first: every non-innermost level has an in-flight callee in
     // this image. `_resume_mainloop` can deliver that callee's exception to
-    // the landing `catch_exception`.
+    // the landing `catch_exception`. Index 0 is the root: a bail there
+    // resumes at its own stamped coordinate, so it is not a replay. Every
+    // deeper level, Python or MAX, is a `BailToInterpreter` hole.
     let mut deeper_may_raise = false;
     for (index, frame) in framestack.frames.iter().enumerate().rev() {
         let Ok(jitcode_index) = i32::try_from(frame.jitcode.index()) else {
@@ -2261,13 +2266,13 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
         };
         let frame_reg = crate::state::portal_red_regs_at(jitcode_index).0;
         let in_flight = deeper_may_raise;
-        if frame_reg == u16::MAX {
+        if index > 0 {
             // The blackhole must be able to finish this level. Declining
             // leaves `helper_too_long_decision` to latch at the enclosing CALL
             // or to keep executing. After an executed residual neither
             // fallback is valid: `SwitchToBlackhole` unwinds, and the
             // enclosing CALL would run the residual again.
-            if fbw_debug_abort_enabled() {
+            if frame_reg == u16::MAX && fbw_debug_abort_enabled() {
                 let ops = reachable_op_labels(frame, in_flight);
                 let raising = first_raising_opname(frame, in_flight);
                 eprintln!(
@@ -2278,19 +2283,29 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
                     raising.is_some(),
                 );
             }
-            if codeless_level_may_stop_blackhole(frame, in_flight) {
-                latchdbg!(
-                    "origin={origin} pf-codeless-symbolic-residual index={index} jitcode={} raising={:?}",
-                    frame.jitcode.name(),
-                    first_raising_opname(frame, in_flight)
-                );
+            if level_may_stop_blackhole(frame, in_flight) {
+                if frame_reg == u16::MAX {
+                    latchdbg!(
+                        "origin={origin} pf-codeless-symbolic-residual index={index} jitcode={} raising={:?}",
+                        frame.jitcode.name(),
+                        first_raising_opname(frame, in_flight)
+                    );
+                } else {
+                    latchdbg!(
+                        "origin={origin} pf-nonroot-may-stop index={index} jitcode={} raising={:?}",
+                        frame.jitcode.name(),
+                        first_raising_opname(frame, in_flight)
+                    );
+                }
                 return false;
             }
-            latchdbg!(
-                "origin={origin} pf-codeless-continuation index={index} jitcode={} pc={}",
-                frame.jitcode.name(),
-                frame.pc
-            );
+            if frame_reg == u16::MAX {
+                latchdbg!(
+                    "origin={origin} pf-codeless-continuation index={index} jitcode={} pc={}",
+                    frame.jitcode.name(),
+                    frame.pc
+                );
+            }
         }
         deeper_may_raise = level_may_raise(frame, in_flight);
     }

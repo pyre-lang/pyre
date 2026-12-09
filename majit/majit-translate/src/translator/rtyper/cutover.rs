@@ -7822,15 +7822,14 @@ fn drive_lifted_subject(
     bind_rust_vec_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
     bind_unit_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
     bind_classed_ref_return_annotation(legacy, &graph, call_registry.bookkeeper());
-    // Scope an `added_blocks` tracker over this subject's drive of the
-    // shared annotator so the post-drain blocked-annotation guard
-    // (`raise_if_subject_blocked` below) can see exactly the blocks
-    // seeded for this subject and roll them back if any stays in the
-    // `None` (False) sentinel state. Mirrors `complete_helpers`'s
-    // `saved = self.added_blocks; self.added_blocks = {}` prologue
-    // (annrpython.py); the guard restores the previous tracker
-    // when this function returns.
-    let _subject_block_scope = annotator.enter_added_blocks_scope();
+    // Dual-gate subject isolation: `enter_subject_scope` is the
+    // one-helper `complete_helpers` (`annrpython.py`) batch plus
+    // `MixLevelHelperAnnotator.finish_annotate` (`annlowlevel.py`)
+    // seeding-then-completing. It parks the session-wide
+    // `genpendingblocks` / `emulated_pbc_calls` so this subject
+    // completes only its own pending frontier. Foreign work is not
+    // drained under this subject's name and is not inherited on Skip.
+    let _subject_block_scope = annotator.enter_subject_scope();
     // Queue `graph.startblock` onto the orthodox `addpendingblock`
     // queue, mirroring how callees enter through
     // `pycall -> recursivecall -> addpendingblock`

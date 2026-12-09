@@ -4132,24 +4132,43 @@ fn cash_multi_frame_blackhole(
                     image.jitcode_index, image.position, image.last_opcode_position,
                 );
             }
-            if majit_metainterp::majit_log_enabled()
-                && let Some(image) = mf_terminal.as_ref()
-                && let Ok(index) = i32::try_from(image.jitcode_index)
-                && let Some(terminal) = crate::state::pyjitcode_for_jitcode_index(index)
-                && !terminal.code_ptr.is_null()
-                && !std::ptr::eq(terminal.code_ptr as *const (), unsafe {
-                    (*(root_addr as *const pyre_interpreter::PyFrame)).pycode
-                })
-            {
-                eprintln!(
-                    "[blackhole-resume] bail terminal is not the root frame: \
-                     terminal jitcode={} code={:p} root code={:p} — the root's \
-                     stamped coordinate names its own CALL, not where the chain \
-                     stopped",
-                    image.jitcode_index,
-                    terminal.code_ptr,
-                    unsafe { (*(root_addr as *const pyre_interpreter::PyFrame)).pycode },
-                );
+            // Preflight must have refused a non-root remaining body that can
+            // `reject_unresolved_call`. A terminal whose pycode is not the
+            // root's is that hole surviving into the drive: the root stays
+            // stamped at its CALL. Compute the mismatch even when the majit
+            // log is off; `jit_strict_mode` panics, otherwise the existing
+            // log line and the existing root-coordinate resume stay.
+            let terminal_mismatch = mf_terminal.as_ref().and_then(|image| {
+                let index = i32::try_from(image.jitcode_index).ok()?;
+                let terminal = crate::state::pyjitcode_for_jitcode_index(index)?;
+                if terminal.code_ptr.is_null() {
+                    return None;
+                }
+                let root_code =
+                    unsafe { (*(root_addr as *const pyre_interpreter::PyFrame)).pycode };
+                if std::ptr::eq(terminal.code_ptr as *const (), root_code) {
+                    None
+                } else {
+                    Some((image.jitcode_index, terminal.code_ptr, root_code))
+                }
+            });
+            if let Some((jitcode_index, terminal_code, root_code)) = terminal_mismatch {
+                if majit_metainterp::jit_strict_mode() {
+                    panic!(
+                        "[blackhole-resume] bail terminal is not the root frame: \
+                         terminal jitcode={jitcode_index} code={terminal_code:p} \
+                         root code={root_code:p} — the root's stamped coordinate \
+                         names its own CALL, not where the chain stopped"
+                    );
+                }
+                if majit_metainterp::majit_log_enabled() {
+                    eprintln!(
+                        "[blackhole-resume] bail terminal is not the root frame: \
+                         terminal jitcode={jitcode_index} code={terminal_code:p} \
+                         root code={root_code:p} — the root's stamped coordinate \
+                         names its own CALL, not where the chain stopped"
+                    );
+                }
             }
             let resume_py_pc = frame_resume_py_pc(root_addr);
             apply_blackhole_crn_outcome(cf_addr, root_addr, resume_py_pc);

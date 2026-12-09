@@ -379,7 +379,7 @@ pub(crate) struct InlineBodyFacts {
 /// Remaining-body answers from one resume pc, for one
 /// `in_flight_callee_may_raise` flag.
 ///
-/// `codeless_level_may_stop_blackhole` / `level_may_raise` read these on
+/// `level_may_stop_blackhole` / `level_may_raise` read these on
 /// every abort. The facts depend only on the jitcode, the start pc, and
 /// the in-flight flag (`blackhole.py` `run`, `handle_exception_in_frame`,
 /// `_resume_mainloop`). Cached on [`PyJitCodePayload`] per pc.
