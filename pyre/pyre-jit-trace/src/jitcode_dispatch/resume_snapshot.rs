@@ -1624,7 +1624,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 op_pc,
                 after_residual_call,
                 &scope,
-                parent_frames.clone(),
+                parent_frames,
             )? {
                 NumberedHelperGuard::Frames(frames) => {
                     return walker_capture_transparent_helper_snapshot(
@@ -1635,6 +1635,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                     );
                 }
                 // Fall through to the root portal's CALL boundary below.
+                // Nothing below reads `parent_frames` when `helper_chain == Numbered`.
                 NumberedHelperGuard::CallerBoundary => {
                     if guard_resume_pc_probe_enabled() {
                         eprintln!(
@@ -1642,113 +1643,117 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                              after_residual={after_residual_call}"
                         );
                     }
+                    // Fall through straight past the non-Numbered branches below.
                 }
             }
-        }
-        // `pyjitpl.py capture_resumedata` numbers every `MIFrame` already on
-        // `metainterp.framestack`. A looked-inside helper is one of those;
-        // a residual call does not push a frame. Portal helpers that
-        // `helper_subwalk_level` left unpushed (`NoHelper`) are still this
-        // walk (`transparent_helper_subwalk`).
-        // A non-exception guard in an unpublished portal helper
-        // (`HelperChain::NoHelper`) uses the same numbering when every
-        // helper section has a resume marker that
-        // `helper_resume_reaches_blocker` cannot reach; `resume.py
-        // blackhole_from_resumedata` then runs that section from the
-        // guard. A missing marker or a residual blocker falls through to
-        // CALL-boundary collapse unless a heap-writing residual or
-        // journaled live-heap effect has already run since the CALL, in
-        // which case the guard is refused.
-        // A helper whose return is not the CALL's result (`HelperReturn::Converted`
-        // / `CalleePrologue`, or a boxed `'v'` `call_entry_helper_chain`) still
-        // collapses to that CALL entry, as `helper_subwalk_level` does: no
-        // MIFrame holds the conversion.
-        // The non-exception arm passes `call_entry_parent=false`:
-        // `_setup_return_value_*` writes the helper's return into a Python caller
-        // paused after the CALL (`get_list_of_active_boxes(in_a_call=True)`),
-        // never into a CALL-entry image.
-        if ctx.fbw_mode.transparent_helper_subwalk && helper_chain == HelperChain::NoHelper {
-            let converted = unpublished_helper_resumes_at_call_entry(ctx);
-            if !converted {
-                let frames = looked_inside_helper_resume_frames(
+        } else {
+            // `pyjitpl.py capture_resumedata` numbers every `MIFrame` already on
+            // `metainterp.framestack`. A looked-inside helper is one of those;
+            // a residual call does not push a frame. Portal helpers that
+            // `helper_subwalk_level` left unpushed (`NoHelper`) are still this
+            // walk (`transparent_helper_subwalk`).
+            // A non-exception guard in an unpublished portal helper
+            // (`HelperChain::NoHelper`) uses the same numbering when every
+            // helper section has a resume marker that
+            // `helper_resume_reaches_blocker` cannot reach; `resume.py
+            // blackhole_from_resumedata` then runs that section from the
+            // guard. A missing marker or a residual blocker falls through to
+            // CALL-boundary collapse unless a heap-writing residual or
+            // journaled live-heap effect has already run since the CALL, in
+            // which case the guard is refused.
+            // A helper whose return is not the CALL's result (`HelperReturn::Converted`
+            // / `CalleePrologue`, or a boxed `'v'` `call_entry_helper_chain`) still
+            // collapses to that CALL entry, as `helper_subwalk_level` does: no
+            // MIFrame holds the conversion.
+            // The non-exception arm passes `call_entry_parent=false`:
+            // `_setup_return_value_*` writes the helper's return into a Python caller
+            // paused after the CALL (`get_list_of_active_boxes(in_a_call=True)`),
+            // never into a CALL-entry image.
+            if ctx.fbw_mode.transparent_helper_subwalk && helper_chain == HelperChain::NoHelper {
+                let converted = unpublished_helper_resumes_at_call_entry(ctx);
+                if !converted {
+                    let frames = looked_inside_helper_resume_frames(
+                        ctx,
+                        op_pc,
+                        after_residual_call,
+                        &scope,
+                        parent_frames.clone(),
+                        false,
+                    );
+                    let helper_sections_ok = match &frames {
+                        Ok(frames) => helper_sections_have_unblocked_markers(frames),
+                        Err(_) => false,
+                    };
+                    if let (Ok(frames), true) = (frames, helper_sections_ok) {
+                        if fbw_debug_abort_enabled() {
+                            eprintln!("[looked-inside-guard] frames op_pc={op_pc}");
+                        }
+                        return walker_capture_transparent_helper_snapshot(
+                            ctx,
+                            op_pc,
+                            frames,
+                            scope.guard_stamp,
+                        );
+                    }
+                }
+                let heap_moved = ctx
+                    .fbw_mode
+                    .transparent_helper_heap_writing_at_entry
+                    .is_some_and(|n| fbw_heap_writing_effect_count() != n);
+                let journal_moved = ctx
+                    .fbw_mode
+                    .transparent_helper_journal_at_entry
+                    .is_some_and(|m| {
+                        fbw_journaled_effect_delta_since(m) != 0
+                            || fbw_declined_residual_count() > m.declined
+                    });
+                if heap_moved || journal_moved {
+                    if fbw_debug_abort_enabled() {
+                        eprintln!(
+                            "[looked-inside-guard] refuse op_pc={op_pc} converted={converted}"
+                        );
+                    }
+                    return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                        pc: op_pc,
+                        symbolic: 0,
+                    });
+                }
+                if fbw_debug_abort_enabled() {
+                    eprintln!("[looked-inside-guard] collapse op_pc={op_pc} converted={converted}");
+                }
+            }
+            if helper_chain != HelperChain::Numbered
+                && capture_converted_driver_helper_guard(
                     ctx,
                     op_pc,
                     after_residual_call,
                     &scope,
-                    parent_frames.clone(),
-                    false,
+                    &parent_frames,
+                )
+            {
+                return Ok(());
+            }
+            if helper_chain != HelperChain::Numbered && walker_inline_guard_resumes_in_callee(ctx) {
+                // A STRICT straight-line callee (gh#420) whose own frame is not
+                // MF-snapshot-able (a kept operand-stack temp the sub-walk does not
+                // mirror) propagates the `Unsupported` error the same as the branch
+                // path: the enclosing inline declines to a residual call rather than
+                // resuming through the single-frame collapse, whose caller-boundary
+                // re-execute both mis-sizes the resumed frame (a decode/`LOAD_FAST`
+                // out-of-bounds) and re-applies the callee's committed side effect.
+                // The caller names the guard (`GuardFromEnd` when the guard is
+                // not the last op). Overwriting that with `LastOp` attaches the
+                // snapshot to a later op and leaves the guard at `resume_pos == -1`.
+                let guard_stamp = scope.guard_stamp;
+                return walker_capture_multi_frame_inline_snapshot(
+                    ctx,
+                    op_pc,
+                    after_residual_call,
+                    parent_frames,
+                    scope,
+                    guard_stamp,
                 );
-                let helper_sections_ok = match &frames {
-                    Ok(frames) => helper_sections_have_unblocked_markers(frames),
-                    Err(_) => false,
-                };
-                if let (Ok(frames), true) = (frames, helper_sections_ok) {
-                    if fbw_debug_abort_enabled() {
-                        eprintln!("[looked-inside-guard] frames op_pc={op_pc}");
-                    }
-                    return walker_capture_transparent_helper_snapshot(
-                        ctx,
-                        op_pc,
-                        frames,
-                        scope.guard_stamp,
-                    );
-                }
             }
-            let heap_moved = ctx
-                .fbw_mode
-                .transparent_helper_heap_writing_at_entry
-                .is_some_and(|n| fbw_heap_writing_effect_count() != n);
-            let journal_moved = ctx
-                .fbw_mode
-                .transparent_helper_journal_at_entry
-                .is_some_and(|m| {
-                    fbw_journaled_effect_delta_since(m) != 0
-                        || fbw_declined_residual_count() > m.declined
-                });
-            if heap_moved || journal_moved {
-                if fbw_debug_abort_enabled() {
-                    eprintln!("[looked-inside-guard] refuse op_pc={op_pc} converted={converted}");
-                }
-                return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                    pc: op_pc,
-                    symbolic: 0,
-                });
-            }
-            if fbw_debug_abort_enabled() {
-                eprintln!("[looked-inside-guard] collapse op_pc={op_pc} converted={converted}");
-            }
-        }
-        if helper_chain != HelperChain::Numbered
-            && capture_converted_driver_helper_guard(
-                ctx,
-                op_pc,
-                after_residual_call,
-                &scope,
-                &parent_frames,
-            )
-        {
-            return Ok(());
-        }
-        if helper_chain != HelperChain::Numbered && walker_inline_guard_resumes_in_callee(ctx) {
-            // A STRICT straight-line callee (gh#420) whose own frame is not
-            // MF-snapshot-able (a kept operand-stack temp the sub-walk does not
-            // mirror) propagates the `Unsupported` error the same as the branch
-            // path: the enclosing inline declines to a residual call rather than
-            // resuming through the single-frame collapse, whose caller-boundary
-            // re-execute both mis-sizes the resumed frame (a decode/`LOAD_FAST`
-            // out-of-bounds) and re-applies the callee's committed side effect.
-            // The caller names the guard (`GuardFromEnd` when the guard is
-            // not the last op). Overwriting that with `LastOp` attaches the
-            // snapshot to a later op and leaves the guard at `resume_pos == -1`.
-            let guard_stamp = scope.guard_stamp;
-            return walker_capture_multi_frame_inline_snapshot(
-                ctx,
-                op_pc,
-                after_residual_call,
-                parent_frames,
-                scope,
-                guard_stamp,
-            );
         }
     }
     let session = ctx.session;
@@ -4648,36 +4653,38 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
     registers_f: &RegisterBank,
     frame_state: &WalkFrameState,
 ) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
-    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
-        return Err(unavail("Unavail::PausedHelper/NoPjc"));
-    };
-    if pjc.jitcode.code.is_empty() {
-        return Err(unavail("Unavail::PausedHelper/Empty"));
-    }
-    let (resume_marker_jit_pc, result_register, call_res_reg) =
-        if let Some(facts) = pjc.op_marker_facts_at(call_jit_pc) {
-            *facts.helper_parent_call_info.get_or_init(|| {
-                let marker = helper_parent_call_live(&pjc, call_jit_pc)?;
-                let res_reg = super::residual_call::parent_call_result_color(&pjc, call_jit_pc);
-                let call_reg = super::call_result_register_in(&pjc.jitcode.code, marker);
-                Some((marker, res_reg, call_reg))
-            })
-        } else {
-            helper_parent_call_live(&pjc, call_jit_pc).map(|marker| {
-                (
-                    marker,
-                    super::residual_call::parent_call_result_color(&pjc, call_jit_pc),
-                    super::call_result_register_in(&pjc.jitcode.code, marker),
-                )
-            })
+    // Zero-Arc-clone fast path when the jitcode payload and liveness cache are
+    // already warm in `METAINTERP_SD` (the steady-state helper-call path).
+    let fast_attempt = crate::state::with_jitcode_payload_at(jitcode_index as i32, |pjc| {
+        if pjc.jitcode.code.is_empty() {
+            return Err(unavail("Unavail::PausedHelper/Empty"));
         }
-        .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))?;
-    let banks = [registers_i, registers_r, registers_f];
-    let saved = clear_in_a_call_result(trace_ctx, banks, result_register);
-    let cached_live = pjc
-        .op_marker_facts_at(resume_marker_jit_pc)
-        .and_then(|m| m.liveness_reg_indices.get());
-    let boxes = if let Some(live) = cached_live {
+        let (resume_marker_jit_pc, result_register, call_res_reg) =
+            if let Some(facts) = pjc.op_marker_facts_at(call_jit_pc) {
+                *facts.helper_parent_call_info.get_or_init(|| {
+                    let marker = helper_parent_call_live(pjc, call_jit_pc)?;
+                    let res_reg = super::residual_call::parent_call_result_color(pjc, call_jit_pc);
+                    let call_reg = super::call_result_register_in(&pjc.jitcode.code, marker);
+                    Some((marker, res_reg, call_reg))
+                })
+            } else {
+                helper_parent_call_live(pjc, call_jit_pc).map(|marker| {
+                    (
+                        marker,
+                        super::residual_call::parent_call_result_color(pjc, call_jit_pc),
+                        super::call_result_register_in(&pjc.jitcode.code, marker),
+                    )
+                })
+            }
+            .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))?;
+        let Some(live) = pjc
+            .op_marker_facts_at(resume_marker_jit_pc)
+            .and_then(|m| m.liveness_reg_indices.get())
+        else {
+            return Ok(None);
+        };
+        let banks = [registers_i, registers_r, registers_f];
+        let saved = clear_in_a_call_result(trace_ctx, banks, result_register);
         let mut active = Vec::with_capacity(live.int.len() + live.ref_.len() + live.float.len());
         let mut ok = true;
         for &idx in &live.int {
@@ -4711,29 +4718,12 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
                 }
             }
         }
-        if ok {
-            Ok(active)
-        } else {
-            Err(DispatchError::callee_inline_unsupported(call_jit_pc))
+        restore_in_a_call_result(banks, saved);
+        if !ok {
+            return Err(unavail("Unavail::PausedHelper/BoxesErr"));
         }
-    } else {
-        collect_callee_active_boxes(
-            registers_i,
-            registers_r,
-            registers_f,
-            jitcode_index as u32,
-            call_jit_pc,
-            resume_marker_jit_pc as i32,
-        )
-    };
-    restore_in_a_call_result(banks, saved);
-    let boxes = match boxes {
-        Ok(boxes) => boxes,
-        Err(_) => return Err(unavail("Unavail::PausedHelper/BoxesErr")),
-    };
-    let result_slot = if let Some(live) = cached_live {
-        let nboxes = boxes.len();
-        match call_res_reg {
+        let nboxes = active.len();
+        let result_slot = match call_res_reg {
             super::CallResultRegister::Void => CallResultSlot::Dead,
             super::CallResultRegister::Unknown => CallResultSlot::Unknown,
             super::CallResultRegister::Reg(bank, color) => {
@@ -4756,10 +4746,71 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
                     }
                 }
             }
+        };
+        Ok(Some((resume_marker_jit_pc, active, result_slot)))
+    });
+    if let Some(res) = fast_attempt
+        && let Some((resume_marker_jit_pc, boxes, result_slot)) = res?
+    {
+        return Ok(InlineParentFrame {
+            jitcode_index: jitcode_index as u32,
+            call_jitcode_pc: Some(call_jit_pc),
+            resume_pc: Some(resume_marker_jit_pc),
+            call_stack_overrides: Vec::new(),
+            blackhole: None,
+            resume_coord: ParentResumeCoord::CallFallthrough(call_jit_pc),
+            resume_marker_jit_pc: Some(resume_marker_jit_pc),
+            boxes,
+            registers_r: None,
+            registers_i: None,
+            registers_f: None,
+            frame_state: None,
+            caller_py_pc: None,
+            result_slot,
         }
-    } else {
-        super::call_result_slot(jitcode_index as u32, resume_marker_jit_pc, boxes.len())
+        .attach_live_caller(registers_r, registers_i, registers_f, frame_state));
+    }
+    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
+        return Err(unavail("Unavail::PausedHelper/NoPjc"));
     };
+    if pjc.jitcode.code.is_empty() {
+        return Err(unavail("Unavail::PausedHelper/Empty"));
+    }
+    let (resume_marker_jit_pc, result_register, _call_res_reg) =
+        if let Some(facts) = pjc.op_marker_facts_at(call_jit_pc) {
+            *facts.helper_parent_call_info.get_or_init(|| {
+                let marker = helper_parent_call_live(&pjc, call_jit_pc)?;
+                let res_reg = super::residual_call::parent_call_result_color(&pjc, call_jit_pc);
+                let call_reg = super::call_result_register_in(&pjc.jitcode.code, marker);
+                Some((marker, res_reg, call_reg))
+            })
+        } else {
+            helper_parent_call_live(&pjc, call_jit_pc).map(|marker| {
+                (
+                    marker,
+                    super::residual_call::parent_call_result_color(&pjc, call_jit_pc),
+                    super::call_result_register_in(&pjc.jitcode.code, marker),
+                )
+            })
+        }
+        .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))?;
+    let banks = [registers_i, registers_r, registers_f];
+    let saved = clear_in_a_call_result(trace_ctx, banks, result_register);
+    let boxes = collect_callee_active_boxes(
+        registers_i,
+        registers_r,
+        registers_f,
+        jitcode_index as u32,
+        call_jit_pc,
+        resume_marker_jit_pc as i32,
+    );
+    restore_in_a_call_result(banks, saved);
+    let boxes = match boxes {
+        Ok(boxes) => boxes,
+        Err(_) => return Err(unavail("Unavail::PausedHelper/BoxesErr")),
+    };
+    let result_slot =
+        super::call_result_slot(jitcode_index as u32, resume_marker_jit_pc, boxes.len());
     Ok(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
@@ -5866,8 +5917,9 @@ fn numbered_helper_runnable_frames<Sym: WalkSym>(
 ) -> Result<
     (
         Vec<InlineParentFrame>,
-        bool, /* runnable */
-        bool, /* python_chain_complete */
+        bool,                 /* runnable */
+        bool,                 /* python_chain_complete */
+        Option<(bool, bool)>, /* (sections_have_markers, trailing_blocker) */
     ),
     DispatchError,
 > {
@@ -5926,18 +5978,19 @@ fn numbered_helper_runnable_frames<Sym: WalkSym>(
                 })
         });
         if !abort_reachable {
-            return Ok((parent_frames, true, python_chain_complete));
+            return Ok((parent_frames, true, python_chain_complete, None));
         }
     }
     // Helper-section markers only — not the portal parent's. A helper
     // whose resume can reach a blackhole blocker collapses to CALL-entry
     // unless a heap write already ran, in which case the guard is refused.
-    let (sections_have_markers, any_blocker, _) =
+    let (sections_have_markers, any_blocker, trailing_blocker) =
         numbered_helper_sections_blocker_free(ctx, &parent_frames);
     Ok((
         parent_frames,
         python_chain_complete && sections_have_markers && !any_blocker,
         python_chain_complete,
+        Some((sections_have_markers, trailing_blocker)),
     ))
 }
 
@@ -5971,7 +6024,7 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
             .rev()
             .take_while(|frame| frame.is_helper_level())
             .count();
-        let helper_entry_array_lens: Vec<Option<usize>> = session
+        let helper_entry_array_lens: smallvec::SmallVec<[Option<usize>; 8]> = session
             .framestack
             .iter()
             .rev()
@@ -6134,16 +6187,20 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
     parent_frames: Vec<InlineParentFrame>,
 ) -> Result<NumberedHelperGuard, DispatchError> {
     let live_after_jit_pc = ctx.live_after_jit_pc;
-    let (parent_frames, runnable, python_chain_complete) = numbered_helper_runnable_frames(
-        ctx,
-        op_pc,
-        after_residual_call,
-        scope,
-        parent_frames,
-        live_after_jit_pc,
-        None,
-    )?;
-    if after_residual_call {
+    let (parent_frames, runnable, python_chain_complete, blocker_facts) =
+        numbered_helper_runnable_frames(
+            ctx,
+            op_pc,
+            after_residual_call,
+            scope,
+            parent_frames,
+            live_after_jit_pc,
+            None,
+        )?;
+    if after_residual_call || runnable {
+        if !after_residual_call && fbw_debug_abort_enabled() {
+            eprintln!("[numbered-helper-guard] frames op_pc={op_pc}");
+        }
         return Ok(NumberedHelperGuard::Frames(parent_frames));
     }
     let refused = DispatchError::OrthodoxSubWalkTraceUnsupported {
@@ -6188,12 +6245,6 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
             helper_effect_past_call,
         )
     };
-    if runnable {
-        if fbw_debug_abort_enabled() {
-            eprintln!("[numbered-helper-guard] frames op_pc={op_pc}");
-        }
-        return Ok(NumberedHelperGuard::Frames(parent_frames));
-    }
     if heap_moved || journal_delta != 0 || helper_effect_past_call {
         // The residual already ran. CALL-entry collapse would re-enter
         // the Python CALL and run the callback twice (`blackhole.py`
@@ -6203,8 +6254,10 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
         // innermost remaining body is `bhimpl_cast_ptr_to_int`.
         // A declined residual (`fbw_mark_unjournaled_effect`) is recorded
         // and runs in compiled code before the guard as well.
-        let (sections_have_markers, _, trailing_blocker) =
-            numbered_helper_sections_blocker_free(ctx, &parent_frames);
+        let (sections_have_markers, trailing_blocker) = blocker_facts.unwrap_or_else(|| {
+            let (m, _, t) = numbered_helper_sections_blocker_free(ctx, &parent_frames);
+            (m, t)
+        });
         if python_chain_complete
             && sections_have_markers
             && !(ctx.fbw_mode.carrier_resume && trailing_blocker)
@@ -6299,7 +6352,7 @@ pub(crate) fn helper_may_force_resumes_in_frame<Sym: WalkSym>(
         post_call_pc,
         pending_result,
     ) {
-        Ok((frames, runnable, _)) => {
+        Ok((frames, runnable, _, _)) => {
             let (sections_have_markers, any_blocker, _) =
                 numbered_helper_sections_blocker_free(ctx, &frames);
             runnable && sections_have_markers && !any_blocker

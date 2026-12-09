@@ -613,6 +613,11 @@ pub struct PyJitCodePayload {
     /// per-pc memoization that rescans the body O(depth^2) times before
     /// `trace_limit`. Dropped with the body by `replace_with`.
     pub(crate) helper_resume_pc_blocked: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    /// Per-pc memo of `inline_call::helper_resume_reaches_blocker` for small
+    /// `entry_array_len = Some(len)` (`len < 8`; `0` = unknown, `1` = false,
+    /// `2` = true). Dropped with the body by `replace_with`.
+    pub(crate) helper_resume_pc_blocked_by_len:
+        [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>; 8],
     /// Per-pc memo of `inline_call::helper_resume_can_reach_abort`
     /// (`0` = unknown, `1` = false, `2` = true). Dropped with the body by
     /// `replace_with`.
@@ -1064,6 +1069,7 @@ impl PyJitCode {
             descent_summaries: std::cell::OnceCell::new(),
             helper_resume_body_summary: std::cell::OnceCell::new(),
             helper_resume_pc_blocked: std::sync::OnceLock::new(),
+            helper_resume_pc_blocked_by_len: std::array::from_fn(|_| std::sync::OnceLock::new()),
             helper_resume_pc_can_reach_abort: std::sync::OnceLock::new(),
             helper_resume_component_index: std::cell::Cell::new(None),
             blackhole_resume_scans: std::cell::OnceCell::new(),
@@ -1125,6 +1131,7 @@ impl PyJitCode {
             descent_summaries,
             helper_resume_body_summary,
             helper_resume_pc_blocked,
+            helper_resume_pc_blocked_by_len,
             helper_resume_pc_can_reach_abort,
             helper_resume_component_index,
             blackhole_resume_scans,
@@ -1157,6 +1164,7 @@ impl PyJitCode {
             current.descent_summaries = descent_summaries;
             current.helper_resume_body_summary = helper_resume_body_summary;
             current.helper_resume_pc_blocked = helper_resume_pc_blocked;
+            current.helper_resume_pc_blocked_by_len = helper_resume_pc_blocked_by_len;
             current.helper_resume_pc_can_reach_abort = helper_resume_pc_can_reach_abort;
             current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;

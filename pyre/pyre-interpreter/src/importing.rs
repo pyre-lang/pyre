@@ -4069,31 +4069,45 @@ pub fn sys_modules_dict() -> PyObjectRef {
 }
 
 pub fn set_sys_module(name: &str, module: PyObjectRef) {
-    // Young module pointer into the prebuilt `sys.modules` slot
-    // (`incminimark.py remember_young_pointer_from_prebuilt`).
-    pyre_object::gc_roots::mark_prebuilt_roots_dirty();
-    SYS_MODULES.lock().insert(name.to_string(), module as usize);
     // Keep the Python-visible sys.modules dict in sync.  The read is fresh —
     // the collector walks that cell — but the `dict` moves, and the key string
     // minted below can be the collection that moves it.
     let dict = sys_modules_dict();
-    if !dict.is_null() {
-        let roots = pyre_object::gc_roots::push_roots();
-        // Publish both existing pointers before `w_str_new_managed(name)`:
-        // minting the key string can trigger a minor collection and relocate
-        // `module` as well as `dict`.
-        let base = pyre_object::gc_roots::pin_roots(&[dict, module]);
-        let dict_slot = base;
-        let module_slot = base + 1;
-        let key_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(pyre_object::w_str_new_managed(name));
-        unsafe {
-            pyre_object::w_dict_store(
-                roots.get(dict_slot),
-                roots.get(key_slot),
-                roots.get(module_slot),
-            );
+    if dict.is_null() {
+        // Bootstrap before `sys.modules` exists: `SYS_MODULES` is the sole
+        // cache and GC root (`incminimark.py remember_young_pointer_from_prebuilt`).
+        pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+        SYS_MODULES.lock().insert(name.to_string(), module as usize);
+        return;
+    }
+    // Once `sys.modules` is installed, it is the sole semantic cache and GC
+    // root for ordinary modules (PyPy: `space.sys.get('modules')`). Only
+    // `sys` and `builtins` stay in `SYS_MODULES` as the interpreter-owned
+    // `space.sys` / `space.builtin` slots (`get_interpreter_sys_module` /
+    // `get_interpreter_builtins_module`), so removing or replacing any other
+    // entry in `sys.modules` lets the module be garbage collected.
+    if name == "sys" || name == "builtins" {
+        let mut table = SYS_MODULES.lock();
+        if !table.contains_key(name) {
+            pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+            table.insert(name.to_string(), module as usize);
         }
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    // Publish both existing pointers before `w_str_new_managed(name)`:
+    // minting the key string can trigger a minor collection and relocate
+    // `module` as well as `dict`.
+    let base = pyre_object::gc_roots::pin_roots(&[dict, module]);
+    let dict_slot = base;
+    let module_slot = base + 1;
+    let key_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(pyre_object::w_str_new_managed(name));
+    unsafe {
+        pyre_object::w_dict_store(
+            roots.get(dict_slot),
+            roots.get(key_slot),
+            roots.get(module_slot),
+        );
     }
 }
 
@@ -4621,6 +4635,12 @@ pub fn set_sys_modules_dict(dict: PyObjectRef) {
             );
         }
     }
+    // `sys.modules` now owns every migrated module; keep only `space.sys` /
+    // `space.builtin` in the bootstrap registry so other modules can be
+    // collected once removed from `sys.modules`.
+    SYS_MODULES
+        .lock()
+        .retain(|name, _| name == "sys" || name == "builtins");
 }
 
 // ── find_module ──────────────────────────────────────────────────────

@@ -1833,6 +1833,19 @@ fn descent_decline(
 /// contributes no body blockers: the blackhole calls it natively
 /// (`bhimpl_inline_call_*`). The facts are specific to this resume and
 /// entry argument array, and are recomputed at the admission boundary.
+fn helper_resume_blocker_cache_slot(
+    pjc: &PyJitCode,
+    entry_array_len: Option<usize>,
+) -> Option<&std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>> {
+    match entry_array_len {
+        None => Some(&pjc.helper_resume_pc_blocked),
+        Some(len) if len < pjc.helper_resume_pc_blocked_by_len.len() => {
+            Some(&pjc.helper_resume_pc_blocked_by_len[len])
+        }
+        Some(_) => None,
+    }
+}
+
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
     pc: usize,
@@ -1932,9 +1945,29 @@ fn helper_resume_reaches_blocker_scan(
     entry_array_len: Option<usize>,
     scan_mode: HelperResumeScan,
 ) -> bool {
+    // Zero-Arc-clone fast path for memoized `Cfg` `(jitcode_index, pc, entry_array_len)`.
+    if matches!(scan_mode, HelperResumeScan::Cfg)
+        && let Some(hit) = crate::state::with_jitcode_payload_at(jitcode_index as i32, |pjc| {
+            if pc >= pjc.jitcode.code.len() {
+                return Some(true);
+            }
+            let cached = helper_resume_blocker_cache_slot(pjc, entry_array_len)
+                .and_then(|lock| lock.get())
+                .map_or(0, |slots| {
+                    slots[pc].load(std::sync::atomic::Ordering::Relaxed)
+                });
+            (cached != 0).then_some(cached == 2)
+        })
+        && let Some(result) = hit
+    {
+        return result;
+    }
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
+    if pc >= pjc.jitcode.code.len() {
+        return true;
+    }
     let scan = || {
         let entry_array_lengths: Vec<(usize, usize)> =
             entry_array_len.map(|len| (0, len)).into_iter().collect();
@@ -1961,11 +1994,10 @@ fn helper_resume_reaches_blocker_scan(
         // is a blocker even when encoded entry constants excluded its arm.
         blocked || abort_reachable_from_cached(jitcode_index, &pjc, pc)
     };
-    if pc >= pjc.jitcode.code.len() {
-        return true;
-    }
-    if entry_array_len.is_none() && matches!(scan_mode, HelperResumeScan::Cfg) {
-        let slots = pjc.helper_resume_pc_blocked.get_or_init(|| {
+    if matches!(scan_mode, HelperResumeScan::Cfg)
+        && let Some(lock) = helper_resume_blocker_cache_slot(&pjc, entry_array_len)
+    {
+        let slots = lock.get_or_init(|| {
             (0..pjc.jitcode.code.len())
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect::<Vec<_>>()
