@@ -8686,14 +8686,15 @@ fn recover_legacy_call_cells(
 
 /// `model.py not_const` leaves `SomePBC` / `SomeNone` constants in
 /// place. A leftover non-const-define whose fallback formal is
-/// `is_constant()` or a singleton-description `SomePBC` cannot drop
-/// the callee's constant. A noconst formal (`SomeString`, `SomeBool`)
-/// unions with the current startblock cell and drops it.
+/// `is_constant()` cannot drop the callee's constant. A noconst formal
+/// (`SomeString`, `SomeBool`) unions with the current startblock cell
+/// and drops it. `SomePBC.__init__` sets `const` only when
+/// `len(descriptions) == 1 and not can_be_None` (and `desc.pyobj`);
+/// `is_constant()` is that flag. A nullable `{f, None}` is not
+/// constant, so unioning it is a valid generalization
+/// (`binaryop.py` `union(SomePBC, SomePBC)`).
 fn cell_is_constant_pbc(cell: &SomeValue) -> bool {
-    if cell.is_constant() {
-        return true;
-    }
-    matches!(cell, SomeValue::PBC(pbc) if pbc.descriptions.len() == 1)
+    cell.is_constant()
 }
 
 fn startblock_input_cells(graph: &crate::flowspace::model::GraphRef) -> Option<Vec<SomeValue>> {
@@ -8885,6 +8886,11 @@ fn annotate_legacy_callee_entries(
             let Some(current) = startblock_input_cells(&graph) else {
                 continue;
             };
+            // The leftover caller is annotate-skipped: `mergeinputargs`
+            // has no leftover-caller argument annotation because that
+            // caller's Phase-A annotation failed, so a compatible
+            // constant cannot be proven and the callee takes the
+            // conservative failed re-drive path.
             if let Some(pos) =
                 recovered
                     .from_fallback
@@ -15116,6 +15122,122 @@ mod tests {
             registry.two_phase().annotate_skipped.contains_key(&callee),
             "failed re-drive records a Phase-A skip of the callee"
         );
+    }
+
+    /// A leftover non-const-define whose fallback formal is a nullable
+    /// singleton `{f, None}` generalizes (`SomePBC.__init__` does not
+    /// set `const` when `can_be_None`; `binaryop.py` `union(SomePBC,
+    /// SomePBC)` ORs the flag). Gap-B must not treat `descriptions.len()
+    /// == 1` as constant.
+    #[test]
+    fn leftover_variable_arg_into_nullable_singleton_pbc_fallback_generalizes() {
+        let _lock = anchor_lock();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let callee = crate::parse::CallPath::from_segments(["owner", "callee"]);
+        let fn_a = crate::parse::CallPath::from_segments(["owner", "fn_a"]);
+        let caller = crate::parse::CallPath::from_segments(["owner", "legacy_caller"]);
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        for (path, name) in [(&callee, "callee"), (&fn_a, "fn_a")] {
+            let source = int_identity_getter(name);
+            *source.block(source.startblock).inputargs[0]
+                .annotation
+                .borrow_mut() = None;
+            graphs.insert(path.clone(), source);
+        }
+        let mut source = LegacyGraph::new("legacy_caller");
+        let bb = source.startblock;
+        let arg = source
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        source.push_inputarg_var(bb, arg.clone());
+        let result = source
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["owner", "callee"]),
+                    args: crate::model::call_args(vec![arg]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        source.set_return(bb, Some(result));
+        graphs.insert(caller.clone(), source);
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+            .expect("register callable identities");
+        let fn_a_entry = registry
+            .lookup(&FunctionPathKey::from(&fn_a))
+            .expect("fn_a FunctionDesc");
+        let desc =
+            crate::annotator::description::DescEntry::function(fn_a_entry.function_desc.clone());
+        let constant_pbc = SomeValue::PBC(crate::annotator::model::SomePBC::new(
+            vec![desc.clone()],
+            false,
+        ));
+        let nullable_pbc = SomeValue::PBC(crate::annotator::model::SomePBC::new(vec![desc], true));
+        match &constant_pbc {
+            SomeValue::PBC(pbc) => {
+                assert_eq!(pbc.descriptions.len(), 1);
+                assert!(!pbc.can_be_none);
+            }
+            other => panic!("expected non-nullable singleton SomePBC, got {other:?}"),
+        }
+        assert!(
+            !nullable_pbc.is_constant(),
+            "SomePBC.__init__ does not set const when can_be_None"
+        );
+        let input = seed_two_phase_subject_cell(&registry, &graphs, &callee, constant_pbc);
+        let callee_legacy = graphs.get(&callee).unwrap();
+        *callee_legacy.block(callee_legacy.startblock).inputargs[0]
+            .annotation
+            .borrow_mut() = Some(Rc::new(nullable_pbc));
+        let graph_key = GraphKey::of(
+            &registry
+                .two_phase()
+                .subjects
+                .get(&callee)
+                .expect("callee subject")
+                .graph,
+        );
+        registry
+            .two_phase()
+            .annotate_skipped
+            .insert(caller, "fixture: caller annotation rolled back".into());
+        let (annotator, _) = registry.ensure_session().unwrap();
+        match annotator.annotation(&input).unwrap() {
+            SomeValue::PBC(pbc) => {
+                assert_eq!(pbc.descriptions.len(), 1);
+                assert!(!pbc.can_be_none);
+            }
+            other => panic!("expected non-nullable singleton SomePBC, got {other:?}"),
+        }
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        match annotator.annotation(&input).unwrap() {
+            SomeValue::PBC(pbc) => {
+                assert_eq!(pbc.descriptions.len(), 1);
+                assert!(
+                    pbc.can_be_none,
+                    "union({{f}}, {{f, None}}) must keep can_be_None"
+                );
+                assert!(!pbc.is_constant());
+            }
+            other => panic!("expected nullable singleton SomePBC, got {other:?}"),
+        }
+        assert!(
+            !registry.two_phase().rtype_skipped.contains(&graph_key),
+            "a nullable singleton-PBC fallback must not rtype-skip the callee"
+        );
+        assert!(registry.two_phase().annotate_skipped.get(&callee).is_none());
     }
 
     /// A leftover variable into a const-string startblock whose declared
