@@ -4873,20 +4873,17 @@ impl JitCodeBuilder {
         );
     }
 
-    /// Emit a void residual call whose `void_word_abi` flag retains an ignored
-    /// machine-word result. `descr.py get_call_descr` gives `lltype.Void` descriptors
-    /// `result_size = 0`, so it has no counterpart for a semantically void
-    /// helper that physically returns a word. `pyre-jit/src/jit/codewriter.rs`
-    /// (`CodeWriter::intern_call_descr_stub`) sets it for
-    /// `RuntimeHelperKind::ListAppendValue`.
-    pub fn residual_call_void_canonical_via_target_with_effect_info_and_word_abi(
+    /// `assembler.py write_insn` appends the supplied calldescr. The
+    /// residual-call SSA path passes the interned `CallDescr` through
+    /// `BhCallDescr::from_call_descr` so unsigned / `'S'` / `'L'` /
+    /// `void_word_abi` survive.
+    pub fn residual_call_void_canonical_via_target_with_call_descr(
         &mut self,
         fn_ptr_idx: u16,
         arg_regs: &[JitCallArg],
-        effect_info: majit_ir::descr::EffectInfo,
-        void_word_abi: bool,
+        call_descr: &dyn majit_ir::descr::CallDescr,
     ) {
-        self.emit_canonical_call_void_via_target_with_word_abi(
+        self.emit_canonical_call_void_via_target_descr(
             (
                 jitcode::insns::BC_RESIDUAL_CALL_R_V,
                 jitcode::insns::BC_RESIDUAL_CALL_IR_V,
@@ -4894,8 +4891,7 @@ impl JitCodeBuilder {
             ),
             fn_ptr_idx,
             arg_regs,
-            effect_info,
-            void_word_abi,
+            majit_jitcode::codewriter::jitcode::BhCallDescr::from_call_descr(call_descr),
             "residual_call_void_canonical_via_target",
         );
     }
@@ -4906,6 +4902,37 @@ impl JitCodeBuilder {
     fn baked_call_funcptr(target: JitCallTarget) -> i64 {
         assert_eq!(target.trace_ptr, target.concrete_ptr);
         target.concrete_ptr as i64
+    }
+
+    fn baked_funcptr_at(&self, fn_ptr_idx: u16, helper_name: &str) -> i64 {
+        let target = match self.descrs.get(fn_ptr_idx as usize) {
+            Some(RuntimeBhDescr::Call(target)) => *target.as_ref(),
+            other => panic!(
+                "{helper_name}: descrs[{fn_ptr_idx}] expected \
+                 RuntimeBhDescr::Call, got {other:?}"
+            ),
+        };
+        Self::baked_call_funcptr(target)
+    }
+
+    fn bh_calldescr_from_regs(
+        arg_regs: &[JitCallArg],
+        result_type: majit_ir::value::Type,
+        effect_info: majit_ir::descr::EffectInfo,
+    ) -> majit_jitcode::codewriter::jitcode::BhCallDescr {
+        let arg_classes: String = arg_regs
+            .iter()
+            .map(|a| match a.kind {
+                JitArgKind::Int => 'i',
+                JitArgKind::Ref => 'r',
+                JitArgKind::Float => 'f',
+            })
+            .collect();
+        majit_jitcode::codewriter::jitcode::BhCallDescr::from_signature(
+            arg_classes,
+            result_type,
+            effect_info,
+        )
     }
 
     /// Emit the canonical `residual_call_{r,ir,irf}_v` opname/argcodes byte
@@ -5101,52 +5128,24 @@ impl JitCodeBuilder {
         effect_info: majit_ir::descr::EffectInfo,
         helper_name: &'static str,
     ) {
-        self.emit_canonical_call_void_via_target_with_word_abi(
+        self.emit_canonical_call_void_via_target_descr(
             opcodes,
             fn_ptr_idx,
             arg_regs,
-            effect_info,
-            false,
+            Self::bh_calldescr_from_regs(arg_regs, majit_ir::value::Type::Void, effect_info),
             helper_name,
         );
     }
 
-    fn emit_canonical_call_void_via_target_with_word_abi(
+    fn emit_canonical_call_void_via_target_descr(
         &mut self,
         opcodes: (u8, u8, u8),
         fn_ptr_idx: u16,
         arg_regs: &[JitCallArg],
-        effect_info: majit_ir::descr::EffectInfo,
-        void_word_abi: bool,
+        calldescr: majit_jitcode::codewriter::jitcode::BhCallDescr,
         helper_name: &'static str,
     ) {
-        let target = match self.descrs.get(fn_ptr_idx as usize) {
-            Some(RuntimeBhDescr::Call(target)) => *target.as_ref(),
-            other => panic!(
-                "{helper_name}: descrs[{fn_ptr_idx}] expected \
-                 RuntimeBhDescr::Call, got {other:?}"
-            ),
-        };
-        let concrete_ptr = Self::baked_call_funcptr(target);
-
-        let arg_classes: String = arg_regs
-            .iter()
-            .map(|a| match a.kind {
-                JitArgKind::Int => 'i',
-                JitArgKind::Ref => 'r',
-                JitArgKind::Float => 'f',
-            })
-            .collect();
-        let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr::from_signature(
-            arg_classes,
-            majit_ir::value::Type::Void,
-            effect_info,
-        );
-        let calldescr = if void_word_abi {
-            calldescr.with_void_word_abi()
-        } else {
-            calldescr
-        };
+        let concrete_ptr = self.baked_funcptr_at(fn_ptr_idx, helper_name);
         self.emit_canonical_call_void(opcodes, concrete_ptr, arg_regs, calldescr);
     }
 
@@ -5193,47 +5192,22 @@ impl JitCodeBuilder {
     }
 
     /// Generic typed via_target body — sibling of
-    /// [`Self::emit_canonical_call_void_via_target`] threading `dst` /
-    /// `dst_kind` for the trailing result-bank byte.  Resolves the
+    /// [`Self::emit_canonical_call_void_via_target_descr`] threading `dst` /
+    /// `dst_kind` for the trailing result-bank byte. Resolves the
     /// `JitCallTarget` at `descrs[fn_ptr_idx]`, materialises
-    /// `concrete_ptr` in the int constants pool, and derives a typed
-    /// `BhCallDescr` from arg kinds + `result_type` + `effect_info`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
-    )]
+    /// `concrete_ptr` in the int constants pool, and emits the supplied
+    /// `BhCallDescr` (`assembler.py write_insn` appends the descr object).
     fn emit_canonical_call_typed_via_target(
         &mut self,
         opcodes: (u8, u8, u8),
         fn_ptr_idx: u16,
         arg_regs: &[JitCallArg],
-        result_type: majit_ir::value::Type,
-        effect_info: majit_ir::descr::EffectInfo,
+        calldescr: majit_jitcode::codewriter::jitcode::BhCallDescr,
         dst: u16,
         dst_kind: JitArgKind,
         helper_name: &'static str,
     ) {
-        let target = match self.descrs.get(fn_ptr_idx as usize) {
-            Some(RuntimeBhDescr::Call(target)) => *target.as_ref(),
-            other => panic!(
-                "{helper_name}: descrs[{fn_ptr_idx}] expected \
-                 RuntimeBhDescr::Call, got {other:?}"
-            ),
-        };
-        let concrete_ptr = Self::baked_call_funcptr(target);
-        let arg_classes: String = arg_regs
-            .iter()
-            .map(|a| match a.kind {
-                JitArgKind::Int => 'i',
-                JitArgKind::Ref => 'r',
-                JitArgKind::Float => 'f',
-            })
-            .collect();
-        let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr::from_signature(
-            arg_classes,
-            result_type,
-            effect_info,
-        );
+        let concrete_ptr = self.baked_funcptr_at(fn_ptr_idx, helper_name);
         self.emit_canonical_call_typed(opcodes, concrete_ptr, arg_regs, calldescr, dst, dst_kind);
     }
 
@@ -5272,8 +5246,29 @@ impl JitCodeBuilder {
             ),
             fn_ptr_idx,
             arg_regs,
-            majit_ir::value::Type::Int,
-            effect_info,
+            Self::bh_calldescr_from_regs(arg_regs, majit_ir::value::Type::Int, effect_info),
+            dst,
+            JitArgKind::Int,
+            "residual_call_int_canonical_via_target",
+        );
+    }
+
+    pub fn residual_call_int_canonical_via_target_with_call_descr(
+        &mut self,
+        fn_ptr_idx: u16,
+        arg_regs: &[JitCallArg],
+        dst: u16,
+        call_descr: &dyn majit_ir::descr::CallDescr,
+    ) {
+        self.emit_canonical_call_typed_via_target(
+            (
+                jitcode::insns::BC_RESIDUAL_CALL_R_I,
+                jitcode::insns::BC_RESIDUAL_CALL_IR_I,
+                jitcode::insns::BC_RESIDUAL_CALL_IRF_I,
+            ),
+            fn_ptr_idx,
+            arg_regs,
+            majit_jitcode::codewriter::jitcode::BhCallDescr::from_call_descr(call_descr),
             dst,
             JitArgKind::Int,
             "residual_call_int_canonical_via_target",
@@ -5312,8 +5307,29 @@ impl JitCodeBuilder {
             ),
             fn_ptr_idx,
             arg_regs,
-            majit_ir::value::Type::Ref,
-            effect_info,
+            Self::bh_calldescr_from_regs(arg_regs, majit_ir::value::Type::Ref, effect_info),
+            dst,
+            JitArgKind::Ref,
+            "residual_call_ref_canonical_via_target",
+        );
+    }
+
+    pub fn residual_call_ref_canonical_via_target_with_call_descr(
+        &mut self,
+        fn_ptr_idx: u16,
+        arg_regs: &[JitCallArg],
+        dst: u16,
+        call_descr: &dyn majit_ir::descr::CallDescr,
+    ) {
+        self.emit_canonical_call_typed_via_target(
+            (
+                jitcode::insns::BC_RESIDUAL_CALL_R_R,
+                jitcode::insns::BC_RESIDUAL_CALL_IR_R,
+                jitcode::insns::BC_RESIDUAL_CALL_IRF_R,
+            ),
+            fn_ptr_idx,
+            arg_regs,
+            majit_jitcode::codewriter::jitcode::BhCallDescr::from_call_descr(call_descr),
             dst,
             JitArgKind::Ref,
             "residual_call_ref_canonical_via_target",
@@ -5414,13 +5430,36 @@ impl JitCodeBuilder {
         dst: u16,
         effect_info: majit_ir::descr::EffectInfo,
     ) {
-        let target = match self.descrs.get(fn_ptr_idx as usize) {
-            Some(RuntimeBhDescr::Call(target)) => *target.as_ref(),
-            other => panic!(
-                "residual_call_float_canonical_via_target: descrs[{fn_ptr_idx}] \
-                 expected RuntimeBhDescr::Call, got {other:?}"
-            ),
-        };
+        self.emit_canonical_call_float_via_target(
+            fn_ptr_idx,
+            arg_regs,
+            Self::bh_calldescr_from_regs(arg_regs, majit_ir::value::Type::Float, effect_info),
+            dst,
+        );
+    }
+
+    pub fn residual_call_float_canonical_via_target_with_call_descr(
+        &mut self,
+        fn_ptr_idx: u16,
+        arg_regs: &[JitCallArg],
+        dst: u16,
+        call_descr: &dyn majit_ir::descr::CallDescr,
+    ) {
+        self.emit_canonical_call_float_via_target(
+            fn_ptr_idx,
+            arg_regs,
+            majit_jitcode::codewriter::jitcode::BhCallDescr::from_call_descr(call_descr),
+            dst,
+        );
+    }
+
+    fn emit_canonical_call_float_via_target(
+        &mut self,
+        fn_ptr_idx: u16,
+        arg_regs: &[JitCallArg],
+        calldescr: majit_jitcode::codewriter::jitcode::BhCallDescr,
+        dst: u16,
+    ) {
         // The funcbox baked below is read back by `executor.rs`'s `Type::Float`
         // arm through an `extern "C" fn(..) -> f64` ABI, i.e. out of the
         // floating-point return register.  That is right for a raw callee
@@ -5432,20 +5471,8 @@ impl JitCodeBuilder {
         // no crate declares one; `baked_call_funcptr` asserts the invariant so
         // the first declaration trips a build rather than silently stamping a
         // float read out of the integer return register.
-        let concrete_ptr = Self::baked_call_funcptr(target);
-        let arg_classes: String = arg_regs
-            .iter()
-            .map(|a| match a.kind {
-                JitArgKind::Int => 'i',
-                JitArgKind::Ref => 'r',
-                JitArgKind::Float => 'f',
-            })
-            .collect();
-        let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr::from_signature(
-            arg_classes,
-            majit_ir::value::Type::Float,
-            effect_info,
-        );
+        let concrete_ptr =
+            self.baked_funcptr_at(fn_ptr_idx, "residual_call_float_canonical_via_target");
         self.emit_canonical_call_typed_irf_f(concrete_ptr, arg_regs, calldescr, dst);
     }
 

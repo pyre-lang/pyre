@@ -1707,16 +1707,13 @@ impl JitDriverStaticData {
         // argument list of the portal runner, i.e. green + red (same
         // order as `vars`).  pyre keeps the same layout via `VarKind`.
         let arg_types: Vec<Type> = self.vars.iter().map(|v| v.tp).collect();
-        // `descr.py` `result_signed = True` for signed ints; pyre
-        // defaults to signed since `Type::Int` is the 64-bit signed slot.
-        let result_size = match self.result_type {
-            Type::Void => 0,
-            _ => 8,
-        };
+        // `descr.py get_call_descr`: signed iff FLAG_SIGNED (Int), size 0
+        // for Void and 8 otherwise (`call_descr.rs` `result_metadata`).
+        let (result_signed, result_size) = crate::call_descr::result_metadata(self.result_type);
         let descr = majit_ir::descr::gc_cache().lock().get_call_descr(
             arg_types,
             self.result_type,
-            true,
+            result_signed,
             result_size,
             majit_ir::EffectInfo::MOST_GENERAL,
         );
@@ -1941,6 +1938,24 @@ mod portal_calldescr_cache_tests {
             .portal_calldescr
             .clone()
             .expect("portal_calldescr after first build");
+        let cached = majit_ir::descr::gc_cache().lock().get_call_descr(
+            vec![Type::Int, Type::Ref],
+            Type::Ref,
+            false,
+            8,
+            majit_ir::EffectInfo::MOST_GENERAL,
+        );
+        assert!(
+            Arc::ptr_eq(&first, &cached),
+            "Ref-result portal must share _cache_call with get_call_descr(..., signed=false)"
+        );
+        assert!(
+            !first
+                .as_call_descr()
+                .expect("portal_calldescr is a CallDescr")
+                .is_result_signed(),
+            "Ref-result portal is_result_signed is false"
+        );
         jd.build_portal_calldescr();
         let second = jd
             .portal_calldescr
@@ -1961,12 +1976,13 @@ mod portal_calldescr_cache_tests {
             !Arc::ptr_eq(&first, &third),
             "a different RESULT is a different get_call_descr key"
         );
-        assert_eq!(
-            third
-                .as_call_descr()
-                .expect("portal_calldescr is a CallDescr")
-                .result_type(),
-            Type::Int
+        let third_cd = third
+            .as_call_descr()
+            .expect("portal_calldescr is a CallDescr");
+        assert_eq!(third_cd.result_type(), Type::Int);
+        assert!(
+            third_cd.is_result_signed(),
+            "Int-result portal is_result_signed is true"
         );
     }
 }

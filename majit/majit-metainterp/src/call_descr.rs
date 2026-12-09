@@ -723,7 +723,11 @@ pub fn make_call_descr_from_target_slot(
     make_call_descr_with_effect(arg_types, result_type, effect_info_for_slot(slot))
 }
 
-fn result_metadata(result_type: Type) -> (bool, usize) {
+/// `descr.py get_call_descr`: `result_signed = get_type_flag(RESULT) ==
+/// FLAG_SIGNED`, size 0 for Void and 8 otherwise. Shared by
+/// [`make_call_may_force_descr`] and `jitdriver.rs`
+/// `JitDriverStaticData::build_portal_calldescr`.
+pub(crate) fn result_metadata(result_type: Type) -> (bool, usize) {
     let result_size = match result_type {
         Type::Int | Type::Ref | Type::Float => 8,
         Type::Void => 0,
