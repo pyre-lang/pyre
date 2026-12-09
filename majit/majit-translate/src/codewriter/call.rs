@@ -25,7 +25,7 @@ use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{ConstValue, HostCall};
 use crate::jitcode::{BhCallDescr, CallResultErasedKey};
 use crate::model::{
-    CallTarget, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn, FunctionGraph,
+    CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn, FunctionGraph,
     IndirectFamilyKey, InstanceFlags, LinkArg, OpKind, SpaceOperation, secondary_entry_roots,
 };
 use crate::parse::{CallPath, GraphSpecialization};
@@ -140,6 +140,7 @@ fn call_is_access_directly_identity(kind: &OpKind) -> bool {
             segments: segments.clone(),
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: GraphSpecialization::Regular,
         },
         args: Vec::new(),
@@ -1889,6 +1890,21 @@ impl CallDescriptor {
             result_size,
             result_erased,
             extra_info,
+        }
+    }
+
+    /// Graph ABI the assembler wrote on the JitCode header (`set_calldescr`).
+    /// Residual shims for looked-inside graphs use this so `jitcode.fnaddr`
+    /// matches `bhimpl_inline_call_*` (`cpu.bh_call_*(adr2int(jitcode.fnaddr),
+    /// …, jitcode.calldescr)`).
+    pub fn from_bh_calldescr(bh: &BhCallDescr) -> Self {
+        Self {
+            arg_classes: bh.arg_classes.clone(),
+            result_type: bh.result_type,
+            result_signed: bh.result_signed,
+            result_size: bh.result_size,
+            result_erased: bh.result_erased,
+            extra_info: bh.extra_info.clone(),
         }
     }
 
@@ -5645,6 +5661,11 @@ pub struct CallControl {
     /// look_inside_graph` delegates to it). Captured because
     /// `BfsPolicyView` cannot hold the original trait object.
     bfs_look_inside_function: Box<dyn Fn(&FunctionGraph) -> bool>,
+    /// Callees `look_inside_graph` declined during `find_all_graphs`.
+    /// Residual calls to these still need a callable address (`getfunctionptr`).
+    policy_declined_callees: HashSet<CallPath>,
+    /// Calldescr recorded at `handle_residual_call` for each residual target.
+    residual_call_descrs: HashMap<CallPath, CallDescriptor>,
     /// `PipelineConfig::helper_graphs` — host-declared BFS seeds beside the
     /// portals (`call.py inline_calls_to`).
     helper_seed_graphs: Vec<CallPath>,
@@ -5924,6 +5945,11 @@ pub struct CallControl {
     /// STRUCT; the Rust source declaration alone cannot distinguish a host
     /// raw object from a JIT-GC object.
     struct_storage: HashMap<majit_ir::descr::StructId, (bool, bool)>,
+    /// `DeclaredGcFacts::gc_struct_ids` from the program harvest.
+    /// `None` on a `CallControl` that did not run that harvest (unit
+    /// fixtures). `Some` means the harvest ran; a struct absent from the
+    /// set has no `GcType` declaration.
+    declared_gc_struct_ids: Option<HashSet<majit_ir::descr::StructId>>,
     /// Build-time `HostStaticAddrs.pytypes` rows. An exception-class
     /// constant is emitted as the address of its `interp_exceptions`
     /// `PyType` static, which the load-time patch rewrites.
@@ -6066,8 +6092,10 @@ pub struct StructLayout {
     /// struct transitively holds one: an ADT that holds a GC pointer is a
     /// `GcStruct` (`declared_raw_adt_node`), matching the `new` Size descr
     /// which defaults to GC. A nested raw `Struct` of only scalars stays
-    /// `Raw`. Set when the layout is registered; readers must not treat a
-    /// missing layout as either kind.
+    /// `Raw`. A synthetic rtyper identity with no TypeDecl carries the
+    /// gckind of its repr (`TupleRepr` is `Ptr(GcStruct)`). Set when the
+    /// layout is registered; readers must not treat a missing layout as
+    /// either kind.
     pub gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     /// `#[repr(transparent)]` (`TypeDecl::is_repr_transparent`). The
     /// wrapper's repr is the one non-ZST field's; it is never a
@@ -6177,6 +6205,21 @@ fn is_known_by_value_struct(
         return false;
     }
     known_structs.contains(type_name) || majit_ir::descr::positional_shape_id(type_name).is_some()
+}
+
+/// Path before a generic argument list. `bookkeeper.rs` `generic_owner_lookup`.
+fn layout_struct_key(type_name: &str) -> &str {
+    type_name
+        .split_once('<')
+        .map(|(bare, _)| bare)
+        .unwrap_or(type_name)
+}
+
+fn layout_metric<'a, T>(map: &'a HashMap<String, T>, type_str: &str) -> Option<&'a T> {
+    map.get(type_str).or_else(|| {
+        let key = layout_struct_key(type_str);
+        (key != type_str).then(|| map.get(key)).flatten()
+    })
 }
 
 /// Balanced `<…>` with no unsubstituted `??` — a `get_ll_dict` DICTENTRY
@@ -6581,8 +6624,7 @@ impl StructLayout {
                 // heaptracker.py:64-67
                 // typeptr is still counted for offset calculation below.
                 let sz = if is_known_by_value_struct(known_structs, type_str) {
-                    known_struct_sizes
-                        .get(type_str.as_str())
+                    layout_metric(known_struct_sizes, type_str)
                         .copied()
                         .unwrap_or(crate::layout::target_word_size())
                 } else {
@@ -6660,10 +6702,10 @@ impl StructLayout {
             .iter()
             .map(|(_, ty)| {
                 if is_known_by_value_struct(known_structs, ty) {
-                    if let Some(&align) = known_struct_aligns.get(ty.as_str()) {
+                    if let Some(&align) = layout_metric(known_struct_aligns, ty) {
                         align
                     } else {
-                        match known_struct_sizes.get(ty.as_str()).copied() {
+                        match layout_metric(known_struct_sizes, ty).copied() {
                             Some(size) if size == 0 || size.is_power_of_two() => size,
                             Some(size) => {
                                 panic!("type `{ty}` has size {size} but no field alignment")
@@ -6757,6 +6799,13 @@ impl StructLayout {
         for fl in &mut self.fields {
             if let Some(&offset) = exact_offsets.get(&fl.name) {
                 fl.offset = offset as usize;
+            }
+            if let Some((flag, field_type, field_size)) =
+                quasi_immut_mutate_slot_layout(&fl.name, immutable_field_ranks)
+            {
+                fl.flag = flag;
+                fl.field_type = field_type;
+                fl.size = field_size;
             }
         }
         let present: std::collections::HashSet<&str> =
@@ -7109,6 +7158,8 @@ impl CallControl {
             candidate_graphs: HashSet::new(),
             bfs_policy_state: crate::policy::JitPolicyState::new(),
             bfs_look_inside_function: Box::new(|_| true),
+            policy_declined_callees: HashSet::new(),
+            residual_call_descrs: HashMap::new(),
             helper_seed_graphs: Vec::new(),
             bfs_entry_roots: Vec::new(),
             eval_override_graphs: Vec::new(),
@@ -7144,6 +7195,7 @@ impl CallControl {
             trait_unique_impls: HashMap::new(),
             trait_family_registrations: Vec::new(),
             struct_storage: HashMap::new(),
+            declared_gc_struct_ids: None,
             exc_pytype_rows: Vec::new(),
             // `symbolic.get_array_token(GcArray(T))[0]`: items sit past the
             // length prefix. Rust's prefix is `usize` (pointer word).
@@ -7715,6 +7767,17 @@ impl CallControl {
         self.struct_storage.get(&struct_id).copied()
     }
 
+    /// Install the program-wide `GcType` harvest (`harvest_declared_gc_facts`
+    /// / `DeclaredGcFacts::gc_struct_ids`).
+    pub fn set_declared_gc_struct_ids(&mut self, ids: HashSet<majit_ir::descr::StructId>) {
+        self.declared_gc_struct_ids = Some(ids);
+    }
+
+    /// The harvest set when this session ran `harvest_declared_gc_facts`.
+    pub fn declared_gc_struct_ids(&self) -> Option<&HashSet<majit_ir::descr::StructId>> {
+        self.declared_gc_struct_ids.as_ref()
+    }
+
     /// Resolve a registered [`StructLayout`] by a struct / enum-variant
     /// name in any spelling, through the name → StructId resolver.
     /// A name missing from that table still looks up
@@ -7858,15 +7921,34 @@ impl CallControl {
                 .map(|row| (row.name.clone(), row.ty.clone()))
                 .collect()
         };
-        let layout = std::rc::Rc::new(StructLayout::from_type_strings(
+        // A `MutRef<T>` cell is one GC-pointer field (`mut_ref_cell_root_of`
+        // already required `T` to be a thin GC ref). Passing the cell's
+        // pointee through `known_struct_names` treats a handle ADT as a
+        // nested by-value struct, `from_type_strings` then clears the
+        // field list, and `struct_ctor_alloc_owner` refuses the `New`
+        // rewrite — leaving the synthetic ctor as an unbound residual.
+        let empty_structs = HashSet::new();
+        let known_structs = if mut_ref {
+            &empty_structs
+        } else {
+            &self.known_struct_names
+        };
+        // `rtuple.py TupleRepr`: a non-empty tuple is `malloc(GcStruct)`,
+        // so `_gckind` is gc by construction. `MutRef<T>` is the one-field
+        // GC cell. A shaped `Array<T;N>` is the same on-demand positional
+        // identity (`positional_shape_rows`). None of these has a TypeDecl;
+        // the fact lives on this layout for SizeDescr to read.
+        let mut layout = StructLayout::from_type_strings(
             &pairs,
-            &self.known_struct_names,
+            known_structs,
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &self.raw_alloc_flavor_structs,
             &HashMap::new(),
-        ));
+        );
+        layout.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
+        let layout = std::rc::Rc::new(layout);
         self.struct_layouts.borrow_mut().insert(sid, layout.clone());
         Some(layout)
     }
@@ -7882,7 +7964,21 @@ impl CallControl {
         &self,
         name: &str,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::GcKind> {
-        Some(self.struct_layout_for(name)?.effective_gckind())
+        if let Some(layout) = self.struct_layout_for(name) {
+            return Some(layout.effective_gckind());
+        }
+        // A generic TypeDecl instantiation may have no harvested layout
+        // of its own; the template TypeDecl still carries the declared
+        // gckind (`lib.rs` layout.gckind).
+        let sid = majit_ir::descr::struct_id_for_name(name)?;
+        let template = majit_ir::descr::struct_template_id_for_name(name)?;
+        if template == sid {
+            return None;
+        }
+        self.struct_layouts
+            .borrow()
+            .get(&template)
+            .map(|layout| layout.effective_gckind())
     }
 
     /// Host layout of `owner`, when Charon recorded one.
@@ -11566,11 +11662,15 @@ impl CallControl {
                     resolved_path,
                     ..
                 } => {
-                    if function_path_matches {
+                    // Harvest spelling (`function_path_matches`) or the
+                    // FunDecl identity stamped on `resolved_path` both
+                    // name this funcobj. Rewrite segments, spec, and
+                    // `resolved_path` together so `function_call_path`
+                    // and `target_to_path` follow the same copy
+                    // (`FunctionDesc.cachedgraph`).
+                    if function_path_matches || resolved_matches {
                         *segments = to.segments.clone();
                         *specialization = to.specialization;
-                    }
-                    if function_path_matches || resolved_matches {
                         *resolved_path = Some(to.clone());
                     }
                 }
@@ -12705,6 +12805,7 @@ impl CallControl {
                                 "callee-policy-declined",
                                 format_args!("{callee_path} in {path}"),
                             );
+                            self.policy_declined_callees.insert(callee_path);
                         }
                     }
                 }
@@ -12717,6 +12818,44 @@ impl CallControl {
     pub fn is_candidate(&self, path: &CallPath) -> bool {
         self.candidate_graphs
             .contains(&self.function_graphs.canonical_path(path))
+    }
+
+    /// Record the calldescr `handle_residual_call` computed for `path`.
+    pub fn note_residual_call_descr(&mut self, path: CallPath, descriptor: CallDescriptor) {
+        self.residual_call_descrs.entry(path).or_insert(descriptor);
+    }
+
+    /// Residual shim targets: policy-declined residual callees **and**
+    /// looked-inside graphs whose JitCode `fnaddr` is still symbolic, with
+    /// an LLBC declaration and no bound fnaddr. genc `FunctionCodeGenerator`
+    /// analogue — `getfunctionptr(graph)` is a callable C address for every
+    /// translated graph, residual or looked-inside.
+    pub fn residual_shim_targets(
+        &self,
+        catalog: &[crate::residual_shim::LlbcFnCatalogEntry],
+    ) -> Vec<crate::residual_shim::ResidualShimTarget> {
+        let mut descrs = self.residual_call_descrs.clone();
+        for (path, jitcode) in &self.jitcodes {
+            if !is_symbolic_fnaddr(jitcode.fnaddr) {
+                continue;
+            }
+            // AccessDirect copies share the origin funcobj; the reloc key
+            // `get_jitcode` stored is the origin's `canonical_key`.
+            let origin = access_directly_origin_path(path).unwrap_or_else(|| path.clone());
+            if descrs.contains_key(&origin) || descrs.contains_key(path) {
+                continue;
+            }
+            let Some(bh) = jitcode.calldescr.get() else {
+                continue;
+            };
+            descrs.insert(origin, CallDescriptor::from_bh_calldescr(bh));
+        }
+        crate::residual_shim::collect_residual_shim_targets(
+            &self.policy_declined_callees,
+            &descrs,
+            &self.function_fnaddrs,
+            catalog,
+        )
     }
 
     /// Size of the post-`find_all_graphs` candidate set — the graphs the
@@ -12996,6 +13135,46 @@ impl CallControl {
     pub(crate) fn declared_result_type_for_target(&self, target: &CallTarget) -> Option<Type> {
         let (_, graph) = self.target_to_path_and_graph(target)?;
         self.declared_graph_result_type(&graph)
+    }
+
+    /// `call.py get_jitcode_calldescr` `FUNC.RESULT` kind for a direct
+    /// target. `None` when the graph has no `return_type` stamp
+    /// (`mir.rs` ordinary fns keep it empty so TyRef labels cannot
+    /// disagree with the CFG).
+    pub(crate) fn declared_return_kind_for_target(&self, target: &CallTarget) -> Option<char> {
+        let (path, _) = self.target_to_path_and_graph(target)?;
+        self.declared_return_kind(&path)
+    }
+
+    /// `flatten.py make_return` colour of a registered callee:
+    /// `getkind(returnblock.inputargs[0].concretetype)`. `None` when
+    /// the cell is still Unknown (isolated / pre-rtyper graphs).
+    pub(crate) fn cfg_result_kind_for_target(&self, target: &CallTarget) -> Option<char> {
+        let (_, graph) = self.target_to_path_and_graph(target)?;
+        let arg = graph.block(graph.returnblock).inputargs.first()?;
+        match FunctionGraph::concretetype_of(arg) {
+            ConcreteType::Signed => Some('i'),
+            ConcreteType::GcRef => Some('r'),
+            ConcreteType::Float => Some('f'),
+            ConcreteType::Void => Some('v'),
+            ConcreteType::Unknown => None,
+        }
+    }
+
+    /// CFG colour as `FUNC.RESULT` only when the graph has no declared
+    /// stamp (`func_result_kind` falls back to the returnblock). A
+    /// present declared type is `call.py getcalldescr` `FUNC.RESULT`;
+    /// `dont_look_inside` residuals can carry a Signed returnblock that
+    /// never went through finalize.
+    pub(crate) fn undeclared_cfg_result_kind_for_target(
+        &self,
+        target: &CallTarget,
+    ) -> Option<char> {
+        if self.declared_result_type_for_target(target).is_some() {
+            None
+        } else {
+            self.cfg_result_kind_for_target(target)
+        }
     }
 
     /// `call.py getcalldescr` reads `FUNC.RESULT`, including the pointee's
@@ -14040,28 +14219,7 @@ impl CallControl {
     /// the constant so the runtime patcher rewrites the slot by name
     /// rather than by matching integer bits.
     pub fn fnaddr_binding_for_target(&self, target: &CallTarget) -> FnAddrBinding {
-        let binding = |path: CallPath, addr: i64, symbolic: bool| FnAddrBinding {
-            path: self
-                .fnaddr_registry_keys
-                .get(&path)
-                .cloned()
-                .unwrap_or_else(|| path.canonical_key()),
-            addr,
-            symbolic,
-        };
-        // Concrete keeps today's priority: exact hit, then sorted alias
-        // walk of the requested spelling (`concrete_fnaddr_binding`).
-        // Symbolic miss hashes the funcobj's one GraphStore
-        // representative (`call.py CallControl.get_jitcode` /
-        // `lltype.py getfunctionptr`).
-        let from_table = |path: CallPath| match self.concrete_fnaddr_binding(&path) {
-            Some((resolved, addr)) => binding(resolved, addr, false),
-            None => {
-                let path = self.function_graphs.canonical_path(&path);
-                let addr = symbolic_fnaddr_for_path(&path);
-                binding(path, addr, true)
-            }
-        };
+        let from_table = |path: CallPath| self.fnaddr_binding_for_path(&path);
 
         // A `__majit_wrap_*` wrapper takes a two-word shared slice and
         // returns an sret `Result`, neither of which the
@@ -14086,7 +14244,7 @@ impl CallControl {
                 .is_some_and(|leaf| leaf.starts_with(crate::runtime_names::shims::WRAP_PREFIX))
         {
             let addr = symbolic_fnaddr_for_path(path);
-            return binding(path.clone(), addr, true);
+            return self.bind_fnaddr(path.clone(), addr, true);
         }
 
         if let Some(path) = self.fn_const_canonical_path(target) {
@@ -14128,7 +14286,7 @@ impl CallControl {
                     && let Some(addr) =
                         self.concrete_fnaddr_if_abi_ok(&qualified, bound.addr, bound.abi)
                 {
-                    return binding(qualified, addr, false);
+                    return self.bind_fnaddr(qualified, addr, false);
                 }
             }
         }
@@ -14144,8 +14302,52 @@ impl CallControl {
     /// trace-call address when one has been registered for the resolved
     /// `CallPath`; otherwise it falls back to the stable symbolic address
     /// shim for source-only analysis.
+    pub fn fnaddr_for_path(&self, path: &CallPath) -> i64 {
+        self.function_fnaddrs
+            .get(path)
+            .map(|bound| bound.addr)
+            .unwrap_or_else(|| symbolic_fnaddr_for_path(path))
+    }
+
+    /// RPython `call.py` uses `getfunctionptr(graph)` to obtain the
+    /// integer funcptr identity for a call site. majit prefers a host-bound
+    /// trace-call address when one has been registered for the resolved
+    /// `CallPath`; otherwise it falls back to the stable symbolic address
+    /// shim for source-only analysis.
     pub fn fnaddr_for_target(&self, target: &CallTarget) -> i64 {
         self.fnaddr_binding_for_target(target).addr
+    }
+
+    /// `assembler.py emit_const` object for a residual funcptr named by path.
+    ///
+    /// Same table as [`Self::fnaddr_binding_for_target`]: a bound address
+    /// when the host published one, otherwise the symbolic hash, with the
+    /// registry key the patcher rebinds by.
+    pub fn fnaddr_binding_for_path(&self, path: &CallPath) -> FnAddrBinding {
+        match self.concrete_fnaddr_binding(path) {
+            Some((resolved, addr)) => self.bind_fnaddr(resolved, addr, false),
+            None => {
+                // Concrete keeps today's priority: exact hit, then sorted alias
+                // walk of the requested spelling (`concrete_fnaddr_binding`).
+                // Symbolic miss hashes the funcobj's one GraphStore
+                // representative (`call.py CallControl.get_jitcode` /
+                // `lltype.py getfunctionptr`).
+                let path = self.function_graphs.canonical_path(path);
+                self.bind_fnaddr(path.clone(), symbolic_fnaddr_for_path(&path), true)
+            }
+        }
+    }
+
+    fn bind_fnaddr(&self, path: CallPath, addr: i64, symbolic: bool) -> FnAddrBinding {
+        FnAddrBinding {
+            path: self
+                .fnaddr_registry_keys
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| path.canonical_key()),
+            addr,
+            symbolic,
+        }
     }
 
     /// Strict lookup variant of [`fnaddr_for_target`].
@@ -16391,6 +16593,7 @@ impl CallControl {
         extraeffect: Option<ExtraEffect>,
         cache: &mut AnalysisCache,
         extradescrs: Option<Vec<DescrRef>>,
+        calling_graph: Option<&str>,
     ) -> CallDescriptor {
         // Extract the direct-call target (if any) and indirect-call family
         // (if any).  Exactly one is Some after the initial dispatch;
@@ -16467,7 +16670,8 @@ impl CallControl {
                     // (voids dropped) raises. Kinds, not only arity.
                     if arg_types != expected_arg_types {
                         panic!(
-                            "operation calling {target}: calling a function with signature {expected_arg_types:?}, but passing actual arguments (ignoring voids) of types {arg_types:?}",
+                            "operation {op:?} in {}: calling a function with signature {expected_arg_types:?}, but passing actual arguments (ignoring voids) of types {arg_types:?}",
+                            calling_graph.unwrap_or("None"),
                         );
                     }
                     // call.py `getcalldescr`: RESULT != FUNC.RESULT raises.
@@ -16482,7 +16686,8 @@ impl CallControl {
                         && result_type != expected_result
                     {
                         panic!(
-                            "operation calling {target}: calling a function with signature {expected_result:?}, but the actual return type is {result_type:?}",
+                            "{op:?} in {}: calling a function with signature {expected_result:?}, but the actual return type is {result_type:?}",
+                            calling_graph.unwrap_or("None"),
                         );
                     }
                     declared_result_layout =
@@ -16898,9 +17103,9 @@ pub struct FnAddrBinding {
 /// args/result, so `getcalldescr(op)` and the pointer cannot disagree.
 /// pyre compiles the trampoline separately, so the binding checks it.
 #[derive(Clone, Copy, Debug)]
-struct BoundFnAddr {
-    addr: i64,
-    abi: &'static str,
+pub(crate) struct BoundFnAddr {
+    pub(crate) addr: i64,
+    pub(crate) abi: &'static str,
 }
 
 impl Default for CallControl {
@@ -18984,6 +19189,26 @@ fn trace_field_ei_descr_mint(
     }
 }
 
+/// `rclass.py InstanceRepr._setup_repr` appends
+/// `('mutate_' + name, OBJECTPTR)` for each quasi-immutable field.
+/// A mutate slot holds a `QuasiImmut` instance (`quasiimmut.py`); the
+/// JIT fielddescr is a Ref field of the same STRUCT.
+fn quasi_immut_mutate_slot_layout(
+    name: &str,
+    immutable_field_ranks: &std::collections::HashMap<String, crate::model::ImmutableRank>,
+) -> Option<(majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize)> {
+    let watched = name.strip_prefix("mutate_")?;
+    let rank = immutable_field_ranks.get(watched)?;
+    if !rank.is_quasi_immutable() {
+        return None;
+    }
+    Some((
+        majit_ir::descr::ArrayFlag::Pointer,
+        majit_ir::value::Type::Ref,
+        crate::layout::target_word_size(),
+    ))
+}
+
 /// RPython: `get_type_flag(TYPE)` (descr.py).
 ///
 /// Returns (ArrayFlag, IR type, size in bytes).
@@ -19004,8 +19229,7 @@ fn field_metadata(
     raw_alloc_flavor_structs: &HashSet<String>,
 ) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
     if is_known_by_value_struct(known_structs, type_str) {
-        let nested_size = known_struct_sizes
-            .get(type_str)
+        let nested_size = layout_metric(known_struct_sizes, type_str)
             .copied()
             .unwrap_or(crate::layout::target_word_size());
         (
@@ -19207,23 +19431,27 @@ pub(crate) fn get_type_flag_known(
                 2 * crate::layout::target_word_size(),
             )
         }
-        // descr.py get_type_flag: a Ptr whose pointee has `_gckind == 'raw'`
-        // is FLAG_UNSIGNED. A one-word-item Vec is
-        // `Ptr(Struct(raw) "RustVec")` (`rrustvec.rs rust_vec_lltype`);
-        // `Bookkeeper::project_rust_vec` names that header with the same
-        // recognizer (`rust_vec_item_kind_for_spelling`).
-        s if majit_ir::rvec::rust_vec_item_kind_for_spelling(
-            s,
+        // `{cap, ptr, len}`. A by-value `Vec<T>` field is the three-word
+        // inline substruct (`lltype._note_inlined_into`); loading one word
+        // at the field offset reads `cap`. The field *value* is the
+        // interior address (`direct_fieldptr`).
+        // `alloc::string::String { vec: Vec<u8> }` is that header.
+        s if crate::vec_layout::field_layout_is_inline_vec(s) => (
+            ArrayFlag::Struct,
+            majit_ir::value::Type::Ref,
+            3 * crate::layout::target_word_size(),
+        ),
+        // Stored `*mut Vec<T>` / `&Vec<T>`: one-word raw header pointer
+        // (`rrustvec.rs rust_vec_lltype`, `descr.py get_type_flag` of a
+        // raw Ptr is FLAG_UNSIGNED). Broader than
+        // `rust_vec_item_kind_for_spelling` (any item type, not only
+        // one-word items); after the inline-vec arm every spelling that
+        // narrower arm classified is still classified here.
+        s if majit_ir::rvec::vec_item_spelling(s).is_some() => (
+            ArrayFlag::Unsigned,
+            majit_ir::value::Type::Int,
             crate::layout::target_word_size(),
-        )
-        .is_some() =>
-        {
-            (
-                ArrayFlag::Unsigned,
-                majit_ir::value::Type::Int,
-                crate::layout::target_word_size(),
-            )
-        }
+        ),
         // A `&dyn Trait` / `Box<dyn Trait>` field is two words: the data
         // pointer and the vtable (metadata) pointer. A one-word descr would
         // keep only the data word, and `ptr_metadata` would then load a
@@ -19257,8 +19485,7 @@ pub(crate) fn get_type_flag_known(
             || s.starts_with("Box<")
             || s.starts_with("Arc<")
             || s.starts_with("Rc<")
-            || s.starts_with("Option<")
-            || s == "String" =>
+            || s.starts_with("Option<") =>
         {
             (
                 ArrayFlag::Pointer,
@@ -20918,6 +21145,7 @@ fn effect_transduce_op(
                     nolength,
                     gckind,
                     pure: false,
+                    taken_by_address: false,
                 },
                 result,
             );
@@ -21687,6 +21915,7 @@ mod tests {
             ],
             resolved_path: Some(identity.clone()),
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
         };
         let binding = cc.fnaddr_binding_for_target(&target);
@@ -22832,6 +23061,63 @@ mod tests {
         assert_eq!(by_value.fields[0].size, 200);
     }
 
+    /// `rclass.py InstanceRepr._setup_repr` seats `mutate_<name>` as
+    /// OBJECTPTR even when harvest spells `AtomicPtr<QuasiImmut>`.
+    #[test]
+    fn from_type_strings_classifies_quasi_mutate_slot_as_ref() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let mut ranks = std::collections::HashMap::new();
+        ranks.insert(
+            "value".to_string(),
+            crate::model::ImmutableRank::QuasiImmutable,
+        );
+        let raw: HashSet<String> = ["QuasiImmut".to_string(), "QuasiImmutLock".to_string()]
+            .into_iter()
+            .collect();
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("value".into(), "*mut PyObject".into()),
+                ("mutate_value".into(), "AtomicPtr<QuasiImmut>".into()),
+                (
+                    "mutate_value_lock".into(),
+                    "AtomicPtr<QuasiImmutLock>".into(),
+                ),
+                ("mutate_other".into(), "AtomicPtr<QuasiImmut>".into()),
+            ],
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &ranks,
+            &raw,
+            &HashMap::new(),
+        );
+        let mutate = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_value")
+            .expect("mutate_value row");
+        assert_eq!(mutate.flag, ArrayFlag::Pointer);
+        assert_eq!(mutate.field_type, Type::Ref);
+        assert_eq!(mutate.size, crate::layout::target_word_size());
+        let lock = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_value_lock")
+            .expect("mutate_value_lock row");
+        assert_eq!(lock.flag, ArrayFlag::Pointer);
+        assert_eq!(lock.field_type, Type::Ref);
+        assert_eq!(lock.size, crate::layout::target_word_size());
+        let other = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_other")
+            .expect("mutate_other row");
+        assert_eq!(other.flag, ArrayFlag::Unsigned);
+        assert_eq!(other.field_type, Type::Int);
+    }
+
     /// `engine::Request.pattern_codes` is `&[u32]` (two words). Sequential
     /// layout then places `must_advance` at 41 for an 8-byte `string`.
     #[test]
@@ -23035,10 +23321,10 @@ mod tests {
                 ("storage".to_string(), 56),
                 ("queue".to_string(), 64),
                 ("label".to_string(), 120),
-                ("callback".to_string(), 136),
-                ("seen".to_string(), 152),
-                ("boxed".to_string(), 216),
-                ("tail".to_string(), 232),
+                ("callback".to_string(), 144),
+                ("seen".to_string(), 160),
+                ("boxed".to_string(), 224),
+                ("tail".to_string(), 240),
             ]));
         exact.set_type_size("queue", 40);
         exact.set_type_size("seen", 48);
@@ -23047,7 +23333,7 @@ mod tests {
         layout.apply_exact_layout(
             &rows,
             &exact,
-            Some(240),
+            Some(248),
             &known,
             &sizes,
             &std::collections::HashMap::new(),
@@ -23101,27 +23387,27 @@ mod tests {
         assert_eq!(queue.field_type, majit_ir::value::Type::Int);
         let label = field("label");
         assert_eq!(label.offset, 120);
-        assert_eq!(label.flag, ArrayFlag::Pointer);
-        assert_eq!(label.size, word);
+        assert_eq!(label.flag, ArrayFlag::Struct);
+        assert_eq!(label.size, 3 * word);
         let callback = field("callback");
-        assert_eq!(callback.offset, 136);
+        assert_eq!(callback.offset, 144);
         assert_eq!(callback.flag, ArrayFlag::Pointer);
         assert_eq!(callback.size, word);
         assert_eq!(callback.field_type, majit_ir::value::Type::Ref);
         let seen = field("seen");
-        assert_eq!(seen.offset, 152);
+        assert_eq!(seen.offset, 160);
         assert_eq!(seen.flag, ArrayFlag::Struct);
         assert_eq!(seen.size, 48);
         assert_eq!(seen.field_type, majit_ir::value::Type::Int);
         let boxed = field("boxed");
-        assert_eq!(boxed.offset, 216);
+        assert_eq!(boxed.offset, 224);
         assert_eq!(boxed.flag, ArrayFlag::Pointer);
         assert_eq!(boxed.size, word);
         assert_eq!(boxed.field_type, majit_ir::value::Type::Ref);
         let tail = field("tail");
         assert_eq!(tail.flag, ArrayFlag::Unsigned);
         assert_eq!(tail.size, 8);
-        assert_eq!(layout.size, 240);
+        assert_eq!(layout.size, 248);
     }
 
     /// Classified pointers keep the `get_type_flag` width when the next
@@ -23787,6 +24073,7 @@ mod tests {
                 nolength: false,
                 gckind: crate::model::ArrayGcKind::Gc,
                 pure: false,
+                taken_by_address: false,
             },
             true,
         );
@@ -24349,6 +24636,37 @@ mod tests {
         );
     }
 
+    /// A by-value `String` field is the inline `Vec<u8>` header
+    /// (`alloc::string::String { vec: Vec<u8> }`).
+    #[test]
+    fn field_metadata_string_is_inline_vec_u8_header() {
+        let word = crate::layout::target_word_size();
+        let empty_known = HashSet::new();
+        let empty_sizes = HashMap::new();
+        let empty_raw = HashSet::new();
+        let string = field_metadata("String", &empty_known, &empty_sizes, &empty_raw);
+        let vec_u8 = field_metadata("Vec<u8>", &empty_known, &empty_sizes, &empty_raw);
+        assert_eq!(string.0, majit_ir::descr::ArrayFlag::Struct);
+        assert_eq!(string.1, majit_ir::value::Type::Ref);
+        assert_eq!(string.2, 3 * word);
+        assert_eq!(string, vec_u8);
+        let alloc = field_metadata(
+            "alloc::string::String",
+            &empty_known,
+            &empty_sizes,
+            &empty_raw,
+        );
+        assert_eq!(alloc, string);
+        let mut known = HashSet::new();
+        known.insert("String".to_string());
+        let mut sizes = HashMap::new();
+        sizes.insert("String".to_string(), word);
+        let still = field_metadata("String", &known, &sizes, &empty_raw);
+        assert_eq!(still, string);
+        let borrowed = field_metadata("&String", &empty_known, &empty_sizes, &empty_raw);
+        assert_eq!(borrowed.0, majit_ir::descr::ArrayFlag::Pointer);
+        assert_eq!(borrowed.2, word);
+    }
     /// `BuildHasherDefault<H>` is `PhantomData` (`hash.rs`); RPython's
     /// `RDict` has no hasher field (`rordereddict.py`).
     #[test]
@@ -29079,6 +29397,26 @@ mod tests {
     /// early — every read then returns two packed 32-bit halves. A pointer
     /// item, being word-wide, stays at the word.
     #[test]
+    fn mut_ref_cell_layout_keeps_the_pointer_field() {
+        // A handle ADT in `known_struct_names` must not clear the cell's
+        // one pointer field (`from_type_strings` nested-struct rule).
+        let mut cc = CallControl::new();
+        cc.known_struct_names
+            .insert("pyre_interpreter::error::PyError".into());
+        cc.known_struct_names.insert("PyError".into());
+        let layout = cc
+            .struct_layout_for("MutRef<PyError>")
+            .expect("MutRef cell has a spelling layout");
+        assert_eq!(layout.fields.len(), 1);
+        assert_eq!(layout.fields[0].name, "value");
+        assert!(layout.fields[0].size > 0);
+        let layout_path = cc
+            .struct_layout_for("MutRef<pyre_interpreter::error::PyError>")
+            .expect("qualified MutRef cell has a spelling layout");
+        assert_eq!(layout_path.fields.len(), 1);
+    }
+
+    #[test]
     fn array_items_base_rounds_up_to_the_element_alignment() {
         let cc = CallControl::new();
         let word = crate::layout::target_word_size();
@@ -31535,6 +31873,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
     }
 
@@ -31552,6 +31891,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
     }
@@ -31571,6 +31911,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_type, 'i');
@@ -31603,6 +31944,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_type, 'i');
@@ -31637,6 +31979,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_type, 'i');
@@ -31690,6 +32033,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_ir_type(), Type::Int);
@@ -31776,6 +32120,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_ir_type(), Type::Int);
@@ -31902,6 +32247,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_ir_type(), Type::Ref);
@@ -32197,6 +32543,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
     }
 
@@ -32244,6 +32591,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
     }
@@ -33390,6 +33738,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert!(
             !descriptor.extra_info.can_collect,
@@ -33408,6 +33757,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert!(
@@ -33597,6 +33947,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
         assert!(!descriptor.extra_info.can_invalidate);
@@ -33619,6 +33970,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CanRaise);
@@ -33647,6 +33999,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
     }
@@ -33669,6 +34022,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -33695,6 +34049,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -33758,6 +34113,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CanRaise);
         assert!(!descriptor.extra_info.has_random_effects());
@@ -33794,6 +34150,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -33839,6 +34196,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(
             descriptor.extra_info.extraeffect,
@@ -33868,6 +34226,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(
             descriptor.extra_info.extraeffect,
@@ -33890,6 +34249,7 @@ mod tests {
                 None,
                 &mut cache,
                 None,
+                None,
             );
             assert_eq!(
                 descriptor.extra_info.extraeffect,
@@ -33911,6 +34271,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -33956,6 +34317,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(
             hook_descr.extra_info.extraeffect,
@@ -33969,6 +34331,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert!(
@@ -34011,6 +34374,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -34196,6 +34560,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert!(
             !descriptor
@@ -34299,6 +34664,7 @@ mod tests {
             Some(ExtraEffect::ElidableCannotRaise),
             &mut cache,
             None,
+            None,
         );
         assert_eq!(
             descriptor.extra_info.extraeffect,
@@ -34341,6 +34707,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CanRaise);
     }
@@ -34361,6 +34728,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CanRaise);
@@ -34418,6 +34786,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         // Should have non-empty bitsets for field reads and writes.
         assert!(
@@ -34444,6 +34813,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert!(
@@ -34502,6 +34872,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert!(
@@ -34686,6 +35057,7 @@ mod tests {
                         None,
                         &mut cache,
                         None,
+                        None,
                     );
                     let ei = &descriptor.extra_info;
                     dump.push_str(&format!(
@@ -34746,6 +35118,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
         assert!(
@@ -34779,6 +35152,7 @@ mod tests {
                 None,
                 &mut cache,
                 None,
+                None,
             );
             assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
         });
@@ -34806,6 +35180,7 @@ mod tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             );
             assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
@@ -34855,6 +35230,7 @@ mod tests {
                 None,
                 &mut cache,
                 None,
+                None,
             );
             assert_eq!(
                 descriptor.extra_info.extraeffect,
@@ -34893,6 +35269,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
     }
@@ -34920,6 +35297,7 @@ mod tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             );
             assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
@@ -34960,6 +35338,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         // `effectinfo.py` `effectinfo_from_writeanalyze`: a top read/write
         // set is `EF_RANDOM_EFFECTS` with `None` descr lists. A cannot-raise
@@ -34992,6 +35371,7 @@ mod tests {
             Some(ExtraEffect::ElidableCannotRaise),
             &mut cache,
             None,
+            None,
         );
         assert_eq!(
             descriptor.extra_info.extraeffect,
@@ -35007,6 +35387,7 @@ mod tests {
             OopSpecIndex::IntPyDiv,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CannotRaise);
@@ -35046,6 +35427,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -35116,6 +35498,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -35519,6 +35902,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         // Write is set, but readonly should NOT have the same bit set.
         // RPython: readonly = reads & ~writes
@@ -35883,9 +36267,10 @@ mod tests {
         assert_eq!(ptr_ty, Type::Ref);
     }
 
-    /// A one-word-item Vec field is `Ptr(Struct(raw) "RustVec")`
+    /// A `Vec<T>` header is `Ptr(Struct(raw) "RustVec")`
     /// (`rrustvec.rs rust_vec_lltype`). `descr.py get_type_flag` of a raw
-    /// Ptr is FLAG_UNSIGNED; the header address is int-banked, one word.
+    /// Ptr is FLAG_UNSIGNED; a stored `*mut Vec<T>` is that one-word
+    /// address. A by-value `Vec<T>` field is the inline three-word value.
     #[test]
     fn rust_vec_header_pointer_is_int_banked() {
         use majit_ir::descr::ArrayFlag;
@@ -35895,7 +36280,14 @@ mod tests {
         let expected = (ArrayFlag::Unsigned, Type::Int, word);
         let known = std::collections::HashSet::new();
         let sizes = std::collections::HashMap::new();
-        for spelling in ["*mut Vec<usize>", "*mut Vec<*mut u8>", "*mut Vec<f64>"] {
+        for spelling in [
+            "*mut Vec<usize>",
+            "*mut Vec<*mut u8>",
+            "*mut Vec<f64>",
+            "*mut Vec<Utf8LocElem>",
+            "&Vec<usize>",
+            "&mut Vec<f64>",
+        ] {
             assert_eq!(get_type_flag(spelling, &known), expected, "{spelling}");
             assert_eq!(
                 super::field_metadata(spelling, &known, &sizes, &known),
@@ -37342,6 +37734,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
     }
 
@@ -37368,6 +37761,7 @@ mod tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             )
         };
@@ -37409,6 +37803,7 @@ mod tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             )
         };
@@ -37458,6 +37853,7 @@ mod tests {
                     OopSpecIndex::None,
                     None,
                     &mut cache,
+                    None,
                     None,
                 )
             };
@@ -37515,6 +37911,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
     }
 
@@ -37551,6 +37948,7 @@ mod tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             )
         };
@@ -37617,6 +38015,7 @@ mod tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             )
         };
@@ -37733,6 +38132,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert!(
             descriptor
@@ -37795,6 +38195,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(
@@ -37956,6 +38357,7 @@ mod tests {
             None,
             &mut cache,
             extras,
+            None,
         );
         let got = descriptor.extra_info.extradescrs.as_ref().unwrap();
         assert_eq!(got.len(), 2);
@@ -37996,6 +38398,7 @@ mod tests {
             Some(ExtraEffect::RandomEffects),
             &mut cache,
             extras,
+            None,
         );
         let got = descriptor.extra_info.extradescrs.as_ref().unwrap();
         assert_eq!(got.len(), 1);
@@ -38460,6 +38863,81 @@ mod tests {
         assert_eq!(field_pos_in(&cc, "Method", "ob.ob_type"), 0);
         assert_eq!(get_fielddescr_index_in(&cc, "Method", "ob.w_class", 0), 0);
         assert_eq!(field_pos_in(&cc, "Method", "ob.w_class"), 0);
+    }
+
+    /// An inlined raw STRUCT (`QuasiImmutField`) is two leaves
+    /// (`heaptracker.py all_fielddescrs` recursion). `get_fielddescr_index_in`
+    /// numbers them before the next payload field, so `jit_shape`'s minted
+    /// index is its listed position.
+    #[test]
+    fn inlined_quasiimmut_field_is_two_leaves_in_parent_index() {
+        use crate::codewriter::heaptracker::get_fielddescr_index_in;
+        let mut cc = CallControl::new();
+        cc.struct_fields.fields.insert(
+            "PyObject".to_string(),
+            vec![
+                ("ob_type".to_string(), "*const PyType".to_string()),
+                ("w_class".to_string(), "*mut PyObject".to_string()),
+            ],
+        );
+        cc.struct_fields.fields.insert(
+            "QuasiImmutField".to_string(),
+            vec![
+                ("ptr".to_string(), "*mut u8".to_string()),
+                ("lock".to_string(), "*mut u8".to_string()),
+            ],
+        );
+        cc.struct_fields.fields.insert(
+            "PyCode".to_string(),
+            vec![
+                ("ob_header".to_string(), "PyObject".to_string()),
+                ("code_ptr".to_string(), "*const u8".to_string()),
+                (
+                    "w_globals_watchers".to_string(),
+                    "QuasiImmutField".to_string(),
+                ),
+                ("jit_shape".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_known_struct_names(
+            ["PyObject", "QuasiImmutField"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+
+        // `ob_header.w_class`=0, `code_ptr`=1, `watchers.ptr`=2,
+        // `watchers.lock`=3, `jit_shape`=4.
+        assert_eq!(get_fielddescr_index_in(&cc, "PyCode", "code_ptr", 0), 1);
+        assert_eq!(
+            get_fielddescr_index_in(&cc, "PyCode", "w_globals_watchers.ptr", 0),
+            2
+        );
+        assert_eq!(
+            get_fielddescr_index_in(&cc, "PyCode", "w_globals_watchers.lock", 0),
+            3
+        );
+        assert_eq!(get_fielddescr_index_in(&cc, "PyCode", "jit_shape", 0), 4);
+        assert_eq!(field_pos_in(&cc, "PyCode", "jit_shape"), 4);
+        let names = [
+            "w_class",
+            "code_ptr",
+            "w_globals_watchers.ptr",
+            "w_globals_watchers.lock",
+            "jit_shape",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let owner = if *name == "w_class" {
+                "PyObject"
+            } else {
+                "PyCode"
+            };
+            let walked = get_fielddescr_index_in(&cc, owner, name, 0);
+            assert_eq!(
+                walked, i as isize,
+                "{owner}.{name} index_in_parent {walked} at listed position {i}"
+            );
+        }
     }
 
     /// A `()`-payload enum variant is what makes a mint site's own field
@@ -39013,6 +39491,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(
             matching.extra_info.extraeffect,
@@ -39029,6 +39508,7 @@ mod tests {
                     OopSpecIndex::None,
                     None,
                     &mut cache,
+                    None,
                     None,
                 );
             })) else {
@@ -40136,6 +40616,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_ne!(

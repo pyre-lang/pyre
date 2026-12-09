@@ -221,7 +221,7 @@ impl W_CType {
 
     /// `isinstance(ct, W_CTypePrimitive)`.
     pub fn is_primitive(&self) -> bool {
-        (KIND_PRIM_CHAR..=KIND_PRIM_COMPLEX).contains(&self.kind)
+        self.kind >= KIND_PRIM_CHAR && self.kind <= KIND_PRIM_COMPLEX
     }
 
     /// `isinstance(ct, W_CTypePrimitiveFloat)` — which

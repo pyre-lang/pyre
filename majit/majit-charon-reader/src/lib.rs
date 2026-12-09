@@ -84,6 +84,17 @@ pub struct Llbc {
     /// retain layout attributes but may expose the type body as `Opaque`; the
     /// defining crate supplies the missing one-field scalar shape.
     transparent_scalar_kinds: parking_lot::RwLock<Vec<(String, TransparentScalarKind)>>,
+    /// Qualified paths of by-value raw structs harvested from a defining
+    /// crate (`adt_def_is_raw_storage`). An `Opaque` dependent has no field
+    /// list; membership here is that missing layout, so `getkind` of the
+    /// raw `Ptr` stays `'int'` across the linked input.
+    raw_struct_paths: parking_lot::RwLock<Vec<String>>,
+    /// Structs whose `_alloc_flavor_<Struct>` marker is `"raw"`
+    /// (`rclass.py getgcflavor` / `classdesc.get_param('_alloc_flavor_')`).
+    /// A pointer to one is a raw-flavored `Ptr` in the annotator; `history.py`
+    /// `getkind` `'int'` is the JIT kind only. Sorted; lookup matches the
+    /// intern-key leaf as well as the qualified path.
+    raw_alloc_flavor_paths: parking_lot::RwLock<Vec<String>>,
     /// Folded initializer of one global, keyed by that global's `def_id`
     /// inside this artefact. The encoded literal is owned by the global
     /// the lowering already loads with `global_by_id`; it is not a path
@@ -454,11 +465,13 @@ fn present_named<'a, T>(
 impl Llbc {
     /// Load and parse a `.llbc` / `.ullbc` JSON file.
     ///
-    /// The file is memory-mapped and function bodies keep ranges into the
-    /// mapping. The caller must not truncate or rewrite the file in place
-    /// while the returned `Llbc` is alive. Replace it by rename instead.
-    /// On Windows a mapped destination cannot be replaced until this `Llbc`
-    /// is dropped.
+    /// The file is memory-mapped while the document is deserialized; function
+    /// bodies keep file offsets into that mapping. [`Llbc::release_mapped_backings`]
+    /// drops the mapping so later readers read the range from the file handle
+    /// opened here. The caller must not truncate or rewrite the file in place
+    /// while the returned `Llbc` is alive. Replace it by rename instead. On
+    /// Windows a mapped destination cannot be replaced until the mapping is
+    /// dropped.
     #[allow(unsafe_code)]
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SchemaError> {
         let file = std::fs::File::open(path.as_ref()).map_err(SchemaError::Io)?;
@@ -470,8 +483,9 @@ impl Llbc {
         // temp file and `os.replace` it — so a mapped file is never
         // truncated or rewritten while a reader holds it
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(SchemaError::Io)?;
+        let file = std::sync::Arc::new(file);
         let backing = std::sync::Arc::new(raw_body::Backing::Mapped(map));
-        raw_body::with_parse_backing(&backing, || Self::from_slice(&backing))
+        raw_body::with_parse_backing(&file, &backing, || Self::from_slice(&backing))
     }
 
     /// Parse a `.llbc` / `.ullbc` artefact from an in-memory byte slice.
@@ -524,6 +538,8 @@ impl Llbc {
             dedup_layout,
             span_bodies,
             transparent_scalar_kinds: parking_lot::RwLock::new(Vec::new()),
+            raw_struct_paths: parking_lot::RwLock::new(Vec::new()),
+            raw_alloc_flavor_paths: parking_lot::RwLock::new(Vec::new()),
             foldable_const_lits: parking_lot::RwLock::new(Vec::new()),
             eval_hook_graphs: parking_lot::RwLock::new(Vec::new()),
             profilefunc_graphs: parking_lot::RwLock::new(Vec::new()),
@@ -938,6 +954,69 @@ impl Llbc {
             .binary_search_by(|(known, _)| known.as_str().cmp(path))
             .ok()?;
         Some(kinds[index].1)
+    }
+
+    /// Merge all-raw struct paths discovered across the linked LLBC set.
+    /// Entries are kept sorted for deterministic, allocation-free lookup.
+    pub fn register_raw_struct_paths(&self, entries: impl IntoIterator<Item = String>) {
+        let mut paths = self.raw_struct_paths.write();
+        for path in entries {
+            if let Err(index) = paths.binary_search(&path) {
+                paths.insert(index, path);
+            }
+        }
+    }
+
+    /// Whether `path` is a by-value raw struct in some artefact of the
+    /// linked translation input.
+    pub fn is_raw_struct_path(&self, path: &str) -> bool {
+        self.raw_struct_paths
+            .read()
+            .binary_search_by(|known| known.as_str().cmp(path))
+            .is_ok()
+    }
+
+    /// Merge harvested `_alloc_flavor_ = raw` struct names. Entries are
+    /// kept sorted; both the bare leaf (`CodeObject`) and a crate-stripped
+    /// qualified path are stored, matching the harvest set.
+    pub fn register_raw_alloc_flavor_paths(&self, entries: impl IntoIterator<Item = String>) {
+        let mut paths = self.raw_alloc_flavor_paths.write();
+        for path in entries {
+            if let Err(index) = paths.binary_search(&path) {
+                paths.insert(index, path);
+            }
+        }
+    }
+
+    /// Whether `path` names a struct harvested as `_alloc_flavor_ = raw`.
+    ///
+    /// The harvest stores the crate-stripped intern key
+    /// (`bytecode::CodeObject`). A TypeDecl `name_path` still carries the
+    /// crate (`rustpython_compiler_core::bytecode::CodeObject`); strip that
+    /// first segment the way `alloc_flavor_raw_contains` does. A stored
+    /// bare leaf still matches the query leaf.
+    pub fn is_raw_alloc_flavor_path(&self, path: &str) -> bool {
+        let paths = self.raw_alloc_flavor_paths.read();
+        if paths.is_empty() {
+            return false;
+        }
+        if Self::raw_alloc_flavor_contains(&paths, path) {
+            return true;
+        }
+        if let Some((_, stripped)) = path.split_once("::")
+            && Self::raw_alloc_flavor_contains(&paths, stripped)
+        {
+            return true;
+        }
+        let leaf = path.rsplit("::").next().unwrap_or(path);
+        let leaf = leaf.split('<').next().unwrap_or(leaf);
+        leaf != path && Self::raw_alloc_flavor_contains(&paths, leaf)
+    }
+
+    fn raw_alloc_flavor_contains(paths: &[String], key: &str) -> bool {
+        paths
+            .binary_search_by(|known| known.as_str().cmp(key))
+            .is_ok()
     }
 
     /// Resolve a Charon `Deduplicated: <id>` type reference to the
@@ -1453,6 +1532,31 @@ impl Llbc {
         }
     }
 
+    /// Drop each `FunDecl` body's live file mapping so the artefact mmap can
+    /// munmap. Later [`FunDecl::unstructured`] re-reads that body's JSON range
+    /// from the file handle opened at [`Llbc::load`]. `translator.py` keeps the
+    /// function object, not a copy of its bytecode; the mapping is the extra
+    /// retained cost here.
+    pub fn release_mapped_backings(&self) {
+        for fd in self.iter_fun_decls() {
+            // Fill `has_unstructured_body`'s OnceLock from the live mapping
+            // so later call-site queries do not reopen the file for the
+            // variant key.
+            let _ = fd.has_unstructured_body();
+            if let Some(body) = &fd.body {
+                body.release_mapping();
+            }
+        }
+        if let Some(rows) = self.target_fun_decls() {
+            for fd in rows.iter().flatten() {
+                let _ = fd.has_unstructured_body();
+                if let Some(body) = &fd.body {
+                    body.release_mapping();
+                }
+            }
+        }
+    }
+
     /// Iterate over every present `GlobalDecl` (skipping opaque `null`
     /// entries).  Used by the hint harvester to read the macro-emitted
     /// `_elidable_function_<NAME>` / `_jit_*_<NAME>` marker consts.
@@ -1874,6 +1978,35 @@ mod tests {
     }
 
     #[test]
+    fn size_align_survives_unresolved_field_offsets() {
+        // `layout_for_target` drops the whole layout when a field offset
+        // is still `chosen: null`. `size_of` / `align_of` only need the
+        // two words (`llmemory.sizeof`).
+        let doc = r#"{"charon_version":"t","has_errors":false,
+            "translated":{"crate_name":"c","fun_decls":[],"type_decls":[{
+                "def_id":0,
+                "item_meta":{"name":[{"Ident":["S",0]}],
+                    "span":{"data":{"file_id":0,"beg":{"line":1,"col":0},"end":{"line":1,"col":1}}},
+                    "source_text":null,
+                    "attr_info":{"attributes":[],"inline":null,"rename":null,"public":true},
+                    "is_local":true},
+                "kind":{"Struct":[]},
+                "layout":[{"key":"t","value":{
+                    "size":16,
+                    "align":8,
+                    "variant_layouts":[{"field_offsets":[{"chosen":null}]}]
+                }}]
+            }]}}"#;
+        let l = Llbc::from_slice(doc.as_bytes()).expect("fixture parses");
+        let decl = l.type_by_id(0).expect("decl");
+        assert!(decl.layout_for_target(&l, "t").is_none());
+        assert_eq!(
+            decl.size_align_for_target(&l, "t"),
+            Some((Some(16), Some(8)))
+        );
+    }
+
+    #[test]
     fn a_payload_free_type_kind_is_a_string_body() {
         // `!` hash-conses as `{"Value": [id, "Never"]}`; a monomorphized
         // `ControlFlow<Result<!, E>, T>` names it among its instance
@@ -1994,6 +2127,23 @@ mod tests {
         assert!(llbc.span_data(&missing).is_none());
         let present = ullbc::SpanRef::Deduplicated(4);
         assert_eq!(llbc.span_data(&present).unwrap().beg.line, 4);
+    }
+
+    #[test]
+    fn raw_alloc_flavor_path_matches_crate_stripped_intern_key() {
+        let doc = r#"{"charon_version":"t","has_errors":false,
+                      "translated":{"crate_name":"c","fun_decls":[]}}"#;
+        let l = Llbc::from_slice(doc.as_bytes()).expect("loads");
+        l.register_raw_alloc_flavor_paths(["bytecode::CodeObject".to_string()]);
+        assert!(l.is_raw_alloc_flavor_path("bytecode::CodeObject"));
+        assert!(
+            l.is_raw_alloc_flavor_path("rustpython_compiler_core::bytecode::CodeObject"),
+            "TypeDecl name_path keeps the crate; harvest stores the intern key"
+        );
+        assert!(
+            !l.is_raw_alloc_flavor_path("other::CodeObject"),
+            "a different module's CodeObject is not the harvested intern key"
+        );
     }
 
     #[test]
@@ -2230,5 +2380,58 @@ mod tests {
         assert_eq!(assoc.trait_id, Some(1));
         assert_eq!(assoc.assoc, Some(serde_json::json!({"name":"Item"})));
         assert_eq!(assoc.value, Some(serde_json::json!({"Deduplicated":4})));
+    }
+
+    #[test]
+    fn release_mapped_backings_rereads_the_body_range() {
+        let doc = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": {
+                        "name": [{"Ident": ["f", 0]}],
+                        "span": {"Deduplicated": 0},
+                        "source_text": null,
+                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                        "is_local": true
+                    },
+                    "signature": {"is_unsafe": false, "inputs": [], "output": {"Deduplicated": 0}},
+                    "body": {"Unstructured": {
+                        "span": {"Deduplicated": 0},
+                        "locals": {"arg_count": 0, "locals": []},
+                        "body": [{
+                            "statements": [],
+                            "terminator": {"span": {"Deduplicated": 0}, "kind": "Return"},
+                            "kind": "Regular"
+                        }]
+                    }}
+                }]
+            }
+        });
+        let path = std::env::temp_dir().join(format!(
+            "llbc-release-mapped-{}-{}.ullbc",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let llbc = Llbc::load(&path).expect("load");
+        let before = llbc.fn_by_id(0).unwrap().body.as_ref().unwrap().get();
+        assert!(before.contains("Unstructured"));
+        llbc.release_mapped_backings();
+        let after = llbc.fn_by_id(0).unwrap().body.as_ref().unwrap().get();
+        assert_eq!(before, after);
+        let body = llbc
+            .fn_by_id(0)
+            .unwrap()
+            .unstructured()
+            .expect("body after release");
+        assert_eq!(body.body().len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }

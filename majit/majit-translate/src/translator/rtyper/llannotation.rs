@@ -684,6 +684,7 @@ fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &So
         Err(_) if matches!(s_value, SomeValue::Instance(_)) && is_pointer_word_lltype(field_t) => {
             true
         }
+        Err(_) if matches!(s_value, SomeValue::String(_)) && lltype_is_strptr(field_t) => true,
         _ => false,
     }
 }

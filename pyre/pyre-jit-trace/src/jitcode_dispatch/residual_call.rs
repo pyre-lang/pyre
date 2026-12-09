@@ -1222,6 +1222,282 @@ fn paused_parent_vable_frame<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> Op
     (addr != 0).then_some(addr)
 }
 
+/// After an inlined Python CALL that skipped remaining CALL jitcode
+/// (`emit_popvalue_ref!` / `emit_pushvalue_ref!`), apply the CALL net
+/// operand-stack effect.
+///
+/// The vstack mirror still holds CALL-entry extra at the residual
+/// (`reconcile_vstack_at_boundary` runs at the next opcode). Inlining
+/// returns `Continue` at `op.next_pc`, which can skip the trailing push
+/// and leave CloseLoop extra high. Advance the mirror to the fallthrough
+/// so the next opcode does not apply CALL's effect a second time.
+/// Code object and Python pc of the CALL that owns residual `op_pc`.
+///
+/// An inline sub-walk's `op.pc` indexes the callee jitcode. The portal
+/// `snapshot_sym` tables do not name that offset.
+fn executing_call_site<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+) -> Option<(*const pyre_interpreter::CodeObject, usize)> {
+    if ctx.fbw_mode.inline_subwalk {
+        let call_pc = inline_callee_py_pc(ctx, op_pc)?;
+        let consts = ctx.inline_callee_consts?;
+        let pjc = crate::state::pyjitcode_for_jitcode_index(consts.jitcode_index)?;
+        if pjc.code_ptr.is_null() {
+            return None;
+        }
+        return Some((pjc.code_ptr, call_pc as usize));
+    }
+    if ctx.fbw_mode.snapshot_sym.is_null() {
+        return None;
+    }
+    let sym = unsafe { &*ctx.fbw_mode.snapshot_sym };
+    if sym.jitcode().is_null() {
+        return None;
+    }
+    let jc = unsafe { &*sym.jitcode() };
+    if jc.payload.code_ptr.is_null() {
+        return None;
+    }
+    let call_pc = executing_py_pc(&jc.payload, op_pc) as usize;
+    Some((jc.payload.code_ptr, call_pc))
+}
+
+fn apply_inlined_call_stack_effect_after_success<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    r_args: &[OpRef],
+    dst_bank: char,
+    dst: usize,
+    outcome: &DispatchOutcome,
+    op_pc: usize,
+) {
+    if !matches!(outcome, DispatchOutcome::Continue) {
+        return;
+    }
+    let Some((code_ptr, call_pc)) = executing_call_site(ctx, op_pc) else {
+        return;
+    };
+    let code = unsafe { &*code_ptr };
+    if r_args.len() < 2 {
+        return;
+    }
+    // Residual sits mid-CALL. Bytecode liveness at the CALL pc is the
+    // CALL-entry extra (`stack_effects`). The walk mirror can sit below
+    // that when an inlined LOAD_ATTR method form or LOAD_GLOBAL NULL
+    // sentinel did not step; using the smaller extra under-applies and
+    // leaves valuestackdepth at entry. An unseeded sub-walk starts at
+    // extra 0 — then only the callee liveness table is usable.
+    let (mirror_extra, vstack_valid) = {
+        let state = ctx.frame_state.borrow();
+        (state.vstack_depth, state.vstack_valid)
+    };
+    let live_extra = crate::liveness::liveness_for(code_ptr)
+        .depth_at_py_pc()
+        .get(call_pc)
+        .copied()
+        .unwrap_or(0) as usize;
+    let extra = match (
+        vstack_valid && mirror_extra >= r_args.len(),
+        live_extra >= r_args.len(),
+    ) {
+        (true, true) => mirror_extra.max(live_extra),
+        (true, false) => mirror_extra,
+        (false, _) => live_extra,
+    };
+    if extra < r_args.len() {
+        return;
+    }
+    let Some((instr, _)) = pyre_interpreter::decode_instruction_at(code, call_pc) else {
+        return;
+    };
+    if !matches!(
+        instr,
+        pyre_interpreter::bytecode::Instruction::Call { .. }
+            | pyre_interpreter::bytecode::Instruction::CallKw { .. }
+            | pyre_interpreter::bytecode::Instruction::CallFunctionEx
+    ) {
+        return;
+    }
+    let after_extra = extra - r_args.len() + 1;
+    let fallthrough = crate::pyjitpl::semantic_fallthrough_pc(code, call_pc);
+    let result = if dst_bank == 'r' {
+        ctx.registers_r.get(dst)
+    } else {
+        let last = ctx.frame_state.borrow().vstack_last_ref;
+        (last != OpRef::NONE).then_some(last)
+    };
+    if vstack_valid {
+        let mut state = ctx.frame_state.borrow_mut();
+        state.vstack_depth = after_extra;
+        state.vstack_cur_pypc = fallthrough as u32;
+        state.vstack_boxes.truncate(after_extra);
+        if state.vstack_boxes.len() < after_extra {
+            state.vstack_boxes.resize(after_extra, OpRef::NONE);
+        }
+        if after_extra > 0 {
+            if let Some(res) = result {
+                state.vstack_boxes[after_extra - 1] = res;
+                state.vstack_last_ref = res;
+            }
+        }
+    }
+    // Concrete / vable vsd belong to the portal frame. An inlined
+    // callee's residual must not write the outer frame's depth.
+    if ctx.fbw_mode.inline_subwalk {
+        return;
+    }
+    if ctx.fbw_mode.snapshot_sym.is_null() {
+        return;
+    }
+    let sym = unsafe { &*ctx.fbw_mode.snapshot_sym };
+    let nlocals = sym.nlocals();
+    let frame = sym.tracing_vable_frame_addr();
+    let entry_vsd = nlocals + extra;
+    let after_vsd = nlocals + after_extra;
+    let after_pops_vsd = nlocals + extra.saturating_sub(r_args.len());
+    let concrete = crate::state::concrete_stack_depth(frame);
+    // Jitcode pops update the virtualizable (`_opimpl_setarrayitem_vable`)
+    // before residual; Continue at `op.next_pc` can still skip the
+    // trailing push. Stamp after-call valuestackdepth when the frame
+    // is still at CALL-entry extra or at the post-pop extra.
+    let write_vsd = concrete == Some(entry_vsd) || concrete == Some(after_pops_vsd);
+    if write_vsd {
+        crate::state::set_concrete_stack_depth(frame, after_vsd);
+        let opref = ctx.trace_ctx.const_int(after_vsd as i64);
+        crate::trace_opcode::mirror_vable_static_to_boxes(
+            ctx.trace_ctx,
+            "valuestackdepth",
+            opref,
+            majit_ir::Value::Int(after_vsd as i64),
+        );
+        crate::trace_opcode::null_vable_dead_array_tail(ctx.trace_ctx, after_vsd);
+        let sym = unsafe { &mut *(ctx.fbw_mode.snapshot_sym as *mut Sym) };
+        sym.set_valuestackdepth(after_vsd);
+    }
+}
+
+/// CALL-entry extra at residual `op_pc`, from the walk mirror and the
+/// bytecode liveness table. Same selection as
+/// [`apply_inlined_call_stack_effect_after_success`].
+fn call_site_entry_extra<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    r_args: &[OpRef],
+    op_pc: usize,
+) -> Option<(*const pyre_interpreter::CodeObject, usize, usize)> {
+    if r_args.len() < 2 {
+        return None;
+    }
+    let (code_ptr, call_pc) = executing_call_site(ctx, op_pc)?;
+    let code = unsafe { &*code_ptr };
+    let (instr, _) = pyre_interpreter::decode_instruction_at(code, call_pc)?;
+    if !matches!(
+        instr,
+        pyre_interpreter::bytecode::Instruction::Call { .. }
+            | pyre_interpreter::bytecode::Instruction::CallKw { .. }
+            | pyre_interpreter::bytecode::Instruction::CallFunctionEx
+    ) {
+        return None;
+    }
+    let (mirror_extra, vstack_valid) = {
+        let state = ctx.frame_state.borrow();
+        (state.vstack_depth, state.vstack_valid)
+    };
+    let live_extra = crate::liveness::liveness_for(code_ptr)
+        .depth_at_py_pc()
+        .get(call_pc)
+        .copied()
+        .unwrap_or(0) as usize;
+    let extra = match (
+        vstack_valid && mirror_extra >= r_args.len(),
+        live_extra >= r_args.len(),
+    ) {
+        (true, true) => mirror_extra.max(live_extra),
+        (true, false) => mirror_extra,
+        (false, _) => live_extra,
+    };
+    if extra < r_args.len() {
+        return None;
+    }
+    Some((code_ptr, call_pc, extra))
+}
+
+/// Stamp after-pop CALL extra and remaining operand-stack slots onto the
+/// virtualizable before residual flush/capture.
+///
+/// Jitcode pops update the live frame (`setarrayitem_vable`); `emit_vsd!`
+/// is graph-only, so `virtualizable_boxes` `valuestackdepth` can stay the
+/// loop-header extra. `flush_live_virtualizable_before_residual_call`
+/// would then write that header extra over the live after-pop depth.
+/// Guard capture reads those boxes, so a compiled CRN at the CALL CACHE
+/// would resume with extra 0 plus the residual result (extra 1) instead
+/// of remaining `[callable-setup...]` plus the result.
+///
+/// Remaining slots are the CALL-entry stack below `r_args`. Do not write
+/// valuestackdepth without those slots.
+fn restore_call_stack_before_residual<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    r_args: &[OpRef],
+    op_pc: usize,
+) {
+    if ctx.fbw_mode.inline_subwalk {
+        return;
+    }
+    if ctx.fbw_mode.snapshot_sym.is_null() {
+        return;
+    }
+    let Some((_, _, extra)) = call_site_entry_extra(ctx, r_args, op_pc) else {
+        return;
+    };
+    let after_pops = extra - r_args.len();
+    let sym = unsafe { &*ctx.fbw_mode.snapshot_sym };
+    let nlocals = sym.nlocals();
+    let frame = sym.tracing_vable_frame_addr();
+    let after_pops_vsd = nlocals + after_pops;
+    let nvs = crate::virtualizable_gen::NUM_VABLE_SCALARS;
+    for s in 0..after_pops {
+        let idx = nvs + nlocals + s;
+        let boxed = {
+            let vstack = ctx.frame_state.borrow();
+            vstack
+                .vstack_boxes
+                .get(s)
+                .copied()
+                .filter(|&v| v != OpRef::NONE)
+        }
+        .or_else(|| {
+            ctx.trace_ctx
+                .virtualizable_box_at(idx)
+                .filter(|&v| v != OpRef::NONE)
+        });
+        let Some(boxed) = boxed else {
+            return;
+        };
+        if let Some(val) = ctx.trace_ctx.concrete_of_opref(boxed).or_else(|| {
+            ctx.trace_ctx
+                .virtualizable_entry_at(idx)
+                .map(|(_, value)| value)
+        }) {
+            ctx.trace_ctx.set_virtualizable_entry_at(idx, boxed, val);
+            ctx.trace_ctx.synchronize_virtualizable_at(idx);
+        } else {
+            ctx.trace_ctx.set_virtualizable_box_at(idx, boxed);
+        }
+    }
+    let opref = ctx.trace_ctx.const_int(after_pops_vsd as i64);
+    crate::trace_opcode::mirror_vable_static_to_boxes(
+        ctx.trace_ctx,
+        "valuestackdepth",
+        opref,
+        majit_ir::Value::Int(after_pops_vsd as i64),
+    );
+    crate::trace_opcode::null_vable_dead_array_tail(ctx.trace_ctx, after_pops_vsd);
+    if frame != 0 {
+        crate::state::set_concrete_stack_depth(frame, after_pops_vsd);
+    }
+    let sym = unsafe { &mut *(ctx.fbw_mode.snapshot_sym as *mut Sym) };
+    sym.set_valuestackdepth(after_pops_vsd);
+}
+
 /// Operand-stack slots `nlocals..valuestackdepth` of the standard
 /// virtualizable (`_opimpl_setarrayitem_vable` stores into
 /// `metainterp.virtualizable_boxes`).
@@ -2345,7 +2621,7 @@ fn build_single_frame_miframe<Sym: WalkSym>(
     // than yield a frame with every register unset.  All callers pass a
     // post-call `next_pc` today, which always resolves; the precondition is
     // what keeps that true as the pc domain widens.
-    let live = crate::state::try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
+    let live = crate::state::try_frame_liveness_reg_indices_cached(
         i32::try_from(jitcode.index()).ok()?,
         i32::try_from(resume_pc).ok()?,
     )?;
@@ -2623,9 +2899,10 @@ fn instruction_starts_at(jitcode: &majit_metainterp::jitcode::JitCode, pc: usize
     if pc == jitcode.code.len() {
         return true;
     }
-    match jitcode.startpoints.as_ref() {
-        Some(startpoints) => startpoints.contains(&pc),
-        None => crate::jitcode_runtime::decoded_ops(&jitcode.code).any(|op| op.pc == pc),
+    if jitcode.startpoints.is_some() {
+        jitcode.is_valid_startpoint(pc)
+    } else {
+        crate::jitcode_runtime::decoded_ops(&jitcode.code).any(|op| op.pc == pc)
     }
 }
 
@@ -4280,6 +4557,73 @@ pub fn attribute_last_escape_force() {
     }
 }
 
+/// Pair `virtualizable.py tracing_before_residual_call` with
+/// `tracing_after_residual_call` when the walk returns `Err` between them.
+///
+/// `record_forced_inline_locals_before_call` and `record_call` sit after
+/// the before-stamp and before `vable_after_residual_call`. A `?` there
+/// leaves `TOKEN_TRACING_RESCALL` on the live frame. RPython's
+/// `do_residual_call` aborts the whole `MetaInterp` and the next
+/// `initialize_virtualizable` / `clear_vable_token` clears it; a pyre
+/// helper subwalk `Err` can residualize again on the same recorder
+/// (`residualize_inline_call_via_fnaddr`) without that clear.
+struct ResidualTokenPairGuard {
+    obj_slot: *mut i64,
+    token_offset: usize,
+    roots_depth: Option<usize>,
+    disarmed: bool,
+}
+
+impl ResidualTokenPairGuard {
+    fn idle() -> Self {
+        Self {
+            obj_slot: std::ptr::null_mut(),
+            token_offset: 0,
+            roots_depth: None,
+            disarmed: true,
+        }
+    }
+
+    fn arm(obj_slot: *mut i64, token_offset: usize, roots_depth: usize) -> Self {
+        Self {
+            obj_slot,
+            token_offset,
+            roots_depth: Some(roots_depth),
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        self.roots_depth = None;
+        self.obj_slot = std::ptr::null_mut();
+    }
+}
+
+impl Drop for ResidualTokenPairGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if !self.obj_slot.is_null() {
+            unsafe {
+                let ptr = *self.obj_slot as *mut u8;
+                if !ptr.is_null() {
+                    let token_ptr = ptr.add(self.token_offset) as *mut usize;
+                    if *token_ptr
+                        == majit_metainterp::virtualizable::token_tracing_rescall() as usize
+                    {
+                        *token_ptr = 0;
+                    }
+                }
+            }
+        }
+        if let Some(depth) = self.roots_depth.take() {
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
+        }
+    }
+}
+
 /// `pyjitpl.py vable_after_residual_call`: after a residual that may force,
 /// `vinfo.tracing_after_residual_call(virtualizable_boxes[-1])`. A cleared
 /// token is `SwitchToBlackhole(Counters.ABORT_ESCAPE, raising_exception=True)`.
@@ -5535,6 +5879,63 @@ fn residual_rerun_safe_after_floor<Sym: WalkSym>(
         && residual_ref_args_are_unescaped(ctx, call_descr, allboxes, Some(floor_index))
 }
 
+/// `incminimark.py malloc_fixedsize` residual: two signed arguments
+/// (typeid, size) and a GCREF whose header tid is that typeid.
+///
+/// `pyjitpl.py execute_new` / `execute_new_with_vtable` stamp
+/// `heapcache.new` (`HF_SEEN_ALLOCATION`). A destructor STRUCT stays a
+/// residual (`jtransform.py rewrite_op_malloc` `alloc_with_del` /
+/// `try_gc_alloc_nursery_raw` with a foreign write-barrier use), so the
+/// walker has to stamp the same flag on this result. Otherwise
+/// `setfield_gc_via_heapcache` journals the initializing stores
+/// (`fbw_gc_store_journal_push` is for an object the walk did not
+/// allocate) and `fbw_store_journal_rollback` restores leftover nursery
+/// words into a destructor-registered object.
+/// `pyjitpl.py execute_and_record` keeps those stores; abort convert
+/// (`convert_and_run_from_pyjitpl`) sees a fully initialized object.
+fn residual_result_is_gc_malloc<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    call_descr: &dyn majit_ir::descr::CallDescr,
+    allboxes: &[OpRef],
+    recorded: OpRef,
+) -> bool {
+    if call_descr.result_type() != majit_ir::Type::Ref {
+        return false;
+    }
+    if !matches!(
+        call_descr.arg_types(),
+        [majit_ir::Type::Int, majit_ir::Type::Int]
+    ) {
+        return false;
+    }
+    let Some(&type_id_box) = allboxes.get(1) else {
+        return false;
+    };
+    let Some(majit_ir::Value::Int(type_id)) = ctx.trace_ctx.box_value(type_id_box) else {
+        return false;
+    };
+    if !(0..=u32::MAX as i64).contains(&type_id) {
+        return false;
+    }
+    let Some(&size_box) = allboxes.get(2) else {
+        return false;
+    };
+    let Some(majit_ir::Value::Int(size)) = ctx.trace_ctx.box_value(size_box) else {
+        return false;
+    };
+    if size < 0 {
+        return false;
+    }
+    let Some(majit_ir::Value::Ref(r)) = ctx.trace_ctx.box_value(recorded) else {
+        return false;
+    };
+    if r.0 == 0 || !majit_gc::gc_owns_object(r.0) {
+        return false;
+    }
+    let header_tid = unsafe { (*majit_gc::header::header_of(r.0)).type_id() };
+    header_tid == type_id as u32
+}
+
 /// Allocation-only helpers whose residual creates a fresh object and cannot
 /// mutate anything visible before the call.  Omitting one marks a non-pure
 /// residual and `try_walker_call_assembler` denies a later `CALL_ASSEMBLER`.
@@ -6722,6 +7123,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // meaning in the outer jitcode's py_pc tables.
     let inline_callee_pc = inline_callee_py_pc(ctx, op_pc);
     let mut saved_last_instr_shadow: Option<(OpRef, Value)> = None;
+    let mut token_pair = ResidualTokenPairGuard::idle();
     let vable_root_depth = if let Some(obj) = vable_obj_root.as_mut() {
         let info = crate::frame_layout::build_pyframe_virtualizable_info();
         let root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
@@ -6804,6 +7206,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             // (`f_locals` / `sys._getframe` / `_current_frames`)
             // → `vable_after_residual_call` / `SwitchToBlackhole(ABORT_ESCAPE)`.
         }
+        token_pair =
+            ResidualTokenPairGuard::arm(&mut **obj as *mut i64, info.token_offset, root_depth);
         Some(root_depth)
     } else {
         None
@@ -7126,6 +7530,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         if let Some(depth) = vable_root_depth {
             majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
         }
+        token_pair.disarm();
         // Snapshot after identity: resume-ref roots pop LIFO (`push_roots`/`pop_roots`).
         saved_vable_root.take();
         // Match `LiveLastInstrGuard` by restoring both halves after the
@@ -10152,6 +10557,12 @@ fn subscr_receiver_is_exact_tuple_in_range<Sym: WalkSym>(
 /// `setup_call` splits by type into the callee banks. A miss, a symbolic
 /// hash, a recursive helper, or an un-lowered callee body with nothing
 /// applied falls through to `do_residual_call`.
+///
+/// `policy.py _reject_function` keeps `_elidable_function_` graphs out of
+/// `indirectcalltargets`, and `call.py getcalldescr` forbids them in an
+/// indirect-call family, so upstream never `perform_call`s an elidable.
+/// A pyre fnaddr collision that still maps one onto a jitcode must
+/// residualize as `CALL_PURE_*` (`do_residual_call` `check_is_elidable`).
 fn try_do_residual_or_indirect_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -10162,6 +10573,7 @@ fn try_do_residual_or_indirect_call<Sym: WalkSym>(
     f_args: &[OpRef],
     dst: usize,
     dst_bank: char,
+    ei: &majit_ir::EffectInfo,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     // `MIFrame.do_residual_or_indirect_call`: Const funcbox +
     // `bytecode_for_address` hit => `perform_call`. Remaining
@@ -10169,6 +10581,9 @@ fn try_do_residual_or_indirect_call<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || !funcptr.is_constant() {
         // Tracing only: this method lives on `MIFrame`. The blackhole
         // interpreter (`BlackholeInterpreter`) residualizes.
+        return Ok(None);
+    }
+    if ei.check_is_elidable() {
         return Ok(None);
     }
     let Some(majit_ir::Value::Int(addr)) = ctx.trace_ctx.box_value(funcptr) else {
@@ -10342,6 +10757,16 @@ fn try_perform_call<Sym: WalkSym>(
     if ctx.fbw_mode.transparent_helper_jitcode_index == Some(jitcode.index()) {
         // Already walking this jitcode. `perform_call` would push
         // another `MIFrame`; the walker is one walk with a reentry flag.
+        return Ok(None);
+    }
+    // Identical-code folding can map two graphs onto one runtime address
+    // (`jitcode_runtime` ICT insert). The colliding jitcode may be a
+    // different index with the same leaf name; walking it re-enters the
+    // helper already on the framestack.
+    if let Some(cur) = ctx.fbw_mode.transparent_helper_jitcode_index
+        && let Some(cur_jc) = crate::jitcode_runtime::get_jitcode_by_index(cur)
+        && cur_jc.name == jitcode.name
+    {
         return Ok(None);
     }
     if jitcode.jitdriver_sd().is_some() {
@@ -10665,6 +11090,10 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
     r_args: &[OpRef],
     list_write_barrier: bool,
 ) -> Result<RecordedResidual, DispatchError> {
+    // After-pop extra and remaining CALL slots must sit on the
+    // virtualizable before flush/capture. Header extra in the vsd box
+    // would overwrite the live after-pop depth.
+    restore_call_stack_before_residual(ctx, r_args, op_pc);
     // Step 1. Token stores and the proxy write-back the callee must see.
     if emit_guard_not_forced {
         maybe_walker_vable_and_vrefs_before_residual_call(ctx, op_pc);
@@ -10881,6 +11310,17 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
             recorded,
             is_list_wb,
         )?;
+    }
+
+    // After dest write and `invalidate_caches_varargs`: residual
+    // `malloc_fixedsize` is this walk's allocation (`heapcache.py new`).
+    // Stamp past the invalidate so `HF_SEEN_ALLOCATION` is what
+    // `setfield_gc_via_heapcache` `local_allocation` reads.
+    if !raised
+        && dst_bank == 'r'
+        && residual_result_is_gc_malloc(ctx, call_descr, allboxes, recorded)
+    {
+        ctx.trace_ctx.heap_cache_mut().new_object(recorded);
     }
 
     // Trailing `-live-` after this residual (`pyjitpl.py` residual-call
@@ -11183,6 +11623,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
             dst,
         )?
     {
+        apply_inlined_call_stack_effect_after_success(
+            ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+        );
         return Ok(inlined);
     }
 
@@ -11191,9 +11634,15 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     // walk.
     if foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn {
         if let Some(inlined) = try_walker_inline_float_slot(ctx, op, &r_args, dst_bank, dst)? {
+            apply_inlined_call_stack_effect_after_success(
+                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+            );
             return Ok(inlined);
         }
         if let Some(inlined) = try_walker_inline_int_slot(ctx, op, &r_args, dst_bank, dst)? {
+            apply_inlined_call_stack_effect_after_success(
+                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+            );
             return Ok(inlined);
         }
     }
@@ -11226,6 +11675,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
             dst_bank,
             dst,
         )? {
+            apply_inlined_call_stack_effect_after_success(
+                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+            );
             return Ok(inlined);
         }
     }
@@ -11245,6 +11697,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
         // A class is not a `Function`, so the user-call route above declined it.
         if let Some(inlined) = try_walker_inline_type_call(ctx, op, code, &r_args, dst_bank, dst)? {
+            apply_inlined_call_stack_effect_after_success(
+                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+            );
             return Ok(inlined);
         }
         // `float` subclass construction: `w_float_subclass_new` +
@@ -11768,6 +12223,14 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
         && try_walker_orthodox_list_append(ctx, code, op, &r_args, dst)?.is_some()
     {
+        apply_inlined_call_stack_effect_after_success(
+            ctx,
+            &r_args,
+            dst_bank,
+            dst,
+            &DispatchOutcome::Continue,
+            op.pc,
+        );
         return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
     }
 
@@ -12090,6 +12553,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
             &[],
             dst,
             dst_bank,
+            ei,
         )?
     {
         return Ok(outcome);
@@ -12263,6 +12727,14 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
+    apply_inlined_call_stack_effect_after_success(
+        ctx,
+        &r_args,
+        dst_bank,
+        dst,
+        &DispatchOutcome::Continue,
+        op.pc,
+    );
     Ok((DispatchOutcome::Continue, op.next_pc))
 }
 
@@ -12582,6 +13054,9 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         dst_bank,
         dst,
     )? {
+        apply_inlined_call_stack_effect_after_success(
+            ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+        );
         return Ok(inlined);
     }
 
@@ -12590,9 +13065,15 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     // walk.
     if foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn {
         if let Some(inlined) = try_walker_inline_float_slot(ctx, op, &r_args, dst_bank, dst)? {
+            apply_inlined_call_stack_effect_after_success(
+                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+            );
             return Ok(inlined);
         }
         if let Some(inlined) = try_walker_inline_int_slot(ctx, op, &r_args, dst_bank, dst)? {
+            apply_inlined_call_stack_effect_after_success(
+                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+            );
             return Ok(inlined);
         }
     }
@@ -12607,12 +13088,18 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         dst_bank,
         dst,
     )? {
+        apply_inlined_call_stack_effect_after_success(
+            ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+        );
         return Ok(inlined);
     }
 
     // A class is not a `Function`, so the user-call route above declined it.
     if foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn {
         if let Some(inlined) = try_walker_inline_type_call(ctx, op, code, &r_args, dst_bank, dst)? {
+            apply_inlined_call_stack_effect_after_success(
+                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+            );
             return Ok(inlined);
         }
         // `float` subclass construction: `w_float_subclass_new` +
@@ -12751,9 +13238,10 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 ctx.trace_ctx.box_value(ns_opref),
                 ctx.trace_ctx.box_value(code_opref),
             ) {
-                if try_walker_load_global_cell_fold(
+                let folded = try_walker_load_global_cell_fold(
                     ctx, op.pc, dst, dst_bank, ns_ptr, w_code_ptr, frame_ptr, namei,
-                )? {
+                )?;
+                if folded {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
                 }
             }
@@ -13384,6 +13872,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                                 &[],
                                 dst,
                                 dst_bank,
+                                ei,
                             )?
                         {
                             return Ok(outcome);
@@ -13549,6 +14038,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         &[],
         dst,
         dst_bank,
+        ei,
     )? {
         return Ok(outcome);
     }
@@ -13670,6 +14160,14 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         }
     }
 
+    apply_inlined_call_stack_effect_after_success(
+        ctx,
+        &r_args,
+        dst_bank,
+        dst,
+        &DispatchOutcome::Continue,
+        op.pc,
+    );
     Ok((DispatchOutcome::Continue, op.next_pc))
 }
 
@@ -13764,7 +14262,7 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     }
     // `do_residual_or_indirect_call` (`pyjitpl.py`) before `do_residual_call`.
     if let Some(outcome) = try_do_residual_or_indirect_call(
-        ctx, op.pc, op.next_pc, funcptr, &i_args, &r_args, &f_args, dst, dst_bank,
+        ctx, op.pc, op.next_pc, funcptr, &i_args, &r_args, &f_args, dst, dst_bank, ei,
     )? {
         return Ok(outcome);
     }
@@ -13867,6 +14365,14 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
         }
     }
 
+    apply_inlined_call_stack_effect_after_success(
+        ctx,
+        &r_args,
+        dst_bank,
+        dst,
+        &DispatchOutcome::Continue,
+        op.pc,
+    );
     Ok((DispatchOutcome::Continue, op.next_pc))
 }
 

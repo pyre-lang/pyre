@@ -6370,6 +6370,75 @@ mod tests {
         );
     }
 
+    /// heap.py `OptHeap.emit()` runs `emitting_operation` (which calls
+    /// `force_all_lazy_sets` for random-effects calls) BEFORE `self.postponed_op = op`.
+    /// When a pending lazy store holds a still-virtual value, forcing that lazy store
+    /// materializes the virtual and sends its `New` / `SetfieldGc` ops back through
+    /// `OptHeap::propagate_forward`. If `CallMayForce` were placed in `postponed_op`
+    /// before `force_all_lazy_sets`, those re-entering ops would flush `CallMayForce`
+    /// ahead of the forced stores, splitting `CallMayForce` from `GuardNotForced`.
+    #[test]
+    fn test_call_may_force_stays_adjacent_to_guard_not_forced_when_lazy_set_forces_virtual() {
+        let sd = virtual_size_descr(1, 4);
+        let d_value = descr(0);
+        let d_head = descr(11);
+        let call_d = call_descr(92, crate::call_descr::default_effect_info());
+        let mut ops = vec![
+            Op::with_descr(OpCode::New, &[], sd.clone()),
+            Op::with_descr(
+                OpCode::SetfieldGc,
+                &[
+                    rooted_resop_operand(Type::Ref, 0),
+                    rooted_inputarg_operand(Type::Int, 101),
+                ],
+                d_value.clone(),
+            ),
+            Op::with_descr(
+                OpCode::SetfieldGc,
+                &[
+                    rooted_inputarg_operand(Type::Ref, 100),
+                    rooted_resop_operand(Type::Ref, 0),
+                ],
+                d_head.clone(),
+            ),
+            Op::with_descr(
+                OpCode::CallMayForceR,
+                &[
+                    rooted_inputarg_operand(Type::Int, 1),
+                    rooted_inputarg_operand(Type::Ref, 102),
+                ],
+                call_d,
+            ),
+            Op::new(OpCode::GuardNotForced, &[]),
+            Op::new(OpCode::Jump, &[]),
+        ];
+        let result = run_default_pipeline_typed(&mut ops, &[1, 101]);
+        let emitted: Vec<OpCode> = result.iter().map(|o| o.opcode).collect();
+
+        let call_at = emitted
+            .iter()
+            .position(|&op| op == OpCode::CallMayForceR)
+            .expect("CallMayForceR must be emitted");
+        let guard_at = emitted
+            .iter()
+            .position(|&op| op == OpCode::GuardNotForced)
+            .expect("GuardNotForced must be emitted");
+        assert_eq!(
+            guard_at,
+            call_at + 1,
+            "CallMayForceR must stay immediately adjacent to GuardNotForced \
+             even when force_all_lazy_sets materializes a virtual; emitted = {emitted:?}",
+        );
+        let new_at = emitted
+            .iter()
+            .position(|&op| op == OpCode::New)
+            .expect("virtual must be materialized before CallMayForceR");
+        assert!(
+            new_at < call_at,
+            "materialized virtual allocation must precede CallMayForceR; emitted = {emitted:?}",
+        );
+    }
+
     // ── Test 6: Array items: SETARRAYITEM then GETARRAYITEM → cached ──
 
     #[test]

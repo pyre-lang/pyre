@@ -417,27 +417,58 @@ pub unsafe fn walk_walk_end_roots_area(
 
 #[derive(Clone, Copy)]
 struct ActiveTrace {
-    armed: bool,
-    owner: majit_metainterp::FrontendResrefOwner,
+    bundle: *const TraceRootBundle,
 }
 
 thread_local! {
-    // Current execution-context state only, not a root owner. `owner` is
-    // copied into each extra area at publication; walkers never read this cell.
+    // Current execution-context state only, not a root owner. `bundle` is
+    // registered on the owning `TraceRoots` extra area; STW walkers receive
+    // the stable `Box<TraceRootBundle>` pointer directly and never read TLS.
     static ACTIVE_TRACE: std::cell::Cell<ActiveTrace> = const {
         std::cell::Cell::new(ActiveTrace {
-            armed: false,
-            owner: majit_metainterp::FrontendResrefOwner::NONE,
+            bundle: std::ptr::null(),
         })
     };
+}
+
+/// Consolidated root bundle for one tracing attempt: the four PyreSym
+/// register lists, the two exception cells, and the dynamic stacks of
+/// inline-subwalk register banks and frame states.
+///
+/// Registering ONE `MutatorExtraAreaGuard` per tracing attempt avoids 6
+/// mutator-registry locks on every trace entry and 4 locks + 2 Box allocs
+/// on every inline helper call (`InlineRegisterBankGuard` / `InlineFrameStateGuard`).
+struct TraceRootBundle {
+    owner: majit_metainterp::FrontendResrefOwner,
+    register_lists: [crate::jitcode_dispatch::RegisterList; 4],
+    exception_slots: [std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>; 2],
+    inline_banks: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::RegisterBank>>>,
+    inline_states: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::WalkFrameState>>>,
+}
+
+unsafe fn walk_trace_root_bundle(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    let bundle = unsafe { &*(data as *const TraceRootBundle) };
+    for list in &bundle.register_lists {
+        list.walk_gc_roots(bundle.owner, visitor);
+    }
+    for slot in &bundle.exception_slots {
+        walk_exception_cell(slot, visitor);
+    }
+    for bank in bundle.inline_banks.borrow().iter().flatten() {
+        bank.walk_gc_roots(bundle.owner, visitor);
+    }
+    for state in bundle.inline_states.borrow().iter().flatten() {
+        state.walk_gc_roots(bundle.owner, visitor);
+    }
 }
 
 /// Translated stack roots for a tracing attempt. Nested attempts retain their
 /// outer roots without reaching back through a borrowed PyreSym.
 pub struct TraceRoots {
     prev: ActiveTrace,
-    _register_roots: [crate::jitcode_dispatch::RegisterListRoot; 4],
-    _exception_roots: [ExceptionRoot; 2],
+    // Retire the extra area before releasing the bundle (field drop order).
+    _area: majit_gc::shadow_stack::MutatorExtraAreaGuard,
+    _bundle: std::rc::Rc<TraceRootBundle>,
 }
 
 impl TraceRoots {
@@ -450,26 +481,34 @@ impl TraceRoots {
         owner: &PyreSym,
         resref: majit_metainterp::FrontendResrefOwner,
     ) -> Self {
-        let register_roots = [
-            owner.registers_r.root_with(resref),
-            owner.bridge_registers_r.root_with(resref),
-            owner.bridge_local_oprefs.root_with(resref),
-            owner.bridge_stack_oprefs.root_with(resref),
-        ];
-        let exception_roots = [
-            ExceptionRoot::new(&owner.last_exc_value),
-            ExceptionRoot::new(&owner.current_exc_value),
-        ];
-        let prev = ACTIVE_TRACE.with(|c| {
-            c.replace(ActiveTrace {
-                armed: true,
-                owner: resref,
-            })
+        let bundle = std::rc::Rc::new(TraceRootBundle {
+            owner: resref,
+            register_lists: [
+                owner.registers_r.clone(),
+                owner.bridge_registers_r.clone(),
+                owner.bridge_local_oprefs.clone(),
+                owner.bridge_stack_oprefs.clone(),
+            ],
+            exception_slots: [
+                owner.last_exc_value.clone(),
+                owner.current_exc_value.clone(),
+            ],
+            inline_banks: std::cell::RefCell::new(Vec::with_capacity(4)),
+            inline_states: std::cell::RefCell::new(Vec::with_capacity(4)),
         });
+        let bundle_ptr: *const TraceRootBundle = std::rc::Rc::as_ptr(&bundle);
+        let area = unsafe {
+            majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
+                walk_trace_root_bundle,
+                bundle_ptr.cast(),
+                "trace_roots",
+            )
+        };
+        let prev = ACTIVE_TRACE.with(|c| c.replace(ActiveTrace { bundle: bundle_ptr }));
         Self {
             prev,
-            _register_roots: register_roots,
-            _exception_roots: exception_roots,
+            _area: area,
+            _bundle: bundle,
         }
     }
 }
@@ -480,33 +519,10 @@ impl Drop for TraceRoots {
     }
 }
 
-/// pyjitpl.py MetaInterp.execute_ll_raised/clear_exception stores the carrier
-/// on its owner, where the translated GC reaches it. The native cell keeps
-/// that ownership independent of the tracer's exclusive PyreSym borrow.
-struct ExceptionRoot {
-    _area: majit_gc::shadow_stack::MutatorExtraAreaGuard,
-    _owner: std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>,
-}
-
-impl ExceptionRoot {
-    fn new(owner: &std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>) -> Self {
-        let area = unsafe {
-            // Stable Rc allocation retained until after area retirement.
-            majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
-                walk_exception_slot,
-                std::rc::Rc::as_ptr(owner).cast(),
-                "trace_exception",
-            )
-        };
-        Self {
-            _area: area,
-            _owner: owner.clone(),
-        }
-    }
-}
-
-unsafe fn walk_exception_slot(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    let slot = unsafe { &*(data as *const std::cell::Cell<pyre_object::PyObjectRef>) };
+fn walk_exception_cell(
+    slot: &std::cell::Cell<pyre_object::PyObjectRef>,
+    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
+) {
     let p = slot.get();
     if p.is_null() {
         return;
@@ -528,33 +544,99 @@ unsafe fn walk_exception_slot(data: *const (), visitor: &mut dyn FnMut(&mut maji
 /// Without a trace in flight this is inert; there are no traced bank roots
 /// to publish.
 pub(crate) struct InlineRegisterBankGuard {
-    _root: Option<crate::jitcode_dispatch::RegisterBankRoot>,
+    bundle: Option<std::rc::Rc<TraceRootBundle>>,
+    slot: usize,
 }
 
 /// Keep the frame's semantic mirrors rooted through both execution and
 /// suspension, just like the register bank owned by the same MIFrame.
 pub(crate) struct InlineFrameStateGuard {
-    _root: Option<crate::jitcode_dispatch::WalkFrameStateRoot>,
+    bundle: Option<std::rc::Rc<TraceRootBundle>>,
+    slot: usize,
 }
 
 impl InlineFrameStateGuard {
     pub(crate) fn enter(state: &crate::jitcode_dispatch::WalkFrameState) -> Self {
+        let bundle_ptr = ACTIVE_TRACE.with(|c| c.get().bundle);
+        if bundle_ptr.is_null() {
+            return Self {
+                bundle: None,
+                slot: 0,
+            };
+        }
+        // SAFETY: `bundle_ptr` came from `Rc::as_ptr` of the enclosing
+        // `TraceRoots._bundle`, which is live while `ACTIVE_TRACE` names it.
+        let bundle = unsafe {
+            std::rc::Rc::increment_strong_count(bundle_ptr);
+            std::rc::Rc::from_raw(bundle_ptr)
+        };
+        let slot = {
+            let mut states = bundle.inline_states.borrow_mut();
+            let slot = states.len();
+            states.push(Some(state.clone()));
+            slot
+        };
         Self {
-            _root: ACTIVE_TRACE.with(|c| {
-                let active = c.get();
-                active.armed.then(|| state.root_with(active.owner))
-            }),
+            bundle: Some(bundle),
+            slot,
+        }
+    }
+}
+
+impl Drop for InlineFrameStateGuard {
+    fn drop(&mut self) {
+        let Some(bundle) = self.bundle.as_ref() else {
+            return;
+        };
+        let mut states = bundle.inline_states.borrow_mut();
+        if let Some(entry) = states.get_mut(self.slot) {
+            *entry = None;
+        }
+        while states.last().is_some_and(Option::is_none) {
+            states.pop();
         }
     }
 }
 
 impl InlineRegisterBankGuard {
     pub(crate) fn enter(bank: &crate::jitcode_dispatch::RegisterBank) -> Self {
+        let bundle_ptr = ACTIVE_TRACE.with(|c| c.get().bundle);
+        if bundle_ptr.is_null() || bank.is_empty() {
+            return Self {
+                bundle: None,
+                slot: 0,
+            };
+        }
+        // SAFETY: `bundle_ptr` came from `Rc::as_ptr` of the enclosing
+        // `TraceRoots._bundle`, which is live while `ACTIVE_TRACE` names it.
+        let bundle = unsafe {
+            std::rc::Rc::increment_strong_count(bundle_ptr);
+            std::rc::Rc::from_raw(bundle_ptr)
+        };
+        let slot = {
+            let mut banks = bundle.inline_banks.borrow_mut();
+            let slot = banks.len();
+            banks.push(Some(bank.clone()));
+            slot
+        };
         Self {
-            _root: ACTIVE_TRACE.with(|c| {
-                let active = c.get();
-                active.armed.then(|| bank.root_with(active.owner))
-            }),
+            bundle: Some(bundle),
+            slot,
+        }
+    }
+}
+
+impl Drop for InlineRegisterBankGuard {
+    fn drop(&mut self) {
+        let Some(bundle) = self.bundle.as_ref() else {
+            return;
+        };
+        let mut banks = bundle.inline_banks.borrow_mut();
+        if let Some(entry) = banks.get_mut(self.slot) {
+            *entry = None;
+        }
+        while banks.last().is_some_and(Option::is_none) {
+            banks.pop();
         }
     }
 }
@@ -1032,8 +1114,8 @@ fn try_commit_midbody_abort_inner(
             crate::state::frame_array_write_barrier(cf_addr as *mut u8, arr_ptr);
             outer.last_instr = words.call_py_pc as isize;
             outer.valuestackdepth = outer_stack_base + below_now.len();
-            let mut next_instr = words.call_py_pc;
-            if pyre_interpreter::eval::handle_exception(outer, &mut operr, &mut next_instr) {
+            let next_instr = pyre_interpreter::eval::handle_exception(outer, &mut operr);
+            if next_instr >= 0 {
                 outer.last_instr = next_instr as isize - 1;
             } else {
                 WALK_END_PROPAGATED_EXCEPTION.with(|c| *c.borrow_mut() = Some(operr));
@@ -1240,11 +1322,18 @@ pub fn trace_bytecode<Sym: WalkSym>(
         ctx.set_virtualizable_heap_ptr(cf_addr as *const u8);
         ctx.synchronize_virtualizable();
     }
+    // Portal traces record `eval_loop_jit_portal` on every resume section.
+    // FBW `init_symbolic` then attaches the runtime per-CodeObject jitcode.
+    // Those are different numbering spaces; walking one body's pc against
+    // the other is how `select_recipe_entry` later yields NoCalleeEntry.
+    // Decline to the blackhole instead of panicking — the orthodox resume
+    // is `rebuild_from_resumedata` + `MetaInterp::interpret`, not FBW.
     if let Some(ref carrier) = carrier {
-        debug_assert_eq!(
-            unsafe { (*sym.jitcode()).index as i32 },
-            carrier.root_jitcode_index
-        );
+        let attached = unsafe { (*sym.jitcode()).index as i32 };
+        if attached != carrier.root_jitcode_index {
+            crate::jitcode_dispatch::census_record("P2Drain::PortalVsPerfnJitcode");
+            return (majit_metainterp::TraceAction::Abort, false);
+        }
     }
     // Issue #215 item 2: drive the multiframe bridge-carrier resume via the
     // full-body walker (reconstruct the in-flight callee framestack + walk
@@ -6186,7 +6275,7 @@ fn run_perfn_walk<Sym: WalkSym>(
     // the resume-marker discriminator: setup_bridge_sym sets it only when the
     // carried frame pc is a decodable `live/` offset.
     if is_bridge_trace && sym.bridge_walk_entry_pc().is_some() {
-        let live = crate::state::frame_liveness_reg_indices_by_bank_from_pc(
+        let live = crate::state::frame_liveness_reg_indices_cached(
             pjc.jitcode.index() as i32,
             entry as i32,
         );
@@ -7482,11 +7571,15 @@ fn collect_loop_body_referenced_roots(
 
     let mut global_names = Vec::new();
     let mut local_slots = std::collections::HashSet::new();
+    let mut has_call = false;
     let mut scan_pc = |pc: usize| {
         let Some((instr, op_arg)) = pyre_interpreter::decode_instruction_at(code, pc) else {
             return;
         };
         match instr {
+            I::Call { .. } | I::CallKw { .. } | I::CallFunctionEx { .. } => {
+                has_call = true;
+            }
             I::LoadName { namei } => {
                 let name_idx = namei.get(op_arg).as_u32() as usize;
                 if code.names.as_slice().get(name_idx).is_some()
@@ -7554,6 +7647,9 @@ fn collect_loop_body_referenced_roots(
         }
     }
 
+    if !has_call {
+        return None;
+    }
     Some((global_names, local_slots))
 }
 

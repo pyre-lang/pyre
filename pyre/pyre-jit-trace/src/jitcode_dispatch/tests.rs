@@ -29,12 +29,12 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
         call_jitcode_pc: None,
         resume_pc: None,
         call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
-        blackhole: Some(InlineParentBlackhole {
+        blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
             resume_pc: 0,
             int_values: Vec::new(),
             ref_values: vec![(0, (word + 0x10) as pyre_object::PyObjectRef)],
             float_values: Vec::new(),
-        }),
+        })),
         resume_coord: ParentResumeCoord::Backxlat(0),
         resume_marker_jit_pc: None,
         boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],
@@ -134,12 +134,12 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
         call_jitcode_pc: None,
         resume_pc: None,
         call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
-        blackhole: Some(InlineParentBlackhole {
+        blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
             resume_pc: 0,
             int_values: Vec::new(),
             ref_values: vec![(0, (word + 0x10) as pyre_object::PyObjectRef)],
             float_values: Vec::new(),
-        }),
+        })),
         resume_coord: ParentResumeCoord::Backxlat(0),
         resume_marker_jit_pc: None,
         boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],
@@ -6139,7 +6139,11 @@ impl majit_backend::Backend for CallTraceFieldLoadCpu {
     }
 }
 
-fn call_trace_generated_layout() -> (usize, String, char, Vec<String>) {
+// Loading a JitCode can materialize prebuilt constants and enter the runtime.
+// Hold the hook guard first so GIL -> hook-lock cannot invert install's order.
+fn call_trace_generated_layout(
+    _hook_guard: &WalkerQmutHookGuard,
+) -> (usize, String, char, Vec<String>) {
     let jitcode_index = crate::jitcode_runtime::call_trace_jitcode_index()
         .expect("generated `call_trace` jitcode must be in the build-time table");
     assert!(
@@ -6444,7 +6448,8 @@ fn assert_unarmed_call_trace_recorded(
 /// this walk, with no residual call.
 #[test]
 fn unarmed_inlined_callee_entry_walks_call_trace() {
-    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout(&hook_guard);
     assert_eq!(
         arg_classes, "rr",
         "call_trace ABI is (ec, frame); generated={generated:?}"
@@ -6568,7 +6573,9 @@ fn enter_inline_converted_call_trace_caller<'a>(
 /// is popped and `finish_inline_callee_return` writes no dest.
 #[test]
 fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
-    let (call_trace_idx, _arg_classes, _result_type, generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (call_trace_idx, _arg_classes, _result_type, generated) =
+        call_trace_generated_layout(&hook_guard);
     with_unarmed_call_trace_walk(|wc, callee_ec, callee_frame, ec, frame_ptr, session| {
         let (_caller_index, _inline) = enter_inline_converted_call_trace_caller(session, frame_ptr);
         wc.fbw_mode.inline_subwalk = true;
@@ -6906,7 +6913,9 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
 /// image (`blackhole.py convert_and_run_from_pyjitpl`) with no helper frame.
 #[test]
 fn callee_prologue_trace_too_long_aborts_at_call_entry() {
-    let (call_trace_idx, _arg_classes, _result_type, _generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (call_trace_idx, _arg_classes, _result_type, _generated) =
+        call_trace_generated_layout(&hook_guard);
     let call_trace_name = crate::jitcode_runtime::get_jitcode_by_index(call_trace_idx)
         .expect("call_trace jitcode must load")
         .name
@@ -10332,8 +10341,7 @@ fn alloc_records_the_alloc_and_writes_the_ref_dst() {
 }
 
 /// Backend stub for the allocation-rooting tests: `bh_new*` hands back one
-/// caller-owned block so the handler observes a real, dereferenceable
-/// pointer (`new_with_vtable` writes `w_class` into it).
+/// caller-owned block so the recorded ref names real storage.
 struct AllocTestCpu {
     block: i64,
 }
@@ -10409,8 +10417,7 @@ impl majit_backend::Backend for AllocTestCpu {
 /// shadow, so pin it here rather than relying on a side list of executed
 /// allocations, which would duplicate a root the op graph already owns.
 fn alloc_result_is_stamped_onto_its_recorded_op(opname: &str, expected_opcode: OpCode) {
-    // Real backing storage: `new_with_vtable` writes `w_class` into the
-    // returned block, so a synthetic address would be a wild store.
+    // Real backing storage: the recorded ref names this allocation.
     let block: Box<[usize; 32]> = Box::new([0; 32]);
     let cpu = AllocTestCpu {
         block: block.as_ref().as_ptr() as i64,
@@ -14632,10 +14639,11 @@ fn walker_pin_ec_w_tracefunc_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_call_trace_hook_reads_guards_null_hooks() {
+    let hook_guard = WalkerQmutHookGuard::install();
     // `executioncontext.py ExecutionContext.call_trace`:
     // `self.gettrace() is not None or self.profilefunc is not None`,
     // with `gettrace = jit.promote(self.w_tracefunc)`.
-    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout();
+    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout(&hook_guard);
     assert_eq!(
         arg_classes, "rr",
         "call_trace ABI is (ec, frame); generated={generated:?}"
@@ -16686,7 +16694,6 @@ fn float_binop_leaves_are_the_pypy_leaf() {
             !ops.iter().any(|op| op.starts_with("residual_call_irf")),
             "{path} must not residualize the payload; ops={ops:?}"
         );
-        eprintln!("{path} {} ops: {ops:?}", ops.len());
     }
 }
 
@@ -16912,7 +16919,10 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
         );
         eprintln!("{path} {} ops: {ops:?}", ops.len());
     }
-    // `space.newbool` is a singleton, not a boxed alloc.
+    // `space.newbool` is a singleton, not a boxed alloc: the result goes
+    // through the generated `w_bool_from` helper jitcode (one
+    // `inline_call_ir_r`, as in `float_cmp_leaves_are_the_pypy_leaf`), never
+    // `new_with_vtable`.
     let isclose = "pyre_interpreter::objspace::descroperation::_float_isclose";
     let jc = crate::jitcode_runtime::pathed_jitcode(isclose)
         .unwrap_or_else(|| panic!("{isclose} must be a discovered jitcode"));
@@ -16924,9 +16934,18 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
         "{isclose} must record the comparison; ops={ops:?}"
     );
     assert!(
-        !ops.iter()
-            .any(|op| *op == "new_with_vtable" || op.starts_with("residual_call")),
-        "{isclose} must neither box nor call out for its bool; ops={ops:?}"
+        !ops.iter().any(|op| *op == "new_with_vtable"),
+        "{isclose} must not box its bool; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .filter(|op| op.starts_with("inline_call"))
+            .all(|op| *op == "inline_call_ir_r"),
+        "{isclose} may inline_call only the newbool helper; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| op.starts_with("residual_call")),
+        "{isclose} must not residualize the comparison; ops={ops:?}"
     );
     eprintln!("{isclose} {} ops: {ops:?}", ops.len());
     // baseobjspace.py `newbool`: a branch on the value and one prebuilt
@@ -28354,6 +28373,17 @@ fn inline_call_nested_abort_residualizes_without_replay() {
     let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
     descr_pool[7] = make_jitcode_descr(7);
     descr_pool[8] = make_jitcode_descr(8);
+    // The `j` operands name this test's own helpers. The global pool's
+    // entry 7 is whichever build-time jitcode the translator numbered
+    // there, and the residual call would run its function on dummy boxes.
+    let helper_descr = |index: usize| {
+        majit_metainterp::jitcode::RuntimeBhDescr::JitCode(
+            super::residual_call::helper_jitcode_arc(index)
+                .expect("installed helper jitcode must resolve"),
+        )
+    };
+    let mut raw_pool: Vec<_> = (0..8).map(|_| helper_descr(parent_index)).collect();
+    raw_pool.push(helper_descr(child_index));
     let session = std::cell::RefCell::new(WalkSession::default());
     let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
@@ -28371,7 +28401,7 @@ fn inline_call_nested_abort_residualizes_without_replay() {
         registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
+        raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
         is_top_level: true,

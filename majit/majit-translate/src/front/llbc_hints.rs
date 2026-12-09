@@ -442,7 +442,7 @@ pub fn harvest_alloc_flavor_raw_from_llbcs(llbcs: &[Llbc]) -> HashSet<String> {
 /// Intern key for a TypeDecl path: `canonical_struct_name` of the
 /// crate-stripped name, matching `Bookkeeper::intern_class_by_qualname`
 /// / `intern_class_by_qualname_with_bases`.
-fn alloc_flavor_class_intern_key(type_name_path: &str) -> String {
+pub(crate) fn alloc_flavor_class_intern_key(type_name_path: &str) -> String {
     majit_ir::descr::canonical_struct_name(&strip_crate_prefix(type_name_path))
 }
 
@@ -1376,7 +1376,10 @@ pub(crate) fn alloc_flavor_raw_contains(raw: &HashSet<String>, path: &str) -> bo
     let path = peel_pointer_spelling(path);
     // `_alloc_flavor_` is a class attribute: every instantiation of the
     // ADT (`CodeObject<ConstantData>`) shares its flavor.
-    let path = path.split('<').next().unwrap_or(path);
+    // Instantiation suffix is a class-root paint, not a TypeDecl
+    // (`type_decl_from_owner_index` / `strip_generic_args`).
+    let stripped = majit_ir::descr::strip_generic_args(path);
+    let path = stripped.as_ref();
     if alloc_flavor_raw_identity_matches(raw, path) {
         return true;
     }
@@ -2421,6 +2424,10 @@ mod tests {
         assert!(super::alloc_flavor_raw_contains(
             &raw,
             "bytecode::CodeObject"
+        ));
+        assert!(super::alloc_flavor_raw_contains(
+            &raw,
+            "bytecode::CodeObject<ConstantData>"
         ));
         assert!(super::alloc_flavor_raw_contains(
             &raw,

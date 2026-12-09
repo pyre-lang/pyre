@@ -1823,7 +1823,7 @@ fn fn_ptr_result(
     output: Value,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
     let ty = TyRef::Other(
-        json!({
+        (json!({
             "FnPtr": {
                 "skip_binder": {
                     "inputs": [],
@@ -1832,7 +1832,7 @@ fn fn_ptr_result(
                 }
             }
         })
-        .into(),
+        .into()),
     );
     super::lltype::func_type_from_fn_ptr_ty(&ty, llbc, carrier_spec(), None)
         .expect("fn pointer")

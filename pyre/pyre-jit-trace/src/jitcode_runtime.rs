@@ -683,18 +683,26 @@ pub fn portal_jitcode() -> Option<Arc<JitCode>> {
 }
 
 /// `newframe` takes the metainterp wrapper around the same portal body.
+///
+/// `warmspot.py` / `call.py` `jd.mainjitcode` — the portal JitCode
+/// lives on `JitDriverStaticData`, not a process-global cache.
 pub fn portal_metainterp_jitcode() -> Option<Arc<majit_metainterp::jitcode::JitCode>> {
-    static PORTAL_META: OnceLock<Option<Arc<majit_metainterp::jitcode::JitCode>>> = OnceLock::new();
-    PORTAL_META
-        .get_or_init(|| {
-            let canonical = portal_jitcode()?;
-            let index = canonical.index();
-            Some(Arc::new(
-                majit_metainterp::jitcode::JitCode::from_canonical((*canonical).clone())
-                    .with_reachable_symbolic_residuals(seeded_reachable_symbolic_residuals(index)),
-            ))
-        })
-        .clone()
+    crate::driver::try_driver_pair()?
+        .0
+        .dispatch_jitcode()
+        .cloned()
+}
+
+/// `call.py grab_initial_jitcodes` `jd.mainjitcode = self.get_jitcode(jd.portal_graph)`:
+/// the metainterp wrapper around the portal body, with the reachable symbolic
+/// residual rows every runtime jitcode carries. Installed once on the driver.
+pub fn new_portal_metainterp_jitcode() -> Option<Arc<majit_metainterp::jitcode::JitCode>> {
+    let canonical = portal_jitcode()?;
+    let index = canonical.index();
+    Some(Arc::new(
+        majit_metainterp::jitcode::JitCode::from_canonical((*canonical).clone())
+            .with_reachable_symbolic_residuals(seeded_reachable_symbolic_residuals(index)),
+    ))
 }
 
 /// Resolve the portal `JitCode` for the configured driver whose portal
@@ -793,11 +801,17 @@ fn compute_named_jitcode_index(name: &str) -> Option<usize> {
     first
 }
 
-/// Resolve a JitCode by the Regular graph's `CallPath::canonical_key` —
-/// the `::`-joined segments. Production `pathed_*` literals name Regular
-/// graphs; AccessDirect copies of the same segments live in a sibling map,
-/// matching `description.py FunctionDesc.cachedgraph`
+/// Resolve a JitCode by `CallPath::canonical_key` — the `::`-joined
+/// segments. Production `pathed_*` literals name Regular graphs
+/// (`jtransform.py handle_regular_call` / `call.py CallControl.get_jitcode`
+/// keys by graph). AccessDirect copies of the same segments live in a
+/// sibling map, matching `description.py FunctionDesc.cachedgraph`
 /// (`FunctionDesc._cache[key]`).
+///
+/// Portal `hint_access_directly` (`rlib/jit.py hint`) mints only the
+/// `(AccessDirect, None)` copy for some frame methods, so Regular is
+/// absent and this lookup takes that AccessDirect graph. When both exist
+/// (`PyFrame.get_w_globals`), Regular wins.
 ///
 /// `CallControl::get_jitcode` keys `self.jitcodes` by `CallPath`, mirroring
 /// `call.py get_jitcode`'s graph-keyed dict, and takes the JitCode's `name`
@@ -813,7 +827,7 @@ pub(crate) fn compute_pathed_jitcode_index(canonical_path: &str) -> Option<usize
     if canonical_path.is_empty() {
         return None;
     }
-    PATHED_JITCODE_INDEX.regular.get(canonical_path).copied()
+    lookup_pathed_index(&PATHED_JITCODE_INDEX, canonical_path)
 }
 
 /// Reverse map of frozen `JitCodeIndex.paths` plus `alias_groups`, one
@@ -821,11 +835,19 @@ pub(crate) fn compute_pathed_jitcode_index(canonical_path: &str) -> Option<usize
 struct PathedJitcodeIndex {
     regular: indexmap::IndexMap<String, usize>,
     /// Split from `regular` the way `FunctionDesc._cache[key]` splits
-    /// `(AccessDirect, None)` from every other key. Production `pathed_*`
-    /// lookups read `regular`; this map keeps the AccessDirect copy of
-    /// `owner::f` from colliding with a Regular last segment of the same
-    /// spelling.
+    /// `(AccessDirect, None)` from every other key. This map keeps the
+    /// AccessDirect copy of `owner::f` from colliding with a Regular last
+    /// segment of the same spelling. [`lookup_pathed_index`] reads it only
+    /// when Regular is absent.
     access_directly: indexmap::IndexMap<String, usize>,
+}
+
+fn lookup_pathed_index(index: &PathedJitcodeIndex, canonical_path: &str) -> Option<usize> {
+    index
+        .regular
+        .get(canonical_path)
+        .or_else(|| index.access_directly.get(canonical_path))
+        .copied()
 }
 
 fn insert_pathed_path(index: &mut PathedJitcodeIndex, path: &CallPath, jitcode_index: usize) {
@@ -1282,9 +1304,12 @@ struct DecodeInsn {
     key: &'static str,
     opname: &'static str,
     argcodes: &'static str,
+    /// Fixed instruction byte length (including the opcode byte), or `0` when
+    /// `argcodes` contains a variable-length register list (`I`, `R`, `F`).
+    fixed_len: u8,
 }
 
-struct DecodeSnap {
+pub(crate) struct DecodeSnap {
     by_byte: [Option<DecodeInsn>; 256],
 }
 
@@ -1295,10 +1320,46 @@ static DECODE_SNAP: AtomicPtr<DecodeSnap> = AtomicPtr::new(std::ptr::null_mut())
 
 fn decode_insn_from_key(key: &'static str) -> DecodeInsn {
     let (opname, argcodes) = split_key(key);
+    let fixed_len = if opname == "live" {
+        (1 + majit_jitcode::liveness::OFFSET_SIZE) as u8
+    } else {
+        let mut len: usize = 1;
+        let mut bytes = argcodes.as_bytes().iter().copied();
+        let mut variable = false;
+        while let Some(b) = bytes.next() {
+            match b {
+                b'i' | b'c' | b'r' | b'f' => len += 1,
+                b'L' => len += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
+                b'd' | b'j' => len += 2,
+                b'I' | b'R' | b'F' => {
+                    variable = true;
+                    break;
+                }
+                b'>' => {
+                    if matches!(bytes.next(), Some(b'i' | b'r' | b'f')) {
+                        len += 1;
+                    } else {
+                        variable = true;
+                        break;
+                    }
+                }
+                _ => {
+                    variable = true;
+                    break;
+                }
+            }
+        }
+        if variable || len > u8::MAX as usize {
+            0
+        } else {
+            len as u8
+        }
+    };
     DecodeInsn {
         key,
         opname,
         argcodes,
+        fixed_len,
     }
 }
 
@@ -1326,7 +1387,8 @@ fn rebuild_decode_snap() {
     let _old = DECODE_SNAP.swap(Box::into_raw(snap), Ordering::Release);
 }
 
-fn insn_for_opcode_byte(byte: u8) -> Option<DecodeInsn> {
+#[inline]
+pub(crate) fn current_decode_snap() -> Option<&'static DecodeSnap> {
     let mut ptr = DECODE_SNAP.load(Ordering::Acquire);
     if ptr.is_null() {
         rebuild_decode_snap();
@@ -1335,7 +1397,7 @@ fn insn_for_opcode_byte(byte: u8) -> Option<DecodeInsn> {
             return None;
         }
     }
-    unsafe { (*ptr).by_byte[byte as usize] }
+    Some(unsafe { &*ptr })
 }
 
 /// RPython `setup_insns(insns)` — full opname → opcode-byte table.
@@ -1997,6 +2059,13 @@ pub fn add_codewriter_callinfo_rows<M: Clone>(meta: &mut majit_metainterp::MetaI
         let (oopspec, descr, func, name) = rebound_codewriter_callinfo_row(row);
         meta.add_oopspec_callinfo(oopspec, descr, func, &name);
     }
+}
+
+/// Build-process function address → this process, for addresses that are
+/// not symbolic path hashes. Symbolic hashes are rebound by
+/// `EmbeddedJitCodeTable::rebound_symbolic_fnaddr`.
+pub fn rebind_build_fnaddr(func: i64) -> i64 {
+    crate::runtime_fnaddr_patch::runtime_fnaddr(func)
 }
 
 fn call_descr_arg_types(arg_classes: &str) -> Vec<majit_ir::Type> {
@@ -2802,29 +2871,30 @@ fn descr_ref_cells() -> &'static [OnceLock<DescrRef>] {
 /// ids before a CallDescr can ask for one.  Once that ordering has
 /// completed, Size/Field/Array reuse the cached `Arc` and Call/JitCode
 /// mint on this first request (`descr.py get_call_descr`).
-pub fn descr_ref_at(index: usize) -> Option<DescrRef> {
+pub fn descr_ref_borrow(index: usize) -> Option<&'static DescrRef> {
     rehydrate_build_descr_raw_sets();
     let cell = descr_ref_cells().get(index)?;
-    Some(
-        cell.get_or_init(|| {
-            let bh = load_descr_uncached(index);
-            match bh {
-                BhDescr::Call { calldescr } => rehydrated_call_descr_ref(calldescr),
-                // RPython `Transformer.handle_regular_call` uses the
-                // callee's JitCode itself as the inline_call descriptor,
-                // not its residual-call signature. Preserve its body index.
-                other => crate::descr::make_descr_from_bh(&other),
-            }
-        })
-        .clone(),
-    )
+    Some(cell.get_or_init(|| {
+        let bh = load_descr_uncached(index);
+        match bh {
+            BhDescr::Call { calldescr } => rehydrated_call_descr_ref(calldescr),
+            // RPython `Transformer.handle_regular_call` uses the
+            // callee's JitCode itself as the inline_call descriptor,
+            // not its residual-call signature. Preserve its body index.
+            other => crate::descr::make_descr_from_bh(&other),
+        }
+    }))
+}
+
+pub fn descr_ref_at(index: usize) -> Option<DescrRef> {
+    descr_ref_borrow(index).cloned()
 }
 
 struct LazyDescrRefTable;
 
 impl crate::jitcode_dispatch::DescrRefTable for LazyDescrRefTable {
-    fn at(&self, index: usize) -> Option<DescrRef> {
-        descr_ref_at(index)
+    fn get(&self, index: usize) -> Option<&DescrRef> {
+        descr_ref_borrow(index)
     }
 
     fn len(&self) -> usize {
@@ -3037,6 +3107,7 @@ fn descr_demand_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("PYRE_DESCR_DEMAND").is_some())
 }
 
+#[inline]
 pub fn record_descr_demand(index: usize) {
     if descr_demand_enabled() {
         DESCR_DEMAND.lock().insert(index);
@@ -3234,9 +3305,8 @@ pub fn build_default_bh_builder_with_unwired_report() -> (
 /// This builder therefore registers only shapes with an explicit handler
 /// contract.  Any emitted byte outside that setup surface now reaches
 /// `dispatch_step`'s unwired-opcode panic; there is no legacy fallback.
-/// Leftover `cond_call_*_ext` / `record_known_result_*_ext` bytes stay
-/// unwired; canonical `conditional_call_*` / `record_known_result_*`
-/// keys are registered by `build_inline_call_only_bh_builder`.
+/// Canonical `conditional_call_*` / `record_known_result_*` keys are
+/// registered by `build_inline_call_only_bh_builder`.
 pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::BlackholeInterpBuilder {
     install_py_container_ctors();
     // Same `JitCode::descr_at` pool helper jitcodes index through
@@ -3251,10 +3321,10 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
     // `getfield_raw_r/id>r` has no `BC_*` (`assembler.py setdefault`);
     // `wire_bhimpl_handlers` binds `handler_getfield_raw_r`
     // (`blackhole.py bhimpl_getfield_raw_r`).
-    // `record_quasiimmut_field/idd` is the headerless twin of `/rdd`
-    // (int-bank base, same no-op skip).
+    // `record_quasiimmut_field/idd` is pinned as
+    // `BC_RECORD_QUASIIMMUT_FIELD_I`.
     // `_get_adapted_tick_counter` (`interp_jit.py`) emits
-    // `current_trace_length/>i`; no BC_* pin, assembler get_opnum.
+    // `current_trace_length/>i`; pinned as `BC_CURRENT_TRACE_LENGTH`.
     const DYNAMIC_INSN_KEYS: &[&str] = &[
         "recursive_call_i/iIRFIRF>i",
         "recursive_call_r/iIRFIRF>r",
@@ -3262,8 +3332,6 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
         "recursive_call_v/iIRFIRF",
         "int_isvirtual/i>i",
         "getfield_raw_r/id>r",
-        "record_quasiimmut_field/idd",
-        "current_trace_length/>i",
     ];
     let dynamic: Vec<(&str, u8)> = DYNAMIC_INSN_KEYS
         .iter()
@@ -3500,11 +3568,6 @@ impl DecodedOp {
 /// | `call_assembler_ref_ext`           | `:3451 call_assembler_ref_like`       | same as int |
 /// | `call_assembler_float_ext`         | `:3489 call_assembler_float_like`     | same as int |
 /// | `call_assembler_void_ext`          | `:3370 call_assembler_void_like`      | `4 + num_args*2`  (omits `dst u8`) |
-/// | `cond_call_void_ext`               | `:2642 call_cond_like`                | `4 + arg_count*2`  (`first_reg u8 + fn_ptr_idx u16 + arg_count u8 + arg_count × (kind u8) + arg_count × (reg u8)`) |
-/// | `record_known_result_int_ext`      | `:2618 call_cond_like`                | same as cond_call |
-/// | `record_known_result_ref_ext`      | `:2630 call_cond_like`                | same as cond_call |
-/// | `cond_call_value_int_ext`          | `:2660 call_cond_value_like`          | `5 + arg_count*2`  (cond_call layout + trailing `dst u8`) |
-/// | `cond_call_value_ref_ext`          | `:2660 call_cond_value_like`          | same as int variant |
 fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize> {
     match opname {
         "inline_call_nested_ext" => {
@@ -3526,16 +3589,6 @@ fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize>
                 u16::from_le_bytes([*code.get(cursor + 2)?, *code.get(cursor + 3)?]) as usize;
             Some(4 + num_args * 2)
         }
-        "cond_call_void_ext" | "record_known_result_int_ext" | "record_known_result_ref_ext" => {
-            // first_reg u8 + fn_ptr_idx u16 + arg_count u8 + arg_count × (kind u8) + arg_count × (reg u8)
-            let arg_count = *code.get(cursor + 3)? as usize;
-            Some(4 + arg_count * 2)
-        }
-        "cond_call_value_int_ext" | "cond_call_value_ref_ext" => {
-            // cond_call shape + trailing dst u8
-            let arg_count = *code.get(cursor + 3)? as usize;
-            Some(5 + arg_count * 2)
-        }
         _ => None,
     }
 }
@@ -3556,20 +3609,27 @@ fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize>
 ///
 /// `live/` is special-cased to advance by `liveness::OFFSET_SIZE` per
 /// `blackhole.py` (`bhimpl_live(pc): return pc + OFFSET_SIZE`).
+#[inline]
 pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
+    let snap = current_decode_snap()?;
+    decode_op_at_with_snap(snap, code, pc)
+}
+
+#[inline]
+pub(crate) fn decode_op_at_with_snap(
+    snap: &DecodeSnap,
+    code: &[u8],
+    pc: usize,
+) -> Option<DecodedOp> {
     let opcode_byte = *code.get(pc)?;
-    let insn = insn_for_opcode_byte(opcode_byte)?;
+    let insn = snap.by_byte[opcode_byte as usize].as_ref()?;
     let key = insn.key;
     let opname = insn.opname;
     let argcodes = insn.argcodes;
 
-    let mut cursor = pc + 1;
-    if opname == "live" {
-        // blackhole.py bhimpl_live(pc): position += OFFSET_SIZE.
-        // The `live/` key has empty argcodes so the generic walker would
-        // advance 0 bytes, but dispatch skips 2 bytes of liveness offset.
-        cursor += majit_jitcode::liveness::OFFSET_SIZE;
-        if cursor > code.len() {
+    if insn.fixed_len != 0 {
+        let next_pc = pc + insn.fixed_len as usize;
+        if next_pc > code.len() {
             return None;
         }
         return Some(DecodedOp {
@@ -3577,27 +3637,28 @@ pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
             opname,
             argcodes,
             pc,
-            next_pc: cursor,
+            next_pc,
         });
     }
 
-    let mut chars = argcodes.chars();
-    while let Some(c) = chars.next() {
+    let mut cursor = pc + 1;
+    let mut bytes = argcodes.as_bytes().iter().copied();
+    while let Some(c) = bytes.next() {
         match c {
-            'i' | 'c' | 'r' | 'f' => cursor += 1,
-            'L' => cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
-            'd' | 'j' => cursor += 2,
-            'I' | 'R' | 'F' => {
+            b'i' | b'c' | b'r' | b'f' => cursor += 1,
+            b'L' => cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
+            b'd' | b'j' => cursor += 2,
+            b'I' | b'R' | b'F' => {
                 // blackhole.py:139-143: varlist opens with a 1-byte length,
                 // followed by that many 1-byte register indices.
                 let list_len = *code.get(cursor)? as usize;
                 cursor += 1 + list_len;
             }
-            '>' => {
+            b'>' => {
                 // blackhole.py:185-209: result destination is 1 byte,
                 // following `>i`, `>r`, or `>f`.
-                let rt = chars.next()?;
-                if !matches!(rt, 'i' | 'r' | 'f') {
+                let rt = bytes.next()?;
+                if !matches!(rt, b'i' | b'r' | b'f') {
                     return None;
                 }
                 cursor += 1;
@@ -3606,7 +3667,7 @@ pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
             // helper-side opnames.  Each `*_pyre/P` opname carries its
             // own flat payload shape; see `pyre_p_payload_len` for the
             // table.
-            'P' => {
+            b'P' => {
                 cursor += pyre_p_payload_len(opname, code, cursor)?;
             }
             _ => return None,
@@ -4936,6 +4997,32 @@ mod tests {
         );
     }
 
+    /// A `new_with_vtable` size descr is loaded from `descrs.bin` with a
+    /// type-static sentinel. After the descr-pool load the vtable word is
+    /// the runtime `&INT_TYPE`, the address tracing and `bh_new_with_vtable`
+    /// write into `ob_type`.
+    #[test]
+    fn loaded_new_with_vtable_size_descr_carries_runtime_int_type() {
+        use majit_jitcode::jitcode::BhDescr;
+        let live = &pyre_object::INT_TYPE as *const _ as u64;
+        let mut found = false;
+        for index in 0..descr_count() {
+            let Some(descr) = get_descr_by_index(index) else {
+                continue;
+            };
+            if let BhDescr::Size { vtable, .. } = descr
+                && *vtable == live
+            {
+                found = true;
+                break;
+            }
+        }
+        assert!(
+            found,
+            "a runtime-loaded new_with_vtable Size descr must carry &INT_TYPE"
+        );
+    }
+
     #[test]
     fn descr_index_kind_matches_each_serialized_entry() {
         let index = descrs_index();
@@ -5590,6 +5677,28 @@ mod tests {
         );
         assert!(pathed_runtime_jitcode_cached("__missing_jitcode_path__").is_none());
         assert!(compute_pathed_jitcode_index("").is_none());
+        // Portal `hint_access_directly` can mint only `(AccessDirect, None)`
+        // (`description.py FunctionDesc.cachedgraph`). Regular-first lookup
+        // still finds that graph.
+        let ad_only = jitcode_index()
+            .paths
+            .iter()
+            .enumerate()
+            .find_map(|(i, path)| {
+                let path = path.as_ref()?;
+                if path.specialization != GraphSpecialization::AccessDirect {
+                    return None;
+                }
+                let key = path.canonical_key();
+                PATHED_JITCODE_INDEX
+                    .regular
+                    .get(&key)
+                    .is_none()
+                    .then_some((key, i))
+            });
+        if let Some((key, idx)) = ad_only {
+            assert_eq!(compute_pathed_jitcode_index(&key), Some(idx));
+        }
     }
 
     #[test]
@@ -5878,6 +5987,24 @@ mod tests {
         assert_eq!(index.regular.get("owner::f__AccessDirect_None"), Some(&0));
         assert_eq!(index.regular.get("owner::f"), Some(&3));
         assert_eq!(index.access_directly.get("owner::f"), Some(&1));
+        assert_eq!(lookup_pathed_index(&index, "owner::f"), Some(3));
+        assert_eq!(
+            lookup_pathed_index(&index, "owner::f__AccessDirect_None"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn pathed_lookup_takes_access_direct_when_regular_is_absent() {
+        let mut access_direct = CallPath::from_segments(["owner", "f"]);
+        access_direct.specialization = GraphSpecialization::AccessDirect;
+        let only_ad = build_pathed_jitcode_index(&[Some(access_direct)], &[]);
+        assert_eq!(lookup_pathed_index(&only_ad, "owner::f"), Some(0));
+        let regular = CallPath::from_segments(["owner", "g"]);
+        let mut both_ad = regular.clone();
+        both_ad.specialization = GraphSpecialization::AccessDirect;
+        let both = build_pathed_jitcode_index(&[Some(regular), Some(both_ad)], &[]);
+        assert_eq!(lookup_pathed_index(&both, "owner::g"), Some(0));
     }
 
     #[test]
@@ -7124,10 +7251,9 @@ mod tests {
             .map(|(key, _)| key.clone())
             .collect();
         gap.sort();
-        // blackhole.py has no `bhimpl_call_assembler` and no leftover
-        // `cond_call_*_ext` / `record_known_result_*_ext`. Those
+        // blackhole.py has no `bhimpl_call_assembler`. Those
         // `extension_insns()` bytes stay reserved for tracing
-        // `opimpl_call_assembler_*` / `opimpl_cond_call_void`.
+        // `opimpl_call_assembler_*`.
         let expected = [
             "assert_not_none/r",
             "call_assembler_float_ext/P",
@@ -7135,9 +7261,6 @@ mod tests {
             "call_assembler_ref_ext/P",
             "call_assembler_void_ext/P",
             "check_neg_index/rid>i",
-            "cond_call_value_int_ext/P",
-            "cond_call_value_ref_ext/P",
-            "cond_call_void_ext/P",
             "gc_load_indexed_f/riiii>f",
             "getlistitem_gc_f/ridd>f",
             "getlistitem_gc_i/ridd>i",
@@ -7147,8 +7270,6 @@ mod tests {
             "newlist_clear/idddd>r",
             "newlist_hint/idddd>r",
             "record_exact_class/ri",
-            "record_known_result_int_ext/P",
-            "record_known_result_ref_ext/P",
             "rvmprof_code/ii",
         ];
         assert_eq!(
@@ -7168,20 +7289,14 @@ mod tests {
         // `*_ir>i` alias.
         let (_builder, mut unwired) = build_default_bh_builder_with_unwired_report();
         unwired.sort();
-        // blackhole.py has no `bhimpl_call_assembler` and no leftover
-        // `cond_call_*_ext` / `record_known_result_*_ext`. Those
+        // blackhole.py has no `bhimpl_call_assembler`. Those
         // `extension_insns()` bytes stay reserved for tracing
-        // `opimpl_call_assembler_*` / `opimpl_cond_call_void`.
+        // `opimpl_call_assembler_*`.
         let expected = [
             "call_assembler_float_ext/P",
             "call_assembler_int_ext/P",
             "call_assembler_ref_ext/P",
             "call_assembler_void_ext/P",
-            "cond_call_value_int_ext/P",
-            "cond_call_value_ref_ext/P",
-            "cond_call_void_ext/P",
-            "record_known_result_int_ext/P",
-            "record_known_result_ref_ext/P",
         ]
         .into_iter()
         .map(str::to_string)

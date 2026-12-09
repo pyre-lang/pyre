@@ -696,6 +696,11 @@ pub struct DerivedBodyFacts {
     /// [`JitCode::descent_blocker_summary_for_entry_len`].
     descent_blocker_summary_by_entry_len:
         [OnceLock<DescentBlockerSummary>; DESCENT_ENTRY_LEN_SLOTS],
+    /// Dense bitset mirror of `body.startpoints` over `0..body.code.len()`.
+    /// Built once on first [`JitCode::is_valid_startpoint`] query so hot
+    /// guard-capture checks test one bit instead of SipHash-probing the
+    /// `IndexSet<usize>`.
+    startpoints_bits: OnceLock<Box<[u64]>>,
 }
 
 /// How many distinct entry argument-array lengths
@@ -931,6 +936,7 @@ impl JitCode {
         if !self.body.is_set() {
             panic!("JitCode body not yet set — call set_body() before body_mut()");
         }
+        self.derived.startpoints_bits.take();
         self.body.published_mut()
     }
 
@@ -1425,7 +1431,23 @@ impl JitCode {
     /// stored Python pc through the lossy `pc_map`.  `False` for an
     /// unassembled jitcode (`startpoints is None`) or a pc outside the set.
     pub fn is_valid_startpoint(&self, pc: usize) -> bool {
-        self.startpoints.as_ref().is_some_and(|s| s.contains(&pc))
+        let Some(points) = self.startpoints.as_ref() else {
+            return false;
+        };
+        let code_len = self.code.len();
+        if pc >= code_len {
+            return points.contains(&pc);
+        }
+        let bits = self.derived.startpoints_bits.get_or_init(|| {
+            let mut buf = vec![0u64; code_len.div_ceil(64)].into_boxed_slice();
+            for &sp in points {
+                if sp < code_len {
+                    buf[sp >> 6] |= 1u64 << (sp & 63);
+                }
+            }
+            buf
+        });
+        (bits[pc >> 6] & (1u64 << (pc & 63))) != 0
     }
 
     /// `True` when `get_live_vars_info(pc, op_live)` would decode without
@@ -1461,7 +1483,7 @@ impl JitCode {
             return false;
         }
         match pc.checked_sub(super::liveness::OFFSET_SIZE + 1) {
-            Some(back) => self.is_valid_startpoint(back) && self.code.get(back) == Some(&op_live),
+            Some(back) => self.code.get(back) == Some(&op_live) && self.is_valid_startpoint(back),
             None => false,
         }
     }

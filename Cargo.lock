@@ -2979,6 +2979,7 @@ dependencies = [
  "rustpython-wtf8",
  "serde",
  "serde_json",
+ "smallvec",
  "syn 2.0.118",
  "walkdir",
 ]

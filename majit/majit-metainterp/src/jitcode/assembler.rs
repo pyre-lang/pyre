@@ -1510,6 +1510,42 @@ impl JitCodeBuilder {
         mutate_name: &str,
     ) {
         self.touch_ref_reg(struct_reg);
+        self.emit_record_quasiimmut_field(
+            "record_quasiimmut_field/rdd",
+            struct_reg,
+            type_id,
+            field_name,
+            mutate_name,
+        );
+    }
+
+    /// Emit `record_quasiimmut_field/idd`: the owner is a raw address in
+    /// the int bank (`getfield_raw_*` `i` base).
+    pub fn record_quasiimmut_field_i(
+        &mut self,
+        struct_reg: u16,
+        type_id: u64,
+        field_name: &str,
+        mutate_name: &str,
+    ) {
+        self.touch_reg(struct_reg);
+        self.emit_record_quasiimmut_field(
+            "record_quasiimmut_field/idd",
+            struct_reg,
+            type_id,
+            field_name,
+            mutate_name,
+        );
+    }
+
+    fn emit_record_quasiimmut_field(
+        &mut self,
+        key: &'static str,
+        struct_reg: u16,
+        type_id: u64,
+        field_name: &str,
+        mutate_name: &str,
+    ) {
         let (field_offset, field_type) = self.field_offset_and_type(type_id, field_name);
         let (mutate_offset, _) = self.field_offset_and_type(type_id, mutate_name);
         let field_descr =
@@ -1520,7 +1556,7 @@ impl JitCodeBuilder {
             type_id,
             mutate_name,
         );
-        self.write_insn("record_quasiimmut_field/rdd");
+        self.write_insn(key);
         self.push_reg_u8(struct_reg, "record_quasiimmut_field struct");
         self.push_u16(field_descr);
         self.push_u16(mutate_descr);
@@ -2269,6 +2305,68 @@ impl JitCodeBuilder {
         self.push_reg_u8(index_reg, "getarrayitem_gc_i index");
         self.push_u16(descr_idx);
         self.push_reg_u8(dst, "getarrayitem_gc_i dst");
+    }
+
+    /// `blackhole.py` `bhimpl_getinteriorfield_gc_i`: `[array][index][descr][dst]`,
+    /// `getinteriorfield_gc_i/rid>i`.
+    pub fn getinteriorfield_gc_i(
+        &mut self,
+        dst: u16,
+        array_reg: u16,
+        index_reg: u16,
+        descr_idx: u16,
+    ) {
+        self.touch_ref_reg(array_reg);
+        self.touch_reg(index_reg);
+        self.touch_reg(dst);
+        self.write_insn("getinteriorfield_gc_i/rid>i");
+        self.push_reg_u8(array_reg, "getinteriorfield_gc_i array");
+        self.push_reg_u8(index_reg, "getinteriorfield_gc_i index");
+        self.push_u16(descr_idx);
+        self.push_reg_u8(dst, "getinteriorfield_gc_i dst");
+    }
+
+    /// `blackhole.py` `bhimpl_getinteriorfield_gc_r`: `getinteriorfield_gc_r/rid>r`.
+    pub fn getinteriorfield_gc_r(
+        &mut self,
+        dst: u16,
+        array_reg: u16,
+        index_reg: u16,
+        descr_idx: u16,
+    ) {
+        self.touch_ref_reg(array_reg);
+        self.touch_reg(index_reg);
+        self.touch_ref_reg(dst);
+        self.write_insn("getinteriorfield_gc_r/rid>r");
+        self.push_reg_u8(array_reg, "getinteriorfield_gc_r array");
+        self.push_reg_u8(index_reg, "getinteriorfield_gc_r index");
+        self.push_u16(descr_idx);
+        self.push_reg_u8(dst, "getinteriorfield_gc_r dst");
+    }
+
+    /// `blackhole.py` `bhimpl_getinteriorfield_gc_f`: `getinteriorfield_gc_f/rid>f`.
+    pub fn getinteriorfield_gc_f(
+        &mut self,
+        dst: u16,
+        array_reg: u16,
+        index_reg: u16,
+        descr_idx: u16,
+    ) {
+        self.touch_ref_reg(array_reg);
+        self.touch_reg(index_reg);
+        self.touch_float_reg(dst);
+        self.write_insn("getinteriorfield_gc_f/rid>f");
+        self.push_reg_u8(array_reg, "getinteriorfield_gc_f array");
+        self.push_reg_u8(index_reg, "getinteriorfield_gc_f index");
+        self.push_u16(descr_idx);
+        self.push_reg_u8(dst, "getinteriorfield_gc_f dst");
+    }
+
+    /// `pyjitpl.py opimpl_current_trace_length`: `current_trace_length/>i`, `[dst]`.
+    pub fn current_trace_length(&mut self, dst: u16) {
+        self.touch_reg(dst);
+        self.write_insn("current_trace_length/>i");
+        self.push_reg_u8(dst, "current_trace_length dst");
     }
 
     /// `blackhole.py` `bhimpl_getarrayitem_raw_i`: `[array_reg][index_reg][descr][dst]`,
@@ -6626,6 +6724,27 @@ impl JitCodeBuilder {
         self.add_bh_descr(descr)
     }
 
+    /// Append an interior-field descriptor (`descr.py InteriorFieldDescr`)
+    /// to the descrs pool and return its index (deduped).
+    pub fn add_interiorfield_descr(
+        &mut self,
+        array: CanonicalBhDescr,
+        field: CanonicalBhDescr,
+    ) -> u16 {
+        assert!(
+            matches!(array, CanonicalBhDescr::Array { .. }),
+            "add_interiorfield_descr array half expects CanonicalBhDescr::Array, got {array:?}"
+        );
+        assert!(
+            matches!(field, CanonicalBhDescr::Field { .. }),
+            "add_interiorfield_descr field half expects CanonicalBhDescr::Field, got {field:?}"
+        );
+        self.add_bh_descr(CanonicalBhDescr::InteriorField {
+            array: Box::new(array),
+            field: Box::new(field),
+        })
+    }
+
     fn add_bh_descr(&mut self, descr: CanonicalBhDescr) -> u16 {
         for (idx, entry) in self.descrs.iter().enumerate() {
             if let RuntimeBhDescr::Descr(existing) = entry
@@ -6806,6 +6925,7 @@ impl JitCodeBuilder {
             // (blackhole.py handler argcode-based decode parity).
             jit_merge_point_offset: self.jit_merge_point_offset,
             reads_identity_slots: self.reads_identity_slots,
+            portal_frame_reg: u16::MAX,
         };
         // codewriter.py `jitcode.index = index` — back-stamped by
         // `state::jitcode_for` at registration time. JitCode::new
@@ -7633,6 +7753,14 @@ mod tests {
                     site.result_slot(),
                     bank.map(|kind| (kind, 9usize)),
                     "return slot for {args_r:?} args, bank {bank:?}",
+                );
+                // pyjitpl.py make_result_of_lastop: dest is bytecode[pc-1],
+                // kind is _resulttypes[pc]. Residual CALL helpers have no
+                // BC_INLINE_CALL encoding; resume still needs this pair.
+                assert_eq!(
+                    jitcode.result_slot_at_pc(end),
+                    bank.map(|kind| (kind, 9usize)),
+                    "result_slot_at_pc for {args_r:?} args, bank {bank:?}",
                 );
                 // Canonical `inline_call_r_*`: opcode + descr u16 + R-list
                 // + dest byte for a typed result.
@@ -8563,7 +8691,6 @@ mod tests {
             jitcode::insns::BC_CONDITIONAL_CALL_IR_V,
             "helper-side cond_call must emit conditional_call_ir_v/iiIRd"
         );
-        assert_ne!(jitcode.code[0], jitcode::insns::BC_COND_CALL_VOID);
         // lead cond, funcptr-placeholder, I count=1, i1, R count=1, r0, descr u16
         assert_eq!(jitcode.code[1], 0);
         assert_eq!(jitcode.code[3], 1);

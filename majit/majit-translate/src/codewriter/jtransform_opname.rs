@@ -1624,15 +1624,17 @@ fn emit_conditional_call_oopspec_named(
     let fn_target = match callee {
         CallTarget::FunctionPath {
             mut segments,
-            resolved_path,
+            resolved_path: _,
             fun_decl_id,
+            generic_rust_args,
             specialization,
         } => {
             segments.insert(0, FN_CONST_HEAD.to_string());
             CallTarget::FunctionPath {
                 segments,
-                resolved_path,
+                resolved_path: None,
                 fun_decl_id,
+                generic_rust_args,
                 specialization,
             }
         }
@@ -1851,6 +1853,7 @@ fn emit_getarrayitem(
                 nolength: array_nolength(&array),
                 gckind: crate::model::ArrayGcKind::Gc,
                 pure: array._immutable_field(),
+                taken_by_address: false,
             },
             result,
         );
@@ -1880,6 +1883,7 @@ fn emit_getarrayitem(
                 nolength: array_nolength(&array),
                 gckind: crate::model::ArrayGcKind::Raw,
                 pure: false,
+                taken_by_address: false,
             },
             result,
         );
@@ -2629,6 +2633,7 @@ fn emit_getinteriorfield(
                 nolength: array_nolength(&array),
                 gckind: crate::model::ArrayGcKind::Gc,
                 pure: array._immutable_field(),
+                taken_by_address: false,
             },
             result,
         );

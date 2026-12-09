@@ -4,7 +4,7 @@ use pyre_object::interp_exceptions::{
 };
 use ruff_text_size::Ranged;
 use rustpython_compiler::{ast, parser};
-use rustpython_wtf8::Wtf8Buf;
+use rustpython_wtf8::{Wtf8, Wtf8Buf};
 use std::collections::HashSet;
 use std::io::Write;
 
@@ -15,10 +15,10 @@ use std::io::Write;
 /// before evaluation resumes.  Live exception propagation uses
 /// [`OperationError`] below.
 #[derive(Debug, Clone)]
-pub(crate) struct ExceptionNormalization {
+pub struct ExceptionNormalization {
     pub w_type: PyObjectRef,
     pub w_value: PyObjectRef,
-    pub _application_traceback: Option<PyObjectRef>,
+    pub _application_traceback: PyObjectRef,
 }
 
 /// Test whether a live exception object is an instance of StopIteration.
@@ -72,7 +72,7 @@ impl ExceptionNormalization {
         Self {
             w_type,
             w_value,
-            _application_traceback: None,
+            _application_traceback: pyre_object::PY_NULL,
         }
     }
 
@@ -208,7 +208,8 @@ impl ExceptionNormalization {
                 // `w_value.w_traceback = tb` when `w_value` is a
                 // `W_BaseException`, otherwise falls through to the
                 // generic `space.setattr(w_value, "__traceback__", tb)`.
-                if let Some(tb) = self._application_traceback {
+                if !self._application_traceback.is_null() {
+                    let tb = self._application_traceback;
                     if pyre_object::is_exception(w_value) && crate::pytraceback::is_pytraceback(tb)
                     {
                         pyre_object::interp_exceptions::w_exception_set_traceback(w_value, tb);
@@ -310,7 +311,7 @@ pub fn exception_from_call_type_error(w_constructor: PyObjectRef, w_inst: PyObje
 /// [`chain_context`] stay the loop-free prefix and Call this on the
 /// store path, the `sys_exc_info` / `_get_topmost_exception` split.
 #[inline(never)]
-fn _break_context_cycle(w_value: PyObjectRef, w_context: PyObjectRef) -> Result<(), PyError> {
+pub fn _break_context_cycle(w_value: PyObjectRef, w_context: PyObjectRef) -> Result<(), PyError> {
     let mut w_rabbit = w_context;
     let mut w_tortoise = w_context;
     let mut update_tortoise_toggle = false;
@@ -501,10 +502,32 @@ pub type PyResult = Result<PyObjectRef, PyError>;
 /// `Some.__pos_0` with every other `Option` instantiation and unions
 /// the string payload with unrelated types. `FromExcObject` is a unit
 /// variant so `from_exc_object` does not construct a `Wtf8Buf`.
+///
+/// The JIT banks this as nullable rstr `STR` (null = `FromExcObject`).
+/// Residual `make_pyerror` rebuilds the enum from that word with the
+/// TypeDecl variant names and [`wtf8buf_from_residual_str`];
+/// `residual_word_to_value` cannot `ptr::read` a 32-byte `Wtf8Buf` enum
+/// from that one-word STR.
 #[derive(Debug, Clone)]
 pub enum DisplayMessage {
     FromExcObject,
     Text(Wtf8Buf),
+}
+
+/// Same TypeDecl shape as [`DisplayMessage`] under a different name:
+/// one fieldless variant and one string-family payload. Pins the
+/// nullable-STR predicate off the type ident.
+#[derive(Debug, Clone)]
+pub enum AltStrMessage {
+    Empty,
+    Body(Wtf8Buf),
+}
+
+/// Two string-family payloads: not a nullable STR word.
+#[derive(Debug, Clone)]
+pub enum TwoPayloadStr {
+    Left(Wtf8Buf),
+    Right(Wtf8Buf),
 }
 
 /// `OperationError` (`pypy/interpreter/error.py`) as a GC object.
@@ -915,6 +938,21 @@ fn wtf8_from_message_str(ptr: pyre_object::gc_hook::GCREF) -> rustpython_wtf8::W
     rustpython_wtf8::Wtf8::from_bytes(bytes)
         .expect("message STR bytes were written from a Wtf8")
         .to_owned()
+}
+
+/// Rebuild an owned `Wtf8Buf` from one residual-call STR word.
+///
+/// A nullable-STR enum banks as one address (`tyref_to_value_type_with`).
+/// `residual_word_to_value` would `ptr::read` the native enum from that
+/// STR, and `Drop` of a reconstructed `Wtf8Buf` would free a non-malloc
+/// pointer. Copy the STR bytes the same way [`fused_raise_message`] reads
+/// a fused helper's `Ptr(STR)` argument. The shim wraps this buffer in
+/// the payload variant it reads from the TypeDecl.
+///
+/// # Safety
+/// `word` is 0 or a live rstr `STR` payload.
+pub unsafe fn wtf8buf_from_residual_str(word: i64) -> Wtf8Buf {
+    wtf8_from_message_str(word as usize as pyre_object::gc_hook::GCREF)
 }
 
 /// The text and the exception-object forms are separate entries so the
@@ -1368,6 +1406,17 @@ impl PyError {
         self.0.as_ptr()
     }
 
+    /// Slot-only pin for residual portal graphs. The caller holds the
+    /// `RootScope` for liveness; this residual does not borrow the
+    /// save-point word.
+    pub fn pin_slot(&mut self) -> usize {
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        self.0 = unsafe {
+            std::ptr::NonNull::new_unchecked(pyre_object::gc_roots::pin_root(self.0.as_ptr()))
+        };
+        slot
+    }
+
     /// Write the forwarded handle out of `slot`.
     ///
     /// `shadowstack.py gc_restore_root` / `expand_pop_roots`: the local read
@@ -1376,6 +1425,17 @@ impl PyError {
     #[majit_macros::always_inline]
     pub fn reload(&mut self, roots: &pyre_object::gc_roots::RootScope, slot: usize) {
         self.0 = unsafe { std::ptr::NonNull::new_unchecked(roots.get(slot)) };
+    }
+
+    /// Slot-only restore for residual portal graphs.
+    ///
+    /// `&RootScope` is the save-point word (`history.py` `getkind` of a raw
+    /// `Ptr`); a residual must not take that word as an address. The caller
+    /// holds the `RootScope` for liveness.
+    pub fn reload_slot(&mut self, slot: usize) {
+        self.0 = unsafe {
+            std::ptr::NonNull::new_unchecked(pyre_object::gc_roots::shadow_stack_get(slot))
+        };
     }
 
     /// `error.py OperationError.w_type`, resolving from [`kind`] when the

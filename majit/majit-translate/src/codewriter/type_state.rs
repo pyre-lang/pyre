@@ -213,7 +213,9 @@ pub(crate) fn authoritative_result_type_from_op(
         // kind; folded to `ConstBool(true)` by `jtransform` before emit.
         OpKind::ConstSymbolic { .. } => Some(ConcreteType::Signed),
         OpKind::ConstFloat(_) => Some(ConcreteType::Float),
-        OpKind::ConstStr(_) | OpKind::ConstInternedStr(_) => Some(ConcreteType::GcRef),
+        OpKind::ConstStr(_) | OpKind::ConstInternedStr(_) | OpKind::ConstRefNull => {
+            Some(ConcreteType::GcRef)
+        }
         OpKind::Input { ty, .. } => concrete_if_known(valuetype_to_concrete_for_legacy(
             ty,
             raw_alloc_flavor_structs,
@@ -699,6 +701,16 @@ pub(crate) fn force_int_bank_cells(graph: &FunctionGraph) {
                 } if name == "cast_int_to_ptr" => {
                     stamp_signed(operand);
                 }
+                // `jtransform.py` `rewrite_op_getarrayitem` /
+                // `rewrite_op_setarrayitem`: `ARRAY._gckind == 'raw'` expects
+                // an int-bank base (`getkind(Ptr(ARRAY)) == 'i'`).
+                OpKind::ArrayRead { base, gckind, .. }
+                | OpKind::ArrayWrite { base, gckind, .. }
+                | OpKind::ArrayLen { base, gckind, .. }
+                    if !gckind.is_gc() =>
+                {
+                    stamp_signed(base);
+                }
                 _ => {}
             }
         }
@@ -1087,6 +1099,33 @@ fn raw_int_cell_ids(graph: &FunctionGraph) -> HashSet<u64> {
                     {
                         ids.insert(result.id());
                     }
+                }
+                // `jtransform.py` `rewrite_op_getarrayitem` /
+                // `rewrite_op_setarrayitem`: a raw array base is an int-bank
+                // pointer (`ARRAY._gckind == 'raw'`), and array indices are
+                // always Signed. Keep them out of `align_gc_link_args`'s
+                // GcRef promotion so the assembler's bank check holds.
+                OpKind::ArrayRead {
+                    base,
+                    index,
+                    gckind,
+                    ..
+                }
+                | OpKind::ArrayWrite {
+                    base,
+                    index,
+                    gckind,
+                    ..
+                } => {
+                    if !gckind.is_gc() {
+                        ids.insert(base.id());
+                    }
+                    if take_int(index) {
+                        ids.insert(index.id());
+                    }
+                }
+                OpKind::ArrayLen { base, gckind, .. } if !gckind.is_gc() => {
+                    ids.insert(base.id());
                 }
                 OpKind::BinOp {
                     op: binop,
@@ -1598,6 +1637,7 @@ mod tests {
                     nolength: false,
                     gckind: crate::model::ArrayGcKind::Gc,
                     pure: false,
+                    taken_by_address: false,
                 },
                 true,
             )
@@ -2311,6 +2351,40 @@ mod tests {
             FunctionGraph::concretetype_of(&dst_inputs[0]),
             ConcreteType::Signed,
             "a RawStore base phi stays int even when a GcRef predecessor feeds it"
+        );
+    }
+
+    #[test]
+    fn align_gc_link_args_leaves_a_raw_arraywrite_base_signed() {
+        let mut graph = FunctionGraph::new("raw_arraywrite_dest_phi");
+        let src = push_input(&mut graph, "p", ValueType::Ref(None));
+        FunctionGraph::set_concretetype_of_inline(&src, ConcreteType::GcRef);
+        let (dst_bb, dst_inputs) = graph.create_block_with_arg_vars(1);
+        FunctionGraph::set_concretetype_of_inline(&dst_inputs[0], ConcreteType::Signed);
+        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let stored = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.block_mut(dst_bb).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::ArrayWrite {
+                base: dst_inputs[0].clone(),
+                index,
+                value: crate::model::LinkArg::Value(stored),
+                item_ty: ValueType::Int,
+                array_type_id: Some("[i64; 16]".into()),
+                array: None,
+                nolength: true,
+                gckind: crate::model::ArrayGcKind::Raw,
+            },
+        });
+        graph.set_return(dst_bb, None);
+        graph.set_goto(graph.startblock, dst_bb, vec![src]);
+
+        align_gc_link_args(&mut graph);
+
+        assert_eq!(
+            FunctionGraph::concretetype_of(&dst_inputs[0]),
+            ConcreteType::Signed,
+            "a raw ArrayWrite base phi stays int even when a GcRef predecessor feeds it"
         );
     }
 

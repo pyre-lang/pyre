@@ -53,6 +53,11 @@ struct ValueSlot {
     heapc: majit_trace::heapcache::HeapcRecord,
     /// The slot is on [`Trace::young_ref_slots`].
     young_listed: Cell<bool>,
+    /// The stamped word is a collector object (`gc_owns_object` at stamp).
+    /// A raw / interior / stack pointer (`&[T]` slice data) is a Ref in
+    /// the kind bank but is not a GCREF; `settle_concrete_ref` must not
+    /// treat `classify == None` as "the object died".
+    gc_referent: Cell<bool>,
     /// `history.py` `FrontendOp.position_and_flags` — the TAGBOX `_index`
     /// written into the byte stream. Rewound by a cut; a later live box
     /// can reuse this number while this record keeps its box id.
@@ -398,6 +403,18 @@ pub struct Trace {
     /// fallback (no `value_slot` for that position). Settled the same
     /// weakref way so a residual does not execute a recycled address.
     young_fallback_positions: RefCell<Vec<u32>>,
+    /// Owner-root for a just-stamped `RefFrontendOp._resref` until a live
+    /// box walk first observes it (`forward_concrete_ref`).
+    ///
+    /// history.py `_make_op` returns a FrontendOp Python object; the local
+    /// that holds it is a GC root until `registers_r` stores it. `OpRef` is
+    /// a Copy index, so the slot's concrete is not a root until then.
+    /// Walking every `value_slots` concrete would keep residual CALL
+    /// results alive for the whole trace; this pin is only the unpublished
+    /// window. Indexed like `value_slots`. Publish on first
+    /// `forward_concrete_ref`, not at `set_ref_reg`: a later store can
+    /// overwrite the register while a Rust local still holds the OpRef.
+    unpublished_resrefs: RefCell<Vec<Option<majit_gc::shadow_stack::OwnerRootGuard>>>,
     /// Dropped before [`Self::const_ptr_indexes`] (declaration order) so the
     /// extra area unregisters while the index list is still valid.
     const_ptr_area: RefCell<Option<majit_gc::shadow_stack::MutatorExtraAreaGuard>>,
@@ -407,6 +424,13 @@ pub struct Trace {
     /// those table slots (`const_ptr_table::trace_index`), the `_refs`
     /// field of a live `opencoder.py` `Trace`.
     const_ptr_indexes: Box<RefCell<Vec<u32>>>,
+    /// 256-bit bloom filter over `const_ptr_indexes` so `hold_const_ptr_index`
+    /// avoids an O(N) `Vec::contains` scan on fresh constants.
+    const_ptr_bloom: [std::cell::Cell<u64>; 4],
+    /// 16-slot direct-mapped hit cache over `const_ptr_indexes` (append-only
+    /// for the trace's lifetime; 0 = empty) so repeated lookups of hot
+    /// constants skip the RefCell borrow and linear scan.
+    const_ptr_cache: [std::cell::Cell<u32>; 16],
 }
 
 /// TAGBOX position to the live front-end `OpRef`, without borrowing the
@@ -641,9 +665,19 @@ impl Trace {
             young_ref_slots: RefCell::new(Vec::new()),
             young_inputarg_positions: RefCell::new(Vec::new()),
             young_fallback_positions: RefCell::new(Vec::new()),
+            unpublished_resrefs: RefCell::new(Vec::new()),
             const_ptr_area: RefCell::new(None),
             const_ptr_indexes: Box::new(RefCell::new(Vec::new())),
+            const_ptr_bloom: [const { std::cell::Cell::new(0u64) }; 4],
+            const_ptr_cache: [const { std::cell::Cell::new(0u32) }; 16],
         }
+    }
+
+    /// Pre-reserve `inputargs` and `inputarg_heapc` for `additional` upcoming
+    /// `record_input_arg` calls.
+    pub fn reserve_inputargs(&mut self, additional: usize) {
+        self.inputargs.reserve(additional);
+        self.inputarg_heapc.reserve(additional);
     }
 
     /// Create a trace recorder pre-configured for retracing from a guard.
@@ -658,6 +692,7 @@ impl Trace {
     /// with explicit input arg types.
     pub fn with_input_types(input_types: &[Type]) -> Self {
         let mut recorder = Self::new();
+        recorder.reserve_inputargs(input_types.len());
         for tp in input_types {
             recorder.record_input_arg(*tp);
         }
@@ -672,6 +707,7 @@ impl Trace {
     pub fn with_input_layout(input_types: &[Type], live_inputs: &[bool]) -> Self {
         assert_eq!(input_types.len(), live_inputs.len());
         let mut recorder = Self::new();
+        recorder.reserve_inputargs(input_types.len());
         for (&tp, &live) in input_types.iter().zip(live_inputs.iter()) {
             if live {
                 recorder.record_input_arg(tp);
@@ -710,7 +746,9 @@ impl Trace {
                 .collect(),
         );
         self.trb = Some(Box::new(trb));
-        self.ensure_const_ptr_area();
+        if !self.const_ptr_indexes.borrow().is_empty() {
+            self.ensure_const_ptr_area();
+        }
     }
 
     fn byte_mode(&self) -> bool {
@@ -808,7 +846,13 @@ impl Trace {
         idx as u32
     }
 
-    fn snapshot_tagged_to_box(&self, tagged: SnapshotTagged) -> OcBox {
+    #[inline]
+    fn snapshot_tagged_to_box_parts(
+        value_slots: &[ValueSlot],
+        live_boxes: &[u32],
+        prefix: u32,
+        tagged: SnapshotTagged,
+    ) -> OcBox {
         match tagged {
             SnapshotTagged::Const(v, Type::Int) => OcBox::ConstInt(v),
             SnapshotTagged::Const(v, Type::Float) => OcBox::ConstFloat(v as u64),
@@ -816,7 +860,7 @@ impl Trace {
             SnapshotTagged::Const(_, Type::Void) => {
                 panic!("encode snapshot: Const Void is not a tagged value")
             }
-            SnapshotTagged::Box(r, _) => self.arg_to_box(r),
+            SnapshotTagged::Box(r, _) => Self::arg_to_box_parts(value_slots, live_boxes, prefix, r),
         }
     }
 
@@ -890,41 +934,48 @@ impl Trace {
     ///
     /// Hold `ConstPtr` indexes with `hold_tagged_const_indexes` across
     /// `new_array` / `_encode`. Resolve each box after the previous encode
-    /// via `snapshot_tagged_to_box` (`Const(v, Ref)` as
-    /// `ConstPtrIndexed`, `Box(r, _)` through `arg_to_box`), matching
+    /// via `snapshot_tagged_to_box_parts` (`Const(v, Ref)` as
+    /// `ConstPtrIndexed`, `Box(r, _)` through `arg_to_box_parts`), matching
     /// `record_bytes`.
     fn write_tagged_array(&mut self, boxes: &[SnapshotTagged]) -> i64 {
         let held = self.hold_tagged_const_indexes(boxes);
-        let res = self
+        let res = self.write_tagged_array_held(boxes);
+        self.release_const_indexes(held);
+        res
+    }
+
+    /// [`Self::write_tagged_array`] when the caller already holds `boxes`'s
+    /// `ConstPtr` indexes in `live_const_indexes`.
+    fn write_tagged_array_held(&mut self, boxes: &[SnapshotTagged]) -> i64 {
+        let prefix = self.box_prefix();
+        let value_slots = &self.value_slots;
+        let live_boxes = &self.live_boxes;
+        let trb = self
             .trb
             .as_mut()
-            .expect("write_tagged_array requires attach_byte_buffer")
-            .new_array(boxes.len());
+            .expect("write_tagged_array requires attach_byte_buffer");
+        let res = trb.new_array(boxes.len());
         for &tagged in boxes {
-            let b = self.snapshot_tagged_to_box(tagged);
-            self.trb
-                .as_mut()
-                .expect("write_tagged_array requires attach_byte_buffer")
-                ._add_box_to_storage_box(b);
+            let b = Self::snapshot_tagged_to_box_parts(value_slots, live_boxes, prefix, tagged);
+            trb._add_box_to_storage_box(b);
         }
-        self.release_const_indexes(held);
         res
     }
 
     /// `opencoder.py` `new_array` + `_add_box_to_storage` per active box
     /// (`get_list_of_active_boxes`).
     fn write_opref_array(&mut self, boxes: &[OpRef]) -> i64 {
-        let res = self
+        let prefix = self.box_prefix();
+        let value_slots = &self.value_slots;
+        let live_boxes = &self.live_boxes;
+        let trb = self
             .trb
             .as_mut()
-            .expect("write_opref_array requires attach_byte_buffer")
-            .new_array(boxes.len());
+            .expect("write_opref_array requires attach_byte_buffer");
+        let res = trb.new_array(boxes.len());
         for &r in boxes {
-            let b = self.arg_to_box(r);
-            self.trb
-                .as_mut()
-                .expect("write_opref_array requires attach_byte_buffer")
-                ._add_box_to_storage_box(b);
+            let b = Self::arg_to_box_parts(value_slots, live_boxes, prefix, r);
+            trb._add_box_to_storage_box(b);
         }
         res
     }
@@ -967,8 +1018,8 @@ impl Trace {
         self.hold_tagged_const_indexes(vable_boxes);
         self.hold_tagged_const_indexes(vref_boxes);
         let array = self.write_opref_array(active);
-        let vable_array = self.write_tagged_array(vable_boxes);
-        let vref_array = self.write_tagged_array(vref_boxes);
+        let vable_array = self.write_tagged_array_held(vable_boxes);
+        let vref_array = self.write_tagged_array_held(vref_boxes);
         let s = self.finish_encode_top_snapshot(
             vable_array,
             vref_array,
@@ -1180,12 +1231,8 @@ impl Trace {
         Some(out)
     }
 
-    fn arg_to_box(&self, r: OpRef) -> OcBox {
-        Self::arg_to_box_parts(&self.value_slots, &self.live_boxes, self.box_prefix(), r)
-    }
-
-    /// [`Self::arg_to_box`] over the borrowed FrontendOp tables, so the
-    /// byte buffer can be borrowed mutably beside them.
+    /// Encode an `OpRef` to an `OcBox` over the borrowed FrontendOp tables, so
+    /// the byte buffer can be borrowed mutably beside them.
     fn arg_to_box_parts(
         value_slots: &[ValueSlot],
         live_boxes: &[u32],
@@ -1270,16 +1317,15 @@ impl Trace {
         // previous argument's encode, so a prebuilt `Box::ConstPtr`
         // does not keep the from-space address.
         // `history.py` `RefFrontendOp._resref` is a GC field of the op once
-        // `_make_op` attaches it. Until `value_slots` holds it, a Rust
-        // `Value::Ref` is not a root, and the reserve and encode below can
-        // minor-collect (`stress_trace_pool_alloc` /
+        // `_make_op` attaches it. Until a live box walk observes the OpRef,
+        // a Rust `Value::Ref` is not a root, and the reserve and encode
+        // below can minor-collect (`stress_trace_pool_alloc` /
         // `alloc_fast_nursery_collecting`). Pin the referent across them
-        // and stamp the forwarded address. Skip the sentinel and addresses
-        // the collector does not own (test CPUs return a host buffer).
-        // After the slot exists, a live box is forwarded by
-        // `walk_active_trace_refs`; a dead slot is settled after the
-        // collection. Do not owner-root every stamped slot — that would
-        // keep residual CALL results alive for the whole trace.
+        // and keep the pin until `forward_concrete_ref`. Skip the sentinel
+        // and addresses the collector does not own (test CPUs return a host
+        // buffer). Do not owner-root every stamped slot for the whole
+        // trace — that would keep residual CALL results alive after the
+        // box is dead.
         let value_pin = match value {
             Some(Value::Ref(r)) if r != GcRef::NO_CONCRETE && !r.is_null() => {
                 let r = GcRef(majit_gc::gc_current_object_address(r.0));
@@ -1354,7 +1400,7 @@ impl Trace {
             descr_pos,
         });
         let value = match value_pin {
-            Some(pin) => Some(Value::Ref(pin.get())),
+            Some(ref pin) => Some(Value::Ref(pin.get())),
             None => value,
         };
         let opref = if ty != Type::Void {
@@ -1366,12 +1412,17 @@ impl Trace {
                 opcode,
                 heapc: majit_trace::heapcache::HeapcRecord::default(),
                 young_listed: Cell::new(false),
+                gc_referent: Cell::new(false),
                 position: box_index,
                 frontend: std::cell::OnceCell::new(),
             });
             self.live_boxes.push(box_id);
+            let slot = self.value_slots.len() - 1;
             if let Some(v) = value {
                 self.note_concrete_ref(box_id, v);
+            }
+            if let Some(pin) = value_pin {
+                self.hold_unpublished_resref(slot, pin);
             }
             self.box_count += 1;
             OpRef::op_typed(box_id, ty)
@@ -2376,7 +2427,7 @@ impl Trace {
             let nops = pos._count.saturating_sub(n) as usize;
             self.slots.truncate(nops);
             let nvalues = pos._index.saturating_sub(n) as usize;
-            self.drop_cut_fallback_positions(pos._index);
+            self.drop_cut_fallback_positions(nvalues, pos._index);
             self.live_boxes.truncate(nvalues);
             self.op_count = pos._count;
             self.box_count = pos._index;
@@ -2386,7 +2437,7 @@ impl Trace {
         self.ops.truncate(pos._pos);
         let n = self.max_num_inputargs;
         let nvalues = pos._index.saturating_sub(n) as usize;
-        self.drop_cut_fallback_positions(pos._index);
+        self.drop_cut_fallback_positions(nvalues, pos._index);
         self.live_boxes.truncate(nvalues);
         self.op_count = pos._count;
         self.box_count = pos._index;
@@ -2398,7 +2449,19 @@ impl Trace {
     /// `young_ref_slots`, so a `Value::Ref` there is settled against every
     /// collection like any other slot. Only the decoded-op fallback list is
     /// positional and follows the cut.
-    fn drop_cut_fallback_positions(&mut self, live_index: u32) {
+    fn drop_cut_fallback_positions(&mut self, keep: usize, live_index: u32) {
+        let dead: Vec<u32> = self.live_boxes.get(keep..).unwrap_or(&[]).to_vec();
+        {
+            // A cut box's unpublished `_resref` owner-root dies with the box;
+            // its slot is settled through `young_ref_slots` from here on.
+            let prefix = self.box_prefix();
+            let mut pins = self.unpublished_resrefs.borrow_mut();
+            for box_id in &dead {
+                if let Some(pin) = value_slot_index(*box_id, prefix).and_then(|i| pins.get_mut(i)) {
+                    *pin = None;
+                }
+            }
+        }
         self.young_fallback_positions
             .borrow_mut()
             .retain(|&p| p < live_index);
@@ -2660,13 +2723,27 @@ impl Trace {
         // Follow a forwarding stub before stamping (`minimark.py`
         // `id_or_identityhash`). Do not owner-root the slot: `_resref` is
         // traced only while the box is reachable.
+        // Only nursery objects can carry a forwarding stub (`gc_current_object_address`
+        // returns `addr` unchanged outside the nursery), and `assert_stamped_ref_is_live_object`
+        // is a no-op unless stress-trace-alloc is enabled. Guard `gc_owns_object` behind
+        // the lock-free nursery check so non-nursery refs (types, dicts, code objects)
+        // never contend on the GC lock just to stamp a concrete value.
         let value = match value {
-            Value::Ref(r)
-                if !r.is_null() && r != GcRef::NO_CONCRETE && majit_gc::gc_owns_object(r.0) =>
-            {
-                let r = GcRef(majit_gc::gc_current_object_address(r.0));
-                majit_gc::assert_stamped_ref_is_live_object(r.0);
-                Value::Ref(r)
+            Value::Ref(r) if !r.is_null() && r != GcRef::NO_CONCRETE => {
+                if majit_gc::gc_is_nursery_object(r.0) {
+                    if majit_gc::gc_owns_object(r.0) {
+                        let r = GcRef(majit_gc::gc_current_object_address(r.0));
+                        majit_gc::assert_stamped_ref_is_live_object(r.0);
+                        Value::Ref(r)
+                    } else {
+                        Value::Ref(r)
+                    }
+                } else {
+                    if majit_gc::gc_stress_trace_alloc_enabled() && majit_gc::gc_owns_object(r.0) {
+                        majit_gc::assert_stamped_ref_is_live_object(r.0);
+                    }
+                    Value::Ref(r)
+                }
             }
             other => other,
         };
@@ -2705,6 +2782,37 @@ impl Trace {
         }
     }
 
+    fn hold_unpublished_resref(&self, slot: usize, pin: majit_gc::shadow_stack::OwnerRootGuard) {
+        let mut pins = self.unpublished_resrefs.borrow_mut();
+        if slot >= pins.len() {
+            pins.resize_with(slot + 1, || None);
+        }
+        pins[slot] = Some(pin);
+    }
+
+    /// Drop the unpublished `_resref` owner-root once a live box holds
+    /// this FrontendOp (`registers_r` / snapshot / heapcache).
+    pub(crate) fn publish_resref(&self, opref: OpRef) {
+        if opref.is_constant() || opref.is_none() {
+            return;
+        }
+        let Some(slot) = opref.raw().checked_sub(self.box_prefix()) else {
+            return;
+        };
+        let mut pins = self.unpublished_resrefs.borrow_mut();
+        if let Some(pin) = pins.get_mut(slot as usize) {
+            *pin = None;
+        }
+    }
+
+    fn unpublished_resref_at(&self, slot: usize) -> Option<GcRef> {
+        self.unpublished_resrefs
+            .borrow()
+            .get(slot)
+            .and_then(|p| p.as_ref())
+            .map(|p| p.get())
+    }
+
     /// history.py `RefFrontendOp._resref`: forward the concrete GCREF of
     /// one live FrontendOp / InputArg. `ConstPtr` values live on the
     /// OpRef itself and are walked separately.
@@ -2717,20 +2825,36 @@ impl Trace {
         };
         visitor(&mut gcref);
         self.set_concrete_at(opref.raw(), Value::Ref(gcref));
+        self.publish_resref(opref);
     }
 
     /// Put a slot just stamped with a `Value::Ref` on
     /// [`Self::young_ref_slots`], once until the next minor collection.
     fn note_concrete_ref(&self, box_id: u32, value: Value) {
-        let Value::Ref(gcref) = value else {
-            return;
-        };
-        if gcref.is_null() || gcref == GcRef::NO_CONCRETE {
-            return;
-        }
         let Some(vs) = self.value_slot(box_id) else {
             return;
         };
+        let Value::Ref(gcref) = value else {
+            vs.gc_referent.set(false);
+            return;
+        };
+        if gcref.is_null() || gcref == GcRef::NO_CONCRETE {
+            vs.gc_referent.set(false);
+            return;
+        }
+        // Without an ownership hook nothing can tell a raw pointer from a
+        // heap object; the slot then settles like any `Value::Ref`.
+        // Outside the nursery, both `classify_young_owner` (`oldgen.young_rawmalloced_contains`)
+        // and major `classify_owner` (`oldgen.contains`) test exact payload membership and
+        // return `Some(owner)` for non-GC/interior/stack pointers, so `gc_owns_object` is
+        // only needed inside the nursery (to distinguish interior nursery pointers from
+        // exact object starts before reading `owner - GcHeader::SIZE`).
+        let is_gc = if majit_gc::gc_is_nursery_object(gcref.0) {
+            !majit_gc::gc_owns_object_hook_installed() || majit_gc::gc_owns_object(gcref.0)
+        } else {
+            true
+        };
+        vs.gc_referent.set(is_gc);
         if !vs.young_listed.replace(true) {
             self.young_ref_slots.borrow_mut().push(box_id);
         }
@@ -2769,12 +2893,17 @@ impl Trace {
     }
 
     /// Settle one slot's `Value::Ref` against a collection: moved to where
-    /// its referent went, cleared if the referent died.
+    /// its referent went, cleared if the referent died. A non-GC referent
+    /// (raw / interior / stack pointer) stays put: `classify == None` is
+    /// not "the object died".
     fn settle_concrete_ref(
         vs: &ValueSlot,
         classify: &mut dyn FnMut(usize) -> Option<usize>,
         arena: &CompileArena,
     ) {
+        if !vs.gc_referent.get() {
+            return;
+        }
         Self::settle_resref_cell(&vs.concrete, classify);
         vs.stamp_frontend(arena);
     }
@@ -2807,7 +2936,13 @@ impl Trace {
                 continue;
             };
             vs.young_listed.set(false);
-            Self::settle_concrete_ref(vs, classify, &self.arena);
+            let unpublished = value_slot_index(box_id, self.box_prefix())
+                .and_then(|slot| self.unpublished_resref_at(slot));
+            if let Some(gcref) = unpublished {
+                vs.concrete.set(Some(Value::Ref(gcref)));
+            } else {
+                Self::settle_concrete_ref(vs, classify, &self.arena);
+            }
             if let Some(v) = vs.concrete.get()
                 && let Value::Ref(gcref) = v
                 && in_nursery(gcref.0)
@@ -2873,7 +3008,11 @@ impl Trace {
     /// is `value_slots` itself; a slot still on `young_ref_slots` may name an
     /// old referent this major frees, so it is settled here too.
     pub(crate) fn settle_concrete_refs(&self, classify: &mut dyn FnMut(usize) -> Option<usize>) {
-        for vs in self.value_slots.iter() {
+        for (i, vs) in self.value_slots.iter().enumerate() {
+            if let Some(gcref) = self.unpublished_resref_at(i) {
+                vs.concrete.set(Some(Value::Ref(gcref)));
+                continue;
+            }
             Self::settle_concrete_ref(vs, classify, &self.arena);
         }
         for ia in self.inputargs.iter() {
@@ -2979,17 +3118,41 @@ impl Trace {
         if index == 0 {
             return;
         }
-        {
+        let slot = (index as usize) & 15;
+        if self.const_ptr_cache[slot].get() == index {
+            return;
+        }
+        let h = index.wrapping_mul(0x9E37_79B9);
+        let w0 = ((h >> 24) & 3) as usize;
+        let m0 = 1u64 << (index & 63);
+        let w1 = ((h >> 26) & 3) as usize;
+        let m1 = 1u64 << ((h >> 18) & 63);
+        let b0 = self.const_ptr_bloom[w0].get();
+        let b1 = self.const_ptr_bloom[w1].get();
+        let definitely_absent = (b0 & m0) == 0 || (b1 & m1) == 0;
+        let first_push = {
             let mut list = self.const_ptr_indexes.borrow_mut();
             // `VirtualState::retain_const_ptr_indexes` dedups. `box_for_operand`
             // hits the same ConstPtr on every use; a push-only list would
             // grow with the trace length and extra-area-walk that many times.
-            if list.last().copied() == Some(index) || list.contains(&index) {
+            if !definitely_absent && (list.last().copied() == Some(index) || list.contains(&index))
+            {
+                self.const_ptr_cache[slot].set(index);
                 return;
             }
+            if w0 == w1 {
+                self.const_ptr_bloom[w0].set(b0 | m0 | m1);
+            } else {
+                self.const_ptr_bloom[w0].set(b0 | m0);
+                self.const_ptr_bloom[w1].set(b1 | m1);
+            }
             list.push(index);
+            list.len() == 1
+        };
+        if first_push {
+            self.ensure_const_ptr_area();
         }
-        self.ensure_const_ptr_area();
+        self.const_ptr_cache[slot].set(index);
     }
 
     fn ensure_const_ptr_area(&self) {
@@ -3167,6 +3330,7 @@ mod tests {
             opcode: OpCode::New,
             heapc: majit_trace::heapcache::HeapcRecord::default(),
             young_listed: Cell::new(false),
+            gc_referent: Cell::new(false),
             position: 0,
             frontend: std::cell::OnceCell::new(),
         };
@@ -3187,6 +3351,7 @@ mod tests {
             opcode: OpCode::New,
             heapc: majit_trace::heapcache::HeapcRecord::default(),
             young_listed: Cell::new(false),
+            gc_referent: Cell::new(false),
             position: 1,
             frontend: std::cell::OnceCell::new(),
         };

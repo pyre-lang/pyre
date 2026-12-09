@@ -4718,18 +4718,19 @@ pub unsafe fn w_list_getitem(obj: PyObjectRef, index: i64) -> Option<PyObjectRef
 /// `w_list_lock(obj)`.
 /// `rlist.py ll_getitem` (`func is dum_checkidx`): `r_uint(index) >= r_uint(length)`,
 /// then `index = r_uint(index) + r_uint(length)` and the same test again.
-/// `Some` is the `intmask`'d in-range index.
+/// Returns `-1` on out-of-bounds (avoiding `Option<usize>` + `ControlFlow`
+/// enum allocations in the traced `w_list_getitem_inner` path).
 #[inline(always)]
-fn ll_getitem_index(index: i64, length: i64) -> Option<usize> {
+fn ll_getitem_index(index: i64, length: i64) -> isize {
     let mut index_u = index as u64;
     let length_u = length as u64;
     if index_u >= length_u {
         index_u = index_u.wrapping_add(length_u);
         if index_u >= length_u {
-            return None;
+            return -1;
         }
     }
-    Some(index_u as usize)
+    index_u as isize
 }
 
 /// `AbstractUnwrappedStrategy.getitem`: after `wrap`, a collector failure
@@ -4755,23 +4756,35 @@ pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObj
         ListStrategy::Empty | ListStrategy::Size => None,
         ListStrategy::SimpleRange | ListStrategy::Range => {
             let len = range_list_length(list) as i64;
-            let idx = ll_getitem_index(index, len)?;
-            list_boxed_getitem(w_int_new(range_list_item_unchecked(list, idx)))
+            let idx = ll_getitem_index(index, len);
+            if idx < 0 {
+                return None;
+            }
+            list_boxed_getitem(w_int_new(range_list_item_unchecked(list, idx as usize)))
         }
         ListStrategy::Object => {
             let len = list.length_relaxed() as i64;
-            let idx = ll_getitem_index(index, len)?;
-            Some(ll_list_obj_getitem_fast(list, idx))
+            let idx = ll_getitem_index(index, len);
+            if idx < 0 {
+                return None;
+            }
+            Some(ll_list_obj_getitem_fast(list, idx as usize))
         }
         ListStrategy::Integer => {
             let len = ll_list_int_length(list) as i64;
-            let idx = ll_getitem_index(index, len)?;
-            list_boxed_getitem(w_int_new(ll_list_int_getitem_fast(list, idx)))
+            let idx = ll_getitem_index(index, len);
+            if idx < 0 {
+                return None;
+            }
+            list_boxed_getitem(w_int_new(ll_list_int_getitem_fast(list, idx as usize)))
         }
         ListStrategy::IntOrFloat => {
             let len = ll_list_int_length(list) as i64;
-            let idx = ll_getitem_index(index, len)?;
-            let value = ll_list_int_getitem_fast(list, idx);
+            let idx = ll_getitem_index(index, len);
+            if idx < 0 {
+                return None;
+            }
+            let value = ll_list_int_getitem_fast(list, idx as usize);
             let wrapped = if int_or_float_is_int(value) {
                 w_int_new(int_or_float_decode_int(value))
             } else {
@@ -4781,19 +4794,31 @@ pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObj
         }
         ListStrategy::Float => {
             let len = ll_list_float_length(list) as i64;
-            let idx = ll_getitem_index(index, len)?;
-            list_boxed_getitem(w_float_new(ll_list_float_getitem_fast(list, idx)))
+            let idx = ll_getitem_index(index, len);
+            if idx < 0 {
+                return None;
+            }
+            list_boxed_getitem(w_float_new(ll_list_float_getitem_fast(list, idx as usize)))
         }
         ListStrategy::Bytes => {
             let len = ll_list_bytes_length(list) as i64;
-            let idx = ll_getitem_index(index, len)?;
-            list_boxed_getitem(w_bytes_from_block(ll_list_bytes_getitem_fast(list, idx)))
+            let idx = ll_getitem_index(index, len);
+            if idx < 0 {
+                return None;
+            }
+            list_boxed_getitem(w_bytes_from_block(ll_list_bytes_getitem_fast(
+                list,
+                idx as usize,
+            )))
         }
         ListStrategy::Ascii => {
             let len = ll_list_ascii_length(list) as i64;
-            let idx = ll_getitem_index(index, len)?;
+            let idx = ll_getitem_index(index, len);
+            if idx < 0 {
+                return None;
+            }
             list_boxed_getitem(w_str_from_storage(
-                ll_list_ascii_getitem_fast(list, idx) as *mut _
+                ll_list_ascii_getitem_fast(list, idx as usize) as *mut _,
             ))
         }
     }

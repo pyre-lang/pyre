@@ -76,6 +76,7 @@ pub(super) const CODEGEN_OUTPUTS: &[&str] = &[
     "insns.bin",
     "descrs.bin",
     "descrs_index.bin",
+    "callinfos.bin",
     "descr_layouts.bin",
     "descr_layouts_index.bin",
     "effect_infos.bin",
@@ -92,6 +93,7 @@ pub(super) const CODEGEN_OUTPUTS: &[&str] = &[
     "symbolic_fnaddr_paths.bin",
     "static_pytype_bindings.bin",
     "static_ref_bindings.bin",
+    "generated_residual_shims.rs",
 ];
 
 /// Opt-in self-check that the generated outputs are a function of the inputs

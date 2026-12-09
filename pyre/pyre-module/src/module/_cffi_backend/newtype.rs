@@ -472,6 +472,7 @@ fn complete_sflags(mut sflags: i64) -> i64 {
 /// `ffi_obj.py get_ffi_error` — the class `FFI.error` names.  `ffi_obj` is
 /// not ported yet, so the class lives here until it has an owner to publish
 /// it from; it is the object identity that matters, and there is one.
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn ffi_error() -> PyObjectRef {
     static FFI_ERROR: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
@@ -704,6 +705,8 @@ pub fn complete_struct_or_union(
                 // A nested anonymous struct or union: its fields are spliced
                 // in at this offset under their own names.
                 for w_srcfld in super::ctypestruct::fields_list_of(ftype)? {
+                    // `append` (`w_list_append`) can collect; `w_srcfld` is
+                    // still live for `name_of_field` after it.
                     let iter_roots = pyre_object::gc_roots::push_roots();
                     let src_slot = iter_roots.pin_roots(&[w_srcfld]);
                     let srcfld =

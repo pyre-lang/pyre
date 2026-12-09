@@ -430,19 +430,8 @@ impl W_BytesIO {
         // `W_BytesIO.write_w`: check state before acquiring one contiguous
         // read-only buffer, then copy its bytes once.
         self.check_closed()?;
-        let _roots = pyre_object::gc_roots::push_roots();
-        let base = pyre_object::gc_roots::pin_roots(&[self.self_obj(), w_data]);
-        Self::from_slot(base).check_exports()?;
-        let w_data = pyre_object::gc_roots::shadow_stack_get(base + 1);
-        let data = Self::contiguous_bytes(w_data)?;
-        // A `__buffer__` written in Python may have closed or exported the
-        // stream, so repeat both checks — against the receiver as it stands
-        // now, which that callback may also have moved.
-        let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(base));
-        let this = Self::from_slot(base);
-        this.check_closed()?;
-        this.check_exports()?;
-        this.write_bytes(&data)
+        self.check_exports()?;
+        bytesio_write_body(self.self_obj(), w_data)
     }
 
     fn truncate(
@@ -703,6 +692,38 @@ impl W_BytesIO {
         }
         Ok(())
     }
+}
+
+/// `W_BytesIO.write_w` buffer acquisition + locked copy (`interp_bytesio.py`).
+/// Kept behind `dont_look_inside` so `buffer_bytes` (`optional_module_hooks`,
+/// `SimpleBufferBytes`) and `Vec::extend_from_slice` run as one residual call
+/// instead of aborting mid-write after `push_roots`.
+#[majit_macros::dont_look_inside]
+fn bytesio_write_body(w_self: PyObjectRef, w_data: PyObjectRef) -> Result<i64, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_data]);
+    let w_data_live = pyre_object::gc_roots::shadow_stack_get(base + 1);
+    if unsafe { pyre_object::bytesobject::is_bytes(w_data_live) } {
+        let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(base));
+        let this = W_BytesIO::from_slot(base);
+        this.check_closed()?;
+        this.check_exports()?;
+        let data = unsafe {
+            pyre_object::bytesobject::w_bytes_data(pyre_object::gc_roots::shadow_stack_get(
+                base + 1,
+            ))
+        };
+        return this.write_bytes(data);
+    }
+    let data = W_BytesIO::contiguous_bytes(w_data_live)?;
+    // A `__buffer__` written in Python may have closed or exported the
+    // stream, so repeat both checks — against the receiver as it stands
+    // now, which that callback may also have moved.
+    let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(base));
+    let this = W_BytesIO::from_slot(base);
+    this.check_closed()?;
+    this.check_exports()?;
+    this.write_bytes(&data)
 }
 
 #[cfg(test)]

@@ -3708,17 +3708,14 @@ fn emit_dispatch_loop_head(
     );
     let join = dispatch.merge_join.clone();
     let join_state = dispatch.merge_join_state.clone();
-    record_graph_op(
-        &join.block(),
-        super::flatten::OPNAME_LIVE,
-        Vec::new(),
-        None,
-        LOOP_HEAD_OFFSET,
-    );
     let Some(super::flow::FlowValue::Variable(next_instr_var)) = join_state.dispatch_next_instr
     else {
         return;
     };
+    // `jtransform.py promote_greens` then `handle_jit_marker__jit_merge_point`:
+    // each Variable green is `-live-` + `{kind}_guard_value`, then op3
+    // `-live-` immediately before `jit_merge_point`. `emit_do_promote`
+    // already emits that leading `-live-`.
     emit_do_promote(
         &join.block(),
         "int_guard_value",
@@ -3729,6 +3726,13 @@ fn emit_dispatch_loop_head(
         &join.block(),
         "int_guard_value",
         next_instr_var,
+        LOOP_HEAD_OFFSET,
+    );
+    record_graph_op(
+        &join.block(),
+        super::flatten::OPNAME_LIVE,
+        Vec::new(),
+        None,
         LOOP_HEAD_OFFSET,
     );
     let pycode_green: super::flow::FlowValue = super::flow::Constant::new(
@@ -7221,6 +7225,7 @@ fn filter_liveness_in_place(
     Vec<Option<usize>>,
     Vec<Option<usize>>,
     Vec<Vec<(u8, u16, u16)>>,
+    Vec<Vec<(u8, u16, u16)>>,
 ) {
     use super::flatten::{Kind as SsaKind, Operand as SsaOperand};
     // Per-PC `-live-` positions are required: the post-merge
@@ -7391,6 +7396,13 @@ fn filter_liveness_in_place(
     // and publish it to EVERY member PC — exactly the conservative-superset
     // semantics a per-program-point coloring guarantees.
     let mut marker_pcdep: Vec<Vec<(u8, u16, u16)>> = vec![Vec::new(); walker_tracked.len()];
+    // After-residual-call maps keyed by the CALL py_pc. Both markers of
+    // one PC share `marker_pcdep[py_pc]`, so the after-call group cannot
+    // publish there without overwriting the CALL-entry coloring.
+    // `get_list_of_active_boxes` (`pyjitpl.py`) inverts trailing `-live-`
+    // colors through the post-call (fallthrough) slots; this table is
+    // that coloring, baked at the trailing-live jitcode offset.
+    let mut after_call_pcdep: Vec<Vec<(u8, u16, u16)>> = vec![Vec::new(); walker_tracked.len()];
 
     let all_groups = groups
         .into_iter()
@@ -7488,6 +7500,28 @@ fn filter_liveness_in_place(
                         .collect()
                 })
                 .unwrap_or_default();
+            // `get_list_of_active_boxes` (`pyjitpl.py`) reads the marker
+            // AFTER the call when `after_residual_call`. The surviving
+            // operand-stack slots live at `semantic_fallthrough_pc` (CALL
+            // pops args then pushes the result); the runtime inverts
+            // through `after_residual_fallthrough_py_pc` at that same
+            // coordinate. Call-entry slots would restore the popped args.
+            let after_call_frame_live: std::collections::BTreeSet<u16> = if after_residual_call {
+                pcdep_color_slots
+                    .get(pyre_jit_trace::pyjitpl::semantic_fallthrough_pc(
+                        code, py_pc,
+                    ))
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|&&(b, _, _)| b == 1)
+                            .map(|&(_, color, _)| color)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeSet::new()
+            };
             let forced_live: std::collections::BTreeSet<u16> = {
                 let mut s: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
                 // Portal red args (`interp_jit.py PyPyJitDriver.reds`
@@ -7549,8 +7583,12 @@ fn filter_liveness_in_place(
                 // then `liveness.py compute_liveness`). Opcode-start frame
                 // colors stay out; `get_list_of_active_boxes` names the
                 // call result and the portal reds stay force-alive
-                // (`liveness.py` extra `-live-` args).
-                for &idx in &forced_live {
+                // (`liveness.py` extra `-live-` args). CALL's leftover
+                // operand-stack values (append / self) are frame-live at
+                // the fallthrough coordinate but SSA-backward-DEAD there;
+                // `after_call_frame_live` names them so the guard snapshot
+                // does not leave the slot `OpRef::NONE`.
+                for &idx in after_call_frame_live.union(&forced_live) {
                     if !pc_live_r.contains(&idx) {
                         pc_live_r.push(idx);
                     }
@@ -7683,7 +7721,30 @@ fn filter_liveness_in_place(
         // Only the per-PC marker owns a Python PC's published map: both markers
         // of one PC share the single `marker_pcdep[py_pc]` entry, and the
         // runtime inverts a resume color through the PC's own coloring.
-        if !after_residual_call {
+        if after_residual_call {
+            // Trailing `-live-` colors are the fallthrough slots
+            // (`semantic_fallthrough_pc`); invert through that coloring,
+            // not the CALL-entry map. Publish beside `marker_pcdep` so
+            // CALL-entry inversion stays on the leading marker.
+            for &py_pc in &py_pcs {
+                let ft = pyre_jit_trace::pyjitpl::semantic_fallthrough_pc(code, py_pc);
+                let mut pc_entries: Vec<(u8, u16, u16)> = Vec::new();
+                if let Some(entries) = pcdep_color_slots.get(ft) {
+                    for &(bank, color, slot) in entries {
+                        if bank == 1 && (union_r.contains(&color) || (slot as usize) < nlocals) {
+                            pc_entries.push((bank, color, slot));
+                        } else if bank != 1 {
+                            pc_entries.push((bank, color, slot));
+                        }
+                    }
+                }
+                pc_entries.sort_unstable();
+                pc_entries.dedup();
+                if let Some(slot_out) = after_call_pcdep.get_mut(py_pc) {
+                    *slot_out = pc_entries;
+                }
+            }
+        } else {
             let pcdep = pcdep_color_slots;
             // Publish each member PC's OWN per-PC color→slot entry, NOT
             // the cross-PC union. The folded `-live-` marker's `union_r` makes
@@ -7775,6 +7836,7 @@ fn filter_liveness_in_place(
         after_call_post_merge,
         first_insn_post_merge,
         marker_pcdep,
+        after_call_pcdep,
     )
 }
 
@@ -17916,6 +17978,7 @@ impl CodeWriter {
             after_call_post_merge,
             first_insn_post_merge,
             marker_pcdep_color_slots,
+            after_call_pcdep_color_slots,
         ) = filter_liveness_in_place(
             &mut ssarepr,
             code,
@@ -17974,6 +18037,21 @@ impl CodeWriter {
                     (block.clone(), entries)
                 })
                 .collect();
+        let after_residual_pcdep: Vec<Vec<(u8, u16, u16)>> = after_call_pcdep_color_slots
+            .into_iter()
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|(bank, color, slot)| {
+                        (
+                            bank,
+                            color,
+                            frame_layout_slot(slot, nlocals, stack_base_absolute),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
         for entries in &mut const_ref_slots_at_pc {
             for (slot, _) in entries {
                 *slot = frame_layout_slot(*slot, nlocals, stack_base_absolute);
@@ -18083,6 +18161,7 @@ impl CodeWriter {
             result_color_at_pc,
             pcdep_color_slots,
             head_block_pcdep,
+            after_residual_pcdep,
             const_ref_slots_at_pc,
             pop_slot_color_by_py_pc,
             &trace_arm_blocks,
@@ -18165,6 +18244,7 @@ impl CodeWriter {
         result_color_at_pc: Vec<u16>,
         pcdep_color_slots: Vec<Vec<(u8, u16, u16)>>,
         head_block_pcdep: Vec<(super::flow::BlockRef, Vec<(u8, u16, u16)>)>,
+        after_residual_pcdep: Vec<Vec<(u8, u16, u16)>>,
         const_ref_slots_at_pc: Vec<Vec<(u16, i64)>>,
         pop_slot_color_by_py_pc: Vec<Vec<(u16, u16)>>,
         trace_arm_blocks: &[super::flow::BlockRef],
@@ -18294,7 +18374,7 @@ impl CodeWriter {
                 continuation_entries.push(entry);
             }
         }
-        let (jitcode, combined_bytes) = {
+        let (mut jitcode, combined_bytes) = {
             let mut asm = self.assembler.borrow_mut();
             assembler.finish_with_positions_from(&mut *asm, ssarepr, &combined_indices, num_regs)
         }?;
@@ -19164,6 +19244,47 @@ impl CodeWriter {
                     );
                 }
             }
+            // Trailing `-live-` of a residual CALL is the
+            // `get_list_of_active_boxes(after_residual_call=True)` resume
+            // coordinate (`pyjitpl.py`). Predecessor twins keyed only at
+            // op-start floor that offset onto the CALL-entry coloring, whose
+            // extra slots are the consumed operands. The trailing-live byte
+            // can share a block-head / first-offset with the CALL; overwrite
+            // that exact offset with the fallthrough coloring (leftover stack
+            // plus call result). Folded-onto-per-PC after-call markers leave
+            // `after_residual_pcdep` empty and stay on the leading map.
+            for &(py, _) in &after_call_some {
+                let Some(off) = after_residual_call_resume_for_py(py) else {
+                    continue;
+                };
+                let pcdep = match after_residual_pcdep.get(py) {
+                    Some(entries) if !entries.is_empty() => entries.clone(),
+                    _ => continue,
+                };
+                let ft = pyre_jit_trace::pyjitpl::semantic_fallthrough_pc(code, py);
+                Self::upsert_predecessor_twin(&mut pcdep_by_jit_pc, off, pcdep.clone());
+                Self::upsert_predecessor_twin(
+                    &mut depth_pred_by_jit_pc,
+                    off,
+                    depth_at_pc.get(ft).copied().unwrap_or(0),
+                );
+                Self::upsert_predecessor_twin(
+                    &mut const_ref_slots_by_jit_pc,
+                    off,
+                    const_ref_slots_at_pc.get(ft).cloned().unwrap_or_default(),
+                );
+                Self::upsert_predecessor_twin(&mut pcdep_trivia_pred_by_jit_pc, off, pcdep);
+                Self::upsert_predecessor_twin(
+                    &mut depth_trivia_pred_by_jit_pc,
+                    off,
+                    static_depth.get(ft).copied(),
+                );
+                Self::upsert_predecessor_twin(
+                    &mut const_ref_trivia_pred_by_jit_pc,
+                    off,
+                    const_ref_slots_at_pc.get(ft).cloned().unwrap_or_default(),
+                );
+            }
         }
 
         // call.py `jd.mainjitcode.jitdriver_sd = jd`. RPython mutates
@@ -19336,6 +19457,11 @@ impl CodeWriter {
             ),
             is_drained: true,
         };
+
+        // Unique walk's MIFrame reads this the way FBW
+        // `record_inline_application_traceback` reads
+        // `PyJitCodeMetadata.portal_frame_reg` off `registers_r`.
+        jitcode.exec.portal_frame_reg = portal_frame_reg;
 
         // The assembler refill has no wrapper of its own. Copy the
         // skeleton stamp (`get_jitcode` at enqueue) onto the new
@@ -21879,7 +22005,7 @@ mod tests {
         // maps to nothing, so it stands in for an SSA-live scratch temp.
         let pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
             vec![vec![(1, 0, 0)]; code.instructions.len()];
-        let (post_remove_live_indices, _after_call_post_merge, _first_insn_post_merge, _) =
+        let (post_remove_live_indices, _after_call_post_merge, _first_insn_post_merge, _, _) =
             filter_liveness_in_place(
                 &mut ssarepr,
                 &code,
@@ -21918,6 +22044,110 @@ mod tests {
             ints,
             std::collections::BTreeSet::from([3]),
             "Int bank must be untouched by the Ref-only filter",
+        );
+    }
+
+    /// After a residual CALL, `get_list_of_active_boxes` (`pyjitpl.py`)
+    /// reads the trailing `-live-`. Frame-live leftover stack slots
+    /// (append/self plus the call result) sit at
+    /// `semantic_fallthrough_pc`; SSA-backward liveness keeps only the
+    /// result. Re-add the fallthrough colors, not the call-entry ones.
+    #[test]
+    fn filter_liveness_after_call_readds_fallthrough_stack_colors() {
+        let code = compile_exec("a(next(it))\n").expect("source must compile");
+        let live_vars = pyre_jit_trace::state::liveness_for(&code as *const _);
+        let mut scan_state = pyre_interpreter::OpArgState::default();
+        let call_pc = (0..code.instructions.len())
+            .find(|&py_pc| {
+                let (instr, _) = scan_state.get(code.instructions[py_pc]);
+                matches!(instr, Instruction::Call { .. }) && live_vars.is_reachable(py_pc)
+            })
+            .expect("snippet must contain a reachable CALL");
+        let fallthrough = pyre_jit_trace::pyjitpl::semantic_fallthrough_pc(&code, call_pc);
+        assert!(
+            fallthrough < code.instructions.len(),
+            "CALL must fall through to another opcode"
+        );
+
+        let mut ssarepr = SSARepr::new("after_call_fallthrough");
+        let mut walker_tracked_pc_live_indices: Vec<usize> =
+            Vec::with_capacity(code.instructions.len());
+        for _py_pc in 0..code.instructions.len() {
+            walker_tracked_pc_live_indices.push(ssarepr.insns.len());
+            ssarepr
+                .insns
+                .push(Insn::live(vec![Operand::Register(Register::new(
+                    Kind::Ref,
+                    12,
+                ))]));
+        }
+        ssarepr.insns.push(Insn::op_with_result(
+            "residual_call_r_r",
+            vec![Operand::Register(Register::new(Kind::Ref, 12))],
+            Register::new(Kind::Ref, 12),
+        ));
+        let after_call_idx = ssarepr.insns.len();
+        ssarepr.insns.push(Insn::live(Vec::new()));
+        ssarepr.insns.push(Insn::op(
+            "int_is_true",
+            vec![Operand::Register(Register::new(Kind::Int, 0))],
+        ));
+
+        let mut walker_after_call_pc_indices: Vec<Option<usize>> =
+            vec![None; code.instructions.len()];
+        walker_after_call_pc_indices[call_pc] = Some(after_call_idx);
+
+        let mut pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
+            vec![Vec::new(); code.instructions.len()];
+        pcdep_color_slots[call_pc] = vec![(1, 1, 0), (1, 2, 1), (1, 3, 2), (1, 4, 3), (1, 5, 4)];
+        pcdep_color_slots[fallthrough] = vec![(1, 10, 0), (1, 11, 1), (1, 12, 2)];
+
+        let (_live_markers, after_call_post_merge, _first_insn, _, after_call_pcdep) =
+            filter_liveness_in_place(
+                &mut ssarepr,
+                &code,
+                &pcdep_color_slots,
+                u16::MAX,
+                u16::MAX,
+                Some(&walker_tracked_pc_live_indices),
+                Some(&walker_after_call_pc_indices),
+                false,
+            );
+
+        let live_idx = after_call_post_merge[call_pc].expect("CALL must keep an after-call marker");
+        let live_args = ssarepr.insns[live_idx]
+            .live_args()
+            .expect("after-call marker must remain -live-");
+        let refs: std::collections::BTreeSet<u16> = live_args
+            .iter()
+            .filter_map(|op| match op {
+                Operand::Register(reg) if reg.kind == Kind::Ref => Some(reg.index),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            refs.is_superset(&std::collections::BTreeSet::from([10, 11, 12])),
+            "after-call Ref bank must name fallthrough stack colors, got {refs:?}"
+        );
+        assert!(
+            refs.is_disjoint(&std::collections::BTreeSet::from([1, 2, 3, 4, 5])),
+            "after-call Ref bank must not restore call-entry extra slots, got {refs:?}"
+        );
+        let after_map: std::collections::BTreeSet<(u8, u16, u16)> =
+            after_call_pcdep[call_pc].iter().copied().collect();
+        assert!(
+            after_map.is_superset(&std::collections::BTreeSet::from([
+                (1, 10, 0),
+                (1, 11, 1),
+                (1, 12, 2),
+            ])),
+            "after-call pcdep must invert through fallthrough slots, got {after_map:?}"
+        );
+        assert!(
+            after_map
+                .iter()
+                .all(|&(bank, color, _)| bank != 1 || ![1, 2, 3, 4, 5].contains(&color)),
+            "after-call pcdep must not publish call-entry extra colors, got {after_map:?}"
         );
     }
 
@@ -22128,7 +22358,7 @@ mod tests {
         // assert the splice path keeps the live Int/Float registers.
         let pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
             vec![vec![(1, 0, 0)]; code.instructions.len()];
-        let (post_remove_live_indices, _after_call_post_merge, _first_insn_post_merge, _) =
+        let (post_remove_live_indices, _after_call_post_merge, _first_insn_post_merge, _, _) =
             filter_liveness_in_place(
                 &mut ssarepr,
                 &code,
@@ -22206,9 +22436,12 @@ mod tests {
         let mut walker_after_call_pc_indices = vec![None; code.instructions.len()];
         walker_after_call_pc_indices[reachable_pc] = Some(after_call_idx);
 
-        let pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
-            vec![vec![(1, DEAD_ARG, 0)]; code.instructions.len()];
-        let (_, after_call_post_merge, _, _) = filter_liveness_in_place(
+        // The argument color is a frame color of the call's own opcode
+        // start only; the fallthrough coordinate no longer holds it.
+        let mut pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
+            vec![Vec::new(); code.instructions.len()];
+        pcdep_color_slots[reachable_pc] = vec![(1, DEAD_ARG, 0)];
+        let (_, after_call_post_merge, _, _, _) = filter_liveness_in_place(
             &mut ssarepr,
             &code,
             &pcdep_color_slots,
@@ -22716,8 +22949,71 @@ mod tests {
             "promote_greens must precede jit_merge_point, got {opnames:?}"
         );
         assert!(
+            merge_pos > 0 && opnames[merge_pos - 1] == "live",
+            "op3 -live- must immediately precede jit_merge_point, got {opnames:?}"
+        );
+        for (gpos, &name) in opnames[..merge_pos].iter().enumerate() {
+            if name != "int_guard_value" {
+                continue;
+            }
+            assert!(
+                gpos > 0 && opnames[gpos - 1] == "live",
+                "promote_greens int_guard_value at {gpos} must follow -live-, got {opnames:?}"
+            );
+        }
+        assert!(
             !opnames[..merge_pos].contains(&"ref_guard_value"),
             "promote_greens skips Constant pycode; no ref_guard_value before header jit_merge_point, got {opnames:?}"
+        );
+    }
+
+    #[test]
+    fn portal_dense_jit_merge_point_live_precedes_promote_guards() {
+        // Generator bodies use the dispatch loop (`interp_jit.py
+        // PyFrame.dispatch`), so there is one loop-head `jit_merge_point`.
+        let code = first_nested_function_code(
+            "def gen(a):\n    while a:\n        a = a - 1\n        yield a\n",
+        );
+        let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+        let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(w_code) };
+        let writer = CodeWriter::new();
+        writer.setup_jitdriver(crate::jit::call::JitDriverStaticData {
+            portal_graph: code_ptr,
+            mainjitcode: None,
+        });
+        writer.make_jitcodes();
+        let pyjit = writer
+            .callcontrol()
+            .find_compiled_jitcode_arc(code_ptr)
+            .expect("portal generator must produce a jitcode");
+        let opnames: Vec<_> = pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code)
+            .map(|op| op.opname)
+            .collect();
+        let mut merge_count = 0;
+        let mut region_start = 0;
+        for (pos, &name) in opnames.iter().enumerate() {
+            if name != "jit_merge_point" {
+                continue;
+            }
+            merge_count += 1;
+            assert!(
+                pos > 0 && opnames[pos - 1] == "live",
+                "op3 -live- must immediately precede jit_merge_point at {pos}, got {opnames:?}"
+            );
+            for gpos in region_start..pos {
+                if opnames[gpos] != "int_guard_value" {
+                    continue;
+                }
+                assert!(
+                    gpos > 0 && opnames[gpos - 1] == "live",
+                    "promote_greens int_guard_value at {gpos} must follow -live-, got {opnames:?}"
+                );
+            }
+            region_start = pos + 1;
+        }
+        assert_eq!(
+            merge_count, 1,
+            "interp_jit.py PyFrame.dispatch emits one jit_merge_point, got {merge_count} in {opnames:?}"
         );
     }
 

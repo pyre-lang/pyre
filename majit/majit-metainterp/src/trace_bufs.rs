@@ -276,7 +276,9 @@ impl CharList {
         let h = self.header();
         let (len, cap) = Self::len_cap(h);
         if len + extra > cap {
-            self.realloc_items(list_overallocate(len + extra));
+            let grown = list_overallocate(len + extra);
+            let new_cap = if cap == 0 { grown.max(64) } else { grown };
+            self.realloc_items(new_cap);
             self.header()
         } else {
             h
@@ -392,7 +394,6 @@ impl CharList {
             }
             unsafe {
                 *(fresh.0 as *mut usize) = new_cap;
-                std::ptr::write_bytes((fresh.0 as *mut u8).add(WORD), 0, new_cap);
             }
             let _ = needs;
             fresh.0
@@ -882,6 +883,19 @@ impl ListRootGuard {
         } else {
             GcRef(0)
         }
+    }
+
+    /// Pop the list slots now. `framework.py` `push_roots` only covers a
+    /// collecting call; a residual that cannot collect must not leave
+    /// these slots on the same shadow stack as a truncate helper
+    /// (`try_pop_to` / `FrameAnchor` Drop / `root_scope_close`).
+    #[inline]
+    pub fn release(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        majit_gc::shadow_stack::try_pop_to(self.base);
+        self.len = 0;
     }
 }
 

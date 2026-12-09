@@ -247,6 +247,7 @@ pub fn publish_state_from(
     if liveness_changed {
         crate::state::publish_liveness_info(all_liveness.to_vec());
     }
+    crate::state::invalidate_finish_setup();
 }
 
 #[cfg(test)]

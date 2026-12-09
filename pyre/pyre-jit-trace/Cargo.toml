@@ -49,6 +49,7 @@ test-support = []
 parking_lot = { workspace = true }
 bitflags = { workspace = true }
 indexmap = { workspace = true }
+smallvec = { workspace = true }
 pyre-object = { workspace = true }
 pyre-interpreter = { workspace = true, features = ["host_env"] }
 rustpython-wtf8 = { workspace = true }

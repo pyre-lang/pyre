@@ -986,12 +986,10 @@ impl StructFieldRegistry {
     /// True when `class_root` or its generic-stripped lookup is in
     /// `raw_word_owners`. An empty set (unharvested fixture) is never a
     /// member, so the `GcKind::Raw` mint gate stays in force.
+    /// Instantiation suffix is a class-root paint, not a TypeDecl
+    /// (`type_decl_from_owner_index`).
     pub(crate) fn raw_word_owner_contains(&self, class_root: &str) -> bool {
-        let lookup = class_root
-            .split_once('<')
-            .map(|(bare, _)| bare)
-            .unwrap_or(class_root);
-        self.raw_word_owners.contains(lookup) || self.raw_word_owners.contains(class_root)
+        Self::owner_set_contains(&self.raw_word_owners, class_root)
     }
 
     pub(crate) fn has_exact_layout(&self, id: majit_ir::descr::StructId) -> bool {
@@ -1181,12 +1179,24 @@ impl StructFieldRegistry {
         }
     }
 
+    /// Harvest-set membership for a class root. Exact key, then the
+    /// generic-args-stripped TypeDecl spelling (`strip_generic_args`),
+    /// the same fallback `type_decl_from_owner_index` uses:
+    /// Instantiation suffix is a class-root paint, not a TypeDecl.
+    /// `Request<Utf8Drive>` shares the `Request` harvest key.
     fn owner_set_contains(set: &std::collections::HashSet<String>, root: &str) -> bool {
-        if set.contains(root) {
+        fn hit(set: &std::collections::HashSet<String>, key: &str) -> bool {
+            if set.contains(key) {
+                return true;
+            }
+            let canonical = majit_ir::descr::canonical_struct_name(key);
+            canonical != key && set.contains(&canonical)
+        }
+        if hit(set, root) {
             return true;
         }
-        let canonical = majit_ir::descr::canonical_struct_name(root);
-        canonical != root && set.contains(&canonical)
+        let stripped = majit_ir::descr::strip_generic_args(root);
+        stripped.as_ref() != root && hit(set, stripped.as_ref())
     }
 
     /// `adt_def_is_raw_storage` (`_gckind == 'raw'` word-storage ADT).
@@ -1362,6 +1372,11 @@ impl StructFieldRegistry {
         let receiver_leaf = owner.rsplit("::").next().unwrap_or(owner);
         let canonical = majit_ir::descr::canonical_struct_name(receiver_leaf);
         if canonical != receiver_leaf
+            // A qualified miss must not bind a different module's class
+            // merely because its leaf has a registered canonical origin.
+            && (!owner.contains("::")
+                || is_path_suffix(owner, &canonical)
+                || is_path_suffix(&canonical, owner))
             && let Some(fields) = self.fields.get(&canonical)
         {
             return Some(fields.as_slice());
@@ -1590,6 +1605,15 @@ impl StructFieldRegistry {
             let mut ambiguous = false;
             if let Some(bucket) = index.by_last.get(leaf) {
                 for key in bucket {
+                    if owner.contains("::") && !key.contains("::") {
+                        let canonical = majit_ir::descr::canonical_struct_name(key);
+                        if !canonical.contains("::")
+                            || !(is_path_suffix(owner, &canonical)
+                                || is_path_suffix(&canonical, owner))
+                        {
+                            continue;
+                        }
+                    }
                     let matches = is_path_suffix(owner, key) || is_path_suffix(key, owner);
                     if !matches {
                         continue;
@@ -1946,6 +1970,8 @@ pub struct SemanticProgram {
     /// `get_size_descr` cache[STRUCT]). One `Rc` per translation, shared
     /// with every crate's lowering and with `CallControl`.
     pub struct_layouts: crate::codewriter::call::StructLayoutTable,
+    /// Local FunDecls harvested for residual-call shims (genc analogue).
+    pub residual_fn_catalog: Vec<crate::residual_shim::LlbcFnCatalogEntry>,
 }
 
 /// Graph lookup table built from a `SemanticProgram` so registration and
@@ -2286,8 +2312,8 @@ mod tests {
     }
 
     /// Crate-stripped intern vs crate-prefixed harvest plus the bare leaf
-    /// alias: `lookup_fields` unique-suffix is ambiguous, `intern_field_rows`
-    /// still finds the longer key.
+    /// alias: unique-suffix lookup already resolves the crate-prefixed harvest,
+    /// and `intern_field_rows` still finds the longer key.
     #[test]
     fn intern_field_rows_prefers_crate_prefixed_over_bare_leaf() {
         let mut reg = StructFieldRegistry::default();
@@ -2297,9 +2323,12 @@ mod tests {
             rows.clone(),
         );
         reg.fields.insert("ModuleDictStrategy".to_string(), rows);
-        assert!(
-            reg.field_rows("celldict::ModuleDictStrategy").is_none(),
-            "unique-suffix of the intern spelling vs the leaf alias is ambiguous"
+        // A bare leaf alias does not compete with a qualified owner, so the
+        // unique-suffix lookup already resolves the crate-prefixed harvest.
+        assert_eq!(
+            reg.field_rows("celldict::ModuleDictStrategy")
+                .map(|rows| rows[0].name.as_str()),
+            Some("owner")
         );
         let interned = reg
             .intern_field_rows("celldict::ModuleDictStrategy")
@@ -2496,6 +2525,24 @@ mod tests {
         assert!(!reg.template_holds_split_entry_family("fixture::OtherHolder"));
         assert!(reg.template_holds_split_entry_family("fixture::FamilyHolder"));
         assert!(!reg.template_holds_split_entry_family("fixture::BareHolder"));
+    }
+
+    #[test]
+    fn qualified_field_owner_does_not_bind_an_unrelated_same_leaf() {
+        let _origins = crate::test_support::register_struct_origins_serialized(HashMap::from([(
+            "Layout".to_string(),
+            "typeobject".to_string(),
+        )]));
+        let mut reg = StructFieldRegistry::default();
+        let fields = vec![("typedef".to_string(), "usize".to_string())];
+        reg.fields
+            .insert("typeobject::Layout".to_string(), fields.clone());
+        reg.fields.insert("Layout".to_string(), fields);
+        assert_eq!(reg.field_type("alloc::layout::Layout", "typedef"), None);
+        assert_eq!(
+            reg.field_type("pyre_object::typeobject::Layout", "typedef"),
+            Some("usize")
+        );
     }
 
     fn free_fn(name: &str) -> SemanticFunction {

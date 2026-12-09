@@ -655,6 +655,7 @@ pub fn intern_liveness(live_i: &[u8], live_r: &[u8], live_f: &[u8]) -> Option<u1
     METAINTERP_SD.with(|r| {
         r.borrow_mut().liveness_info.set(all_liveness);
     });
+    invalidate_finish_setup();
     Some(pos)
 }
 
@@ -776,6 +777,18 @@ thread_local! {
     /// abort is side-effect free and the location interprets rather than the
     /// process crashing.
     static TRACE_ABORT_REQUESTED: std::cell::Cell<bool> = std::cell::Cell::new(false);
+
+    /// Fast-path flag for [`ensure_finish_setup`]: `true` once the current
+    /// thread's `METAINTERP_SD` matches `ASSEMBLER_STATE`, cleared whenever
+    /// either side mutates.
+    static FINISH_SETUP_CURRENT: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// Mark this thread's `METAINTERP_SD` as needing a re-check in
+/// [`ensure_finish_setup`] after `ASSEMBLER_STATE` or `METAINTERP_SD` changes.
+#[inline]
+pub(crate) fn invalidate_finish_setup() {
+    FINISH_SETUP_CURRENT.with(|c| c.set(false));
 }
 
 /// Request that the in-progress trait-tracer trace abort at the next step
@@ -799,6 +812,9 @@ pub fn take_trace_abort_requested() -> bool {
 /// `Assembler.descrs` artifact (`setup_descrs` / blackhole.py
 /// `BlackholeInterpBuilder.setup_descrs`) and is process-global.
 pub fn ensure_finish_setup() {
+    if FINISH_SETUP_CURRENT.with(std::cell::Cell::get) {
+        return;
+    }
     // pyjitpl.py `self.setup_descrs(asm.descrs)` and blackhole.py
     // `BlackholeInterpBuilder.setup_descrs(asm.descrs)` share one list.
     // This is the single owner; every other path runs this function
@@ -819,12 +835,14 @@ pub fn ensure_finish_setup() {
         republishes.then(|| (asm.insns.clone(), asm.all_liveness.clone()))
     });
     let Some((insns, all_liveness)) = snapshot else {
+        FINISH_SETUP_CURRENT.with(|c| c.set(true));
         return;
     };
     crate::jitcode_runtime::rehydrate_build_descr_raw_sets();
     METAINTERP_SD.with(|r| {
         r.borrow_mut().finish_setup_if_needed(&insns, all_liveness);
     });
+    FINISH_SETUP_CURRENT.with(|c| c.set(true));
 }
 
 /// pyjitpl.py setup: frame.jitcode — resolve the JitCode for the frame's
@@ -1167,11 +1185,44 @@ pub fn frame_locals_cells_stack_array_ref(ctx: &mut TraceCtx, frame: OpRef) -> O
 ///
 /// Returns the payload only when the slot is occupied by a real body. A shared
 /// null skeleton is a vacant marker and is never stamped.
+/// Borrow a materialized `PyJitCode` without cloning its `Arc` on the fast path.
+/// Callers must not re-enter `METAINTERP_SD` inside `f`.
+pub(crate) fn with_jitcode_payload_at<R>(
+    jitcode_index: i32,
+    f: impl FnOnce(&crate::PyJitCode) -> R,
+) -> Option<R> {
+    if jitcode_index < 0 {
+        return None;
+    }
+    let index = jitcode_index as usize;
+    let mut f = Some(f);
+    if let Some(res) = METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.jitcodes
+            .get(index)
+            .filter(|entry| !entry.payload.is_skeleton())
+            .map(|entry| f.take().unwrap()(entry.payload.as_ref()))
+    }) {
+        return Some(res);
+    }
+    jitcode_payload_at(jitcode_index).map(|pjc| f.take().unwrap()(pjc.as_ref()))
+}
+
 pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::PyJitCode>> {
     if jitcode_index < 0 {
         return None;
     }
     let index = jitcode_index as usize;
+    // Fast path: once setup ran and the slot holds a materialized body, a
+    // single TLS borrow returns it without re-checking `ensure_finish_setup`.
+    if let Some(payload) = METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.jitcodes.get(index).and_then(|entry| {
+            (!entry.payload.is_skeleton()).then(|| std::sync::Arc::clone(&entry.payload))
+        })
+    }) {
+        return Some(payload);
+    }
     ensure_finish_setup();
     let build_time_len = crate::jitcode_runtime::jitcode_count();
     let needs_reserve = METAINTERP_SD.with(|r| r.borrow().jitcodes.len() < build_time_len);
@@ -1241,7 +1292,20 @@ pub fn pyjitcode_for_jitcode_index(jitcode_index: i32) -> Option<std::sync::Arc<
 /// already resume as a Python-pc bridge (`is_installed_level`); those stay
 /// off this predicate so `handle_guard_failure` can still compile them.
 pub fn jitcode_is_transparent_helper(jitcode_index: i32) -> bool {
-    pyjitcode_for_jitcode_index(jitcode_index).is_some_and(|pjc| pjc.code_ptr.is_null())
+    if jitcode_index < 0 {
+        return false;
+    }
+    let is_null_code = METAINTERP_SD
+        .with(|r| {
+            let sd = r.borrow();
+            sd.jitcodes.get(jitcode_index as usize).and_then(|entry| {
+                (!entry.payload.is_skeleton()).then(|| entry.payload.code_ptr.is_null())
+            })
+        })
+        .unwrap_or_else(|| {
+            pyjitcode_for_jitcode_index(jitcode_index).is_some_and(|pjc| pjc.code_ptr.is_null())
+        });
+    is_null_code
         && !crate::operator_continuation::is_installed_level(jitcode_index)
         && !crate::ctor_continuation::is_installed_level(jitcode_index)
         && !crate::jitcode_dispatch::send_ex_continuation_is_installed_level(jitcode_index)
@@ -2193,7 +2257,7 @@ pub(crate) fn seed_virtualizable_boxes(
             input_oprefs.push(null_ref);
         }
     }
-    let array_lengths = vec![array_len];
+    let array_lengths = [array_len];
     // `virtualizable.py load_list_of_boxes`: each box carries its concrete
     // (heap read for portal entry / resume-data stream for bridge entry).
     // Callers pass an empty slice to leave InputArg/`*FrontendOp` boxes
@@ -2382,11 +2446,141 @@ pub fn frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
 /// from the result (rather than merely reading them) needs to tell the two
 /// apart, or it builds a frame whose every register is unset and hands it on as
 /// if it were complete.
+/// Cached form of [`try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc`]
+/// backed by `PyJitCodePayload::op_marker_facts_at` so hot guard-capture and
+/// helper-pause paths avoid re-decoding `LivenessIterator` and allocating three
+/// `Vec<u32>`s on every call.
+pub(crate) fn try_frame_liveness_reg_indices_cached(
+    jitcode_index: i32,
+    carried_jitcode_pc: i32,
+) -> Option<std::sync::Arc<FrameLivenessRegIndices>> {
+    if jitcode_index >= 0 && carried_jitcode_pc >= 0 {
+        let fast = METAINTERP_SD.with(|r| {
+            let sd = r.borrow();
+            sd.jitcodes
+                .get(jitcode_index as usize)
+                .filter(|entry| !entry.payload.is_skeleton())
+                .and_then(|entry| {
+                    entry
+                        .payload
+                        .op_marker_facts_at(carried_jitcode_pc as usize)
+                })
+                .and_then(|slot| slot.liveness_reg_indices.get())
+                .map(std::sync::Arc::clone)
+        });
+        if let Some(cached) = fast {
+            return Some(cached);
+        }
+    }
+    let payload = jitcode_payload_at(jitcode_index)?;
+    let slot = (carried_jitcode_pc >= 0)
+        .then(|| payload.op_marker_facts_at(carried_jitcode_pc as usize))
+        .flatten();
+    if let Some(slot) = slot
+        && let Some(cached) = slot.liveness_reg_indices.get()
+    {
+        return Some(std::sync::Arc::clone(cached));
+    }
+    let decoded = try_frame_liveness_reg_indices_uncached(&payload, carried_jitcode_pc)?;
+    let arc = std::sync::Arc::new(decoded);
+    if let Some(slot) = slot {
+        let _ = slot.liveness_reg_indices.set(std::sync::Arc::clone(&arc));
+    }
+    Some(arc)
+}
+
+/// Zero-`Arc`-clone reader for [`try_frame_liveness_reg_indices_cached`]:
+/// borrows the cached [`FrameLivenessRegIndices`] directly under `METAINTERP_SD`
+/// on hits, falling back to the uncached decode path on cold misses.
+#[inline]
+pub(crate) fn with_frame_liveness_reg_indices_cached<R>(
+    jitcode_index: i32,
+    carried_jitcode_pc: i32,
+    f: impl FnOnce(Option<&FrameLivenessRegIndices>) -> R,
+) -> R {
+    let mut f = Some(f);
+    if jitcode_index >= 0 && carried_jitcode_pc >= 0 {
+        let fast = METAINTERP_SD.with(|r| {
+            let sd = r.borrow();
+            let cached = sd
+                .jitcodes
+                .get(jitcode_index as usize)
+                .filter(|entry| !entry.payload.is_skeleton())
+                .and_then(|entry| {
+                    entry
+                        .payload
+                        .op_marker_facts_at(carried_jitcode_pc as usize)
+                })
+                .and_then(|slot| slot.liveness_reg_indices.get())?;
+            Some((f.take().expect("closure taken once"))(Some(
+                cached.as_ref(),
+            )))
+        });
+        if let Some(res) = fast {
+            return res;
+        }
+    }
+    let owned = try_frame_liveness_reg_indices_cached(jitcode_index, carried_jitcode_pc);
+    (f.take().expect("closure not yet taken"))(owned.as_deref())
+}
+
+/// True when `jitcode_index` resolves to a published `PyJitCode` whose
+/// `code_ptr` is null, without cloning the `Arc<PyJitCode>`.
+#[inline]
+pub(crate) fn jitcode_has_null_code_ptr(jitcode_index: i32) -> bool {
+    if jitcode_index < 0 {
+        return false;
+    }
+    METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.jitcodes
+            .get(jitcode_index as usize)
+            .is_some_and(|entry| entry.payload.code_ptr.is_null())
+    })
+}
+
+/// True when `jitcode_index` resolves to a published `PyJitCode` whose
+/// `code_ptr` is non-null, without cloning the `Arc<PyJitCode>`.
+#[inline]
+pub(crate) fn jitcode_has_nonnull_code_ptr(jitcode_index: i32) -> bool {
+    if jitcode_index < 0 {
+        return false;
+    }
+    METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.jitcodes
+            .get(jitcode_index as usize)
+            .is_some_and(|entry| !entry.payload.code_ptr.is_null())
+    })
+}
+
+/// Cached zero-clone form of [`frame_liveness_reg_indices_by_bank_at_with_jitcode_pc`],
+/// returning a shared empty `Arc` when the coordinate is unresolvable.
+pub(crate) fn frame_liveness_reg_indices_cached(
+    jitcode_index: i32,
+    carried_jitcode_pc: i32,
+) -> std::sync::Arc<FrameLivenessRegIndices> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<FrameLivenessRegIndices>> =
+        std::sync::OnceLock::new();
+    try_frame_liveness_reg_indices_cached(jitcode_index, carried_jitcode_pc).unwrap_or_else(|| {
+        std::sync::Arc::clone(
+            EMPTY.get_or_init(|| std::sync::Arc::new(FrameLivenessRegIndices::default())),
+        )
+    })
+}
+
 pub fn try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
     jitcode_index: i32,
     carried_jitcode_pc: i32,
 ) -> Option<FrameLivenessRegIndices> {
-    let payload = jitcode_payload_at(jitcode_index)?;
+    try_frame_liveness_reg_indices_cached(jitcode_index, carried_jitcode_pc)
+        .map(|arc| (*arc).clone())
+}
+
+fn try_frame_liveness_reg_indices_uncached(
+    payload: &crate::pyjitcode::PyJitCodePayload,
+    carried_jitcode_pc: i32,
+) -> Option<FrameLivenessRegIndices> {
     METAINTERP_SD.with(|r| {
         let sd = r.borrow();
         // No Python-pc reconstruction is available here: an absent carried
@@ -2937,6 +3131,51 @@ pub(crate) fn const_ref_slots_from_pc_exact(jitcode_index: i32, pc: i32) -> Vec<
 /// frame/ec colors from the current MIFrame's own red inputs. Root bridge
 /// setup keeps `ec` in its second root inputarg, outside the resumed
 /// MIFrame's semantic register bank.
+/// Recover the portal `ec` red for a bridge.
+///
+/// The translated portal jitcode is installed with degenerate
+/// `portal_ec_reg = u16::MAX` (`from_core_degenerate`), so the color
+/// lookup below is usually empty. The peel still carries `ec` as a
+/// loop-carried red; when the failing guard snapshotted that box it
+/// sits in `fail_values` and must be rebound as the matching bridge
+/// inputarg. A residual `getexecutioncontext` would leave a Call after
+/// opt; a missing box becomes `OpRef::NONE` and `close_bridge` panics
+/// in `arg_to_box`.
+fn recover_bridge_execution_context(
+    ctx: &mut majit_metainterp::TraceCtx,
+    portal_ec_reg: u16,
+    bridge_registers_r: &[OpRef],
+    fail_values: &[i64],
+    fail_types: &[Type],
+) -> OpRef {
+    if portal_ec_reg != u16::MAX
+        && let Some(&op) = bridge_registers_r.get(portal_ec_reg as usize)
+        && !op.is_none()
+    {
+        return op;
+    }
+    let ec_ptr = pyre_interpreter::call::getexecutioncontext() as i64;
+    if ec_ptr == 0 {
+        return OpRef::NONE;
+    }
+    for (i, (&val, &ty)) in fail_values.iter().zip(fail_types.iter()).enumerate() {
+        if ty == Type::Ref && val == ec_ptr {
+            return OpRef::input_arg_typed(i as u32, Type::Ref);
+        }
+    }
+    for &op in bridge_registers_r {
+        if op.is_none() {
+            continue;
+        }
+        if let Some(majit_ir::Value::Ref(r)) = ctx.concrete_of_opref(op)
+            && r.0 as i64 == ec_ptr
+        {
+            return op;
+        }
+    }
+    ctx.const_ref(ec_ptr)
+}
+
 pub fn portal_red_regs_at(jitcode_index: i32) -> (u16, u16) {
     ensure_finish_setup();
     METAINTERP_SD.with(|r| {
@@ -3258,6 +3497,18 @@ pub(crate) fn resume_pc_hides_pop_dests(jitcode_index: i32, jit_pc: i32) -> bool
         return false;
     }
     let pc = jit_pc as usize;
+    if jitcode_index >= 0 {
+        let fast = METAINTERP_SD.with(|r| {
+            let sd = r.borrow();
+            sd.jitcodes
+                .get(jitcode_index as usize)
+                .and_then(|entry| entry.payload.op_marker_facts_at(pc))
+                .and_then(|slot| slot.resume_pc_hides_pop_dests.get().copied())
+        });
+        if let Some(cached) = fast {
+            return cached;
+        }
+    }
     if let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index)
         && let Some(slot) = pjc.op_marker_facts_at(pc)
     {
@@ -6771,6 +7022,22 @@ fn quasi_immut_descr(ctx: &mut TraceCtx, obj: OpRef, descr: &DescrRef) -> Option
     let Some(struct_ptr) = concrete_gc_ptr(ctx, obj) else {
         return None;
     };
+    quasi_immut_descr_for_struct(struct_ptr, descr, None)
+}
+
+/// `quasiimmut.py QuasiImmutDescr` for a concrete struct pointer.
+///
+/// The portal dispatcher records `record_quasiimmut_field` without a
+/// `TraceCtx` box, so it calls this with the live pointer. `constantfieldbox`
+/// is `None` until the caller has installed the watcher and re-read the field.
+pub fn quasi_immut_descr_for_struct(
+    struct_ptr: i64,
+    descr: &DescrRef,
+    constantfieldbox: Option<majit_ir::Value>,
+) -> Option<DescrRef> {
+    if struct_ptr == 0 || struct_ptr == usize::MAX as i64 {
+        return None;
+    }
     let index = descr.index();
     // The index decides which type `struct_ptr` is cast to, so an unrecognised
     // one must fail loudly rather than reinterpret a headerless map-node
@@ -6799,7 +7066,7 @@ fn quasi_immut_descr(ctx: &mut TraceCtx, obj: OpRef, descr: &DescrRef) -> Option
         descr.clone(),
         struct_ptr as u64,
         std::sync::Arc::new(RecordedQuasiImmut(qmut)),
-        None,
+        constantfieldbox,
     )))
 }
 
@@ -7965,14 +8232,6 @@ impl PyreMeta {
     }
 }
 
-pub(crate) fn boxed_slot_i64_for_type(slot_type: Type, raw: i64) -> PyObjectRef {
-    match slot_type {
-        Type::Int => w_int_new(raw),
-        Type::Float => pyre_object::floatobject::w_float_new(f64::from_bits(raw as u64)),
-        Type::Ref | Type::Void => raw as PyObjectRef,
-    }
-}
-
 /// virtualizable.py `lst[j] = reader.load_next_value_of_type(ARRAYITEMTYPE)`:
 /// pyre's `locals_cells_stack_w` array item type is GCREF, so every write to
 /// a frame slot must produce a boxed PyObjectRef regardless of the label's
@@ -8692,149 +8951,173 @@ impl PyreSym {
                     array_len = existing_array;
                 }
             }
-            // pyjitpl.py initialize_virtualizable parity: the concrete
-            // half of virtualizable_boxes at portal entry comes from a live
-            // heap read (vinfo.read_boxes(cpu, virtualizable, 0)). There is
-            // no resume-data stream at root-trace start.
-            let info = crate::frame_layout::build_pyframe_virtualizable_info();
-            // Static fields inputargs at FIRST_VABLE_SCALAR_IDX..+NUM_VABLE_SCALARS.
-            // virtualizable_boxes carries vable static fields only — non-vable
-            // extra reds (e.g. `ec`) sit between frame and vable scalars in the
-            // inputarg space (`pyjitpl.py:2957 redboxes` then `:2964
-            // + virtualizable_boxes`) and never enter the shadow. Per-slot
-            // type follows `info.static_fields[i].field_type` so the OpRef
-            // variant matches RPython's BoxInt/BoxRef inputarg classes.
+            let live_frame_addr = self.current_live_vable_frame();
             let first = crate::virtualizable_gen::FIRST_VABLE_SCALAR_IDX;
-            let scalar_oprefs: Vec<OpRef> = (0..num_vable_scalars)
-                .map(|i| {
-                    let pos = first + i as u32;
-                    let tp = info.static_fields[i].field_type;
-                    OpRef::input_arg_typed(pos, tp)
-                })
-                .collect();
-            // Array items inputargs at base..base + array_len. Items are
-            // W_Root (Ref) per `array_item_type = Ref` in virtualizable_gen.
-            // `read_boxes` walks `len(lst)`, not the live valuestackdepth
-            // window, so the InputArg stream covers the full heap array.
-            let array_items: Vec<OpRef> = (0..array_len)
-                .map(|i| OpRef::input_arg_ref(base + i as u32))
-                .collect();
-            // SYM_FRAME_IDX is the virtualizable identity (Ref).
             let vable_ref = OpRef::input_arg_ref(crate::virtualizable_gen::SYM_FRAME_IDX);
-            let array_lengths = [array_len];
-            let (input_values, vable_ref_value) = if concrete_frame != 0 {
-                // virtualizable.py `read_boxes` reads the live virtualizable.
-                // The walker's `concrete_frame` is the `snapshot_for_tracing`
-                // copy. Tracing aliases that copy's `debugdata` to this
-                // frame's payload (`pyframe.py` one object); array slots
-                // are still a distinct copy. Seeding statics from the live
-                // object keeps `_establish_nullity` (`pyjitpl.py`) from
-                // `replace_box`ing the debugdata InputArg with ConstPtr(0)
-                // when the copy has not published one. Identity was already
-                // the live frame (`vable_ref_value` below). `flush_to_frame`
-                // already rereads pointer statics from
-                // `current_live_vable_frame`.
-                let read_ptr = {
-                    let live = self.current_live_vable_frame();
-                    if live != 0 { live } else { concrete_frame }
-                };
-                let boxes = unsafe { info.read_boxes(read_ptr as *const u8, &array_lengths) };
-                let (static_boxes, mut items_left) = boxes.split_at(info.static_fields.len());
-                let mut values = Vec::with_capacity(num_vable_scalars + array_len);
-                for (field, bits) in info.static_fields.iter().zip(static_boxes) {
-                    values.push(value_for_slot(field.field_type, *bits));
-                }
-                for (array, &length) in info.array_fields.iter().zip(&array_lengths) {
-                    let (items, rest) = items_left.split_at(length);
-                    items_left = rest;
-                    let item_ty = array.item_type;
-                    for (item_idx, bits) in items.iter().enumerate() {
-                        // Seed a tagged-immediate local as the heap `W_IntObject`
-                        // it stands for, so the recorded body reads it through the
-                        // flag-false `GuardClass`+immutable `GetfieldGc` arm rather than
-                        // the tagged `CastPtrToInt`+`IntAnd` arm. The runtime
-                        // (`execute_assembler`) converts the live frame's local
-                        // slots to heap boxes before the compiled loop reads them;
-                        // the tracer reads the same live slots, which can still
-                        // hold tagged immediates, so the same conversion must run
-                        // here at record time. Only the locals region is converted
-                        // (cells/free vars and stack temps stay untouched).
-                        if pyre_object::tagged_int::CAN_BE_TAGGED
-                            && item_ty == Type::Ref
-                            && item_idx < nlocals
-                        {
-                            let obj = *bits as pyre_object::PyObjectRef;
-                            if !obj.is_null() && pyre_object::tagged_int::is_tagged_int(obj) {
-                                let value = pyre_object::tagged_int::untag_int(obj);
-                                let heap = pyre_object::intobject::w_int_new_unique(value);
-                                values.push(majit_ir::Value::Ref(majit_ir::GcRef(heap as usize)));
-                                continue;
-                            }
-                        }
-                        values.push(value_for_slot(item_ty, *bits));
-                    }
-                }
-                while values.len() < num_vable_scalars + array_len {
-                    values.push(majit_ir::Value::Ref(majit_ir::GcRef::NULL));
-                }
-                // Bake the virtualizable identity against the
-                // LIVE interpreter frame (the frame the compiled loop runs on).
-                // `read_boxes` above already ran on that object
-                // (`pyjitpl.py` `initialize_virtualizable`). Falls back to
-                // `concrete_frame` when no live frame was threaded
-                // (unit-test / init-before-run path).
-                let vable_identity_addr = {
-                    let live = self.current_live_vable_frame();
-                    if live != 0 { live } else { concrete_frame }
-                };
-                (
-                    values,
-                    majit_ir::Value::Ref(majit_ir::GcRef(vable_identity_addr)),
-                )
+            let already_seeded_by_portal = concrete_frame != 0
+                && live_frame_addr != 0
+                && base == first + num_vable_scalars as u32
+                && ctx.virtualizable_array_lengths() == Some(&[array_len][..])
+                && ctx.virtualizable_heap_ptr() == Some(live_frame_addr as *const u8)
+                && ctx.virtualizable_box_at(num_vable_scalars + array_len) == Some(vable_ref)
+                && ctx.virtualizable_box_at(0)
+                    == Some(OpRef::input_arg_typed(
+                        first,
+                        crate::frame_layout::build_pyframe_virtualizable_info().static_fields[0]
+                            .field_type,
+                    ))
+                && (!pyre_object::tagged_int::CAN_BE_TAGGED || nlocals == 0);
+            if already_seeded_by_portal {
+                // `initialize_virtualizable_write_ctx` already ran `info.read_boxes`
+                // on `live_frame_addr` and seeded the exact same InputArg boxes and
+                // concrete values; only switch the heap mirror pointer to the walk's
+                // `concrete_frame` copy.
+                ctx.set_virtualizable_heap_ptr(concrete_frame as *const u8);
             } else {
-                (Vec::new(), majit_ir::Value::Void)
-            };
-            crate::state::seed_virtualizable_boxes(
-                ctx,
-                vable_ref,
-                vable_ref_value,
-                &scalar_oprefs,
-                &array_items,
-                array_len,
-                &input_values,
-                concrete_frame as *const u8,
-            );
-            // history.py `*FrontendOp._resref` parity: give every ref
-            // input arg its runtime value on the recorder value channel (shared
-            // across the outer walk and every inlined sub-walk), not only in the
-            // per-frame register shadow / vable cache.  An inlined callee that
-            // reads a loop-invariant OUTER inputarg — e.g. `getfield_gc_r` off a
-            // portal-frame input reached through `sys._getframe` — records the
-            // load with `box_value(inputarg)` resolvable, so the load result is
-            // stamped and a blackhole-resume image can recover it.  Ref-only:
-            // int/float locals reconstruct through their own concrete shadows,
-            // and input args are never `is_constant()`, so folding gates are
-            // untouched.
-            for (i, opref) in scalar_oprefs.iter().enumerate() {
-                if let Some(majit_ir::Value::Ref(_)) = input_values.get(i).copied() {
-                    ctx.try_set_opref_concrete(*opref, input_values[i]);
-                }
-            }
-            for (j, opref) in array_items.iter().enumerate() {
-                if let Some(v @ majit_ir::Value::Ref(r)) =
-                    input_values.get(num_vable_scalars + j).copied()
-                {
-                    // Same hole as the Void seed above: a live-prefix
-                    // stack InputArg whose snapshot word is 0 is not a
-                    // PUSH_NULL. Stamping it would clobber the heap set.
-                    if r.is_null() && j >= nlocals {
-                        continue;
+                // pyjitpl.py initialize_virtualizable parity: the concrete
+                // half of virtualizable_boxes at portal entry comes from a live
+                // heap read (vinfo.read_boxes(cpu, virtualizable, 0)). There is
+                // no resume-data stream at root-trace start.
+                let info = crate::frame_layout::build_pyframe_virtualizable_info();
+                // Static fields inputargs at FIRST_VABLE_SCALAR_IDX..+NUM_VABLE_SCALARS.
+                // virtualizable_boxes carries vable static fields only — non-vable
+                // extra reds (e.g. `ec`) sit between frame and vable scalars in the
+                // inputarg space (`pyjitpl.py:2957 redboxes` then `:2964
+                // + virtualizable_boxes`) and never enter the shadow. Per-slot
+                // type follows `info.static_fields[i].field_type` so the OpRef
+                // variant matches RPython's BoxInt/BoxRef inputarg classes.
+                let scalar_oprefs: Vec<OpRef> = (0..num_vable_scalars)
+                    .map(|i| {
+                        let pos = first + i as u32;
+                        let tp = info.static_fields[i].field_type;
+                        OpRef::input_arg_typed(pos, tp)
+                    })
+                    .collect();
+                // Array items inputargs at base..base + array_len. Items are
+                // W_Root (Ref) per `array_item_type = Ref` in virtualizable_gen.
+                // `read_boxes` walks `len(lst)`, not the live valuestackdepth
+                // window, so the InputArg stream covers the full heap array.
+                let array_items: Vec<OpRef> = (0..array_len)
+                    .map(|i| OpRef::input_arg_ref(base + i as u32))
+                    .collect();
+                let array_lengths = [array_len];
+                let (input_values, vable_ref_value) = if concrete_frame != 0 {
+                    // virtualizable.py `read_boxes` reads the live virtualizable.
+                    // The walker's `concrete_frame` is the `snapshot_for_tracing`
+                    // copy. Tracing aliases that copy's `debugdata` to this
+                    // frame's payload (`pyframe.py` one object); array slots
+                    // are still a distinct copy. Seeding statics from the live
+                    // object keeps `_establish_nullity` (`pyjitpl.py`) from
+                    // `replace_box`ing the debugdata InputArg with ConstPtr(0)
+                    // when the copy has not published one. Identity was already
+                    // the live frame (`vable_ref_value` below). `flush_to_frame`
+                    // already rereads pointer statics from
+                    // `current_live_vable_frame`.
+                    let read_ptr = if live_frame_addr != 0 {
+                        live_frame_addr
+                    } else {
+                        concrete_frame
+                    };
+                    let boxes = unsafe { info.read_boxes(read_ptr as *const u8, &array_lengths) };
+                    let (static_boxes, mut items_left) = boxes.split_at(info.static_fields.len());
+                    let mut values = Vec::with_capacity(num_vable_scalars + array_len);
+                    for (field, bits) in info.static_fields.iter().zip(static_boxes) {
+                        values.push(value_for_slot(field.field_type, *bits));
                     }
-                    ctx.try_set_opref_concrete(*opref, v);
+                    for (array, &length) in info.array_fields.iter().zip(&array_lengths) {
+                        let (items, rest) = items_left.split_at(length);
+                        items_left = rest;
+                        let item_ty = array.item_type;
+                        for (item_idx, bits) in items.iter().enumerate() {
+                            // Seed a tagged-immediate local as the heap `W_IntObject`
+                            // it stands for, so the recorded body reads it through the
+                            // flag-false `GuardClass`+immutable `GetfieldGc` arm rather than
+                            // the tagged `CastPtrToInt`+`IntAnd` arm. The runtime
+                            // (`execute_assembler`) converts the live frame's local
+                            // slots to heap boxes before the compiled loop reads them;
+                            // the tracer reads the same live slots, which can still
+                            // hold tagged immediates, so the same conversion must run
+                            // here at record time. Only the locals region is converted
+                            // (cells/free vars and stack temps stay untouched).
+                            if pyre_object::tagged_int::CAN_BE_TAGGED
+                                && item_ty == Type::Ref
+                                && item_idx < nlocals
+                            {
+                                let obj = *bits as pyre_object::PyObjectRef;
+                                if !obj.is_null() && pyre_object::tagged_int::is_tagged_int(obj) {
+                                    let value = pyre_object::tagged_int::untag_int(obj);
+                                    let heap = pyre_object::intobject::w_int_new_unique(value);
+                                    values
+                                        .push(majit_ir::Value::Ref(majit_ir::GcRef(heap as usize)));
+                                    continue;
+                                }
+                            }
+                            values.push(value_for_slot(item_ty, *bits));
+                        }
+                    }
+                    while values.len() < num_vable_scalars + array_len {
+                        values.push(majit_ir::Value::Ref(majit_ir::GcRef::NULL));
+                    }
+                    // Bake the virtualizable identity against the
+                    // LIVE interpreter frame (the frame the compiled loop runs on).
+                    // `read_boxes` above already ran on that object
+                    // (`pyjitpl.py` `initialize_virtualizable`). Falls back to
+                    // `concrete_frame` when no live frame was threaded
+                    // (unit-test / init-before-run path).
+                    let vable_identity_addr = if live_frame_addr != 0 {
+                        live_frame_addr
+                    } else {
+                        concrete_frame
+                    };
+                    (
+                        values,
+                        majit_ir::Value::Ref(majit_ir::GcRef(vable_identity_addr)),
+                    )
+                } else {
+                    (Vec::new(), majit_ir::Value::Void)
+                };
+                crate::state::seed_virtualizable_boxes(
+                    ctx,
+                    vable_ref,
+                    vable_ref_value,
+                    &scalar_oprefs,
+                    &array_items,
+                    array_len,
+                    &input_values,
+                    concrete_frame as *const u8,
+                );
+                // history.py `*FrontendOp._resref` parity: give every ref
+                // input arg its runtime value on the recorder value channel (shared
+                // across the outer walk and every inlined sub-walk), not only in the
+                // per-frame register shadow / vable cache.  An inlined callee that
+                // reads a loop-invariant OUTER inputarg — e.g. `getfield_gc_r` off a
+                // portal-frame input reached through `sys._getframe` — records the
+                // load with `box_value(inputarg)` resolvable, so the load result is
+                // stamped and a blackhole-resume image can recover it.  Ref-only:
+                // int/float locals reconstruct through their own concrete shadows,
+                // and input args are never `is_constant()`, so folding gates are
+                // untouched.
+                for (i, opref) in scalar_oprefs.iter().enumerate() {
+                    if let Some(majit_ir::Value::Ref(_)) = input_values.get(i).copied() {
+                        ctx.try_set_opref_concrete(*opref, input_values[i]);
+                    }
                 }
-            }
-            if let majit_ir::Value::Ref(_) = vable_ref_value {
-                ctx.try_set_opref_concrete(vable_ref, vable_ref_value);
+                for (j, opref) in array_items.iter().enumerate() {
+                    if let Some(v @ majit_ir::Value::Ref(r)) =
+                        input_values.get(num_vable_scalars + j).copied()
+                    {
+                        // Same hole as the Void seed above: a live-prefix
+                        // stack InputArg whose snapshot word is 0 is not a
+                        // PUSH_NULL. Stamping it would clobber the heap set.
+                        if r.is_null() && j >= nlocals {
+                            continue;
+                        }
+                        ctx.try_set_opref_concrete(*opref, v);
+                    }
+                }
+                if let majit_ir::Value::Ref(_) = vable_ref_value {
+                    ctx.try_set_opref_concrete(vable_ref, vable_ref_value);
+                }
             }
         }
     }
@@ -9196,7 +9479,13 @@ impl PyreJitState {
 
     fn frame_ptr(&self) -> Option<*mut u8> {
         let frame = self.live_frame();
-        (frame != 0).then_some(frame as *mut u8)
+        // An abort writeback can leave a leftover integer in `frame`
+        // (0, or a small/unaligned word). Those are not PyFrame
+        // pointers; refuse them so last_instr restore cannot fault.
+        if frame < 0x1000 || frame % std::mem::align_of::<PyFrame>() != 0 {
+            return None;
+        }
+        Some(frame as *mut u8)
     }
 
     fn frame_array(&self, offset: usize) -> Option<&pyre_object::FixedObjectArray> {
@@ -9265,42 +9554,6 @@ impl PyreJitState {
         }
     }
 
-    fn restore_single_frame(&mut self, meta: &PyreMeta, values: &[i64]) {
-        let Some(&frame) = values.first() else {
-            return;
-        };
-        self.publish_frame(frame as usize);
-        if values.len() == 1 {
-            return;
-        }
-        if meta.has_virtualizable {
-            self.restore_virtualizable_i64(values);
-        } else {
-            let nlocals = self.local_count();
-            let stack_only = self.valuestackdepth().saturating_sub(nlocals);
-            let mut idx = 1;
-            for local_idx in 0..nlocals {
-                if idx < values.len() {
-                    let slot_type = meta.slot_types.get(local_idx).copied().unwrap_or(Type::Ref);
-                    let _ = self
-                        .set_local_at(local_idx, boxed_slot_i64_for_type(slot_type, values[idx]));
-                }
-                idx += 1;
-            }
-            for i in 0..stack_only {
-                if idx < values.len() {
-                    let slot_type = meta
-                        .slot_types
-                        .get(nlocals + i)
-                        .copied()
-                        .unwrap_or(Type::Ref);
-                    let _ = self.set_stack_at(i, boxed_slot_i64_for_type(slot_type, values[idx]));
-                }
-                idx += 1;
-            }
-        }
-    }
-
     pub fn local_at(&self, idx: usize) -> Option<PyObjectRef> {
         self.locals_cells_stack_array()
             .and_then(|arr| arr.as_slice().get(idx).copied())
@@ -9361,32 +9614,32 @@ impl PyreJitState {
     // directly to the heap.  These accessors do the same via frame_ptr.
 
     pub fn last_instr_as_usize(&self) -> usize {
-        let frame_ptr = self
-            .frame_ptr()
-            .expect("PyreJitState.frame must point to a valid PyFrame");
+        let Some(frame_ptr) = self.frame_ptr() else {
+            return 0;
+        };
         unsafe { (*(frame_ptr as *const PyFrame)).last_instr as usize }
     }
 
     pub fn set_last_instr(&mut self, value: usize) {
-        let frame_ptr = self
-            .frame_ptr()
-            .expect("PyreJitState.frame must point to a valid PyFrame");
+        let Some(frame_ptr) = self.frame_ptr() else {
+            return;
+        };
         unsafe {
             (*(frame_ptr as *mut PyFrame)).last_instr = value as isize;
         }
     }
 
     pub fn next_instr(&self) -> usize {
-        let frame_ptr = self
-            .frame_ptr()
-            .expect("PyreJitState.frame must point to a valid PyFrame");
+        let Some(frame_ptr) = self.frame_ptr() else {
+            return 0;
+        };
         unsafe { (&*(frame_ptr as *const PyFrame)).next_instr() }
     }
 
     pub fn set_next_instr(&mut self, value: usize) {
-        let frame_ptr = self
-            .frame_ptr()
-            .expect("PyreJitState.frame must point to a valid PyFrame");
+        let Some(frame_ptr) = self.frame_ptr() else {
+            return;
+        };
         unsafe {
             (&mut *(frame_ptr as *mut PyFrame)).set_last_instr_from_next_instr(value);
         }
@@ -9394,14 +9647,11 @@ impl PyreJitState {
 
     pub fn valuestackdepth(&self) -> usize {
         self.read_frame_usize(PYFRAME_VALUESTACKDEPTH_OFFSET)
-            .expect("PyreJitState.frame must point to a valid PyFrame")
+            .unwrap_or(0)
     }
 
     pub fn set_valuestackdepth(&mut self, value: usize) {
-        assert!(
-            self.write_frame_usize(PYFRAME_VALUESTACKDEPTH_OFFSET, value),
-            "PyreJitState.frame must point to a valid PyFrame"
-        );
+        let _ = self.write_frame_usize(PYFRAME_VALUESTACKDEPTH_OFFSET, value);
     }
 
     /// Null the locals_cells_stack slots at and above `depth`, the
@@ -9416,8 +9666,7 @@ impl PyreJitState {
 
     /// Read the code pointer (pycode) from the heap frame.
     pub fn pycode_as_usize(&self) -> usize {
-        self.read_frame_usize(PYFRAME_PYCODE_OFFSET)
-            .expect("PyreJitState.frame must point to a valid PyFrame")
+        self.read_frame_usize(PYFRAME_PYCODE_OFFSET).unwrap_or(0)
     }
 
     /// Read the execution context red independently of the virtualizable frame.
@@ -9441,9 +9690,9 @@ impl PyreJitState {
 
     /// Read the namespace pointer from the heap frame.
     pub fn namespace_as_usize(&self) -> usize {
-        let frame_ptr = self
-            .frame_ptr()
-            .expect("PyreJitState.frame must point to a valid PyFrame");
+        let Some(frame_ptr) = self.frame_ptr() else {
+            return 0;
+        };
         unsafe {
             (&*(frame_ptr as *const pyre_interpreter::pyframe::PyFrame)).get_w_globals() as usize
         }
@@ -9452,10 +9701,7 @@ impl PyreJitState {
     /// Write the pycode pointer to the heap frame.
     /// virtualizable.py write_boxes: ALL static fields written.
     pub fn set_pycode(&mut self, value: usize) {
-        assert!(
-            self.write_frame_usize(PYFRAME_PYCODE_OFFSET, value),
-            "PyreJitState.frame must point to a valid PyFrame"
-        );
+        let _ = self.write_frame_usize(PYFRAME_PYCODE_OFFSET, value);
     }
 
     /// Compatibility wrapper for older callers that still speak in
@@ -9468,9 +9714,9 @@ impl PyreJitState {
     /// allocation failure is returned. `ExecutionContext.settrace` reaches
     /// the same debug block through frame force.
     pub fn set_namespace(&mut self, value: usize) -> Result<(), pyre_interpreter::PyError> {
-        let frame_ptr = self
-            .frame_ptr()
-            .expect("PyreJitState.frame must point to a valid PyFrame");
+        let Some(frame_ptr) = self.frame_ptr() else {
+            return Ok(());
+        };
         unsafe {
             (&mut *(frame_ptr as *mut pyre_interpreter::pyframe::PyFrame))
                 .set_w_globals(value as pyre_object::PyObjectRef)?;
@@ -9495,47 +9741,6 @@ impl PyreJitState {
                 .read_frame_usize(PYFRAME_VALUESTACKDEPTH_OFFSET)
                 .is_some()
             && self.locals_cells_stack_array().is_some()
-    }
-
-    /// virtualizable.py write_from_resume_data_partial parity.
-    ///
-    /// Restores virtualizable array slots from the fail_args layout:
-    ///   [frame, scalars..., active_locals..., active_stack...]
-    ///
-    /// interp_jit.py:25 declares locals_cells_stack_w as a single
-    /// virtualizable array with uniform ARRAYITEMTYPE = GCREF.
-    /// resume.py:1408 calls write_from_resume_data_partial which loops
-    /// over the array calling reader.load_next_value_of_type(GCREF),
-    /// i.e. reader.next_ref() — every slot is a GCREF pointer.
-    ///
-    /// The raw i64 values here are already PyObjectRef pointers from
-    /// the backend's Ref register bank. Write them directly without
-    /// per-slot type dispatch.
-    fn restore_virtualizable_i64(&mut self, values: &[i64]) {
-        let mut idx = crate::virtualizable_gen::virt_restore_scalars_raw(self, values);
-        self.publish_frame(self.frame);
-
-        // virtualizable.py:134-137:
-        //   for ARRAYITEMTYPE, fieldname in unroll_array_fields:
-        //       lst = getattr(virtualizable, fieldname)
-        //       for j in range(len(lst)):
-        //           lst[j] = reader.load_next_value_of_type(ARRAYITEMTYPE)
-        // ARRAYITEMTYPE is always GCREF for locals_cells_stack_w.
-        let nlocals = self.local_count();
-        for i in 0..nlocals {
-            if idx < values.len() {
-                let _ = self.set_local_at(i, values[idx] as PyObjectRef);
-            }
-            idx += 1;
-        }
-
-        let stack_only = self.valuestackdepth().saturating_sub(nlocals);
-        for i in 0..stack_only {
-            if idx < values.len() {
-                let _ = self.set_stack_at(i, values[idx] as PyObjectRef);
-            }
-            idx += 1;
-        }
     }
 
     fn import_virtualizable_state(&mut self, boxes: &[i64], array_lengths: &[usize]) -> bool {
@@ -11839,16 +12044,11 @@ fn materialize_concrete_virtual_ptr(
             if ptr == 0 {
                 return majit_ir::GcRef::NULL;
             }
-            // Pyre adaptation: bh_new_with_vtable writes vtable at
-            // vtable_offset but PyObject.w_class needs separate init
-            // (`PyObject.w_class` in pyobject.rs).
-            //
-            // `w_class_obj()` — not `get_instantiate(vtable)` — is the source:
-            // a vtable word is only a `PyType` pointer for a pyre object
-            // descr.  `JitVirtualRef` carries the `jit_virtual_ref_vtable`
-            // type-id constant there (`virtualref.py:21-23`) and its offset-8
-            // slot is `virtual_token`, not `w_class`, so it returns None and
-            // this seeding is skipped.
+            // `bh_new_with_vtable` writes the type word and, when the
+            // backend has a class-word offset, `resolve_w_class_obj`.
+            // `materialize_resumed_pyframe_block` writes only the type
+            // word, so seed `w_class` here for that path.
+            // `JitVirtualRef` resolves to None (`virtualref.py`).
             let gcref = majit_ir::GcRef(ptr as usize);
             // VirtualInfo.allocate stores the struct in virtuals_cache before setfields so a circular reference resolves to it
             cache.set_concrete_ptr(vidx, gcref);
@@ -12583,6 +12783,11 @@ impl JitState for PyreJitState {
         // pyre `concrete_locals` / `concrete_stack` mirror is filled at seed
         // and is not updated by `setarrayitem_vable`, so it lags the traced
         // body (e.g. `i` still the header value after `i = i + 1`).
+        // Portal interpret (`pypyjit_create_sym`) never fills
+        // `concrete_locals`. Inventing `PY_NULL` for those slots makes
+        // `restore_values` wipe function locals (`i`, `total`) after
+        // CloseLoop. Residuals already mutated the live PyFrame, so read
+        // it when the box and the seed mirror are both empty.
         let array_slots = live_arg_boxes.len().saturating_sub(num_scalars);
         for slot in 0..array_slots {
             let vable_idx = num_vable_scalars + slot;
@@ -12595,24 +12800,31 @@ impl JitState for PyreJitState {
                         .and_then(|opref| ctx.box_value(*opref))
                 })
                 .unwrap_or_else(|| {
-                    let concrete = if slot < sym.nlocals {
-                        sym.concrete_locals
-                            .get(slot)
-                            .copied()
-                            .unwrap_or(ConcreteValue::Ref(PY_NULL))
-                    } else {
-                        let stack_idx = slot - sym.nlocals;
-                        let live_stack = sym.valuestackdepth.saturating_sub(sym.nlocals);
-                        if stack_idx < live_stack {
-                            sym.concrete_stack
-                                .get(stack_idx)
+                    if !sym.concrete_locals.is_empty() {
+                        let concrete = if slot < sym.nlocals {
+                            sym.concrete_locals
+                                .get(slot)
                                 .copied()
                                 .unwrap_or(ConcreteValue::Ref(PY_NULL))
                         } else {
-                            ConcreteValue::Ref(PY_NULL)
-                        }
-                    };
-                    Value::Ref(majit_ir::GcRef(concrete.to_pyobj() as usize))
+                            let stack_idx = slot - sym.nlocals;
+                            let live_stack = sym.valuestackdepth.saturating_sub(sym.nlocals);
+                            if stack_idx < live_stack {
+                                sym.concrete_stack
+                                    .get(stack_idx)
+                                    .copied()
+                                    .unwrap_or(ConcreteValue::Ref(PY_NULL))
+                            } else {
+                                ConcreteValue::Ref(PY_NULL)
+                            }
+                        };
+                        Value::Ref(majit_ir::GcRef(concrete.to_pyobj() as usize))
+                    } else if frame_addr != 0 {
+                        let obj = concrete_stack_value(frame_addr, slot).unwrap_or(PY_NULL);
+                        Value::Ref(majit_ir::GcRef(obj as usize))
+                    } else {
+                        Value::Ref(majit_ir::GcRef(PY_NULL as usize))
+                    }
                 });
             values.push(value);
         }
@@ -13261,14 +13473,13 @@ impl JitState for PyreJitState {
                 // `MIFrame::ensure_execution_context`, which reads the thread's own
                 // context instead.
                 let (_, portal_ec_reg) = portal_red_regs_at(frame0.jitcode_index);
-                let bridge_execution_context = (portal_ec_reg != u16::MAX)
-                    .then(|| {
-                        bridge_registers_r
-                            .get(portal_ec_reg as usize)
-                            .copied()
-                            .unwrap_or(OpRef::NONE)
-                    })
-                    .unwrap_or(OpRef::NONE);
+                let bridge_execution_context = recover_bridge_execution_context(
+                    ctx,
+                    portal_ec_reg,
+                    &bridge_registers_r,
+                    fail_values,
+                    fail_types,
+                );
                 // Reconstruct the slot-indexed semantic register file
                 // (`[locals.., stack_tail..]`) from the color-indexed resume decode.
                 // The decode just filled `bridge_registers_r` by abstract-register
@@ -13317,6 +13528,12 @@ impl JitState for PyreJitState {
                     // (non-empty `pcdep_color_slots`) falls to the else branch (per-slot
                     // inversion) instead of reading the color-indexed bank as if it were
                     // slot-indexed.
+                    //
+                    // virtualizable.py `read_boxes`: with no pcdep the jitcode
+                    // Ref colors are not Python local slots (a portal guard's
+                    // `-live-` list starts with the portal reds). Locals come
+                    // from the vable array; stack slots keep the color bank
+                    // and only take the vable image for NONE/null.
                     let prefix_len = semantic_prefix_len.min(bridge_registers_r.len());
                     refill_bridge_mirror_const_ref_slots(
                         ctx,
@@ -13332,7 +13549,11 @@ impl JitState for PyreJitState {
                         .take(semantic_prefix_len)
                     {
                         let slot_is_null_const = matches!(*slot, OpRef::ConstPtr(v) if v == 0);
-                        let want_vable = slot.is_none() || slot_is_null_const;
+                        let got_portal_red = idx < nlocals
+                            && !slot.is_none()
+                            && (*slot == bridge_execution_context
+                                || *slot == OpRef::input_arg_ref(0));
+                        let want_vable = got_portal_red || slot.is_none() || slot_is_null_const;
                         if want_vable {
                             if let Some(v) = vable_array_items.get(idx).copied() {
                                 if !v.is_none() {
@@ -13999,6 +14220,30 @@ impl JitState for PyreJitState {
         })
     }
 
+    fn jitcode_at_resume_index(
+        index: i32,
+    ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
+        if index < 0 {
+            return None;
+        }
+        let index = index as usize;
+        if let Some(portal) = crate::jitcode_runtime::portal_metainterp_jitcode()
+            && portal.try_index() == Some(index)
+        {
+            return Some(portal);
+        }
+        if let Some(canonical) = crate::jitcode_runtime::get_jitcode_by_index(index) {
+            return Some(std::sync::Arc::new(
+                majit_metainterp::jitcode::JitCode::from_canonical((*canonical).clone()),
+            ));
+        }
+        // `resume.py jitcodes[jitcode_pos]`: function-entry traces number
+        // the per-CodeObject body (`run_perfn_walk`). Those live in
+        // `METAINTERP_SD.jitcodes` above the build-time table, which is
+        // also how `blackhole_from_resumedata` resolves the same index.
+        pyjitcode_for_jitcode_index(index as i32).map(|pjc| std::sync::Arc::clone(&pjc.jitcode))
+    }
+
     /// pyjitpl.py `handle_guard_failure` → `_prepare_resume_from_failure` →
     /// `interpret()` from the rebuilt resume framestack (`resume.py`
     /// `rebuild_from_resumedata`, one MIFrame per jitcode header). Generated
@@ -14131,28 +14376,30 @@ impl JitState for PyreJitState {
         }
     }
 
+    fn restore_banked(&mut self, _meta: &Self::Meta, _int_values: &[i64], ref_values: &[i64]) {
+        // `resume.py decode_box` / `warmspot.py handle_jitexception`: CRN
+        // restores reds from the typed register banks. Portal reds are
+        // `frame` and `ec` (`interp_jit.py reds = ['frame', 'ec']`), both
+        // GCREF. Blackhole already wrote the virtualizable through
+        // `write_from_resume_data_partial`; int-bank words are not a second
+        // vable layout and must not be stored into `locals_cells_stack_w`.
+        // A ref-bank red is always the live frame (`rebuild_from_resumedata`);
+        // there is no null-pointer skip in `handle_jitexception`.
+        if let Some(&frame) = ref_values.first() {
+            self.publish_frame(frame as usize);
+        }
+        if let Some(&ec) = ref_values.get(1) {
+            self.execution_context = ec as usize;
+        }
+    }
+
     fn restore(&mut self, meta: &Self::Meta, values: &[i64]) {
-        if values.is_empty() {
-            return;
-        }
-
-        // Multi-frame format: [num_frames, size_0, data_0..., size_1, data_1...]
-        // Detect: values[0] is a small number (1-10) = frame count
-        // Legacy: values[0] is a large pointer
-        let first = values[0];
-        if first >= 1 && first <= 10 && values.len() > 2 {
-            let _num_frames = first as usize;
-            let outer_size = values[1] as usize;
-            if outer_size > 0 && 2 + outer_size <= values.len() {
-                // Restore outermost frame only.
-                // Inner frame guard failure → interpreter re-executes callee call.
-                self.restore_single_frame(meta, &values[2..2 + outer_size]);
-                return;
-            }
-        }
-
-        // Legacy single-frame format
-        self.restore_single_frame(meta, values);
+        // Untyped fail_args are TAGBOX liveboxes (`resume.py decode_box`
+        // `assert box.type == kind`). There is no untyped fail_args restore
+        // in upstream: every guard failure resumes through typed `rd_numb`
+        // decoding. Do not sniff `values[0] in 1..=10` as a frame-count
+        // header or write those words into GCREF locals.
+        self.restore_banked(meta, values, &[]);
     }
 
     fn restore_values(&mut self, meta: &Self::Meta, values: &[Value]) {
@@ -15777,6 +16024,44 @@ mod tests {
 
         // The dead stack slot's color must never recover as that slot.
         assert_ne!(invert(stack_map[2]), Some(nlocals + 2));
+    }
+
+    /// `resume.py decode_box` never sniffs a TAGINT livebox as a frame-count
+    /// header. A previous restore path treated `values[0] in 1..=10` as
+    /// `num_frames` and then wrote the remaining words into
+    /// `locals_cells_stack_w` as GCREFs, so unboxed `1` became address 0x1.
+    #[test]
+    fn restore_does_not_treat_a_tagint_livebox_as_a_frame_count() {
+        use pyre_interpreter::pyframe::PyFrame;
+
+        let code = compile_exec("x = 1").expect("test code should compile");
+        let mut frame = PyFrame::new(code).expect("frame allocation");
+        frame.fix_array_ptrs();
+        let frame_ptr = (&mut *frame) as *mut PyFrame as usize;
+        let marker = w_int_new(99);
+
+        let mut state = empty_state();
+        state.frame = frame_ptr;
+        assert!(state.set_local_at(0, marker));
+
+        // Would have been parsed as num_frames=1, outer_size=5, red frame=0.
+        let values = [1i64, 5, 0, 0, 0, 0, 0];
+        <PyreJitState as JitState>::restore(&mut state, &empty_meta(), &values);
+
+        assert_eq!(state.frame, frame_ptr);
+        let kept = state.local_at(0).expect("local 0 stays boxed");
+        assert_eq!(unsafe { w_int_get_value(kept) }, 99);
+
+        // Typed CRN restore reads the frame from the ref bank, not int words.
+        <PyreJitState as JitState>::restore_banked(
+            &mut state,
+            &empty_meta(),
+            &values,
+            &[frame_ptr as i64, 0],
+        );
+        assert_eq!(state.frame, frame_ptr);
+        let kept = state.local_at(0).expect("local 0 stays boxed after banked");
+        assert_eq!(unsafe { w_int_get_value(kept) }, 99);
     }
 
     fn empty_meta() -> PyreMeta {
@@ -20678,6 +20963,7 @@ pub(crate) struct MetainterpSdGuard {
 impl MetainterpSdGuard {
     pub(crate) fn swap(sd: MetaInterpStaticData) -> Self {
         let prev = METAINTERP_SD.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), sd));
+        invalidate_finish_setup();
         Self { prev: Some(prev) }
     }
 }
@@ -20687,6 +20973,7 @@ impl Drop for MetainterpSdGuard {
     fn drop(&mut self) {
         if let Some(prev) = self.prev.take() {
             METAINTERP_SD.with(|slot| *slot.borrow_mut() = prev);
+            invalidate_finish_setup();
         }
     }
 }

@@ -1970,6 +1970,13 @@ impl MiniMarkGC {
         self.is_valid_gc_object(addr) && (self.nursery.contains(addr) || self.oldgen.contains(addr))
     }
 
+    /// Whether `addr` is a live old-generation object owned by this collector
+    /// (excludes nursery addresses).
+    #[inline]
+    pub fn is_old_managed_heap_object(&self, addr: usize) -> bool {
+        self.is_valid_gc_object(addr) && self.oldgen.contains(addr)
+    }
+
     /// Whether this MiniMark allocated `gcref`.
     ///
     /// `incminimark.py` `collect_oldrefs_to_nursery` walks this collector's

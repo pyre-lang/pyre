@@ -4069,29 +4069,45 @@ pub fn sys_modules_dict() -> PyObjectRef {
 }
 
 pub fn set_sys_module(name: &str, module: PyObjectRef) {
-    // Young module pointer into the prebuilt `sys.modules` slot
-    // (`incminimark.py remember_young_pointer_from_prebuilt`).
-    pyre_object::gc_roots::mark_prebuilt_roots_dirty();
-    SYS_MODULES.lock().insert(name.to_string(), module as usize);
     // Keep the Python-visible sys.modules dict in sync.  The read is fresh —
     // the collector walks that cell — but the `dict` moves, and the key string
     // minted below can be the collection that moves it.
     let dict = sys_modules_dict();
-    if !dict.is_null() {
-        let roots = pyre_object::gc_roots::push_roots();
-        let dict_slot = roots.base();
-        let _ = roots.pin_root(dict);
-        let key_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(pyre_object::w_str_new_managed(name));
-        let module_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(module);
-        unsafe {
-            pyre_object::w_dict_store(
-                roots.get(dict_slot),
-                roots.get(key_slot),
-                roots.get(module_slot),
-            );
+    if dict.is_null() {
+        // Bootstrap before `sys.modules` exists: `SYS_MODULES` is the sole
+        // cache and GC root (`incminimark.py remember_young_pointer_from_prebuilt`).
+        pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+        SYS_MODULES.lock().insert(name.to_string(), module as usize);
+        return;
+    }
+    // Once `sys.modules` is installed, it is the sole semantic cache and GC
+    // root for ordinary modules (PyPy: `space.sys.get('modules')`). Only
+    // `sys` and `builtins` stay in `SYS_MODULES` as the interpreter-owned
+    // `space.sys` / `space.builtin` slots (`get_interpreter_sys_module` /
+    // `get_interpreter_builtins_module`), so removing or replacing any other
+    // entry in `sys.modules` lets the module be garbage collected.
+    if name == "sys" || name == "builtins" {
+        let mut table = SYS_MODULES.lock();
+        if !table.contains_key(name) {
+            pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+            table.insert(name.to_string(), module as usize);
         }
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    // Publish both existing pointers before `w_str_new_managed(name)`:
+    // minting the key string can trigger a minor collection and relocate
+    // `module` as well as `dict`.
+    let base = pyre_object::gc_roots::pin_roots(&[dict, module]);
+    let dict_slot = base;
+    let module_slot = base + 1;
+    let key_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(pyre_object::w_str_new_managed(name));
+    unsafe {
+        pyre_object::w_dict_store(
+            roots.get(dict_slot),
+            roots.get(key_slot),
+            roots.get(module_slot),
+        );
     }
 }
 
@@ -4275,6 +4291,13 @@ pub(crate) unsafe fn walk_process_import_roots(visitor: &mut dyn FnMut(&mut PyOb
     if !w_import.is_null() {
         visitor(&mut w_import);
         DEFAULT_IMPORTLIB_IMPORT.store(w_import as usize, Ordering::Release);
+    }
+    for slot in SYS_MODULES.lock().values_mut() {
+        if *slot != 0 {
+            let mut w_mod = *slot as PyObjectRef;
+            visitor(&mut w_mod);
+            *slot = w_mod as usize;
+        }
     }
     // `space.builtin_modules`. An immortal module is traced through
     // `prebuilt_root_objects`; a managed one is traced through its own
@@ -4587,8 +4610,16 @@ pub fn set_sys_modules_dict(dict: PyObjectRef) {
     let roots = pyre_object::gc_roots::push_roots();
     let dict_slot = roots.base();
     let _ = roots.pin_root(dict);
-    // Populate with all modules already in the cache.
-    for (name, &module) in SYS_MODULES.lock().iter() {
+    // Populate with all modules already in the cache. Snapshot the keys and
+    // drop the lock before any allocating store so `walk_process_import_roots`
+    // can lock `SYS_MODULES` during a minor collection without deadlocking,
+    // and re-read each entry after dropping the lock so earlier collections'
+    // forwarding updates are observed.
+    let names: Vec<String> = SYS_MODULES.lock().keys().cloned().collect();
+    for name in &names {
+        let Some(module) = SYS_MODULES.lock().get(name).copied() else {
+            continue;
+        };
         // Key and module pins live across this one store. The modules dict
         // stays on `roots`.
         let _pyre_store_roots = pyre_object::gc_roots::push_roots();
@@ -4604,6 +4635,12 @@ pub fn set_sys_modules_dict(dict: PyObjectRef) {
             );
         }
     }
+    // `sys.modules` now owns every migrated module; keep only `space.sys` /
+    // `space.builtin` in the bootstrap registry so other modules can be
+    // collected once removed from `sys.modules`.
+    SYS_MODULES
+        .lock()
+        .retain(|name, _| name == "sys" || name == "builtins");
 }
 
 // ── find_module ──────────────────────────────────────────────────────
@@ -6749,12 +6786,18 @@ fn dict_getitem_str_no_callback(dict: PyObjectRef, key: &str) -> Option<Option<P
 /// attribute miss. `Some(true)` is a present `__path__`, including Python
 /// `None`: `findattr` then returns `w_None`, which is not RPython `None`,
 /// so `_handle_fromlist` still runs.
-pub fn module_is_package_no_callback(w_module: PyObjectRef) -> Option<bool> {
-    let w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(w_module) };
-    if unsafe { crate::baseobjspace::module_getattribute_if_not_from_default(w_type) }.is_some() {
+pub fn module_is_package_no_callback(mut w_module: PyObjectRef) -> Option<bool> {
+    let mut w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(w_module) };
+    if pyre_object::with_roots!(w_module, w_type => unsafe {
+        crate::baseobjspace::module_getattribute_if_not_from_default(w_type)
+    })
+    .is_some()
+    {
         return None;
     }
-    if unsafe { crate::baseobjspace::type_lookup_is_data_descr(w_type, "__path__") } {
+    if pyre_object::with_roots!(w_module, w_type => unsafe {
+        crate::baseobjspace::type_lookup_is_data_descr(w_type, "__path__")
+    }) {
         return None;
     }
     let dict = unsafe { pyre_object::w_module_get_w_dict(w_module) };
@@ -6763,7 +6806,14 @@ pub fn module_is_package_no_callback(w_module: PyObjectRef) -> Option<bool> {
     }
     match dict_getitem_str_no_callback(dict, "__path__")? {
         None => {
-            if unsafe { crate::baseobjspace::lookup_in_type(w_type, "__path__") }.is_some() {
+            if pyre_object::with_roots!(w_module, w_type => unsafe {
+                crate::baseobjspace::lookup_in_type(
+                    w_type,
+                    "__path__",
+                )
+            })
+            .is_some()
+            {
                 None
             } else {
                 Some(false)
@@ -7211,7 +7261,9 @@ fn dunder_import_inner(
             // `PyImport_ImportModuleLevelObject`: cached, fully initialized
             // (`GcdCache::Ready` or post-`wait_initializing_module`) and still
             // the `sys.modules` object → `_PyImport_ClearLazySubmodule(abs_name, 1)`.
-            crate::lazyimport::clear_lazy_submodule(reload_import(0), true)?;
+            if crate::lazyimport::has_lazy_pending_submodules() {
+                crate::lazyimport::clear_lazy_submodule(reload_import(0), true)?;
+            }
             // `interp_import.py interp___import__` — the list is tested once
             // the cache hit is in hand, and a dotted name's head is resolved
             // only inside the empty-list arm.  Resolving it ahead of the test
@@ -7220,11 +7272,16 @@ fn dunder_import_inner(
             // importer runs that for a non-empty list.
             let have_fromlist = !fromlist_missing && is_true_import(reload_import(3))?;
             if !have_fromlist {
+                // `importing.py importhook`: `if name.find('.') < 0: return w_mod`.
+                // `import_name_has_dot` is `@jit.elidable` on an immutable `str`,
+                // so an undotted `import errno` folds to `false` and returns `w_mod`
+                // without a `CallMayForce` residual.
+                if !import_name_has_dot(reload_import(0)) {
+                    return Ok(w_mod());
+                }
                 // `name.find(".")` / `name[:dotindex]` residualise as
-                // `find` / `__getslice_rangeto`.  Keep that arm off the
-                // look-inside graph so a cached `from math import pi`
-                // (this branch is not taken) is not declined for helpers
-                // only the empty-fromlist dotted name needs.
+                // `find` / `__getslice_rangeto`.  Keep the dotted-head arm off
+                // the look-inside graph.
                 return dunder_import_absolute_head(
                     reload_import(0),
                     w_mod(),
@@ -7555,6 +7612,18 @@ pub(crate) fn take_published_residual_error() -> crate::PyError {
 /// takes the error arm.
 pub extern "C" fn take_published_residual_error_jit_abi() -> i64 {
     crate::runtime_ops::jit_publish_residual_error(take_published_residual_error())
+}
+
+/// `importing.py importhook`: `name.find('.') >= 0`.
+/// Elidable on an immutable Python `str`, so an undotted `import errno`
+/// constant-folds to `false` without calling `dunder_import_absolute_head`.
+#[majit_macros::elidable]
+pub fn import_name_has_dot(w_name: PyObjectRef) -> bool {
+    rpython_str_find_char(
+        unsafe { utf8_str_as_str(pyre_object::w_str_storage(w_name)) },
+        '.',
+        0,
+    ) >= 0
 }
 
 /// `interp___import__` empty-fromlist arm: answer `name.partition('.')[0]`.
@@ -8929,9 +8998,18 @@ pub fn import_from(mut module: PyObjectRef, name: &str) -> Result<PyObjectRef, c
     // after-effect.  A custom `__getattribute__`, a data descriptor, or a
     // dict miss stays on import_from_slow (full getattr + sys.modules).
     if unsafe { pyre_object::is_module(module) } {
-        let w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(module) };
-        if unsafe { crate::baseobjspace::module_getattribute_if_not_from_default(w_type) }.is_none()
-            && !unsafe { crate::baseobjspace::type_lookup_is_data_descr(w_type, name) }
+        let mut w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(module) };
+        if unsafe {
+            pyre_object::with_roots!(module, w_type => {
+                crate::baseobjspace::module_getattribute_if_not_from_default(w_type)
+            })
+        }
+        .is_none()
+            && !unsafe {
+                pyre_object::with_roots!(module, w_type => {
+                    crate::baseobjspace::type_lookup_is_data_descr(w_type, name)
+                })
+            }
         {
             let mut dict = unsafe { pyre_object::w_module_get_w_dict(module) };
             if !dict.is_null()

@@ -6398,10 +6398,8 @@ fn overlay_stack0_fail_box(
     semantic_slot: usize,
     fail: OpRef,
 ) {
-    let banks = crate::state::frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
-        outer_jitcode_index as i32,
-        marker as i32,
-    );
+    let banks =
+        crate::state::frame_liveness_reg_indices_cached(outer_jitcode_index as i32, marker as i32);
     let Some(payload) = crate::state::pyjitcode_for_jitcode_index(outer_jitcode_index as i32)
     else {
         return;
@@ -7784,16 +7782,14 @@ pub(crate) fn jitcode_is_binary_value_from_tag(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
     if pool
         .inline_callee_name(sub_index)
         .is_some_and(jitcode_name_is_binary_value_from_tag)
     {
         return true;
     }
-    crate::jitcode_runtime::pathed_jitcode_cached(BINARY_OP_DESCENT.path).is_some_and(|jc| {
-        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
-            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
-    })
+    jitcode_matches_pathed_descent_cached(pool, sub_index, sub_body, &CACHE, BINARY_OP_DESCENT.path)
 }
 
 /// True when `sub_body` is the `compare_value_from_tag` helper the
@@ -7805,11 +7801,14 @@ pub(crate) fn jitcode_is_compare_value_from_tag(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    crate::jitcode_runtime::pathed_jitcode_cached(COMPARE_OP_DESCENT.path).is_some_and(|jc| {
-        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
-            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
-            || sub_body.jitcode_index == Some(jc.index())
-    })
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
+        pool,
+        sub_index,
+        sub_body,
+        &CACHE,
+        COMPARE_OP_DESCENT.path,
+    )
 }
 
 /// `function.py Function.funccall` — the result-returning body a helper
@@ -7842,17 +7841,25 @@ pub(crate) enum HelperReachedFunccallBody {
 
 /// Path-keyed identity shared with `jitcode_is_compare_value_from_tag`
 /// (`jtransform.py handle_regular_call` names the callee graph itself).
-fn jitcode_matches_pathed_descent(
+fn jitcode_matches_pathed_descent_cached(
     pool: super::RawDescrPool<'_>,
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
+    cache: &std::sync::OnceLock<Option<(usize, usize)>>,
     path: &'static str,
 ) -> bool {
-    crate::jitcode_runtime::pathed_jitcode_cached(path).is_some_and(|jc| {
-        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
-            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
-            || sub_body.jitcode_index == Some(jc.index())
-    })
+    let Some(&(jc_index, code_ptr)) = cache
+        .get_or_init(|| {
+            crate::jitcode_runtime::pathed_jitcode_cached(path)
+                .map(|jc| (jc.index(), jc.code.as_ptr() as usize))
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    (matches!(pool, super::RawDescrPool::Global) && jc_index == sub_index)
+        || code_ptr == sub_body.code.as_ptr() as usize
+        || sub_body.jitcode_index == Some(jc_index)
 }
 
 /// True when `sub_body` is `function.py Function.funccall` /
@@ -7862,7 +7869,14 @@ pub(crate) fn jitcode_is_funccall_result(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    jitcode_matches_pathed_descent(pool, sub_index, sub_body, FUNCCALL_RESULT_DESCENT.path)
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
+        pool,
+        sub_index,
+        sub_body,
+        &CACHE,
+        FUNCCALL_RESULT_DESCENT.path,
+    )
 }
 
 /// True when `sub_body` is `function.py Function.funccall` FLATPYCALL
@@ -7872,10 +7886,12 @@ pub(crate) fn jitcode_is_funccall_flat_from_args(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    jitcode_matches_pathed_descent(
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
         pool,
         sub_index,
         sub_body,
+        &CACHE,
         FUNCCALL_FLAT_FROM_ARGS_DESCENT.path,
     )
 }
@@ -7886,10 +7902,12 @@ pub(crate) fn jitcode_is_get_and_call_function(
     sub_index: usize,
     sub_body: &super::SubJitCodeBody,
 ) -> bool {
-    jitcode_matches_pathed_descent(
+    static CACHE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    jitcode_matches_pathed_descent_cached(
         pool,
         sub_index,
         sub_body,
+        &CACHE,
         GET_AND_CALL_FUNCTION_DESCENT.path,
     )
 }
@@ -9292,7 +9310,7 @@ pub(crate) fn try_walker_inline_float_slot<Sym: WalkSym>(
     if float_type.is_null() {
         return Ok(None);
     }
-    if unsafe { pyre_interpreter::lookup_in_type(float_type, &name) } != Some(callable) {
+    if unsafe { pyre_interpreter::lookup_in_type(float_type, name.as_str()) } != Some(callable) {
         return Ok(None);
     }
     let decline = |why: &str| {
@@ -17459,18 +17477,53 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     } else {
         unsafe {
             let jc = &*sym.jitcode();
-            let marker = collapsed_resume_marker_for_helper(&jc.payload, op_pc, nested_entry.ret);
+            let ret_idx = match nested_entry.ret {
+                HelperReturn::CallResult => 0,
+                HelperReturn::Converted => 1,
+                HelperReturn::CalleePrologue => 2,
+            };
+            let marker = if let Some(facts) = jc.payload.op_marker_facts_at(op_pc) {
+                *facts.collapsed_resume_marker[ret_idx].get_or_init(|| {
+                    collapsed_resume_marker_for_helper(&jc.payload, op_pc, nested_entry.ret)
+                })
+            } else {
+                collapsed_resume_marker_for_helper(&jc.payload, op_pc, nested_entry.ret)
+            };
             (jc.index as u32, marker)
         }
     };
 
-    let active = if nested_helper {
-        ctx.frame_state.borrow().outer_active_boxes.clone()
+    let saved_entry = ctx.entry_py_pc;
+    let saved_marker = ctx.outer_resume_marker_jit_pc;
+    let saved_oji = ctx.outer_jitcode_index;
+    let saved_descr_refs = ctx.descr_refs;
+    let saved_raw_descrs = ctx.raw_descrs;
+    let saved_lookup = ctx.sub_jitcode_lookup;
+    // Numbered before `nested_entry.level` moves into `enter_helper_level`.
+    // A CallResult section already is the paused caller; the synthetic
+    // `helper_outer_call_parent` is only for Converted roots.
+    let numbered_call_result = nested_entry.is_numbered();
+    let saved_active = if nested_helper {
+        // Nested helper keeps the parent's `outer_active_boxes` untouched in both
+        // branches of `publish_helper_outer_call_image`, so avoid cloning it
+        // twice and restoring an identical Vec.
+        if !(ctx.fbw_mode.inline_subwalk && matches!(saved_entry, EntryPyPc::Jit(_))) {
+            ctx.entry_py_pc = EntryPyPc::Jit(op_pc);
+        }
+        let keep_portal_boxes = ctx.fbw_mode.inline_subwalk
+            && matches!(saved_entry, EntryPyPc::Jit(_))
+            && !crate::state::jitcode_is_transparent_helper(saved_oji as i32)
+            && !ctx.frame_state.borrow().outer_active_boxes.is_empty();
+        if !keep_portal_boxes {
+            ctx.outer_resume_marker_jit_pc = call_site_marker;
+            ctx.outer_jitcode_index = outer_jitcode_index;
+        }
+        None
     } else {
         let call_site_word = call_site_marker
             .map(|marker| marker as i32)
             .unwrap_or(majit_ir::resumedata::NO_JITCODE_PC);
-        collect_outer_active_boxes(
+        let active = collect_outer_active_boxes(
             sym,
             ctx.trace_ctx,
             ctx.registers_i,
@@ -17480,31 +17533,21 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
             call_site_word,
             call_site_word,
             OuterActiveBoxesEntryTwin::Plain,
-        )
+        );
+        let saved = std::mem::take(&mut ctx.frame_state.borrow_mut().outer_active_boxes);
+        super::resume_snapshot::publish_helper_outer_call_image(
+            ctx,
+            op_pc,
+            call_site_marker,
+            outer_jitcode_index,
+            active,
+            saved_entry,
+            saved_oji,
+            &saved,
+            numbered_call_result,
+        );
+        Some(saved)
     };
-
-    let saved_entry = ctx.entry_py_pc;
-    let saved_marker = ctx.outer_resume_marker_jit_pc;
-    let saved_oji = ctx.outer_jitcode_index;
-    let saved_active = std::mem::take(&mut ctx.frame_state.borrow_mut().outer_active_boxes);
-    let saved_descr_refs = ctx.descr_refs;
-    let saved_raw_descrs = ctx.raw_descrs;
-    let saved_lookup = ctx.sub_jitcode_lookup;
-    // Numbered before `nested_entry.level` moves into `enter_helper_level`.
-    // A CallResult section already is the paused caller; the synthetic
-    // `helper_outer_call_parent` is only for Converted roots.
-    let numbered_call_result = nested_entry.is_numbered();
-    super::resume_snapshot::publish_helper_outer_call_image(
-        ctx,
-        op_pc,
-        call_site_marker,
-        outer_jitcode_index,
-        active,
-        saved_entry,
-        saved_oji,
-        &saved_active,
-        numbered_call_result,
-    );
     ctx.descr_refs = crate::jitcode_runtime::descr_ref_table();
     ctx.raw_descrs = RawDescrPool::Global;
     ctx.sub_jitcode_lookup = &GLOBAL_SUB_JITCODE_LOOKUP_FN;
@@ -17551,7 +17594,9 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ctx.entry_py_pc = saved_entry;
     ctx.outer_resume_marker_jit_pc = saved_marker;
     ctx.outer_jitcode_index = saved_oji;
-    ctx.frame_state.borrow_mut().outer_active_boxes = saved_active;
+    if let Some(saved) = saved_active {
+        ctx.frame_state.borrow_mut().outer_active_boxes = saved;
+    }
     ctx.descr_refs = saved_descr_refs;
     ctx.raw_descrs = saved_raw_descrs;
     ctx.sub_jitcode_lookup = saved_lookup;

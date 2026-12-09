@@ -268,7 +268,7 @@ pub const QUASI_IMMUT_SLOT_COUNT: usize = (QuasiImmutSlot::WKwDefs as usize) + 1
 /// `quasiimmut.py` keys everything off the mutate-field *name*. The tag
 /// names which embedded `mutate_<name>` a setter stores under
 /// (`quasi_immut_store!`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, majit_macros::FieldlessEnumArg)]
 pub enum QuasiImmutSlot {
     Code,
     WFuncGlobalsObj,
@@ -1727,6 +1727,8 @@ pub unsafe fn getcode(obj: PyObjectRef) -> PyObjectRef {
                 return _get_immutable_code(obj);
             }
             // function.py `Function.getcode`: `jit.promote(self.code)`.
+            // Promote the pointer, not its address bits: a GuardValue on
+            // the integer is a baked immediate the collector cannot forward.
             return majit_metainterp::jit::promote((*func).code) as PyObjectRef;
         }
         // function.py `Function.getcode`: the untraced `return self.code`.
@@ -2897,7 +2899,7 @@ pub unsafe fn function_get_func_name(obj: PyObjectRef) -> &'static str {
 /// existing `_utf8`; non-surrogate runs are `&str` views of that payload
 /// (`from_utf8_unchecked` / `utf8_payload_bytes`). The UTF-8 setter path
 /// never reaches here.
-unsafe fn name_utf8_mirror(w_name: PyObjectRef) -> String {
+pub unsafe fn name_utf8_mirror(w_name: PyObjectRef) -> String {
     let storage = unsafe { w_str_storage(w_name) };
     let wtf8 = unsafe { utf8_payload_wtf8(storage) };
     let bytes = unsafe { utf8_payload_bytes(storage) };
@@ -3178,19 +3180,18 @@ pub unsafe fn fset_func_code(obj: PyObjectRef, w_code: PyObjectRef) -> Result<()
         // generator, coroutine, and async generator remains permitted for
         // compatibility, but warns because the callable's result protocol
         // changes underneath existing references.
-        let old_code = &*(get_pycode(obj) as *const crate::CodeObject);
-        let kind_mask = crate::CodeFlags::GENERATOR
-            | crate::CodeFlags::COROUTINE
-            | crate::CodeFlags::ASYNC_GENERATOR;
+        let kind_mask = crate::astcompiler::consts::CO_GENERATOR
+            | crate::astcompiler::consts::CO_COROUTINE
+            | crate::astcompiler::consts::CO_ASYNC_GENERATOR;
+        let old_flags = (*(getcode(obj) as *const crate::pycode::PyCode)).co_flags;
+        let new_flags = (*(w_code as *const crate::pycode::PyCode)).co_flags;
         // `warn_deprecation` runs the app-level warnings machinery and
         // `function_get_doc` realizes the docstring; both allocate, so publish
         // the two operands and read them back from their root slots rather
         // than storing through a pre-move address.
         let _roots = pyre_object::gc_roots::push_roots();
         let base = pyre_object::gc_roots::pin_roots(&[obj, w_code]);
-        if old_code.flags.intersection(kind_mask).bits()
-            != (*raw_code).flags.intersection(kind_mask).bits()
-        {
+        if old_flags & kind_mask != new_flags & kind_mask {
             crate::warn::warn_deprecation(
                 "Assigning a code object of non-matching type is deprecated (e.g., from a generator to a plain function)",
             )?;
@@ -4494,6 +4495,7 @@ pub fn funccall(func: PyObjectRef, args: &[PyObjectRef]) -> PyObjectRef {
 /// paired `direct_fn` returns the same `(type, value, traceback)` tuple as the
 /// regular closure but skips the builtin-call setup.
 type ExcInfoDirectFn = fn(&mut crate::pyframe::PyFrame) -> PyObjectRef;
+#[majit_macros::prebuilt_static]
 static SYS_EXC_INFO_CODE: std::sync::atomic::AtomicPtr<PyObject> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 majit_gc::oncelock_fn_static!(
@@ -4514,9 +4516,12 @@ pub fn register_sys_exc_info_path(code: PyObjectRef, direct_fn: ExcInfoDirectFn)
     let _ = SYS_EXC_INFO_DIRECT_FN.set(direct_fn);
 }
 
+/// The slot is only compared by identity against a function's code and never
+/// dereferenced through, so the read is a plain `Relaxed` load of the
+/// space-wide attribute (`space._code_of_sys_exc_info`).
 #[inline]
 fn sys_exc_info_code() -> PyObjectRef {
-    SYS_EXC_INFO_CODE.load(std::sync::atomic::Ordering::Acquire)
+    SYS_EXC_INFO_CODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[inline]
@@ -4533,9 +4538,8 @@ fn sys_exc_info_direct_fn() -> Option<ExcInfoDirectFn> {
 /// - Fallback: allocate Vec via peekvalues + generic call path
 ///
 /// `function.py funccall_valuestack` has no loop and no `@jit.unroll_safe`.
-/// The PASSTHROUGHARGS1 shadow-stack reload of `nargs` is the GC transform
-/// of the same live variables (`framework.py pop_roots`); that loop lives
-/// in `gc_roots::shadow_stack_copy_range_into_vec`.
+/// The PASSTHROUGHARGS1 rest is published inside `funcrun_obj`
+/// (`framework.py push_roots` / `pop_roots`).
 pub fn funccall_valuestack(
     func: PyObjectRef,
     nargs: usize,
@@ -4761,27 +4765,31 @@ pub fn funccall_valuestack(
         && fast_natural_arity == crate::BuiltinCodeFlags::PASSTHROUGHARGS1.bits() as usize
         && nargs >= 1
     {
-        // `make_arguments` and `dropvalues` do not allocate, and
-        // `builtin_code_call` publishes the slice it is handed before its
-        // first collecting call, so the peeked values need no bracket here.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let root_base = _roots.base();
-        let _ = _roots.pin_root(code as PyObjectRef);
-        let args = match unsafe { &*caller.live() }.make_arguments(nargs, false, func) {
+        // Two `pin_root` calls, not `pin_roots(&[code, w_obj])`: that
+        // temporary array lowers as `newlist` and the annotator then casts
+        // the list to RootScope. `make_arguments` and `dropvalues` do not
+        // allocate, and `funcrun_obj` publishes the rest before its first
+        // collecting call, so the argument Vec needs no loop here
+        // (`function.py funccall_valuestack` has none; a pin loop in this
+        // graph is `loop-without-unroll_safe` under `access_directly`).
+        let pair_base = pyre_object::gc_roots::shadow_stack_len();
+        let _ = _entry_roots.pin_root(code as PyObjectRef);
+        let _ = _entry_roots.pin_root(unsafe { &*caller.live() }.peekvalue(nargs - 1));
+        let args = match unsafe { &*caller.live() }.make_arguments(nargs - 1, false, func) {
             Ok(args) => args,
             Err(e) => {
                 crate::call::set_call_error(e);
                 return pyre_object::PY_NULL;
             }
         };
+        let code = _entry_roots.get(pair_base);
+        let w_obj = _entry_roots.get(pair_base + 1);
         unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-        return match unsafe { crate::builtin_code_call(_roots.get(root_base), &args.arguments_w) } {
-            Ok(v) => v,
-            Err(e) => {
-                crate::call::set_call_error(e);
-                pyre_object::PY_NULL
-            }
-        };
+        return crate::gateway::BuiltinCodePassThroughArguments1::funcrun_obj(
+            code,
+            w_obj,
+            args.arguments_w,
+        );
     }
 
     // function.py:201-203 — fallback: build Arguments via make_arguments
@@ -4961,9 +4969,13 @@ fn _flat_pycall_defaults(
     // callee allocation returns. Normalizing a published root is a safepoint,
     // so every call input goes out in one publish and is read back from its
     // slot before use.
+    //
+    // Free-function `pin_roots`: `_roots.publish(&[func, code, defs])`
+    // lowers the temporary array as `newlist` and the annotator then casts
+    // that list to RootScope, which skips `funccall_valuestack` and leaves
+    // `funcrun_obj`'s Vec argument typed Ref.
     let _roots = pyre_object::gc_roots::push_roots();
-    let inputs_base = _roots.publish(&[func, code, defs]);
-    _roots.normalize(inputs_base, 3);
+    let inputs_base = pyre_object::gc_roots::pin_roots(&[func, code, defs]);
     let func = _roots.get(inputs_base);
     let code = _roots.get(inputs_base + 1);
     let defs_idx = inputs_base + 2;
