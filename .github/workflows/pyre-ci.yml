@@ -1370,12 +1370,16 @@ jobs:
       # ratchet step below; macOS, Windows, and Linux cranelift restore an
       # exact hit from `main` and skip compiling host `majit-translate`,
       # `pyre-interpreter`, `pyre-module`, and running the prepass.
+      # Cache keys cannot contain commas.
       if: runner.os != 'Linux' || matrix.backend != 'dynasm'
       id: jit-trace-cache-key
       shell: bash
+      env:
+        BACKEND: ${{ matrix.backend }}
       run: |
         key="$("${{ steps.cpython.outputs.python-path }}" scripts/prepass-cache-key.py)"
         echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "backend=${BACKEND//,/-}" >> "$GITHUB_OUTPUT"
         echo "prepass cache key: $key"
     - name: Restore prepass cache
       # Exact-key match only (no `restore-keys`): stale entries are never
@@ -1386,7 +1390,7 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: target/pyre-jit-trace-cache
-        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
+        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.jit-trace-cache-key.outputs.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
     - name: Build pyre backends
       id: build-pyre
       # Split from the run below only so that the two are timed apart. One
@@ -1460,7 +1464,7 @@ jobs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: target/pyre-jit-trace-cache
-        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
+        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.jit-trace-cache-key.outputs.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
     - name: Drop superseded prepass cache entries
       if: >-
         github.ref == 'refs/heads/main' &&
@@ -1472,7 +1476,7 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         REF: ${{ github.ref }}
-        BACKEND: ${{ matrix.backend }}
+        BACKEND: ${{ steps.jit-trace-cache-key.outputs.backend }}
       run: |
         set -uo pipefail
         prefix="jit-trace-cache-${RUNNER_OS}-${RUNNER_ARCH}-${BACKEND}-"
