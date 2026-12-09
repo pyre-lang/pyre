@@ -1034,8 +1034,30 @@ pub(crate) fn gc_struct_ptr_lltype_from_layout(
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
     use crate::translator::rtyper::lltypesystem::lltype::{ForwardReference, GcKind, LowLevelType};
 
+    // An Input formal can spell the pointer (`*mut TypedItemsBlock`) while a
+    // Call result spells the pointee (`lltypesystem::rlist::TypedItemsBlock`).
+    // Peel at most one pointer/ref prefix so both resolve to the same
+    // `Ptr(GcStruct …)`; a multi-level pointer (`*mut *mut T`) is not `Ptr(T)`.
+    let pointee =
+        crate::front::typestr::peel_pointer_prefix(class_root).unwrap_or_else(|| class_root.trim());
+    if crate::front::typestr::peel_pointer_prefix(pointee).is_some() {
+        return None;
+    }
+    // Bare leaves (`TypedItemsBlock` from `*mut TypedItemsBlock`) can be
+    // absent from `STRUCT_ID_BY_NAME` when only the crate-stripped identity
+    // (`lltypesystem::rlist::TypedItemsBlock`) was registered; resolve the
+    // owner key through the field registry before looking up the layout.
+    let resolved_owner =
+        if majit_ir::descr::struct_id_for_name(generic_owner_lookup(pointee)).is_some() {
+            None
+        } else {
+            registry
+                .resolved_owner_key(pointee)
+                .filter(|k| majit_ir::descr::struct_id_for_name(generic_owner_lookup(k)).is_some())
+        };
+    let owner = resolved_owner.as_deref().unwrap_or(pointee);
     let mut building: HashMap<String, ForwardReference> = HashMap::new();
-    let container = owner_ll_container(registry, layouts, class_root, &mut building)?;
+    let container = owner_ll_container(registry, layouts, owner, &mut building)?;
     let LowLevelType::Struct(st) = &container else {
         return None;
     };
@@ -1045,18 +1067,18 @@ pub(crate) fn gc_struct_ptr_lltype_from_layout(
     if st._first_struct().is_some() {
         return None;
     }
-    if let Some(sid) = majit_ir::descr::struct_id_for_name(generic_owner_lookup(class_root))
-        && crate::front::mir::struct_id_is_field0_parent(field0_parents, sid, class_root)
+    if let Some(sid) = majit_ir::descr::struct_id_for_name(generic_owner_lookup(owner))
+        && crate::front::mir::struct_id_is_field0_parent(field0_parents, sid, owner)
     {
         return None;
     }
-    if !gc_layout_has_varsize_array_tail(st, registry, class_root) {
+    if !gc_layout_has_varsize_array_tail(st, registry, owner) {
         return None;
     }
     Some(pointer_field_lltype(
         registry,
         layouts,
-        class_root,
+        owner,
         &mut building,
     ))
 }
@@ -20942,6 +20964,30 @@ mod tests {
         };
         assert_eq!(st._name, str_like);
         assert_eq!(st._gckind, GcKind::Gc);
+
+        // A raw-pointer Input spelling (`*mut STR`) resolves to the same
+        // `Ptr(GcStruct)` as the bare pointee; a double pointer does not.
+        let mut_ptr = gc_struct_ptr_lltype_from_layout(
+            &reg,
+            &layouts,
+            field0_parents,
+            &format!("*mut {str_like}"),
+        )
+        .expect("*mut STR-like varsize tail must match bare Ptr(GcStruct)");
+        assert_eq!(
+            mut_ptr,
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ptr)
+        );
+        assert!(
+            gc_struct_ptr_lltype_from_layout(
+                &reg,
+                &layouts,
+                field0_parents,
+                &format!("*mut *mut {str_like}"),
+            )
+            .is_none(),
+            "double pointer must not match single-level Ptr(GcStruct)"
+        );
 
         let bk = bk();
         bk.set_struct_fields(Rc::new(reg));

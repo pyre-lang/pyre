@@ -188,6 +188,33 @@ pub trait JitPolicy {
             }
             return false;
         }
+        // A looked-inside body that skipped a local user `Drop` would
+        // record the constructor stores and never the destructor. Refuse
+        // the graph so the compiled `Drop::drop` runs as a residual call.
+        if graph
+            .notes
+            .iter()
+            .any(|note| note == crate::decline::UNLOWERED_USER_DROP)
+        {
+            if crate::decline::enabled() {
+                crate::decline::record(
+                    crate::decline::gate::LOOK_INSIDE_GRAPH,
+                    "unlowered-user-drop",
+                    format_args!(
+                        "{}",
+                        graph
+                            .source_identity
+                            .as_deref()
+                            .unwrap_or(graph.name.as_str())
+                    ),
+                );
+            }
+            return false;
+        }
+        // A `Drop::drop` body is an ordinary graph. `FinallyBlock.handle`
+        // records the finally body as traced ops; the same `_jit_look_inside_`,
+        // loop / `_jit_unroll_safe_`, and `dont_look_inside` rules below
+        // decide (`policy.py` `JitPolicy.look_inside_graph`).
         let mut contains_loop = !find_backedges(graph).is_empty();
         let see_function = if let Some(flag) = graph.func.jit_look_inside {
             // policy.py:56-57: `_jit_look_inside_` override.
@@ -999,6 +1026,19 @@ mod tests {
         let mut forced = make_func("getorbuild", vec!["specialize:memo"]);
         forced.func.jit_look_inside = Some(true);
         assert!(!policy.look_inside_graph(&forced));
+    }
+
+    #[test]
+    fn user_drop_method_follows_ordinary_look_inside_graph() {
+        // `policy.py` `JitPolicy.look_inside_graph`: a Drop body with no
+        // loop is looked inside; `_jit_look_inside_` is the only override.
+        let mut policy = DefaultJitPolicy::new();
+        let mut f = make_func("drop", vec![]);
+        assert!(policy.look_inside_graph(&f));
+        f.func.jit_look_inside = Some(false);
+        assert!(!policy.look_inside_graph(&f));
+        f.func.jit_look_inside = Some(true);
+        assert!(policy.look_inside_graph(&f));
     }
 
     #[test]

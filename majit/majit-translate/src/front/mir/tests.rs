@@ -27342,10 +27342,21 @@ pub(in crate::front::mir) fn llbc_with_types_impls(
     llbc_with_types_traits(crate_name, types, funs, vec![], trait_impls)
 }
 
-fn llbc_with_types_traits(
+pub(in crate::front::mir) fn llbc_with_types_traits(
     crate_name: &str,
     types: Vec<serde_json::Value>,
     funs: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
+    llbc_with_types_traits_globals(crate_name, types, funs, vec![], trait_decls, trait_impls)
+}
+
+pub(in crate::front::mir) fn llbc_with_types_traits_globals(
+    crate_name: &str,
+    types: Vec<serde_json::Value>,
+    funs: Vec<serde_json::Value>,
+    globals: Vec<serde_json::Value>,
     trait_decls: Vec<serde_json::Value>,
     trait_impls: Vec<serde_json::Value>,
 ) -> Llbc {
@@ -27356,7 +27367,7 @@ fn llbc_with_types_traits(
             "crate_name": crate_name,
             "type_decls": types,
             "fun_decls": funs,
-            "global_decls": [],
+            "global_decls": globals,
             "trait_decls": trait_decls,
             "trait_impls": trait_impls
         }
@@ -50534,6 +50545,417 @@ fn pyerror_ptr_ctor_emits_one_cast_instance() {
     );
 }
 
+fn pyerror_has_no_pos0_field_write(graph: &FunctionGraph, label: &str) {
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter().all(|op| !matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. }
+                if field.name == "__pos_0"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|root| root.rsplit("::").next() == Some("PyError"))
+        )),
+        "{label}: PyError payload store is not setattr of __pos_0; graph={}",
+        graph.dump()
+    );
+}
+
+fn pyerror_input<'a>(graph: &'a FunctionGraph, name: &str) -> &'a Variable {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match (&op.result, &op.kind) {
+            (Some(result), OpKind::Input { name: n, .. }) if n == name => Some(result),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Input {name}; graph={}", graph.dump()))
+}
+
+fn pyerror_retag_of<'a>(graph: &'a FunctionGraph, operand: &Variable) -> &'a Variable {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| {
+            crate::model::cast_instance_of(&op.kind, operand).and_then(|root| {
+                (root.rsplit("::").next() == Some("PyError")).then_some(op.result.as_ref())
+            })
+        })
+        .flatten()
+        .unwrap_or_else(|| panic!("retag of operand; graph={}", graph.dump()))
+}
+
+fn pyerror_carrier_addrs() -> crate::HostStaticAddrs<'static> {
+    crate::HostStaticAddrs {
+        error_carrier: crate::ErrorCarrierSpec {
+            carrier_path: "fixture::error::PyError",
+            carrier_class: "",
+            carrier_wrappers: &[],
+            to_exc_object: None,
+            from_exc_object: None,
+        },
+        ..Default::default()
+    }
+}
+
+fn pyerror_handle_llbc(caller: serde_json::Value) -> Llbc {
+    let py_ptr = interior_raw_mut(interior_adt(0));
+    let pyerror = serde_json::json!({
+        "def_id": 2,
+        "item_meta": interior_meta(&["fixture", "error", "PyError"], true),
+        "kind": {"Struct": [{
+            "name": null,
+            "ty": py_ptr,
+            "attr_info": null
+        }]},
+        "layout": interior_layout(8, &[0], true)
+    });
+    let deref_impl = serde_json::json!({
+        "impl_trait": {
+            "id": 1,
+            "generics": {"types": [{
+                "Value": [2, {
+                    "Adt": {"id": 2, "generics": empty_generics()}
+                }]
+            }]}
+        },
+        "types": [{
+            "kind": {"TraitType": [1, 0]},
+            "skip_binder": {"value": {
+                "Value": [1, {
+                    "Adt": {"id": 1, "generics": empty_generics()}
+                }]
+            }}
+        }]
+    });
+    llbc_with_types_traits(
+        "fixture",
+        vec![
+            interior_struct(0, &["fixture", "PyObject"], &[], 0, &[], false),
+            interior_struct(1, &["fixture", "PyErrorObject"], &[], 0, &[], false),
+            pyerror,
+        ],
+        vec![caller],
+        vec![gctype_trait_decl(), deref_trait_decl()],
+        vec![gctype_impl_row(0), gctype_impl_row(1), deref_impl],
+    )
+}
+
+/// `e.0 = p` on the handle is `flowcontext.py` `STORE_FAST` of `e`.
+#[test]
+fn pyerror_field0_store_rebinds_the_word() {
+    let py_ptr = interior_raw_mut(interior_adt(0));
+    let pyerror_ty = interior_adt(2);
+    let caller = interior_caller(
+        "store",
+        2,
+        vec![pyerror_ty.clone(), py_ptr.clone()],
+        pyerror_ty.clone(),
+        vec![
+            interior_local(0, None, &pyerror_ty),
+            interior_local(1, Some("e"), &pyerror_ty),
+            interior_local(2, Some("p"), &py_ptr),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_local_field(1, &pyerror_ty, &py_ptr, 0),
+                    interior_use(interior_place(2, &py_ptr)),
+                ),
+                interior_assign(
+                    interior_place(0, &pyerror_ty),
+                    interior_use(interior_place(1, &pyerror_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let pyerror = serde_json::json!({
+        "def_id": 2,
+        "item_meta": interior_meta(&["fixture", "error", "PyError"], true),
+        "kind": {"Struct": [{
+            "name": null,
+            "ty": py_ptr,
+            "attr_info": null
+        }]},
+        "layout": interior_layout(8, &[0], true)
+    });
+    let deref_impl = serde_json::json!({
+        "impl_trait": {
+            "id": 1,
+            "generics": {"types": [{
+                "Value": [2, {
+                    "Adt": {"id": 2, "generics": empty_generics()}
+                }]
+            }]}
+        },
+        "types": [{
+            "kind": {"TraitType": [1, 0]},
+            "skip_binder": {"value": {
+                "Value": [1, {
+                    "Adt": {"id": 1, "generics": empty_generics()}
+                }]
+            }}
+        }]
+    });
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![
+            interior_struct(0, &["fixture", "PyObject"], &[], 0, &[], false),
+            interior_struct(1, &["fixture", "PyErrorObject"], &[], 0, &[], false),
+            pyerror,
+        ],
+        vec![caller],
+        vec![gctype_trait_decl(), deref_trait_decl()],
+        vec![gctype_impl_row(0), gctype_impl_row(1), deref_impl],
+    );
+    let graph = crate::test_support::lower_function_with_static_addrs(
+        &llbc,
+        "store",
+        crate::HostStaticAddrs {
+            error_carrier: crate::ErrorCarrierSpec {
+                carrier_path: "fixture::error::PyError",
+                carrier_class: "",
+                carrier_wrappers: &[],
+                to_exc_object: None,
+                from_exc_object: None,
+            },
+            ..Default::default()
+        },
+    )
+    .expect("lower PyError.0 store");
+    pyerror_has_no_pos0_field_write(&graph, "PyError.0 store");
+    let e = pyerror_input(&graph, "e");
+    let p = pyerror_input(&graph, "p");
+    let retagged = pyerror_retag_of(&graph, p);
+    let ret = returned_word(&graph).expect("return carries the stored handle");
+    assert_eq!(
+        ret,
+        retagged,
+        "STORE_FAST of e binds the retagged payload; graph={}",
+        graph.dump()
+    );
+    assert_ne!(
+        ret,
+        e,
+        "destination e is the new word, not the input; graph={}",
+        graph.dump()
+    );
+}
+
+/// `*e = p` through `&mut PyError` is `expand_pop_roots` of the GCREF
+/// local (`shadowstack.py`), not a heap store at the typeptr offset
+/// (`jtransform.py is_typeptr_getset` / `rewrite_op_setfield`).
+#[test]
+fn pyerror_deref_store_rebinds_the_word() {
+    let py_ptr = interior_raw_mut(interior_adt(0));
+    let pyerror_ty = interior_adt(2);
+    let mut_err = serde_json::json!({"Ref": [null, pyerror_ty.clone(), "Mut"]});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let caller = interior_caller(
+        "store",
+        2,
+        vec![mut_err.clone(), pyerror_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("e"), &mut_err),
+            interior_local(2, Some("p"), &pyerror_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_deref(1, &mut_err, &pyerror_ty),
+                interior_use(interior_place(2, &pyerror_ty)),
+            )],
+            interior_return(),
+        )],
+    );
+    let pyerror = serde_json::json!({
+        "def_id": 2,
+        "item_meta": interior_meta(&["fixture", "error", "PyError"], true),
+        "kind": {"Struct": [{
+            "name": null,
+            "ty": py_ptr,
+            "attr_info": null
+        }]},
+        "layout": interior_layout(8, &[0], true)
+    });
+    let deref_impl = serde_json::json!({
+        "impl_trait": {
+            "id": 1,
+            "generics": {"types": [{
+                "Value": [2, {
+                    "Adt": {"id": 2, "generics": empty_generics()}
+                }]
+            }]}
+        },
+        "types": [{
+            "kind": {"TraitType": [1, 0]},
+            "skip_binder": {"value": {
+                "Value": [1, {
+                    "Adt": {"id": 1, "generics": empty_generics()}
+                }]
+            }}
+        }]
+    });
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![
+            interior_struct(0, &["fixture", "PyObject"], &[], 0, &[], false),
+            interior_struct(1, &["fixture", "PyErrorObject"], &[], 0, &[], false),
+            pyerror,
+        ],
+        vec![caller],
+        vec![gctype_trait_decl(), deref_trait_decl()],
+        vec![gctype_impl_row(0), gctype_impl_row(1), deref_impl],
+    );
+    let graph = crate::test_support::lower_function_with_static_addrs(
+        &llbc,
+        "store",
+        crate::HostStaticAddrs {
+            error_carrier: crate::ErrorCarrierSpec {
+                carrier_path: "fixture::error::PyError",
+                carrier_class: "",
+                carrier_wrappers: &[],
+                to_exc_object: None,
+                from_exc_object: None,
+            },
+            ..Default::default()
+        },
+    )
+    .expect("lower PyError deref store");
+    pyerror_has_no_pos0_field_write(&graph, "PyError deref store");
+}
+
+/// `(*e).0 = p` through `&mut PyError` writes the MutRef cell
+/// (`emit_error_carrier_deref_store` `FieldWrite` `value`).
+#[test]
+fn pyerror_payload_store_through_mut_ref_writes_the_cell() {
+    let py_ptr = interior_raw_mut(interior_adt(0));
+    let pyerror_ty = interior_adt(2);
+    let mut_err = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let caller = interior_caller(
+        "store",
+        2,
+        vec![mut_err.clone(), py_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("e"), &mut_err),
+            interior_local(2, Some("p"), &py_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_field(1, &mut_err, &pyerror_ty, &py_ptr, 0),
+                interior_use(interior_place(2, &py_ptr)),
+            )],
+            interior_return(),
+        )],
+    );
+    let graph = crate::test_support::lower_function_with_static_addrs(
+        &pyerror_handle_llbc(caller),
+        "store",
+        pyerror_carrier_addrs(),
+    )
+    .expect("lower PyError.0 store through MutRef");
+    pyerror_has_no_pos0_field_write(&graph, "PyError.0 store through MutRef");
+    let ops = graph_ops(&graph);
+    let p = pyerror_input(&graph, "p");
+    let retagged = pyerror_retag_of(&graph, p);
+    let write_value = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite { field, value, .. } if mut_ref_value_field(field) => match value {
+            LinkArg::Value(v) => Some(v),
+            LinkArg::Const(_) => None,
+        },
+        _ => None,
+    });
+    assert_eq!(
+        write_value,
+        Some(retagged),
+        "payload store through MutRef writes the cell; ops={ops:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().all(|op| !matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if mut_ref_value_field(field)
+        )),
+        "payload store writes the cell; it does not load value into a temp; graph={}",
+        graph.dump()
+    );
+}
+
+/// `copy = e; e.0 = p; return copy` keeps the independent copy
+/// (`flowcontext.py` `STORE_FAST` of `e` only).
+#[test]
+fn pyerror_payload_store_on_a_local_leaves_an_independent_copy() {
+    let py_ptr = interior_raw_mut(interior_adt(0));
+    let pyerror_ty = interior_adt(2);
+    let caller = interior_caller(
+        "store",
+        2,
+        vec![pyerror_ty.clone(), py_ptr.clone()],
+        pyerror_ty.clone(),
+        vec![
+            interior_local(0, None, &pyerror_ty),
+            interior_local(1, Some("e"), &pyerror_ty),
+            interior_local(2, Some("p"), &py_ptr),
+            interior_local(3, Some("copy"), &pyerror_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(3, &pyerror_ty),
+                    interior_use(interior_place(1, &pyerror_ty)),
+                ),
+                interior_assign(
+                    interior_local_field(1, &pyerror_ty, &py_ptr, 0),
+                    interior_use(interior_place(2, &py_ptr)),
+                ),
+                interior_assign(
+                    interior_place(0, &pyerror_ty),
+                    interior_use(interior_place(3, &pyerror_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let graph = crate::test_support::lower_function_with_static_addrs(
+        &pyerror_handle_llbc(caller),
+        "store",
+        pyerror_carrier_addrs(),
+    )
+    .expect("lower PyError.0 store with an independent copy");
+    pyerror_has_no_pos0_field_write(&graph, "PyError.0 store with copy");
+    let e = pyerror_input(&graph, "e");
+    let p = pyerror_input(&graph, "p");
+    let ret = returned_word(&graph).expect("return carries the copy");
+    assert_eq!(
+        ret,
+        e,
+        "independent copy keeps the old handle; graph={}",
+        graph.dump()
+    );
+    assert_ne!(
+        ret,
+        p,
+        "STORE_FAST of e does not rebind the copy; graph={}",
+        graph.dump()
+    );
+}
+
 /// `PyError::new` initializes three `PyObjectRef` fields with
 /// `null_mut()`. These are typed nullable W_Root slots, not erased root
 /// references; each aggregate write must consume a PyObject-narrowed
@@ -52525,7 +52947,7 @@ fn interior_unit_ty() -> serde_json::Value {
     })
 }
 
-fn interior_goto(target: u64) -> serde_json::Value {
+pub(in crate::front::mir) fn interior_goto(target: u64) -> serde_json::Value {
     serde_json::json!({"span": interior_span(), "kind": {"Goto": {"target": target}}})
 }
 
@@ -54463,7 +54885,7 @@ fn declared_gc_layout_gckind_follows_gctype_or_template() {
     );
 }
 
-fn interior_span() -> serde_json::Value {
+pub(in crate::front::mir) fn interior_span() -> serde_json::Value {
     serde_json::json!({
         "data": {
             "file_id": 0,
@@ -54831,7 +55253,7 @@ fn interior_stmt(kind: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"kind": kind, "span": interior_span()}).into()
 }
 
-fn interior_copy(place: serde_json::Value) -> serde_json::Value {
+pub(in crate::front::mir) fn interior_copy(place: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"Read": place})
 }
 
@@ -54868,7 +55290,7 @@ fn interior_call(
     interior_call_with_types(fun, args, dest, target, unwind, vec![])
 }
 
-fn interior_call_with_types(
+pub(in crate::front::mir) fn interior_call_with_types(
     fun: u64,
     args: Vec<serde_json::Value>,
     dest: serde_json::Value,
@@ -54919,7 +55341,7 @@ fn interior_trailing_return() -> serde_json::Value {
     interior_bb(vec![], interior_return())
 }
 
-fn interior_unwind() -> serde_json::Value {
+pub(in crate::front::mir) fn interior_unwind() -> serde_json::Value {
     serde_json::json!({"span": interior_span(), "kind": "UnwindResume"})
 }
 
@@ -54934,7 +55356,7 @@ pub(in crate::front::mir) fn interior_caller(
     interior_fun(0, name, arg_count, inputs, output, locals, body)
 }
 
-fn interior_fun(
+pub(in crate::front::mir) fn interior_fun(
     def_id: u64,
     name: &str,
     arg_count: u64,

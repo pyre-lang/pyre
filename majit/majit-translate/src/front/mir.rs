@@ -110,8 +110,16 @@
 //!     become `IndirectCall`, and the residue — `unsafe fn` pointers and
 //!     `dyn` receivers the vtable arm could not resolve — uses synthetic
 //!     `Call(__dyn_call)`.
-//!   - `Drop` — pass-through `Goto` (JIT does not model destructor
-//!     semantics).
+//!   - `Drop` — a local type with a user `Drop` impl lowers as the
+//!     drop-glue call Charon named (`Drop::drop` then field glue), the
+//!     finally body `flowspace/flowcontext.py` `FinallyBlock.handle` /
+//!     `SETUP_FINALLY` / `END_FINALLY` records on every modelled exit.
+//!     Types with no drop glue and drops `emit_place_drop` already accounts
+//!     for (root brackets, erased guards, owned `Vec`) stay `Goto`. A local
+//!     aggregate of a `_virtualizable_` root is ordinary user Drop; Deref of
+//!     the portal red virtualizable stays `Goto`
+//!     (`drop_place_is_live_virtualizable`). `on_unwind` is panic cleanup
+//!     and is not a successor.
 //!   - `Assert` — strip and forward to the success target.
 //!
 //! ### Constants
@@ -2528,7 +2536,7 @@ fn register_remaining_opaque_type_decls(
     }
 }
 
-/// Whether this payload enum uses the explicit `[tag@0 | payload@8]`
+/// Whether this payload enum uses the explicit `[tag@0 | payload@WORD]`
 /// shell. Same decision as the `TypeDeclKind::Enum` arm of
 /// `derive_program_metadata`: `Result`/`Option`, or a recorded tag whose
 /// Charon payload sits on the tag bytes (`payload_seats_on_tag`).
@@ -2588,6 +2596,7 @@ fn enum_variant_instance_field_offsets(
     field_offsets.insert("__discriminant".to_string(), tag_off);
     let occupying_names: std::collections::HashSet<&str> =
         occupying.iter().map(|row| row.name.as_str()).collect();
+    let word = sum_shell_word();
     let mut shell_word = 0u64;
     for (i, field) in variant.fields.iter().enumerate() {
         let fname = field_decl_name(i, field);
@@ -2601,8 +2610,8 @@ fn enum_variant_instance_field_offsets(
             let (ptr_off, len_off) = if explicit_sum_shell {
                 shell_word += 2;
                 (
-                    Some(8 + (shell_word - 2) * 8),
-                    Some(8 + (shell_word - 1) * 8),
+                    Some(sum_shell_field_offset(word, shell_word - 1)),
+                    Some(sum_shell_field_offset(word, shell_word)),
                 )
             } else {
                 let words = crate::vec_layout::slice_probe();
@@ -2625,7 +2634,7 @@ fn enum_variant_instance_field_offsets(
         }
         let field_offset = if explicit_sum_shell {
             shell_word += 1;
-            Some(8 + (shell_word - 1) * 8)
+            Some(sum_shell_field_offset(word, shell_word))
         } else {
             match enum_layout.and_then(|layout| layout.field_offset(vidx, i)) {
                 Some(off) => Some(off),
@@ -2635,7 +2644,7 @@ fn enum_variant_instance_field_offsets(
                     // (`rclass.py` `InstanceRepr._setup_repr` seats
                     // subclass fields after the embedded super tag).
                     shell_word += 1;
-                    Some(8 + (shell_word - 1) * 8)
+                    Some(sum_shell_field_offset(word, shell_word))
                 }
             }
         };
@@ -2748,6 +2757,11 @@ fn ensure_enum_variant_instance_layout(
     let base_has_discriminant = !fieldless && !tag_recorded_but_unspellable;
     let explicit_sum_shell =
         enum_uses_explicit_sum_shell(&name, variants, enum_layout.as_ref(), base_has_discriminant);
+    let discr_ty = if explicit_sum_shell {
+        sum_shell_discriminant_type(Some(discr_ty))
+    } else {
+        discr_ty
+    };
     let single_field = variant.fields.len() == 1;
     let subst = inst_adt
         .map(|h| adt_map_type_args(h, llbc))
@@ -2830,19 +2844,23 @@ fn ensure_enum_variant_instance_layout(
         )
     };
     let enum_size = enum_layout.as_ref().and_then(|layout| layout.size);
+    let word = sum_shell_word();
     let (size, align) = if occupying.is_empty() {
         (
             enum_size.or_else(|| Some(sum_shell_size(&field_offsets))),
             enum_layout
                 .as_ref()
                 .and_then(|layout| layout.align)
-                .or(Some(8)),
+                .or(Some(word)),
         )
     } else if explicit_sum_shell {
-        // Offsets are the explicit shell (tag at 0, payload at 8). Size
+        // Offsets are the explicit shell (tag at 0, payload at WORD). Size
         // comes from the field types (`from_type_strings` / `get_type_flag`):
         // a `Vec<u8>` payload is the three-word inline value, not one word.
-        (None, Some(8))
+        // `apply_exact_layout` keeps that size when exact size is None;
+        // the field-end clamp below drops C-alignment padding (wasm32
+        // i64 tag leftover) without truncating a Vec.
+        (None, Some(word))
     } else if let Some(layout) = enum_layout.as_ref() {
         (
             Some(
@@ -2852,12 +2870,12 @@ fn ensure_enum_variant_instance_layout(
                     .unwrap_or(0)
                     .max(sum_shell_size(&field_offsets)),
             ),
-            layout.align.or(Some(8)),
+            layout.align.or(Some(word)),
         )
     } else {
         (
             Some(enum_size.unwrap_or(0).max(sum_shell_size(&field_offsets))),
-            Some(8),
+            Some(word),
         )
     };
     let mut rows = occupying;
@@ -2895,7 +2913,17 @@ fn ensure_enum_variant_instance_layout(
         .map(|field| field.offset + field.size)
         .max()
         .unwrap_or(0);
-    if field_end > layout.size {
+    if explicit_sum_shell {
+        // Field-end rounded to the STRUCT align (`lltype.py`
+        // `Struct._compute_ll_sizes`). wasm32 WORD is 4, an i64 payload
+        // is 8-aligned, so 12 rounds to 16 — the C-layout leftover of an
+        // i64 tag is that same 16, not a 12-byte WORD-aligned shrink.
+        let align =
+            sum_shell_align_for(layout.fields.iter().map(|field| field.size as u64), word) as usize;
+        let min = (word as usize).saturating_mul(2);
+        let sized = (field_end + align - 1) & !(align - 1);
+        layout.size = sized.max(min);
+    } else if field_end > layout.size {
         let align = layout.align.max(1);
         layout.size = (field_end + align - 1) & !(align - 1);
     }
@@ -5130,7 +5158,7 @@ impl<'l> CrateLowering<'l> {
             Some(&self.state.binding_graphs),
             cache_leaf,
         ) {
-            Ok(g) => Ok(g),
+            Ok(g) => Ok(finish_lowered_fun_decl_graph(g, fd, llbc)),
             Err(error) => Err(DeclBuildError::Lower {
                 name: instance_leaf(llbc, fd).unwrap_or_else(|| decl_module_path_and_name(fd).1),
                 error,
@@ -5487,7 +5515,10 @@ impl<'l> CrateLowering<'l> {
             &mut graph,
             &spec.body.bindings,
         );
-        spec.header.graph_stamp().apply(graph)
+        // Header graphs sit in GraphStore before the body is lowered.
+        // Identity / FunDecl id must match the later body graph so
+        // `default_specialize` keys the same funcobj.
+        finish_lowered_fun_decl_graph(spec.header.graph_stamp().apply(graph), fd, self.llbc)
     }
 
     /// Lower the substituted body of a declared clause specialization.
@@ -5575,7 +5606,7 @@ impl<'l> CrateLowering<'l> {
             Some(&self.state.binding_graphs),
             spec.spec.leaf.clone(),
         ) {
-            Ok(g) => g,
+            Ok(g) => finish_lowered_fun_decl_graph(g, fd, llbc),
             Err(e) => {
                 if record_skip {
                     skipped
@@ -6163,7 +6194,8 @@ impl SemanticFunctionHeader {
             )
             .is_none();
         let return_result_layout = tyref_call_result_layout(&signature.output, llbc, error_carrier);
-        let return_is_str = dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
+        let mut return_is_str =
+            dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
         let return_container_root = dont_look_inside_return_container_root(
             &signature.output,
             llbc,
@@ -6245,6 +6277,19 @@ impl SemanticFunctionHeader {
             gc_struct_ids,
             raw_alloc_flavor_structs,
         );
+        // `GraphStamp::apply` overwrites `finish()`'s `return_is_str`.
+        // `rstr.py` `StringRepr.lowleveltype` is `Ptr(STR)` whether or
+        // not the JIT enters (`policy.py` `JitPolicy.look_inside_graph`
+        // never changes representation). An entered function returns STR
+        // from its jitcode. An unentered function has no jitcode, so this
+        // stamp is the caller's view only. Residual native ABI is still
+        // rust-heap `String`; `handle_residual_call` converts once
+        // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Keep
+        // `return_class_root` as the rust-heap header so that conversion
+        // can tell native `String` from an already-STR `Utf8Str*` residual.
+        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            return_is_str = true;
+        }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
         // to `look_inside_graph` and the BFS, so the first registration
         // already sees `unroll_safe`. A spec copy misses `fn_path` in the
@@ -6692,15 +6737,115 @@ pub(crate) fn mut_ref_shape_rows(
     })
 }
 
+/// Target WORD for the explicit sum shell (`llmemory.GCREF` /
+/// `lltype.Signed` storage of an `InstanceRepr` field).
+///
+/// `rclass.py` `InstanceRepr._setup_repr` is `MkStruct` of WORD-sized
+/// slots; `symbolic.get_field_token` returns that WORD.
+pub(crate) fn sum_shell_word() -> u64 {
+    crate::layout::target_word_size() as u64
+}
+
+/// Byte offset of 1-based shell word `shell_word` after the tag at 0.
+///
+/// Payload 0 sits at WORD (`rclass.py` `InstanceRepr._setup_repr` seats
+/// subclass fields after the embedded super tag).
+pub(crate) fn sum_shell_field_offset(word: u64, shell_word: u64) -> u64 {
+    word.saturating_mul(shell_word)
+}
+
+/// Recorded tag width for an explicit-shell discriminant intern.
+///
+/// `isize` / `usize` follow WORD. `int_type_byte_width` keeps a host-8
+/// guess for the shell-admission check and is a different function.
+fn sum_shell_tag_width(int_ty: &str) -> u64 {
+    match int_ty {
+        "i8" | "u8" => 1,
+        "i16" | "u16" => 2,
+        "i32" | "u32" => 4,
+        "i64" | "u64" => 8,
+        "isize" | "usize" => sum_shell_word(),
+        _ => 8,
+    }
+}
+
+/// Explicit-shell tag lltype is WORD (`lltype.Signed`).
+///
+/// A recorded `i64` tag is eight bytes. On wasm32 that is wider than
+/// WORD and would overlap the payload at WORD (`rclass.py`
+/// `InstanceRepr._setup_repr`). Host WORD is 8, so `i64` stays `i64`.
+pub(crate) fn sum_shell_discriminant_type<'a>(discr_ty: Option<&'a str>) -> &'a str {
+    let ty = discr_ty.unwrap_or("i64");
+    if sum_shell_tag_width(ty) > sum_shell_word() {
+        "isize"
+    } else {
+        ty
+    }
+}
+
 /// Byte size of the explicit `Result` / `Option` shell that carries
 /// `field_offsets`.
 ///
-/// The shell is a non-overlapping `[tag@0 | payload@8 | ...]` laid out by this
+/// The shell is a non-overlapping `[tag@0 | payload@WORD | ...]` laid out by this
 /// module rather than borrowed from Rust's enum layout, so its size follows
 /// from the offsets recorded for it: the last field's offset plus its word.
-/// A fixed 16 would truncate any shell that ever records more than one payload
+/// A fixed 2*WORD would truncate any shell that ever records more than one payload
 /// word.  The floor keeps a tag-only shell at the full `[tag | payload]` width,
-/// matching the `size.max(16)` the codewriter applies to the same shell.
+/// matching the `size.max(2*WORD)` the codewriter applies to the same shell.
+pub(crate) fn sum_shell_size_for(
+    field_offsets: &std::collections::HashMap<String, u64>,
+    word: u64,
+) -> u64 {
+    let min = word.saturating_mul(2);
+    field_offsets
+        .values()
+        .copied()
+        .max()
+        .map_or(min, |last| last.saturating_add(word).max(min))
+}
+
+/// STRUCT alignment of the explicit shell (`lltype.py`
+/// `Struct._compute_ll_sizes`): max of each field's scalar align, at
+/// least WORD. An i64 payload is 8-aligned; a GCREF payload is WORD.
+pub(crate) fn sum_shell_align_for(field_sizes: impl IntoIterator<Item = u64>, word: u64) -> u64 {
+    field_sizes
+        .into_iter()
+        .map(|size| size.min(8).max(1))
+        .max()
+        .unwrap_or(word)
+        .max(word)
+        .max(1)
+}
+
+/// Byte size of the explicit shell from recorded offsets and TYPE sizes.
+///
+/// `symbolic.get_size` / `llmemory.sizeof` of the `InstanceRepr` GcStruct
+/// is the end of the last field, rounded up to the STRUCT align
+/// (`rclass.py` `InstanceRepr._setup_repr`, `lltype.py`
+/// `Struct._compute_ll_sizes`). A payload wider than WORD (i64 on wasm32,
+/// inline `Vec`) is that TYPE size, not one more WORD after its offset.
+/// Missing TYPE size falls back to WORD.
+pub(crate) fn sum_shell_size_from_exact(
+    field_offsets: &crate::front::semantic::ExactFieldMap,
+    word: u64,
+) -> u64 {
+    let min = word.saturating_mul(2);
+    let align = sum_shell_align_for(
+        field_offsets
+            .iter()
+            .map(|(name, _)| field_offsets.type_size(name).unwrap_or(word)),
+        word,
+    );
+    field_offsets
+        .iter()
+        .map(|(name, off)| {
+            let own = field_offsets.type_size(name).unwrap_or(word);
+            off.saturating_add(own)
+        })
+        .max()
+        .map_or(min, |end| end.max(min).next_multiple_of(align))
+}
+
 /// Byte width of a Rust integer spelling, for the enum tag `TypeLayout`
 /// records beside its offset (`discriminant_int_type`).  Anything unspelled
 /// answers a machine word, which is the conservative direction: it widens the
@@ -6715,12 +6860,8 @@ fn int_type_byte_width(int_ty: &str) -> u64 {
     }
 }
 
-fn sum_shell_size(field_offsets: &std::collections::HashMap<String, u64>) -> u64 {
-    field_offsets
-        .values()
-        .copied()
-        .max()
-        .map_or(16, |last| (last + 8).max(16))
+fn sum_shell_size(field_offsets: &crate::front::semantic::ExactFieldMap) -> u64 {
+    sum_shell_size_from_exact(field_offsets, sum_shell_word())
 }
 
 /// Split `A,B<C,D>,[E;2]` at top-level commas only.
@@ -9117,9 +9258,20 @@ pub(in crate::front::mir) fn derive_program_metadata(
                     && enum_layout
                         .as_ref()
                         .is_some_and(|layout| layout.has_branch_discriminant());
+                let base_has_discriminant = !fieldless && !tag_recorded_but_unspellable;
+                let explicit_sum_shell = enum_uses_explicit_sum_shell(
+                    &name,
+                    variants,
+                    enum_layout.as_ref(),
+                    base_has_discriminant,
+                );
                 if !fieldless && !tag_recorded_but_unspellable {
                     if !marked {
-                        let discr_ty = discr_ty.unwrap_or("i64").to_string();
+                        let discr_ty = if explicit_sum_shell {
+                            sum_shell_discriminant_type(discr_ty).to_string()
+                        } else {
+                            discr_ty.unwrap_or("i64").to_string()
+                        };
                         let rows: Vec<(String, String)> =
                             vec![("__discriminant".to_string(), discr_ty)];
                         struct_fields.fields.insert(name.clone(), rows.clone());
@@ -9218,16 +9370,9 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 // byte 0 (`rclass.py:499-518`): the payload must then start
                 // after it.  `tag_recorded_but_unspellable` registers no base
                 // row at all, so a payload at 0 there aliases nothing.
-                let base_has_discriminant = !fieldless && !tag_recorded_but_unspellable;
                 // An unrecorded tag width reads as a machine word: the wider
                 // guess only moves more enums onto the explicit shell, which
                 // is the representation that cannot alias in the first place.
-                let explicit_sum_shell = enum_uses_explicit_sum_shell(
-                    &name,
-                    variants,
-                    enum_layout.as_ref(),
-                    base_has_discriminant,
-                );
                 // Register the enum BASE in `exact_layouts`: a single
                 // `__discriminant` field at the tag's real byte position
                 // (`discriminator.Branch.offset` via `discriminant_offset`).
@@ -9245,11 +9390,12 @@ pub(in crate::front::mir) fn derive_program_metadata(
                     if explicit_sum_shell {
                         let mut base_offsets = crate::front::semantic::ExactFieldMap::default();
                         base_offsets.insert("__discriminant".to_string(), 0);
+                        let word = sum_shell_word();
                         exact_layouts.insert(
                             base_sid,
                             crate::front::semantic::ExactLayout {
                                 size: Some(sum_shell_size(&base_offsets)),
-                                align: Some(8),
+                                align: Some(word),
                                 field_offsets: base_offsets,
                                 host: host.clone(),
                             },
@@ -9300,6 +9446,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                         // occupying payload rows are known, so a TypeVar/Void-only variant
                         // does not become that sentinel.
                         // The shell's next free payload word.
+                        let word = sum_shell_word();
                         let mut shell_word = 0u64;
                         for (i, f) in v.fields.iter().enumerate() {
                             // `_names_without_voids` drops a Void / uninhabited
@@ -9327,8 +9474,8 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 let (ptr_off, len_off) = if explicit_sum_shell {
                                     shell_word += 2;
                                     (
-                                        Some(8 + (shell_word - 2) * 8),
-                                        Some(8 + (shell_word - 1) * 8),
+                                        Some(sum_shell_field_offset(word, shell_word - 1)),
+                                        Some(sum_shell_field_offset(word, shell_word)),
                                     )
                                 } else {
                                     let words = crate::vec_layout::slice_probe();
@@ -9380,7 +9527,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                             };
                             let field_offset = if explicit_sum_shell {
                                 shell_word += 1;
-                                Some(8 + (shell_word - 1) * 8)
+                                Some(sum_shell_field_offset(word, shell_word))
                             } else {
                                 enum_layout.as_ref().and_then(|l| l.field_offset(vidx, i))
                             };
@@ -9419,7 +9566,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 0,
                                 crate::front::semantic::FieldRow::named(
                                     "__discriminant",
-                                    discr_ty.unwrap_or("i64"),
+                                    sum_shell_discriminant_type(discr_ty),
                                 ),
                             );
                             voffsets.insert("__discriminant".to_string(), 0);
@@ -9467,7 +9614,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                         if explicit_sum_shell {
                             let exact = crate::front::semantic::ExactLayout {
                                 size: Some(sum_shell_size(&voffsets)),
-                                align: Some(8),
+                                align: Some(word),
                                 field_offsets: voffsets,
                                 host: host.clone(),
                             };
@@ -11350,9 +11497,24 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         binding_graphs,
         cache_leaf,
     )?;
-    Ok(graph
+    Ok(finish_lowered_fun_decl_graph(graph, fd, llbc))
+}
+
+/// Stamp identity and FunDecl id. A `Drop::drop` graph is ordinary
+/// (`FinallyBlock.handle` records the finally ops inline);
+/// `policy.py` `JitPolicy.look_inside_graph` decides. The
+/// `_virtualizable_` hierarchy-root destructor stamps
+/// `fresh_virtualizable` on its receiver
+/// (`stamp_vable_root_drop_receiver_fresh`).
+fn finish_lowered_fun_decl_graph(graph: FunctionGraph, fd: &FunDecl, llbc: &Llbc) -> FunctionGraph {
+    let mut graph = graph
         .with_funcobj_identity(scope_owner_identity(llbc, fd))
-        .with_fun_decl_id(fd.def_id))
+        .with_fun_decl_id(fd.def_id);
+    if graph.func_identity_path.is_none() {
+        graph = graph.with_func_identity_path(registered_path_for_fun_decl(llbc, fd));
+    }
+    stamp_vable_root_drop_receiver_fresh(&mut graph, fd, llbc);
+    graph
 }
 
 /// The `#[dont_look_inside]` marker set for this LLBC, keyed by
@@ -11533,10 +11695,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         binding_graphs,
         cache_leaf,
     )?;
-    let graph = graph
-        .with_funcobj_identity(scope_owner_identity(llbc, fd))
-        .with_fun_decl_id(fd.def_id)
-        .with_func_identity_path(registered_path_for_fun_decl(llbc, fd));
+    let graph = finish_lowered_fun_decl_graph(graph, fd, llbc);
     let Some(cache) = binding_graphs else {
         return Ok(graph);
     };
@@ -11729,8 +11888,8 @@ pub(crate) use self::lltype::{
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
     is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
     is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
-    is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling, is_str_family_class_root,
-    is_str_length_field_class_root, is_str_oopspec_class_root,
+    is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
+    is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
@@ -12044,6 +12203,14 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         );
         lo.graph.return_is_str =
             dont_look_inside_return_is_str(output, llbc, static_addrs.error_carrier);
+        // Same stamp as the header: body identity is `Ptr(STR)`
+        // (`rstr.py` `StringRepr.lowleveltype`) even when this graph is
+        // later residual. `GraphStamp::apply` overwrites this from the
+        // header. Keep `return_class_root` so residual conversion can
+        // prove the native ABI is rust-heap `String`.
+        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            lo.graph.return_is_str = true;
+        }
         lo.graph.return_container_root = dont_look_inside_return_container_root(
             output,
             llbc,

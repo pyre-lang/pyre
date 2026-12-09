@@ -68,6 +68,22 @@ fn field_chain_root_local(place: &Place) -> Option<usize> {
     None
 }
 
+/// Destination local of a carrier assignment: the local the place
+/// projects from, or the MutRef cell behind `*p`.
+/// `flowcontext.py` `STORE_FAST` names that one local.
+fn error_carrier_place_dest_local(place: &Place) -> Option<usize> {
+    match &place.kind {
+        PlaceKind::Local(i) => Some(*i as usize),
+        PlaceKind::Projection(inner, ProjectionElem::Atom(name)) if name == "Deref" => {
+            match &inner.kind {
+                PlaceKind::Local(i) => Some(*i as usize),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Copy / reborrow of an InteriorPtr local: `q = p`, `&p`, `&*p`.
 pub(in crate::front::mir) fn interior_alias_source_local(rvalue: &Rvalue) -> Option<usize> {
     match rvalue {
@@ -3050,6 +3066,18 @@ impl<'a> Lowering<'a> {
         {
             return Ok(());
         }
+        // `self.0 = x` on the one-word handle. Resolving a MutRef
+        // receiver FieldReads `value` into a temporary
+        // (`emit_gc_mut_ref_field_read`); rebinding that temporary
+        // does not write the cell. Assign the destination place
+        // (`flowcontext.py` `STORE_FAST`) or the cell.
+        if let ProjectionElem::Tagged(v) = &elem
+            && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
+            && self.is_error_carrier_payload_field(&inner.ty, field_payload)
+        {
+            let bb_id = self.emit_bb(mir_bb);
+            return self.emit_error_carrier_word_store(mir_bb, bb_id, &inner, value);
+        }
         let write_field_inner = match &elem {
             ProjectionElem::Tagged(v) if v.as_object().is_some_and(|m| m.contains_key("Field")) => {
                 Some(clone_place(&inner))
@@ -3750,6 +3778,20 @@ impl<'a> Lowering<'a> {
         // the borrow is exclusive and does not outlive the call. Raw
         // memory cannot hold a GC reference, so `*p = v` writes the
         // cell's `value` field.
+        // `*p = PyError(word)`: the handle is the GCREF local
+        // (`shadowstack.py expand_pop_roots`), not a heap slot.
+        // `jtransform.py is_typeptr_getset` drops typeptr because
+        // `rewrite_op_malloc` / `llmodel.py bh_new_with_vtable` stamps it.
+        if self.ty_is_error_carrier(dest_ty) || tyref_is_error_carrier(dest_ty, self.llbc) {
+            return self.emit_error_carrier_deref_store(
+                mir_bb,
+                bb_id,
+                inner_local,
+                base,
+                value,
+                dest_ty,
+            );
+        }
         if let Some(local) = inner_local
             && let Some(root) = self.gc_mut_ref_param_root(local)
         {
@@ -3855,6 +3897,29 @@ impl<'a> Lowering<'a> {
         Err(LowerError::Unsupported(format!(
             "bb{mir_bb}: deref store is not a field, array element, or raw word"
         )))
+    }
+
+    /// Whole-value store of the exception handle through a pointer.
+    /// A MutRef cell writes `value`; otherwise `flowcontext.py`
+    /// `STORE_FAST` rebinds only the destination local.
+    fn emit_error_carrier_deref_store(
+        &mut self,
+        mir_bb: usize,
+        bb_id: BlockId,
+        inner_local: Option<usize>,
+        base: Variable,
+        value: Variable,
+        dest_ty: &TyRef,
+    ) -> Result<Option<OpKind>, LowerError> {
+        let wrapper_ty = clone_tyref(dest_ty);
+        let (op, retagged) = self.retag_error_carrier(&wrapper_ty, value);
+        if let Some(kind) = op {
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(retagged.clone()),
+                kind,
+            });
+        }
+        self.emit_error_carrier_dest_assignment(mir_bb, inner_local, Some(base), retagged)
     }
 
     fn deref_local_is_remaining_pointer_slot(&self, local: Option<usize>) -> bool {
@@ -4922,6 +4987,128 @@ impl<'a> Lowering<'a> {
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
         (Some(crate::model::cast_instance_call(root, value)), res)
+    }
+
+    /// Payload field of the one-word exception handle (`PyError.0`).
+    /// `OperationError` is that GCREF (`rclass.py` MRO); the host field is
+    /// not a heap slot. `jtransform.py is_typeptr_getset` drops `typeptr`
+    /// because `rewrite_op_malloc` / `llmodel.py bh_new_with_vtable`
+    /// stamps it; a store of this field at offset 0 is the same clobber.
+    fn is_error_carrier_payload_field(
+        &self,
+        inner_ty: &TyRef,
+        field_payload: &serde_json::Value,
+    ) -> bool {
+        if !self.ty_is_error_carrier(inner_ty) && !tyref_is_error_carrier(inner_ty, self.llbc) {
+            return false;
+        }
+        let Some((variant, index)) = indexed_field_parts(field_payload) else {
+            return false;
+        };
+        if variant.is_some() {
+            return false;
+        }
+        if let Some((field_index, _)) = tyref_transparent_nonzst_field(inner_ty, self.llbc) {
+            return index == field_index;
+        }
+        index == 0
+    }
+
+    /// Reborrow / copy of a MutRef cell that is not itself in
+    /// [`Self::gc_mut_ref_params`]. The local still holds the cell.
+    fn gc_mut_ref_cell_alias_root(&self, local: usize) -> Option<String> {
+        let Some(LocalValue::One(v)) = self.local_var.get(local).and_then(Clone::clone) else {
+            return None;
+        };
+        for &param in &self.gc_mut_ref_params {
+            if param == local {
+                continue;
+            }
+            let Some(LocalValue::One(pv)) = self.local_var.get(param).and_then(Clone::clone) else {
+                continue;
+            };
+            if pv == v {
+                if let Some(root) = self.gc_mut_ref_param_root(param) {
+                    return Some(root);
+                }
+            }
+        }
+        None
+    }
+
+    /// Assignment of a forwarded carrier word.
+    ///
+    /// `flowcontext.py` `STORE_FAST` updates only `dest_local`. A MutRef
+    /// cell writes `value` (`emit_error_carrier_deref_store`). Independent
+    /// copies keep the old word; `shadowcolor.py` `expand_one_pop_roots`
+    /// restores each live variable at its reload site (`PyError::reload`).
+    fn emit_error_carrier_dest_assignment(
+        &mut self,
+        mir_bb: usize,
+        dest_local: Option<usize>,
+        mutref_cell: Option<Variable>,
+        retagged: Variable,
+    ) -> Result<Option<OpKind>, LowerError> {
+        if let Some(local) = dest_local
+            && let Some(root) = self
+                .gc_mut_ref_param_root(local)
+                .or_else(|| self.gc_mut_ref_cell_alias_root(local))
+        {
+            let base = match mutref_cell {
+                Some(cell) => cell,
+                None => self.defined_local(mir_bb, local)?,
+            };
+            return Ok(Some(OpKind::FieldWrite {
+                base,
+                field: FieldDescriptor::new("value", Some(root)),
+                value: LinkArg::Value(retagged),
+                ty: ValueType::Ref(None),
+            }));
+        }
+        if let Some(local) = dest_local
+            && local < self.local_var.len()
+        {
+            self.local_var[local] = Some(LocalValue::One(retagged));
+        }
+        Ok(None)
+    }
+
+    /// `self.0 = forwarded` on the one-word handle.
+    ///
+    /// The host field sits at the typeptr word (`jtransform.py
+    /// is_typeptr_getset` / `rewrite_op_setfield` drops typeptr because
+    /// `rewrite_op_malloc` / `llmodel.py bh_new_with_vtable` stamped it).
+    /// Storing the forwarded GCREF into that word clobbers the class.
+    /// Assignment updates the destination place (`flowcontext.py`
+    /// `STORE_FAST`) or the MutRef cell's `value`.
+    fn emit_error_carrier_word_store(
+        &mut self,
+        mir_bb: usize,
+        bb_id: BlockId,
+        inner: &Place,
+        value: LinkArg,
+    ) -> Result<(), LowerError> {
+        if let LinkArg::Value(payload) = value {
+            let (op, retagged) = self.retag_error_carrier(&inner.ty, payload);
+            if let Some(kind) = op {
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(retagged.clone()),
+                    kind,
+                });
+            }
+            if let Some(kind) = self.emit_error_carrier_dest_assignment(
+                mir_bb,
+                error_carrier_place_dest_local(inner),
+                None,
+                retagged,
+            )? {
+                self.graph
+                    .block_mut(bb_id)
+                    .operations
+                    .push(SpaceOperation { result: None, kind });
+            }
+        }
+        Ok(())
     }
 
     /// `self.0` on the carrier: the same word, typed as the inner object.
@@ -11978,6 +12165,9 @@ impl<'a> Lowering<'a> {
             )));
         }
         let bb_id = self.emit_bb(mir_bb);
+        if self.is_error_carrier_payload_field(&inner.ty, field_payload) {
+            return self.emit_error_carrier_word_store(mir_bb, bb_id, inner, value);
+        }
         let field_base_ty = clone_tyref(&inner.ty);
         let base_is_deref = inner.is_deref_projection();
         let interior_dest = match &inner.kind {
@@ -17441,13 +17631,23 @@ pub(in crate::front::mir) fn field_declared_type_size(ty: &TyRef, llbc: &Llbc) -
     if type_node_is_fn_ptr(node, llbc) || type_node_is_thin_box(node, llbc) {
         return Some(word);
     }
+    // `symbolic.get_field_token` of a Ptr / GCREF is WORD. A transparent
+    // handle over `NonNull<T>` is that same word (`rclass.py`
+    // `InstanceRepr` lowleveltype). A host-only TypeDecl layout
+    // (`select_target_layout` sole-entry fallback) is a foreign triple
+    // and must not become the slot size.
+    if type_node_is_thin_gcref_word(node, llbc, 0) {
+        return Some(word);
+    }
     // A fat `Box<T>` is not the generic `Box` template's layout, and it
     // is not one word. Unknown fat boxes stay the fallback pointer.
     if type_node_box_pointee(node, llbc).is_some() {
         return None;
     }
     if let Some(size) = tyref_exact_layout_size(ty, llbc) {
-        return Some(size);
+        if tyref_adt_has_target_layout(ty, llbc).unwrap_or(true) || size == word {
+            return Some(size);
+        }
     }
     recorded_adt_size_when_offsets_unresolved(node, llbc)
 }
@@ -17462,9 +17662,14 @@ fn recorded_adt_size_when_offsets_unresolved(node: &serde_json::Value, llbc: &Ll
         return None;
     }
     let def_id = obj.get("Adt")?.as_object()?.get("id")?.as_u64()?;
+    let td = llbc.type_by_id(def_id)?;
     let target = std::env::var("TARGET").unwrap_or_default();
-    llbc.type_by_id(def_id)?
-        .size_align_for_target(llbc, &target)
+    // Instantiated STRUCT offsetof is the target (`has_layout_entry_for`);
+    // a foreign sole-entry is not WORD (`lltype.Signed`).
+    if !td.has_layout_entry_for(&target) {
+        return None;
+    }
+    td.size_align_for_target(llbc, &target)
         .and_then(|(size, _)| size)
 }
 

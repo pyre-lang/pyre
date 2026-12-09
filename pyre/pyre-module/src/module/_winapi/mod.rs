@@ -493,8 +493,12 @@ mod process {
         if items.is_empty() {
             return Ok(None);
         }
+        // `int_w` may invoke `__index__` and relocate remaining elements.
+        let _item_roots = pyre_object::gc_roots::push_roots();
+        let items_base = pyre_object::gc_roots::pin_roots(&items);
         let mut handles = Vec::with_capacity(items.len());
-        for w_handle in items {
+        for idx in 0..items.len() {
+            let w_handle = pyre_object::gc_roots::shadow_stack_get(items_base + idx);
             handles.push(pyre_interpreter::baseobjspace::int_w(w_handle)? as usize);
         }
         Ok(Some(handles))
@@ -509,37 +513,44 @@ mod process {
     pub fn create_process(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
         use super::host::{WideArg, wide_or_none};
 
-        let application_name = wide_or_none(arg(args, 0, "CreateProcess")?, WideArg::Unnamed)?;
+        // `int_w`, `c_uint_w`, `environment_block`, `startup_info_field`, and
+        // `handle_list` can execute Python and trigger a moving GC, so pin the
+        // incoming arguments and reload each one from its root slot before use.
+        let _args_roots = pyre_object::gc_roots::push_roots();
+        let args_base = pyre_object::gc_roots::pin_roots(args);
+        let pinned_arg = |pos: usize| -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            let _ = arg(args, pos, "CreateProcess")?;
+            Ok(pyre_object::gc_roots::shadow_stack_get(args_base + pos))
+        };
+
+        let application_name = wide_or_none(pinned_arg(0)?, WideArg::Unnamed)?;
         // `CreateProcessW` writes into the command line it is given, so it
         // takes a buffer rather than the string itself.
         let mut command_line = wide_or_none(
-            arg(args, 1, "CreateProcess")?,
+            pinned_arg(1)?,
             WideArg::Numbered {
                 function: "CreateProcess",
                 position: 2,
             },
         )?
         .map(|line| line.into_vec_with_nul());
-        let inherit_handles =
-            pyre_interpreter::baseobjspace::int_w(arg(args, 4, "CreateProcess")?)?;
-        let creation_flags =
-            pyre_interpreter::baseobjspace::c_uint_w(arg(args, 5, "CreateProcess")?)?;
-        let w_env = arg(args, 6, "CreateProcess")?;
+        let inherit_handles = pyre_interpreter::baseobjspace::int_w(pinned_arg(4)?)?;
+        let creation_flags = pyre_interpreter::baseobjspace::c_uint_w(pinned_arg(5)?)?;
+        let w_env = pinned_arg(6)?;
         let environment = if w_env.is_null() || unsafe { pyre_object::is_none(w_env) } {
             None
         } else {
             Some(environment_block(w_env)?)
         };
-        let current_directory = wide_or_none(arg(args, 7, "CreateProcess")?, WideArg::Unnamed)?;
-        let w_startup_info = arg(args, 8, "CreateProcess")?;
+        let current_directory = wide_or_none(pinned_arg(7)?, WideArg::Unnamed)?;
         let startup_info = host_winapi::StartupInfoData {
-            flags: startup_info_field(w_startup_info, "dwFlags")? as u32,
-            show_window: startup_info_field(w_startup_info, "wShowWindow")? as u16,
-            std_input: startup_info_field(w_startup_info, "hStdInput")? as isize as HANDLE,
-            std_output: startup_info_field(w_startup_info, "hStdOutput")? as isize as HANDLE,
-            std_error: startup_info_field(w_startup_info, "hStdError")? as isize as HANDLE,
+            flags: startup_info_field(pinned_arg(8)?, "dwFlags")? as u32,
+            show_window: startup_info_field(pinned_arg(8)?, "wShowWindow")? as u16,
+            std_input: startup_info_field(pinned_arg(8)?, "hStdInput")? as isize as HANDLE,
+            std_output: startup_info_field(pinned_arg(8)?, "hStdOutput")? as isize as HANDLE,
+            std_error: startup_info_field(pinned_arg(8)?, "hStdError")? as isize as HANDLE,
         };
-        let handles = handle_list(w_startup_info)?;
+        let handles = handle_list(pinned_arg(8)?)?;
 
         let info = host_winapi::create_process(
             application_name.as_deref(),

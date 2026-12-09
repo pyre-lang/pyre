@@ -1286,7 +1286,7 @@ fn journaled_concrete_traceback_attach(
 /// The application exception object of a carrier-backed cell, for walker
 /// field operations: `error.py OperationError.get_w_value`.  Callers keep the
 /// original carrier box in the standing exception cell.
-fn exc_cell_w_value_for_recording(
+pub(crate) fn exc_cell_w_value_for_recording(
     ctx: &mut TraceCtx,
     exc: OpRef,
     exc_ptr: pyre_object::PyObjectRef,
@@ -6797,6 +6797,7 @@ pub fn walk<Sym: WalkSym>(
                 // `exit_frame_with_exception`, letting the exception escape a
                 // frame that actually catches it.
                 if let Some(target) = try_catch_exception_at(code, pc) {
+                    latch_caught_handler_pc(ctx, target);
                     // `op.key` carries the full `opname/argcodes` spelling;
                     // `op.opname` is only the part before the `/`.
                     let raised_in_this_frame = decode_op_at(code, opcode_position)
@@ -7248,6 +7249,21 @@ pub(crate) fn try_catch_exception_at(code: &[u8], position: usize) -> Option<usi
         FinishframeLookahead::CatchTarget(target) => Some(target),
         FinishframeLookahead::RvmprofCode { .. } | FinishframeLookahead::NoMatch => None,
     }
+}
+
+/// `pyjitpl.py MetaInterp.finishframe_exception` sets `frame.pc` to the
+/// `catch_exception` target. Later guards capture that live frame pc
+/// (`generate_guard` / `capture_resumedata`), never the raising CALL orgpc.
+/// `live_after_jit_pc` is this walker's `MIFrame.pc` analogue after residual
+/// (`MIFrame._get_opimpl_method` already advanced it) and after this latch.
+/// Clear `live_before_jit_pc`: the after-pops `-live-` is no longer this
+/// frame's current `-live-`.
+pub(crate) fn latch_caught_handler_pc<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    target: usize,
+) {
+    ctx.live_after_jit_pc = target;
+    ctx.live_before_jit_pc = usize::MAX;
 }
 
 /// `blackhole.py handle_exception_in_frame` / `pyjitpl.py finishframe_exception`
@@ -16323,6 +16339,15 @@ fn handle<Sym: WalkSym>(
                     });
                 }
             };
+            if fbw_debug_abort_enabled() {
+                eprintln!(
+                    "[goto_if_not/iL] pc={} valuebox={valuebox:?} const={} \
+                     switchcase={switchcase} target={target} next={}",
+                    op.pc,
+                    valuebox.is_constant(),
+                    op.next_pc,
+                );
+            }
             goto_if_not_branch_on(op, ctx, valuebox, switchcase, target)
         }
         // `pyjitpl.py`'s exec-generated `opimpl_goto_if_not_<cmp>` loop:

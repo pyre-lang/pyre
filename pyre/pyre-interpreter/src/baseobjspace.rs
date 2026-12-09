@@ -5810,7 +5810,7 @@ pub(crate) fn zip_iter_method(args: &[PyObjectRef]) -> PyResult {
 }
 
 /// `functional.py W_Zip.next_w`. FOR_ITER calls [`zip_two_tuple_next`] as
-/// a residual; the body is not descended.
+/// a residual; `ZIP_NEXT_DESCENT` walks that body.
 pub(crate) fn zip_next_method(args: &[PyObjectRef]) -> PyResult {
     zip_next_w(zip_receiver(args, "__next__")?)
 }
@@ -18766,6 +18766,23 @@ pub unsafe fn index_fast_path(
     }
 }
 
+/// `descroperation.py _index`: `oefmt(space.w_TypeError, fmt, w_obj)`.
+/// Twin of [`not_iterable_type_error`]. `oefmt_one` is malloc + setfield
+/// (`make_pyerror_deferred_t`); `oefmt` / `oefmt_single_t` wrap that in
+/// `push_roots`, which residualizes as a nested helper inside a walked
+/// `space.index` (`RANGE_NEW` descent through `range_index_bound`).
+fn index_not_integer_type_error(obj: PyObjectRef, valuefmt: &'static str) -> PyError {
+    let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+        pyre_object::interp_exceptions::ExcKind::TypeError,
+    );
+    crate::error::oefmt_one(
+        crate::PyErrorKind::TypeError,
+        w_type,
+        obj as pyre_object::gc_hook::GCREF,
+        valuefmt,
+    )
+}
+
 pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
     if obj.is_null() {
         return Err(PyError::type_error("space.index: null object"));
@@ -18774,10 +18791,10 @@ pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
         return Ok(obj);
     }
     let Some(method) = (unsafe { lookup(obj, "__index__") }) else {
-        return Err(PyError::type_error(format!(
-            "'{}' object cannot be interpreted as an integer",
-            object_functionstr_type_name(obj),
-        )));
+        return Err(index_not_integer_type_error(
+            obj,
+            "'%T' object cannot be interpreted as an integer",
+        ));
     };
     let w_type = crate::typedef::r#type(obj)
         .map(|w_type| w_type.as_ptr())
@@ -18797,10 +18814,10 @@ pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
         // never the strict subclass supplied by `__index__`.
         return Ok(unsafe { int_as_base(w_result) });
     }
-    Err(PyError::type_error(format!(
-        "__index__ returned non-int (type {})",
-        object_functionstr_type_name(w_result),
-    )))
+    Err(index_not_integer_type_error(
+        w_result,
+        "__index__ returned non-int (type %T)",
+    ))
 }
 
 /// baseobjspace.py `float_w` — the `space.float` coercion
@@ -20485,11 +20502,12 @@ fn groupby_step(obj: PyObjectRef) -> Result<(), PyError> {
 
 /// `iterobject.py` `W_FastTupleIterObject.descr_next`.
 ///
-/// Exhaustion clears `seq` and answers null. `next` raises `StopIteration`
-/// for that null. A negative cursor and any seq that is not a
-/// `W_TupleObject` take `tuple_iter_descr_next_other` (`w_tuple_getitem`),
-/// so a specialised tuple keeps its wrap and a negative cursor is not
-/// cleared before that wrap is tried.
+/// Exhaustion clears `seq` and answers null. `shortcut_next` raises
+/// `OperationError(space.w_StopIteration, space.w_None)` for that null
+/// (`operation_error_stop_iteration`). A negative cursor and any seq that
+/// is not a `W_TupleObject` take `tuple_iter_descr_next_other`
+/// (`w_tuple_getitem`), so a specialised tuple keeps its wrap and a
+/// negative cursor is not cleared before that wrap is tried.
 pub(crate) unsafe fn tuple_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
     // Own RootScope so `zip_two_tuple_next` can erase its bracket:
     // this body is depth-neutral (`is_stack_depth_neutral_fn`).
@@ -20593,21 +20611,43 @@ unsafe fn tuple_iter_descr_next_other(obj: PyObjectRef) -> PyObjectRef {
     }
 }
 
+/// Exact Object-strategy list: `W_Zip.next_w` reads `len(iterators_w)`
+/// then branches. Subclass lists and every other strategy stay on
+/// `zip_two_tuple_next_other`.
+#[inline(always)]
+unsafe fn zip_exact_object_list(iterators: PyObjectRef) -> bool {
+    if iterators.is_null() || !std::ptr::eq((*iterators).ob_type, &pyre_object::LIST_TYPE) {
+        return false;
+    }
+    let list = &*(iterators as *const pyre_object::W_ListObject);
+    list.strategy == pyre_object::ListStrategy::Object
+}
+
 /// Exact object-strategy list of two iterators: `W_Zip.next_w`'s
 /// `length == 2` arm. Subclass lists and every other strategy stay on
 /// `zip_two_tuple_next_other`.
 #[inline(always)]
 unsafe fn zip_two_exact_object_list(iterators: PyObjectRef) -> bool {
-    if iterators.is_null() || !std::ptr::eq((*iterators).ob_type, &pyre_object::LIST_TYPE) {
-        return false;
-    }
-    let list = &*(iterators as *const pyre_object::W_ListObject);
-    list.strategy == pyre_object::ListStrategy::Object && list.length_relaxed() == 2
+    zip_exact_object_list(iterators)
+        && (*(iterators as *const pyre_object::W_ListObject)).length_relaxed() == 2
+}
+
+#[inline(always)]
+unsafe fn zip_object_list_len(iterators: PyObjectRef) -> usize {
+    (*(iterators as *const pyre_object::W_ListObject)).length_relaxed()
 }
 
 #[inline(always)]
 unsafe fn zip_object_list_item(list_obj: PyObjectRef, index: usize) -> PyObjectRef {
-    pyre_object::ll_list_obj_getitem_fast(&*(list_obj as *const pyre_object::W_ListObject), index)
+    // `rlist.py ll_getitem_fast`: `l.ll_items()[index]` at a
+    // known-in-bounds index (`length` already compared,
+    // `_always_inline_`). `ll_list_obj_getitem_fast`'s `list.obj_getitem`
+    // oopspec (`jtransform.rs`) emits `ArraylenGc` with `nolength: false`;
+    // that read is not in the inlined body and stayed in the inner loop
+    // because the op is non-pure. `W_Zip.next_w` (`functional.py`) indexes
+    // the raw `iterators_w` array the same way (`tuple_exact_item`).
+    let list = &*(list_obj as *const pyre_object::W_ListObject);
+    *pyre_object::items_block_items_base(list.items).add(index)
 }
 
 /// Tuple iterator whose seq is an exact `W_TupleObject`, or already cleared.
@@ -20635,21 +20675,79 @@ unsafe fn tuple_exact_cursor_exhausted(it: PyObjectRef) -> bool {
     (index as u64) >= (pyre_object::w_tuple_len(seq) as u64)
 }
 
-/// `functional.py` `W_Zip.next_w` recordable leaf: length==2 over two
-/// `W_FastTupleIterObject` cursors on `W_TupleObject` is two
-/// `tuple_iter_descr_next` calls plus `w_specialised_tuple_oo_new`
-/// (`space.newtuple2`). Every other shape goes to
-/// `zip_two_tuple_next_other`. FOR_ITER calls this body as a residual;
-/// `zip_next_w` uses it through `zip_two_tuple_fast_pyresult`.
+/// `error.py OperationError.match` against `space.w_StopIteration`, class
+/// MRO arm only. Callers test `err.kind == StopIteration` first so that
+/// getfield stays in their graph (`matches_stop_kind`); a virtual
+/// `OperationError` whose `kind` was stored by
+/// `operation_error_stop_iteration` stays virtual. `pin_root` is
+/// `@dont_look_inside` (`gc_roots.rs`) and would force that carrier.
+///
+/// This body still enters `exception_match` (`with_roots!`, a safepoint).
+/// Pin the carrier and `w_type`, then reload the handle
+/// (`gctransform/framework.py` `expand_pop_roots`). `#[inline(never)]`
+/// so `bhimpl_inline_call_*` has a `getfunctionptr` address
+/// (`blackhole.py`); a symbolic fnaddr makes the catch of a later
+/// `space.next` a remaining-body blocker (`W_Zip.next_w`).
+#[inline(never)]
+fn operation_error_match_stop_iteration_mro(err: &mut PyError) -> bool {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let handle_slot = err.pin(&_roots);
+    let w_type = err.w_type;
+    if w_type.is_null() {
+        err.reload(&_roots, handle_slot);
+        return false;
+    }
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let matched = exception_match(
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+        lookup_exc_class_for_kind(ExcKind::StopIteration),
+    );
+    err.reload(&_roots, handle_slot);
+    matched
+}
+
+/// Word ABI for [`operation_error_match_stop_iteration_mro`].
+/// `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`.
+///
+/// The residual word is the `PyErrorObject` GC ref, the same object pointer
+/// `__majit_call_target_pyerror_to_exc_object` takes as `*mut PyErrorObject`
+/// and `from_exc_object_method_jit_abi` reconstructs with `from_raw`.
+/// Extra-indirection (`&mut *(err as *mut PyError)`) aliases `ob_header.ob_type`
+/// as the handle, so `w_type` reads `PyType.name.len` of `"OperationError"` (14)
+/// and `exception_match` loads through `0xe`
+/// (`pyerror_to_exc_object_residual_word_is_the_instance`).
+/// `error.py OperationError.match` is a method on the instance.
+pub extern "C" fn operation_error_match_stop_iteration_mro_jit_abi(err: i64) -> i64 {
+    majit_ir::icf_identity!("baseobjspace::operation_error_match_stop_iteration_mro_jit_abi");
+    let mut err = PyError::from_raw(err as PyObjectRef);
+    operation_error_match_stop_iteration_mro(&mut err) as i64
+}
+
+/// `functional.py` `W_Zip.next_w` recordable leaf. Arm selection is
+/// `len(iterators_w)` as in `next_w`: length==1 is one `space.next`
+/// (`descroperation.py next`) plus `w_tuple_new_one` (`space.newtuple([w])`);
+/// length==2 is two `space.next` calls plus `w_specialised_tuple_oo_new`
+/// (`space.newtuple2`). Length 1 has no strict handling: inner StopIteration
+/// propagates. Exact-type dispatch of `space.next` records its guards
+/// (`typedef.py use_special_method_shortcut` of `__next__`); a Python
+/// `__next__` goes through `get_and_call_function`. Length > 2 and a
+/// non-exact iterators list go to `zip_two_tuple_next_other`
+/// (`_get_objects` / `_validate_strict`). FOR_ITER calls this body as a
+/// residual; `zip_next_w` uses the length==2 arm through
+/// `zip_two_tuple_fast_pyresult`.
 unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
     // Same pin as `zip_two_tuple_next_other`: the first item stays live
-    // across the second `next`, and `w_specialised_tuple_oo_new` allocates.
-    // Own RootScope and `shadow_stack_len` captured before each pin
-    // (`binary_slice_values_inner` / `eval_slice_index`) so
-    // `shadow_stack_erase` can scalar-replace the pins. Extra pins live
-    // in nested scopes so every merge is at one depth. `iterators` is
-    // a `getfield` then `getarrayitem` (`ll_list_obj_getitem_fast`)
-    // before the first collecting call, so it is not pinned.
+    // across the second `next`, and `w_specialised_tuple_oo_new` /
+    // `w_tuple_new_one` allocate. Own RootScope and `shadow_stack_len`
+    // captured before each pin (`binary_slice_values_inner` /
+    // `eval_slice_index`) so `shadow_stack_erase` can scalar-replace the
+    // pins. Extra pins live in nested scopes so every merge is at one
+    // depth. Each collecting `space.next` is its own scope; pinned
+    // values are read back from the shadow stack (`w_tuple_new_one` /
+    // `w_list_new_two`). `iterators` is a `getfield` then `getarrayitem`
+    // (`rlist.py ll_getitem_fast`) before the first collecting call, so
+    // it is not pinned.
     let _roots = pyre_object::gc_roots::push_roots();
     let zip_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(zip_obj);
@@ -20660,50 +20758,85 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
         let iterators = pyre_object::functional::w_zip_get_iterators(
             pyre_object::gc_roots::shadow_stack_get(zip_slot),
         );
-        if !zip_two_exact_object_list(iterators) {
+        if !zip_exact_object_list(iterators) {
             zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
         } else {
-            let it0 = zip_object_list_item(iterators, 0);
-            let it1 = zip_object_list_item(iterators, 1);
-            if !pyre_object::is_tuple_iter(it0) || !pyre_object::is_tuple_iter(it1) {
-                zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
-            } else {
+            let length = zip_object_list_len(iterators);
+            if length == 1 {
+                let it0 = zip_object_list_item(iterators, 0);
+                let _cursor = pyre_object::gc_roots::push_roots();
+                let it0_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(it0);
+                match next(pyre_object::gc_roots::shadow_stack_get(it0_slot)) {
+                    Ok(a) => pyre_object::w_tuple_new_one(a),
+                    Err(mut err) => {
+                        if err.kind == PyErrorKind::StopIteration
+                            || operation_error_match_stop_iteration_mro(&mut err)
+                        {
+                            PY_NULL
+                        } else {
+                            crate::runtime_ops::jit_publish_residual_error_ref(err)
+                        }
+                    }
+                }
+            } else if length == 2 {
+                // `W_Zip.next_w`: both `space.next` calls run first;
+                // `self.strict` is read only in the `except OperationError`
+                // arm (`_immutable_fields_`), then `_raise_strict_error`
+                // or re-raise. FOR_ITER encodes a non-strict StopIteration
+                // as PY_NULL inside `zip_two_tuple_first_stopped` /
+                // `zip_two_tuple_second_stopped`.
+                let it0 = zip_object_list_item(iterators, 0);
+                let it1 = zip_object_list_item(iterators, 1);
                 let _cursors = pyre_object::gc_roots::push_roots();
                 let it0_slot = pyre_object::gc_roots::pin_roots(&[it0, it1]);
                 let it1_slot = it0_slot + 1;
-                // Progress is a local fact of which call returned: the field
-                // store is recorded, and the strict arms below do not re-read it.
                 pyre_object::functional::w_zip_set_iteration_progress(
                     pyre_object::gc_roots::shadow_stack_get(zip_slot),
                     0,
                 );
-                let a = tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(it0_slot));
-                if a.is_null() {
-                    zip_two_tuple_first_stopped(
-                        pyre_object::gc_roots::shadow_stack_get(zip_slot),
-                        pyre_object::gc_roots::shadow_stack_get(it1_slot),
-                    )
-                } else {
-                    let _item = pyre_object::gc_roots::push_roots();
-                    let a_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(a);
-                    pyre_object::functional::w_zip_set_iteration_progress(
-                        pyre_object::gc_roots::shadow_stack_get(zip_slot),
-                        1,
-                    );
-                    let b =
-                        tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(it1_slot));
-                    if b.is_null() {
-                        zip_two_tuple_second_stopped(pyre_object::gc_roots::shadow_stack_get(
-                            zip_slot,
-                        ))
-                    } else {
-                        pyre_object::w_specialised_tuple_oo_new(
-                            pyre_object::gc_roots::shadow_stack_get(a_slot),
-                            b,
-                        )
+                match next(pyre_object::gc_roots::shadow_stack_get(it0_slot)) {
+                    Ok(a) => {
+                        let _item = pyre_object::gc_roots::push_roots();
+                        let a_slot = pyre_object::gc_roots::shadow_stack_len();
+                        let _ = pyre_object::gc_roots::pin_root(a);
+                        pyre_object::functional::w_zip_set_iteration_progress(
+                            pyre_object::gc_roots::shadow_stack_get(zip_slot),
+                            1,
+                        );
+                        match next(pyre_object::gc_roots::shadow_stack_get(it1_slot)) {
+                            Ok(b) => pyre_object::w_specialised_tuple_oo_new(
+                                pyre_object::gc_roots::shadow_stack_get(a_slot),
+                                b,
+                            ),
+                            Err(mut err) => {
+                                if err.kind == PyErrorKind::StopIteration
+                                    || operation_error_match_stop_iteration_mro(&mut err)
+                                {
+                                    zip_two_tuple_second_stopped(
+                                        pyre_object::gc_roots::shadow_stack_get(zip_slot),
+                                    )
+                                } else {
+                                    crate::runtime_ops::jit_publish_residual_error_ref(err)
+                                }
+                            }
+                        }
+                    }
+                    Err(mut err) => {
+                        if err.kind == PyErrorKind::StopIteration
+                            || operation_error_match_stop_iteration_mro(&mut err)
+                        {
+                            zip_two_tuple_first_stopped(
+                                pyre_object::gc_roots::shadow_stack_get(zip_slot),
+                                pyre_object::gc_roots::shadow_stack_get(it1_slot),
+                            )
+                        } else {
+                            crate::runtime_ops::jit_publish_residual_error_ref(err)
+                        }
                     }
                 }
+            } else {
+                zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
             }
         }
     }
@@ -20712,7 +20845,8 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
 /// First `next` stopped before progress advanced (`W_Zip.next_w`, progress
 /// still 0). Non-strict stops. Strict confirms the second cursor: both
 /// exhausted re-raises `StopIteration`; a yielded second argument is the
-/// longer `ValueError`.
+/// longer `ValueError`. The probe is `space.next` (`descroperation.py next`),
+/// the same call `W_Zip.next_w` uses on `iterators_w[1]`.
 #[inline(never)]
 unsafe fn zip_two_tuple_first_stopped(zip_obj: PyObjectRef, it1: PyObjectRef) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
@@ -20725,13 +20859,21 @@ unsafe fn zip_two_tuple_first_stopped(zip_obj: PyObjectRef, it1: PyObjectRef) ->
         )) {
             PY_NULL
         } else {
-            let b = tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(it1_slot));
-            if b.is_null() {
-                PY_NULL
-            } else {
-                // `W_Zip.next_w` discards `space.next(iterators_w[1])` and raises.
-                // `zip_two_tuple_next_other` uses the same `Ok(_) => zip_strict_longer()`.
-                zip_strict_longer()
+            match next(pyre_object::gc_roots::shadow_stack_get(it1_slot)) {
+                Ok(_) => {
+                    // `W_Zip.next_w` discards `space.next(iterators_w[1])` and raises.
+                    // `zip_two_tuple_next_other` uses the same `Ok(_) => zip_strict_longer()`.
+                    zip_strict_longer()
+                }
+                Err(mut err) => {
+                    if err.kind == PyErrorKind::StopIteration
+                        || operation_error_match_stop_iteration_mro(&mut err)
+                    {
+                        PY_NULL
+                    } else {
+                        crate::runtime_ops::jit_publish_residual_error_ref(err)
+                    }
+                }
             }
         }
     }
@@ -20745,6 +20887,26 @@ unsafe fn zip_two_tuple_second_stopped(zip_obj: PyObjectRef) -> PyObjectRef {
         return PY_NULL;
     }
     zip_strict_shorter()
+}
+
+/// Word ABI for [`zip_two_tuple_first_stopped`].
+/// `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`; a
+/// symbolic hash makes this callee a remaining-body blocker of
+/// `zip_two_tuple_next` after the first `space.next` StopIteration
+/// (`goto_if_not_int_eq` then this call). The blackhole then interprets
+/// the whole first-stopped body, including `zip_strict_longer`
+/// (`@dont_look_inside`).
+pub extern "C" fn zip_two_tuple_first_stopped_jit_abi(zip_obj: i64, it1: i64) -> i64 {
+    majit_ir::icf_identity!("baseobjspace::zip_two_tuple_first_stopped_jit_abi");
+    unsafe { zip_two_tuple_first_stopped(zip_obj as PyObjectRef, it1 as PyObjectRef) as i64 }
+}
+
+/// Word ABI for [`zip_two_tuple_second_stopped`]. Same remaining-body
+/// native call as [`zip_two_tuple_first_stopped_jit_abi`] for the second
+/// `space.next` StopIteration arm.
+pub extern "C" fn zip_two_tuple_second_stopped_jit_abi(zip_obj: i64) -> i64 {
+    majit_ir::icf_identity!("baseobjspace::zip_two_tuple_second_stopped_jit_abi");
+    unsafe { zip_two_tuple_second_stopped(zip_obj as PyObjectRef) as i64 }
 }
 
 /// `functional.py` `W_Zip._raise_strict_error`. `format!` does not record,
@@ -20840,13 +21002,9 @@ unsafe fn zip_two_tuple_next_other(zip_obj: PyObjectRef) -> PyObjectRef {
                                 Err(err) => {
                                     let (stop, err) = err.matches_stop_iteration_keep();
                                     if stop {
-                                        if pyre_object::functional::w_zip_get_strict(
+                                        zip_two_tuple_second_stopped(
                                             pyre_object::gc_roots::shadow_stack_get(zip_slot),
-                                        ) {
-                                            zip_strict_shorter()
-                                        } else {
-                                            PY_NULL
-                                        }
+                                        )
                                     } else {
                                         crate::runtime_ops::jit_publish_residual_error_ref(err)
                                     }
@@ -20856,25 +21014,10 @@ unsafe fn zip_two_tuple_next_other(zip_obj: PyObjectRef) -> PyObjectRef {
                         Err(err) => {
                             let (stop, err) = err.matches_stop_iteration_keep();
                             if stop {
-                                if !pyre_object::functional::w_zip_get_strict(
+                                zip_two_tuple_first_stopped(
                                     pyre_object::gc_roots::shadow_stack_get(zip_slot),
-                                ) {
-                                    PY_NULL
-                                } else {
-                                    match next(pyre_object::gc_roots::shadow_stack_get(it1_slot)) {
-                                        Ok(_) => zip_strict_longer(),
-                                        Err(err) => {
-                                            let (stop, err) = err.matches_stop_iteration_keep();
-                                            if stop {
-                                                PY_NULL
-                                            } else {
-                                                crate::runtime_ops::jit_publish_residual_error_ref(
-                                                    err,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
+                                    pyre_object::gc_roots::shadow_stack_get(it1_slot),
+                                )
                             } else {
                                 crate::runtime_ops::jit_publish_residual_error_ref(err)
                             }
@@ -20927,9 +21070,9 @@ unsafe fn zip_two_tuple_fast_pyresult(zip_obj: PyObjectRef) -> Option<PyResult> 
 /// exhausted sentinel; it keeps the source list so an in-range
 /// `__setstate__` can revive the iterator.
 ///
-/// The null is the traced result. Raising here builds `PyError::stop_iteration`
-/// through an empty `String`, and that constructor does not record, so the
-/// miss path would fall back to a residual `jit_next`.
+/// The null is the traced result. `shortcut_next` raises
+/// `OperationError(space.w_StopIteration, space.w_None)` for that null
+/// (`operation_error_stop_iteration` / `W_FastListIterObject.descr_next`).
 unsafe fn list_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
     // `w_list_iter_item` boxes (`w_int_new` / `w_float_new` / bytes / str)
     // and that malloc can collect. The iterator is born in the nursery
@@ -23666,6 +23809,54 @@ pub(crate) fn unpack_iter_descr_next(obj: PyObjectRef) -> PyResult {
     }
 }
 
+/// `error.py OperationError.setup(w_type, w_value=None)` as malloc +
+/// setfield. Twin of `make_pyerror_deferred_t`: `#[inline(never)]` so
+/// rustc does not fold this into the raise site, and `w_type` is a
+/// parameter so `lower_struct_ptr_writes` sees a Ptr field. Looking up
+/// the class inside this body leaves `lookup_exc_class_for_kind`'s
+/// atomic `usize` load as an Int stored into `w_type`, and the
+/// compiled `exception_match` then dereferences that integer.
+#[inline(never)]
+fn operation_error_setup(kind: PyErrorKind, w_type: PyObjectRef) -> PyError {
+    let obj = pyre_object::lltype::malloc_typed_managed(crate::error::PyErrorObject {
+        ob_header: pyre_object::PyObject {
+            ob_type: &crate::error::PYERROR_TYPE,
+            w_class: pyre_object::pyobject::get_instantiate(&crate::error::PYERROR_TYPE),
+        },
+        kind,
+        w_type,
+        message: std::ptr::null_mut(),
+        exc_object: std::ptr::null_mut(),
+        application_traceback: std::ptr::null_mut(),
+        attach_tb: true,
+        context_recorded: false,
+        prebuilt: false,
+        reraise_lasti: -1,
+        w_name_context: std::ptr::null_mut(),
+        w_obj_context: std::ptr::null_mut(),
+        fmt_x0: std::ptr::null_mut(),
+        fmt_valuefmt_ptr: std::ptr::null(),
+        fmt_valuefmt_len: 0,
+    });
+    PyError::from_raw(obj as PyObjectRef)
+}
+
+/// `iterobject.py` `W_FastTupleIterObject.descr_next` /
+/// `W_AbstractSeqIterObject.descr_next` exhausted arm:
+/// `raise OperationError(space.w_StopIteration, space.w_None)`.
+///
+/// The class is resolved here (`lookup_exc_class_for_kind` is
+/// `@jit.elidable`) and passed into [`operation_error_setup`], the
+/// `oefmt_one` / `make_pyerror_deferred_t` split. `PyError::stop_iteration`
+/// goes through `make_pyerror` (`dont_look_inside`) and residualises the
+/// raise, which forces the carrier off the virtual and into a `CallMayForce`.
+fn operation_error_stop_iteration() -> PyError {
+    operation_error_setup(
+        PyErrorKind::StopIteration,
+        lookup_exc_class_for_kind(ExcKind::StopIteration),
+    )
+}
+
 /// `typedef.py use_special_method_shortcut('__next__')` as installed on
 /// builtin iterator types: the type-specific descr, not the generic lookup.
 /// `@try_inline` (`objectmodel.py`) so the backend inliner can fold this
@@ -23678,7 +23869,7 @@ unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyErr
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
-            return Err(PyError::stop_iteration());
+            return Err(operation_error_stop_iteration());
         }
         return Ok(Some(item));
     }
@@ -23688,7 +23879,7 @@ unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyErr
     if pyre_object::is_tuple_iter(w_obj) {
         let item = tuple_iter_descr_next(w_obj);
         if item.is_null() {
-            return Err(PyError::stop_iteration());
+            return Err(operation_error_stop_iteration());
         }
         return Ok(Some(item));
     }
@@ -23709,7 +23900,7 @@ unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyErr
     if is_range_iter(w_obj) {
         return match pyre_object::w_range_iter_next(w_obj) {
             Some(v) => Ok(Some(v)),
-            None => Err(PyError::stop_iteration()),
+            None => Err(operation_error_stop_iteration()),
         };
     }
     // `functional.py W_LongRangeIterator.descr_next` — bignum-bound
@@ -23717,7 +23908,7 @@ unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyErr
     if pyre_object::is_long_range_iter(w_obj) {
         return match pyre_object::w_long_range_iter_next(w_obj) {
             Some(v) => Ok(Some(v)),
-            None => Err(PyError::stop_iteration()),
+            None => Err(operation_error_stop_iteration()),
         };
     }
     // Generator __next__ — PyPy: generator.py GeneratorIterator.next
@@ -23827,9 +24018,11 @@ unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyErr
 
 /// `next(iterator)` — PyPy: space.next(w_iter)
 pub fn next(w_obj: PyObjectRef) -> PyResult {
-    // use_special_method_shortcut('__next__'): an exact builtin runs its
-    // type's own descr; a user subclass takes the lookup fallback.
-    // `w_obj` is a livevar across `shortcut_next`, which can collect.
+    // `use_special_method_shortcut('__next__')` / `call_shortcut`
+    // (`typedef.py`): an exact builtin runs `shortcut_next`.
+    // `_get_unique_interplevel_subclass` installs `shortcut_fallback`
+    // on every user subclass (`user_overridden_class`). `w_obj` is a
+    // livevar across `shortcut_next`.
     unsafe {
         if !user_overridden_class(w_obj) {
             let _roots = pyre_object::gc_roots::push_roots();
@@ -25071,7 +25264,7 @@ pub(crate) fn list_iter_next_method(args: &[PyObjectRef]) -> PyResult {
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 Err(crate::runtime_ops::fetch_memory_error())
             } else {
-                Err(PyError::stop_iteration())
+                Err(operation_error_stop_iteration())
             }
         } else {
             Ok(item)
@@ -25084,7 +25277,7 @@ pub(crate) fn tuple_iter_next_method(args: &[PyObjectRef]) -> PyResult {
     unsafe {
         let item = tuple_iter_descr_next(self_);
         if item.is_null() {
-            Err(PyError::stop_iteration())
+            Err(operation_error_stop_iteration())
         } else {
             Ok(item)
         }

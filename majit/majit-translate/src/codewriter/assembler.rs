@@ -5951,7 +5951,7 @@ impl crate::translator::rtyper::lltypesystem::llmemory::OffsetLayout for NoStruc
 }
 
 /// Whether `owner` names one of the three enum variants `front/mir` gives an
-/// explicit `[tag@0 | payload@8]` shell to.
+/// explicit `[tag@0 | payload@WORD]` shell to.
 ///
 /// `front/mir` admits aliases from the bare `Result::Ok` up to the fully
 /// qualified standard-library spelling. The spelling alone is insufficient:
@@ -5973,7 +5973,7 @@ fn is_explicit_shell_variant_owner(owner: &str) -> bool {
     // Charon `strip_crate_prefix` harvests `result::Result::Ok` for the
     // std enum (`front/mir.rs`). That spelling is often absent from
     // `STRUCT_ID_BY_NAME`, so the identity match below cannot see it;
-    // `explicit_sum_shell` still laid the `[tag@0 | payload@8]` out.
+    // `explicit_sum_shell` still laid the `[tag@0 | payload@WORD]` out.
     const STRIPPED: [&str; 3] = [
         "result::Result::Ok",
         "result::Result::Err",
@@ -6505,11 +6505,11 @@ pub(crate) fn bh_size_spec_for(
     // the explicit Result shell.  PtrInfo indexes virtual fields by
     // `index_in_parent`; without the base tag in this list both the tag and
     // payload are slot 0 and the payload replaces the tag despite living at
-    // byte offset 8.
+    // byte offset WORD.
     // `Option::Some` is on this list for the same reason its two `Result`
     // siblings are: `front/mir.rs` gives it the same explicit shell, so the
     // blackhole must reconstruct the same inherited tag slot or the payload
-    // takes slot 0 here while living at byte 8 there.  `None` carries no
+    // takes slot 0 here while living at byte WORD there.  `None` carries no
     // payload row, so it needs no reconstruction.
     let result_variant = is_explicit_shell_variant_owner(template_owner)
         && cc.struct_layout_for(owner).is_none_or(|layout| {
@@ -6561,8 +6561,9 @@ pub(crate) fn bh_size_spec_for(
     } else {
         bh_all_field_specs_for_struct(cc, layout_owner)
     };
+    let word = crate::layout::target_word_size();
     if result_variant {
-        size = size.max(16);
+        size = size.max(2 * word);
     }
     if result_variant
         && !all_fielddescrs
@@ -6573,15 +6574,19 @@ pub(crate) fn bh_size_spec_for(
             field.index = (index + 1) as u32;
             field.index_in_parent = index + 1;
         }
-        all_fielddescrs.insert(
-            0,
+        // The interned base tag (`front/mir.rs` `sum_shell_discriminant_type`)
+        // is the slot: wasm32 caps a recorded i64 to `isize` (WORD), a
+        // recorded u8 stays u8. Reconstructing every missing tag as WORD
+        // Signed would disagree with that interned row for the same
+        // `type_id` (`prepass.rs` `canonical_layouts`).
+        let tag = inherited_enum_tag_spec(cc, template_owner).unwrap_or_else(|| {
             bh_field_spec_from_parts(
                 0,
                 template_owner,
                 "__discriminant",
                 0,
                 0,
-                8,
+                word,
                 majit_ir::value::Type::Int,
                 majit_ir::descr::ArrayFlag::Signed,
                 false,
@@ -6589,13 +6594,14 @@ pub(crate) fn bh_size_spec_for(
                 0,
                 false,
                 false,
-            ),
-        );
+            )
+        });
+        all_fielddescrs.insert(0, tag);
     }
     // The generic TypeDecl skips a TypeVar payload row
     // (`enum_variant_field_occupies_storage`). The explicit shell still
     // has that word (`front/mir.rs` `explicit_sum_shell`; `result_exc.rs`
-    // documents `__discriminant` at 0 and `__pos_0` at 8). Reconstruct it
+    // documents `__discriminant` at 0 and `__pos_0` at WORD). Reconstruct it
     // here so every mint of this STRUCT identity carries the same
     // SizeDescr (`descr.py` `get_size_descr`).
     if result_variant
@@ -6609,8 +6615,8 @@ pub(crate) fn bh_size_spec_for(
             template_owner,
             "__pos_0",
             0,
-            8,
-            8,
+            word,
+            word,
             majit_ir::value::Type::Ref,
             majit_ir::descr::ArrayFlag::Pointer,
             false,
@@ -6625,7 +6631,7 @@ pub(crate) fn bh_size_spec_for(
         // base before the variant's own fields.  Source registries assign
         // indices within each owner, so normalize the combined physical list
         // after adding the inherited tag.  Offset order is the low-level
-        // STRUCT order for this explicit shell (tag at 0, payload at 8).
+        // STRUCT order for this explicit shell (tag at 0, payload at WORD).
         all_fielddescrs.sort_by_key(|field| {
             (
                 field.offset,
@@ -6675,7 +6681,18 @@ pub(crate) fn bh_size_spec_for(
         .max()
         .unwrap_or(0);
     if fields_end > size {
-        size = fields_end.next_multiple_of(std::mem::size_of::<usize>());
+        // `lltype.py` `Struct._compute_ll_sizes` / `llmemory.sizeof`:
+        // field-end rounded to the STRUCT align (max scalar align, at
+        // least WORD). An i64 payload on wasm32 is 12 then 16, not 12.
+        let align = if result_variant {
+            crate::front::mir::sum_shell_align_for(
+                all_fielddescrs.iter().map(|field| field.field_size as u64),
+                word as u64,
+            ) as usize
+        } else {
+            word.max(1)
+        };
+        size = fields_end.next_multiple_of(align.max(1));
     }
     let (is_gc_managed, headerless) = cc
         .struct_storage_for(owner)
@@ -6877,15 +6894,16 @@ fn bh_result_variant_field_specs(
         return Vec::new();
     };
     let mut specs = Vec::new();
-    let mut offset = 8usize;
+    let word = crate::layout::target_word_size();
+    let mut offset = word;
     for row in fields {
         let field_name = &row.name;
         let field_type_str = &row.ty;
         // This builder lays out the variant's own payload rows, which start
-        // past the inherited tag at byte 8.  The registry can also carry the
+        // past the inherited tag at WORD.  The registry can also carry the
         // enum base's synthetic `__discriminant` row (`layout.rs`,
         // `front/semantic.rs`); emitting it here would place the tag at
-        // offset 8 alongside the payload AND make the caller's
+        // offset WORD alongside the payload AND make the caller's
         // `any(field_key() == "__discriminant")` check skip the slot-0 /
         // offset-0 tag it synthesizes.  Leave the tag to the caller.
         if field_name == "__discriminant" {
@@ -6896,7 +6914,9 @@ fn bh_result_variant_field_specs(
         if field_type == majit_ir::value::Type::Void || field_size == 0 {
             continue;
         }
-        let align = scalar_align(field_size);
+        // WORD slots (`rclass.py` `InstanceRepr._setup_repr`). An i64
+        // payload keeps size 8 but sits at WORD, not C-aligned past it.
+        let align = field_size.min(word).max(1);
         offset = (offset + align - 1) & !(align - 1);
         let index = specs.len() + 1;
         let rank = cc.field_immutability(Some(owner), field_name);

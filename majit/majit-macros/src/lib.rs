@@ -1093,12 +1093,35 @@ fn vec_one_word_item(ty: &Type) -> Option<&Type> {
     one_word.then_some(item)
 }
 
+/// A by-value rust-heap `String` (`{cap, ptr, len}`). Last-ident match,
+/// same as [`is_version_tag_type`]: `String`, `alloc::string::String`.
+/// Residual return is one header word (`helper_return_to_i64`), like
+/// [`vec_one_word_item`].
+fn is_rust_string_type(ty: &Type) -> bool {
+    let Type::Path(type_path) = ty else {
+        return false;
+    };
+    if type_path.qself.is_some() {
+        return false;
+    }
+    let Some(segment) = type_path.path.segments.last() else {
+        return false;
+    };
+    segment.ident == "String" && matches!(segment.arguments, syn::PathArguments::None)
+}
+
 fn helper_call_kind_for_type(ty: &Type) -> HelperCallKind {
     if is_unit_type(ty) {
         return HelperCallKind::Void;
     }
     if vec_one_word_item(ty).is_some() {
         return HelperCallKind::Int;
+    }
+    // Header word is a pointer (`*mut String`); residual_call result_kind
+    // of a translated `Ptr(STR)` callee is `'r'` (`jtransform.py`
+    // `Transformer.handle_residual_call`).
+    if is_rust_string_type(ty) {
+        return HelperCallKind::Ref;
     }
     if is_gc_ref_type(ty)
         || is_raw_pointer_type(ty)
@@ -1191,7 +1214,7 @@ fn helper_arg_from_i64(arg_ident: &Ident, ty: &Type) -> Option<proc_macro2::Toke
     // A by-value `Vec` of one-word items is one int: the header address
     // (`RustVecRepr`, `header_words_match_the_host_vec`).
     // `helper_return_to_i64` writes the `Vec` into a
-    // `raw_malloc_varsize_char` header. A move does not emit `ll_vec_free`
+    // `write_raw_owned_header` CHAR header. A move does not emit `ll_vec_free`
     // (`emit_rust_vec_drop_if_allocated`); `ll_vec_free_buffer` would also
     // free the buffer the `Vec` still owns. `ptr::read` is the inverse of
     // that write, then `raw_free` releases only the shell. Null is an empty
@@ -2062,17 +2085,17 @@ fn helper_return_to_i64(
             ::majit_ir::helper_fnaddr::ResidualRefResult::into_residual_ref(#value)
         });
     }
-    // A by-value `Vec` result is moved into a header the lowering owns:
-    // `raw_malloc_varsize_char` of the three header words, which
-    // `ll_vec_free_*` releases together with the buffer.
-    if vec_one_word_item(ty).is_some() {
+    // A by-value `Vec` / `String` result is moved into a header the
+    // lowering owns: `write_raw_owned_header` of the three header words.
+    // `support.py` `build_raw_malloc_varsize_builder` / `rffi.py`
+    // `MakeEntry.specialize_call`: a failed raw malloc raises MemoryError
+    // and the caller never writes through the result. `ll_vec_free_*`
+    // (Vec) or `jit_ll_str_from_owned_rust_string` (String) releases a
+    // successful header together with the buffer.
+    if vec_one_word_item(ty).is_some() || is_rust_string_type(ty) {
         return Some(quote! {{
-            let __majit_vec: #ty = #value;
-            let __majit_header = ::majit_rlib::lltypesystem::rffi::raw_malloc_varsize_char(
-                ::core::mem::size_of::<#ty>(),
-            ) as *mut #ty;
-            unsafe { __majit_header.write(__majit_vec) };
-            __majit_header as usize as i64
+            let __majit_owned: #ty = #value;
+            ::majit_rlib::lltypesystem::rffi::write_raw_owned_header(__majit_owned) as i64
         }});
     }
     if is_gc_ref_type(ty) {
@@ -5816,6 +5839,11 @@ mod tests {
             None
         );
         assert_eq!(skip("fn f() -> Vec<GCREF> { Vec::new() }"), None);
+        assert_eq!(skip("fn f() -> String { String::new() }"), None);
+        assert_eq!(
+            skip("fn f() -> Result<String, PyError> { Ok(String::new()) }"),
+            None
+        );
         assert_eq!(
             skip("fn f(items: Vec<PyObjectRef>) -> PyObjectRef { loop {} }"),
             None
@@ -6024,7 +6052,24 @@ mod tests {
             ),
             "{ret_text}"
         );
-        assert!(ret_text.contains("raw_malloc_varsize_char"), "{ret_text}");
+        assert!(ret_text.contains("write_raw_owned_header"), "{ret_text}");
+    }
+
+    #[test]
+    fn string_return_emits_a_word_abi_trampoline() {
+        let ret = parse_fn("fn ll_string_new() -> String { String::new() }");
+        assert_eq!(trampoline_skip_reason(&ret, "dont_look_inside", &[]), None);
+        let (_, _, ret_tokens) =
+            emit_helper_call_target_fn(&ret, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let ret_text = ret_tokens.to_string();
+        assert!(
+            ret_text.contains("fn __majit_call_target_ll_string_new () -> i64"),
+            "{ret_text}"
+        );
+        assert!(ret_text.contains("write_raw_owned_header"), "{ret_text}");
+        assert!(ret_text.contains("String"), "{ret_text}");
     }
 
     #[test]

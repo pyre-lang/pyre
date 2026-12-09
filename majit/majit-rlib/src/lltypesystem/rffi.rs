@@ -37,6 +37,28 @@ fn raw_malloc_char_memory_error() -> usize {
     0
 }
 
+/// Move `value` into a raw CHAR header the residual conversion owns.
+///
+/// `support.py` `build_raw_malloc_varsize_builder` / `rffi.py`
+/// `MakeEntry.specialize_call`: a failed raw malloc raises MemoryError;
+/// the caller never dereferences the result. [`raw_malloc_varsize_char`]
+/// already published MemoryError and returned 0; dropping `value` here
+/// frees its buffer. The trampoline returns 0 so the residual's
+/// `effectinfo.py` `check_can_raise` contract can take the exception
+/// successor.
+pub fn write_raw_owned_header<T>(value: T) -> usize {
+    let header = raw_malloc_varsize_char(core::mem::size_of::<T>()) as *mut T;
+    store_raw_owned_header(header, value)
+}
+
+fn store_raw_owned_header<T>(header: *mut T, value: T) -> usize {
+    if header.is_null() {
+        return 0;
+    }
+    unsafe { header.write(value) };
+    header as usize
+}
+
 /// `lltype.malloc(rffi.CCHARP.TO, size, flavor='raw', zero=True)` —
 /// `support.py` `_ll_1_raw_malloc_varsize_zero` when `TYPE.OF` is Char.
 /// `jtransform.py _rewrite_raw_malloc` keeps the `_zero` name and still
@@ -579,6 +601,59 @@ mod tests {
             assert!(bytes.iter().all(|b| *b == 0));
         }
         crate::rffi::ll_raw_free(zeroed as i64);
+    }
+
+    /// There is no fail-next hook for a live `raw_malloc_varsize_char`
+    /// of `size_of::<String>()`. The allocator is forced to fail with
+    /// `usize::MAX`; the trampoline null branch is [`store_raw_owned_header`].
+    /// `support.py` `build_raw_malloc_varsize_builder` / `rffi.py`
+    /// `MakeEntry.specialize_call`: a failed raw malloc raises MemoryError
+    /// and the caller never writes through the result.
+    #[test]
+    fn write_raw_owned_header_null_drops_value_and_does_not_write() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct DropCount;
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            HITS.fetch_add(1, Ordering::SeqCst);
+        }
+        let _guard = crate::RAISE_MEMORY_ERROR_HOOK_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _clear = crate::ClearRaiseHook;
+        HITS.store(0, Ordering::SeqCst);
+        majit_gc::set_active_raise_memory_error(Some(hook));
+        assert_eq!(raw_malloc_varsize_char(usize::MAX), 0);
+        assert_eq!(HITS.load(Ordering::SeqCst), 1);
+
+        DROPS.store(0, Ordering::SeqCst);
+        let addr = store_raw_owned_header(std::ptr::null_mut(), DropCount);
+        assert_eq!(addr, 0);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        assert_eq!(HITS.load(Ordering::SeqCst), 1);
+
+        DROPS.store(0, Ordering::SeqCst);
+        let addr = write_raw_owned_header(DropCount);
+        assert_ne!(addr, 0);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        unsafe {
+            let _owned = std::ptr::read(addr as *mut DropCount);
+        }
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        raw_free(addr);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+
+        let addr = write_raw_owned_header(String::from("int"));
+        assert_ne!(addr, 0);
+        let owned = unsafe { std::ptr::read(addr as *mut String) };
+        assert_eq!(owned, "int");
+        raw_free(addr);
     }
 
     /// `gct_fv_raw_malloc_varsize` charges `length * itemsize`; for

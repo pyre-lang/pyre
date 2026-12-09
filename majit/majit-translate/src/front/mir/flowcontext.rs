@@ -5581,8 +5581,23 @@ impl<'a> Lowering<'a> {
             // the opaque guard can still name it, and so the residual takes
             // the guard's Int word.  Emit the named residual, not both — a
             // second close would truncate an already-rewound stack.
-            // Other drops keep the legacy goto until their glue bodies and
-            // residual callees are available to the translator.
+            // A local type with a user `Drop` impl is the drop-glue call
+            // Charon named (`Drop::drop` then field glue). That is the
+            // finally body `flowspace/flowcontext.py` `FinallyBlock.handle`
+            // / `SETUP_FINALLY` / `END_FINALLY` records on every modelled
+            // exit. `Drop.target` is the successor (`successor_blocks`);
+            // `Drop.on_unwind` is panic cleanup and is not a successor,
+            // the same as `Call.on_unwind` (`lower_call`). A `?` `Err`
+            // rides the success edge as `Result::Err` and runs this Drop
+            // on the normal CFG. Cleanup blocks that are normal
+            // successors (`kept_block_normal_successor_is_cleanup`) are
+            // modelled. Types with no drop glue and drops `emit_place_drop`
+            // already accounts for stay `Goto`. A local aggregate of a
+            // `_virtualizable_` root is ordinary user Drop. Deref of the
+            // portal red virtualizable stays `Goto`
+            // (`drop_place_is_live_virtualizable`; `pyframe.py` `PyFrame`
+            // has no `__del__`, `executioncontext.py`
+            // `ExecutionContext.leave` is teardown).
             TermKind::Drop {
                 place,
                 fn_ptr,
@@ -5616,6 +5631,37 @@ impl<'a> Lowering<'a> {
                         fn_ptr,
                         target as usize,
                         on_unwind as usize,
+                    );
+                }
+                if !handled
+                    && let Some(call) = user_drop_call_for_place(&place, Some(&fn_ptr), self.llbc)
+                {
+                    return self.lower_drop_as_glue_call(
+                        mir_bb,
+                        place,
+                        call,
+                        target as usize,
+                        on_unwind as usize,
+                    );
+                }
+                if !handled
+                    && tyref_has_local_user_drop(&place.ty, self.llbc)
+                    && !drop_place_is_live_virtualizable(&place, self.llbc)
+                {
+                    if !self
+                        .graph
+                        .notes
+                        .iter()
+                        .any(|note| note == crate::decline::UNLOWERED_USER_DROP)
+                    {
+                        self.graph
+                            .notes
+                            .push(crate::decline::UNLOWERED_USER_DROP.to_string());
+                    }
+                    crate::decline::record_named(
+                        crate::decline::gate::USER_DROP,
+                        "unlowered",
+                        &self.graph.name,
                     );
                 }
                 let _ = on_unwind;

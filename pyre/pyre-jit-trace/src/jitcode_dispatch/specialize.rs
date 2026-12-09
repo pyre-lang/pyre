@@ -5996,6 +5996,11 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
     ) else {
         return Ok(None);
     };
+    // Mixed-stage cell: `error.py OperationError.get_w_value` before
+    // `pyopcode.py CHECK_EXC_MATCH` `space.type(w_1)`. A carrier whose
+    // typeptr was not stamped still has the OperationError STRUCT id;
+    // `instance_getclass` on that word treats `ob_type` as a `PyType`.
+    let (exc_op, exc) = exc_cell_w_value_for_recording(ctx.trace_ctx, exc_op, exc);
     // `validate_check_exc_match_class` gates `except <non-exception>:`
     // (raising `TypeError`); on a validity error decline so the residual
     // reproduces the raise instead of baking a wrong bool into the trace.
@@ -7298,8 +7303,10 @@ const ZIP_ITER_DESCENT: HelperDescent = HelperDescent {
 
 /// `functional.py W_Zip.next_w`. The graph key is the recordable leaf
 /// `baseobjspace::zip_two_tuple_next` (`zip_next_method` / `zip_next_w`
-/// call it). `jit_next` stays residual, so the descent looks the body
-/// up by this path.
+/// call it). Length is `len(iterators_w)` inside that body (`length == 1`
+/// and `length == 2`); each arm calls `space.next` (`descroperation.py
+/// next`). `jit_next` stays residual, so the descent looks the body up
+/// by this path.
 const ZIP_NEXT_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::zip_two_tuple_next",
     decline_tag: "ZIP-NEXT-SUBWALK",
@@ -17504,6 +17511,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
 
     let walk_start = ctx.trace_ctx.get_trace_position();
     let saved_fbw_mode = ctx.fbw_mode.clone();
+    // Nested helper is its own `MIFrame` (`pyjitpl.py MetaInterp.perform_call`
+    // / `newframe`). Helper `step` resets `live_after_jit_pc` on this shared
+    // `WalkContext`; the parent's frame pc (`_get_opimpl_method` /
+    // `finishframe_exception`) must survive so later guards capture it.
+    let saved_live_after = ctx.live_after_jit_pc;
+    let saved_live_before = ctx.live_before_jit_pc;
     // Pause this Python MIFrame (portal or inlined callee) with the banks
     // `convert_and_run_from_pyjitpl` / `_copy_data_from_miframe` copy.
     // A nested helper walk already occupies a helper MIFrame — rebinding
@@ -17533,6 +17546,8 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     );
     drop(helper_frame);
     ctx.fbw_mode = saved_fbw_mode;
+    ctx.live_after_jit_pc = saved_live_after;
+    ctx.live_before_jit_pc = saved_live_before;
     ctx.entry_py_pc = saved_entry;
     ctx.outer_resume_marker_jit_pc = saved_marker;
     ctx.outer_jitcode_index = saved_oji;
@@ -20655,8 +20670,11 @@ fn run_get_iter_helper_descent<Sym: WalkSym>(
 /// typeptr, so a `_getusercls` subclass is excluded — the GET_ITER
 /// twin (`try_walker_orthodox_get_iter`). Not a spec-fold row.
 ///
-/// The body records the length==2 arm: two `space.next` calls into
-/// `W_FastTupleIterObject.descr_next` plus `space.newtuple2`. Tracing
+/// The body records `W_Zip.next_w` by `len(iterators_w)`: length==1 is
+/// one `space.next` (`descroperation.py next`) plus `space.newtuple([w])`
+/// (`w_tuple_new_one`); length==2 is two `space.next` calls plus
+/// `space.newtuple2`. Exact-type `__next__` arms record their guards;
+/// a Python `__next__` goes through `get_and_call_function`. Tracing
 /// executes those ops (`pyjitpl.py` `execute_and_record` /
 /// `opimpl_setfield_gc`); the subwalk is the executor.
 pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
@@ -20730,6 +20748,11 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
         park_pending_foriter_consume::<Sym>(sample);
     }
     keep_residual_recordings_across_suspend::<Sym>();
+    // Do not cut after `space.next` already ran a Python `__next__`.
+    // Cutting drops that IR; residualizing FOR_ITER / `jit_next` would
+    // run it again (`try_walker_orthodox_zip_new` /
+    // `run_prepared_orthodox_descent_cut` / `finish_instance_iter_after_inline`).
+    let effects_before_next = fbw_executed_effect_count();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -20750,6 +20773,9 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
                 eprintln!("[decline-why] {} pc={pc}", descent.decline_tag);
             }
             let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
+            if fbw_executed_effect_count() != effects_before_next {
+                return Err(error);
+            }
             return fbw_foriter_cut_pending_consume(ctx, pending, error);
         }
         Err(error) => {

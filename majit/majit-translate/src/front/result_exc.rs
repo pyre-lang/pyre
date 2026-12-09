@@ -2714,8 +2714,10 @@ fn lower_result_exc_returns_inner(
         // Require the strict pure-forwarder property (empty, unconditional
         // intervening blocks only) for `Err` shells; decline to a residual
         // call otherwise. RootScope closes (`drop_in_place` or the named
-        // `root_scope_close_word` residual) are re-emitted at the raise site
-        // rather than left in a tail the rewrite bypasses.
+        // `root_scope_close_word` residual) and user `Drop::drop` /
+        // drop-glue calls are re-emitted at the raise site
+        // (`flowspace/flowcontext.py` `FinallyBlock.handle`) rather than
+        // left in a tail the rewrite bypasses.
         let (forward_err, root_scope_closes): (Option<String>, Vec<OpKind>) = if is_err {
             match root_scope_closes_to_returnblock(graph, bi, &ctor_var) {
                 Ok(closes) => (None, closes),
@@ -4671,12 +4673,21 @@ fn concretetype_struct_name(var: &Variable) -> Option<String> {
 /// Class of the value a raise link carries.
 ///
 /// Annotation, then the producing op's own type (`Ref` root, input
-/// `class_root`, or a cast root), following only identity ops. A
-/// struct `concretetype` name is the last resort, and `object` /
-/// `GCREF` never count. `None` means the class is not on the value.
+/// `class_root`, or a cast root), following identity ops and a
+/// single-predecessor goto (`return Err(e)` closed after a cleanup
+/// block). A struct `concretetype` name is the last resort, and
+/// `object` / `GCREF` never count. `None` means the class is not on
+/// the value.
 pub(crate) fn raised_value_class_name(graph: &FunctionGraph, evalue: &Variable) -> Option<String> {
+    raised_value_class_name_seen(graph, evalue, &mut Vec::new())
+}
+
+fn raised_value_class_name_seen(
+    graph: &FunctionGraph,
+    evalue: &Variable,
+    seen: &mut Vec<Variable>,
+) -> Option<String> {
     let mut current = evalue.clone();
-    let mut seen = Vec::new();
     for _ in 0..8 {
         if seen.iter().any(|var| var == &current) {
             break;
@@ -4685,16 +4696,36 @@ pub(crate) fn raised_value_class_name(graph: &FunctionGraph, evalue: &Variable) 
         if let Some(name) = annotation_class_name(&current) {
             return Some(name);
         }
-        let Some(kind) = producing_op(graph, &current) else {
-            break;
-        };
-        if let Some(name) = op_instance_class(kind) {
-            return Some(name);
+        match producing_op(graph, &current) {
+            Some(kind) => {
+                if let Some(name) = op_instance_class(kind) {
+                    return Some(name);
+                }
+                let Some(next) = identity_predecessor(kind) else {
+                    break;
+                };
+                current = next;
+            }
+            None => {
+                let sources = incoming_arg_sources(graph, &current);
+                match sources.len() {
+                    0 => break,
+                    1 => current = sources.into_iter().next().unwrap(),
+                    _ => {
+                        let mut agreed: Option<String> = None;
+                        for src in &sources {
+                            let name = raised_value_class_name_seen(graph, src, seen)?;
+                            match &agreed {
+                                None => agreed = Some(name),
+                                Some(prev) if *prev == name => {}
+                                Some(_) => return None,
+                            }
+                        }
+                        return agreed;
+                    }
+                }
+            }
         }
-        let Some(next) = identity_predecessor(kind) else {
-            break;
-        };
-        current = next;
     }
     concretetype_struct_name(evalue).or_else(|| concretetype_struct_name(&current))
 }
@@ -4709,6 +4740,187 @@ pub(crate) fn raised_value_skips_exc_conversion(
     class_belongs: &dyn Fn(&str) -> bool,
 ) -> bool {
     raised_value_class_name(graph, evalue).is_some_and(|name| class_belongs(&name))
+}
+
+/// `error.py OperationError` raised as itself (`exc_from_raise`).
+///
+/// RPython `raise operr` raises the `OperationError` object; conversion
+/// to the app-level instance is `pyopcode.py handle_operation_error` /
+/// `error.py OperationError.normalize_exception` only. A value whose
+/// type is the carrier (`OwnedErrorCarrierSpec.carrier_path` /
+/// `carrier_class`, or `from_exc_object`'s result) therefore stays.
+/// `fuse_kind_ctor_raise` still needs a `to_exc_object` on
+/// `PyError::<kind>(msg)` sites, so those convert. A value whose type
+/// is not the carrier — untyped `Call` (`result_ty` / `class_root` /
+/// annotation / `concretetype` all absent, path owner not the carrier)
+/// such as the `make_error` fixture, or an unclassed `From::from` of a
+/// non-carrier — converts because that type is not the carrier's.
+pub(crate) fn raised_value_keeps_carrier(
+    graph: &FunctionGraph,
+    carrier: &crate::OwnedErrorCarrierSpec,
+    evalue: &Variable,
+) -> bool {
+    raised_value_keeps_carrier_seen(graph, carrier, evalue, &mut Vec::new())
+}
+
+fn raised_value_keeps_carrier_seen(
+    graph: &FunctionGraph,
+    carrier: &crate::OwnedErrorCarrierSpec,
+    evalue: &Variable,
+    seen: &mut Vec<Variable>,
+) -> bool {
+    if seen.iter().any(|var| var == evalue) {
+        return false;
+    }
+    seen.push(evalue.clone());
+    if raised_value_is_kind_ctor_for_fusion(graph, evalue) {
+        return false;
+    }
+    if value_type_is_carrier(graph, carrier, evalue) {
+        return true;
+    }
+    match producing_op(graph, evalue) {
+        Some(kind) => {
+            if fused_kind_ctor(kind).is_some() {
+                return false;
+            }
+            let Some(next) = identity_predecessor(kind).or_else(|| instance_cast_source(kind))
+            else {
+                return false;
+            };
+            raised_value_keeps_carrier_seen(graph, carrier, &next, seen)
+        }
+        None => {
+            let sources = incoming_arg_sources(graph, evalue);
+            if sources.is_empty() {
+                return false;
+            }
+            sources
+                .iter()
+                .all(|src| raised_value_keeps_carrier_seen(graph, carrier, src, seen))
+        }
+    }
+}
+
+fn spelling_is_carrier(carrier: &crate::OwnedErrorCarrierSpec, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    (!carrier.carrier_path.is_empty() && same_type_spelling(name, &carrier.carrier_path))
+        || (!carrier.carrier_class.is_empty() && same_type_spelling(name, &carrier.carrier_class))
+}
+
+/// The value's own type, not a predecessor's: annotation, producing
+/// `result_ty` / `class_root`, `concretetype`, the spec's
+/// `from_exc_object` call, or a call path that names the carrier.
+/// Identity / merge walk those separately.
+fn value_type_is_carrier(
+    graph: &FunctionGraph,
+    carrier: &crate::OwnedErrorCarrierSpec,
+    evalue: &Variable,
+) -> bool {
+    if annotation_class_name(evalue).is_some_and(|name| spelling_is_carrier(carrier, &name)) {
+        return true;
+    }
+    if let Some(kind) = producing_op(graph, evalue) {
+        if op_instance_class(kind).is_some_and(|name| spelling_is_carrier(carrier, &name)) {
+            return true;
+        }
+        if call_is_spec_from_exc_object(kind, carrier) || call_path_names_carrier(kind, carrier) {
+            return true;
+        }
+    }
+    concretetype_struct_name(evalue).is_some_and(|name| spelling_is_carrier(carrier, &name))
+}
+
+fn call_is_spec_from_exc_object(kind: &OpKind, carrier: &crate::OwnedErrorCarrierSpec) -> bool {
+    let Some((receiver, method)) = carrier.from_exc_object.as_ref() else {
+        return false;
+    };
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    let n = segments.len();
+    n >= 2 && segments[n - 1] == *method && same_type_spelling(&segments[n - 2], receiver)
+}
+
+/// Call path that names the carrier type. Trait-impl `from` is
+/// `[..., carrier, "<Impl#id>", "from"]` (`CallPath::for_trait_impl_method`);
+/// the `Self` segment is not always `segments[n-2]`. Compared to
+/// `carrier_path` / `carrier_class`, not a hardcoded leaf.
+fn call_path_names_carrier(kind: &OpKind, carrier: &crate::OwnedErrorCarrierSpec) -> bool {
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    segments.iter().any(|seg| {
+        spelling_is_carrier(
+            carrier,
+            crate::front::clause_spec::template_callable_leaf(seg),
+        )
+    })
+}
+
+/// Predecessor values of a block input. `return Err(e)` after a
+/// `pop_roots` close is this shape: the raise block receives `e`.
+fn incoming_arg_sources(graph: &FunctionGraph, var: &Variable) -> Vec<Variable> {
+    let mut sources = Vec::new();
+    for block in &graph.blocks {
+        let Some(pos) = block.inputargs.iter().position(|input| input == var) else {
+            continue;
+        };
+        for src in &graph.blocks {
+            for exit in &src.exits {
+                if exit.target != block.id {
+                    continue;
+                }
+                let Some(LinkArg::Value(v)) = exit.args.get(pos) else {
+                    continue;
+                };
+                if v != var {
+                    sources.push(v.clone());
+                }
+            }
+        }
+    }
+    sources
+}
+
+fn raised_value_is_kind_ctor_for_fusion(graph: &FunctionGraph, evalue: &Variable) -> bool {
+    raised_value_is_kind_ctor_for_fusion_seen(graph, evalue, &mut Vec::new())
+}
+
+fn raised_value_is_kind_ctor_for_fusion_seen(
+    graph: &FunctionGraph,
+    evalue: &Variable,
+    seen: &mut Vec<Variable>,
+) -> bool {
+    if seen.iter().any(|var| var == evalue) {
+        return false;
+    }
+    seen.push(evalue.clone());
+    match producing_op(graph, evalue) {
+        Some(kind) => {
+            if fused_kind_ctor(kind).is_some() {
+                return true;
+            }
+            let Some(next) = identity_predecessor(kind).or_else(|| instance_cast_source(kind))
+            else {
+                return false;
+            };
+            raised_value_is_kind_ctor_for_fusion_seen(graph, &next, seen)
+        }
+        None => incoming_arg_sources(graph, evalue)
+            .iter()
+            .any(|src| raised_value_is_kind_ctor_for_fusion_seen(graph, src, seen)),
+    }
 }
 
 /// Keep `class_name` on `value` when the raise's own ops do not record it.
@@ -14263,7 +14475,8 @@ fn forwards_to_returnblock_inner(
             let b = &graph.blocks[current];
             // `keepalive_until_here` is `objectmodel.keepalive_until_here`:
             // the Ok path keeps the forwarding block, the Err path re-emits
-            // it at the raise with the RootScope closes.
+            // it at the raise with the RootScope closes and user Drop calls
+            // (`FinallyBlock.handle`).
             let is_keepalive_or_nop = |op: &SpaceOperation| {
                 op_is_keepalive_until_here(&op.kind)
                     || matches!(op.kind, OpKind::ConstNone | OpKind::RawFree { .. })
@@ -15948,6 +16161,13 @@ fn producer_is_exc_ctor(graph: &FunctionGraph, var: &Variable) -> bool {
 
 /// `__pos_0` write on a shell ctor in `block`, when it names a
 /// `Result` / `ControlFlow` payload.
+///
+/// A user `Drop` in the forwarding block (`FinallyBlock.handle`) stops
+/// `leave_result_ctor_for_callee_rule` from keeping the shell, so a
+/// merged continue projects this field. The write's own `ty` can be
+/// classless `Ref(None)` for a host string (`Wtf8Buf`); the stored
+/// value is still `Str`. Projecting the classless paint onto a merge
+/// with a rewritten `Result<Wtf8Buf, E>` call is `Str ∪ Ref(None)`.
 fn shell_field_write(
     graph: &FunctionGraph,
     block: usize,
@@ -15958,12 +16178,46 @@ fn shell_field_write(
         .iter()
         .find_map(|op| match &op.kind {
             OpKind::FieldWrite {
-                base, field, ty, ..
+                base,
+                field,
+                ty,
+                value,
+                ..
             } if base == shell && field.name == "__pos_0" && projects_exc_shell(field) => {
-                Some((field.clone(), ty.clone()))
+                Some((field.clone(), projected_shell_payload_ty(graph, value, ty)))
             }
             _ => None,
         })
+}
+
+fn projected_shell_payload_ty(
+    graph: &FunctionGraph,
+    value: &LinkArg,
+    written: &ValueType,
+) -> ValueType {
+    if !matches!(written, ValueType::Ref(None) | ValueType::Unknown) {
+        return written.clone();
+    }
+    let Some(var) = value.as_variable() else {
+        return written.clone();
+    };
+    let Some(bi) = producer_block_index(graph, var) else {
+        return written.clone();
+    };
+    let Some(op) = graph.blocks[bi]
+        .operations
+        .iter()
+        .find(|op| op.result.as_ref() == Some(var))
+    else {
+        return written.clone();
+    };
+    match &op.kind {
+        OpKind::Call { result_ty, .. } | OpKind::IndirectCall { result_ty, .. } => {
+            result_ty.clone()
+        }
+        OpKind::FieldRead { ty, .. } => ty.clone(),
+        _ => written.clone(),
+    }
 }
 
 fn inputarg_used_outside_pos0(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
@@ -19348,6 +19602,74 @@ mod tail_forward_close_tests {
                 .iter()
                 .any(|op| crate::front::mir::is_shadow_stack_bracket_close(&op.kind)),
             "the raise edge frees the buffer"
+        );
+        assert_eq!(raise.exits[0].target, graph.exceptblock);
+    }
+
+    /// `return f()` whose return path runs a user `Drop::drop`: the call
+    /// still tail-forwards, and its exception edge runs the destructor
+    /// before the raise (`FinallyBlock.handle`).
+    #[test]
+    fn a_tail_forward_through_a_user_drop_runs_drop_on_the_raise_edge() {
+        let mut graph = FunctionGraph::new("tail_through_user_drop");
+        let start = graph.startblock;
+        let guard = graph.alloc_value_var();
+        graph.blocks[start.0].inputargs.push(guard.clone());
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["m", "f"]),
+                    args: crate::model::call_args(vec![guard.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call result");
+        let (drop_id, drop_args) = graph.create_block_with_arg_vars(2);
+        let drop = OpKind::Call {
+            target: CallTarget::function_path([
+                "pyre_interpreter",
+                "eval",
+                "CurrentFrameGuard",
+                "<Impl>",
+                "drop",
+            ]),
+            args: crate::model::call_args(vec![drop_args[1].clone()]),
+            result_ty: ValueType::Void,
+        };
+        graph.push_op_var(drop_id, drop, true);
+        let returnblock = graph.returnblock;
+        graph.set_goto(drop_id, returnblock, vec![drop_args[0].clone()]);
+        graph.set_goto(start, drop_id, vec![r.clone(), guard.clone()]);
+
+        let outcome = rewire_one_call_site(
+            &mut graph,
+            &r,
+            "",
+            &ValueType::Int,
+            None,
+            None,
+            true,
+            true,
+            &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
+            crate::ErrorCarrierSpec::default(),
+        )
+        .expect("tail forward");
+        assert!(matches!(outcome, SiteOutcome::TailForward));
+        let a = &graph.blocks[start.0];
+        assert!(matches!(a.exitswitch, Some(ExitSwitch::LastException)));
+        let [normal, exc] = a.exits.as_slice() else {
+            panic!("normal and exception exits");
+        };
+        assert_eq!(normal.target, drop_id);
+        let raise = &graph.blocks[exc.target.0];
+        assert!(
+            raise
+                .operations
+                .iter()
+                .any(|op| crate::front::mir::is_shadow_stack_bracket_close(&op.kind)),
+            "the raise edge runs Drop::drop"
         );
         assert_eq!(raise.exits[0].target, graph.exceptblock);
     }

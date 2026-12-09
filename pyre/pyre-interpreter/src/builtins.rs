@@ -8375,8 +8375,12 @@ macro_rules! exc_constructor {
                 let _ = pyre_object::gc_roots::pin_root(cls);
                 slot
             });
+            // `interp_exceptions.py descr_new_base_exception` (`_new`):
+            // `exc = space.allocate_instance(cls, w_subtype)` then
+            // `exc.args_w = args_w`. [`w_exception_setup_empty`] is that
+            // `allocate_instance` (`objspace.py StdObjSpace.allocate_instance`).
             let exc = match cls_slot {
-                Some(slot) => pyre_object::interp_exceptions::w_exception_new_empty_for_class(
+                Some(slot) => pyre_object::interp_exceptions::w_exception_setup_empty(
                     $kind,
                     pyre_object::gc_roots::shadow_stack_get(slot),
                 ),
@@ -8390,7 +8394,11 @@ macro_rules! exc_constructor {
             for i in 0..args.len() {
                 rooted_args.push(pyre_object::gc_roots::shadow_stack_get(args_base + i));
             }
-            let args_list = pyre_object::interp_exceptions::w_exception_args_new(rooted_args);
+            let args_list = if rooted_args.is_empty() {
+                pyre_object::interp_exceptions::w_exception_args_new0()
+            } else {
+                pyre_object::interp_exceptions::w_exception_args_new(rooted_args)
+            };
             unsafe {
                 pyre_object::interp_exceptions::w_exception_set_args(
                     pyre_object::gc_roots::shadow_stack_get(exc_slot),
@@ -23725,7 +23733,7 @@ pub(crate) fn build_iterators_from_args(
     if n == 1 {
         let mut a = args_w[0];
         let it = pyre_object::with_roots!(a => crate::baseobjspace::iter(a))?;
-        return Ok(pyre_object::w_list_from_object_items(&[it]));
+        return Ok(pyre_object::w_list_new_one(it));
     }
     if n == 2 {
         let mut a = args_w[0];

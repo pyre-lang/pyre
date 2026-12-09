@@ -644,6 +644,29 @@ fn after_pops_live_following_get_pops_decode(
     None
 }
 
+/// After `do_residual_call` / `execute_varargs`, `MIFrame._get_opimpl_method`
+/// (`pyjitpl.py`) has already advanced `self.pc` past the call. After
+/// `MetaInterp.finishframe_exception`, that pc is the `catch_exception`
+/// target. `MetaInterp.generate_guard` / `capture_resumedata` snapshot that
+/// live frame pc. `live_after_jit_pc` is the walker word for it; a nested
+/// helper walk must not clobber it (`run_orthodox_helper_subwalk`).
+pub(crate) fn current_frame_guard_capture_pc(
+    payload: &crate::PyJitCode,
+    op_pc: usize,
+    live_after_jit_pc: usize,
+) -> usize {
+    let op_live = crate::state::op_live();
+    if live_after_jit_pc != usize::MAX
+        && payload
+            .jitcode
+            .can_decode_live_vars(live_after_jit_pc, op_live)
+    {
+        live_after_jit_pc
+    } else {
+        op_pc
+    }
+}
+
 /// When a guard is captured at or after the after-pops `-live-`, resume
 /// there rather than at the opcode-start twin.
 ///
@@ -1288,11 +1311,30 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_scoped<Sym: WalkSym>(
         && walked_snapshot_jitcode(ctx)
             .and_then(|jc| trailing_live_marker(&jc.payload, op_pc))
             .is_some());
+    // `optimizer.py Optimizer.emit_guard_operation` copies resume data onto
+    // `GUARD_EXCEPTION` from `GUARD_NOT_FORCED`, then `_last_guard_op = None`
+    // so a later guard does not inherit that catch-resume. `generate_guard`
+    // (`pyjitpl.py MetaInterp.generate_guard`) sets `after_residual_call`
+    // from the current opcode only.
     let scope = GuardCaptureScope {
         residual_call_catch_resume: scope.residual_call_catch_resume || after_residual_call,
         ..scope
     };
-    walker_capture_snapshot_for_last_guard_impl(ctx, op_pc, after_residual_call, scope)
+    // After residual, `MIFrame._get_opimpl_method` (`pyjitpl.py`) has already
+    // advanced `self.pc` past the call; `finishframe_exception` then sets
+    // `frame.pc` to the handler. `capture_resumedata` snapshots that live
+    // frame pc. A later guard still passing the CALL orgpc is rewound to
+    // after-pops by `resume_pc_past_call_pops` and re-executes the call
+    // (`blackhole.py _resume_mainloop`). Use the current frame pc for every
+    // non-after-residual guard.
+    let capture_pc = if after_residual_call || scope.carried_resume_jit_pc.is_some() {
+        op_pc
+    } else {
+        walked_snapshot_jitcode(ctx)
+            .map(|jc| current_frame_guard_capture_pc(&jc.payload, op_pc, ctx.live_after_jit_pc))
+            .unwrap_or(op_pc)
+    };
+    walker_capture_snapshot_for_last_guard_impl(ctx, capture_pc, after_residual_call, scope)
 }
 
 fn inline_snapshot_has_complete_parent_chain(n_parents: usize, n_callees: usize) -> bool {
@@ -1349,7 +1391,24 @@ pub(crate) fn walker_inline_guard_resumes_in_callee<Sym: WalkSym>(
          (n_parents={n_parents} n_callees={n_callees}); every admitted \
          inline records its caller (`pyjitpl.py` `capture_resumedata`)"
     );
-    complete
+    if complete {
+        return true;
+    }
+    // Driver-portal `perform_call` (`pyjitpl.py` `_opimpl_recursive_call`
+    // / `newframe`): the portal jitcode is not a user `PyCode`, so
+    // `w_code == 0` and the Python-callee census above skips it.
+    // `capture_resumedata` still numbers that MIFrame plus the paused
+    // callers `setup_call` left on `framestack`. `inline_callee_consts`
+    // is the portal jitcode this walk executes.
+    if !ctx.fbw_mode.transparent_helper_subwalk
+        && ctx.inline_callee_consts.is_some()
+        && session
+            .last_inline()
+            .is_some_and(|frame| !frame.parents.is_empty())
+    {
+        return true;
+    }
+    false
 }
 
 /// `pyopcode.py dispatch_bytecode`: `self.last_instr = intmask(next_instr)`
@@ -5653,11 +5712,9 @@ fn numbered_helper_runnable_frames<Sym: WalkSym>(
 
 /// Marker and blocker facts for every helper section in `parent_frames`.
 ///
-/// The innermost is last, numbered at its resume pc. Its remaining-body
-/// scan, and the whole-body callee summaries
-/// [`helper_resume_reaches_blocker`] consults, cover every helper that
-/// remaining body can still enter. A later plain guard runs this same
-/// scan (`numbered_helper_runnable_frames` with `after_residual_call=false`).
+/// The innermost is last, numbered at its resume pc. A later plain guard
+/// runs this same scan (`numbered_helper_runnable_frames` with
+/// `after_residual_call=false`).
 ///
 /// The trailing window is the helper-section suffix of `parent_frames`,
 /// paired with the innermost framestack helper levels; a Python caller
@@ -5675,7 +5732,7 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
         .rev()
         .take_while(|frame| !crate::state::jitcode_is_python_code(frame.jitcode_index as i32))
         .count();
-    let (helper_level_count, helper_entry_array_lens) = {
+    let (helper_level_count, helper_entry_array_lens, has_last_exc_value) = {
         let session = ctx.session.borrow();
         let helper_level_count = session
             .framestack
@@ -5690,7 +5747,11 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
             .take_while(|frame| frame.is_helper_level())
             .map(|level| level.helper_entry_array_len)
             .collect();
-        (helper_level_count, helper_entry_array_lens)
+        (
+            helper_level_count,
+            helper_entry_array_lens,
+            session.last_exc_value.is_some(),
+        )
     };
     // Session borrow ends before helper_resume_reaches_blocker: that callee can
     // reach a collection, and walk_session_roots borrows the session mutably.
@@ -5699,6 +5760,23 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     let mut sections_have_markers = true;
     let mut ancestor_blocker = false;
     let mut trailing_blocker = false;
+    // `pyjitpl.py` `MetaInterp.handle_guard_failure` /
+    // `capture_resumedata` numbers every live `MIFrame`;
+    // `resume.py` `rebuild_from_resumedata` restores that chain;
+    // `blackhole.py` `handle_exception_in_frame` continues a paused
+    // caller at its `catch_exception`. Tracing records a residual only
+    // when it reaches it (`finishframe_exception` then
+    // `opimpl_residual_call_*`); `bhimpl_catch_exception` is a no-op
+    // fallthrough and `bhimpl_goto_if_not*` takes one arm.
+    // A trailing blocker is a residual the blackhole cannot resolve
+    // (`reject_unresolved_call`), so numbering is refused and the
+    // guard collapses to CALL-entry. CFG from a CALL live seeded
+    // `catch_exception L` and counted `zip_two_tuple_first_stopped`
+    // behind `goto_if_not strict` (`W_Zip.next_w`) as unavoidable
+    // even though that arm is not taken at trace time. Success-path
+    // remaining body still has to see a residual after a `goto_if`
+    // the blackhole takes (`kwargs_dict_abort_resumes_at_the_call`).
+    let exception_resume = ctx.fbw_mode.carrier_resume && has_last_exc_value;
     // Transparent-helper ancestors below the trailing helper levels also run their continuation in the blackhole (`blackhole.py` `_resume_mainloop` runs every recorded frame), so they are checked like the trailing sections.
     for frame in &parent_frames[..split] {
         if !crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32) {
@@ -5706,7 +5784,16 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
         }
         match frame.resume_marker_jit_pc {
             Some(pc) => {
-                if helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, None) {
+                let blocked = if exception_resume {
+                    helper_resume_must_execute_reaches_blocker(
+                        frame.jitcode_index as usize,
+                        pc,
+                        None,
+                    )
+                } else {
+                    helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, None)
+                };
+                if blocked {
                     ancestor_blocker = true;
                 }
             }
@@ -5716,17 +5803,60 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
             }
         }
     }
-    for (frame, helper_entry_array_len) in parent_frames[split..]
+    let helper_section_pairs: Vec<_> = parent_frames[split..]
         .iter()
         .zip(helper_entry_array_lens[..trailing].iter().rev())
-    {
+        .collect();
+    let innermost_index = helper_section_pairs.len().saturating_sub(1);
+    let carrier_resume = ctx.fbw_mode.carrier_resume;
+    // Exception-resume non-innermost: `blackhole.py`
+    // `handle_exception_in_frame` jumps to `catch_exception`; scan
+    // from that target. A carrier FBW (`pyjitpl.py`
+    // `MetaInterp.handle_guard_failure`) has already taken the
+    // recorded arm. Must-execute is only the CALL `-live-`
+    // (`bhimpl_catch_exception` fallthrough): CFG-seeding that catch
+    // counted `zip_two_tuple_first_stopped` behind `goto_if_not
+    // strict` (`W_Zip.next_w`) as unavoidable. A type-guard
+    // `goto_if*` in a later helper still uses CFG so a residual on
+    // the other arm stays a trailing blocker (`heapq.py` `heapify`
+    // FOR_ITER). A non-carrier tracing abort still runs past those
+    // guards, so SuccessRemaining keeps a residual after a `goto_if`
+    // as a trailing blocker (`kwargs_dict_abort_resumes_at_the_call`).
+    // `operation_error_match_stop_iteration_mro` is a native
+    // `bhimpl_inline_call_*` (`jit_fnaddr.rs` `cpa1!`), so both
+    // `goto_if_not` arms of `zip_two_tuple_first_stopped` stay
+    // blocker-free without narrowing this scan to the taken arm.
+    for (i, (frame, helper_entry_array_len)) in helper_section_pairs.iter().enumerate() {
         match frame.resume_marker_jit_pc {
             Some(pc) => {
-                if helper_resume_reaches_blocker(
-                    frame.jitcode_index as usize,
-                    pc,
-                    *helper_entry_array_len,
-                ) {
+                let blocked = if exception_resume && i != innermost_index {
+                    match helper_section_catch_target(frame.jitcode_index as i32, pc as i32) {
+                        Some(catch) => helper_resume_must_execute_reaches_blocker(
+                            frame.jitcode_index as usize,
+                            catch,
+                            **helper_entry_array_len,
+                        ),
+                        None => false,
+                    }
+                } else if carrier_resume {
+                    // Must-execute only at a CALL `-live-` (`bhimpl_catch_exception`
+                    // fallthrough). A type-guard `goto_if*` keeps CFG so a
+                    // residual on the other arm stays a trailing blocker
+                    // (`helper_resume_carrier_section_reaches_blocker` /
+                    // `capture_resumedata`).
+                    helper_resume_carrier_section_reaches_blocker(
+                        frame.jitcode_index as usize,
+                        pc,
+                        **helper_entry_array_len,
+                    )
+                } else {
+                    helper_resume_success_remaining_reaches_blocker(
+                        frame.jitcode_index as usize,
+                        pc,
+                        **helper_entry_array_len,
+                    )
+                };
+                if blocked {
                     trailing_blocker = true;
                 }
             }
@@ -6869,6 +6999,23 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
                 &shadow.opref,
                 None,
             );
+        }
+    }
+    // `pyjitpl.py setup_call` seeds the callee's frame red
+    // (`interp_jit.py` `reds = ['frame', 'ec']`). `resume.py
+    // consume_one_section` writes `portal_frame_reg` from the section
+    // `-live-` R-bank. A color the sub-walk left NONE is that same box.
+    {
+        let (portal_frame_reg, _) = crate::state::portal_red_regs_at(callee_jitcode_index);
+        if portal_frame_reg != u16::MAX {
+            let idx = portal_frame_reg as usize;
+            if idx < recovered_regs_r.len() && recovered_regs_r[idx].is_none() {
+                if let Some(shadow) = ctx.frame_state.borrow().callee_shadow.as_ref() {
+                    if !shadow.frame_box.is_none() {
+                        recovered_regs_r[idx] = shadow.frame_box;
+                    }
+                }
+            }
         }
     }
     // `get_list_of_active_boxes` (`pyjitpl.py`) reads `registers_r` at the

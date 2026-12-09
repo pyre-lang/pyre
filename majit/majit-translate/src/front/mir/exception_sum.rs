@@ -1666,9 +1666,13 @@ fn exception_sum_unclassed_from_and_carrier_convert() {
         "unclassed From result stayed a fresh raise\n{}",
         graph.dump()
     );
+    // `error.py OperationError` is raised as itself (`exc_from_raise`).
+    // A carrier parameter with `class_root` PyError is that object; only
+    // an unclassed From::from still materialises (`fuse_kind_ctor_raise`
+    // needs the converted instance).
     assert!(
-        !after.iter().any(|var| var == &carrier),
-        "carrier raise was not converted\n{}",
+        after.iter().any(|var| var == &carrier),
+        "carrier raise was converted\n{}",
         graph.dump()
     );
     assert_eq!(
@@ -1683,8 +1687,8 @@ fn exception_sum_unclassed_from_and_carrier_convert() {
             .iter()
             .filter(|leaf| leaf.as_str() == "to_exc_object")
             .count(),
-        2,
-        "From result and carrier both materialise\n{}",
+        1,
+        "only the unclassed From result materialises\n{}",
         graph.dump()
     );
 }

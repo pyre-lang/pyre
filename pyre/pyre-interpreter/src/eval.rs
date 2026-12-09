@@ -267,6 +267,19 @@ impl FrameAnchor {
         unsafe { Self::from_raw(frame as *mut PyFrame) }
     }
 
+    /// Adopt a frame word `pin_roots` already published and normalized.
+    ///
+    /// `depth` is that gc_roots slot. [`Self::new`] would push the caller's
+    /// copy, which a collection during the pin may already have moved; this
+    /// reads the forwarded slot first, then publishes it on the FrameAnchor
+    /// stack so [`Self::live`] keeps its current reader.
+    #[inline(always)]
+    #[majit_macros::always_inline]
+    pub fn from_published_slot(depth: usize) -> Self {
+        let frame = pyre_object::gc_roots::shadow_stack_get(depth) as *mut PyFrame;
+        unsafe { Self::from_raw(frame) }
+    }
+
     /// Anchor a frame the caller holds as a raw pointer.
     ///
     /// `executioncontext`, the frame typedef and the introspection builtins
@@ -2122,18 +2135,32 @@ pub fn handle_exception_with_context(
     // JIT built is a nursery object (`emit_new_pyframe_inline_with_params`),
     // so `frame` names the abandoned copy after any of them collect.  Anchor it
     // once and re-read at each point the frame is next used.
-    let frame_anchor = FrameAnchor::new(frame);
+    //
+    // The carrier is a young `PyErrorObject`. `pin_root` is a safepoint
+    // (`gc_roots.rs pin_root`), and so is `to_exc_object`'s
+    // `normalize_exception` / `space.call_function(w_type)`. `shadowstack.py`
+    // `ShadowStackFrameworkGCTransformer.push_roots` writes the complete
+    // live-variable set before that collecting operation, and
+    // `shadowcolor.py` `expand_pop_roots` reloads every one after it. Pin
+    // the carrier and the frame together so neither is still a raw copy
+    // when the first normalize runs; then reload both.
+    let _exc_roots = pyre_object::gc_roots::push_roots();
+    let mut err_slot = _exc_roots.pin_roots(&[
+        err.as_gc_ref(),
+        frame as *mut PyFrame as pyre_object::PyObjectRef,
+    ]);
+    // Slot 0 is the carrier, slot 1 the frame.
+    let frame_anchor = FrameAnchor::from_published_slot(err_slot + 1);
+    err.reload(&_exc_roots, err_slot);
     let exc_obj = err.to_exc_object();
+    err.reload(&_exc_roots, err_slot);
     if err.exc_object.is_null() {
         err.set_exc_object(exc_obj);
     }
     // Nursery exception: the trace hooks, `record_application_traceback` and
-    // `w_int_new` can move both the instance and the carrier. Pin the carrier
-    // first — `pin_root` is a safepoint — and reload it the way
-    // `expand_pop_roots` reloads every live variable. The instance word is
-    // pinned too, because later calls take that word.
-    let _exc_roots = pyre_object::gc_roots::push_roots();
-    let mut err_slot = err.pin(&_exc_roots);
+    // `w_int_new` can move both the instance and the carrier. The carrier
+    // is already pinned above; pin the instance word too, because later
+    // calls take that word.
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(err.exc_object);
     err.reload(&_exc_roots, err_slot);
