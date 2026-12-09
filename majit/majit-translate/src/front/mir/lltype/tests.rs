@@ -4,8 +4,9 @@ use super::{
     dont_look_inside_return_token, field_ty_is_raw_word, is_cow_str_family_class_root,
     is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root,
     is_raw_ptr_to_str_family_spelling, is_rstr_str_layout_declaration,
-    is_rustc_pointer_niche_spelling, is_str_family_class_root, json_ty_is_by_value_copy_aggregate,
-    json_ty_is_thin_pointer_element, json_ty_packed_copy_struct_byte_size,
+    is_rustc_pointer_niche_spelling, is_str_family_class_root, json_ty_byte_size,
+    json_ty_is_by_value_copy_aggregate, json_ty_is_thin_pointer_element,
+    json_ty_packed_copy_struct_byte_size, json_ty_peels_to_thin_pointer,
     json_ty_scalar_element_spelling, no_immutable_fields, no_raw_alloc_flavor,
     no_tombstoned_leaves, payload_tuple_suffix, raw_field_address_value_type,
     raw_ptr_pointee_is_non_adt_spelling, repeat_array_result_ty, shaped_array_parts,
@@ -10825,6 +10826,100 @@ fn a_box_of_a_sized_adt_is_a_thin_pointer_element() {
     assert!(
         !json_ty_is_thin_pointer_element(&fat_box, &llbc),
         "Box<[u8]> is a fat pointer and must not take the one-word stride"
+    );
+}
+
+/// A `#[repr(transparent)]` pointer wrapper is `lltype.Ptr` (`WORD`), even
+/// when Charon recorded a wider host layout on the TypeDecl.
+#[test]
+fn a_transparent_pointer_wrapper_is_one_word_not_its_host_layout_size() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let meta = |name: &str| {
+        serde_json::json!({
+            "name": [{"Ident": ["fixture", 0]}, {"Ident": [name, 0]}],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let payload_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        }
+    });
+    let handle_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta("Handle"),
+                    "kind": {"Struct": [{
+                        "name": null,
+                        "ty": {"RawPtr": [payload_ty, "Mut"]},
+                        "attr_info": null
+                    }]},
+                    "layout": [{
+                        "key": "fixture-target",
+                        "value": {
+                            "size": 16,
+                            "align": 8,
+                            "variant_layouts": [{"field_offsets": [0]}],
+                            "repr": {"transparent": true}
+                        }
+                    }]
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta("Payload"),
+                    "kind": {"Struct": []},
+                    "layout": [{
+                        "key": "fixture-target",
+                        "value": {
+                            "size": 16,
+                            "align": 8,
+                            "variant_layouts": [{"field_offsets": []}],
+                            "repr": {"transparent": false}
+                        }
+                    }]
+                }
+            ],
+            "fun_decls": [],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let word = crate::layout::target_word_size() as i64;
+    assert!(
+        json_ty_peels_to_thin_pointer(&handle_ty, &llbc),
+        "Handle peels to the inner RawPtr"
+    );
+    assert_eq!(
+        json_ty_byte_size(&handle_ty, &llbc),
+        Some(word),
+        "lltype.Ptr is WORD, not the host TypeDecl size 16"
+    );
+    assert_eq!(
+        super::super::tyref_exact_layout_size(
+            &super::TyRef::Other(handle_ty.clone().into()),
+            &llbc
+        ),
+        Some(word as u64),
+        "field_declared_type_size reads this size"
     );
 }
 
