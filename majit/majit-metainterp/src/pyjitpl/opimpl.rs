@@ -1076,7 +1076,16 @@ where
             let frame = self.frames.current_mut();
             frame.read_getfield_gc()
         };
-        let (offset, field_size, is_field_signed, fielddescr) = {
+        let (struct_opref, struct_ptr) = self.read_ref_reg(ctx, struct_reg);
+        let kind = if is_ref {
+            OpCode::GetfieldGcR
+        } else {
+            OpCode::GetfieldGcI
+        };
+        // Borrow the optimizer descr off the frame first so constant-struct
+        // always-pure reads and heapcache hits avoid cloning and immediately
+        // dropping an `Arc<dyn Descr>` (`pyjitpl.py opimpl_getfield_gc_{i,r}`).
+        let (offset, field_size, is_field_signed, is_always_pure, acquire, field_key) = {
             let frame = self.frames.current_mut();
             let bh = frame.runtime_bh_descr(descr_idx).unwrap_or_else(|| {
                 panic!("BC_GETFIELD_GC: descrs[{descr_idx}] is not a BhDescr entry")
@@ -1084,106 +1093,118 @@ where
             let field_size = field_size_from_bh(bh, "BC_GETFIELD_GC");
             let is_field_signed = is_field_signed_from_bh(bh, "BC_GETFIELD_GC");
             let offset = field_offset_from_bh(bh, "BC_GETFIELD_GC");
-            let fielddescr = frame
-                .runtime_optimizer_descr(descr_idx)
-                .unwrap_or_else(|| field_descr_ref_from_bh(bh).1);
-            (offset, field_size, is_field_signed, fielddescr)
+            let Some(descr_ref) = frame.runtime_optimizer_descr_ref(descr_idx) else {
+                let owned = field_descr_ref_from_bh(bh).1;
+                let is_pure = owned.is_always_pure();
+                let acq = owned
+                    .as_field_descr()
+                    .map(|f| f.load_is_acquire())
+                    .unwrap_or(false);
+                let fkey = if is_pure && struct_opref.is_constant() && struct_ptr != 0 {
+                    None
+                } else {
+                    heapcache_field_key(&owned)
+                };
+                return self.opimpl_getfield_gc_finish(
+                    ctx,
+                    dest,
+                    is_ref,
+                    kind,
+                    struct_opref,
+                    struct_ptr,
+                    offset,
+                    field_size,
+                    is_field_signed,
+                    is_pure,
+                    acq,
+                    fkey,
+                    owned,
+                );
+            };
+            let is_always_pure = descr_ref.is_always_pure();
+            let bypasses = is_always_pure && struct_opref.is_constant() && struct_ptr != 0;
+            let acquire = if is_ref {
+                false
+            } else {
+                descr_ref
+                    .as_field_descr()
+                    .map(|f| f.load_is_acquire())
+                    .unwrap_or(false)
+            };
+            let field_key = if bypasses {
+                None
+            } else {
+                heapcache_field_key(descr_ref)
+            };
+            (
+                offset,
+                field_size,
+                is_field_signed,
+                is_always_pure,
+                acquire,
+                field_key,
+            )
         };
-        let (struct_opref, struct_ptr) = self.read_ref_reg(ctx, struct_reg);
-        let kind = if is_ref {
-            OpCode::GetfieldGcR
-        } else {
-            OpCode::GetfieldGcI
-        };
-        // pyjitpl.py opimpl_getfield_gc_{i,r} runs one test ahead of the
-        // updater: an always-pure field of a constant struct bypasses the
-        // heapcache completely and is executed once and returned as a Const;
-        // nothing is recorded. A null struct pointer takes the recording
-        // path, since its load is a fabricated 0 rather than a Const.
-        //
-        // `_opimpl_getfield_gc_any_pureornot` opens on
-        // `upd = heapcache.get_field_updater(box, fielddescr)` and
-        // returns `upd.currfieldbox` without recording when the cache
-        // answers; only the miss path reaches `execute_with_descr`,
-        // and it stores the result back with
-        // `upd.getfield_now_known(resbox)`.
-        let bypasses_heapcache =
-            fielddescr.is_always_pure() && struct_opref.is_constant() && struct_ptr != 0;
-        let field_key = if bypasses_heapcache {
-            None
-        } else {
-            heapcache_field_key(&fielddescr)
-        };
+        let bypasses_heapcache = is_always_pure && struct_opref.is_constant() && struct_ptr != 0;
         let cached = field_key.and_then(|key| ctx.heapcache_getfield_cached(struct_opref, key));
         let (op, reg_concrete) = if let Some(cached) = cached {
-            // `profiler.count_ops(rop.GETFIELD_GC_I,
-            // Counters.HEAPCACHED_OPS)` — folded-away op
-            // accounting on the cache hit.  The opnum in
-            // `_opimpl_getfield_gc_any_pureornot` is the
-            // `GETFIELD_GC_I` literal whatever the field's type,
-            // so the ref arm shares the int bucket rather than
-            // reporting its own `kind`.
             ctx.profiler().count_ops(
                 OpCode::GetfieldGcI,
                 crate::pyjitpl::counters::HEAPCACHED_OPS,
             );
-            // RPython runs `executor.execute(cpu, metainterp,
-            // opnum, fielddescr, box)` for this compare
-            // (`_opimpl_getfield_gc_any_pureornot`). That is
-            // `bh_getfield_gc_{i,r}`, a word-sized ref load —
-            // not a raw i64 read that on a 32-bit target
-            // swallows the next field.
             let expected = match ctx.box_value(cached) {
                 Some(Value::Int(n)) => Some(n),
                 Some(Value::Ref(r)) => Some(r.0 as i64),
                 _ => None,
             };
-            let load_kind = if is_ref { Type::Ref } else { Type::Int };
-            let executed = if struct_ptr != 0 {
-                ctx.field_sanity_load(struct_ptr, &fielddescr, load_kind)
-                    .and_then(|v| match v {
-                        Value::Ref(r) => Some(r.0 as i64),
-                        Value::Int(n) => Some(n),
-                        _ => None,
-                    })
-            } else {
-                None
-            };
-            assert!(
-                struct_ptr == 0
-                    || !matches!((expected, executed), (Some(exp), Some(got)) if exp != got),
-                "_opimpl_getfield_gc_any_pureornot sanity check ({}): \
-                     loaded {executed:?} != cached {expected:?} \
-                     (field_key={field_key:?}, struct_ptr={struct_ptr:#x})",
-                if is_ref { "ref" } else { "int" },
-            );
-            (cached, expected.or(executed).unwrap_or(0))
+            // `pyjitpl.py _opimpl_getfield_gc_any_pureornot`: the sanity
+            // check is a Python `assert` (compiled out under `--opt=jit`).
+            #[cfg(debug_assertions)]
+            {
+                let load_kind = if is_ref { Type::Ref } else { Type::Int };
+                let descr_ref = self
+                    .frames
+                    .current_mut()
+                    .runtime_optimizer_descr_ref(descr_idx)
+                    .expect("optimizer descr checked above");
+                let executed = if struct_ptr != 0 {
+                    ctx.field_sanity_load(struct_ptr, descr_ref, load_kind)
+                        .and_then(|v| match v {
+                            Value::Ref(r) => Some(r.0 as i64),
+                            Value::Int(n) => Some(n),
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                assert!(
+                    struct_ptr == 0
+                        || !matches!((expected, executed), (Some(exp), Some(got)) if exp != got),
+                    "_opimpl_getfield_gc_any_pureornot sanity check ({}): \
+                         loaded {executed:?} != cached {expected:?} \
+                         (field_key={field_key:?}, struct_ptr={struct_ptr:#x})",
+                    if is_ref { "ref" } else { "int" },
+                );
+            }
+            (cached, expected.unwrap_or(0))
         } else {
-            // blackhole.py bhimpl_getfield_gc_i reads the field through the fielddescr,
-            // which carries the field's byte width; a sub-word integer field
-            // (`Char`/`Bool`/`INT` narrower than a word) must be read at that
-            // width, not as a full word — otherwise adjacent bytes leak into
-            // the value. Ref fields are always word-sized pointers.
             let loaded = if struct_ptr == 0 {
                 0
             } else if is_ref {
-                // llmodel.py bh_getfield_gc_r / read_ref_at_mem use GCREF,
-                // whose width is the target pointer width, not FLOATSTORAGE.
+                let descr_ref = self
+                    .frames
+                    .current_mut()
+                    .runtime_optimizer_descr_ref(descr_idx)
+                    .expect("optimizer descr checked above");
                 self.cpu
                     .bh_getfield_gc_r(
                         struct_ptr as usize,
-                        fielddescr
+                        descr_ref
                             .as_field_descr()
                             .expect("GC ref field descriptor"),
                     )
                     .0 as i64
             } else {
-                let acquire = fielddescr
-                    .as_field_descr()
-                    .map(|f| f.load_is_acquire())
-                    .unwrap_or(false);
-                // `llmodel.py read_int_at_mem`; acquire is
-                // `AtomicU*::load(Acquire)` at the field width.
                 unsafe {
                     majit_backend::llmodel::read_int_at_mem(
                         struct_ptr as usize,
@@ -1201,6 +1222,97 @@ where
             };
             let op = if bypasses_heapcache {
                 // opimpl_getfield_gc_{i,r}: `resbox.constbox()`.
+                OpRef::const_inline_from_value(&value)
+            } else {
+                let fielddescr = self
+                    .frames
+                    .current_mut()
+                    .runtime_optimizer_descr(descr_idx)
+                    .expect("optimizer descr checked above");
+                let op = ctx.execute_and_record(
+                    Some(self.cpu.as_ref()),
+                    kind,
+                    Some(fielddescr),
+                    &[struct_opref],
+                    (struct_ptr != 0).then_some(value),
+                    self.last_exception_value,
+                );
+                if let Some(field_key) = field_key {
+                    ctx.heapcache_getfield_now_known(struct_opref, field_key, op);
+                }
+                op
+            };
+            (op, loaded)
+        };
+        if is_ref {
+            self.set_ref_reg(ctx, dest, Some(op), Some(reg_concrete));
+        } else {
+            self.set_int_reg(ctx, dest, Some(op), Some(reg_concrete));
+        }
+        TraceAction::Continue
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn opimpl_getfield_gc_finish(
+        &mut self,
+        ctx: &mut TraceCtx,
+        dest: usize,
+        is_ref: bool,
+        kind: OpCode,
+        struct_opref: OpRef,
+        struct_ptr: i64,
+        offset: usize,
+        field_size: usize,
+        is_field_signed: bool,
+        is_always_pure: bool,
+        acquire: bool,
+        field_key: Option<u32>,
+        fielddescr: majit_ir::DescrRef,
+    ) -> TraceAction {
+        let bypasses_heapcache = is_always_pure && struct_opref.is_constant() && struct_ptr != 0;
+        let cached = field_key.and_then(|key| ctx.heapcache_getfield_cached(struct_opref, key));
+        let (op, reg_concrete) = if let Some(cached) = cached {
+            ctx.profiler().count_ops(
+                OpCode::GetfieldGcI,
+                crate::pyjitpl::counters::HEAPCACHED_OPS,
+            );
+            let expected = match ctx.box_value(cached) {
+                Some(Value::Int(n)) => Some(n),
+                Some(Value::Ref(r)) => Some(r.0 as i64),
+                _ => None,
+            };
+            (cached, expected.unwrap_or(0))
+        } else {
+            let loaded = if struct_ptr == 0 {
+                0
+            } else if is_ref {
+                self.cpu
+                    .bh_getfield_gc_r(
+                        struct_ptr as usize,
+                        fielddescr
+                            .as_field_descr()
+                            .expect("GC ref field descriptor"),
+                    )
+                    .0 as i64
+            } else {
+                unsafe {
+                    majit_backend::llmodel::read_int_at_mem(
+                        struct_ptr as usize,
+                        offset,
+                        field_size,
+                        is_field_signed,
+                        acquire,
+                    )
+                }
+            };
+            let value = if is_ref {
+                Value::Ref(majit_ir::GcRef(loaded as usize))
+            } else {
+                Value::Int(loaded)
+            };
+            let op = if bypasses_heapcache {
                 OpRef::const_inline_from_value(&value)
             } else {
                 let op = ctx.execute_and_record(

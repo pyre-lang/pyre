@@ -933,6 +933,10 @@ pub struct TraceCtx {
     /// aliased OpRefs share `getref_base()` — the RPython shape, which
     /// reads `box.getref_base()` off the Box at every use.
     pub(crate) virtualref_boxes: Vec<(OpRef, usize)>,
+    /// Cached snapshot of `metainterp_sd.liveness_info` so per-guard
+    /// `capture_resumedata_from_framestack` avoids taking the RwLock and
+    /// cloning/dropping an `Arc` on every guard recorded in a trace.
+    pub(crate) liveness_cache: crate::pyjitpl::LivenessCache,
 
     /// The decoded inline-callee recipes for the bridge
     /// currently being set up, stashed by `setup_bridge_sym` and drained
@@ -2671,6 +2675,7 @@ impl TraceCtx {
             bridge_saved_exc_op: None,
             replace_frames: None,
             virtualref_boxes: Vec::new(),
+            liveness_cache: crate::pyjitpl::LivenessCache::default(),
             bridge_inline_carrier: None,
             active_bridge_inline_carrier: None,
             bridge_reg_indices: None,
@@ -2779,6 +2784,7 @@ impl TraceCtx {
             bridge_saved_exc_op: None,
             replace_frames: None,
             virtualref_boxes: Vec::new(),
+            liveness_cache: crate::pyjitpl::LivenessCache::default(),
             bridge_inline_carrier: None,
             active_bridge_inline_carrier: None,
             bridge_reg_indices: None,

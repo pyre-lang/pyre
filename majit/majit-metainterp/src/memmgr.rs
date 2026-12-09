@@ -28,7 +28,7 @@
 //! (`send_loop_to_backend`) and `compile.py`
 //! (`compile_tmp_callback`) are the two places upstream discharges it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -84,6 +84,15 @@ struct MemoryManagerInner {
     max_unroll_recursion: u32,
 }
 
+struct MemoryManagerShared {
+    /// Mirror of `MemoryManagerInner::current_generation` outside the
+    /// `RefCell` so `keep_loop_alive` checks `looptoken.generation !=
+    /// self.current_generation` (`memmgr.py keep_loop_alive`) without
+    /// borrowing the `RefCell` on the 99.99% steady-state entry path.
+    current_generation: Cell<i64>,
+    inner: RefCell<MemoryManagerInner>,
+}
+
 /// `memmgr.py` `class MemoryManager`.
 ///
 /// `Clone` is another handle to the same manager: `warmspot.py`
@@ -93,7 +102,7 @@ struct MemoryManagerInner {
 /// `get_assembler_token`, `execute_assembler`).
 #[derive(Clone)]
 pub struct MemoryManager {
-    inner: Rc<RefCell<MemoryManagerInner>>,
+    shared: Rc<MemoryManagerShared>,
 }
 
 impl MemoryManagerInner {
@@ -406,12 +415,6 @@ impl MemoryManagerInner {
         self.alive_loops.len()
     }
 
-    /// `memmgr.py` `MemoryManager.current_generation` read accessor.  Test/debug
-    /// only; production code reads the field directly.
-    pub fn current_generation(&self) -> i64 {
-        self.current_generation
-    }
-
     /// Test/debug accessor — `looptoken in self.alive_loops` upstream.
     pub fn contains(&self, looptoken: &Arc<JitCellToken>) -> bool {
         self.alive_loops.contains_key(&Arc::as_ptr(looptoken))
@@ -421,76 +424,101 @@ impl MemoryManagerInner {
 impl MemoryManager {
     /// `memmgr.py` `MemoryManager.__init__` + `set_max_age(max_age)`.
     pub fn new(max_age: i64) -> Self {
+        let inner = MemoryManagerInner::new(max_age);
+        let current_generation = Cell::new(inner.current_generation);
         MemoryManager {
-            inner: Rc::new(RefCell::new(MemoryManagerInner::new(max_age))),
+            shared: Rc::new(MemoryManagerShared {
+                current_generation,
+                inner: RefCell::new(inner),
+            }),
         }
     }
 
     /// True when `other` is the same manager object
     /// (`warmrunnerdesc.memory_manager` is one object on the runner).
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
+        Rc::ptr_eq(&self.shared, &other.shared)
     }
 
     /// `memmgr.py` `set_max_age(max_age, check_frequency=0)`.
     pub fn set_max_age(&mut self, max_age: i64, check_frequency: i64) {
-        self.inner
+        self.shared
+            .inner
             .borrow_mut()
             .set_max_age(max_age, check_frequency)
     }
 
     /// `memmgr.py` `self.max_age`.
     pub fn max_age(&self) -> i64 {
-        self.inner.borrow().max_age()
+        self.shared.inner.borrow().max_age()
     }
 
     /// Pyre-only readback for `get_param("loop_longevity")`.
     pub fn loop_longevity_param(&self) -> i64 {
-        self.inner.borrow().loop_longevity_param()
+        self.shared.inner.borrow().loop_longevity_param()
     }
 
     /// `memmgr.py` `keep_loop_alive(looptoken)`.
+    #[inline]
     pub fn keep_loop_alive(&self, looptoken: &Arc<JitCellToken>) {
-        self.inner.borrow_mut().keep_loop_alive(looptoken)
+        if looptoken.generation.get() != self.shared.current_generation.get() {
+            self.keep_loop_alive_slow(looptoken);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_loop_alive_slow(&self, looptoken: &Arc<JitCellToken>) {
+        self.shared.inner.borrow_mut().keep_loop_alive(looptoken)
     }
 
     /// `memmgr.py` `next_generation`; returns the evicted tokens (see
     /// [`MemoryManagerInner::next_generation`]).
     pub fn next_generation(&mut self) -> Vec<Arc<JitCellToken>> {
-        self.inner.borrow_mut().next_generation()
+        let mut inner = self.shared.inner.borrow_mut();
+        let evicted = inner.next_generation();
+        self.shared.current_generation.set(inner.current_generation);
+        evicted
     }
 
     /// `memmgr.py` `release_all_loops`.
     pub fn release_all_loops(&mut self) -> Vec<Arc<JitCellToken>> {
-        self.inner.borrow_mut().release_all_loops()
+        self.shared.inner.borrow_mut().release_all_loops()
     }
 
     /// `len(self.alive_loops)`.
     pub fn alive_count(&self) -> usize {
-        self.inner.borrow().alive_count()
+        self.shared.inner.borrow().alive_count()
     }
 
     /// `memmgr.py` `MemoryManager.current_generation`.
+    #[inline]
     pub fn current_generation(&self) -> i64 {
-        self.inner.borrow().current_generation()
+        self.shared.current_generation.get()
     }
 
     /// `memmgr.py` `MemoryManager.next_check`.
     pub fn next_check(&self) -> i64 {
-        self.inner.borrow().next_check
+        self.shared.inner.borrow().next_check
     }
 
     /// `looptoken in self.alive_loops`.
     pub fn contains(&self, looptoken: &Arc<JitCellToken>) -> bool {
-        self.inner.borrow().contains(looptoken)
+        self.shared.inner.borrow().contains(looptoken)
     }
 
     /// MiniMark traces `MemoryManager.alive_loops` dict values. Clone
     /// the Arcs out of the `RefCell` borrow so the caller can re-enter
     /// the manager.
     pub fn for_each_alive(&self, mut f: impl FnMut(&Arc<JitCellToken>)) {
-        let tokens: Vec<Arc<JitCellToken>> =
-            self.inner.borrow().alive_loops.values().cloned().collect();
+        let tokens: Vec<Arc<JitCellToken>> = self
+            .shared
+            .inner
+            .borrow()
+            .alive_loops
+            .values()
+            .cloned()
+            .collect();
         for token in &tokens {
             f(token);
         }
@@ -498,38 +526,38 @@ impl MemoryManager {
 
     /// `warmstate.py` `set_param_retrace_limit` target.
     pub fn retrace_limit(&self) -> u32 {
-        self.inner.borrow().retrace_limit
+        self.shared.inner.borrow().retrace_limit
     }
 
     pub fn set_retrace_limit(&mut self, value: u32) {
-        self.inner.borrow_mut().retrace_limit = value;
+        self.shared.inner.borrow_mut().retrace_limit = value;
     }
 
     /// `warmstate.py` `set_param_max_retrace_guards` target.
     pub fn max_retrace_guards(&self) -> u32 {
-        self.inner.borrow().max_retrace_guards
+        self.shared.inner.borrow().max_retrace_guards
     }
 
     pub fn set_max_retrace_guards(&mut self, value: u32) {
-        self.inner.borrow_mut().max_retrace_guards = value;
+        self.shared.inner.borrow_mut().max_retrace_guards = value;
     }
 
     /// `warmstate.py` `set_param_max_unroll_loops` target.
     pub fn max_unroll_loops(&self) -> u32 {
-        self.inner.borrow().max_unroll_loops
+        self.shared.inner.borrow().max_unroll_loops
     }
 
     pub fn set_max_unroll_loops(&mut self, value: u32) {
-        self.inner.borrow_mut().max_unroll_loops = value;
+        self.shared.inner.borrow_mut().max_unroll_loops = value;
     }
 
     /// `warmstate.py` `set_param_max_unroll_recursion` target.
     pub fn max_unroll_recursion(&self) -> u32 {
-        self.inner.borrow().max_unroll_recursion
+        self.shared.inner.borrow().max_unroll_recursion
     }
 
     pub fn set_max_unroll_recursion(&mut self, value: u32) {
-        self.inner.borrow_mut().max_unroll_recursion = value;
+        self.shared.inner.borrow_mut().max_unroll_recursion = value;
     }
 }
 

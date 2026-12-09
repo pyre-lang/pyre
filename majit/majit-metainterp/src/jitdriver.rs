@@ -717,10 +717,15 @@ impl Drop for TraceContinuationSuspendGuard<'_> {
 /// reason [`no_bridge_enabled`] is — a frontend that owns state the diagnostic
 /// is about has to report it from its own side, and a variable that only the
 /// metainterp honours reads as broken when a frontend's half stays silent.
+static SPDIAG_FLAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 #[inline]
 pub fn spdiag_enabled() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("MAJIT_SPDIAG").is_some())
+    crate::env_presence_flag(&SPDIAG_FLAG, spdiag_enabled_init)
+}
+
+fn spdiag_enabled_init() -> bool {
+    std::env::var_os("MAJIT_SPDIAG").is_some()
 }
 /// `MAJIT_NO_BRIDGE`: suppress bridge recording so every guard failure resumes
 /// through the blackhole.  Public because a frontend that owns its own
@@ -2130,6 +2135,11 @@ pub struct JitDriver<S: JitState> {
     /// driver while the outer guard is still consuming these words, and that
     /// nested entry should still be able to reuse the ordinary entry buffers.
     exit_raw_scratch: Option<Vec<i64>>,
+    /// Driver-local snapshot of `staticdata.liveness_info`, refreshed only
+    /// when `(identity, generation)` changes so guard-failure resume borrows
+    /// `&[u8]` directly without taking `SharedLiveness`'s RwLock or
+    /// cloning/dropping an `Arc` (`pyjitpl.py MetaInterpStaticData.liveness_info`).
+    liveness_cache: crate::pyjitpl::LivenessCache,
 }
 
 /// Driver half of a parked nested-trace attempt. Lives next to
@@ -2626,6 +2636,7 @@ impl<S: JitState> JitDriver<S> {
             },
             entry_scratch: Some(Box::default()),
             exit_raw_scratch: Some(Vec::new()),
+            liveness_cache: crate::pyjitpl::LivenessCache::default(),
             #[expect(
                 clippy::arc_with_non_send_sync,
                 reason = "Arc preserves shared JitCode/descriptor identity across compiled artifacts; the non-Send translator payload is confined to the single-threaded build phase and is never transferred between threads"
@@ -8599,7 +8610,9 @@ impl<S: JitState> JitDriver<S> {
         let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo);
         let cpu = self.meta.blackhole_cpu();
         let jitdrivers_sd = bh_jitdrivers_sd(&self.meta.staticdata);
-        let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
+        let all_liveness = self
+            .liveness_cache
+            .slice(&self.meta.staticdata.liveness_info);
         let (mut bh, vable_ptr) = {
             let mut bh_builder = self.meta.staticdata.blackholeinterpbuilder.borrow_mut();
             bh_builder.debug_assert_cpu(cpu);
@@ -8610,7 +8623,7 @@ impl<S: JitState> JitDriver<S> {
                 &mut bh_builder,
                 jitcodes,
                 rd_consts_slice,
-                all_liveness.as_ref(),
+                all_liveness,
                 fail_args,
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
@@ -8679,6 +8692,8 @@ impl<S: JitState> JitDriver<S> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn restore_crn_from_terminal(&mut self, state: &mut S, compiled_meta: &S::Meta) {
         let layout = state.state_field_layout();
         let (jitcode_index, position, op_live) = {
@@ -8702,7 +8717,9 @@ impl<S: JitState> JitDriver<S> {
             }
             (terminal.jitcode_index, terminal.position, terminal.op_live)
         };
-        let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
+        let all_liveness = self
+            .liveness_cache
+            .slice(&self.meta.staticdata.liveness_info);
         let jc = std::sync::Arc::clone(&self.meta.staticdata.jitcodes[jitcode_index]);
         let terminal = self
             .meta
@@ -8718,8 +8735,34 @@ impl<S: JitState> JitDriver<S> {
             &terminal.registers_i,
             &terminal.registers_r,
             &terminal.registers_f,
-            all_liveness.as_ref(),
+            all_liveness,
         );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_crn_callee_rca_pre(
+        state: &S,
+        compiled_meta: &S::Meta,
+        target_pc: usize,
+        layout: &crate::blackhole::StateFieldLayout,
+        args: &ContinueRunningNormallyArgs,
+    ) {
+        eprintln!(
+            "[callee-rca][crn-pre] target_pc={} layout={:?} red_int={:?} red_ref={:?} red_float={:?}",
+            target_pc, layout, args.red_int, args.red_ref, args.red_float,
+        );
+        if let Some(dump) = state.debug_state_fields(compiled_meta) {
+            eprintln!("[callee-rca][crn-state-before]\n{dump}");
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_crn_callee_rca_post(state: &S, compiled_meta: &S::Meta) {
+        if let Some(dump) = state.debug_state_fields(compiled_meta) {
+            eprintln!("[callee-rca][crn-state-after]\n{dump}");
+        }
     }
 
     fn fail_blackhole_resume(&mut self, green_key: u64, state: &mut S) -> ! {
@@ -8788,23 +8831,15 @@ impl<S: JitState> JitDriver<S> {
         };
         if identity {
             if crate::callee_rca_enabled() {
-                eprintln!(
-                    "[callee-rca][crn-pre] target_pc={} layout={:?} red_int={:?} red_ref={:?} red_float={:?}",
-                    target_pc, layout, args.red_int, args.red_ref, args.red_float,
-                );
-                if let Some(dump) = state.debug_state_fields(compiled_meta) {
-                    eprintln!("[callee-rca][crn-state-before]\n{dump}");
-                }
+                Self::log_crn_callee_rca_pre(state, compiled_meta, target_pc, &layout, args);
             }
             state.restore_banked3(compiled_meta, &args.red_int, &args.red_ref, &args.red_float);
         } else if published {
             self.restore_crn_from_terminal(state, compiled_meta);
         }
         state.recover_after_compiled_run();
-        if crate::callee_rca_enabled()
-            && let Some(dump) = state.debug_state_fields(compiled_meta)
-        {
-            eprintln!("[callee-rca][crn-state-after]\n{dump}");
+        if crate::callee_rca_enabled() {
+            Self::log_crn_callee_rca_post(state, compiled_meta);
         }
         #[cfg(debug_assertions)]
         if let Some(before) = counts_before {

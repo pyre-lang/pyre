@@ -839,16 +839,25 @@ pub unsafe fn prepare_done_raw_entry_frame(
     };
     unsafe {
         JitFrame::init(jf_ptr, fi_ptr, num_slots);
-        let mut ref_index = 0;
-        for (i, &word) in args.iter().enumerate() {
-            let stored = if kinds.get(i).copied() == Some(Type::Ref) {
-                let current = arg_roots.get(ref_index).map(|g| g.0 as i64).unwrap_or(word);
-                ref_index += 1;
-                current
-            } else {
-                word
-            };
-            set_int_value(jf_ptr, first_slot + i, stored as isize);
+        if arg_roots.slot.is_none() {
+            // Fast path (`try_bump_nursery_jitframe` / off-GC frame): no
+            // collection ran, so `args` words are already live and need no
+            // per-slot `kinds` check (`llmodel.py make_execute_token`).
+            for (i, &word) in args.iter().enumerate() {
+                set_int_value(jf_ptr, first_slot + i, word as isize);
+            }
+        } else {
+            let mut ref_index = 0;
+            for (i, &word) in args.iter().enumerate() {
+                let stored = if kinds.get(i).copied() == Some(Type::Ref) {
+                    let current = arg_roots.get(ref_index).map(|g| g.0 as i64).unwrap_or(word);
+                    ref_index += 1;
+                    current
+                } else {
+                    word
+                };
+                set_int_value(jf_ptr, first_slot + i, stored as isize);
+            }
         }
     }
     drop(arg_roots);

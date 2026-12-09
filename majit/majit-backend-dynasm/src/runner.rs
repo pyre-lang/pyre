@@ -322,19 +322,33 @@ fn with_gc_ll_descr<R>(f: impl FnOnce(&mut dyn majit_gc::GcAllocator) -> R) -> R
     f(&mut HostHeapGc)
 }
 
-/// Logging and dump gates, read once per process. Each flag is itself a
-/// cached env lookup; OR-ing them on every entry was five loads for a
-/// steady run where every one is false.
-#[inline]
+/// Logging and dump gates, read once per process as a relaxed byte flag so
+/// `execute_token_done_*_raw` pays a plain load instead of `LazyLock`'s
+/// acquire barrier (`ldar`) on every compiled entry.
+static EXEC_DIAG_FLAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn exec_diag_enabled_init() -> bool {
+    let enabled = crate::majit_log_enabled()
+        || crate::majit_dump_enabled()
+        || crate::dynasm_exec_diag_enabled()
+        || majit_ir::debug::have_debug_prints()
+        || crate::gc_freelist_diag_enabled();
+    EXEC_DIAG_FLAG.store(
+        if enabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    enabled
+}
+
+#[inline(always)]
 fn exec_diag_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        crate::majit_log_enabled()
-            || crate::majit_dump_enabled()
-            || crate::dynasm_exec_diag_enabled()
-            || majit_ir::debug::have_debug_prints()
-            || crate::gc_freelist_diag_enabled()
-    });
-    *ENABLED
+    match EXEC_DIAG_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => exec_diag_enabled_init(),
+    }
 }
 
 /// REF arguments of one `execute_token`, rooted across `malloc_jitframe`.
@@ -693,7 +707,7 @@ fn register_active_hooks(supports_guard_gc_type: bool, has_gcrootmap: bool) {
     majit_gc::set_active_gc_shrink_array(Some(dynasm_gc_shrink_array));
     majit_gc::set_active_gc_varsize_layout(Some(dynasm_gc_varsize_layout));
     majit_gc::set_active_gc_is_nursery_object(Some(dynasm_gc_is_nursery_object));
-    majit_gc::set_active_gc_is_young_object(Some(dynasm_gc_is_young_object));
+    majit_gc::set_active_gc_is_young_object_nursery_fast(dynasm_gc_is_young_object);
     // Assumption: the active GC does not move objects.
     // `has_gcrootmap() == false` is the predicate available
     // (`GcLLDescr_boehm.gcrootmap is None`; CelGc answers false because
@@ -702,7 +716,7 @@ fn register_active_hooks(supports_guard_gc_type: bool, has_gcrootmap: bool) {
     // unset makes `hash_whatever` of a Ref green that address, so
     // `JitCell.get_uhash` of a constant green does not trampoline.
     if has_gcrootmap {
-        majit_gc::set_active_gc_id_or_identityhash(Some(dynasm_id_or_identityhash));
+        majit_gc::set_active_gc_id_or_identityhash_nursery_fast(dynasm_id_or_identityhash);
     } else {
         majit_gc::set_active_gc_id_or_identityhash(None);
     }
@@ -2255,6 +2269,65 @@ pub struct DynasmBackend {
     jitframe_facts: JitframeDescrFacts,
     /// Cell pool reused by `LifetimeManager` across compilations.
     lifetime_scratch: LifetimeScratch,
+    /// `gc.py GcLLDescription.__init__`: the constant helper/string/malloc
+    /// descrs shared across compilations on this CPU instead of re-probing
+    /// `gc_cache()` and minting fresh string descrs on every bridge.
+    gc_rewriter_descrs: Option<CachedGcRewriterDescrs>,
+}
+
+/// Process-invariant descrs built once per CPU (`gc.py GcLLDescription.__init__`),
+/// invalidated only if a collector/test changes `lowlevel_{str,unicode}_type_id`.
+struct CachedGcRewriterDescrs {
+    str_type_id: u32,
+    unicode_type_id: u32,
+    memcpy_descr: majit_ir::DescrRef,
+    str_descr: majit_ir::DescrRef,
+    unicode_descr: majit_ir::DescrRef,
+    str_hash_descr: majit_ir::DescrRef,
+    unicode_hash_descr: majit_ir::DescrRef,
+    fielddescr_vtable: majit_ir::DescrRef,
+    fielddescr_tid: majit_ir::DescrRef,
+    malloc_array_descr: majit_ir::DescrRef,
+    malloc_array_nonstandard_descr: majit_ir::DescrRef,
+    malloc_str_descr: majit_ir::DescrRef,
+    malloc_unicode_descr: majit_ir::DescrRef,
+    malloc_big_fixedsize_descr: majit_ir::DescrRef,
+    boehm_malloc_fixedsize_descr: majit_ir::DescrRef,
+    boehm_malloc_array_descr: majit_ir::DescrRef,
+}
+
+impl CachedGcRewriterDescrs {
+    #[cold]
+    #[inline(never)]
+    fn build(str_type_id: u32, unicode_type_id: u32) -> Self {
+        let mut cache = majit_ir::descr::gc_cache().lock();
+        Self {
+            str_type_id,
+            unicode_type_id,
+            memcpy_descr: majit_ir::memcpy_calldescr(&mut cache),
+            str_descr: builtin_string_array_descr(majit_ir::OpCode::Newstr)
+                .expect("Newstr must produce a str ArrayDescr"),
+            unicode_descr: builtin_string_array_descr(majit_ir::OpCode::Newunicode)
+                .expect("Newunicode must produce a unicode ArrayDescr"),
+            str_hash_descr: builtin_string_hash_field_descr(majit_ir::OpCode::Strhash)
+                .expect("Strhash must produce a str hash FieldDescr"),
+            unicode_hash_descr: builtin_string_hash_field_descr(majit_ir::OpCode::Unicodehash)
+                .expect("Unicodehash must produce a unicode hash FieldDescr"),
+            fielddescr_vtable: majit_ir::vtable_field_descr(&mut cache),
+            fielddescr_tid: majit_ir::tid_field_descr(&mut cache),
+            malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
+            malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
+                &mut cache,
+            ),
+            malloc_str_descr: majit_ir::malloc_str_calldescr(&mut cache),
+            malloc_unicode_descr: majit_ir::malloc_unicode_calldescr(&mut cache),
+            malloc_big_fixedsize_descr: majit_ir::malloc_big_fixedsize_calldescr(&mut cache),
+            boehm_malloc_fixedsize_descr: majit_gc::rewrite::boehm_malloc_fixedsize_descr(
+                &mut cache,
+            ),
+            boehm_malloc_array_descr: majit_gc::rewrite::boehm_malloc_array_descr(&mut cache),
+        }
+    }
 }
 
 impl Default for DynasmBackend {
@@ -2352,6 +2425,7 @@ impl DynasmBackend {
             arch_cpu_ext: ArchCpuExt::new(asm_memory_manager),
             jitframe_facts: jitframe_facts_at_cpu_init(),
             lifetime_scratch: LifetimeScratch::default(),
+            gc_rewriter_descrs: None,
         }
     }
 
@@ -2539,7 +2613,22 @@ impl DynasmBackend {
     /// collector is registered at all (the `gc_sync` singleton arm has
     /// already been consulted), and emitting barriers for a program that
     /// has no collector would call through an absent helper.
-    fn gc_rewriter(&self) -> majit_gc::rewrite::GcRewriterImpl {
+    fn ensure_gc_rewriter_descrs(&mut self) -> &CachedGcRewriterDescrs {
+        let str_tid = majit_gc::lowlevel_str_type_id();
+        let uni_tid = majit_gc::lowlevel_unicode_type_id();
+        let needs_rebuild = match &self.gc_rewriter_descrs {
+            Some(c) => c.str_type_id != str_tid || c.unicode_type_id != uni_tid,
+            None => true,
+        };
+        if needs_rebuild {
+            self.gc_rewriter_descrs = Some(CachedGcRewriterDescrs::build(str_tid, uni_tid));
+        }
+        self.gc_rewriter_descrs
+            .as_ref()
+            .expect("gc_rewriter_descrs initialized above")
+    }
+
+    fn gc_rewriter(&mut self) -> majit_gc::rewrite::GcRewriterImpl {
         let collector = with_dynasm_active_gc(|gc| {
             (
                 gc.max_nursery_object_size(),
@@ -2547,97 +2636,35 @@ impl DynasmBackend {
                 gc.headerless_fixedsize(),
             )
         });
-        // gc.py `get_ll_description(gcdescr)`: `gcdescr is None`
-        // selects `GcLLDescr_boehm`, so upstream has no "no collector" state
-        // at all — the configuration with none installed IS boehm, and
-        // gc.py:151-162 is its field block. Two of the four collector-sourced
-        // values already take the base-class answer here
-        // (`can_use_nursery_malloc -> False`, gc.py, spelled
-        // `max_nursery_size: 0`; `write_barrier_descr = None`, gc.py:156);
-        // this flag carries the other two, below.
         let is_boehm = collector.is_none();
         let (max_nursery_size, wb_descr, headerless_fixedsize) =
             collector.unwrap_or((0, None, false));
-        // gc.py `GcLLDescription` is `self`; take the process cache once
-        // and pass it into `get_call_descr` helpers. Do not re-lock.
-        let mut cache = majit_ir::descr::gc_cache().lock();
+        let descrs = self.ensure_gc_rewriter_descrs();
         majit_gc::rewrite::GcRewriterImpl {
             nursery_free_addr: 0,
             nursery_top_addr: 0,
             max_nursery_size,
-            // gc.py:401 `gc_ll_descr.write_barrier_descr` — ask the active
-            // collector rather than assuming the MiniMark layout, so the
-            // rewriter and `emit_write_barrier_fastpath_for_base` agree on
-            // whether barriers exist at all. A collector that needs none
-            // reports `None` (`gc.py GcLLDescr_boehm`), and
-            // `rewrite.py:393` then emits no `COND_CALL_GC_WB*`.
             wb_descr,
             jitframe_info: crate::jitframe_layout().and_then(|info| info.jitframe_descrs),
-            // rewrite.py:673 — read compiled_loop_token._ll_initial_locs +
-            // ptr2int(compiled_loop_token.frame_info) off the descr's token.
             call_assembler_callee_locs: Some(Box::new(|ltd| {
                 ltd.token_handle_any()
                     .and_then(|any| any.downcast_ref::<std::sync::Arc<JitCellToken>>())
                     .and_then(|token| lookup_call_assembler_callee_locs(token))
             })),
-            // x86/runner.py:31 `load_supported_factors = (1, 2, 4, 8)`
-            // vs llmodel.py:39 default `(1,)` used by the aarch64
-            // backend (which has no scaled store addressing mode and
-            // asserts boxes[3].getint() == 1 in its regalloc — see
-            // `consider_gc_store_indexed` cfg(target_arch = "aarch64")).
             load_supported_factors: gc_store_supported_factors(),
-            // x86/runner.py:22 overrides model.py:22 base default
-            // `False` to `True`.  aarch64/runner.py inherits the
-            // base `False`, so the rewriter expands LEA to
-            // INT_LSHIFT + INT_ADD + INT_ADD (rewrite.py:1089-1098)
-            // even though the aarch64 backend has a native
-            // `genop_load_effective_address` lowering.
             supports_load_effective_address: supports_load_effective_address(),
-            // incminimark.py `malloc_zero_filled = False` when a
-            // collector answers: clear_gc_fields / clear_varsize_gc_fields
-            // emit the per-object GC-pointer initialization
-            // rewrite.py:498-535 requires. With none installed the value is
-            // gc.py `GcLLDescr_boehm.malloc_zero_filled = True` and both
-            // are inert (rewrite.py:499-500, :521-522), which is what this
-            // configuration's allocation actually does: every malloc reaches
-            // a raw fallback built on `libc::calloc`.
             malloc_zero_filled: is_boehm,
-            // gc.py `self.memcpy_fn = memcpy_fn` cast through
-            // `cast_ptr_to_adr` + `cast_adr_to_int` (rewrite.py).
             memcpy_fn: majit_ir::memcpy_fn_addr(),
-            // gc.py `GcLLDescription.__init__` `self.memcpy_descr = get_call_descr(...)`.
-            memcpy_descr: majit_ir::memcpy_calldescr(&mut cache),
-            // gc.py:46 `self.str_descr = get_array_descr(self, rstr.STR)`.
-            str_descr: builtin_string_array_descr(majit_ir::OpCode::Newstr)
-                .expect("Newstr must produce a str ArrayDescr"),
-            // gc.py `self.unicode_descr = get_array_descr(self, rstr.UNICODE)`.
-            unicode_descr: builtin_string_array_descr(majit_ir::OpCode::Newunicode)
-                .expect("Newunicode must produce a unicode ArrayDescr"),
-            // gc.py:48 `self.str_hash_descr = get_field_descr(self, rstr.STR, 'hash')`.
-            str_hash_descr: builtin_string_hash_field_descr(majit_ir::OpCode::Strhash)
-                .expect("Strhash must produce a str hash FieldDescr"),
-            // gc.py `self.unicode_hash_descr = get_field_descr(self, rstr.UNICODE, 'hash')`.
-            unicode_hash_descr: builtin_string_hash_field_descr(majit_ir::OpCode::Unicodehash)
-                .expect("Unicodehash must produce a unicode hash FieldDescr"),
-            // gc.py `GcLLDescription.__init__` `self.fielddescr_vtable =
-            // get_field_descr(self, rclass.OBJECT, 'typeptr')`.  pyre always
-            // emits a typeptr slot (no `gcremovetypeptr` build), so we
-            // install Some unconditionally.
-            fielddescr_vtable: Some(majit_ir::vtable_field_descr(&mut cache)),
-            // gc.py `GcLLDescr_framework._setup_tid` `self.fielddescr_tid =
-            // get_field_descr(self, self.GCClass.HDR, 'tid')` — framework GC.
-            // pyre's GC is always framework-style; gen_initialize_tid
-            // translates the descr's offset by `-HDR_SIZE` because pyre's HDR
-            // sits before the object pointer.
-            // `gc.py` `GcLLDescr_boehm.fielddescr_tid = None` makes
-            // gen_initialize_tid (rewrite.py) emit nothing, which is
-            // right with no collector: the raw malloc fallbacks stamp the
-            // header themselves, so a second tid GC_STORE has no producer to
-            // agree with.
+            memcpy_descr: Arc::clone(&descrs.memcpy_descr),
+            str_descr: Arc::clone(&descrs.str_descr),
+            unicode_descr: Arc::clone(&descrs.unicode_descr),
+            str_hash_descr: Arc::clone(&descrs.str_hash_descr),
+            unicode_hash_descr: Arc::clone(&descrs.unicode_hash_descr),
+            fielddescr_vtable: Some(Arc::clone(&descrs.fielddescr_vtable)),
             fielddescr_tid: if is_boehm {
                 None
             } else {
-                Some(majit_ir::tid_field_descr(&mut cache))
+                Some(Arc::clone(&descrs.fielddescr_tid))
             },
             malloc_array_fn: dynasm_malloc_array as *const () as i64,
             malloc_array_nonstandard_fn: dynasm_malloc_array_nonstandard as *const () as i64,
@@ -2648,17 +2675,13 @@ impl DynasmBackend {
             malloc_unicode_fn: dynasm_malloc_unicode as *const () as i64,
             malloc_big_fixedsize_fn: dynasm_malloc_big_fixedsize as *const () as i64,
             malloc_big_fixedsize_oldgen_fn: dynasm_malloc_big_fixedsize_oldgen as *const () as i64,
-            malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
-            malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
-                &mut cache,
-            ),
-            malloc_str_descr: majit_ir::malloc_str_calldescr(&mut cache),
-            malloc_unicode_descr: majit_ir::malloc_unicode_calldescr(&mut cache),
-            malloc_big_fixedsize_descr: majit_ir::malloc_big_fixedsize_calldescr(&mut cache),
-            boehm_malloc_fixedsize_descr: majit_gc::rewrite::boehm_malloc_fixedsize_descr(
-                &mut cache,
-            ),
-            boehm_malloc_array_descr: majit_gc::rewrite::boehm_malloc_array_descr(&mut cache),
+            malloc_array_descr: Arc::clone(&descrs.malloc_array_descr),
+            malloc_array_nonstandard_descr: Arc::clone(&descrs.malloc_array_nonstandard_descr),
+            malloc_str_descr: Arc::clone(&descrs.malloc_str_descr),
+            malloc_unicode_descr: Arc::clone(&descrs.malloc_unicode_descr),
+            malloc_big_fixedsize_descr: Arc::clone(&descrs.malloc_big_fixedsize_descr),
+            boehm_malloc_fixedsize_descr: Arc::clone(&descrs.boehm_malloc_fixedsize_descr),
+            boehm_malloc_array_descr: Arc::clone(&descrs.boehm_malloc_array_descr),
             standard_array_basesize: std::mem::size_of::<usize>(),
             standard_array_length_ofs: 0,
             headerless_fixedsize,
@@ -2691,10 +2714,16 @@ impl DynasmBackend {
             }
         }
         // rewrite.py:489 parity: inject str_descr/unicode_descr for NEWSTR/NEWUNICODE
-        inject_builtin_string_descrs(ops);
+        let rewriter = self.gc_rewriter();
+        inject_builtin_string_descrs_cached(
+            ops,
+            &rewriter.str_descr,
+            &rewriter.unicode_descr,
+            &rewriter.str_hash_descr,
+            &rewriter.unicode_hash_descr,
+        );
         let arena = CompileArena::new();
         {
-            let rewriter = self.gc_rewriter();
             use majit_gc::GcRewriter;
             // `RewriteState::const_int` emits fresh `ConstInt`s inline.
             let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(ops, &arena);
@@ -3209,8 +3238,7 @@ impl DynasmBackend {
     /// reads `get_latest_descr` off it and hands the same object to
     /// `handle_fail`. One [`ShadowRoot`] covers the jitframe until the
     /// [`DeadFrame`] drops.
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn raw_entry_deadframe_from_root(
         &self,
         _token: &JitCellToken,
@@ -3227,7 +3255,7 @@ impl DynasmBackend {
     /// `set_done_with_this_frame_descr_int` published.
     ///
     /// `compile.py make_and_attach_done_descrs` attaches that singleton
-    /// before any compiled code runs, so the exit is one compare.
+    /// before any compiled code runs, so the exit is one relaxed compare.
     ///
     /// `#[inline(always)]`: the raw finish path compares `jf_descr` on every
     /// return. Taking this function's address for the shared cold body must
@@ -3236,7 +3264,7 @@ impl DynasmBackend {
     fn finish_is_done_int(&self, descr_raw: usize) -> bool {
         let cached = self
             .done_int_cell
-            .load(std::sync::atomic::Ordering::Acquire);
+            .load(std::sync::atomic::Ordering::Relaxed);
         descr_raw != 0 && descr_raw == cached
     }
 
@@ -3246,7 +3274,7 @@ impl DynasmBackend {
     fn finish_is_done_ref(&self, descr_raw: usize) -> bool {
         let cached = self
             .done_ref_cell
-            .load(std::sync::atomic::Ordering::Acquire);
+            .load(std::sync::atomic::Ordering::Relaxed);
         descr_raw != 0 && descr_raw == cached
     }
 
@@ -7029,15 +7057,33 @@ fn builtin_string_hash_field_descr(opcode: majit_ir::OpCode) -> Option<majit_ir:
     }))
 }
 
-fn inject_builtin_string_descrs(ops: &[OpRc]) {
+fn inject_builtin_string_descrs_cached(
+    ops: &[OpRc],
+    str_descr: &majit_ir::DescrRef,
+    unicode_descr: &majit_ir::DescrRef,
+    str_hash_descr: &majit_ir::DescrRef,
+    unicode_hash_descr: &majit_ir::DescrRef,
+) {
+    use majit_ir::OpCode;
     for op in ops {
         if op.has_descr() {
             continue;
         }
-        if let Some(descr) = builtin_string_array_descr(op.opcode) {
-            op.setdescr(descr);
-        } else if let Some(descr) = builtin_string_hash_field_descr(op.opcode) {
-            op.setdescr(descr);
-        }
+        let descr = match op.opcode {
+            OpCode::Newstr
+            | OpCode::Strlen
+            | OpCode::Strgetitem
+            | OpCode::Strsetitem
+            | OpCode::Copystrcontent => str_descr,
+            OpCode::Newunicode
+            | OpCode::Unicodelen
+            | OpCode::Unicodegetitem
+            | OpCode::Unicodesetitem
+            | OpCode::Copyunicodecontent => unicode_descr,
+            OpCode::Strhash => str_hash_descr,
+            OpCode::Unicodehash => unicode_hash_descr,
+            _ => continue,
+        };
+        op.setdescr(Arc::clone(descr));
     }
 }

@@ -13,7 +13,6 @@
 use crate::descr::DescrRef;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 /// effectinfo.py `class UnsupportedFieldExc(Exception)`.
@@ -442,8 +441,8 @@ pub fn intern_effect_info(effect_info: EffectInfo) -> Arc<EffectInfoCell> {
     // by running `EffectInfo`'s `==` — which compares six descr sets
     // element-wise — against every cell already interned, so the cost of
     // interning the n-th distinct EffectInfo grew with n.
-    static CACHE: LazyLock<Mutex<HashMap<EffectInfo, Arc<EffectInfoCell>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static CACHE: LazyLock<Mutex<rustc_hash::FxHashMap<EffectInfo, Arc<EffectInfoCell>>>> =
+        LazyLock::new(|| Mutex::new(rustc_hash::FxHashMap::default()));
     // `effectinfo.py:143-146` destructures `tgt_func, tgt_saveerr` but appends
     // the fresh-object breaker only `if tgt_func`, so `tgt_saveerr` never
     // enters the key, and upstream's only null-target value is

@@ -4529,6 +4529,14 @@ pub fn set_active_gc_id_or_identityhash(hook: Option<GcIdOrIdentityHashFn>) {
     majit_ir::set_gc_id_or_identityhash(hook);
 }
 
+pub fn set_active_gc_id_or_identityhash_nursery_fast(hook: GcIdOrIdentityHashFn) {
+    majit_ir::value::set_gc_id_or_identityhash_nursery_fast(hook);
+}
+
+pub fn set_active_gc_is_young_object_nursery_fast(hook: majit_ir::value::GcIsYoungObjectFn) {
+    majit_ir::value::set_gc_is_young_object_nursery_fast(hook);
+}
+
 /// Live-address hook. `intern` follows a nursery forwarding stub through
 /// this so a from-space intern cannot `stamp_reuse` dest with a gap corpse.
 pub type GcCurrentObjectAddressFn = majit_ir::value::GcCurrentObjectAddressFn;
@@ -4771,6 +4779,7 @@ pub fn republish_singleton_bump(gc: &dyn GcAllocator) {
 pub fn publish_singleton_nursery(gc: &dyn GcAllocator) {
     let n = &PUBLISHED_NURSERY;
     n.armed.store(false, std::sync::atomic::Ordering::Release);
+    majit_ir::value::disarm_ir_nursery_window();
     if n.refused.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
@@ -4792,6 +4801,7 @@ pub fn publish_singleton_nursery(gc: &dyn GcAllocator) {
         n.tagged
             .store(gc.taggedpointers(), std::sync::atomic::Ordering::Relaxed);
         n.armed.store(true, std::sync::atomic::Ordering::Release);
+        majit_ir::value::publish_ir_nursery_window(start, end);
         return;
     }
     if let Some((free, top, large)) = gc.malloc_fast_bump_addrs() {
@@ -4813,11 +4823,13 @@ pub fn publish_singleton_nursery(gc: &dyn GcAllocator) {
     n.tagged
         .store(gc.taggedpointers(), std::sync::atomic::Ordering::Relaxed);
     n.armed.store(true, std::sync::atomic::Ordering::Release);
+    majit_ir::value::publish_ir_nursery_window(start, end);
 }
 
 /// Permanently retire the published fast path: a per-thread allocator box is
 /// in play, so "the nursery" is no longer a single process-wide range.
 pub fn disarm_published_nursery() {
+    majit_ir::value::disarm_ir_nursery_window();
     PUBLISHED_NURSERY
         .refused
         .store(true, std::sync::atomic::Ordering::Release);

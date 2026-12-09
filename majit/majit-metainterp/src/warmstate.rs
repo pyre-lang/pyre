@@ -440,10 +440,11 @@ impl BaseJitCell {
         if self.greens.len() != types.len() {
             return false;
         }
+        let has_retained = !self.retained_greens.is_empty();
         for i in 0..types.len() {
             // Ref greens live in the frontend root slot, the others are the
             // cell field `getattr(self, attrname)` (`JitCell.comparekey`).
-            let item1 = if types[i] == GreenType::Ref {
+            let item1 = if has_retained && types[i] == GreenType::Ref {
                 self.retained_greens.current_value(i, self.greens[i])
             } else {
                 self.greens[i]

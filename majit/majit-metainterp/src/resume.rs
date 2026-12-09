@@ -2774,7 +2774,22 @@ pub struct ResumeDataLoopMemo {
 /// `resume.py` getconst keys the cache by `identityhash` then `_newconst`
 /// appends `ConstPtr.value`. The hash follows a forwarding stub; storing
 /// the original word leaves `rd_consts` holding a from-space address.
+#[inline]
 fn pin_resume_ref(addr: usize) -> (usize, Option<majit_gc::shadow_stack::OwnerRootGuard>) {
+    // An address outside the published singleton nursery window cannot be a
+    // nursery forwarding stub and `id_or_identityhash` returns it immediately
+    // without allocating a shadow or collecting (`minimark.py
+    // id_or_identityhash`).
+    if let Some((start, end, _)) = majit_gc::published_nursery_window()
+        && (addr < start || addr >= end)
+    {
+        return (addr, None);
+    }
+    pin_resume_ref_slow(addr)
+}
+
+#[inline(never)]
+fn pin_resume_ref_slow(addr: usize) -> (usize, Option<majit_gc::shadow_stack::OwnerRootGuard>) {
     let pin = (addr != 0 && majit_gc::gc_owns_object(addr))
         .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(addr)));
     let addr = pin.as_ref().map(|p| p.get().0).unwrap_or(addr);

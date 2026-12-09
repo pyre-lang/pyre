@@ -723,14 +723,41 @@ impl FrontendResrefOwner {
     }
 }
 
+/// Count of threads with an active `PORTAL_CRN_HOOK`. When 0 (all normal
+/// runs), [`handle_portal_crn_hook`] returns `false` on one relaxed load
+/// without touching thread-local storage.
+static PORTAL_CRN_HOOK_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Install a thread-local hook called when blackhole resume reaches
 /// `ContinueRunningNormally`. The hook receives `(target_pc, green_pc)` and
 /// returns true if the portal host handled the CRN itself.
 pub fn set_portal_crn_hook(hook: Option<fn(usize, usize) -> bool>) {
-    PORTAL_CRN_HOOK.with(|cell| cell.set(hook));
+    PORTAL_CRN_HOOK.with(|cell| {
+        let prev = cell.replace(hook);
+        match (prev.is_some(), hook.is_some()) {
+            (false, true) => {
+                PORTAL_CRN_HOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            (true, false) => {
+                PORTAL_CRN_HOOK_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    });
 }
 
+#[inline]
 pub(crate) fn handle_portal_crn_hook(target_pc: usize, green_pc: usize) -> bool {
+    if PORTAL_CRN_HOOK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    handle_portal_crn_hook_slow(target_pc, green_pc)
+}
+
+#[cold]
+#[inline(never)]
+fn handle_portal_crn_hook_slow(target_pc: usize, green_pc: usize) -> bool {
     PORTAL_CRN_HOOK.with(|cell| cell.get().is_some_and(|hook| hook(target_pc, green_pc)))
 }
 

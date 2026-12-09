@@ -2855,7 +2855,7 @@ impl TraceCtx {
         after_residual_call: bool,
     ) -> i32 {
         let op_live = self.metainterp_sd.op_live as u8;
-        let liveness = self.metainterp_sd.liveness_info.snapshot_arc();
+        let liveness = self.liveness_cache.slice(&self.metainterp_sd.liveness_info);
         let recorder = &mut self.recorder;
         let vable = self.virtualizable_boxes.as_deref().unwrap_or(&[]);
         let vref = self.virtualref_boxes.as_slice();
@@ -2865,7 +2865,7 @@ impl TraceCtx {
             vref,
             after_residual_call,
             op_live,
-            liveness.as_ref(),
+            liveness,
         );
         self.snapshots.clear();
         id

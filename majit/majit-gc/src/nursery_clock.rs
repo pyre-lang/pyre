@@ -43,23 +43,35 @@ pub(crate) fn set_quantum(nursery_size: usize) {
 
 /// Add `bytes` toward the next decay-clock tick.
 ///
-/// Allocation-free and lock-free: one compare-exchange updates the pending
-/// total, subtracting one quantum per tick it crosses. The hook runs only
-/// after that exchange succeeds, so a hook that itself allocates re-enters
-/// this function instead of observing a half-updated total.
+/// Allocation-free and lock-free: the fast path (`prev + bytes < quantum`,
+/// 99.99% of calls) is a single relaxed `fetch_add` with no division and no
+/// CAS loop. Only when a quantum boundary is crossed does [`drain_ticks`]
+/// subtract whole quanta and fire the hook, preserving the exact tick count.
+#[inline]
 fn note_allocated(bytes: usize) {
     if bytes == 0 || bytes >= LARGE_OBJECT_THRESHOLD {
         return;
     }
+    let quantum = QUANTUM.load(Ordering::Relaxed);
+    if quantum == 0 {
+        return;
+    }
+    let prev = PENDING_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    if prev.saturating_add(bytes) >= quantum {
+        drain_ticks(quantum);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drain_ticks(quantum: usize) {
     let mut pending = PENDING_BYTES.load(Ordering::Relaxed);
     loop {
-        let quantum = QUANTUM.load(Ordering::Acquire);
-        if quantum == 0 {
+        if pending < quantum {
             return;
         }
-        let sum = pending.saturating_add(bytes);
-        let ticks = sum / quantum;
-        let next = sum % quantum;
+        let ticks = pending / quantum;
+        let next = pending % quantum;
         match PENDING_BYTES.compare_exchange_weak(
             pending,
             next,
@@ -67,11 +79,9 @@ fn note_allocated(bytes: usize) {
             Ordering::Relaxed,
         ) {
             Ok(_) => {
-                if ticks != 0 {
-                    TICKS.fetch_add(ticks, Ordering::Relaxed);
-                    for _ in 0..ticks {
-                        crate::invoke_after_minor_collection_hook();
-                    }
+                TICKS.fetch_add(ticks, Ordering::Relaxed);
+                for _ in 0..ticks {
+                    crate::invoke_after_minor_collection_hook();
                 }
                 return;
             }

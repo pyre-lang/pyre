@@ -22535,6 +22535,12 @@ impl std::error::Error for ChangeFrame {}
 #[derive(Clone, Debug)]
 pub struct SharedLiveness {
     bytes: std::sync::Arc<parking_lot::RwLock<std::sync::Arc<[u8]>>>,
+    /// Monotonic publication counter, bumped on every [`Self::set`] under
+    /// the write lock. Guard-failure resume caches the last `Arc<[u8]>` on
+    /// the driver and checks `(identity, generation)` with a single load
+    /// instead of taking the RwLock and cloning/dropping an `Arc` per
+    /// guard failure (`pyjitpl.py MetaInterpStaticData.liveness_info`).
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for SharedLiveness {
@@ -22543,13 +22549,27 @@ impl Default for SharedLiveness {
             bytes: std::sync::Arc::new(parking_lot::RwLock::new(std::sync::Arc::<[u8]>::from(
                 Vec::<u8>::new().into_boxed_slice(),
             ))),
+            generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
     }
 }
 
 impl SharedLiveness {
     pub fn set(&self, bytes: Vec<u8>) {
-        *self.bytes.write() = std::sync::Arc::<[u8]>::from(bytes.into_boxed_slice());
+        let mut guard = self.bytes.write();
+        *guard = std::sync::Arc::<[u8]>::from(bytes.into_boxed_slice());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub(crate) fn identity(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.bytes) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn len(&self) -> usize {
@@ -22574,6 +22594,48 @@ impl SharedLiveness {
 
     pub fn same_as(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.bytes, &other.bytes)
+    }
+}
+
+/// Local snapshot cache for [`SharedLiveness`]. Refreshes only when the
+/// underlying `(identity, generation)` changes, so hot guard-failure resume
+/// and guard-snapshot capture borrow `&[u8]` directly without taking the
+/// RwLock or cloning/dropping an `Arc` (`pyjitpl.py
+/// MetaInterpStaticData.liveness_info`).
+#[derive(Debug)]
+pub(crate) struct LivenessCache {
+    source_id: usize,
+    generation: u64,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+impl Default for LivenessCache {
+    fn default() -> Self {
+        Self {
+            source_id: 0,
+            generation: 0,
+            bytes: std::sync::Arc::<[u8]>::from([]),
+        }
+    }
+}
+
+impl LivenessCache {
+    #[inline]
+    pub(crate) fn slice<'a>(&'a mut self, shared: &SharedLiveness) -> &'a [u8] {
+        let id = shared.identity();
+        let generation = shared.generation();
+        if self.source_id != id || self.generation != generation {
+            self.refresh(shared, id, generation);
+        }
+        &self.bytes
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh(&mut self, shared: &SharedLiveness, id: usize, generation: u64) {
+        self.bytes = shared.snapshot_arc();
+        self.source_id = id;
+        self.generation = generation;
     }
 }
 

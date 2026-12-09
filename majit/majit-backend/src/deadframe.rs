@@ -577,10 +577,19 @@ impl Clone for ExitDescr {
     }
 }
 
+impl ExitDescr {
+    #[cold]
+    #[inline(never)]
+    fn drop_owned(ptr: *const dyn majit_ir::Descr) {
+        drop(unsafe { std::sync::Arc::from_raw(ptr) });
+    }
+}
+
 impl Drop for ExitDescr {
+    #[inline(always)]
     fn drop(&mut self) {
         if self.owned {
-            drop(unsafe { std::sync::Arc::from_raw(self.ptr) });
+            Self::drop_owned(self.ptr);
         }
     }
 }

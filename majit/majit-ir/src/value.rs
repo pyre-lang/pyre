@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// The type of a value in the JIT IR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1186,10 +1186,49 @@ pub fn set_ref_resolver(retain: RefRetainFn, current: RefCurrentFn, release: Ref
 pub type GcIdOrIdentityHashFn = fn(usize) -> usize;
 
 static GC_ID_OR_IDENTITYHASH: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+/// Singleton MiniMark nursery bounds mirrored from `majit_gc::PUBLISHED_NURSERY`
+/// so `gc_id_or_identityhash` and `gc_is_young_object` answer non-nursery
+/// addresses with two compares instead of an `Acquire` + indirect call
+/// (`minimark.py id_or_identityhash`). `*_FAST_END == 0` disarms the fast path
+/// (e.g., per-thread `gc_box` or a custom test hook installed via
+/// `set_gc_id_or_identityhash`).
+static IR_NURSERY_START: AtomicUsize = AtomicUsize::new(0);
+static IR_NURSERY_END: AtomicUsize = AtomicUsize::new(0);
+static IDHASH_NURSERY_FAST_OPTIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static IDHASH_FAST_END: AtomicUsize = AtomicUsize::new(0);
+static ISYOUNG_NURSERY_FAST_OPTIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ISYOUNG_FAST_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Mirror `majit_gc::PUBLISHED_NURSERY` bounds into `majit-ir`'s inline fast
+/// path for `gc_id_or_identityhash` and `gc_is_young_object`.
+pub fn publish_ir_nursery_window(start: usize, end: usize) {
+    IDHASH_FAST_END.store(0, Ordering::Release);
+    ISYOUNG_FAST_END.store(0, Ordering::Release);
+    IR_NURSERY_START.store(start, Ordering::Relaxed);
+    IR_NURSERY_END.store(end, Ordering::Relaxed);
+    if IDHASH_NURSERY_FAST_OPTIN.load(Ordering::Acquire) {
+        IDHASH_FAST_END.store(end, Ordering::Release);
+    }
+    if ISYOUNG_NURSERY_FAST_OPTIN.load(Ordering::Acquire) {
+        ISYOUNG_FAST_END.store(end, Ordering::Release);
+    }
+}
+
+/// Disarm the inline nursery fast path (per-thread `gc_box` or teardown).
+pub fn disarm_ir_nursery_window() {
+    IR_NURSERY_END.store(0, Ordering::Release);
+    IDHASH_FAST_END.store(0, Ordering::Release);
+    ISYOUNG_FAST_END.store(0, Ordering::Release);
+}
 
 /// Install or clear the process-global `identityhash` hook.
+/// Disarms the singleton nursery fast path so custom/test hooks are never bypassed.
 #[inline]
 pub fn set_gc_id_or_identityhash(hook: Option<GcIdOrIdentityHashFn>) {
+    IDHASH_NURSERY_FAST_OPTIN.store(false, Ordering::Release);
+    IDHASH_FAST_END.store(0, Ordering::Release);
     let raw: *mut () = match hook {
         None => std::ptr::null_mut(),
         Some(f) => {
@@ -1200,9 +1239,31 @@ pub fn set_gc_id_or_identityhash(hook: Option<GcIdOrIdentityHashFn>) {
     GC_ID_OR_IDENTITYHASH.store(raw, Ordering::Release);
 }
 
+/// Install a singleton-MiniMark `identityhash` hook whose contract guarantees
+/// `hook(addr) == addr` for any `addr` outside the published nursery window.
+#[inline]
+pub fn set_gc_id_or_identityhash_nursery_fast(hook: GcIdOrIdentityHashFn) {
+    let raw: *mut () = unsafe { std::mem::transmute_copy::<GcIdOrIdentityHashFn, *mut ()>(&hook) };
+    GC_ID_OR_IDENTITYHASH.store(raw, Ordering::Release);
+    IDHASH_NURSERY_FAST_OPTIN.store(true, Ordering::Release);
+    IDHASH_FAST_END.store(IR_NURSERY_END.load(Ordering::Acquire), Ordering::Release);
+}
+
 /// The installed `identityhash`, or `addr` when the slot is clear.
 #[inline]
 pub fn gc_id_or_identityhash(addr: usize) -> usize {
+    let end = IDHASH_FAST_END.load(Ordering::Relaxed);
+    if end != 0 {
+        let start = IR_NURSERY_START.load(Ordering::Relaxed);
+        if addr < start || addr >= end {
+            return addr;
+        }
+    }
+    gc_id_or_identityhash_slow(addr)
+}
+
+#[inline(never)]
+fn gc_id_or_identityhash_slow(addr: usize) -> usize {
     let p = GC_ID_OR_IDENTITYHASH.load(Ordering::Acquire);
     if p.is_null() {
         addr
@@ -1256,8 +1317,11 @@ pub type GcIsYoungObjectFn = fn(usize) -> bool;
 static GC_IS_YOUNG_OBJECT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Install or clear the process-global young-object hook.
+/// Disarms the singleton nursery fast path so custom/test hooks are never bypassed.
 #[inline]
 pub fn set_gc_is_young_object(hook: Option<GcIsYoungObjectFn>) {
+    ISYOUNG_NURSERY_FAST_OPTIN.store(false, Ordering::Release);
+    ISYOUNG_FAST_END.store(0, Ordering::Release);
     let raw: *mut () = match hook {
         None => std::ptr::null_mut(),
         Some(f) => unsafe { std::mem::transmute_copy::<GcIsYoungObjectFn, *mut ()>(&f) },
@@ -1265,9 +1329,31 @@ pub fn set_gc_is_young_object(hook: Option<GcIsYoungObjectFn>) {
     GC_IS_YOUNG_OBJECT.store(raw, Ordering::Release);
 }
 
+/// Install a singleton-MiniMark young-object hook whose contract guarantees
+/// `hook(addr) == false` for any `addr` outside the published nursery window.
+#[inline]
+pub fn set_gc_is_young_object_nursery_fast(hook: GcIsYoungObjectFn) {
+    let raw: *mut () = unsafe { std::mem::transmute_copy::<GcIsYoungObjectFn, *mut ()>(&hook) };
+    GC_IS_YOUNG_OBJECT.store(raw, Ordering::Release);
+    ISYOUNG_NURSERY_FAST_OPTIN.store(true, Ordering::Release);
+    ISYOUNG_FAST_END.store(IR_NURSERY_END.load(Ordering::Acquire), Ordering::Release);
+}
+
 /// The installed young-object test, or `false` when the slot is clear.
 #[inline]
 pub fn gc_is_young_object(addr: usize) -> bool {
+    let end = ISYOUNG_FAST_END.load(Ordering::Relaxed);
+    if end != 0 {
+        let start = IR_NURSERY_START.load(Ordering::Relaxed);
+        if addr < start || addr >= end {
+            return false;
+        }
+    }
+    gc_is_young_object_slow(addr)
+}
+
+#[inline(never)]
+fn gc_is_young_object_slow(addr: usize) -> bool {
     let p = GC_IS_YOUNG_OBJECT.load(Ordering::Acquire);
     if p.is_null() {
         false
@@ -1578,7 +1664,7 @@ pub fn default_unicode_hash(a: i64) -> u64 {
 /// Int/Ref/Void arm is a compare once this inlines. Resolver-missing
 /// panics stay behind `#[cold] #[inline(never)]` so they do not inflate
 /// that arm.
-#[inline]
+#[inline(always)]
 pub fn equal_whatever(tp: GreenType, x: i64, y: i64) -> bool {
     match tp {
         GreenType::Str => match STR_EQ.get() {

@@ -753,34 +753,6 @@ impl BlackholeInterpreter {
         self.last_live_pc = usize::MAX;
     }
 
-    /// `blackhole.py BlackholeInterpreter.copy_constants`:
-    ///
-    /// ```python
-    /// def copy_constants(self, registers, constants, num_regs):
-    ///     """Copy jitcode.constants[0] to registers[num_regs], etc."""
-    ///     i = len(constants) - 1
-    ///     while i >= 0:
-    ///         j = num_regs + i
-    ///         registers[j] = constants[i]
-    ///         i -= 1
-    /// copy_constants._annspecialcase_ = 'specialize:arglistitemtype(1)'
-    /// ```
-    ///
-    /// `ConstSlotR` is not `Copy`, so `get` takes `&T`.
-    #[inline(always)]
-    fn copy_constants<T>(
-        registers: &mut [i64],
-        constants: &[T],
-        num_regs: usize,
-        get: impl Fn(&T) -> i64,
-    ) {
-        let mut i = constants.len();
-        while i > 0 {
-            i -= 1;
-            registers[num_regs + i] = get(&constants[i]);
-        }
-    }
-
     /// `blackhole.py setposition`'s per-bank half:
     ///
     /// ```python
@@ -790,15 +762,46 @@ impl BlackholeInterpreter {
     ///     self.copy_constants(self.registers_i, jitcode.constants_i, jitcode.num_regs_i())
     /// ```
     ///
-    /// Grow only when the bank is too small; `copy_constants` then writes
-    /// `nconsts` entries at `num_regs`. A jitcode that declares no registers
-    /// of a kind leaves that bank alone.
+    /// Grow only when the bank is too small; copy `nconsts` entries at
+    /// `num_regs` via a single slice check (no per-element bounds checks).
+    /// A jitcode that declares no registers of a kind leaves that bank alone.
     #[inline(always)]
-    fn init_register_file<T>(
+    fn init_register_file_from_i64s(regs: &mut Vec<i64>, num_regs: usize, constants: &[i64]) {
+        let nconsts = constants.len();
+        let need = num_regs + nconsts;
+        if need == 0 {
+            return;
+        }
+        if regs.len() < need {
+            regs.clear();
+            regs.resize(need, 0);
+        }
+        if nconsts != 0 {
+            let dst = &mut regs[num_regs..need];
+            // Small constant suffixes (2–4 entries on `regex` jitcodes) pay
+            // a PLT `memcpy` call under `copy_from_slice`; copy <= 8 words
+            // inline with one slice check and fall back to `copy_from_slice`
+            // for larger tables.
+            if nconsts <= 8 {
+                let mut i = nconsts;
+                while i > 0 {
+                    i -= 1;
+                    // SAFETY: `dst.len() == constants.len() == nconsts` and `i < nconsts`.
+                    unsafe {
+                        *dst.get_unchecked_mut(i) = *constants.get_unchecked(i);
+                    }
+                }
+            } else {
+                dst.copy_from_slice(constants);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn init_register_file_from_const_slots_r(
         regs: &mut Vec<i64>,
         num_regs: usize,
-        constants: &[T],
-        get: impl Fn(&T) -> i64,
+        constants: &[majit_jitcode::jitcode::ConstSlotR],
     ) {
         let nconsts = constants.len();
         let need = num_regs + nconsts;
@@ -810,22 +813,11 @@ impl BlackholeInterpreter {
             regs.resize(need, 0);
         }
         if nconsts != 0 {
-            Self::copy_constants(&mut regs[..], constants, num_regs, get);
+            let dst = &mut regs[num_regs..need];
+            for (slot, c) in dst.iter_mut().zip(constants.iter()) {
+                *slot = c.get();
+            }
         }
-    }
-
-    #[inline(always)]
-    fn init_register_file_from_i64s(regs: &mut Vec<i64>, num_regs: usize, constants: &[i64]) {
-        Self::init_register_file(regs, num_regs, constants, |c| *c);
-    }
-
-    #[inline(always)]
-    fn init_register_file_from_const_slots_r(
-        regs: &mut Vec<i64>,
-        num_regs: usize,
-        constants: &[majit_jitcode::jitcode::ConstSlotR],
-    ) {
-        Self::init_register_file(regs, num_regs, constants, |slot| slot.get());
     }
 
     #[inline(always)]
