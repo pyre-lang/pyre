@@ -2186,8 +2186,11 @@ pub unsafe fn w_exception_get_cause(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_cause(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Barrier precedes the store, spelled as the `gc_hook` call so
+        // `drop_guarded_gc_write_barriers` / `handle_write_barrier_setfield`
+        // own it in a traced body (same as `w_exception_set_args`).
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_BaseException)).w_cause = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2214,8 +2217,8 @@ pub unsafe fn w_exception_get_context(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_context(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_BaseException)).w_context = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2246,8 +2249,8 @@ pub unsafe fn w_exception_get_traceback(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_traceback(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_BaseException)).w_traceback = value;
-        exception_write_barrier(obj);
     }
 }
 
