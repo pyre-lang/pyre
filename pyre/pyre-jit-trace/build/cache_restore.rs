@@ -933,9 +933,14 @@ pub(super) fn llbc_layout_sidecars() -> Vec<String> {
         return Vec::new();
     }
     // `pyre-jit` is absent: it has no sidecar (see the extraction driver's
-    // spec for why), so only the object model gets cross-target layouts.
-    ["majit-rlib", "pyre-object", "pyre-interpreter"]
+    // spec for why), so only the object/interpreter/module crates get
+    // cross-target layouts. Derive from `LLBC_CRATES` so `pyre-module` gets
+    // its sidecar whenever the `pyre-module` feature links it, and stays out
+    // of core builds.
+    LLBC_CRATES
         .iter()
+        .copied()
+        .filter(|&crate_name| crate_name != "pyre-jit")
         .map(|crate_name| layout_sidecar_filename(crate_name, &target))
         .collect()
 }

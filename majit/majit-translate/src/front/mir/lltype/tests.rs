@@ -53,11 +53,11 @@ use crate::front::mir::tests::{
     opaque_type_decl, option_adt_node, option_adt_node_from_types, option_enum, option_int_arg,
     option_shared_ref, range_contains_fixture, result_adt_node, result_enum, span_json,
     struct_decl, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
-    type_decl_alias, type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr,
-    usize_ty, vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
-    window_empty_generics, window_llbc, window_local, window_meta, window_mut_slice,
-    window_opaque_fun, window_place, window_shared_slice, window_slice, window_span,
-    window_unwind_and_return_blocks, window_usize,
+    type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
+    tyref_to_attr_value_type, unit_fn_ptr, usize_ty, vec_decl_json, vec_of, vec_type_decls,
+    vec_usize_ty_json, window_const_slice_ptr, window_empty_generics, window_llbc, window_local,
+    window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
+    window_slice, window_span, window_unwind_and_return_blocks, window_usize,
 };
 
 #[test]
@@ -6582,7 +6582,7 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
     let gc_struct_ids = gc_facts.gc_struct_ids();
     let tomb = super::no_tombstoned_leaves();
     let raw = super::no_raw_alloc_flavor();
-    let (mut known, _traits, mut fields, _disc, _origins, _attrs, _exact, mut struct_ids) =
+    let (mut known, _traits, mut fields, _disc, _origins, _attrs, mut exact, mut struct_ids) =
         super::super::derive_program_metadata(
             llbc,
             &gc_struct_ids,
@@ -6596,6 +6596,7 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
         &mut known,
         &mut fields,
         &mut struct_ids,
+        &mut exact,
         &gc_struct_ids,
         raw,
         tomb,
@@ -6664,7 +6665,750 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
         ),
         "suffixed owner must find the Request TypeDecl so locale inlines"
     );
-    let _ = (known, struct_ids);
+    let _ = (known, struct_ids, exact);
+}
+
+/// A generic struct whose field mentions a type variable keeps the
+/// interned STRUCT's published layout (`lltype.py` `Struct`;
+/// `descr.py` `get_field_descr`; unique Instantiated fill is one class
+/// object, `bookkeeper.py` `getuniqueclassdef`). A `Box<[T]>` newtype
+/// (`Names<String>`) stays a two-word fat pointer, not a sequential
+/// one-word layout from the substituted spelling.
+#[test]
+fn generic_instantiation_keeps_published_layout_and_fat_box_field() {
+    let word = crate::layout::target_word_size();
+    let mut offsets = crate::front::semantic::ExactFieldMap::default();
+    offsets.insert("items".to_string(), 0);
+    offsets.set_type_size("items", (2 * word) as u64);
+    let empty_set = std::collections::HashSet::new();
+    let empty_sizes = std::collections::HashMap::new();
+    let empty_ranks = std::collections::HashMap::new();
+    let empty_nested = std::collections::HashMap::new();
+    let layout = crate::layout::struct_layout_from_rows_and_exact(
+        &[("items".into(), "Box<[String]>".into())],
+        &offsets,
+        Some((2 * word) as u64),
+        &empty_set,
+        &empty_sizes,
+        &empty_sizes,
+        &empty_ranks,
+        &empty_set,
+        &empty_nested,
+    );
+    assert_eq!(layout.size, 2 * word);
+
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    )
+    .or_else(|| {
+        crate::test_support::load_ullbc_if_present(
+            crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
+        )
+    }) else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+
+    let gc_facts = super::super::harvest_declared_gc_facts(llbc);
+    let gc_struct_ids = gc_facts.gc_struct_ids();
+    let tomb = super::no_tombstoned_leaves();
+    let raw = super::no_raw_alloc_flavor();
+    let (mut known, _traits, mut fields, _disc, _origins, _attrs, mut exact, mut struct_ids) =
+        super::super::derive_program_metadata(
+            llbc,
+            &gc_struct_ids,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    super::super::register_foreign_generic_struct_instantiation_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc_struct_ids,
+        raw,
+        tomb,
+    );
+
+    let intern_key = "bytecode::CodeObject<ConstantData>";
+    let Some(intern_sid) = struct_ids.get(intern_key).copied().flatten() else {
+        return;
+    };
+    let template = majit_ir::descr::StructId::from_canonical("bytecode::CodeObject");
+    assert_eq!(
+        intern_sid, template,
+        "unique Instantiated fill must keep the interned STRUCT"
+    );
+    let Some(published) = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject") else {
+        return;
+    };
+    let interned = exact
+        .get(&template)
+        .expect("unique fill publishes the interned layout");
+    assert_eq!(interned.size, published.size);
+    assert_eq!(
+        interned.field_offsets.get("flags"),
+        published.field_offsets.get("flags")
+    );
+    assert_eq!(
+        interned.field_offsets.get("constants"),
+        published.field_offsets.get("constants")
+    );
+    let instantiated = template.instantiate("<ConstantData>");
+    if instantiated != template
+        && let Some(other) = exact.get(&instantiated)
+    {
+        assert_eq!(other.size, published.size);
+    }
+    let names_template = majit_ir::descr::StructId::from_canonical("bytecode::Names");
+    if let Some(names_sid) = struct_ids.get("bytecode::Names<String>").copied().flatten() {
+        assert_eq!(
+            names_sid, names_template,
+            "unique Names fill must keep the interned STRUCT"
+        );
+        if let Some(names_exact) = exact.get(&names_template)
+            && crate::layout::target_word_size() == 8
+        {
+            assert_eq!(
+                names_exact.size,
+                Some(16),
+                "Box<[String]> newtype is a two-word fat pointer"
+            );
+        }
+    }
+    let _ = known;
+}
+
+fn harvested_foreign_body_using(
+    def_id: u64,
+    path: &[&str],
+    input_tys: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut locals = vec![serde_json::json!({
+        "index": 0,
+        "name": null,
+        "span": span_json(),
+        "ty": {"Scalar": "Bool"}
+    })];
+    for (i, ty) in input_tys.iter().enumerate() {
+        locals.push(serde_json::json!({
+            "index": i + 1,
+            "name": null,
+            "span": span_json(),
+            "ty": ty
+        }));
+    }
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": input_tys,
+            "output": {"Scalar": "Bool"}
+        },
+        "body": {
+            "Unstructured": {
+                "span": span_json(),
+                "locals": {
+                    "arg_count": input_tys.len(),
+                    "locals": locals
+                },
+                "body": [{
+                    "statements": [],
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }]
+            }
+        }
+    })
+}
+
+fn foreign_holder_llbc(args: &[serde_json::Value], layout: Option<serde_json::Value>) -> Llbc {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let mut holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["engine", "holder", "Holder"], "", false),
+        "kind": {"Struct": [
+            {"name": "value", "ty": tvar, "attr_info": null}
+        ]}
+    });
+    if let Some(layout) = layout {
+        holder["layout"] = layout;
+    }
+    let inputs: Vec<_> = args
+        .iter()
+        .map(|ty| generic_struct_adt(serde_json::json!(0), ty.clone()))
+        .collect();
+    llbc_with_types(
+        "fixture",
+        vec![holder],
+        vec![harvested_foreign_body_using(
+            0,
+            &["engine", "holder", "use_holder"],
+            &inputs,
+        )],
+    )
+}
+
+fn register_foreign_holder_instantiations(
+    llbc: &Llbc,
+) -> (
+    std::collections::HashSet<String>,
+    crate::front::semantic::StructFieldRegistry,
+    std::collections::HashMap<String, Option<majit_ir::descr::StructId>>,
+) {
+    let mut known = std::collections::HashSet::new();
+    let mut fields = crate::front::semantic::StructFieldRegistry::default();
+    let mut struct_ids = std::collections::HashMap::new();
+    let mut exact = std::collections::HashMap::new();
+    let gc = std::collections::HashSet::new();
+    super::super::register_foreign_generic_struct_instantiation_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc,
+        super::no_raw_alloc_flavor(),
+        super::no_tombstoned_leaves(),
+    );
+    (known, fields, struct_ids)
+}
+
+/// A non-unique foreign instantiation is a known STRUCT (`lltype.py`
+/// `Struct`; `descr.py` `get_type_flag` FLAG_STRUCT;
+/// `heaptracker.py` `all_fielddescrs`).
+#[test]
+fn foreign_instantiation_known_struct_names_holds_nonunique_holder() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = foreign_holder_llbc(&[u64_ty, i64_ty()], None);
+    assert!(llbc.has_body_under_crate_root("engine"));
+    let (known, fields, struct_ids) = register_foreign_holder_instantiations(&llbc);
+    let key = "engine::holder::Holder<u64>";
+    assert!(
+        fields.fields.contains_key(key),
+        "Holder<u64> rows, got {:?}",
+        fields.fields.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        known.contains(key),
+        "non-unique instantiation is FLAG_STRUCT, got {known:?}"
+    );
+    assert!(
+        known.contains("holder::Holder<u64>"),
+        "class-root spelling is FLAG_STRUCT, got {known:?}"
+    );
+    assert!(
+        known.contains("engine::holder::Holder<i64>"),
+        "second instantiation is FLAG_STRUCT, got {known:?}"
+    );
+    let _ = struct_ids;
+}
+
+/// A `repr(transparent)` instantiation is its unique non-ZST field, not
+/// a by-value ClassDef STRUCT (`transparent_nonzst_field`;
+/// `heaptracker.py` `all_fielddescrs`).
+#[test]
+fn foreign_instantiation_transparent_holder_is_not_known_struct() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = foreign_holder_llbc(&[u64_ty, i64_ty()], Some(transparent_layout()));
+    let td = llbc.type_by_id(0).expect("Holder");
+    assert!(td.is_repr_transparent());
+    let (known, fields, struct_ids) = register_foreign_holder_instantiations(&llbc);
+    let key = "engine::holder::Holder<u64>";
+    assert!(
+        fields.fields.contains_key(key),
+        "transparent instantiation still has rows, got {:?}",
+        fields.fields.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !known.contains(key) && !known.contains("holder::Holder<u64>"),
+        "transparent wrapper must not be FLAG_STRUCT, got {known:?}"
+    );
+    let _ = struct_ids;
+}
+
+/// `Holder<T>(T)` instantiated with `u64` records the substituted inner
+/// scalar (`note_transparent_inner`). A parent field of type `Holder<u64>`
+/// peels to that scalar (`field_row_lltype`; `rordereddict.py`
+/// `get_ll_dict`; `lltype.py` `_interior_ptr._expose`).
+#[test]
+fn foreign_instantiation_transparent_holder_inner_is_scalar() {
+    use crate::annotator::bookkeeper::scalar_lltype;
+    use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = foreign_holder_llbc(&[u64_ty], Some(transparent_layout()));
+    let (known, mut fields, _) = register_foreign_holder_instantiations(&llbc);
+    let key = "engine::holder::Holder<u64>";
+    assert_eq!(
+        fields.transparent_inner_field(key).as_deref(),
+        Some("u64"),
+        "substituted inner of Holder<u64>, got {:?}",
+        fields.transparent_inners
+    );
+    assert_eq!(
+        fields
+            .transparent_inner_field("holder::Holder<u64>")
+            .as_deref(),
+        Some("u64"),
+        "class-root spelling records the same inner"
+    );
+    assert!(
+        !known.contains(key),
+        "transparent wrapper stays off FLAG_STRUCT, got {known:?}"
+    );
+    fields.fields.insert(
+        "fixture::Parent".to_string(),
+        vec![crate::front::semantic::FieldRow::named("x", key)],
+    );
+    let parent_ty = fields
+        .field_type("fixture::Parent", "x")
+        .expect("parent field of type Holder<u64>");
+    let ll = super::field_row_lltype(&fields, &parent_ty, &mut field_row_visited())
+        .expect("parent field lltype of Holder<u64>");
+    let scalar = scalar_lltype("u64").expect("u64 scalar");
+    assert_eq!(
+        ll, scalar,
+        "Holder<u64> peels to the u64 scalar, got {ll:?}"
+    );
+    assert!(
+        !matches!(ll, LowLevelType::Struct(_)),
+        "transparent Holder<u64> is not a nested Struct, got {ll:?}"
+    );
+    assert_ne!(ll, *GCREF, "transparent Holder<u64> is not a GC pointer");
+}
+
+/// `struct P<T> { items: &[T] }` instantiated with `u64` publishes both
+/// the pointer word and `items.len` (`views.rs` `pair_field_parts`;
+/// `tyref_pair_field_kind`).
+#[test]
+fn foreign_instantiation_pair_slice_publishes_len_row() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [tvar, null]}, "Shared"]
+    });
+    let pair = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["engine", "pair", "P"], "", false),
+        "kind": {"Struct": [
+            {"name": "items", "ty": slice, "attr_info": null}
+        ]}
+    });
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![pair],
+        vec![harvested_foreign_body_using(
+            0,
+            &["engine", "pair", "use_p"],
+            &[generic_struct_adt(serde_json::json!(0), u64_ty)],
+        )],
+    );
+    let (_, fields, _) = register_foreign_holder_instantiations(&llbc);
+    let key = "engine::pair::P<u64>";
+    let rows = fields.fields.get(key).unwrap_or_else(|| {
+        panic!(
+            "P<u64> rows, keys {:?}",
+            fields.fields.keys().collect::<Vec<_>>()
+        )
+    });
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    let len_name = super::pair_len_field_name("items");
+    assert!(names.contains(&"items"), "pointer word row, got {names:?}");
+    assert!(
+        names.contains(&len_name.as_str()),
+        "length word row {len_name}, got {names:?}"
+    );
+}
+
+/// A unique fill whose template rows are TypeVar still registers
+/// (`bookkeeper.py` `getuniqueclassdef`; `lltype.py` `Struct`).
+#[test]
+fn foreign_instantiation_unique_typevar_holder_is_registered() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = foreign_holder_llbc(&[u64_ty], None);
+    let tomb = super::no_tombstoned_leaves();
+    assert_eq!(
+        super::unique_foreign_generic_struct_instantiation_suffix(
+            "engine::holder::Holder",
+            &llbc,
+            tomb,
+        )
+        .as_deref(),
+        Some("<u64>")
+    );
+    let (known, fields, struct_ids) = register_foreign_holder_instantiations(&llbc);
+    let key = "engine::holder::Holder<u64>";
+    let rows = fields.fields.get(key).unwrap_or_else(|| {
+        panic!(
+            "unique TypeVar fill must register, keys {:?}",
+            fields.fields.keys().collect::<Vec<_>>()
+        )
+    });
+    assert!(
+        rows.iter().any(|r| r.name == "value" && r.ty == "u64"),
+        "substituted value row, got {:?}",
+        rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+    );
+    assert!(
+        known.contains(key),
+        "unique fill without a published interned layout is FLAG_STRUCT, got {known:?}"
+    );
+    assert!(
+        struct_ids.get(key).copied().flatten().is_some(),
+        "unique fill records a StructId"
+    );
+}
+
+/// When `derive_program_metadata` already interned a unique foreign generic
+/// instantiation onto `template_sid` (with unresolved `??TypeVar` template
+/// rows and no published `exact_layouts`), `register_foreign_generic_struct_instantiation_rows`
+/// reuses that `StructId` (`bookkeeper.py` `Bookkeeper.getuniqueclassdef`)
+/// and keeps the intern row set (`entry.or_insert`).
+#[test]
+fn foreign_instantiation_unique_typevar_holder_reuses_derived_struct_id() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = foreign_holder_llbc(&[u64_ty], None);
+    let gc = std::collections::HashSet::new();
+    let imm = super::ImmutableFieldsTable::default();
+    let (mut known, _traits, mut fields, _enums, _origins, _attrs, mut exact, mut struct_ids) =
+        super::super::derive_program_metadata(&llbc, &gc, &imm, super::no_raw_alloc_flavor(), &[]);
+    let template_sid = majit_ir::descr::StructId::from_canonical("holder::Holder");
+    let key = "holder::Holder<u64>";
+    assert_eq!(
+        struct_ids.get(key).copied().flatten(),
+        Some(template_sid),
+        "derive_program_metadata interns the unique fill onto template_sid"
+    );
+    let intern_rows = fields.fields.get(key).cloned();
+    super::super::register_foreign_generic_struct_instantiation_rows(
+        &llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc,
+        super::no_raw_alloc_flavor(),
+        super::no_tombstoned_leaves(),
+    );
+    assert_eq!(
+        struct_ids.get(key).copied().flatten(),
+        Some(template_sid),
+        "must reuse template_sid without poisoning struct_ids to None"
+    );
+    assert_eq!(
+        fields
+            .class_identity
+            .get(key)
+            .and_then(|slot| slot.as_ref())
+            .map(|id| id.id),
+        Some(template_sid),
+        "must reuse template_sid without poisoning class_identity to None"
+    );
+    assert_eq!(
+        fields.fields.get(key),
+        intern_rows.as_ref(),
+        "intern rows stay"
+    );
+}
+
+/// A cross-target layout sidecar (`target_fun_decls().is_some()`) strips
+/// `trait_impls`, so `transparent_handle_field_spelling` cannot detect
+/// `impl Deref` handles. `derive_program_metadata` must not emit
+/// `transparent_inners` from a layout sidecar, and must never peel the
+/// exception carrier handle to `NonNull<Obj>` (`alias_exception_carrier_handle`).
+#[test]
+fn layout_sidecar_and_exception_carrier_skip_transparent_inner() {
+    let make_llbc = |with_target_fun_decls: bool, set_carrier: bool| {
+        let nonnull = serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["core", "ptr", "non_null", "NonNull"], "", false),
+            "kind": "Opaque"
+        });
+        let obj = serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture_obj", "obj", "Obj"], "", false),
+            "kind": {"Struct": []}
+        });
+        let nonnull_obj = serde_json::json!({
+            "Adt": {
+                "id": 0,
+                "builtin": null,
+                "generics": {
+                    "regions": [],
+                    "types": [{"Adt": {"id": 1, "builtin": null, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}}],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        });
+        let carrier = serde_json::json!({
+            "def_id": 2,
+            "item_meta": item_meta_json(&["fixture_interp", "error", "ErrHandle"], "", true),
+            "kind": {"Struct": [
+                {"name": null, "ty": nonnull_obj, "attr_info": null}
+            ]},
+            "layout": transparent_layout()
+        });
+        let mut translated = serde_json::json!({
+            "crate_name": "fixture_interp",
+            "type_decls": [nonnull, obj, carrier],
+            "fun_decls": [],
+            "files": []
+        });
+        if with_target_fun_decls {
+            translated["target_fun_decls_version"] = serde_json::json!(1);
+            translated["target_fun_decls"] = serde_json::json!([]);
+        }
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": translated
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+        if set_carrier {
+            llbc.set_exception_carrier("fixture_interp::error::ErrHandle");
+        }
+        llbc
+    };
+
+    let gc = std::collections::HashSet::new();
+    let imm = super::ImmutableFieldsTable::default();
+
+    let sidecar = make_llbc(true, false);
+    assert!(sidecar.target_fun_decls().is_some());
+    let (_, _, sidecar_fields, _, _, _, _, _) = super::super::derive_program_metadata(
+        &sidecar,
+        &gc,
+        &imm,
+        super::no_raw_alloc_flavor(),
+        &[],
+    );
+    assert!(
+        sidecar_fields.transparent_inners.is_empty(),
+        "layout sidecar must not emit transparent_inners, got {:?}",
+        sidecar_fields.transparent_inners
+    );
+
+    let carrier = make_llbc(false, true);
+    let (_, _, carrier_fields, _, _, _, _, _) = super::super::derive_program_metadata(
+        &carrier,
+        &gc,
+        &imm,
+        super::no_raw_alloc_flavor(),
+        &[],
+    );
+    assert!(
+        carrier_fields.transparent_inners.is_empty(),
+        "exception carrier must not peel to NonNull<Obj>, got {:?}",
+        carrier_fields.transparent_inners
+    );
+}
+
+/// A unique foreign `Holder<T> { p: *const T }` whose suffixed intern
+/// already has a StructId, a published exact layout, and `??` template
+/// rows keeps that StructId, layout, and intern rows (`descr.py`
+/// `get_field_descr`; `symbolic.py` `get_field_token` / `get_size` of
+/// one STRUCT). Instantiated rows do not replace the intern set.
+#[test]
+fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let ptr = serde_json::json!({"RawPtr": [tvar, "Const"]});
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["engine", "holder", "Holder"], "", false),
+        "kind": {"Struct": [
+            {"name": "p", "ty": ptr, "attr_info": null}
+        ]}
+    });
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![holder],
+        vec![harvested_foreign_body_using(
+            0,
+            &["engine", "holder", "use_holder"],
+            &[generic_struct_adt(serde_json::json!(0), u64_ty)],
+        )],
+    );
+    let mut known = std::collections::HashSet::new();
+    let mut fields = crate::front::semantic::StructFieldRegistry::default();
+    let mut struct_ids = std::collections::HashMap::new();
+    let mut exact = std::collections::HashMap::new();
+    let gc = std::collections::HashSet::new();
+    let sid = majit_ir::descr::StructId::from_canonical("holder::Holder");
+    let intern = "holder::Holder<u64>";
+    let full = "engine::holder::Holder<u64>";
+    let mut published_offsets = crate::front::semantic::ExactFieldMap::default();
+    published_offsets.insert("p".to_string(), 0);
+    let published = crate::front::semantic::ExactLayout {
+        size: Some(24),
+        align: Some(8),
+        field_offsets: published_offsets,
+        host: None,
+    };
+    let unresolved = vec![crate::front::semantic::FieldRow::named(
+        "p",
+        "*const ??TypeVar#0",
+    )];
+    for key in [intern, full] {
+        struct_ids.insert(key.to_string(), Some(sid));
+        exact.insert(sid, published.clone());
+        fields.fields.insert(key.to_string(), unresolved.clone());
+        fields.class_identity.insert(
+            key.to_string(),
+            Some(crate::front::semantic::ClassIdentity::new(
+                sid,
+                key,
+                crate::front::semantic::LayoutKind::Record,
+            )),
+        );
+    }
+    super::super::register_foreign_generic_struct_instantiation_rows(
+        &llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc,
+        super::no_raw_alloc_flavor(),
+        super::no_tombstoned_leaves(),
+    );
+    for key in [intern, full] {
+        assert_eq!(
+            struct_ids.get(key).copied().flatten(),
+            Some(sid),
+            "{key} must keep the interned StructId"
+        );
+        assert_eq!(
+            fields
+                .class_identity
+                .get(key)
+                .and_then(|slot| slot.as_ref())
+                .map(|id| (id.id, id.layout_kind)),
+            Some((sid, crate::front::semantic::LayoutKind::Record)),
+            "{key} class identity must stay"
+        );
+        let rows = fields.fields.get(key).unwrap_or_else(|| {
+            panic!(
+                "{key} rows, keys {:?}",
+                fields.fields.keys().collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "p" && r.ty == "*const ??TypeVar#0"),
+            "{key} intern rows stay, got {:?}",
+            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+        );
+    }
+    let kept = exact.get(&sid).expect("interned layout stays");
+    assert_eq!(kept.size, Some(24), "published layout size stays");
+    assert_eq!(
+        kept.field_offsets.get("p").copied(),
+        Some(0),
+        "published field offset stays"
+    );
+}
+
+/// `enum E<T> { V(&'a [T]) }` instantiated with `u64` splits the payload
+/// into `__pos_0` and `__pos_0.len` (`register_ref_enum_instantiation_rows`
+/// tests the substituted spelling; `views.rs` `tyref_pair_field_kind`).
+#[test]
+fn ensure_enum_variant_instance_layout_pair_slice_has_len() {
+    use crate::codewriter::call::StructLayoutTable;
+    use majit_charon_reader::ullbc::TypeDeclKind;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [tvar, null]}, "Shared"]
+    });
+    let enum_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["engine", "e", "E"], "", false),
+        "kind": {"Enum": [
+            {
+                "name": "V",
+                "fields": [{"name": null, "ty": slice, "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            }
+        ]}
+    });
+    let llbc = llbc_with_types("fixture", vec![enum_decl], vec![]);
+    let td = llbc.type_by_id(0).expect("E");
+    let TypeDeclKind::Enum(variants) = &td.kind else {
+        panic!("E is an enum");
+    };
+    let vidx = variants
+        .iter()
+        .position(|variant| variant.name == "V")
+        .expect("V");
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let node = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [u64_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let inst_adt = node
+        .get("Adt")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .expect("Adt");
+    let tombstoned = std::collections::HashSet::new();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let layouts: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
+    let inst_args = super::render_adt_type_args(&inst_adt, &llbc, 0, &tombstoned);
+    let template = majit_ir::descr::StructId::from_canonical("e::E::V");
+    let vsid = super::concrete_adt_struct_id(template, Some(&inst_adt), &llbc, &tombstoned);
+    super::ensure_enum_variant_instance_layout(
+        &llbc,
+        td,
+        vidx,
+        &inst_args,
+        Some(&inst_adt),
+        vsid,
+        &tombstoned,
+        &gc,
+        &raw,
+        &layouts,
+    );
+    let table = layouts.borrow();
+    let layout = table
+        .get(&vsid)
+        .expect("E<u64>::V instance layout registers");
+    let names: Vec<&str> = layout
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    let len_name = super::pair_len_field_name("__pos_0");
+    assert!(
+        names.contains(&"__pos_0"),
+        "pointer word row, got {names:?}"
+    );
+    assert!(
+        names.contains(&len_name.as_str()),
+        "length word {len_name} in instance layout, got {names:?}"
+    );
 }
 
 #[test]
@@ -8682,6 +9426,120 @@ fn alias_instantiations_keep_their_own_field_offsets() {
             .get(&template)
             .and_then(|exact| exact.field_offsets.get("num_live_items").copied()),
         Some(16)
+    );
+}
+
+/// A type alias `P<u64>` of `P<T> { tag: u8, items: &[T] }` with a
+/// Charon layout entry records `items.len` (`exact_layout_from_charon`
+/// sees the alias Adt substitution; `descr.py` `get_field_descr`).
+#[test]
+fn alias_instantiation_charon_typevar_slice_has_length_offset() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0,
+        "beg": {"line": 1, "col": 0},
+        "end": {"line": 1, "col": 1}
+    }});
+    let item_meta = |name: &str| {
+        serde_json::json!({
+            "name": [
+                {"Ident": ["fixture", 0]},
+                {"Ident": [name, 0]}
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        })
+    };
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice_ty = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [tvar, null]}, "Shared"]
+    });
+    let word = crate::layout::target_word_size() as u64;
+    let pair = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta("P"),
+        "kind": {"Struct": [
+            {"name": "tag", "ty": {"Scalar": {"Integer": {"Unsigned": "U8"}}}, "attr_info": null},
+            {"name": "items", "ty": slice_ty, "attr_info": null}
+        ]}
+    });
+    let alias = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta("P64"),
+        "kind": {"Alias": {"aliased_ty": {
+            "Adt": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [{"Scalar": {"Integer": {"Unsigned": "U64"}}}],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }}},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 8 + 2 * word,
+                "align": word,
+                "variant_layouts": [{"field_offsets": [0, 8]}],
+                "repr": {"transparent": false}
+            }
+        }]
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [pair, alias],
+            "fun_decls": [],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let mut fields = crate::front::semantic::StructFieldRegistry::default();
+    let mut struct_ids = std::collections::HashMap::new();
+    let mut exact_layouts = std::collections::HashMap::new();
+    super::register_alias_instantiation_layouts(
+        &llbc,
+        "fixture-target",
+        &mut fields,
+        &mut struct_ids,
+        &mut exact_layouts,
+        super::no_tombstoned_leaves(),
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        &mut std::collections::HashMap::new(),
+        &mut std::collections::HashMap::new(),
+        &mut std::collections::HashSet::new(),
+    );
+    let template = majit_ir::descr::StructId::from_canonical("P");
+    let sid = template.instantiate("<u64>");
+    let exact = exact_layouts
+        .get(&sid)
+        .expect("alias Instantiated STRUCT publishes Charon layout");
+    let words = crate::vec_layout::slice_probe();
+    assert_eq!(exact.field_offsets.get("tag").copied(), Some(0));
+    assert_eq!(
+        exact.field_offsets.get("items").copied(),
+        Some(8 + words.ptr_offset as u64)
+    );
+    assert_eq!(
+        exact
+            .field_offsets
+            .get(&super::pair_len_field_name("items"))
+            .copied(),
+        Some(8 + words.len_offset as u64),
+        "substituted &[u64] publishes items.len"
     );
 }
 
@@ -19581,6 +20439,545 @@ fn entry_family_holder_instantiation_splits_key_class() {
         ),
         None,
         "an unsubstituted holder is not an instantiation"
+    );
+}
+
+/// Generic wrapper whose field is a generic holder ctor, at a specialized
+/// dest_ty (`description.py` `FunctionDesc.specialize`). Both the ctor
+/// result and the wrapper field intern one classdesc with no `??TypeVar`,
+/// and `ClassDef.generalize_attr` of that field does not UnionError
+/// (`classdesc.py` `ClassDef.generalize_attr` / `bookkeeper.py`
+/// `getuniqueclassdef`).
+#[test]
+fn specialized_wrapper_inner_classdesc_substitutes_typevars() {
+    use crate::annotator::classdesc::ClassDef;
+    use crate::annotator::model::SomeValue;
+    use std::rc::Rc;
+
+    let tvar = |index: u64| serde_json::json!({"TypeVar": {"Bound": [0, index]}});
+    let unit = serde_json::json!({"Adt": {
+        "id": 0,
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+    }});
+    let family = || named_adt(0, vec![tvar(0), tvar(1)]);
+    let raw_mut = |ty: serde_json::Value| serde_json::json!({"RawPtr": [ty, "Mut"]});
+    let count = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["pyre_object", "rordereddict_entries", "GcEntries"],
+                vec![],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "Holder"],
+                vec![
+                    named_copy_field("entries", raw_mut(family())),
+                    named_copy_field("n", count.clone()),
+                ],
+            ),
+            type_decl_struct(
+                2,
+                &["fixture", "Wrapper"],
+                vec![named_copy_field(
+                    "inner",
+                    named_adt(1, vec![tvar(0), tvar(1)]),
+                )],
+            ),
+            type_decl_struct(
+                3,
+                &["fixture", "ObjectKey"],
+                vec![named_copy_field("hash", count)],
+            ),
+        ],
+        vec![],
+    );
+    let tomb = std::collections::HashSet::new();
+    let key = named_adt(3, vec![]);
+    let holder_node = named_adt(1, vec![key.clone(), unit.clone()]);
+    let wrapper_node = named_adt(2, vec![key, unit]);
+    let holder_root = super::adt_node_class_root_with(&holder_node, &llbc, &tomb)
+        .expect("holder instantiation class root");
+    let wrapper_root = super::adt_node_class_root_with(&wrapper_node, &llbc, &tomb)
+        .expect("wrapper instantiation class root");
+    assert!(
+        holder_root.contains('<') && !holder_root.contains("??TypeVar"),
+        "holder ctor classdesc must be the concrete instantiation, got {holder_root}"
+    );
+    assert!(
+        holder_root.contains("()") && holder_root.contains("ObjectKey"),
+        "holder dest_ty ObjectKey + () must suffix, got {holder_root}"
+    );
+    assert!(
+        wrapper_root.contains('<') && !wrapper_root.contains("??TypeVar"),
+        "wrapper classdesc must be the concrete instantiation, got {wrapper_root}"
+    );
+    assert_eq!(
+        super::struct_instantiation_suffix(
+            "fixture::Holder",
+            holder_node
+                .get("Adt")
+                .and_then(serde_json::Value::as_object)
+                .expect("Adt"),
+            &llbc,
+            &tomb,
+        )
+        .as_deref(),
+        Some("<ObjectKey,()>")
+    );
+    assert_eq!(
+        super::struct_instantiation_suffix(
+            "fixture::Wrapper",
+            wrapper_node
+                .get("Adt")
+                .and_then(serde_json::Value::as_object)
+                .expect("Adt"),
+            &llbc,
+            &tomb,
+        )
+        .as_deref(),
+        Some("<ObjectKey,()>")
+    );
+
+    let fields = harvest_struct_fields(&llbc);
+    assert!(
+        fields.template_holds_split_entry_family("fixture::Wrapper"),
+        "a wrapper of a holder is itself a holder"
+    );
+    assert!(fields.struct_root_rows_known(&wrapper_root));
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(fields));
+    let wrapper_cd = bk
+        .getuniqueclassdef_for_struct_root(&wrapper_root)
+        .unwrap_or_else(|e| panic!("intern {wrapper_root}: {e}"));
+    let inner = {
+        let g = wrapper_cd.borrow();
+        g.attrs
+            .get("inner")
+            .map(|attr| attr.s_value.clone())
+            .unwrap_or_else(|| {
+                panic!(
+                    "inner attr projected; attrs={:?}",
+                    g.attrs.keys().collect::<Vec<_>>()
+                )
+            })
+    };
+    let SomeValue::Instance(inner_inst) = &inner else {
+        panic!("inner must be SomeInstance, got {inner:?}");
+    };
+    let inner_name = inner_inst
+        .classdef
+        .as_ref()
+        .map(|cd| cd.borrow().name.clone())
+        .unwrap_or_default();
+    assert!(
+        !inner_name.contains("??TypeVar"),
+        "wrapper.inner classdesc must not carry unsubstituted TypeVars, got {inner_name}"
+    );
+    let holder_ann = bk.project_struct_field_type(&holder_root);
+    let SomeValue::Instance(holder_inst) = &holder_ann else {
+        panic!("holder ctor result must be SomeInstance, got {holder_ann:?}");
+    };
+    let holder_name = holder_inst
+        .classdef
+        .as_ref()
+        .map(|cd| cd.borrow().name.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        inner_name, holder_name,
+        "ctor result and wrapper.inner must intern one classdesc"
+    );
+    ClassDef::generalize_attr(&wrapper_cd, "inner", Some(holder_ann))
+        .expect("setattr of the specialized holder onto wrapper.inner");
+}
+
+/// `Wrapper<T> { inner: Holder<u64,i64>, tag: T }`: the inner holder is
+/// already a concrete instantiation, so the wrapper is not itself a
+/// split holder (`classdesc.py` `ClassDesc.getuniqueclassdef`). Constructor
+/// identity and field-projection identity of a Wrapper instance are one
+/// ClassDef — both bare, or both suffixed.
+#[test]
+fn wrapper_of_concrete_holder_ctor_and_projection_share_classdef() {
+    use crate::annotator::model::SomeValue;
+    use std::rc::Rc;
+
+    let tvar = |index: u64| serde_json::json!({"TypeVar": {"Bound": [0, index]}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let family = || named_adt(0, vec![tvar(0), tvar(1)]);
+    let raw_mut = |ty: serde_json::Value| serde_json::json!({"RawPtr": [ty, "Mut"]});
+    let count = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["pyre_object", "rordereddict_entries", "GcEntries"],
+                vec![],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "Holder"],
+                vec![
+                    named_copy_field("entries", raw_mut(family())),
+                    named_copy_field("n", count.clone()),
+                ],
+            ),
+            type_decl_struct(
+                2,
+                &["fixture", "Wrapper"],
+                vec![
+                    named_copy_field("inner", named_adt(1, vec![u64_ty.clone(), i64_ty.clone()])),
+                    named_copy_field("tag", tvar(0)),
+                ],
+            ),
+        ],
+        vec![],
+    );
+    let tomb = std::collections::HashSet::new();
+    let wrapper_node = named_adt(2, vec![u64_ty.clone()]);
+    let ctor_root = super::adt_node_class_root_with(&wrapper_node, &llbc, &tomb)
+        .expect("wrapper instantiation class root");
+    assert!(
+        !ctor_root.contains("??TypeVar"),
+        "wrapper class root must not carry unsubstituted TypeVars, got {ctor_root}"
+    );
+    assert_eq!(
+        super::entry_family_holder_struct_instantiation_suffix(
+            "fixture::Wrapper",
+            wrapper_node
+                .get("Adt")
+                .and_then(serde_json::Value::as_object)
+                .expect("Adt"),
+            &llbc,
+            &tomb,
+        ),
+        None,
+        "a concrete Holder field does not make Wrapper a split holder"
+    );
+    let other = named_adt(2, vec![i64_ty.clone()]);
+    assert_eq!(
+        super::adt_node_class_root_with(&other, &llbc, &tomb).as_deref(),
+        Some(ctor_root.as_str()),
+        "Wrapper<u64> and Wrapper<i64> stay one class"
+    );
+
+    let fields = harvest_struct_fields(&llbc);
+    assert!(
+        !fields.template_holds_split_entry_family("fixture::Wrapper"),
+        "registry must not treat Wrapper as a split holder"
+    );
+    assert!(fields.template_holds_split_entry_family("fixture::Holder"));
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(fields));
+    let projected = bk.project_struct_field_type(&ctor_root);
+    let SomeValue::Instance(inst) = &projected else {
+        panic!("wrapper projection must be SomeInstance, got {projected:?}");
+    };
+    let projected_name = inst
+        .classdef
+        .as_ref()
+        .map(|cd| cd.borrow().name.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        majit_ir::descr::canonical_struct_name(&ctor_root),
+        majit_ir::descr::canonical_struct_name(&projected_name),
+        "ctor class root and field-projection class root must be one identity"
+    );
+}
+
+/// `Holder<T> { inner: Option<&T> }` specialized with raw-storage `T`.
+/// Substitution walks the field TyRef before rendering (`clause_spec`
+/// `subst_tyref`; `PtrRepr.rtype_getattr`): the spelling is the
+/// non-generic annotation row of `Option<&RawCell>`, never the tagged
+/// `Option<RawCell>` (`classdesc.py` `ClassDesc.getuniqueclassdef`).
+#[test]
+fn substitute_field_type_option_ref_to_raw_keeps_ampersand() {
+    let mut raw = struct_decl(
+        1,
+        ident_path(&["fixture", "RawCell"]),
+        serde_json::json!([{
+            "name": "word",
+            "ty": {"Scalar": {"Integer": {"Signed": "I32"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    raw["layout"] = c_layout();
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), raw], vec![]);
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let field_ty = TyRef::Other(option_adt_node(0, option_shared_ref(tvar)).into());
+    let raw_arg = adt_node(1);
+    let subst = vec![raw_arg.clone()];
+    let args = vec!["RawCell".to_string()];
+    let spelled = super::super::substitute_field_type(
+        &field_ty,
+        &args,
+        &subst,
+        &llbc,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        super::no_tombstoned_leaves(),
+    );
+    let concrete = TyRef::Other(option_adt_node(0, option_shared_ref(raw_arg)).into());
+    let expected = super::super::annotation_struct_field_type(
+        &concrete,
+        &llbc,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        super::no_tombstoned_leaves(),
+        None,
+    );
+    assert_eq!(
+        spelled, expected,
+        "substituted field spelling must equal the non-generic annotation row"
+    );
+    assert!(
+        spelled.contains("&RawCell"),
+        "Option<&RawCell> must keep the ampersand, got {spelled}"
+    );
+}
+
+/// Generic owner field `&Inner<T>` with raw-storage `Inner`, specialized
+/// `T = u64`. The substituted spelling is the annotation row of a concrete
+/// `&Inner<u64>` field (`annotation_struct_field_type` /
+/// `published_struct_field_layout`; `rptr.py` `PtrRepr`; `descr.py`
+/// `get_type_flag`): a pointer, not a by-value `Inner<u64>`.
+#[test]
+fn substitute_field_type_ref_inner_raw_keeps_pointer() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let inner = type_decl_c_struct(
+        0,
+        &["fixture", "Inner"],
+        vec![named_copy_field("payload", tvar.clone())],
+    );
+    let llbc = llbc_with_types("fixture", vec![inner], vec![]);
+    let field_ty = TyRef::Other(option_shared_ref(named_adt(0, vec![tvar])).into());
+    let subst = vec![u64_ty.clone()];
+    let args = vec!["u64".to_string()];
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let tomb = super::no_tombstoned_leaves();
+    let spelled =
+        super::super::substitute_field_type(&field_ty, &args, &subst, &llbc, &gc, &raw, tomb);
+    let concrete = TyRef::Other(option_shared_ref(named_adt(0, vec![u64_ty])).into());
+    let expected =
+        super::super::annotation_struct_field_type(&concrete, &llbc, &gc, &raw, tomb, None);
+    assert_eq!(
+        spelled, expected,
+        "substituted `&Inner<T>` must match the non-generic `&Inner<u64>` annotation row"
+    );
+    assert!(
+        spelled.starts_with('&') || spelled.starts_with('*'),
+        "raw-storage `&Inner<u64>` is a pointer row, got {spelled}"
+    );
+    assert_ne!(
+        spelled, "Inner<u64>",
+        "leading Ref must not collapse to an embedded Inner"
+    );
+}
+
+/// Two TypeDecls sharing leaf `Inner` (`bookkeeper.py`
+/// `Bookkeeper.getdesc`): each substituted field matches the
+/// non-generic annotation row of that concrete TyRef.
+#[test]
+fn substitute_field_type_tombstoned_inner_spellings_are_distinct() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "a", "Inner"],
+                vec![named_copy_field("payload", tvar.clone())],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "b", "Inner"],
+                vec![named_copy_field("payload", tvar.clone())],
+            ),
+        ],
+        vec![],
+    );
+    let mut tomb = std::collections::HashSet::new();
+    tomb.insert("Inner".to_string());
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let args = vec!["u64".to_string()];
+    let subst = vec![u64_ty.clone()];
+    let spell = |def_id: u64, types: Vec<serde_json::Value>| {
+        let field_ty = TyRef::Other(named_adt(def_id, types).into());
+        super::super::substitute_field_type(&field_ty, &args, &subst, &llbc, &gc, &raw, &tomb)
+    };
+    let annotation = |def_id: u64, types: Vec<serde_json::Value>| {
+        let ty = TyRef::Other(named_adt(def_id, types).into());
+        super::super::annotation_struct_field_type(&ty, &llbc, &gc, &raw, &tomb, None)
+    };
+    let spelled_a = spell(0, vec![tvar.clone()]);
+    let spelled_b = spell(1, vec![tvar]);
+    let expected_a = annotation(0, vec![u64_ty.clone()]);
+    let expected_b = annotation(1, vec![u64_ty]);
+    assert_eq!(spelled_a, expected_a);
+    assert_eq!(spelled_b, expected_b);
+    assert_ne!(
+        spelled_a, spelled_b,
+        "tombstoned Inner leaves must not share one spelling, got {spelled_a} and {spelled_b}"
+    );
+}
+
+/// Generic `Holder<T>` field `items: Vec<T>` with `T = u64`, and already
+/// concrete `fixed: Vec<u64>`. `items` mentions a type variable, so the
+/// substituted row is the `RustVecRepr` header pointer that
+/// `project_rust_vec` accepts. `fixed` mentions none, so it renders
+/// unchanged (`FunctionDesc.specialize`).
+#[test]
+fn substitute_field_type_generic_holder_vec_u64_is_header_pointer() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let holder = type_decl_struct(
+        1,
+        &["fixture", "Holder"],
+        vec![
+            named_copy_field("items", vec_of(tvar.clone())),
+            named_copy_field("fixed", vec_of(u64_ty.clone())),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![vec_decl_json(), holder], vec![]);
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let tomb = super::no_tombstoned_leaves();
+    let subst = vec![u64_ty.clone()];
+    let args = vec!["u64".to_string()];
+    let spell = |ty: serde_json::Value| {
+        super::super::substitute_field_type(
+            &TyRef::Other(ty.into()),
+            &args,
+            &subst,
+            &llbc,
+            &gc,
+            &raw,
+            tomb,
+        )
+    };
+    let items_ty = vec_of(tvar);
+    let fixed_ty = vec_of(u64_ty.clone());
+    let concrete = TyRef::Other(vec_of(u64_ty).into());
+    let items_expected =
+        super::super::annotation_struct_field_type(&concrete, &llbc, &gc, &raw, tomb, None);
+    let fixed_expected = super::tyref_to_ast_string(&TyRef::Other(fixed_ty.clone().into()), &llbc);
+    let items = spell(items_ty);
+    let fixed = spell(fixed_ty);
+    assert_eq!(items_expected, "*mut Vec<u64>");
+    assert_eq!(items, items_expected);
+    assert_eq!(fixed, fixed_expected);
+    assert_eq!(fixed, "Vec<u64>");
+    assert_ne!(items, "isize");
+    assert_ne!(fixed, "isize");
+}
+
+/// Generic `enum Outer<T> { Fixed(E), Other(T) }` with fieldless
+/// `enum E { A, B }`. `Fixed(E)` mentions no type variable, so the
+/// payload row is `tyref_to_ast_string` of `E` (`unaryop.py`
+/// `SomeInstance.setattr` / `classdesc.py` `ClassDef.generalize_attr`;
+/// `Bookkeeper::fieldless_enum_constructor_payload_annotation`).
+#[test]
+fn substitute_field_type_generic_outer_fixed_payload_keeps_fieldless_enum() {
+    let span = serde_json::json!({
+        "data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }
+    });
+    let fieldless_e = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [{"Ident": ["fixture", 0]}, {"Ident": ["E", 0]}],
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "kind": {"Enum": [
+            {
+                "name": "A",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}
+            },
+            {
+                "name": "B",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}
+            }
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 1,
+                "align": 1,
+                "discriminator": {"Branch": {
+                    "offset": 0,
+                    "int_ty": {"Unsigned": "U8"}
+                }},
+                "variant_layouts": [
+                    {"field_offsets": []},
+                    {"field_offsets": []}
+                ],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }]
+    });
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let payload =
+        |ty: serde_json::Value| serde_json::json!({"name": null, "ty": ty, "attr_info": null});
+    let outer = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [{"Ident": ["fixture", 0]}, {"Ident": ["Outer", 0]}],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "kind": {"Enum": [
+            {
+                "name": "Fixed",
+                "fields": [payload(named_adt(0, vec![]))],
+                "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}
+            },
+            {
+                "name": "Other",
+                "fields": [payload(tvar)],
+                "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}
+            }
+        ]}
+    });
+    let llbc = llbc_with_types("fixture", vec![fieldless_e, outer], vec![]);
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let tomb = super::no_tombstoned_leaves();
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let subst = vec![u64_ty];
+    let args = vec!["u64".to_string()];
+    let e_ty = TyRef::Other(named_adt(0, vec![]).into());
+    let spelled = super::super::substitute_field_type(&e_ty, &args, &subst, &llbc, &gc, &raw, tomb);
+    let expected = super::tyref_to_ast_string(&e_ty, &llbc);
+    assert_eq!(
+        spelled, expected,
+        "Fixed(E) mentions no type variable, so the payload is the unchanged ast spelling"
+    );
+    assert!(
+        spelled.contains('E'),
+        "fieldless E payload row must keep the enum leaf, got {spelled}"
+    );
+    assert!(
+        !matches!(spelled.as_str(), "u8" | "i8" | "isize"),
+        "fieldless E payload row must not be a scalar tag, got {spelled}"
     );
 }
 

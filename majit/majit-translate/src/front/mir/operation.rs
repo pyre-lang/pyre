@@ -15455,6 +15455,9 @@ impl<'a> Lowering<'a> {
                 // dest/head so a generic dest does not hide a concrete head.
                 let intern_adt = concrete_instantiation_adt(head_adt, dest_adt, self.llbc);
                 let subst_owner = intern_adt.map(|h| serde_json::json!({ "Adt": h.clone() }));
+                let subst = spelling_adt
+                    .map(|h| adt_map_type_args(h, self.llbc))
+                    .unwrap_or_default();
                 let field_rows: Vec<(String, String, Option<TyRef>)> = fields
                     .iter()
                     .enumerate()
@@ -15465,9 +15468,11 @@ impl<'a> Lowering<'a> {
                             substitute_field_type(
                                 &f.ty,
                                 &inst_args,
+                                &subst,
                                 self.llbc,
                                 self.gc_struct_ids,
                                 &self.raw_alloc_flavor_structs,
+                                self.tombstoned_leaves,
                             )
                         };
                         let declared_ty = subst_owner
@@ -15559,6 +15564,9 @@ impl<'a> Lowering<'a> {
                 let inst_args = inst_adt
                     .map(|h| render_adt_type_args(h, self.llbc, 0, self.tombstoned_leaves))
                     .unwrap_or_default();
+                let subst = inst_adt
+                    .map(|h| adt_map_type_args(h, self.llbc))
+                    .unwrap_or_default();
                 // Instantiated field type (`collect_by_value_struct_leaves`
                 // `substitute_spill_typevars`): `_names_without_voids` sees
                 // a user ZST via `tyref_is_void_zst`, not the type-var `T`.
@@ -15576,9 +15584,11 @@ impl<'a> Lowering<'a> {
                             substitute_field_type(
                                 &f.ty,
                                 &inst_args,
+                                &subst,
                                 self.llbc,
                                 self.gc_struct_ids,
                                 &self.raw_alloc_flavor_structs,
+                                self.tombstoned_leaves,
                             )
                         };
                         let declared_ty = owner_node
