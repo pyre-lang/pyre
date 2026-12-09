@@ -50,6 +50,7 @@ members = [
     "pyre/pyre-module",
     "pyre/pyre-jit",
     "pyre/pyre-jit-trace",
+    "pyre/pyre-jit-trace-translate-tests",
     "pyre/pyrex",
     "pyre/pyre-wasm",
     "pyre/pyre-wasm-test",

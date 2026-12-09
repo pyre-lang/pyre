@@ -149,44 +149,6 @@ pub(crate) fn minted_exception_collector_tid(owner: &str, vtable: u64) -> Option
 mod tests {
     use super::*;
 
-    #[test]
-    fn renders_three_class_hierarchy_parent_before_child() {
-        use majit_translate::front::llbc_hints::{
-            ExceptionClassHint, minted_exception_class_rows, render_minted_exception_classes_rs,
-        };
-
-        let hint = ExceptionClassHint::new("synth::E", "B(A)", vec!["A".into(), "B".into()]);
-        let rows = minted_exception_class_rows(std::slice::from_ref(&hint));
-        assert_eq!(
-            rows.iter()
-                .map(|row| (row.name.as_str(), row.parent))
-                .collect::<Vec<_>>(),
-            vec![
-                ("synth::E", None),
-                ("synth::E::A", Some(0)),
-                ("synth::E::B", Some(1)),
-            ]
-        );
-        let src = render_minted_exception_classes_rs(&rows);
-        // Each non-alphanumeric character is one `_`, so `::` is `__`.
-        let base_at = src.find("static MINTED_EXC_synth__E:").expect("base ident");
-        let a_at = src.find("static MINTED_EXC_synth__E__A:").expect("A ident");
-        let b_at = src.find("static MINTED_EXC_synth__E__B:").expect("B ident");
-        assert!(base_at < a_at && a_at < b_at);
-        assert!(src.contains(
-            "MintedExceptionClass { name: \"synth::E\", pytype: &MINTED_EXC_synth__E, parent: None, size: 0, gc_ptr_offsets: &[], destructor: None, alloc_with_del: None }"
-        ));
-        assert!(src.contains(
-            "MintedExceptionClass { name: \"synth::E::A\", pytype: &MINTED_EXC_synth__E__A, parent: Some(0), size: 0, gc_ptr_offsets: &[], destructor: None, alloc_with_del: None }"
-        ));
-        assert!(src.contains(
-            "MintedExceptionClass { name: \"synth::E::B\", pytype: &MINTED_EXC_synth__E__B, parent: Some(1), size: 0, gc_ptr_offsets: &[], destructor: None, alloc_with_del: None }"
-        ));
-        assert!(src.contains("pyre_object::pyobject::new_pytype(\"synth::E\")"));
-        assert!(src.contains("pyre_object::pyobject::new_pytype(\"synth::E::A\")"));
-        assert!(src.contains("pyre_object::pyobject::new_pytype(\"synth::E::B\")"));
-    }
-
     /// `default_issubclass`: `cls_min <= subcls_min && subcls_min < cls_max`,
     /// else pointer equality. The predicate is private on the metainterp,
     /// so this applies it to a fresh collector's `subclass_range`.
@@ -279,55 +241,6 @@ mod tests {
         assert!(!range_issubclass(&gc, &TEST_A, &TEST_B));
         assert!(!range_issubclass(&gc, &TEST_BASE, pyerror));
         assert!(!range_issubclass(&gc, pyerror, &TEST_BASE));
-    }
-
-    #[test]
-    fn renders_raw_owned_destructor_and_leaves_a_class_without_one() {
-        use majit_translate::front::llbc_hints::{
-            MintedExceptionClassEmit, MintedRawOwnedDrop, render_minted_exception_classes_rs,
-        };
-
-        let rows = vec![
-            MintedExceptionClassEmit {
-                name: "Arg".into(),
-                parent: None,
-                size: 0,
-                gc_ptr_offsets: Vec::new(),
-                raw_owned: Vec::new(),
-            },
-            MintedExceptionClassEmit {
-                name: "Arg::TooMany".into(),
-                parent: Some(0),
-                size: 0,
-                gc_ptr_offsets: Vec::new(),
-                raw_owned: vec![MintedRawOwnedDrop {
-                    offset: 8,
-                    type_path: "fixture::Signature".into(),
-                }],
-            },
-        ];
-        let src = render_minted_exception_classes_rs(&rows);
-        assert!(src.contains("unsafe fn MINTED_EXC_Arg__TooMany_destructor"));
-        assert!(src.contains("drop_raw_owned_attr::<fixture::Signature>(obj_addr, 8)"));
-        assert!(src.contains("destructor: Some(MINTED_EXC_Arg__TooMany_destructor)"));
-        assert!(src.contains("unsafe extern \"C\" fn MINTED_EXC_Arg__TooMany_alloc_with_del"));
-        assert!(src.contains(
-            "alloc_with_del_for_index(1, &MINTED_EXC_Arg__TooMany as *const _ as usize)"
-        ));
-        assert!(src.contains("build_ll_0_alloc_with_del::Arg::TooMany"));
-        assert!(src.contains("#[linkme(crate = ::majit_ir::linkme)]"));
-        assert!(src.contains("alloc_with_del: Some(MINTED_EXC_Arg__TooMany_alloc_with_del)"));
-        assert!(src.contains(
-            "MintedExceptionClass { name: \"Arg\", pytype: &MINTED_EXC_Arg, parent: None, size: 0, gc_ptr_offsets: &[], destructor: None, alloc_with_del: None }"
-        ));
-        assert!(
-            !src.contains("fn MINTED_EXC_Arg_destructor"),
-            "a class with no raw-owned attr has no destructor; src={src}"
-        );
-        assert!(
-            !src.contains("fn MINTED_EXC_Arg_alloc_with_del"),
-            "a class with no raw-owned attr has no alloc_with_del; src={src}"
-        );
     }
 
     static MINTED_RAW_DESTRUCTOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -103,9 +103,6 @@ walkdir = { workspace = true, optional = true }
 [dev-dependencies]
 memchr = "2"
 majit-ir = { workspace = true, features = ["test-support"] }
-majit-translate = { workspace = true }
-serde_json = { workspace = true }
-majit-charon-reader = { workspace = true }
 insta = { workspace = true }
 # `#[test]`s here drive interpreter frames through `init_typeobjects` without
 # compiling pyre-interpreter under `cfg(test)`; enable its `test-hooks` feature

@@ -1,0 +1,29 @@
+[package]
+name = "pyre-jit-trace-translate-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Cross-crate integration tests between pyre-jit-trace and majit-translate / majit-charon-reader"
+
+[features]
+# Mirror `pyre-jit-trace`'s backend and prepass feature names so workspace
+# `--all --no-default-features --features ...` passes unify identically with
+# `pyre-jit-trace` without introducing extra feature edges.
+cranelift = ["pyre-jit-trace/cranelift", "majit-metainterp/cranelift"]
+dynasm = ["pyre-jit-trace/dynasm", "majit-metainterp/dynasm"]
+pyre-module = ["pyre-jit-trace/pyre-module"]
+cache-restore = ["pyre-jit-trace/cache-restore"]
+prepass = ["pyre-jit-trace/prepass"]
+prepass-module = ["pyre-jit-trace/prepass-module"]
+
+[dev-dependencies]
+majit-charon-reader = { workspace = true }
+majit-ir = { workspace = true }
+majit-jitcode = { workspace = true }
+majit-metainterp = { workspace = true }
+majit-translate = { workspace = true }
+pyre-jit-trace = { path = "../pyre-jit-trace", version = "0.0.2", default-features = false, features = ["test-support"] }
+pyre-module = { workspace = true, features = ["host_env"] }
+serde_json = { workspace = true }

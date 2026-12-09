@@ -19504,5 +19504,52 @@ fn handle<Sym: WalkSym>(
     }
 }
 
+/// Drive `handle` on a freshly-assembled `DecodedOp` with minimal empty walk
+/// state. Used by cross-crate translator tests in
+/// `pyre-jit-trace-translate-tests`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn dispatch_decoded_op_for_test(
+    decoded: &crate::jitcode_runtime::DecodedOp,
+    code: &[u8],
+    num_regs_r: usize,
+) -> Result<(), DispatchError> {
+    fn no_sub_jitcodes(_idx: usize) -> Option<SubJitCodeBody> {
+        None
+    }
+
+    let mut trace_ctx = TraceCtx::for_test_types(&[Type::Ref]);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let registers_r = vec![OpRef::NONE; num_regs_r];
+    let concrete_registers_r = vec![ConcreteValue::Null; num_regs_r];
+    let mut walk_ctx = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r,
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode::<crate::state::PyreSym>::default(),
+        session: &session,
+        registers_r: &RegisterBank::new(registers_r.iter().copied()),
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut trace_ctx,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    handle(decoded, code, &mut walk_ctx).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests;

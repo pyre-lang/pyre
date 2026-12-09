@@ -1,9 +1,10 @@
 //! Census of non-dereferenced `PyFrame` virtualizable-field projections.
 //!
-//! Lives in `pyre-jit-trace` because that crate already owns
-//! [`PYFRAME_VABLE_FIELDS`] / [`PYFRAME_VABLE_ARRAYS`] and already depends
-//! on `majit-translate` (dev + prepass). `majit-translate` cannot take a
-//! dependency the other way without a cycle through the prepass.
+//! Lives in `pyre-jit-trace-translate-tests` because it combines
+//! `pyre-jit-trace`'s [`PYFRAME_VABLE_FIELDS`] / [`PYFRAME_VABLE_ARRAYS`]
+//! with `majit-charon-reader` without adding `majit-charon-reader` to
+//! `pyre-jit-trace`'s own `[dev-dependencies]`. `majit-translate` cannot take
+//! a dependency the other way without a cycle through the prepass.
 //!
 //! `Place::is_deref_projection` is the front-end rule that sets
 //! `FieldDescriptor::base_is_deref` (`front/mir.rs`). The corpus test

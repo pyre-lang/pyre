@@ -2961,7 +2961,6 @@ dependencies = [
  "majit-backend-cranelift",
  "majit-backend-dynasm",
  "majit-backend-wasm",
- "majit-charon-reader",
  "majit-gc",
  "majit-ir",
  "majit-jitcode",
@@ -2982,6 +2981,20 @@ dependencies = [
  "serde_json",
  "syn 2.0.118",
  "walkdir",
+]
+
+[[package]]
+name = "pyre-jit-trace-translate-tests"
+version = "0.0.2"
+dependencies = [
+ "majit-charon-reader",
+ "majit-ir",
+ "majit-jitcode",
+ "majit-metainterp",
+ "majit-translate",
+ "pyre-jit-trace",
+ "pyre-module",
+ "serde_json",
 ]
 
 [[package]]

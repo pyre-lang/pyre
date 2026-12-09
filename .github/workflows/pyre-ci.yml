@@ -730,6 +730,12 @@ jobs:
           # build script skips compiling host `majit-translate`,
           # `pyre-interpreter`, and `pyre-module`. Fall back to `prepass-module`
           # if the cache artifact was absent.
+          #
+          # Also exclude `pyre-jit-trace-translate-tests` (platform-independent
+          # translator/LLBC-reader interop tests covered on `cargo-test-linux`)
+          # so `majit-translate` and `majit-charon-reader` stay completely out
+          # of the non-Linux `cache-restore` test dependency graph.
+          extra_excludes+=(--exclude pyre-jit-trace-translate-tests)
           shopt -s nullglob
           cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
           if [ "${#cache_entries[@]}" -gt 0 ]; then
@@ -762,6 +768,7 @@ jobs:
           # Must match `Build test binaries (dynasm)` above so Cargo reuses the
           # compiled targets without re-resolving workspace features.
           extra_excludes+=(--exclude majit-translate --exclude majit-translate-tests --exclude majit-charon-reader)
+          extra_excludes+=(--exclude pyre-jit-trace-translate-tests)
           shopt -s nullglob
           cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
           if [ "${#cache_entries[@]}" -gt 0 ]; then

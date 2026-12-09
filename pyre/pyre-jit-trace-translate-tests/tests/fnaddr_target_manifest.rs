@@ -1,4 +1,4 @@
-#[path = "../build/fnaddr_adapters.rs"]
+#[path = "../../pyre-jit-trace/build/fnaddr_adapters.rs"]
 mod fnaddr_adapters;
 
 use majit_translate::pipeline::{SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape};
