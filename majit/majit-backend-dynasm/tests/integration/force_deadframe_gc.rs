@@ -301,7 +301,7 @@ impl Fixture {
             *slot = obj;
         }
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -455,6 +455,7 @@ fn check_common(
 /// place rather than a copy — answers the forwarded values.
 #[test]
 fn borrowed_deadframe_reads_the_forwarded_refs_across_a_collection() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _serial = SERIAL.lock();
     let fixture = Fixture::build(force_collect_then_read, 5001);
     let (frame, observed) = fixture.run();
@@ -475,6 +476,7 @@ fn borrowed_deadframe_reads_the_forwarded_refs_across_a_collection() {
 /// depends on the frame's `jf_gcmap` still being the map the call site stored.
 #[test]
 fn dropping_a_borrowed_deadframe_leaves_the_running_frame_traceable() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _serial = SERIAL.lock();
     let fixture = Fixture::build(force_drop_then_collect, 5002);
     let (frame, observed) = fixture.run();
@@ -500,6 +502,7 @@ fn dropping_a_borrowed_deadframe_leaves_the_running_frame_traceable() {
 /// this one with nothing left to forward.
 #[test]
 fn owned_deadframe_root_slot_roots_the_returned_frames_refs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _serial = SERIAL.lock();
     let fixture = Fixture::build(force_read_and_collect_nothing, 5003);
     let depth0 = majit_gc::shadow_stack::depth();
@@ -573,7 +576,7 @@ impl CollectorBackend {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
         let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
         majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
         Self { backend }
@@ -591,10 +594,11 @@ impl Drop for CollectorBackend {
 /// an owner root.
 #[test]
 fn raw_done_success_leaves_root_counts_unchanged() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _serial = SERIAL.lock();
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut cpu = CollectorBackend::new();
+    let cpu = CollectorBackend::new();
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::const_int(42))]);
     finish.pos().set(OpRef::void_op(0));
     let ops: Vec<OpRc> = vec![finish].into_iter().map(OpRc::new).collect();
@@ -627,10 +631,11 @@ fn raw_done_success_leaves_root_counts_unchanged() {
 /// on that DeadFrame rewrites the slot (`JitFrameDeadFrame::from_shadow_root`).
 #[test]
 fn raw_guard_exit_word_slot_root() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _serial = SERIAL.lock();
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut cpu = CollectorBackend::new();
+    let cpu = CollectorBackend::new();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = Op::new(OpCode::GuardTrue, &[rb(OpRef::input_arg_int(0))]);
     guard.pos().set(OpRef::void_op(0));

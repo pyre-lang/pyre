@@ -114,6 +114,7 @@ fn snapshot() -> (i64, u64) {
 
 #[test]
 fn layout_num_scalars_is_the_real_int_scalar_count() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let state = MixedCells {
         acc: 1,
         cells: vec![CELL, ACC_LIMIT],
@@ -131,6 +132,7 @@ fn layout_num_scalars_is_the_real_int_scalar_count() {
 
 #[test]
 fn abort_blackhole_preserves_the_float_scalar() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `trace_limit` 2 forces `TraceCtx::is_too_long` inside an opcode arm
     // of the bytecode-dispatch loop, the same abort
     // `abort_blackhole_virt_array` uses to reach `run_pending_abort_blackhole`.

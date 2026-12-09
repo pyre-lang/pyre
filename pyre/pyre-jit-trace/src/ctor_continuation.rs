@@ -125,18 +125,13 @@ pub extern "C" fn bh_check_init_returned_none(result: pyre_object::PyObjectRef) 
     }
 }
 
-thread_local! {
-    static LEVEL: std::cell::OnceCell<Option<(i32, usize, usize)>> =
-        const { std::cell::OnceCell::new() };
-}
+static LEVEL: std::sync::OnceLock<Option<(i32, usize, usize)>> = std::sync::OnceLock::new();
 
 /// `(jitcode index, in-call resume pc, assembler resume pc)` of the shared
 /// tail, built on first use.
 ///
-/// Thread-local because `MetaInterpStaticData` is: the index it hands back
-/// names a slot in this thread's `jitcodes`.
 fn level() -> Option<(i32, usize, usize)> {
-    LEVEL.with(|cell| *cell.get_or_init(build))
+    *LEVEL.get_or_init(build)
 }
 
 /// The jitcode index of the tail, or `None` when it could not be built.
@@ -152,7 +147,7 @@ pub(crate) fn jitcode_index() -> Option<i32> {
 /// append that slot in every process that ever decodes a resume section,
 /// shifting the index space for programs that never inline a constructor.
 pub(crate) fn is_installed_level(index: i32) -> bool {
-    LEVEL.with(|cell| matches!(cell.get(), Some(&Some((installed, _, _))) if installed == index))
+    matches!(LEVEL.get(), Some(&Some((installed, _, _))) if installed == index)
 }
 
 /// The byte offset the tail's in-call resume section must name.
@@ -255,6 +250,7 @@ mod tests {
     /// `_setup_return_value_r` can read `code[position-1]` as the dest.
     #[test]
     fn resume_anchor_sits_behind_the_inline_call_return_tail() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, resume_pc, _)) = level() else {
             return;
         };
@@ -301,6 +297,7 @@ mod tests {
     /// parent aborts the guard with `GuardResumeCoordinateUnavailable`.
     #[test]
     fn the_anchor_resolves_as_an_ordinary_parent_resume_coordinate() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, resume_pc, _)) = level() else {
             return;
         };
@@ -324,6 +321,7 @@ mod tests {
     /// instance, so that marker's live refs are `[INSTANCE_REG]`.
     #[test]
     fn residual_call_is_followed_by_a_live_naming_the_instance() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, _, _)) = level() else {
             return;
         };
@@ -389,6 +387,7 @@ mod tests {
     /// ref registers.
     #[test]
     fn assembler_resume_names_the_instance_and_the_init_result() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, _, assembler_pc)) = level() else {
             return;
         };
@@ -411,6 +410,7 @@ mod tests {
     /// tests after a residual call, and a `None` result leaves it clear.
     #[test]
     fn the_none_check_publishes_through_the_blackhole_exception_channel() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
         cell.with(|c| c.set(0));
         bh_check_init_returned_none(pyre_object::w_none());

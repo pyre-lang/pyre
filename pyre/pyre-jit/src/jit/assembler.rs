@@ -2645,6 +2645,7 @@ mod tests {
 
     #[test]
     fn assemble_empty_ssarepr_produces_valid_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("empty");
         let jitcode = assemble(&mut ssarepr, JitCodeBuilder::default(), None);
         assert_eq!(jitcode.name, "empty");
@@ -2654,6 +2655,7 @@ mod tests {
 
     #[test]
     fn try_assemble_declines_single_byte_register_overflow() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("overflow");
         let mut assembler = Assembler::new();
         let jitcode = assembler.try_assemble(
@@ -2669,6 +2671,7 @@ mod tests {
 
     #[test]
     fn try_assemble_declines_constant_pool_byte_overflow() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The register file alone fits (`num_regs.ref_ < 256`), so the
         // up-front gate passes. Constants routed through the per-kind pool
         // occupy the SAME one-byte namespace above `count_regs[ref]`, and the
@@ -2720,6 +2723,7 @@ mod tests {
 
     #[test]
     fn try_assemble_declines_liveness_offset_overflow() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("live_overflow");
         ssarepr
             .insns
@@ -2735,6 +2739,7 @@ mod tests {
 
     #[test]
     fn encode_liveness_dedups_same_registers_in_different_operand_order() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `assembler.py` `_encode_liveness` keys on frozenset. Two `-live-`
         // insns that list the same registers in different operand order
         // must share one record; VecSet insertion order must not mint a
@@ -2773,6 +2778,7 @@ mod tests {
 
     #[test]
     fn assemble_records_insn_positions_and_liveness() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("live");
         ssarepr
             .insns
@@ -2806,6 +2812,7 @@ mod tests {
 
     #[test]
     fn assemble_accumulates_used_wellknown_insns() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut assembler = Assembler::new();
 
         let mut first = SSARepr::new("first");
@@ -2841,6 +2848,7 @@ mod tests {
 
     #[test]
     fn assemble_allocates_only_the_short_constant_shapes_that_appear() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut assembler = Assembler::new();
         let mut ssarepr = SSARepr::new("short_constants");
         ssarepr.insns.push(Insn::op_with_result(
@@ -2885,6 +2893,7 @@ mod tests {
 
     #[test]
     fn assemble_accumulates_canonical_last_exc_value_and_jit_merge_point_keys() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut assembler = Assembler::new();
 
         // Portal A — small jdindex ConstInt(0) lowers to `c` argcode
@@ -2971,6 +2980,7 @@ mod tests {
 
     #[test]
     fn assemble_accumulates_canonical_goto_if_exception_mismatch_key() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut assembler = Assembler::new();
 
         let mut ssarepr = SSARepr::new("exc_match");
@@ -3002,6 +3012,7 @@ mod tests {
 
     #[test]
     fn assemble_patches_jumps_through_labels() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("jump");
         ssarepr
             .insns
@@ -3026,6 +3037,7 @@ mod tests {
 
     #[test]
     fn assemble_int_copy_from_constant_uses_u16_immediate() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("const_copy");
         // Past the signed-byte short form, inside the u16 jump-target
         // space: inline immediate, no `constants_i` slot.
@@ -3056,6 +3068,7 @@ mod tests {
 
     #[test]
     fn assemble_int_copy_from_constant_uses_copy_opcode_and_constant_pool() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("const_copy_wide");
         // Outside the u16 immediate range, so the value takes a
         // `constants_i` slot and the `i` argcode.
@@ -3085,6 +3098,7 @@ mod tests {
 
     #[test]
     fn assemble_int_copy_from_small_constant_uses_the_short_form() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("small_const_copy");
         ssarepr.insns.push(Insn::op_with_result(
             "int_copy",
@@ -3115,6 +3129,7 @@ mod tests {
 
     #[test]
     fn assemble_setfield_vable_r_accepts_const_ref_source() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("vable_setfield_const_ref");
         ssarepr.insns.push(Insn::op(
             "setfield_vable_r",
@@ -3151,6 +3166,7 @@ mod tests {
 
     #[test]
     fn assemble_ref_return_accepts_const_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("ref_return_const");
         ssarepr
             .insns
@@ -3176,6 +3192,7 @@ mod tests {
 
     #[test]
     fn assemble_ref_return_preserves_result_form() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("ref_return_result_form");
         ssarepr.insns.push(Insn::op_with_result(
             "ref_return",
@@ -3200,6 +3217,7 @@ mod tests {
 
     #[test]
     fn assemble_raise_accepts_const_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("raise_const");
         // A `ConstRef` sentinel models a real gcref: word-aligned, low bit
         // clear. An odd value would read as a tagged int immediate and be
@@ -3226,6 +3244,7 @@ mod tests {
 
     #[test]
     fn assemble_ptr_nonzero_uses_canonical_ref_nullity_opcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("ptr_nonzero");
         ssarepr.insns.push(Insn::op_with_result(
             "ptr_nonzero",
@@ -3255,6 +3274,7 @@ mod tests {
 
     #[test]
     fn assemble_goto_if_not_ptr_nonzero_uses_canonical_branch_opcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("ptr_branch");
         ssarepr.insns.push(Insn::op(
             "goto_if_not_ptr_nonzero",
@@ -3293,6 +3313,7 @@ mod tests {
 
     #[test]
     fn assemble_conditional_call_value_ir_r_keeps_ref_register_bank() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut builder = JitCodeBuilder::default();
         let fn_idx = builder.add_fn_ptr(0x7777usize as *const ());
         let mut ssarepr = SSARepr::new("cond_call_value_ir_r");
@@ -3323,6 +3344,7 @@ mod tests {
 
     #[test]
     fn assemble_record_known_result_r_ir_v_keeps_ref_register_bank() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut builder = JitCodeBuilder::default();
         let fn_idx = builder.add_fn_ptr(0x7777usize as *const ());
         let mut ssarepr = SSARepr::new("record_known_result_r_ir_v");
@@ -3352,6 +3374,7 @@ mod tests {
 
     #[test]
     fn assemble_canonical_helper_call_family_publishes_iiird_keys() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut assembler = Assembler::new();
         let mut builder = JitCodeBuilder::default();
         let fn_idx = builder.add_fn_ptr(0x7777usize as *const ());
@@ -3413,6 +3436,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "unimplemented opname")]
     fn assemble_legacy_conditional_call_alias_is_rejected() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("legacy_conditional_call_alias");
         ssarepr.insns.push(Insn::op(
             "conditional_call_void",
@@ -3438,6 +3462,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "unimplemented opname")]
     fn assemble_legacy_record_known_result_alias_is_rejected() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("legacy_record_known_result_alias");
         ssarepr.insns.push(Insn::op(
             "record_known_result_ref",
@@ -3462,6 +3487,7 @@ mod tests {
 
     #[test]
     fn assemble_residual_call_irf_f_supports_pure_float_flavor() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // CallFlavor::Pure routes through
         // the canonical `BC_RESIDUAL_CALL_IRF_F` (=161) with the
         // calldescr carrying ElidableCanRaise.  The walker
@@ -3515,6 +3541,7 @@ mod tests {
 
     #[test]
     fn assemble_residual_call_ir_v_supports_release_gil_void_flavor() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("residual_call_ir_v");
         let mut builder = JitCodeBuilder::default();
         let fn_idx = builder.add_fn_ptr(0x7777usize as *const ());
@@ -3569,6 +3596,7 @@ mod tests {
 
     #[test]
     fn assemble_inline_call_r_r_emits_the_canonical_descr_varlist_shape() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let target = Arc::new(JitCodeBuilder::default().finish());
         let mut ssarepr = SSARepr::new("inline_call_r_r");
         ssarepr.insns.push(Insn::op_with_result(
@@ -3613,6 +3641,7 @@ mod tests {
 
     #[test]
     fn assemble_inline_call_ir_r_accepts_constint_in_ilist() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `jtransform.py handle_regular_call` + `assembler.py write_insn`
         // ListOfKind: a Constant in the I-list is `emit_const`, encoded as
         // `count_regs['int'] + pool_idx`.  BINARY/COMPARE flatten emit
@@ -3666,6 +3695,7 @@ mod tests {
 
     #[test]
     fn residual_call_r_v_uses_genuine_void_abi() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut store_builder = JitCodeBuilder::default();
         let store_fn_idx = store_builder.add_fn_ptr(0x7777usize as *const ());
         let store_insn = super::super::flatten::build_store_subscr_fn_residual_call_r_v_insn(
@@ -3747,6 +3777,7 @@ mod tests {
     /// (`blackhole.py setup_descrs`), not per-jitcode.
     #[test]
     fn assemble_does_not_register_unconsumed_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut switch = SwitchDictDescr::new();
         switch.labels.push((4, TLabel::new("L2")));
 
@@ -3787,6 +3818,7 @@ mod tests {
 
     #[test]
     fn assemble_collects_indirectcalltargets_from_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use super::super::flatten::IndirectCallTargets;
 
         let jc_a = make_test_jitcode(0x1000);
@@ -3819,6 +3851,7 @@ mod tests {
 
     #[test]
     fn assemble_accumulates_indirectcalltargets_across_ops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use super::super::flatten::IndirectCallTargets;
 
         let jc_a = make_test_jitcode(0x1000);

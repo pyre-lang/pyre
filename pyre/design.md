@@ -188,6 +188,13 @@ Today pyre ships with a port of RPython's GIL (`thread_gil.c` →
   header-flag RMW + per-thread SSBs flushing into
   `old_objects_pointing_to_young`); (3) thread-context-relative nursery
   addressing in JIT codegen; (4) the STW safepoint subsystem itself.
+- **JIT root-stack top.** Upstream `shadowstack.py ShadowStackPool.thread_run`
+  swaps a global `root_stack_top` while holding the GIL. pyre keeps the JIT
+  root-stack top and its grow-synchronised limit in `ThreadLocalField` words
+  of each `pypy_threadlocal_s`, read through the frame's `threadlocal_addr`
+  like the nursery words (zone 3). Rust pushes/pops and compiled code use
+  those same words, so compiled loops can run on another thread and later
+  run without the GIL.
 - **Non-options, with their failure mode:** per-access locks on the GC handle
   (fixes the data race, not the moving-collector root-visibility race —
   demonstrated by the gh#396 cargo-test heap corruption); interior mutability

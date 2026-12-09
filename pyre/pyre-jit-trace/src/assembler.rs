@@ -33,6 +33,7 @@ use indexmap::IndexMap;
 /// - `all_liveness_positions` — dedup dict from bitset key to offset. `None`
 ///   until a reader-side intern asks for it; see [`liveness_positions_of`].
 /// - `num_liveness_ops` — running count of liveness writes (diagnostic).
+#[cfg_attr(test, derive(Clone))]
 pub struct AssemblerState {
     pub insns: IndexMap<String, u8>,
     pub all_liveness: Vec<u8>,
@@ -116,42 +117,61 @@ pub(crate) fn liveness_positions_of(
         .collect()
 }
 
-thread_local! {
-    /// pyre-local analog of the `Assembler` instance held by RPython's
-    /// `CodeWriter`. Accessed from `pyre_jit_trace::state::intern_liveness`
-    /// and from the first-use initializer that wires `setup_insns`.
-    ///
-    /// `rpython/jit/codewriter/codewriter.py` puts the Assembler
-    /// on the CodeWriter. pyre would normally do the same, but the
-    /// reader side (blackhole / resume in `pyre_jit_trace`) cannot
-    /// depend on `pyre_jit`, so the single authoritative Assembler
-    /// state lives in this lower crate and the `pyre_jit` side exposes
-    /// it through its own `Assembler` handle. `all_liveness` /
-    /// `num_liveness_ops` accumulate here across every jitcode
-    /// compiled on this thread — that is the canonical analog of
-    /// `codewriter.assembler.all_liveness`.
-    pub(crate) static ASSEMBLER_STATE: RefCell<AssemblerState> =
-        RefCell::new(AssemblerState::new());
+/// Pyre-local analog of the one `Assembler` held by RPython's `CodeWriter`.
+/// Access is serialized by the GIL.
+pub(crate) static ASSEMBLER_STATE: majit_gc::rgil::GilCell<
+    std::cell::LazyCell<RefCell<AssemblerState>>,
+> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| {
+    RefCell::new(AssemblerState::new())
+}));
+
+/// Save the assembler before a test can publish a synthetic opcode table.
+#[cfg(test)]
+pub(crate) fn test_snapshot() -> AssemblerState {
+    ASSEMBLER_STATE.with(|cell| cell.borrow().clone())
 }
 
-/// Snapshot the current thread's `AssemblerState.all_liveness`.
+/// Ordinary append-only interns survive tests, including cached continuation
+/// levels. A fixture that replaces the table must give the original back.
+#[cfg(test)]
+pub(crate) fn test_restore_if_replaced(previous: AssemblerState) {
+    let replaced = ASSEMBLER_STATE.with(|cell| {
+        let mut current = cell.borrow_mut();
+        let extends = current.insns.len() >= previous.insns.len()
+            && current
+                .insns
+                .iter()
+                .take(previous.insns.len())
+                .eq(previous.insns.iter())
+            && current.all_liveness.starts_with(&previous.all_liveness);
+        if extends {
+            return false;
+        }
+        *current = previous;
+        true
+    });
+    if replaced {
+        crate::state::test_refresh_finish_setup();
+    }
+}
+
+/// Snapshot the process-global `AssemblerState.all_liveness`.
 ///
 /// `rpython/jit/codewriter/assembler.py:29` exposes `all_liveness` as
 /// a public attribute on the `Assembler` so `pyjitpl.py:2264` can
 /// publish it via `self.liveness_info = "".join(asm.all_liveness)`.
-/// Returns a copy because the thread-local borrow cannot escape the
-/// `LocalKey::with` closure.
+/// Returns a copy so the `RefCell` borrow does not escape.
 pub fn all_liveness_snapshot() -> Vec<u8> {
     ASSEMBLER_STATE.with(|r| r.borrow().all_liveness.clone())
 }
 
-/// Snapshot the current thread's `AssemblerState.all_liveness_length`.
+/// Snapshot the process-global `AssemblerState.all_liveness_length`.
 /// Mirrors `rpython/jit/codewriter/assembler.py:30`.
 pub fn all_liveness_length() -> usize {
     ASSEMBLER_STATE.with(|r| r.borrow().all_liveness_length)
 }
 
-/// Snapshot the current thread's `AssemblerState.num_liveness_ops`.
+/// Snapshot the process-global `AssemblerState.num_liveness_ops`.
 /// Mirrors `rpython/jit/codewriter/assembler.py:32` — incremented
 /// once per `-live-` insn during assembly.
 pub fn num_liveness_ops() -> usize {
@@ -159,7 +179,7 @@ pub fn num_liveness_ops() -> usize {
 }
 
 /// Publish the writer-side `Assembler`'s latest snapshot to the
-/// blackhole-reader thread-local. `pyre_jit::Assembler` owns the
+/// process-global blackhole reader. `pyre_jit::Assembler` owns the
 /// canonical per-instance state (line-by-line with
 /// `rpython/jit/codewriter/assembler.py`); this is only the
 /// pyre-layering bridge so the blackhole in this lower crate can read
@@ -260,6 +280,7 @@ mod tests {
     /// back a mistyped value count — so pin it.
     #[test]
     fn assembler_state_resumes_the_build_time_liveness_prefix() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let build_time = crate::jitcode_runtime::all_liveness();
         assert!(
             !build_time.is_empty(),
@@ -291,6 +312,7 @@ mod tests {
     /// inflated one reads past its own record into the next one's bytes.
     #[test]
     fn interned_liveness_counts_the_deduped_set_not_the_raw_slice() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use indexmap::IndexMap;
         use majit_jitcode::liveness::decode_liveness_records;
 

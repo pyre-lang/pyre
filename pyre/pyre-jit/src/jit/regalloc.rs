@@ -775,6 +775,7 @@ mod tests {
 
     #[test]
     fn all_kinds_driver_produces_regalloc_for_every_kind() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Build a graph with one variable per kind as startblock inputs,
         // and a returnblock that takes a single Int so the link has
         // matching arity.
@@ -810,6 +811,7 @@ mod tests {
 
     #[test]
     fn graph_regalloc_reuses_color_for_non_overlapping_values() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v0 = flow_var(0, Kind::Int);
         let v1 = flow_var(1, Kind::Int);
         let start = Block::shared(vec![v0.into()]);
@@ -829,6 +831,7 @@ mod tests {
 
     #[test]
     fn perform_register_allocation_with_pairs_shares_color_for_pinned_scratch() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Two INTERFERING Ref variables: v0 (inputarg) is kept live
         // past v1's definition by carrying both on the outgoing link,
         // so the unpinned chordal coloring must assign them different
@@ -890,6 +893,7 @@ mod tests {
 
     #[test]
     fn filter_coalesce_pairs_by_interference_live_marker_rejects_ssa_disjoint_pair() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // v0 (inputarg) is copied into v1 and dies at the copy, so v0 and v1
         // have DISJOINT SSA live ranges: `make_dependencies` records no edge
         // between them and the coalesce pair (v0, v1) is accepted.  A `-live-`
@@ -944,6 +948,7 @@ mod tests {
 
     #[test]
     fn perform_register_allocation_with_pairs_handles_unknown_scratch_id() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Walker may produce scratch Variable IDs that never appear in
         // the canonical graph (walker-only emit sites).  Pin pairs
         // containing such IDs must not panic and must not strip the
@@ -966,6 +971,7 @@ mod tests {
 
     #[test]
     fn graph_regalloc_coalesces_goto_link_args_with_target_inputargs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v0 = flow_var(0, Kind::Int);
         let v1 = flow_var(1, Kind::Int);
         let start = Block::shared(vec![v0.into()]);
@@ -985,6 +991,7 @@ mod tests {
 
     #[test]
     fn graph_regalloc_seeds_exception_extravars_as_colorable_nodes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("graph_exc", start.clone(), None);
         let target = graph.new_block(Vec::new());
@@ -1000,6 +1007,7 @@ mod tests {
 
     #[test]
     fn graph_regalloc_marks_listofkind_args_as_uses() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v0 = flow_var(0, Kind::Int);
         let v1 = flow_var(1, Kind::Int);
         let start = Block::shared(vec![v0.into()]);
@@ -1036,6 +1044,7 @@ mod tests {
     /// inputargs occupy colors `0, 1, 2, …` in source order.
     #[test]
     fn enforce_input_args_graph_side_normalises_inputarg_colors() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // 2 Ref inputargs + 1 Int inputarg, all live across an op
         // that defines fresh Variables of each kind so the chordal
         // coloring has to place every node on its own color.

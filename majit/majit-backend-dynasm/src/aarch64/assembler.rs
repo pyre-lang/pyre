@@ -79,6 +79,17 @@ const CALL_FRAME_SIZE: u32 = 64;
 /// `aarch64/callbuilder.py` `write_real_errno` adds `self.current_sp`.
 const SAVED_THREADLOCAL_OFS: u32 = 48;
 
+/// `gen_shadowstack_header` / `_reload_frame_if_necessary` use the current
+/// invocation's container (design §3.3). Slowpaths add their live stack slots.
+fn emit_root_stack_addr(mc: &mut Assembler, reg: u8, extra_sp: u32) {
+    let saved = SAVED_THREADLOCAL_OFS + extra_sp;
+    let field = majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as u32;
+    dynasm!(mc ; .arch aarch64
+        ; ldr X(reg), [sp, saved]
+        ; add XSP(reg), XSP(reg), field
+    );
+}
+
 /// `tlfield_nursery_free` / `tlfield_nursery_top` byte offsets. Adjacent
 /// words; compiled bumps load them off the frame's `threadlocal_addr`.
 const NURSERY_FREE_OFS: u32 = majit_gc::threadlocal::TLFIELD_NURSERY_FREE_OFS as u32;
@@ -282,8 +293,7 @@ pub(crate) fn build_propagate_exception_path(
 
     // `_call_footer`: pop the shadow-stack entry, return the current
     // jitframe and unwind the compiled entry's call frame.
-    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, rst);
+    emit_root_stack_addr(&mut mc, 16, 0);
     dynasm!(mc ; .arch aarch64
         ; ldr x17, [x16]
         ; sub x17, x17, 16
@@ -346,8 +356,7 @@ pub(crate) fn build_malloc_slowpath_fixed(
 
     // A collection may move the jitframe.  Its shadow-stack top entry is the
     // canonical post-collection pointer (`_reload_frame_if_necessary`).
-    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, rst);
+    emit_root_stack_addr(&mut mc, 16, 16);
     dynasm!(mc ; .arch aarch64
         ; ldr x16, [x16]
         ; sub x16, x16, 8
@@ -728,8 +737,7 @@ pub(crate) fn build_frame_realloc_slowpath(
     // still the new frame because restore did not clobber it.
     // assembler.py `build_frame_realloc_slowpath`: `if gcrootmap and gcrootmap.is_shadow_stack`.
     // Constant-true: dynasm always uses the shadow-stack root map (`gen_shadowstack_header`, `gen_footer_shadowstack`, `reload_frame_if_necessary` are unconditional).
-    let rst_addr = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 19, rst_addr);
+    emit_root_stack_addr(&mut mc, 19, 16);
     dynasm!(mc ; .arch aarch64
         ; ldr x19, [x19]
         ; sub x19, x19, word
@@ -1934,11 +1942,10 @@ impl<'a> AssemblerARM64<'a> {
     /// function entry so the collector can walk jf roots without ever
     /// calling into Rust.
     fn gen_shadowstack_header(&mut self) {
-        let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
         // Register assignment mirrors assembler.py:1426-1436 literally:
         // r.ip1 = x17 holds the rst address; r.ip0 = x16 holds the
         // `1` is_minor marker; r.x8 = x8 holds the loaded top.
-        self.emit_mov_imm64(17, rst);
+        emit_root_stack_addr(&mut self.mc, 17, 0);
         dynasm!(self.mc ; .arch aarch64
             ; ldr x8, [x17]             // x8 = *rst = root_stack_top
             ; mov x16, 1                 // is_minor marker
@@ -1959,8 +1966,7 @@ impl<'a> AssemblerARM64<'a> {
     ///   self.store_reg(mc, r.ip1, r.ip0) # *rst = ip1
     /// ```
     fn gen_footer_shadowstack(&mut self) {
-        let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-        self.emit_mov_imm64(16, rst);
+        emit_root_stack_addr(&mut self.mc, 16, 0);
         dynasm!(self.mc ; .arch aarch64
             ; ldr x17, [x16]            // x17 = *rst = top
             ; sub x17, x17, 16          // top -= 2*WORD
@@ -2107,8 +2113,7 @@ impl<'a> AssemblerARM64<'a> {
     /// place during copy, so the current pointer lives at
     /// `*(root_stack_top - WORD)`. Reload fp/x29 from there.
     fn reload_frame_if_necessary(&mut self) {
-        let rst_addr = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-        self.emit_mov_imm64(16, rst_addr);
+        emit_root_stack_addr(&mut self.mc, 16, 0);
         dynasm!(self.mc ; .arch aarch64
             ; ldr x16, [x16]            // ip0 = *rst_addr = root_stack_top
             ; sub x16, x16, 8           // ip0 -= WORD
@@ -7834,7 +7839,7 @@ mod tests {
             dummy_slowpath as *const () as usize,
         );
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let finish = Op::new(OpCode::Finish, &[]);
         finish.pos().set(OpRef::void_op(0));
@@ -7905,7 +7910,7 @@ mod tests {
     /// loop's JitFrame for an otherwise register-resident allocation result.
     #[test]
     fn malloc_nursery_result_does_not_grow_frame_depth() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
         let arena = CompileArena::new();
@@ -7946,7 +7951,7 @@ mod tests {
     /// constant are not in the instruction stream.
     #[test]
     fn float_constant_loads_from_literal_pool() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let inputargs = vec![InputArg::new_float_rc(0)];
@@ -8031,7 +8036,7 @@ mod tests {
         trace_id: u64,
         word_addr: usize,
     ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
         let arena = CompileArena::new();
@@ -8092,7 +8097,7 @@ mod tests {
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
         // Compile the destination first so its LABEL descriptor carries the
@@ -8162,7 +8167,7 @@ mod tests {
         let worker_test_word = test_word.clone();
         let worker = std::thread::spawn(move || {
             majit_gc::gc_sync::register_thread();
-            let mut backend = DynasmBackend::new();
+            let backend = DynasmBackend::new();
             backend.attach_default_test_descrs();
             let target_descr = make_loop_target_descr(522, false);
             let label = Op::new(OpCode::Label, &[]);
@@ -8278,7 +8283,7 @@ mod tests {
     /// (llsupport/regalloc.py) with no selected register and comes back
     /// as a bare `Loc::Immed`.
     fn run_cond_call_gc_wb_array(trace_id: u64, obj: GcRef, index: i64, index_in_register: bool) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
 

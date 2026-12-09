@@ -254,6 +254,7 @@ mod tests {
 
     #[test]
     fn span_line_col_move_keeps_the_digest() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let replaced = std::str::from_utf8(BASE)
             .unwrap()
             .replace("\"line\":10", "\"line\":99")
@@ -263,6 +264,7 @@ mod tests {
 
     #[test]
     fn contents_and_dest_file_move_keep_the_digest() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let contents = std::str::from_utf8(BASE).unwrap().replace("// c1", "// c2");
         let dest = std::str::from_utf8(BASE)
             .unwrap()
@@ -273,6 +275,7 @@ mod tests {
 
     #[test]
     fn source_text_or_fun_decls_move_changes_the_digest() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let source_text = std::str::from_utf8(BASE)
             .unwrap()
             .replace("fn a() {}", "static mut X: u8 = 0;");
@@ -285,6 +288,7 @@ mod tests {
 
     #[test]
     fn non_span_end_is_not_zeroed() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let a = br#"{"end":{"Unsigned":["U64","0"]},"beg":{"line":1,"col":2}}"#;
         let b = br#"{"end":{"Unsigned":["U64","1"]},"beg":{"line":1,"col":2}}"#;
         let c = br#"{"end":{"Unsigned":["U64","0"]},"beg":{"line":9,"col":8}}"#;
@@ -314,6 +318,7 @@ mod tests {
 
     #[test]
     fn semantic_feed_scales_linearly_with_span_count() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The rejected extract digest called find() from each span. This
         // guards that quadratic regression: 8x input is ~8x for a single
         // pass and ~64x for that walk.

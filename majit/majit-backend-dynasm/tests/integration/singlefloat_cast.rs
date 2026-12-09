@@ -79,6 +79,7 @@ fn chained_cast(backend: &mut DynasmBackend, token_id: u64, input: f64) -> f64 {
 
 #[test]
 fn singlefloat_casts_round_trip_bits() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let mut token_id = 1u64;

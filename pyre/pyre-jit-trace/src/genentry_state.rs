@@ -168,6 +168,7 @@ mod tests {
 
     #[test]
     fn genentry_resolved_cell_key_reads_the_warmstate_it_is_handed() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // several_yields CALL_ASSEMBLER and eval.rs genentry_merge_point
         // resolve on jitdrivers_sd[GENERATORENTRY_JD_INDEX].warmstate. A
         // colliding typed squatter occupies the bucket so the genentry cell
@@ -241,6 +242,7 @@ mod tests {
 
     #[test]
     fn genentry_green_key_matches_descriptor_green_args_spec() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `descend_generatorentry` types the cell as `genentry_green_key(p)`;
         // `recursive_call_inline_or_assembler` builds the same `GreenKey`
         // from `jd.green_args_spec()` (`_green_args_spec` / `pycode`).

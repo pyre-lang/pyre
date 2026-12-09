@@ -42,35 +42,33 @@ fn finish_setup_copies_assembler_liveness_and_insns() {
     );
 
     let callcontrol = CallControl::new();
-    let mut sd = MetaInterpStaticData::new();
+    let sd = MetaInterpStaticData::new();
     sd.finish_setup(&codewriter.with_callcontrol(&callcontrol));
 
     // pyjitpl.py `self.liveness_info = "".join(asm.all_liveness)`
-    assert_eq!(sd.liveness_info, expected_liveness);
+    assert_eq!(sd.liveness_info(), expected_liveness);
     // pyjitpl.py `self.setup_insns(asm.insns)` — the assembler
     // was driven only through `_encode_liveness`, so no opcode
     // names were registered yet; the staticdata mirror must reflect
     // that empty state.
-    assert!(sd.opcode_names.is_empty());
+    assert!(sd.with_opcode_names(|names| names.is_empty()));
 }
 
 #[test]
 fn finish_setup_copies_has_libffi_call() {
     let mut callcontrol = CallControl::new();
     callcontrol.has_libffi_call = true;
-    let mut sd = MetaInterpStaticData::new();
+    let sd = MetaInterpStaticData::new();
     sd.finish_setup(&CodeWriter::new().with_callcontrol(&callcontrol));
 
-    assert!(sd.has_libffi_call);
+    assert!(sd.has_libffi_call());
 }
 
 #[test]
 fn metainterp_finish_setup_publishes_canonical_liveness() {
     // warmspot.py `self.metainterp_sd.finish_setup(self.codewriter)`
-    // — the orthodox lifecycle ports as `Arc::get_mut` while the
-    // staticdata Arc still has refcount 1 (immediately after
-    // `MetaInterp::new`). Verify the wrapper drives the bytes all
-    // the way to `staticdata.liveness_info` without panicking.
+    // writes the assembler bytes onto the shared staticdata. Verify
+    // the wrapper drives them all the way to `staticdata.liveness_info`.
     let mut codewriter = CodeWriter::new();
     let mut scratch = Vec::<u8>::new();
     codewriter
@@ -92,7 +90,7 @@ fn metainterp_finish_setup_publishes_canonical_liveness() {
     meta.finish_setup_descrs_for_jitdrivers();
     meta.finish_setup(&codewriter.with_callcontrol(&callcontrol));
 
-    assert_eq!(meta.staticdata.liveness_info, expected);
+    assert_eq!(meta.staticdata.liveness_info(), expected);
     assert!(
         meta.staticdata
             .blackholeinterpbuilder
@@ -103,17 +101,15 @@ fn metainterp_finish_setup_publishes_canonical_liveness() {
 }
 
 #[test]
-#[should_panic(expected = "called after `staticdata` was cloned")]
-fn metainterp_finish_setup_panics_after_staticdata_clone() {
-    // The Rust `Arc::get_mut` adaptation only matches RPython's
-    // single-owner invariant while the refcount is 1; once
-    // anything has cloned `self.staticdata`, the wrapper must fail
-    // loudly so the convergence violation surfaces at the call
-    // site.
+fn metainterp_finish_setup_succeeds_after_staticdata_clone() {
+    // pyjitpl.py MetaInterp.__init__ `self.staticdata = staticdata`
+    // shares one object; finish_setup mutates it under the GIL.
     let mut meta = MetaInterp::<()>::new(0);
     meta.finish_setup_descrs_for_jitdrivers();
-    let _share: std::sync::Arc<MetaInterpStaticData> = meta.staticdata.clone();
+    let share: std::sync::Arc<MetaInterpStaticData> = meta.staticdata.clone();
     meta.finish_setup(&CodeWriter::new().with_callcontrol(&CallControl::new()));
+    assert!(std::sync::Arc::strong_count(&share) >= 2);
+    assert!(std::sync::Arc::ptr_eq(&share, &meta.staticdata));
 }
 
 mod struct_type_id_fixture {

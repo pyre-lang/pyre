@@ -217,6 +217,7 @@ mod tests {
     /// unit test.
     #[test]
     fn jd1_build_time_descrs_resolve_through_global_pool() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical =
             crate::jitcode_runtime::portal_jitcode_for_key("baseobjspace::unpackiterable_portal")
                 .expect("jd1's extracted main JitCode must be registered");

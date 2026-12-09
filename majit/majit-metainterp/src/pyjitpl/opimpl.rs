@@ -4168,7 +4168,7 @@ where
         // Production-active assert; replaces an earlier
         // single-driver `== 0` over-restriction that would
         // wrongly fire when more than one JitDriver registers.
-        let registered_drivers = ctx.metainterp_sd().jitdrivers_sd.len();
+        let registered_drivers = ctx.metainterp_sd().jitdrivers_sd_len();
         assert!(
             jdindex < registered_drivers,
             "BC_JIT_MERGE_POINT: jdindex {jdindex} out of range \
@@ -4177,7 +4177,10 @@ where
         );
         // `pyjitpl.py MIFrame.opimpl_jit_merge_point`:
         // `jitdriver_sd = staticdata.jitdrivers_sd[jdindex]`.
-        let no_loop_header_jd = ctx.metainterp_sd().jitdrivers_sd[jdindex].no_loop_header;
+        let no_loop_header_jd = ctx
+            .metainterp_sd()
+            .with_jitdriver_sd(jdindex, |jd| jd.no_loop_header)
+            .expect("jdindex in range");
         let mp_green_spec = ctx.merge_point_green_spec(jdindex);
         // 5 — register-byte bounds.  Each of the six
         // register lists encodes `[len:u8][reg:u8 * N]` with
@@ -4649,11 +4652,11 @@ where
                 // then `return` before finishframe / do_recursive_call.
                 // False when warmstate is not yet installed
                 // (`WarmEnterState.__init__` has not run) or the ptr is None.
-                if ctx
+                let unroll_warmstate = ctx
                     .metainterp_sd()
-                    .jitdrivers_sd
-                    .get(jdindex)
-                    .and_then(|jd| jd.warmstate.as_ref())
+                    .with_jitdriver_sd(jdindex, |jd| jd.warmstate.clone())
+                    .flatten();
+                if unroll_warmstate
                     .is_some_and(|ws| ws.borrow().should_unroll_one_iteration(&green_values))
                 {
                     let current = self.frames.current_mut();
@@ -5292,7 +5295,7 @@ where
                  assembler.rs loop_header emits an `i` argcode \
                  pointing into the post-regs constants suffix",
         );
-        let registered_drivers = ctx.metainterp_sd().jitdrivers_sd.len();
+        let registered_drivers = ctx.metainterp_sd().jitdrivers_sd_len();
         assert!(
             (jdindex as usize) < registered_drivers,
             "BC_LOOP_HEADER: jdindex {jdindex} out of range \
@@ -8936,13 +8939,20 @@ where
             let loc = match ctx.current_merge_points_first_greenkey() {
                 None => "unknown language location".to_string(),
                 Some(green_key) => {
-                    let jd_sd = ctx
-                        .driver_descriptor()
-                        .and_then(|jd_sd| jd_sd.index)
-                        .and_then(|idx| ctx.metainterp_sd().jitdrivers_sd.get(idx))
-                        .or_else(|| ctx.driver_descriptor())
-                        .or_else(|| ctx.metainterp_sd().jitdrivers_sd.first());
-                    match jd_sd.and_then(|jd_sd| jd_sd.warmstate.as_ref()) {
+                    let idx = ctx.driver_descriptor().and_then(|jd_sd| jd_sd.index);
+                    let ws = idx
+                        .and_then(|idx| {
+                            ctx.metainterp_sd()
+                                .with_jitdriver_sd(idx, |jd| jd.warmstate.clone())
+                                .flatten()
+                        })
+                        .or_else(|| ctx.driver_descriptor().and_then(|jd| jd.warmstate.clone()))
+                        .or_else(|| {
+                            ctx.metainterp_sd()
+                                .with_jitdriver_sd(0, |jd| jd.warmstate.clone())
+                                .flatten()
+                        });
+                    match ws {
                         Some(ws) => ws.borrow().get_location(green_key),
                         None => format!("<jit key 0x{green_key:x}>"),
                     }

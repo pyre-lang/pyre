@@ -105,6 +105,12 @@ pub struct MemoryManager {
     shared: Rc<MemoryManagerShared>,
 }
 
+impl std::fmt::Debug for MemoryManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryManager").finish_non_exhaustive()
+    }
+}
+
 impl MemoryManagerInner {
     /// `memmgr.py` `MemoryManager.__init__`. Note RPython splits
     /// init from `set_max_age`; pyre takes `max_age` upfront for

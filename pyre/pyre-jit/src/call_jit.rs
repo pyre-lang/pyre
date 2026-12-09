@@ -227,6 +227,7 @@ mod tests {
 
     #[test]
     fn jitframe_layout_descrs_uses_frame_relative_offsets() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descrs = jitframe_layout_descrs();
         assert_eq!(descrs.jf_frame_baseitemofs, FIRST_ITEM_OFFSET);
         assert_eq!(descrs.jf_frame_lengthofs, JF_FRAME_OFS);
@@ -235,6 +236,7 @@ mod tests {
     #[test]
     fn blackhole_leave_rejects_a_red_outside_the_open_frame_scope() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -259,6 +261,7 @@ mod tests {
     #[test]
     fn blackhole_leave_marks_an_on_chain_parent_without_rewriting_top() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -285,6 +288,7 @@ mod tests {
     #[test]
     fn blackhole_leave_marks_a_parent_beyond_1024_frames() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             // Allocate the complete chain before publishing any pointers.
@@ -319,6 +323,7 @@ mod tests {
     #[test]
     fn blackhole_leave_closes_the_open_scope() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -349,6 +354,7 @@ mod tests {
         // runs `execute_frame`'s `return_trace` then `leave`. This helper
         // must not emit `leaveframe` or close `topframeref` itself.
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -376,6 +382,7 @@ mod tests {
     /// the finished frame.
     #[test]
     fn abort_blackhole_restore_does_not_replant_a_finished_callee_as_top() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let ec = pyre_interpreter::alloc_execution_context();
         let mut caller = stack_pyframe();
         let mut callee = stack_pyframe();
@@ -421,6 +428,7 @@ mod tests {
     #[test]
     fn abort_blackhole_per_code_finish_level_runs_execute_frame_leave() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             RETURN_TRACE_EVENTS.with(|c| c.borrow_mut().clear());
             let ec = pyre_interpreter::alloc_execution_context();
@@ -478,6 +486,7 @@ mod tests {
     #[test]
     fn abort_blackhole_per_code_finish_level_exception_sets_got_exception() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -1761,9 +1770,8 @@ fn python_portal_bh_jitdrivers_sd(
         handle_jitexc_from_bh: driver
             .meta_interp()
             .staticdata
-            .jitdrivers_sd
-            .first()
-            .and_then(|jd| jd.handle_jitexc_from_bh),
+            .with_jitdriver_sd(0, |jd| jd.handle_jitexc_from_bh)
+            .flatten(),
         mainjitcode_calldescr: majit_metainterp::blackhole::BhCallDescr::from_arg_classes(
             "iirrr".to_string(),
             'r',
@@ -3410,7 +3418,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // decoder skips `consume_vable_info` entirely.
     let vinfo_arg: Option<&dyn resume::VirtualizableInfo> =
         if novable { None } else { Some(vinfo_dyn) };
-    let vrefinfo_dyn: &dyn resume::VRefInfo = driver.meta_interp().virtualref_info();
+    let vrefinfo = driver.meta_interp().virtualref_info();
+    let vrefinfo_dyn: &dyn resume::VRefInfo = &vrefinfo;
     let allocator = crate::eval::PyreBlackholeAllocator;
     // resume.py `self.metainterp_sd.liveness_info` — the one pool, for
     // every driver. A novable drain frame's `-live-` markers carry offsets
@@ -3536,9 +3545,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             handle_jitexc_from_bh: driver
                 .meta_interp()
                 .staticdata
-                .jitdrivers_sd
-                .first()
-                .and_then(|jd| jd.handle_jitexc_from_bh),
+                .with_jitdriver_sd(0, |jd| jd.handle_jitexc_from_bh)
+                .flatten(),
             mainjitcode_calldescr: {
                 // `get_portal_runner` returns this descr paired with
                 // `bh_portal_runner_c`, and the blackhole recursive-portal resume
@@ -4467,32 +4475,34 @@ fn bridge_bail_stage() -> u32 {
 /// `compile.py AbstractResumeGuardDescr._trace_and_compile_from_bridge`
 /// constructs a fresh `MetaInterp(metainterp_sd, jitdriver_sd)` then
 /// `metainterp.handle_guard_failure`. `warmstate.py bound_reached` uses
-/// the same fresh-MetaInterp shape for a function-entry attempt. pyre
-/// reuses one driver: this parks the outer attempt at entry and restores
-/// it on every return and unwind.
-#[must_use = "drop the guard to restore the parked outer attempt"]
+/// the same fresh-MetaInterp shape for a function-entry attempt. Pyre
+/// installs the fresh value in the driver's active slot and restores the
+/// suspended outer object on every return and unwind.
+#[must_use = "drop the guard to restore the suspended outer MetaInterp"]
 struct BridgeNestedTraceGuard {
-    parked: bool,
+    restore_walk: bool,
 }
 
 impl BridgeNestedTraceGuard {
     fn enter() -> Self {
         let (driver, _) = crate::eval::driver_pair();
-        let parked = crate::eval::park_nested_trace_if_tracing(driver);
-        Self { parked }
+        let restore_walk = crate::eval::park_nested_trace_if_tracing(driver);
+        Self { restore_walk }
     }
 }
 
 impl Drop for BridgeNestedTraceGuard {
     fn drop(&mut self) {
-        if !self.parked {
-            return;
-        }
         let (driver, _) = crate::eval::driver_pair();
         driver.restore_nested_trace();
-        pyre_jit_trace::trace::restore_walk_end();
-        pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
-        self.parked = false;
+        if self.restore_walk {
+            pyre_jit_trace::trace::restore_walk_end();
+            pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
+            self.restore_walk = false;
+        }
+        // The nested MetaInterp local is gone; drop the idle base the park
+        // allocated underneath it (`compile.py _trace_and_compile_from_bridge`).
+        driver.drop_idle_base_attempt();
     }
 }
 
@@ -4919,11 +4929,11 @@ fn trace_and_compile_from_bridge_body(
     // site only consumes the flag.
     let last_bridge_is_exception_guard = {
         let (driver, _) = crate::eval::driver_pair();
-        driver.last_bridge_is_exception_guard
+        driver.attempt().last_bridge_is_exception_guard
     };
     if last_bridge_is_exception_guard {
         let (driver, _) = crate::eval::driver_pair();
-        driver.last_bridge_is_exception_guard = false;
+        driver.attempt().last_bridge_is_exception_guard = false;
     }
 
     // `pyjitpl.py _prepare_exception_resumption`: `exception` is
@@ -5780,7 +5790,7 @@ fn start_novable_bridge_session(
 
     let Some(mainjitcode) = ({
         let (driver, _) = crate::eval::driver_pair();
-        driver.meta_interp().mainjitcode_of(jd_index).cloned()
+        driver.meta_interp().mainjitcode_of(jd_index)
     }) else {
         abort_active_bridge_trace();
         return None;
@@ -5797,7 +5807,7 @@ fn start_novable_bridge_session(
                     <pyre_jit_trace::state::PyreJitState as majit_metainterp::JitState>::resolve_resume_jitcode(
                         pos,
                     )
-                    .or_else(|| meta.staticdata.jitcodes.get(pos).cloned())
+                    .or_else(|| meta.staticdata.jitcode(pos))
                 })
             })
             .collect()
@@ -8485,6 +8495,7 @@ mod tests_bh_load_global {
     use super::*;
     #[test]
     fn bh_load_global_reuses_name_hash_and_observes_rebinding() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // pyopcode.py getname_w / rstr.py LLHelpers.ll_strhash: changing a
         // value requires a new dict probe, but never a new hash of its name.
         pyre_interpreter::typedef::init_typeobjects();
@@ -10018,6 +10029,7 @@ mod tests_bh_newtuple_from_array {
 
     #[test]
     fn builds_tuple_of_any_arity_from_ref_array() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The length travels inside the length-prefixed array, so any
         // arity fits without fixed argument slots.
         let arr = allocate_array(5, ArrayKind::Ref, true);
@@ -10290,7 +10302,8 @@ pub fn cranelift_resumedata_deopt(
     let _resume_roots =
         resume::prepare_resume_heap_with_roots(&mut *reader, rd_virtuals_slice, rd_pendingfields);
     let vinfo_dyn: &dyn resume::VirtualizableInfo = driver_vinfo.as_ref();
-    let vrefinfo_dyn: &dyn resume::VRefInfo = driver.meta_interp().virtualref_info();
+    let vrefinfo = driver.meta_interp().virtualref_info();
+    let vrefinfo_dyn: &dyn resume::VRefInfo = &vrefinfo;
     if std::env::var_os("PYRE_DEOPT_PROBE").is_some() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static HITS: AtomicU64 = AtomicU64::new(0);
@@ -10372,6 +10385,7 @@ mod tests_bh_normalize_raise {
 
     #[test]
     fn bh_normalize_raise_varargs_rejects_builtin_callables_that_are_not_exception_classes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         let callable = pyre_interpreter::make_builtin_function(
             "len",
@@ -10393,6 +10407,7 @@ mod tests_bh_normalize_raise {
 
     #[test]
     fn record_caught_blackhole_traceback_ignores_null_operands() {
+        let _test_gil = crate::TestGilGuard::acquire();
         record_caught_blackhole_traceback(0, 0, 0, 0);
     }
 }

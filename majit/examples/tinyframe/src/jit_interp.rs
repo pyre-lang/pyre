@@ -237,6 +237,8 @@ mod tests {
     /// the number of passes. One compiled artifact carries both properties.
     #[test]
     fn jit_tier_is_alive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         const N: i64 = 1001;
         let code = interp::compile(
             "
@@ -318,6 +320,8 @@ mod tests {
 
     #[test]
     fn jit_loop_count_to_40() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = interp::compile(
             "
         main:
@@ -336,6 +340,8 @@ mod tests {
 
     #[test]
     fn jit_loop_sum() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // loop.tf: sum from 1 to N
         let code = interp::compile(
             "
@@ -373,6 +379,8 @@ mod tests {
 
     #[test]
     fn jit_trace_reads_input_written_after_the_arming_pc() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _census = Census::begin();
         let code = straight_line_program();
         // Threshold 1: the entry door arms on its single hit at pc 0.
@@ -403,6 +411,8 @@ mod tests {
 
     #[test]
     fn jit_finish_trace_reads_pre_loop_input() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = pre_loop_read_program();
         let got = run_jit(&code, &[(2, 4)]);
         assert_eq!(
@@ -414,6 +424,8 @@ mod tests {
 
     #[test]
     fn jit_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = interp::compile(
             "
         main:

@@ -164,9 +164,9 @@ enum VableBox {
 fn run_arm(arm: Arm, vable: VableBox) -> (usize, bool, bool) {
     let info = one_int_array_vinfo();
     let (jitcode, pc, asm) = build_jitcode(arm);
-    let mut staticdata = majit_metainterp::MetaInterpStaticData::new();
-    staticdata.op_live = majit_metainterp::jitcode::insns::BC_LIVE as i32;
-    staticdata.liveness_info.set(asm.all_liveness().to_vec());
+    let staticdata = majit_metainterp::MetaInterpStaticData::new();
+    staticdata.set_op_live(majit_metainterp::jitcode::insns::BC_LIVE as i32);
+    staticdata.liveness_info().set(asm.all_liveness().to_vec());
     let mut meta = majit_metainterp::MetaInterp::<()>::new(200);
     meta.staticdata = Arc::new(staticdata);
     meta.finish_setup_descrs_for_jitdrivers();
@@ -304,6 +304,7 @@ fn gk(raw: i64) -> majit_ir::GreenKey {
 
 #[test]
 fn a_nonstandard_vable_array_access_does_not_promote_the_index() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for arm in [Arm::Get, Arm::Set] {
         let (guards, promoted_index, recorded_ptr_eq) = run_arm(arm, VableBox::Recorded);
         assert!(recorded_ptr_eq, "{}: Step 4's PTR_EQ", arm.name());
@@ -335,6 +336,7 @@ fn a_nonstandard_vable_array_access_does_not_promote_the_index() {
 /// the trace.
 #[test]
 fn a_constant_vable_folds_the_step_four_ptr_eq_away() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for arm in [Arm::Get, Arm::Set] {
         let (guards, promoted_index, recorded_ptr_eq) = run_arm(arm, VableBox::Constant);
         assert!(

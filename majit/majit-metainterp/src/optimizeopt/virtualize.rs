@@ -3579,6 +3579,7 @@ mod tests {
 
     #[test]
     fn slot_identity_uses_field_key_across_owner_spelling_aliases() {
+        let _test_gil = crate::test_gil();
         let parent = majit_ir::descr::make_size_descr(16);
         let slot = majit_ir::SimpleFieldDescr::new_with_name(
             0,
@@ -3624,6 +3625,7 @@ mod tests {
 
     #[test]
     fn slot_identity_accepts_an_inherited_sum_base_field() {
+        let _test_gil = crate::test_gil();
         let mut variant_size = majit_ir::descr::SimpleSizeDescr::new(0, 16, 1);
         variant_size.set_cache_key(0x51);
         let variant_parent = Arc::new(variant_size) as DescrRef;
@@ -3706,6 +3708,7 @@ mod tests {
 
     #[test]
     fn native_enum_tag_inheritance_requires_matching_parent_identities() {
+        let _test_gil = crate::test_gil();
         let variant_owner = "types::dynamic::Union::Int";
         let base_owner = "types::dynamic::Union";
         let mut variant_size = majit_ir::descr::SimpleSizeDescr::new(0, 16, 1);
@@ -3776,6 +3779,7 @@ mod tests {
 
     #[test]
     fn slot_identity_accepts_the_shell_template_spelling_of_a_variant_payload() {
+        let _test_gil = crate::test_gil();
         let mut variant_size = majit_ir::descr::SimpleSizeDescr::new(0, 16, 1);
         variant_size.set_cache_key(0x61);
         let variant_parent = Arc::new(variant_size) as DescrRef;
@@ -3946,6 +3950,7 @@ mod tests {
 
     #[test]
     fn explicit_sum_inheritance_rejects_a_registered_lookalike() {
+        let _test_gil = crate::test_gil();
         // This fixture replaces the process-global type registry. A mutex
         // local to this test cannot protect other optimizer tests reading it:
         // clearing the table between their identity lookups made a genuine
@@ -4024,6 +4029,7 @@ mod tests {
 
     #[test]
     fn parent_list_slot_does_not_alias_same_offset_empty_name_int_onto_ref() {
+        let _test_gil = crate::test_gil();
         // Flattened inline leaves (`heaptracker.py` `all_fielddescrs`) can
         // share an address with empty names. `slot_holds_field` keeps
         // `AbstractResumeDataReader.setfield`'s pointer/float/int split so
@@ -4058,6 +4064,7 @@ mod tests {
 
     #[test]
     fn parent_list_slot_in_uses_allocation_list_not_nested_parent() {
+        let _test_gil = crate::test_gil();
         // Inlined leaf still names the nested STRUCT as parent. Virtual
         // `_fields` follow the allocation SizeDescr list; slot 0 there is
         // a Ref sibling.
@@ -4092,6 +4099,7 @@ mod tests {
 
     #[test]
     fn parent_list_slot_in_owner_miss_ref_does_not_identify_int_slot() {
+        let _test_gil = crate::test_gil();
         // Unlisted Ref leaf, `index_in_parent` 0. Allocation slot 0 is
         // Int. `parent_list_slot_in` still returns that mint; SETFIELD
         // must not store (`field_slot_identifies` is false) or
@@ -4123,6 +4131,7 @@ mod tests {
 
     #[test]
     fn parent_list_slot_distinguishes_flag_pointer_int_from_true_int_same_index() {
+        let _test_gil = crate::test_gil();
         // `stable_field_index` hashes `field_type`, not FLAG_POINTER, so
         // a pointer-as-Int leaf and a true Int at one offset share
         // `descr.index()`. Identity without the setfield kind aliases
@@ -4157,6 +4166,7 @@ mod tests {
 
     #[test]
     fn parent_list_slot_in_distinguishes_named_overlay_aliases_same_index() {
+        let _test_gil = crate::test_gil();
         // Named overlay aliases at one offset (`W_DictObject.dstorage` /
         // `dstorage_as_gcref`) share `stable_field_index` because it hashes
         // offset+size+type+signed, not fieldname. `descr.py`
@@ -4238,6 +4248,7 @@ mod tests {
 
     #[test]
     fn parent_list_slot_finds_shared_w_class_behind_payload() {
+        let _test_gil = crate::test_gil();
         // Producer numbers after skipping typeptr (`heaptracker.py
         // get_fielddescr_index_in`); payload is listed[0], w_class listed[1].
         // Identity in the parent list still wins so SETFIELD w_class does
@@ -4279,6 +4290,7 @@ mod tests {
     /// the base's synthetic `__discriminant` — and nothing else crosses it.
     #[test]
     fn slot_identity_accepts_the_inherited_tag_of_any_shelled_enum() {
+        let _test_gil = crate::test_gil();
         // `with_parent_descr` downgrades to a `Weak`, so the parents are
         // returned alongside and held for the length of the test.
         // Cache keys must be the producer-canonical identities
@@ -4338,6 +4350,7 @@ mod tests {
     /// the field, so a raise and `exc_info` share the base descr.
     #[test]
     fn slot_identity_does_not_infer_owner_from_a_user_suffix() {
+        let _test_gil = crate::test_gil();
         let descr = |size: usize, owner: &str, key: &str, offset: usize| {
             let mut size_descr = majit_ir::descr::SimpleSizeDescr::new(0, size, 1);
             size_descr
@@ -4583,6 +4596,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_force_is_noop_in_optimizer() {
+        let _test_gil = crate::test_gil();
         // Verify that Optimizer::force_box skips the identity-only
         // Virtualizable PtrInfo.
         // opencoder.py:259 inputarg_from_tp — vable is the sole Ref inputarg.
@@ -4627,6 +4641,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_raw_first_read_is_not_cached() {
+        let _test_gil = crate::test_gil();
         // opencoder.py:259 inputarg_from_tp — vable is the sole Ref inputarg.
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Ref]);
         let mut pass = OptVirtualize::with_virtualizable(VirtualizableConfig {
@@ -4687,6 +4702,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_call_does_not_force_frame_to_raw_storeback() {
+        let _test_gil = crate::test_gil();
         // opencoder.py:259 inputarg_from_tp — vable Ref + an opaque Int call
         // arg at slot 1 (slot 100 stays an outside-of-inputargs free opref).
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Ref, Type::Int]);
@@ -4734,6 +4750,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_raw_getfield_is_not_absorbed_by_optimizer() {
+        let _test_gil = crate::test_gil();
         // opencoder.py:259 inputarg_from_tp — vable is the sole Ref inputarg
         // here; slot 10 (the GetfieldRawI result) lives above the inputarg
         // range and is not seeded.
@@ -4761,6 +4778,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_raw_setfield_is_not_absorbed_by_optimizer() {
+        let _test_gil = crate::test_gil();
         // opencoder.py:259 inputarg_from_tp — vable Ref + Int value inputarg.
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Ref, Type::Int]);
         let pass = OptVirtualize::with_virtualizable(VirtualizableConfig {
@@ -4791,6 +4809,7 @@ mod tests {
     /// thing `ensure_setup` still owes a virtualizable with arrays.
     #[test]
     fn an_array_declaring_config_needs_no_lengths_and_still_installs_the_identity() {
+        let _test_gil = crate::test_gil();
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Ref, Type::Int]);
         let pass = OptVirtualize::with_virtualizable(VirtualizableConfig {
             static_field_offsets: vec![],
@@ -4820,6 +4839,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_raw_getarrayitem_is_not_absorbed_by_optimizer() {
+        let _test_gil = crate::test_gil();
         // opencoder.py:259 inputarg_from_tp — vable Ref + Int array index.
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Ref, Type::Int]);
         let mut pass = OptVirtualize::with_virtualizable(VirtualizableConfig {
@@ -4851,6 +4871,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_raw_setarrayitem_is_not_absorbed_by_optimizer() {
+        let _test_gil = crate::test_gil();
         // opencoder.py:259 inputarg_from_tp — vable Ref + Int array index.
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Ref, Type::Int]);
         let mut pass = OptVirtualize::with_virtualizable(VirtualizableConfig {
@@ -4883,6 +4904,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_gc_getarrayitem_is_not_folded_by_virtualize() {
+        let _test_gil = crate::test_gil();
         // PyPy's OptVirtualize has no standard-virtualizable field map.
         // OptHeap may subsequently CSE this read, but this pass must preserve
         // both operations.
@@ -4947,6 +4969,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_array_accesses_pass_through_virtualize() {
+        let _test_gil = crate::test_gil();
         // PyPy's OptVirtualize owns no standard-vable array map: constant and
         // variable writes, followed by a constant read, all pass through this
         // optimization unchanged. OptHeap may apply its ordinary heap rules
@@ -5025,6 +5048,7 @@ mod tests {
 
     #[test]
     fn test_standard_virtualizable_loop_keeps_original_input_arity() {
+        let _test_gil = crate::test_gil();
         let mut opt = Optimizer::default_pipeline_with_virtualizable(VirtualizableConfig {
             static_field_offsets: vec![8],
             static_field_types: vec![Type::Int],
@@ -5079,6 +5103,7 @@ mod tests {
 
     #[test]
     fn test_new_with_vtable_removed() {
+        let _test_gil = crate::test_gil();
         // NEW_WITH_VTABLE should be removed (not emitted) — it becomes virtual
         let mut ops = vec![Op::with_descr(OpCode::NewWithVtable, &[], size_descr(1))];
         assign_positions(&mut ops);
@@ -5088,6 +5113,7 @@ mod tests {
 
     #[test]
     fn runtime_typeptr_setfield_on_new_with_vtable_is_removed() {
+        let _test_gil = crate::test_gil();
         // `virtualize.py optimize_SETFIELD_GC` never sees typeptr:
         // `rewrite_op_malloc` stamped it and `rewrite_op_setfield` dropped
         // the store. A runtime typeptr SETFIELD on `PtrInfo::Virtual` must
@@ -5125,6 +5151,7 @@ mod tests {
 
     #[test]
     fn runtime_typeptr_setfield_on_plain_new_survives_force() {
+        let _test_gil = crate::test_gil();
         // A vtable-bearing struct is NEW_WITH_VTABLE. A plain NEW has no
         // typeptr field; a typeptr store that still reaches VirtualStruct
         // is recorded by forcing, then emitted (`virtualize.py
@@ -5200,6 +5227,7 @@ mod tests {
 
     #[test]
     fn matching_guard_class_on_new_with_vtable_is_removed() {
+        let _test_gil = crate::test_gil();
         // rewrite.py optimize_GUARD_CLASS: known class matches → drop.
         // `new_with_vtable` stamps known_class; the typeptr store is dropped.
         let arena = CompileArena::new();
@@ -5214,6 +5242,7 @@ mod tests {
 
     #[test]
     fn tautological_guard_class_on_plain_new_is_removed() {
+        let _test_gil = crate::test_gil();
         // `rewrite_op_malloc` emits `new` for the object-header type
         // (`has_gcstruct_a_vtable`: `rclass.OBJECT` has no vtable).
         // `rewrite_op_setfield` drops the typeptr store, so the recorded
@@ -5248,6 +5277,7 @@ mod tests {
 
     #[test]
     fn guard_class_zero_on_new_with_vtable_zero_is_not_folded_as_vstruct() {
+        let _test_gil = crate::test_gil();
         // `NewWithVtable` vtable 0 is the published-group fill form.
         // `get_known_class` filters 0, so this guard must survive — it
         // is not the plain-`new` tautology above.
@@ -5263,6 +5293,7 @@ mod tests {
 
     #[test]
     fn mismatch_guard_class_on_new_with_vtable_is_invalid_loop() {
+        let _test_gil = crate::test_gil();
         // rewrite.py optimize_GUARD_CLASS: known class mismatch → InvalidLoop.
         let arena = CompileArena::new();
         let ops = new_with_vtable_then_guard_class(0xBEEF, 0xCAFE, &arena);
@@ -5288,6 +5319,7 @@ mod tests {
 
     #[test]
     fn test_w_class_header_does_not_alias_first_payload_slot() {
+        let _test_gil = crate::test_gil();
         // Pyre's embedded PyObject header is not part of the positional field
         // list, just as PyPy's typeptr is excluded by all_fielddescrs().  Its
         // placeholder index 0 must therefore never address payload slot 0.
@@ -5323,6 +5355,7 @@ mod tests {
 
     #[test]
     fn a_listed_class_word_is_recorded_at_its_own_slot_and_stays_virtual() {
+        let _test_gil = crate::test_gil();
         // The layout lists its class word, so it owns a slot of
         // `all_fielddescrs` like any other field and the store belongs in
         // `fields` at that slot -- not at the 0 the shared header descr
@@ -5351,6 +5384,7 @@ mod tests {
 
     #[test]
     fn test_w_class_header_store_covered_by_allocation_stays_virtual() {
+        let _test_gil = crate::test_gil();
         let (sd, w_class_fd, _) = w_class_layout(0xCAFE);
         let arena = CompileArena::new();
         let mut ops = vec![
@@ -5371,6 +5405,7 @@ mod tests {
 
     #[test]
     fn test_typeptr_read_with_zero_vtable_is_not_folded() {
+        let _test_gil = crate::test_gil();
         let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, 0);
         let typeptr_descr: DescrRef = Arc::new(majit_ir::SimpleFieldDescr::new_with_name(
             0,
@@ -5405,6 +5440,7 @@ mod tests {
 
     #[test]
     fn test_ob_type_read_with_zero_vtable_is_not_folded() {
+        let _test_gil = crate::test_gil();
         let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, 0);
         let typeptr_descr: DescrRef = Arc::new(majit_ir::SimpleFieldDescr::new_with_name(
             0,
@@ -5439,6 +5475,7 @@ mod tests {
 
     #[test]
     fn ob_type_read_from_virtual_keeps_constptr_type_through_pure_fold() {
+        let _test_gil = crate::test_gil();
         // `handle_getfield_typeptr` makes the upstream spelling Int-valued,
         // but pyre's object header is read by GETFIELD_GC_R.  Folding its
         // known class to ConstInt cross-types the following PTR_EQ and makes
@@ -5484,6 +5521,7 @@ mod tests {
 
     #[test]
     fn test_new_removed() {
+        let _test_gil = crate::test_gil();
         let mut ops = vec![Op::with_descr(OpCode::New, &[], size_descr(1))];
         assign_positions(&mut ops);
         let result = run_pass(&ops);
@@ -5492,6 +5530,7 @@ mod tests {
 
     #[test]
     fn test_fresh_virtual_unwritten_fields_are_typed_zero() {
+        let _test_gil = crate::test_gil();
         // virtualize.py optimize_GETFIELD_GC_I: GC allocations are
         // zero-filled, so an unset virtual field folds through
         // optimizer.new_const(fielddescr) without forcing the allocation.
@@ -5523,6 +5562,7 @@ mod tests {
 
     #[test]
     fn test_setfield_getfield_on_virtual() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size1)
         // setfield_gc(p0, i10, descr=field1)
         // i1 = getfield_gc_i(p0, descr=field1)
@@ -5639,6 +5679,7 @@ mod tests {
     /// The fold is not the harm; the unguarded forward was.
     #[test]
     fn test_unlisted_slot_read_of_a_populated_slot_answers_the_zeroed_allocation() {
+        let _test_gil = crate::test_gil();
         let ops = slot_read_trace(10, 24);
         let result = run_pass_typed(&ops, &[100, 200]);
         assert_eq!(
@@ -5660,6 +5701,7 @@ mod tests {
     /// both branches and prove nothing about either.
     #[test]
     fn test_unlisted_slot_read_of_an_unpopulated_slot_is_branch_invariant() {
+        let _test_gil = crate::test_gil();
         let ops = slot_read_trace(5, 24);
         let result = run_pass_typed(&ops, &[100, 200]);
         assert_eq!(
@@ -5709,6 +5751,7 @@ mod tests {
     /// legs above stay green.
     #[test]
     fn test_read_path_init_fields_upgrades_a_zero_length_descr_before_the_slot_check() {
+        let _test_gil = crate::test_gil();
         let mut ops = vec![
             Op::with_descr(OpCode::NewWithVtable, &[], non_size_descr(0x0D)),
             Op::with_descr(
@@ -5750,6 +5793,7 @@ mod tests {
 
     #[test]
     fn test_unlisted_setfield_does_not_alias_int_slot_with_ref() {
+        let _test_gil = crate::test_gil();
         // Allocation list is one Int at slot 0. An unlisted Ref leaf
         // still mints `index_in_parent` 0. Storing it would put a Ref
         // opref in the Int visitor slot and
@@ -5855,6 +5899,7 @@ mod tests {
 
     #[test]
     fn test_setfield_initializes_parent_backed_fielddescrs() {
+        let _test_gil = crate::test_gil();
         let group = majit_ir::descr::make_simple_descr_group(
             1,
             24,
@@ -5929,6 +5974,7 @@ mod tests {
 
     #[test]
     fn test_virtual_escaping_at_call() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size1)
         // setfield_gc(p0, i10, descr=field1)
         // call_n(p0)   <- p0 escapes here, should force allocation
@@ -5984,6 +6030,7 @@ mod tests {
 
     #[test]
     fn force_box_emits_setfield_under_allocation_layout_slot() {
+        let _test_gil = crate::test_gil();
         // `descr.py get_size_descr` / `get_field_descr`: one SizeDescr per
         // STRUCT, and every FieldDescr's `parent_descr` is that SizeDescr.
         // `info.py _force_elements` enumerates `descr.get_all_fielddescrs()`
@@ -6095,6 +6142,7 @@ mod tests {
 
     #[test]
     fn test_new_array_virtual() {
+        let _test_gil = crate::test_gil();
         // i0 = <constant 3>
         // p1 = new_array(i0, descr=array1)
         // setarrayitem_gc(p1, i_idx0, i_val42, descr=array1)
@@ -6152,6 +6200,7 @@ mod tests {
 
     #[test]
     fn test_new_array_clear_unwritten_item_is_typed_zero() {
+        let _test_gil = crate::test_gil();
         // virtualize.py make_varray + info.py:507-514: NEW_ARRAY_CLEAR seeds every  allow-line-citation
         // virtual slot with optimizer.new_const_item(arraydescr), so reading
         // an unwritten integer item folds to zero instead of raising
@@ -6242,6 +6291,7 @@ mod tests {
 
     #[test]
     fn test_new_array_struct_virtual() {
+        let _test_gil = crate::test_gil();
         // virtualize.py:30-32 array-of-structs NEW_ARRAY_CLEAR virtualization,
         // mirroring the virtual roundtrip exercised by
         // rpython/jit/metainterp/optimizeopt/test/test_optimizebasic.py test_dirty_array_of_structs_field_after_force
@@ -6308,6 +6358,7 @@ mod tests {
 
     #[test]
     fn test_new_array_struct_forced_at_call() {
+        let _test_gil = crate::test_gil();
         // info.py ArrayStructInfo._force_elements: when the virtual
         // array-of-structs escapes (here via call_n), it is reconstructed as
         // NEW_ARRAY_CLEAR + one SETINTERIORFIELD_GC per stored field, emitted
@@ -6399,6 +6450,7 @@ mod tests {
 
     #[test]
     fn test_arraylen_gc_on_virtual() {
+        let _test_gil = crate::test_gil();
         // Virtual array of length 5 -> arraylen_gc returns constant 5
         let ad = array_descr(20);
 
@@ -6436,6 +6488,7 @@ mod tests {
 
     #[test]
     fn test_guard_class_on_virtual() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size_with_vtable(42))
         // guard_class(p0, ConstClass(42))   <- removed, class matches
         //
@@ -6477,6 +6530,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_on_virtual() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size1)
         // guard_nonnull(p0)   <- should be removed, virtual is always non-null
         let sd = size_descr(1);
@@ -6507,6 +6561,7 @@ mod tests {
 
     #[test]
     fn test_nested_virtuals() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size1)        -- outer
         // p1 = new_with_vtable(descr=size2)        -- inner
         // setfield_gc(p0, p1, descr=field_ref)     -- outer.field = inner
@@ -6579,6 +6634,7 @@ mod tests {
 
     #[test]
     fn test_virtual_struct_new() {
+        let _test_gil = crate::test_gil();
         // p0 = new(descr=size1)
         // setfield_gc(p0, i10, descr=field1)
         // i1 = getfield_gc_i(p0, descr=field1)
@@ -6617,6 +6673,7 @@ mod tests {
 
     #[test]
     fn test_virtual_struct_forced_at_call() {
+        let _test_gil = crate::test_gil();
         // p0 = new(descr=size1)
         // setfield_gc(p0, i10, descr=field1)
         // call_n(p0)
@@ -6656,6 +6713,7 @@ mod tests {
 
     #[test]
     fn test_default_pipeline_forced_virtual_keeps_field_store_before_call() {
+        let _test_gil = crate::test_gil();
         // info.py _force_elements clears the non-virtual field slot
         // before emitting SETFIELD_GC. Otherwise OptHeap can see the newly
         // forced PtrInfo as already containing the value and remove the
@@ -6710,6 +6768,7 @@ mod tests {
 
     #[test]
     fn test_default_pipeline_lazy_setfield_flushed_before_residual_call_descr() {
+        let _test_gil = crate::test_gil();
         // heap.py `force_from_effectinfo`: a residual CALL
         // whose descr lacks per-call write analysis must still flush
         // any lazy_set on the cached fields it could touch. PyPy
@@ -6780,6 +6839,7 @@ mod tests {
 
     #[test]
     fn test_default_pipeline_lazy_setfield_flushed_before_call_loopinvariant() {
+        let _test_gil = crate::test_gil();
         // rewrite.py optimize_CALL_LOOPINVARIANT_I: the first occurrence is
         // rewritten to CALL_* and `self.emit(op)` continues into OptHeap,
         // whose `emitting_operation` flushes the lazy setfield first.
@@ -6833,6 +6893,7 @@ mod tests {
 
     #[test]
     fn test_default_pipeline_escaping_call_arg_flushes_materialization_store() {
+        let _test_gil = crate::test_gil();
         let sd = size_descr(3);
         let fd = field_descr(12);
         let call_descr = crate::call_descr::make_call_descr_with_effect(
@@ -6889,6 +6950,7 @@ mod tests {
 
     #[test]
     fn test_default_pipeline_escaping_call_arg_flush_is_selective() {
+        let _test_gil = crate::test_gil();
         let fd = field_descr(12);
         let call_descr = crate::call_descr::make_call_descr_with_effect(
             &[Type::Ref],
@@ -6973,6 +7035,7 @@ mod tests {
 
     #[test]
     fn test_setfield_getfield_different_fields() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size1)
         // setfield_gc(p0, i10, descr=field_a)
         // setfield_gc(p0, i20, descr=field_b)
@@ -7029,6 +7092,7 @@ mod tests {
 
     #[test]
     fn test_setfield_overwrite() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size1)
         // setfield_gc(p0, i10, descr=field1)
         // setfield_gc(p0, i20, descr=field1)   <- overwrites
@@ -7082,6 +7146,7 @@ mod tests {
 
     #[test]
     fn test_guard_class_twice() {
+        let _test_gil = crate::test_gil();
         // guard_class(p0, cls)   <- emitted (records known class)
         // guard_class(p0, cls)   <- removed (class already known)
         //
@@ -7125,6 +7190,7 @@ mod tests {
 
     #[test]
     fn test_non_virtual_passthrough() {
+        let _test_gil = crate::test_gil();
         // Operations on non-virtual objects should pass through unchanged.
         // The struct base is the non-virtual Ref inputarg 0 (a real,
         // driver-bound box); a no-producer ResOp position would not resolve
@@ -7161,6 +7227,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_non_escaping() {
+        let _test_gil = crate::test_gil();
         // vref = virtual_ref_r(obj, token)   <- becomes virtual struct
         // virtual_ref_finish(vref, CONST_NULL) <- absorbed into virtual, removed
         //
@@ -7208,6 +7275,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_escapes_at_call() {
+        let _test_gil = crate::test_gil();
         // vref = virtual_ref_r(obj, token)   <- becomes virtual struct
         // call_n(vref)                        <- vref escapes, force it
         //
@@ -7251,6 +7319,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_finish_with_forced_obj() {
+        let _test_gil = crate::test_gil();
         // vref = virtual_ref_r(obj, token)
         // virtual_ref_finish(vref, real_obj)   <- real_obj is non-null
         //
@@ -7288,6 +7357,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_does_not_force_underlying_obj() {
+        let _test_gil = crate::test_gil();
         // p0 = new_with_vtable(descr=size1)   <- virtual
         // vref = virtual_ref_r(p0, token)     <- virtual (RPython: InstancePtrInfo)
         // call_n(vref)                         <- forces vref, NOT p0
@@ -7345,6 +7415,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_finish_on_escaped_vref() {
+        let _test_gil = crate::test_gil();
         // vref = virtual_ref_r(obj, token)
         // call_n(vref)                         <- forces vref
         // virtual_ref_finish(vref, real_obj)   <- vref is now non-virtual
@@ -7393,6 +7464,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_getfield_on_virtual_vref() {
+        let _test_gil = crate::test_gil();
         // vref = virtual_ref_r(obj, token)
         // p0 = getfield_gc_r(vref, descr=vref_forced_field)
         //
@@ -7519,6 +7591,7 @@ mod tests {
 
     #[test]
     fn test_raw_store_then_load_same_offset_forwarded() {
+        let _test_gil = crate::test_gil();
         // Mirrors RPython's test_raw_storage_int: store a value, then
         // load from the same offset on a virtual buffer.
         // raw_store(buf, offset=0, val, descr=arraydescr)
@@ -7560,6 +7633,7 @@ mod tests {
 
     #[test]
     fn test_raw_ops_different_offsets_no_interference() {
+        let _test_gil = crate::test_gil();
         // Store two values at different offsets on a virtual raw buffer.
         // Load from each offset separately: each should get its own value.
         // raw_store(buf, offset=0, val_a, descr=arraydescr)
@@ -7622,6 +7696,7 @@ mod tests {
 
     #[test]
     fn test_raw_store_overwrite_same_offset() {
+        let _test_gil = crate::test_gil();
         // Store twice at the same offset, then load.
         // raw_store(buf, 0, val_a, descr=arraydescr)
         // raw_store(buf, 0, val_b, descr=arraydescr)   <- overwrites
@@ -7672,6 +7747,7 @@ mod tests {
 
     #[test]
     fn test_raw_load_on_non_virtual_passes_through() {
+        let _test_gil = crate::test_gil();
         // When the buffer is NOT virtual, raw_load should pass through unchanged.
         let ad = raw_arraydescr();
         let mut ops = vec![
@@ -7710,6 +7786,7 @@ mod tests {
 
     #[test]
     fn test_raw_load_of_unwritten_virtual_buffer_force_boxes() {
+        let _test_gil = crate::test_gil();
         // virtualize.py optimize_RAW_LOAD_I: a virtual raw buffer with no
         // stored item at this offset raises InvalidRawOperation and falls
         // through to `return self.emit(op)`; optimizer.py `_emit_operation`
@@ -7768,6 +7845,7 @@ mod tests {
 
     #[test]
     fn test_scoped_char_varsize_cell_virtualizes_in_a_loop() {
+        let _test_gil = crate::test_gil();
         // A Char-varsize cell allocated and freed inside the loop body
         // (`scoped_alloc` / `OS_RAW_MALLOC_VARSIZE_CHAR`) is
         // `make_virtual_raw_memory` / `do_RAW_FREE` of a virtual buffer.
@@ -7855,6 +7933,7 @@ mod tests {
 
     #[test]
     fn test_call_forced_virtual_immutable_getfield() {
+        let _test_gil = crate::test_gil();
         // RPython test_optimizeopt.py:test_forced_virtual_pure_getfield
         //
         // [p0]
@@ -7963,6 +8042,7 @@ mod tests {
 
     #[test]
     fn test_jump_forces_virtual_value_lazy_setfield() {
+        let _test_gil = crate::test_gil();
         // At the trace end, flush() forces all lazy sets (heap.py
         // flush → force_all_lazy_sets). force_lazy_set (heap.py)
         // re-sends the SetfieldGc with emit=False, which routes it past
@@ -8015,6 +8095,7 @@ mod tests {
     // field store before the escape.
     #[test]
     fn test_callr_preserves_float_field_store_on_escaping_fresh_object() {
+        let _test_gil = crate::test_gil();
         let float_sd = size_descr(1);
         let float_fd = float_field_descr(10);
         let call_descr: DescrRef = Arc::new(majit_ir::SimpleCallDescr::new(
@@ -8066,6 +8147,7 @@ mod tests {
 
     #[test]
     fn test_finish_forces_virtual_refs_to_emitted_allocations() {
+        let _test_gil = crate::test_gil();
         let node_sd = size_descr(1);
         let value_fd = field_descr(10);
         let next_fd = ref_field_descr(11);
@@ -8173,6 +8255,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_virtual_not_forced() {
+        let _test_gil = crate::test_gil();
         // resume.py parity: virtual objects in guard fail_args should NOT be
         // forced (no allocation emitted). rd_numb with TAGVIRTUAL is set.
         //
@@ -8263,6 +8346,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_mixed_virtual_and_non_virtual() {
+        let _test_gil = crate::test_gil();
         // Guard with both virtual and non-virtual fail_args.
         //
         // p0 = new(descr=size1)
@@ -8359,6 +8443,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_no_virtual_no_rd_numb() {
+        let _test_gil = crate::test_gil();
         // Guard with no virtuals in fail_args should not have rd_numb.
         let guard = Op::new(
             OpCode::GuardTrue,
@@ -8396,6 +8481,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_virtual_struct_not_forced() {
+        let _test_gil = crate::test_gil();
         // VirtualStruct (New) in guard fail_args should also use resume data.
         let sd = size_descr(1);
         let fd = field_descr(10);
@@ -8469,6 +8555,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_virtual_with_multiple_fields() {
+        let _test_gil = crate::test_gil();
         // Virtual with two fields in guard fail_args.
         let sd = size_descr(1);
         let fd_a = field_descr(10);
@@ -8552,6 +8639,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_nested_virtual_field_encodes_into_rd_virtuals() {
+        let _test_gil = crate::test_gil();
         // Nested virtual: outer.field = inner_virtual (Ref), inner.field = OpRef::int_op(40) (Int).
         // RPython resume.py:_number_virtuals (resume.py _number_virtuals;
         // visitor_walk_recursive at resume.py) recursively encodes nested
@@ -8646,6 +8734,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_virtual_array_encodes_into_rd_virtuals() {
+        let _test_gil = crate::test_gil();
         // Virtual array: NewArray(len=1), set item 0 = OpRef::int_op(12).
         // RPython resume.py:_number_virtuals encodes the array virtually;
         // the array's elements are added to liveboxes as TAGBOX, the array
@@ -8722,6 +8811,7 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_virtual_array_with_nested_virtual_item() {
+        let _test_gil = crate::test_gil();
         // RPython resume.py:_number_virtuals recursively numbers a virtual
         // stored in a virtual array item.  The array and the item remain
         // TAGVIRTUAL; only the item's scalar payload is a TAGBOX live value.

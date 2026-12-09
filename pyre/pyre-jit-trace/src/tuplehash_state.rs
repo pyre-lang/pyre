@@ -260,6 +260,7 @@ mod tests {
     /// mirroring RPython's single shared `Assembler.descrs`.
     #[test]
     fn jd3_build_time_descrs_resolve_through_global_pool() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical = crate::jitcode_runtime::portal_jitcode_for_key(TUPLEHASH_PORTAL_KEY)
             .expect("jd3's extracted main JitCode must be registered");
         // The extracted body is the walkable hash loop: exactly one merge
@@ -339,6 +340,7 @@ mod tests {
 
     #[test]
     fn tuplehash_resolved_cell_key_reads_the_warmstate_it_is_handed() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // eval.rs tuple-hash merge and CALL_ASSEMBLER resolve on
         // jitdrivers_sd[TUPLEHASH_JD_INDEX].warmstate. A colliding typed
         // squatter occupies the bucket so the tuple.hash cell is minted
@@ -382,6 +384,7 @@ mod tests {
 
     #[test]
     fn tuplehash_set_redboxes_updates_collect_jump_args() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // pyjitpl.py `opimpl_jit_merge_point` reads the live `%I`/`%R`
         // boxes and `reached_loop_header` / `compile_loop` uses
         // `live_arg_boxes = greenboxes + redboxes`. The CloseLoop JUMP is
@@ -421,6 +424,7 @@ mod tests {
 
     #[test]
     fn tuplehash_backedge_copies_new_acc_and_i_into_merge_point_reds() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // flatten.py `insert_renamings` on the portal back-edge copies
         // the updated acc/i into the merge-point red registers. The
         // CloseLoop path then reads those registers (`prepare_list_of_boxes`).

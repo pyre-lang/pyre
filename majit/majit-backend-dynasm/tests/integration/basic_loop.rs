@@ -25,8 +25,9 @@ use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref};
 
 #[test]
 fn test_just_finish() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Simplest possible trace: just FINISH with no args
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
 
@@ -51,9 +52,10 @@ fn test_just_finish() {
 
 #[test]
 fn guard_not_forced_2_arms_returned_force_token_and_preserves_failargs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(101);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -91,9 +93,10 @@ fn guard_not_forced_2_arms_returned_force_token_and_preserves_failargs() {
 
 #[test]
 fn test_simple_int_add() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
 
@@ -135,9 +138,10 @@ fn test_simple_int_add() {
 
 #[test]
 fn test_finish_infers_int_type_when_explicit_types_are_empty() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(11);
 
@@ -170,9 +174,10 @@ fn test_finish_infers_int_type_when_explicit_types_are_empty() {
 
 #[test]
 fn test_float_add() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
 
@@ -217,9 +222,10 @@ fn test_float_add() {
 /// the assertions compare bit patterns rather than values.
 #[test]
 fn test_float_neg_keeps_the_sign_of_zero() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
 
@@ -257,9 +263,10 @@ fn test_float_neg_keeps_the_sign_of_zero() {
 
 #[test]
 fn test_setarrayitem_raw_float_roundtrip() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(23);
 
@@ -308,9 +315,10 @@ fn test_setarrayitem_raw_float_roundtrip() {
 
 #[test]
 fn test_setarrayitem_raw_float_roundtrip_with_variable_index() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(24);
 
@@ -359,6 +367,7 @@ fn test_setarrayitem_raw_float_roundtrip_with_variable_index() {
 
 #[test]
 fn test_guard_and_loop() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Trace: loop that adds 1 until >= 5, then guard fails
     // i0 = input
     // label(i0)
@@ -368,7 +377,7 @@ fn test_guard_and_loop() {
     // jump(i1)
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
 
@@ -425,9 +434,10 @@ fn test_guard_and_loop() {
 /// and identity-moves the invariant slot.
 #[test]
 fn a_jump_that_carries_a_label_invariant_slot_compiles() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(11);
 
@@ -485,9 +495,10 @@ fn a_jump_that_carries_a_label_invariant_slot_compiles() {
 #[test]
 #[should_panic(expected = "JUMP args (1)")]
 fn a_jump_shorter_than_its_label_is_rejected() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(12);
 
@@ -519,9 +530,10 @@ fn a_jump_shorter_than_its_label_is_rejected() {
 /// guard operand's deadframe slot, independent of the guard's fail arguments.
 #[test]
 fn guard_value_gets_a_per_value_counter_when_its_operand_is_not_a_failarg() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(2);
 
@@ -586,7 +598,7 @@ fn guard_value_gets_a_per_value_counter_when_its_operand_is_not_a_failarg() {
 fn run_float_guard_value_loop(rhs: OpRef, f0: f64, f1: f64) -> (bool, i64) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(3);
 
@@ -657,6 +669,7 @@ fn run_float_guard_value_loop(rhs: OpRef, f0: f64, f1: f64) -> (bool, i64) {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn guard_value_on_a_float_against_a_const_float() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let k = OpRef::const_float(2.5);
     assert_eq!(run_float_guard_value_loop(k, 2.5, 0.0), (true, 5));
     assert_eq!(run_float_guard_value_loop(k, 1.0, 0.0), (false, 0));
@@ -667,6 +680,7 @@ fn guard_value_on_a_float_against_a_const_float() {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn guard_value_on_a_float_against_a_float_box() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let b = OpRef::input_arg_float(1);
     assert_eq!(run_float_guard_value_loop(b, -3.75, -3.75), (true, 5));
     assert_eq!(run_float_guard_value_loop(b, -3.75, 3.75), (false, 0));
@@ -682,6 +696,7 @@ fn guard_value_on_a_float_against_a_float_box() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn cast_const_float_uses_cvttsd2si_and_cvtsd2ss() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
@@ -752,10 +767,11 @@ fn cast_const_float_uses_cvttsd2si_and_cvtsd2ss() {
 /// `regalloc_pop`.
 #[test]
 fn float_frame_slots_rotated_across_jump() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     const N: u32 = 24;
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(7);
 
@@ -826,9 +842,10 @@ fn float_frame_slots_rotated_across_jump() {
 
 #[test]
 fn test_float_loop_carried_across_jump() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
 
@@ -911,6 +928,7 @@ fn test_float_loop_carried_across_jump() {
 
 #[test]
 fn test_gc_typeinfo_guards_use_dynasm_emit() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let mut gc = majit_gc::collector::MiniMarkGC::new();
@@ -922,7 +940,7 @@ fn test_gc_typeinfo_guards_use_dynasm_emit() {
     majit_gc::GcAllocator::register_vtable_for_type(&mut gc, child_vtable, child_tid);
     let child_obj = gc.alloc_with_type(child_tid, 16);
 
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     // jitframe.py — a collector with a type table carries JITFRAME before install.
     let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
@@ -969,6 +987,7 @@ fn test_gc_typeinfo_guards_use_dynasm_emit() {
 
 #[test]
 fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     {
@@ -979,7 +998,7 @@ fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, child_vtable, child_tid);
         let root_obj = gc.alloc_with_type(root_tid, 16);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         // jitframe.py — a collector with a type table carries JITFRAME before install.
         let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
@@ -1020,7 +1039,7 @@ fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
         let raw_tid = gc.register_type(majit_gc::TypeInfo::simple(16));
         let raw_obj = gc.alloc_with_type(raw_tid, 16);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         // jitframe.py — a collector with a type table carries JITFRAME before install.
         let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
@@ -1064,7 +1083,7 @@ fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, root_b_vtable, root_b_tid);
         let root_b_obj = gc.alloc_with_type(root_b_tid, 16);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         // jitframe.py — a collector with a type table carries JITFRAME before install.
         let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
@@ -1103,6 +1122,7 @@ fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
 
 #[test]
 fn guard_subclass_vtable_range_without_type_info() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     #[repr(C)]
     struct Class {
         subclassrange_min: i64,
@@ -1130,7 +1150,7 @@ fn guard_subclass_vtable_range_without_type_info() {
     let prev = majit_backend::cpu_subclassrange_min_offset();
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     backend.set_vtable_offset(Some(0));
     backend.set_subclassrange_min_offset(Some(0));
@@ -1184,12 +1204,13 @@ fn guard_subclass_vtable_range_without_type_info() {
 
 #[test]
 fn test_exception_guards_use_dynasm_emit() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = EXCEPTION_TEST_LOCK.lock();
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     majit_backend_dynasm::jit_exc_clear();
 
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(42);
 
@@ -1232,12 +1253,13 @@ fn test_exception_guards_use_dynasm_emit() {
 /// `jf_guard_exc` and clears both cells.
 #[test]
 fn guard_exception_mismatch_saves_the_value_in_jf_guard_exc() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = EXCEPTION_TEST_LOCK.lock();
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     majit_backend_dynasm::jit_exc_clear();
 
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(45);
 
@@ -1277,13 +1299,14 @@ fn guard_exception_mismatch_saves_the_value_in_jf_guard_exc() {
 /// registers, from immediates that fit 32 bits, and from wider immediates.
 #[test]
 fn restore_exception_writes_both_cells() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = EXCEPTION_TEST_LOCK.lock();
 
     let run = |class: OpRef, value: OpRef, inputargs: &[InputArgRc], args: &[Value]| {
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         majit_backend_dynasm::jit_exc_clear();
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(46);
 
@@ -1339,10 +1362,11 @@ fn restore_exception_writes_both_cells() {
 
 #[test]
 fn test_guard_no_exception_and_always_fails_emit_side_exits() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = EXCEPTION_TEST_LOCK.lock();
     majit_backend_dynasm::jit_exc_clear();
 
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(43);
 
@@ -1378,7 +1402,7 @@ fn test_guard_no_exception_and_always_fails_emit_side_exits() {
     );
     majit_backend_dynasm::jit_exc_clear();
 
-    let mut always_backend = DynasmBackend::new();
+    let always_backend = DynasmBackend::new();
     always_backend.attach_default_test_descrs();
     let always_token = JitCellToken::new(44);
     let guard_always_fails = Op::new(OpCode::GuardAlwaysFails, &[]);
@@ -1403,6 +1427,7 @@ fn test_guard_no_exception_and_always_fails_emit_side_exits() {
 
 #[test]
 fn test_int_binop_wide_immediate_is_not_truncated() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // An immediate that does not fit in 32 bits must not use the imm32
     // form: the encoder would truncate it and the CPU sign-extend the low
     // half, so `x & 0xFFFF_FFFF_FFFF` degenerated to `x & -1` (a no-op).
@@ -1410,7 +1435,7 @@ fn test_int_binop_wide_immediate_is_not_truncated() {
     let mask = 0xFFFF_FFFF_FFFFi64;
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(45);
 
@@ -1441,12 +1466,13 @@ fn test_int_binop_wide_immediate_is_not_truncated() {
 
 #[test]
 fn test_int_add_wide_immediate_is_not_truncated() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Twin of the AND test for the LEA-form `int_add` emitter: a 2^32
     // addend truncated to imm32 would add 0.
     let addend = 1i64 << 32;
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(46);
 
@@ -1483,11 +1509,12 @@ fn test_int_add_wide_immediate_is_not_truncated() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn gc_store_indexed_const_float_survives_ip0_index_combine() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let mut storage = vec![0xA5u8; 64];
     let base_ptr = storage.as_mut_ptr();
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(47);
 

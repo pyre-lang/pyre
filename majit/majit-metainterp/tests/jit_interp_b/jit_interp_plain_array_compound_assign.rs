@@ -102,6 +102,7 @@ fn dispatch_tree(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 
 #[test]
 fn a_loop_carried_plain_int_compound_assign_emits_raw_get_and_set() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_cells_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("StoreCells");
     let tree: Vec<&JitCode> = dispatch_tree(&dispatch_jc).collect();
@@ -121,6 +122,7 @@ fn a_loop_carried_plain_int_compound_assign_emits_raw_get_and_set() {
 
 #[test]
 fn compiled_plain_int_array_compound_assign_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = seed_cells();
     let expected = expected_cells(cells.clone(), N);
     let expected_fp = cells_fingerprint(&expected);
@@ -246,6 +248,8 @@ mod float_vals {
 
     #[test]
     fn a_loop_carried_plain_float_compound_assign_emits_raw_get_and_set() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let dispatch_jc = build_vals_dispatch_jitcode();
         majit_metainterp::assert_no_degraded_dispatch_arms("StoreVals");
         let tree: Vec<&JitCode> = dispatch_tree(&dispatch_jc).collect();
@@ -265,6 +269,8 @@ mod float_vals {
 
     #[test]
     fn compiled_plain_float_array_compound_assign_matches_the_interpreter() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let vals = seed_vals();
         let expected = expected_vals(vals.clone(), N);
         let expected_fp = vals_fingerprint(&expected);

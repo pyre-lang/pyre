@@ -166,6 +166,7 @@ fn finish(pos: u32) -> Op {
 
 #[test]
 fn int_and_low32_mask_zero_extends() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // genop_int_and: (1<<32)-1 is MOV32, which keeps the low 32 bits.
     let mask = (1i64 << 32) - 1;
     assert_eq!(
@@ -185,6 +186,7 @@ fn int_and_low32_mask_zero_extends() {
 /// through `_addr_as_reg_offset` when it does not.
 #[test]
 fn load_effective_address_folds_a_constant_base() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     for (token_id, base) in [(96i64, 0x1000i64), (97, 0x1234_5678_0000)] {
@@ -220,6 +222,7 @@ fn load_effective_address_folds_a_constant_base() {
 
 #[test]
 fn int_force_ge_zero_clamps_negatives() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // genop_int_force_ge_zero: negatives become 0, non-negatives pass through.
     let cases = [(-7, 0), (0, 0), (9, 9), (i64::MIN, 0), (i64::MAX, i64::MAX)];
     let mut token_id = 90u64;
@@ -232,6 +235,7 @@ fn int_force_ge_zero_clamps_negatives() {
 
 #[test]
 fn float_neg_and_abs_keep_zero_and_nan_payload() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let pos_nan = f64::from_bits(0x7ff8_0000_0000_0001);
     let neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
     let (mut neg_backend, neg_token, _neg_arena) = compile_float(OpCode::FloatNeg, 100);
@@ -271,6 +275,7 @@ fn float_neg_and_abs_keep_zero_and_nan_payload() {
 
 #[test]
 fn guard_gc_type_matches_header_typeid() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let (mut world, token) = gc_world(110);
@@ -302,6 +307,7 @@ fn guard_gc_type_matches_header_typeid() {
 
 #[test]
 fn guard_is_object_tests_infobits_flag() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let (mut world, token) = gc_world(120);
@@ -325,6 +331,7 @@ fn guard_is_object_tests_infobits_flag() {
 
 #[test]
 fn guard_subclass_typeid_range() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let (mut world, token) = gc_world(130);
@@ -433,6 +440,7 @@ fn run_float_binop(backend: &mut DynasmBackend, token: &JitCellToken, input: f64
 
 #[test]
 fn float_binop_reads_const_operand_and_nan() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `_binaryop("ADDSD"|"SUBSD"|"MULSD"|"DIVSD")` keeps the non-accumulator
     // operand in place, including a constant pool load and a NaN input.
     let finite = [
@@ -556,6 +564,7 @@ fn run_float_cmp(backend: &mut DynasmBackend, token: &JitCellToken, input: f64) 
 
 #[test]
 fn float_cmp_reads_const_operand_and_nan() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `_cmpop_float`: unordered compares are false for LT/LE/EQ/GT/GE and
     // true for NE. `_if_parity_clear_zero_and_carry` is what makes B/E/BE
     // reject NaN. Both operand orders exercise `_consider_float_cmp`.
@@ -594,6 +603,7 @@ fn float_cmp_reads_const_operand_and_nan() {
 /// two-byte `JNP rel8` over `CMP_ri(ebp, 0)`, whose immediate is imm8.
 #[test]
 fn float_cmp_parity_jump_is_rel8() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (_backend, token, _arena) = compile_float_cmp(OpCode::FloatEq, false, 1.0);
     assert_has(
         compiled_bytes(&token),
@@ -606,6 +616,7 @@ fn float_cmp_parity_jump_is_rel8() {
 /// (`emit_forward_jump('B')`) over `_cmp_guard_class` to the guard's `JNE`.
 #[test]
 fn guard_nonnull_class_forward_jump_is_rel8() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     #[repr(C)]
     struct Obj {
         typeptr: usize,
@@ -782,6 +793,7 @@ fn run_may_force(helper: extern "C" fn(i64)) -> (bool, i64, Option<i64>) {
 
 #[test]
 fn may_force_guard_not_forced_reads_failarg() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `_store_force_index` publishes `jf_force_descr` and leaves `jf_descr`
     // alone. A helper that does not force falls through `GUARD_NOT_FORCED`
     // (`CMP [jf_descr], 0`). A helper that forces copies that descr into
@@ -802,6 +814,7 @@ fn may_force_guard_not_forced_reads_failarg() {
 
 #[test]
 fn guard_not_forced_2_constant_failarg_is_hole() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `store_force_descr` → `store_info_on_descr`: an absent fail arg is
     // None → 0xFFFF, and `get_int_value` of that hole is 0. Failargs must
     // not contain Const (`compute_vars_longevity`). The live fail arg is
@@ -911,6 +924,7 @@ fn compile_cond_call_no_exception(
 
 #[test]
 fn cond_call_guard_no_exception_checks_the_call_path() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `genop_guard_guard_no_exception` / `generate_guard_no_exception`: the
     // fast path of a false `COND_CALL` emits no exception check, so a
     // pre-raised exception is still pending at `FINISH`. The call path runs
@@ -1108,6 +1122,7 @@ fn compile_cond_call_value(
 
 #[test]
 fn cond_call_fused_compare_calls_only_when_true() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `next_op_can_accept_cc` fuses `IntEq` into `CondCallN`. The fast path
     // is one not-taken `jcc` of that cc. False does not call. True calls,
     // and the input survives the callee's clobber.
@@ -1129,6 +1144,7 @@ fn cond_call_fused_compare_calls_only_when_true() {
 
 #[test]
 fn cond_call_unfused_preserves_a_live_value() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Constant predicate: `load_condition_into_cc` emits `test` and `CC_NE`.
     // A live int and a live float survive both edges. The callee clobbers
     // the managed registers, including the callee-saved ones.
@@ -1175,6 +1191,7 @@ fn cond_call_unfused_preserves_a_live_value() {
 
 #[test]
 fn cond_call_value_nonzero_skips_the_call() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `cond_call` tests `resloc` and takes the slow path on `CC_E`.
     let live_int = 0x1111_2222_3333_4444i64;
     VALUE_I_SKIP_HITS.store(0, Ordering::SeqCst);
@@ -1203,6 +1220,7 @@ fn cond_call_value_nonzero_skips_the_call() {
 
 #[test]
 fn cond_call_value_zero_writes_the_helper_result() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let helper_bits = 0x5A5A_5A5A_5A5A_5A5A_u64 as i64;
     VALUE_I_TAKE_HITS.store(0, Ordering::SeqCst);
     let (backend, token, _arena) = compile_cond_call_value(
@@ -1274,6 +1292,7 @@ fn compile_caller_saved_cond_call(
 
 #[test]
 fn cond_call_only_caller_saved_lives_survive() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // No live float. The only live core register is the add result, and
     // that register is in `save_around_call_regs`. `cond_call` selects
     // `cond_call_slowpath[1]` (`callee_only`, no floats).
@@ -1346,6 +1365,7 @@ fn compile_callee_saved_cond_call(
 
 #[test]
 fn cond_call_live_callee_saved_survives() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Four live adds. `ebx` is outside `save_around_call_regs`, so
     // `callee_only` is false. No live float. `cond_call` selects
     // `cond_call_slowpath[0]` (every core register, no floats). The
@@ -1694,6 +1714,7 @@ fn compile_cond_call_value_three_extras(
 
 #[test]
 fn cond_call_three_extras_remap_on_taken_path() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Sixteen live adds fill the GPR pool, so extras 14..=16 sit in frame
     // slots. `consider_cond_call` keeps those locations; the taken path
     // remaps them into `cond_call_register_arguments`.
@@ -1719,6 +1740,7 @@ fn cond_call_three_extras_remap_on_taken_path() {
 
 #[test]
 fn cond_call_value_i_three_extras_taken_and_not_taken() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Same spilled extras as the void form. Not-taken keeps `args[0]`;
     // taken remaps extras and writes the helper word into `resloc`.
     let func = cond_call_value_extra_clobber as *const () as usize as i64;
@@ -1785,6 +1807,7 @@ fn compile_eax_live_across_cond_call(
 
 #[test]
 fn cond_call_taken_restores_live_eax() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `after_call` leaves the CALL_I result in eax. That value is not the
     // cond-call result (`resloc` is None). `CondCallSlowPath.generate_body`
     // saves eax because it is in `should_be_saved`, then restores it after
@@ -1953,6 +1976,7 @@ fn assert_guard_failargs(backend: &DynasmBackend, frame: &majit_backend::DeadFra
 
 #[test]
 fn failure_recovery_reads_failargs_without_an_exception() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `GUARD_TRUE` fails. No pending exception, and a float fail-arg, so
     // `store_info_on_descr` selects `failure_recovery_code[2]`
     // (`exc=false`, `withfloats=true`).
@@ -1968,6 +1992,7 @@ fn failure_recovery_reads_failargs_without_an_exception() {
 
 #[test]
 fn failure_recovery_captures_a_pending_exception() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `GUARD_NO_EXCEPTION` with a float fail-arg selects
     // `failure_recovery_code[3]` (`exc=true`, `withfloats=true`).
     // `_build_failure_recovery` stores `pos_exc_value` in `jf_guard_exc`
@@ -2056,6 +2081,7 @@ extern "C" fn ret_u32() -> u32 {
 
 #[test]
 fn call_narrow_results_are_sign_or_zero_extended() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `CallBuilderX86.load_result` / `load_from_mem`: MOVSX/MOVZX/MOV32
     // on eax. A 32-bit return leaves the high half of rax clear, so a
     // missing extension is visible for every width below a word.
@@ -2096,6 +2122,7 @@ extern "C" fn ref_static() -> *mut u8 {
 
 #[test]
 fn call_ref_result_is_the_pointer_word() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // A pointer-word ref result stays in eax.
     let (backend, token, _arena) = compile_call(
         OpCode::CallR,
@@ -2120,6 +2147,7 @@ extern "C" fn neg_float(x: f64) -> f64 {
 
 #[test]
 fn call_float_result_is_read_from_xmm0() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `load_result` does not spill xmm0. FINISH reads the register
     // `after_call` bound.
     let arena = CompileArena::new();
@@ -2145,6 +2173,7 @@ extern "C" fn singlefloat_then_double(a: f32, b: f64) -> f64 {
 
 #[test]
 fn call_singlefloat_movd_does_not_clobber_a_double_source() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     // `CallBuilder64.prepare_arguments` remaps the xmm (double) arguments
@@ -2240,6 +2269,7 @@ extern "C" fn mixed_stack_args(
 
 #[test]
 fn call_stack_arguments_from_frame_slots_and_constants() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     // 10 doubles and 8 ints: past the argument registers on both ABIs, so
@@ -2334,6 +2364,7 @@ fn finish_const_float_bits(value: f64, token_id: i64) -> u64 {
 
 #[test]
 fn finish_of_a_const_float_stores_its_bits() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `consider_finish`'s `make_sure_var_in_reg` is a `FloatImmedLoc`
     // for a ConstFloat; `genop_finish`'s `save_into_mem` stores it with
     // `MOV`: `MOV_bi` when the bits fit imm32, else `_load_scratch` and
@@ -2394,6 +2425,7 @@ fn compile_threadlocalref_get(
 
 #[test]
 fn threadlocalref_get_loads_inline_from_threadlocal_ofs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     majit_backend_dynasm::jit_threadlocalref_set(8, 0x1234_5678_9abc);
     let mut backend = fresh_backend();
     let frame =
@@ -2403,6 +2435,7 @@ fn threadlocalref_get_loads_inline_from_threadlocal_ofs() {
 
 #[test]
 fn threadlocalref_get_with_a_ref_result_loads_inline() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `_consider_threadlocalref_get` takes either result kind; a CALL_R
     // reaches the same `threadlocalref_get`, not the ordinary call emitter.
     majit_backend_dynasm::jit_threadlocalref_set(8, 0x1234_5678_9abc);
@@ -2489,6 +2522,7 @@ fn backend_with_call_assembler_layout() -> DynasmBackend {
 
 #[test]
 fn call_assembler_returns_int_and_float_from_the_dead_frame() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     // `call_assembler` / `_call_assembler_load_result`: the fast path
@@ -2633,6 +2667,7 @@ fn compile_call_assembler_force_caller(
 
 #[test]
 fn call_assembler_async_force_reads_spilled_failarg() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `call_assembler` leaves the result register's jitframe home alone.
     // `AbstractLLCPU.force` only copies `jf_force_descr` into `jf_descr`.
     // The live fail arg spilled by `before_call(SAVE_ALL_REGS)` is what
@@ -2752,6 +2787,7 @@ fn compile_release_gil(
 
 #[test]
 fn call_release_gil_round_trips_errno() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `write_real_errno` / `read_real_errno`: zero, restore the saved
     // copy, then read that copy back. The thread-local container
     // survives across the three calls.
@@ -2778,6 +2814,7 @@ extern "C" fn set_last_error_and_return(code: i64) -> i64 {
 #[cfg(target_os = "windows")]
 #[test]
 fn call_release_gil_saves_last_error() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `read_real_errno` with `RFFI_SAVE_LASTERROR`: after
     // `restore_stack_pointer`, `GetLastError` runs below a fresh shadow
     // area and rax survives around it.
@@ -2821,6 +2858,7 @@ extern "C" fn set_last_error_and_return_float(code: i64) -> f64 {
 #[cfg(target_os = "windows")]
 #[test]
 fn call_release_gil_saves_last_error_float_result() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `CallBuilder64.save_result_value` for a FLOAT result is one
     // `MOVSD [rsp], xmm0` (and `restore_result_value` the reverse) around
     // `GetLastError`; rax is not saved.
@@ -2987,6 +3025,7 @@ fn run_wb_trace(
 /// does not run, and the store completes.
 #[test]
 fn write_barrier_flag_clear_falls_through() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut gc = MiniMarkGC::new();
     let tid = gc.register_type(majit_gc::TypeInfo::object(16));
     let old = majit_gc::GcAllocator::alloc_oldgen_typed(&mut gc, tid, 16);
@@ -3055,6 +3094,7 @@ fn write_barrier_flag_clear_falls_through() {
 /// Flag set, cards not set: the slow path calls the helper once for this object.
 #[test]
 fn write_barrier_flag_set_calls_helper() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut gc = MiniMarkGC::new();
     let tid = gc.register_type(majit_gc::TypeInfo::object(16));
     let old = majit_gc::GcAllocator::alloc_oldgen_typed(&mut gc, tid, 16);
@@ -3117,6 +3157,7 @@ fn write_barrier_flag_set_calls_helper() {
 /// exactly one card bit is set.
 #[test]
 fn write_barrier_cards_set_marks_one_bit() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     const LENGTH: usize = 17024;
     let mut gc = MiniMarkGC::new();
     let item_size = std::mem::size_of::<GcRef>();
@@ -3307,6 +3348,7 @@ fn shadow_top() -> usize {
 
 #[test]
 fn check_memory_error_nonzero_falls_through() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (backend, token, _arena) = compile_check_memory_error();
     let top = shadow_top();
     let frame = backend.execute_token(&token, &[Value::Int(7)]);
@@ -3317,6 +3359,7 @@ fn check_memory_error_nonzero_falls_through() {
 
 #[test]
 fn check_memory_error_null_propagates() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (backend, token, _arena) = compile_check_memory_error();
     // `generate_propagate_error_64` clears the process-wide exception cells.
     let _lock = lock_exception_cells();
@@ -3635,7 +3678,6 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             "mov rsi, 0x2222222222222222",
             "mov r12, 0x3333333333333333",
             "mov rcx, r13",
-            "xor edx, edx",
             "sub rsp, 32",
             "call r14",
             "add rsp, 32",
@@ -3654,6 +3696,7 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             in("r13") head_addr,
             in("r14") entry,
             in("r15") slots_ptr,
+            inout("rdx") threadlocal_addr() => _,
             clobber_abi("win64"),
         );
         #[cfg(not(target_os = "windows"))]
@@ -3665,7 +3708,6 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             "mov rbx, 0x1111111111111111",
             "mov r12, 0x3333333333333333",
             "mov rdi, r13",
-            "xor esi, esi",
             "call r14",
             "mov rax, rbx",
             "mov [r15 + 24], rax",
@@ -3678,6 +3720,7 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             in("r13") head_addr,
             in("r14") entry,
             in("r15") slots_ptr,
+            inout("rsi") threadlocal_addr() => _,
             clobber_abi("sysv64"),
         );
     }
@@ -3693,6 +3736,7 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
 
 #[test]
 fn bridge_frame_depth_reallocates_when_short() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (mut backend, token, inputargs, arena) = compile_guarded_loop(0);
     let (loop_depth, loop_size) = frame_info_words(&token);
     let i0 = inputargs[0].opref();
@@ -3721,6 +3765,7 @@ fn bridge_frame_depth_reallocates_when_short() {
 
 #[test]
 fn bridge_frame_depth_skips_when_deep() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (mut backend, token, inputargs, arena) = compile_guarded_loop(BRIDGE_LIVE_INTS);
     let (loop_depth, _) = frame_info_words(&token);
     let i0 = inputargs[0].opref();
@@ -3741,6 +3786,14 @@ fn bridge_frame_depth_skips_when_deep() {
         "jl is not taken when the entry frame is already deep enough"
     );
     call_entry_check_spills(&token, loop_depth as usize, 7);
+}
+
+/// The second argument `execute_token` passes to compiled code
+/// (`jit_threadlocalref_base`). The `_call_header` shadow-stack push reads
+/// the JIT root-stack top through it.
+fn threadlocal_addr() -> usize {
+    majit_gc::shadow_stack::get_root_stack_top_addr();
+    majit_rlib::rthread::threadlocalref_addr() as usize
 }
 
 /// Enter a finish loop from inline asm and check every callee-saved GPR
@@ -3833,7 +3886,6 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             "mov r14, 0x7777777777777777",
             "mov r15, 0x8888888888888888",
             "mov rcx, [rsp + 32]",
-            "xor edx, edx",
             "mov rax, [rsp + 40]",
             "call rax",
             "mov r11, [rsp + 48]",
@@ -3866,6 +3918,7 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             in("r13") head_addr,
             in("r14") entry,
             in("r15") got_ptr,
+            inout("rdx") threadlocal_addr() => _,
             clobber_abi("win64"),
         );
         #[cfg(not(target_os = "windows"))]
@@ -3893,7 +3946,6 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             "mov r14, 0x7777777777777777",
             "mov r15, 0x8888888888888888",
             "mov rdi, [rsp + 32]",
-            "xor esi, esi",
             "mov rax, [rsp + 40]",
             "call rax",
             "mov r11, [rsp + 48]",
@@ -3920,6 +3972,7 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             in("r13") head_addr,
             in("r14") entry,
             in("r15") got_ptr,
+            inout("rsi") threadlocal_addr() => _,
             clobber_abi("sysv64"),
         );
     }
@@ -3954,6 +4007,7 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
 
 #[test]
 fn finish_loop_preserves_callee_saves() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut backend = fresh_backend();
     let token = compile_input_finish(&mut backend, &arena);
@@ -3974,10 +4028,12 @@ fn compile_input_finish(backend: &mut DynasmBackend, arena: &CompileArena) -> Ji
 }
 
 /// `_call_header_shadowstack` pushes through `ebx`; `_call_footer` does
-/// `MOV eax, ebp` and then `_call_footer_shadowstack`, which is
-/// `SUB_ji8(rst, 16)` or `MOV ebx, rst; SUB [ebx], 16`.
+/// `MOV eax, ebp` and then `_call_footer_shadowstack`. The root-stack top
+/// is a `pypy_threadlocal_s` word, so the footer is
+/// `MOV ebx, [esp + THREADLOCAL_OFS]; SUB [ebx + tlfield], 16`.
 #[test]
 fn shadowstack_header_and_footer_go_through_ebx() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut backend = fresh_backend();
     let token = compile_input_finish(&mut backend, &arena);
@@ -3989,18 +4045,30 @@ fn shadowstack_header_and_footer_go_through_ebx() {
     ]
     .concat();
     assert_has(code, &header, "MOV [ebx], 1; MOV [ebx+8], ebp; ADD ebx, 16");
-    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
+    let tl_ofs = majit_backend_dynasm::arch::THREADLOCAL_OFS as i32;
+    let top_ofs = majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32;
+    // MOV rax, rbp
     let mut footer = vec![0x48, 0x89, 0xE8];
-    if i32::try_from(rst).is_ok() {
-        footer.extend_from_slice(&[0x48, 0x83, 0x2C, 0x25]);
-        footer.extend_from_slice(&(rst as i32).to_le_bytes());
-        footer.push(0x10);
+    // MOV rbx, [rsp + THREADLOCAL_OFS]
+    if let Ok(disp) = i8::try_from(tl_ofs) {
+        footer.extend_from_slice(&[0x48, 0x8B, 0x5C, 0x24, disp as u8]);
     } else {
-        footer.extend_from_slice(&[0x48, 0xBB]);
-        footer.extend_from_slice(&rst.to_le_bytes());
-        footer.extend_from_slice(&[0x48, 0x83, 0x2B, 0x10]);
+        footer.extend_from_slice(&[0x48, 0x8B, 0x9C, 0x24]);
+        footer.extend_from_slice(&tl_ofs.to_le_bytes());
     }
-    assert_has(code, &footer, "MOV eax, ebp; then SUB [rootstacktop], 16");
+    // SUB qword [rbx + TLFIELD_JF_ROOT_STACK_TOP_OFS], 16
+    if let Ok(disp) = i8::try_from(top_ofs) {
+        footer.extend_from_slice(&[0x48, 0x83, 0x6B, disp as u8]);
+    } else {
+        footer.extend_from_slice(&[0x48, 0x83, 0xAB]);
+        footer.extend_from_slice(&top_ofs.to_le_bytes());
+    }
+    footer.push(0x10);
+    assert_has(
+        code,
+        &footer,
+        "MOV eax, ebp; MOV ebx, [esp + THREADLOCAL_OFS]; SUB [ebx + root_stack_top], 16",
+    );
 }
 
 fn count_bytes(code: &[u8], needle: &[u8]) -> usize {
@@ -4030,6 +4098,7 @@ fn assert_stack_probe(code: &[u8]) {
 /// share this one test.
 #[test]
 fn stack_check_slowpath_once_per_process() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     STACK_END.store(0, Ordering::Release);
     STACK_LENGTH.store(usize::MAX, Ordering::Release);
     let _restore = StackProbeGuard;
@@ -4169,6 +4238,7 @@ fn store_sum(obj: OpRef, sum: OpRef, pos: u32, arena: &CompileArena) -> Op {
 /// after the bump, so it has to survive the allocation.
 #[test]
 fn call_malloc_nursery_fits_and_keeps_live_int() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut backend = nursery_backend(1 << 20, 1 << 20);
     let a = OpRef::input_arg_int(0);
@@ -4237,6 +4307,7 @@ fn call_malloc_nursery_fits_and_keeps_live_int() {
 /// `malloc_slowpath_fixed`; the live sum is stored afterwards.
 #[test]
 fn call_malloc_nursery_overflow_keeps_live_int() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut backend = nursery_backend(4096, 1 << 20);
     let a = OpRef::input_arg_int(0);
@@ -4274,6 +4345,7 @@ fn call_malloc_nursery_overflow_keeps_live_int() {
 /// the first item.
 #[test]
 fn call_malloc_nursery_varsize_small_and_large() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut gc = MiniMarkGC::with_config(majit_gc::collector::GcConfig {
         nursery_size: 1 << 20,
         large_object_threshold: 4096,
@@ -4393,6 +4465,7 @@ fn run_varsize_string_kind(kind: i64, base_size: usize, itemsize: usize, length:
 
 #[test]
 fn call_malloc_nursery_varsize_str_and_unicode_slowpaths() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     run_varsize_string_kind(1, majit_backend::BUILTIN_STR_TOKEN_BASE_SIZE, 1, 140_000);
     run_varsize_string_kind(2, 16, 4, 140_000);
 }
@@ -4465,6 +4538,7 @@ fn run_varsize_from_add(length_lives: bool, len_a: i64, len_b: i64) -> (majit_ir
 
 #[test]
 fn call_malloc_nursery_varsize_length_dies_and_stays() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (ptr, array_tid, _len) = run_varsize_from_add(false, 1, 2);
     assert!(!ptr.is_null());
     assert!(majit_gc::can_move(ptr), "length 3 stays in the nursery");
@@ -4525,6 +4599,7 @@ fn run_varsize_frame(nursery_size: usize, alloc_size: i64) -> majit_ir::GcRef {
 /// `malloc_cond_varsize_frame` bump, and the same op when the size does not fit.
 #[test]
 fn call_malloc_nursery_varsize_frame_fit_and_overflow() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let ptr = run_varsize_frame(1 << 20, 32);
     assert!(!ptr.is_null());
     assert!(majit_gc::can_move(ptr));
@@ -4575,6 +4650,7 @@ fn gc_store(base: OpRef, ofs: i64, value: OpRef, size: i64, pos: u32, arena: &Co
 /// must hold the updated pointer, with the marker still in the first word.
 #[test]
 fn call_malloc_nursery_slowpath_updates_live_ref() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let (mut backend, tid) = nursery_backend_with_simple(4096, 1 << 20, 64);
     let young = OpRef::ref_op(1);
@@ -4622,6 +4698,7 @@ fn call_malloc_nursery_slowpath_updates_live_ref() {
 /// until `malloc_cond_varsize_frame` clears the word.
 #[test]
 fn call_malloc_nursery_varsize_frame_fast_path_header_word() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let (mut backend, tid) = nursery_backend_with_simple(1 << 20, 1 << 20, 64);
     let size = OpRef::input_arg_int(0);
@@ -4689,6 +4766,7 @@ fn call_malloc_nursery_varsize_frame_fast_path_header_word() {
 /// header word lets the collection promote the object and rewrite it.
 #[test]
 fn call_malloc_nursery_varsize_frame_live_ref_across_recycled_header() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let (mut backend, tid) = nursery_backend_with_simple(4096, 1 << 20, 64);
     let size = OpRef::input_arg_int(0);
@@ -4830,6 +4908,7 @@ fn run_zero_array_at(nbytes: i64, start: i64, start_in_reg: bool, base_const: bo
 
 #[test]
 fn zero_array_unroll_and_memset_leave_neighbors() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for nbytes in [0, 8, 16, 24, 136, ZERO_ARRAY_UNROLL_LIMIT + 16] {
         run_zero_array(nbytes, 0, false);
     }
@@ -4838,6 +4917,7 @@ fn zero_array_unroll_and_memset_leave_neighbors() {
 
 #[test]
 fn zero_array_immediate_base() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `addr_add` with an `ImmedLoc` base: inline stores and the memset
     // destination, with an immediate and a register start.
     for nbytes in [24, ZERO_ARRAY_UNROLL_LIMIT + 16] {
@@ -4848,6 +4928,7 @@ fn zero_array_immediate_base() {
 
 #[test]
 fn zero_array_displacement_crosses_i32() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The first 16-byte store sits just below `i32::MAX`; the second is
     // above it and must go through the scratch register
     // (`_fix_static_offset_64_m`), not wrap to a negative displacement.
@@ -4939,6 +5020,7 @@ fn run_zero_array_variable_length(
 
 #[test]
 fn zero_array_memset_variable_length() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for len_itemsize in [1, 8] {
         for use_length_after in [false, true] {
             run_zero_array_variable_length(40, 3, len_itemsize, use_length_after);
@@ -5089,6 +5171,7 @@ fn int_args(n: i64, arena: &CompileArena) -> (Vec<Operand>, Vec<Type>) {
 
 #[test]
 fn call_subtract_esp_aligned_passes_args() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let (args, types) = int_args(0, &arena);
@@ -5182,6 +5265,7 @@ fn compile_add_fresh(imm: i64, input: i64) -> (i64, i64) {
 /// register, LEA when the sum is a fresh register. Both wrap.
 #[test]
 fn int_add_reuses_lhs_or_leas_into_a_fresh_reg() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(compile_add_regs(20, 22), 42);
     assert_eq!(compile_add_regs(i64::MAX, 1), i64::MIN);
     let (sum, saved) = compile_add_fresh(3, 10);
@@ -5193,6 +5277,7 @@ fn int_add_reuses_lhs_or_leas_into_a_fresh_reg() {
 /// `flush_cc` materialises every comparison condition into a register.
 #[test]
 fn flush_cc_materializes_every_condition() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cases = [
         (OpCode::IntLt, -2, -1, 1),
         (OpCode::IntLt, 2, 2, 0),
@@ -5246,6 +5331,7 @@ fn imm_base_encoded(code: &[u8], addr: i64) -> bool {
 /// set pushes that immediate and calls the helper.
 #[test]
 fn write_barrier_immediate_base_checks_the_flag_byte() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for clear_flag in [true, false] {
         let mut gc = MiniMarkGC::new();
         let tid = gc.register_type(majit_gc::TypeInfo::object(16));
@@ -5299,6 +5385,7 @@ fn write_barrier_immediate_base_checks_the_flag_byte() {
 /// word still classifies the exit.
 #[test]
 fn finish_returns_ref_and_float() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let mut gc = MiniMarkGC::new();
     let tid = gc.register_type(majit_gc::TypeInfo::object(16));
@@ -5343,6 +5430,7 @@ fn finish_returns_ref_and_float() {
 /// and `check_unrelocated_jump_target` fails the compile.
 #[test]
 fn jump_to_another_loop_target_token() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = fresh_backend();
@@ -5412,6 +5500,7 @@ fn read_i64_unaligned(ptr: *const u8) -> i64 {
 /// through the scratch register. The index is an input, not a constant.
 #[test]
 fn gc_store_indexed_immediate_values_round_trip_memory() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let values = [0i64, -1, 0x7fff_ffff, 0x1_0000_0000];
     let sizes = [1i64, 2, 4, 8];
     let factors = [1i64, 8];
@@ -5490,6 +5579,7 @@ fn gc_store_indexed_immediate_values_round_trip_memory() {
 /// `ImmedLoc` index is covered by the `x86::assembler` unit tests.
 #[test]
 fn gc_store_indexed_constant_index_stores_registers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     const N: usize = 12;
     let mut storage = vec![0xA5u8; 512];
     let base_ptr = storage.as_mut_ptr();
@@ -5585,6 +5675,7 @@ fn gc_store_indexed_constant_index_stores_registers() {
 /// sign: `emit_gc_load_or_indexed` folds the index into a GC_LOAD offset.
 #[test]
 fn gc_load_indexed_constant_index_reads_memory() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut storage = [0u8; 64];
     for (i, byte) in storage.iter_mut().enumerate() {
         *byte = 0x80 | i as u8;
@@ -5708,6 +5799,7 @@ fn has_cmp_frame_imm0(code: &[u8]) -> bool {
 
 #[test]
 fn spilled_guard_true_and_false_read_frame() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The guarded box is input + 7.
     let (pass, value, code) = spilled_guard_trace(OpCode::GuardTrue, 0);
     assert!(pass, "GUARD_TRUE of 7 must finish");
@@ -5735,6 +5827,7 @@ fn spilled_guard_true_and_false_read_frame() {
 /// would send 4096 and 0x10000 to offset 0, which stays poisoned.
 #[test]
 fn gc_load_store_negative_and_large_displacements() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let offsets = [-8i64, 4096, 0x10000];
     let values = [0x1111i64, 0x2222, 0x3333];
     let mut storage = vec![0xA5u8; 8 + 0x10000 + 8];
@@ -5824,6 +5917,7 @@ fn singlefloat_roundtrip(input: f64) -> f64 {
 /// keeps its sign bit.
 #[test]
 fn singlefloat_casts_round_trip_bits() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cases = [1.5f64, 0.1, -0.0];
     for input in cases {
         let expect_bits = i64::from((input as f32).to_bits());
@@ -5963,6 +6057,7 @@ fn threadlocal_arg1_load() -> Vec<u8> {
 
 #[test]
 fn call_assembler_frame_goes_straight_into_arg0() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `_call_assembler_emit_call` → `simple_call(addr, [argloc, threadlocal_loc])`.
     // `handle_call_assembler` leaves the callee frame in ecx. On Win64 that
     // register is `ARGUMENTS_GPR[0]`, so the remap is a self-move and the
@@ -6164,6 +6259,7 @@ fn compile_indirect_call(
 
 #[test]
 fn residual_call_register_fnloc_is_call_reg() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // No integer arguments: `prepare_arguments` places the fnloc in
     // `ARGUMENTS_GPR[0]` (ecx on Win64). The `IntAdd` result already lives
     // there, so the call is `call rcx` with no `mov rax`.
@@ -6224,6 +6320,7 @@ fn residual_call_register_fnloc_is_call_reg() {
 
 #[test]
 fn residual_call_frame_fnloc_moves_into_an_argument_register() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The function pointer is an untouched input, so its location is the
     // frame slot. `CallBuilderX86.__init__` appends it to the arguments all
     // the same, and `prepare_arguments` moves it into the next free
@@ -6262,6 +6359,7 @@ fn residual_call_frame_fnloc_moves_into_an_argument_register() {
 
 #[test]
 fn residual_call_fnloc_survives_errno_and_lasterror() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `write_real_errno` / `read_real_errno`, including Win64
     // `RFFI_READSAVED_LASTERROR` / `RFFI_SAVE_LASTERROR`. The fnloc is not
     // sitting in rax across that sequence.
@@ -6430,6 +6528,7 @@ fn run_immediate_call(func: i64) -> (i64, Vec<u8>) {
 
 #[test]
 fn follow_jump_calls_the_final_e9_target() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Two leading `E9 rel32` jumps, then `mov eax, 123; ret`.
     // `follow_jump` calls the body, not either thunk.
     let page = alloc_rwx(4096);
@@ -6463,6 +6562,7 @@ fn follow_jump_calls_the_final_e9_target() {
 
 #[test]
 fn follow_jump_stops_on_a_non_e9_prefix() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `EB 05` skips an `E9` to the wrong body and lands on an `E9` to
     // `mov eax, 123; ret`. Only a leading `E9` is followed, so the
     // immediate is the thunk itself.
@@ -6506,6 +6606,7 @@ fn follow_jump_stops_on_a_non_e9_prefix() {
 /// EDX when the result claims it. All fourteen stay live past the multiply.
 #[test]
 fn uint_mul_high_with_every_operand_register() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     const N: usize = 14;
     let inputs: Vec<i64> = (0..N as i64)
         .map(|k| (0x9E37_79B9_7F4A_7C15u64 as i64).wrapping_mul(k + 3))
@@ -6583,6 +6684,7 @@ fn uint_mul_high_with_every_operand_register() {
 /// the argument is an immediate address and the op is one `INC` of that word.
 #[test]
 fn increment_debug_counter_increments_the_word() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     static COUNTER: AtomicI64 = AtomicI64::new(0);
     let addr = &COUNTER as *const AtomicI64 as i64;
     let arena = CompileArena::new();
@@ -6613,6 +6715,7 @@ fn increment_debug_counter_increments_the_word() {
 /// silently dropped.
 #[test]
 fn removed_operation_reaching_the_backend_is_not_implemented() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let mut backend = DynasmBackend::new();
@@ -6646,6 +6749,7 @@ fn removed_operation_reaching_the_backend_is_not_implemented() {
 /// 64-bit immediate.
 #[test]
 fn gc_load_store_take_register_and_wide_offsets() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     const WIDE: i64 = 1 << 33;
     const BIG: i64 = 0x1234_5678_9abc_def0;
     let mut buf = [0i64; 4];

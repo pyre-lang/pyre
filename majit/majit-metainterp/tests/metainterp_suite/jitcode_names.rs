@@ -32,6 +32,7 @@ fn bump_named_cell(cell: usize) -> i64 {
 
 #[test]
 fn an_inline_helper_names_its_source_function() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     let jitcode = __majit_inline_jitcode_bump_named_cell_with_asm(&mut asm);
     assert_eq!(
@@ -94,6 +95,7 @@ fn build_named_dispatch() -> JitCode {
 
 #[test]
 fn the_dispatch_jitcode_names_the_machine_function() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         build_named_dispatch().name(),
         "named_dispatch",
@@ -115,6 +117,7 @@ fn arm_names(dispatch: &JitCode) -> Vec<String> {
 
 #[test]
 fn each_arm_subjitcode_names_the_arm_it_came_from() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch = build_named_dispatch();
     let names = arm_names(&dispatch);
     // OP_NOP is ArmPattern::Nop and emits nothing in this frame.
