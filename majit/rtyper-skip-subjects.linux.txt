@@ -1832,6 +1832,8 @@ two-phase-rtype-skipped	pyre_interpreter::eval::<Impl>::load_local_checked_value
 two-phase-rtype-skipped	pyre_interpreter::gateway::builtin_code_fn_eq
 two-phase-rtype-skipped	pyre_interpreter::pyframe::deref_name_and_kind
 two-phase-rtype-skipped	pyre_interpreter::type_methods::complex_component_spec
+two-phase-rtype-skipped	pyre_module::module::_queue::parse_timeout
+two-phase-rtype-skipped	pyre_module::module::_queue::simplequeue_get
 two-phase-rtype-skipped	pyre_object::dictmultiobject::<Impl>::equivalent
 two-phase-rtype-skipped	pyre_object::float_array::<Impl>::from_vec
 two-phase-rtype-skipped	pyre_object::int_array::<Impl>::from_vec
