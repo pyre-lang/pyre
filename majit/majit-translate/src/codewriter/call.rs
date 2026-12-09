@@ -3084,7 +3084,7 @@ impl GraphStore {
                     op,
                     builtin_wrappers,
                     |target| self.registered_direct_callee(target),
-                    |_, _| Vec::new(),
+                    |_| Vec::new(),
                 ));
             }
         }
@@ -4374,6 +4374,32 @@ impl StoreCore {
             }
         }
         None
+    }
+
+    /// Family row `materialize_deferred_indirect_families` stored
+    /// (`impls_for_family_key` / `FunctionReprBase.call`
+    /// `row_of_graphs.values()` / `description.py CallFamily`). The
+    /// two-phase prepass runs before `lower_registered_indirect_calls`
+    /// consumes `family_key`; leftover `IndirectCall { graphs: None }`
+    /// sites resolve through this same table.
+    pub(crate) fn all_impls_for_family(&self, key: &IndirectFamilyKey) -> Vec<CallPath> {
+        for pass in self.passes.iter().rev() {
+            match pass {
+                StorePass::MaterializeIndirectFamilies {
+                    trait_method_impls,
+                    fnptr_field_impls,
+                }
+                | StorePass::LowerIndirectCalls {
+                    trait_method_impls,
+                    fnptr_field_impls,
+                    ..
+                } => {
+                    return impls_for_family_key(trait_method_impls, fnptr_field_impls, key);
+                }
+                StorePass::ReplaceForceVirtualizable => {}
+            }
+        }
+        Vec::new()
     }
 
     /// Every registered alias spelling (one entry per `CallPath`, not per
@@ -11767,7 +11793,7 @@ impl CallControl {
             op,
             builtin_wrappers,
             |_| None,
-            |trait_root, method_name| self.all_impls_for_indirect(trait_root, method_name),
+            |key| self.all_impls_for_family(key),
         )
     }
 
@@ -11775,13 +11801,14 @@ impl CallControl {
     /// `funcobj.graph`. Indirect: attached `c_graphs` family, empty
     /// family → builtin wrappers, unknown family → residual (empty).
     /// `IndirectCall` without `graphs` uses `family_key` through
-    /// `resolve_indirect` (`all_impls_for_indirect` / `rpbc.py c_graphs =
-    /// row_of_graphs.values()`).
+    /// `resolve_indirect` (`all_impls_for_family` / `rpbc.py c_graphs =
+    /// row_of_graphs.values()`). DynTrait and FnPtrField both consult
+    /// that callback (`description.py CallFamily` / `FunctionDesc.pycall`).
     pub(crate) fn graphs_from_call_op(
         op: &SpaceOperation,
         builtin_wrappers: &[CallPath],
         resolve_direct: impl Fn(&CallTarget) -> Option<CallPath>,
-        resolve_indirect: impl Fn(&str, &str) -> Vec<CallPath>,
+        resolve_indirect: impl Fn(&IndirectFamilyKey) -> Vec<CallPath>,
     ) -> Vec<CallPath> {
         match &op.kind {
             OpKind::IndirectCall {
@@ -11789,13 +11816,10 @@ impl CallControl {
             } => match graphs {
                 Some(graphs) if graphs.is_empty() => builtin_wrappers.to_vec(),
                 Some(graphs) => graphs.to_vec(),
-                None => match family_key.as_ref() {
-                    Some(IndirectFamilyKey::DynTrait {
-                        trait_root,
-                        method_name,
-                    }) => resolve_indirect(trait_root, method_name),
-                    Some(IndirectFamilyKey::FnPtrField { .. }) | None => Vec::new(),
-                },
+                None => family_key
+                    .as_ref()
+                    .map(resolve_indirect)
+                    .unwrap_or_default(),
             },
             OpKind::Call { target, .. } => resolve_direct(target).into_iter().collect(),
             _ => Vec::new(),

@@ -8647,20 +8647,53 @@ fn annotation_from_legacy_call_arg(
 }
 
 /// One cell per formal: a lowered constant's `immutablevalue`, else the
-/// declared noconst formal (`derive_subject_inputcells`).
+/// declared formal (`derive_subject_inputcells`). IndirectCall args are
+/// the member formals in order: DynTrait keeps the receiver at args[0]
+/// (`keep_dyn_call_receiver`); FnPtrField is `simple_call(funcptr, *args)`
+/// (`stored_fnptr_simple_call` / `FunctionReprBase.call`).
+/// `lower_registered_indirect_calls` does not rewrite args.
+struct RecoveredCallCells {
+    cells: Vec<SomeValue>,
+    from_fallback: Vec<bool>,
+}
+
 fn recover_legacy_call_cells(
     caller_body: &LegacyGraph,
     args: &[LinkArg],
     formals: &[SomeValue],
     call_registry: &CallRegistry,
-) -> Vec<SomeValue> {
+) -> RecoveredCallCells {
     let n = formals.len().min(args.len());
-    (0..n)
-        .map(|i| {
-            annotation_from_legacy_call_arg(caller_body, &args[i], call_registry)
-                .unwrap_or_else(|| formals[i].clone())
-        })
-        .collect()
+    let mut cells = Vec::with_capacity(n);
+    let mut from_fallback = Vec::with_capacity(n);
+    for i in 0..n {
+        match annotation_from_legacy_call_arg(caller_body, &args[i], call_registry) {
+            Some(cell) => {
+                cells.push(cell);
+                from_fallback.push(false);
+            }
+            None => {
+                cells.push(formals[i].clone());
+                from_fallback.push(true);
+            }
+        }
+    }
+    RecoveredCallCells {
+        cells,
+        from_fallback,
+    }
+}
+
+/// `model.py not_const` leaves `SomePBC` / `SomeNone` constants in
+/// place. A leftover non-const-define whose fallback formal is
+/// `is_constant()` or a singleton-description `SomePBC` cannot drop
+/// the callee's constant. A noconst formal (`SomeString`, `SomeBool`)
+/// unions with the current startblock cell and drops it.
+fn cell_is_constant_pbc(cell: &SomeValue) -> bool {
+    if cell.is_constant() {
+        return true;
+    }
+    matches!(cell, SomeValue::PBC(pbc) if pbc.descriptions.len() == 1)
 }
 
 fn startblock_input_cells(graph: &crate::flowspace::model::GraphRef) -> Option<Vec<SomeValue>> {
@@ -8766,8 +8799,11 @@ fn recursivecall_unioned_startblock(
 /// `mergeinputargs`. Upstream aborts on annotation failure, so it never
 /// has executable annotate-skipped callers. Cutover still emits those
 /// callers through the legacy lowerer; this bridge is `recursivecall`
-/// from those leftover GraphStore sites. Remove it with the legacy
-/// lowering, leaving all calls to flow through `recursivecall`.
+/// from those leftover GraphStore sites. Direct Call and IndirectCall
+/// families (`all_impls_for_family` / `FunctionReprBase.call` `c_graphs`
+/// / `description.py CallFamily`) union recovered argument cells.
+/// Remove it with the legacy lowering, leaving all calls to flow
+/// through `recursivecall`.
 fn annotate_legacy_callee_entries(
     call_registry: &CallRegistry,
     function_graphs: &crate::codewriter::call::GraphStore,
@@ -8785,7 +8821,7 @@ fn annotate_legacy_callee_entries(
     while !pending.is_empty() {
         pending.sort_by_cached_key(|path| path.display_name());
         let callers = std::mem::take(&mut pending);
-        let mut sites: Vec<(crate::parse::CallPath, Vec<SomeValue>)> = Vec::new();
+        let mut sites: Vec<(crate::parse::CallPath, RecoveredCallCells)> = Vec::new();
         for caller in callers {
             if !scanned.insert(caller.clone()) {
                 continue;
@@ -8802,7 +8838,7 @@ fn annotate_legacy_callee_entries(
                         op,
                         builtin_wrapper_graphs,
                         |t| function_graphs.registered_direct_callee(t),
-                        |_, _| Vec::new(),
+                        |key| function_graphs.all_impls_for_family(key),
                     ) {
                         let path = function_graphs.canonical_path(&callee);
                         {
@@ -8849,7 +8885,32 @@ fn annotate_legacy_callee_entries(
             let Some(current) = startblock_input_cells(&graph) else {
                 continue;
             };
-            let unioned = match union_startblock_cells(&current, &recovered) {
+            if let Some(pos) =
+                recovered
+                    .from_fallback
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, is_fallback)| {
+                        (*is_fallback && recovered.cells.get(i).is_some_and(cell_is_constant_pbc))
+                            .then_some(i)
+                    })
+            {
+                let session_at_entry = SubjectSessionSnapshot::capture(call_registry);
+                record_legacy_redrive_failure(
+                    call_registry,
+                    function_graphs,
+                    path,
+                    graph_key,
+                    format!(
+                        "leftover call arg {pos} is not a const-define into a constant fallback cell"
+                    ),
+                    phase_a_reasons,
+                    &mut pending,
+                    &session_at_entry,
+                );
+                continue;
+            }
+            let unioned = match union_startblock_cells(&current, &recovered.cells) {
                 Ok(None) => continue,
                 Ok(Some(unioned)) => unioned,
                 Err(err) => {
@@ -14719,11 +14780,19 @@ mod tests {
     /// `stack_base`-shaped getter: one Int formal returned. Live Signed
     /// the legacy walker types and the real path must keep paired.
     fn int_identity_getter(name: &str) -> LegacyGraph {
+        typed_identity_getter(name, ValueType::Int, ConcreteType::Signed)
+    }
+
+    fn str_identity_getter(name: &str) -> LegacyGraph {
+        typed_identity_getter(name, ValueType::Str, ConcreteType::GcRef)
+    }
+
+    fn typed_identity_getter(name: &str, ty: ValueType, ct: ConcreteType) -> LegacyGraph {
         let mut graph = LegacyGraph::new(name);
         let vars = mint_vars(&mut graph, 2);
         let v1 = vars[1].clone();
-        setbinding(&v1, ValueType::Int);
-        crate::model::FunctionGraph::set_concretetype_of_inline(&v1, ConcreteType::Signed);
+        setbinding(&v1, ty.clone());
+        crate::model::FunctionGraph::set_concretetype_of_inline(&v1, ct);
         let exceptblock = graph.blocks[2].clone();
         let startblock = Block {
             id: graph.startblock,
@@ -14732,7 +14801,7 @@ mod tests {
                 result: Some(v1.clone()),
                 kind: crate::model::OpKind::Input {
                     name: "x".into(),
-                    ty: ValueType::Int,
+                    ty,
                     class_root: None,
                     param: None,
                 },
@@ -14865,6 +14934,266 @@ mod tests {
             "a callee whose annotate-skipped caller passes the same constant is not re-driven"
         );
         assert!(registry.two_phase().annotate_skipped.get(&shared).is_none());
+    }
+
+    fn seed_two_phase_subject_cell(
+        registry: &CallRegistry,
+        graphs: &crate::codewriter::call::GraphStore,
+        path: &crate::parse::CallPath,
+        cell: SomeValue,
+    ) -> crate::flowspace::model::Hlvalue {
+        let (annotator, _) = registry.ensure_session().unwrap();
+        let legacy = graphs.get(path).unwrap();
+        let RegularSeed::Cached(lifted) =
+            seed_regular_lift(&legacy, registry, graphs, path).unwrap()
+        else {
+            panic!("fixture must share its FunctionDesc cache graph");
+        };
+        let graph = lifted.graph.clone();
+        let start = graph.borrow().startblock.clone();
+        annotator.addpendingblock(&graph, &start, &[Some(cell)]);
+        annotator.complete_pending_blocks().unwrap();
+        let input = graph.borrow().getargs()[0].clone();
+        registry.two_phase().insert_subject(
+            path.clone(),
+            crate::translator::rtyper::call_registry::TwoPhaseSubject {
+                graph_key: GraphKey::of(&graph),
+                graph,
+                pygraph: None,
+                value_to_var: lifted.value_to_var,
+                value_to_var_candidates: lifted.value_to_var_candidates,
+                constant_concretetypes: lifted.constant_concretetypes,
+                constant_hlvalues: lifted.constant_hlvalues,
+                block_map: lifted.block_map,
+            },
+        );
+        input
+    }
+
+    /// Leftover `IndirectCall { graphs: None, family_key: DynTrait }`
+    /// unions the family member (`FunctionReprBase.call` /
+    /// `description.py CallFamily` / `FunctionDesc.pycall`).
+    #[test]
+    fn leftover_dyntrait_indirect_call_generalizes_family_member() {
+        let _lock = anchor_lock();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let mut cc = crate::codewriter::call::CallControl::new();
+        let member_source = int_identity_getter("shared");
+        *member_source.block(member_source.startblock).inputargs[0]
+            .annotation
+            .borrow_mut() = None;
+        cc.register_trait_method("apply", Some("Fn"), "Impl", member_source);
+        cc.find_all_graphs_for_tests();
+        let member = crate::parse::CallPath::for_impl_method("Impl", "apply");
+        let caller = crate::parse::CallPath::from_segments(["owner", "legacy_caller"]);
+        let mut source = LegacyGraph::new("legacy_caller");
+        let bb = source.startblock;
+        let other = source.push_op_var(bb, OpKind::ConstInt(5), true).unwrap();
+        let funcptr = source.alloc_value_var();
+        let result = source
+            .push_op_var(
+                bb,
+                OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![other],
+                    graphs: None,
+                    family_key: Some(crate::model::IndirectFamilyKey::dyn_trait("Fn", "apply")),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        source.set_return(bb, Some(result));
+        cc.function_graphs_mut().insert(caller.clone(), source);
+        let graphs = cc.function_graphs().clone();
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+            .expect("register callable identities");
+        let (annotator, _) = registry.ensure_session().unwrap();
+        let cell = annotator
+            .bookkeeper
+            .immutablevalue(&ConstValue::Int(2))
+            .unwrap();
+        let input = seed_two_phase_subject_cell(&registry, &graphs, &member, cell);
+        registry
+            .two_phase()
+            .annotate_skipped
+            .insert(caller, "fixture: caller annotation rolled back".into());
+        assert!(annotator.annotation(&input).unwrap().const_().is_some());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        assert!(
+            annotator.annotation(&input).unwrap().const_().is_none(),
+            "a leftover DynTrait indirect call must generalize the family member"
+        );
+        assert!(registry.two_phase().annotate_skipped.get(&member).is_none());
+    }
+
+    /// A leftover non-const-define whose fallback formal is a singleton
+    /// `SomePBC` cannot keep that constant (`model.py not_const`).
+    #[test]
+    fn leftover_variable_arg_into_pbc_constant_marks_callee_rtype_skipped() {
+        let _lock = anchor_lock();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let callee = crate::parse::CallPath::from_segments(["owner", "callee"]);
+        let fn_a = crate::parse::CallPath::from_segments(["owner", "fn_a"]);
+        let caller = crate::parse::CallPath::from_segments(["owner", "legacy_caller"]);
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        for (path, name) in [(&callee, "callee"), (&fn_a, "fn_a")] {
+            let source = int_identity_getter(name);
+            *source.block(source.startblock).inputargs[0]
+                .annotation
+                .borrow_mut() = None;
+            graphs.insert(path.clone(), source);
+        }
+        let mut source = LegacyGraph::new("legacy_caller");
+        let bb = source.startblock;
+        let arg = source
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        source.push_inputarg_var(bb, arg.clone());
+        let result = source
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["owner", "callee"]),
+                    args: crate::model::call_args(vec![arg]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        source.set_return(bb, Some(result));
+        graphs.insert(caller.clone(), source);
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+            .expect("register callable identities");
+        let fn_a_entry = registry
+            .lookup(&FunctionPathKey::from(&fn_a))
+            .expect("fn_a FunctionDesc");
+        let pbc = SomeValue::PBC(crate::annotator::model::SomePBC::new(
+            vec![crate::annotator::description::DescEntry::function(
+                fn_a_entry.function_desc.clone(),
+            )],
+            false,
+        ));
+        let callee_legacy = graphs.get(&callee).unwrap();
+        *callee_legacy.block(callee_legacy.startblock).inputargs[0]
+            .annotation
+            .borrow_mut() = Some(Rc::new(pbc.clone()));
+        let input = seed_two_phase_subject_cell(&registry, &graphs, &callee, pbc);
+        let graph_key = GraphKey::of(
+            &registry
+                .two_phase()
+                .subjects
+                .get(&callee)
+                .expect("callee subject")
+                .graph,
+        );
+        registry
+            .two_phase()
+            .annotate_skipped
+            .insert(caller, "fixture: caller annotation rolled back".into());
+        let (annotator, _) = registry.ensure_session().unwrap();
+        match annotator.annotation(&input).unwrap() {
+            SomeValue::PBC(pbc) => assert_eq!(pbc.descriptions.len(), 1),
+            other => panic!("expected singleton SomePBC, got {other:?}"),
+        }
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        assert!(
+            registry.two_phase().rtype_skipped.contains(&graph_key),
+            "a leftover variable arg into a singleton PBC must rtype-skip the callee"
+        );
+        assert!(
+            registry.two_phase().annotate_skipped.contains_key(&callee),
+            "failed re-drive records a Phase-A skip of the callee"
+        );
+    }
+
+    /// A leftover variable into a const-string startblock whose declared
+    /// formal is noconst `SomeString` generalizes (`unionof` drops the
+    /// constant). Gap-B does not fire on the current startblock cell.
+    #[test]
+    fn leftover_variable_arg_into_const_string_with_noconst_formal_generalizes() {
+        let _lock = anchor_lock();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let callee = crate::parse::CallPath::from_segments(["owner", "callee"]);
+        let caller = crate::parse::CallPath::from_segments(["owner", "legacy_caller"]);
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        let source = str_identity_getter("callee");
+        *source.block(source.startblock).inputargs[0]
+            .annotation
+            .borrow_mut() = None;
+        graphs.insert(callee.clone(), source);
+        let mut source = LegacyGraph::new("legacy_caller");
+        let bb = source.startblock;
+        let arg = source
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Str,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        source.push_inputarg_var(bb, arg.clone());
+        let result = source
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["owner", "callee"]),
+                    args: crate::model::call_args(vec![arg]),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        source.set_return(bb, Some(result));
+        graphs.insert(caller.clone(), source);
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+            .expect("register callable identities");
+        let (annotator, _) = registry.ensure_session().unwrap();
+        let cell = annotator
+            .bookkeeper
+            .immutablevalue(&ConstValue::ByteStr(b"//".to_vec()))
+            .unwrap();
+        assert!(cell.is_constant());
+        let input = seed_two_phase_subject_cell(&registry, &graphs, &callee, cell);
+        let graph_key = GraphKey::of(
+            &registry
+                .two_phase()
+                .subjects
+                .get(&callee)
+                .expect("callee subject")
+                .graph,
+        );
+        registry
+            .two_phase()
+            .annotate_skipped
+            .insert(caller, "fixture: caller annotation rolled back".into());
+        assert!(annotator.annotation(&input).unwrap().const_().is_some());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        assert!(
+            annotator.annotation(&input).unwrap().const_().is_none(),
+            "a leftover variable into a noconst string formal must drop the const string"
+        );
+        assert!(
+            !registry.two_phase().rtype_skipped.contains(&graph_key),
+            "a noconst string fallback must not rtype-skip the callee"
+        );
+        assert!(registry.two_phase().annotate_skipped.get(&callee).is_none());
     }
 
     /// Two-phase AccessDirect getter: seeding records the subject's own
