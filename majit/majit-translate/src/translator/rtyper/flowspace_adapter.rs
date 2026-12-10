@@ -14552,6 +14552,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    generic_rust_args: Vec::new(),
                     is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),

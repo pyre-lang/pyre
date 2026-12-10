@@ -19020,8 +19020,7 @@ fn handle<Sym: WalkSym>(
                     .trace_ctx
                     .metainterp_sd()
                     .with_jitdriver_sd(jdindex, |jd| {
-                        fill_specs(jd, &mut green_spec, &mut red_types)
-                            .then_some(jd.no_loop_header)
+                        fill_specs(jd, &mut green_spec, &mut red_types).then_some(jd.no_loop_header)
                     })
                     .flatten()
                 {

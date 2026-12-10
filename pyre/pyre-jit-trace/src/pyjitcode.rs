@@ -706,18 +706,6 @@ pub struct PyJitCodePayload {
     pub(crate) op_marker_facts: std::sync::OnceLock<Box<[OpMarkerFacts]>>,
     pub(crate) descent_summaries: std::cell::OnceCell<Box<[DescentSummaryMemo]>>,
     pub(crate) helper_resume_body_summary: std::cell::OnceCell<HelperResumeBodySummary>,
-    /// Per-pc memo of `inline_call::helper_resume_reaches_blocker` when
-    /// `entry_array_len` is `None` (`0` = unknown, `1` = false, `2` = true).
-    /// Recursive `@unroll_safe` helpers (such as `baseobjspace::isinstance`
-    /// over nested tuples) check the full helper stack at every guard; without
-    /// per-pc memoization that rescans the body O(depth^2) times before
-    /// `trace_limit`. Dropped with the body by `replace_with`.
-    pub(crate) helper_resume_pc_blocked: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
-    /// Per-pc memo of `inline_call::helper_resume_can_reach_abort`
-    /// (`0` = unknown, `1` = false, `2` = true). Dropped with the body by
-    /// `replace_with`.
-    pub(crate) helper_resume_pc_can_reach_abort:
-        std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
     /// Tarjan index while this body is on the current analysis stack.
     /// Cleared when its component is published or the analysis unwinds.
     pub(crate) helper_resume_component_index: std::cell::Cell<Option<usize>>,
@@ -1192,8 +1180,6 @@ impl PyJitCode {
             op_marker_facts: std::sync::OnceLock::new(),
             descent_summaries: std::cell::OnceCell::new(),
             helper_resume_body_summary: std::cell::OnceCell::new(),
-            helper_resume_pc_blocked: std::sync::OnceLock::new(),
-            helper_resume_pc_can_reach_abort: std::sync::OnceLock::new(),
             helper_resume_component_index: std::cell::Cell::new(None),
             blackhole_resume_scans: std::cell::OnceCell::new(),
             helper_resume_scans: std::cell::OnceCell::new(),
@@ -1254,8 +1240,6 @@ impl PyJitCode {
             op_marker_facts,
             descent_summaries,
             helper_resume_body_summary,
-            helper_resume_pc_blocked,
-            helper_resume_pc_can_reach_abort,
             helper_resume_component_index,
             blackhole_resume_scans,
             helper_resume_scans,
@@ -1287,8 +1271,6 @@ impl PyJitCode {
             current.op_marker_facts = op_marker_facts;
             current.descent_summaries = descent_summaries;
             current.helper_resume_body_summary = helper_resume_body_summary;
-            current.helper_resume_pc_blocked = helper_resume_pc_blocked;
-            current.helper_resume_pc_can_reach_abort = helper_resume_pc_can_reach_abort;
             current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;
             current.helper_resume_scans = helper_resume_scans;

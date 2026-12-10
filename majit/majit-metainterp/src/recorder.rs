@@ -747,7 +747,9 @@ impl Trace {
         );
         trb.set_inputargs(inputargs);
         self.trb = Some(Box::new(trb));
-        self.attach_const_ptr_roots();
+        if !self.const_ptr_indexes.borrow().is_empty() {
+            self.ensure_const_ptr_area();
+        }
     }
 
     fn byte_mode(&self) -> bool {

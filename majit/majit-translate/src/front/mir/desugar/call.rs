@@ -1581,6 +1581,7 @@ impl<'a> Lowering<'a> {
                         ),
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -1809,7 +1810,7 @@ impl<'a> Lowering<'a> {
                 if let Some(kind) = vec_extend_kind =>
             {
                 let args = if matches!(pair_lens.as_slice(), [(1, _)]) {
-                    splice_pair_lens(args, pair_lens)
+                    splice_call_arg_words(args, pair_lens, tagged_discs.clone())
                 } else {
                     self.expand_object_gcarray_to_items_len(mir_bb, args)
                 };
@@ -4852,6 +4853,7 @@ impl<'a> Lowering<'a> {
                             base_var: args[0].clone(),
                             index_local: arg_locals.get(1).copied().flatten(),
                             index_var: args[1].clone(),
+                            captured_operands: false,
                             item_ty: ValueType::Ref(None),
                             array_type_id: Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()),
                             rust_vec: None,

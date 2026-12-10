@@ -3012,16 +3012,23 @@ fn owner_cross<'a>(
     caller: &'a Llbc,
     owner: &'a Llbc,
     queue: &'a std::cell::RefCell<crate::front::clause_spec::SpecQueue>,
+    binding_graphs: &'a std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>,
 ) -> TestCross<'a> {
     TestCross {
         crates: vec![
             crate::front::clause_spec::CrateView {
+                id: 0,
                 llbc: caller,
                 spec: queue,
+                binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
             crate::front::clause_spec::CrateView {
+                id: 1,
                 llbc: owner,
                 spec: queue,
+                binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
         ],
     }
@@ -3164,7 +3171,9 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
     );
     crate::local_crates::with_local_crate_root("owner", || {
         let queue = std::cell::RefCell::new(SpecQueue::new());
-        let cross = owner_cross(&llbc, &owner, &queue);
+        let binding_graphs =
+            std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
+        let cross = owner_cross(&llbc, &owner, &queue, &binding_graphs);
         let graph = lower(&queue, Some(&cross));
         let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
         assert!(
@@ -3464,7 +3473,9 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
     };
     crate::local_crates::with_local_crate_root("owner", || {
         let queue = std::cell::RefCell::new(SpecQueue::new());
-        let cross = owner_cross(&llbc, &owner, &queue);
+        let binding_graphs =
+            std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
+        let cross = owner_cross(&llbc, &owner, &queue, &binding_graphs);
         let graph = lower(&queue, Some(&cross));
         let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
         assert!(

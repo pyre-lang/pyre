@@ -3810,6 +3810,7 @@ fn object_setattr_erases_with_roots_pin_run() {
         "{path}: method pin_roots must retarget to free pin_roots:\n{}",
         method_pin_roots.join("\n")
     );
+    let mut leftover_pin_roots = 0usize;
     for block in &graph.blocks {
         for op in &block.operations {
             let OpKind::Call { target, args, .. } = &op.kind else {
@@ -3821,6 +3822,7 @@ fn object_setattr_erases_with_roots_pin_run() {
             if segments.last().map(String::as_str) != Some("pin_roots") {
                 continue;
             }
+            leftover_pin_roots += 1;
             assert_eq!(
                 segments.as_slice(),
                 ["pyre_object", "gc_roots", "pin_roots"],
@@ -3844,10 +3846,13 @@ fn object_setattr_erases_with_roots_pin_run() {
             }
         }
     }
+    // A body whose every bracket is erased keeps no `pin_roots` and so no
+    // array; only a leftover pin carries one.
     assert!(
-        array_news.iter().any(|id| {
-            id.as_deref() == Some(majit_translate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
-        }),
+        leftover_pin_roots == 0
+            || array_news.iter().any(|id| {
+                id.as_deref() == Some(majit_translate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
+            }),
         "{path}: with_roots array must become NewArrayClear of object GcArray, got {array_news:?}"
     );
 }

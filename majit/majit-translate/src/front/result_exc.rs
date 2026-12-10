@@ -7852,6 +7852,7 @@ fn emit_fn_item_call(
         segments: segments.to_vec(),
         resolved_path: None,
         fun_decl_id: None,
+        generic_rust_args: Vec::new(),
         specialization: crate::parse::GraphSpecialization::Regular,
         is_closure_body: false,
     };
@@ -7861,13 +7862,7 @@ fn emit_fn_item_call(
     graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(call_result.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: segments.to_vec(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-            },
+            target,
             args,
             result_ty,
         },

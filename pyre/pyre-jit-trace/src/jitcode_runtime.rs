@@ -742,10 +742,7 @@ pub fn portal_jitcode() -> Option<Arc<JitCode>> {
 /// `warmspot.py` / `call.py` `jd.mainjitcode` — the portal JitCode
 /// lives on `JitDriverStaticData`, not a process-global cache.
 pub fn portal_metainterp_jitcode() -> Option<Arc<majit_metainterp::jitcode::JitCode>> {
-    crate::driver::try_driver_pair()?
-        .0
-        .dispatch_jitcode()
-        .cloned()
+    crate::driver::try_driver_pair()?.0.dispatch_jitcode()
 }
 
 /// `call.py grab_initial_jitcodes` `jd.mainjitcode = self.get_jitcode(jd.portal_graph)`:
@@ -1740,6 +1737,10 @@ fn rebuild_decode_snap() {
     // Walkers may still be reading the previous table; leak it. Rebuilds
     // happen only when `publish_runtime_insn` grows `Assembler.insns`.
     let _old = DECODE_SNAP.swap(Box::into_raw(snap), Ordering::Release);
+}
+
+fn insn_for_opcode_byte(byte: u8) -> Option<DecodeInsn> {
+    current_decode_snap()?.by_byte[byte as usize]
 }
 
 #[inline]

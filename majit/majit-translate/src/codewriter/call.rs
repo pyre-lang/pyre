@@ -14276,6 +14276,22 @@ impl CallControl {
         self.declared_graph_result_type(&graph)
     }
 
+    /// `rtyper.py` `getcallable` derives FUNC.RESULT from the annotated
+    /// graph's return variable. A looked-inside borrowed scalar can lower
+    /// to its value word while the native residual signature remains Ref.
+    /// Use that same variable as `flatten.py` `make_return`; an untyped or
+    /// impossible return still needs the declared callable contract.
+    pub(crate) fn inline_result_type_for_target(&self, target: &CallTarget) -> Option<Type> {
+        let (_, graph) = self.target_to_path_and_graph(target)?;
+        let result = graph.block(graph.returnblock).inputargs.first();
+        match result.map(FunctionGraph::concretetype_of) {
+            Some(crate::model::ConcreteType::Signed) => Some(Type::Int),
+            Some(crate::model::ConcreteType::GcRef) => Some(Type::Ref),
+            Some(crate::model::ConcreteType::Float) => Some(Type::Float),
+            _ => self.declared_graph_result_type(&graph),
+        }
+    }
+
     /// `call.py get_jitcode_calldescr` `FUNC.RESULT` kind for a direct
     /// target. `None` when the graph has no `return_type` stamp
     /// (`mir.rs` ordinary fns keep it empty so TyRef labels cannot
@@ -21770,6 +21786,24 @@ pub(crate) fn get_type_flag_known(
             majit_ir::value::Type::Int,
             crate::layout::target_word_size(),
         ),
+        // `RustVecRepr`: `Option` of a one-word-item Vec is the nullable
+        // header address (`None` is 0). `descr.py get_type_flag` of that
+        // raw Ptr is FLAG_UNSIGNED. Qualified
+        // `core::option::Option<Vec<…>>` misses the `Option<` prefix the
+        // same way `core::option::Option<*mut T>` did, and must not fall
+        // through to FLAG_STRUCT of the host 24-byte niche.
+        s if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+            s,
+            crate::layout::target_word_size(),
+        )
+        .is_some() =>
+        {
+            (
+                ArrayFlag::Unsigned,
+                majit_ir::value::Type::Int,
+                crate::layout::target_word_size(),
+            )
+        }
         // A `&dyn Trait` / `Box<dyn Trait>` field is two words: the data
         // pointer and the vtable (metadata) pointer. `ptr_metadata` reads
         // the second word of this FLAG_POINTER Ref descr, the same arm
@@ -26260,6 +26294,7 @@ mod tests {
                     "mutate_value_lock".into(),
                     "AtomicPtr<QuasiImmutLock>".into(),
                 ),
+                ("mutate_other".into(), "AtomicPtr<QuasiImmut>".into()),
             ],
             &HashSet::new(),
             &HashMap::new(),
@@ -26281,8 +26316,16 @@ mod tests {
             .iter()
             .find(|field| field.name == "mutate_value_lock")
             .expect("mutate_value_lock row");
-        assert_eq!(lock.flag, ArrayFlag::Unsigned);
-        assert_eq!(lock.field_type, Type::Int);
+        assert_eq!(lock.flag, ArrayFlag::Pointer);
+        assert_eq!(lock.field_type, Type::Ref);
+        assert_eq!(lock.size, crate::layout::target_word_size());
+        let other = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_other")
+            .expect("mutate_other row");
+        assert_eq!(other.flag, ArrayFlag::Unsigned);
+        assert_eq!(other.field_type, Type::Int);
     }
 
     /// `engine::Request.pattern_codes` is `&[u32]` (two words). Sequential
@@ -39129,6 +39172,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert!(descr.extra_info.can_collect);

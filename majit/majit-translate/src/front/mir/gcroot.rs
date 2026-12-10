@@ -522,8 +522,26 @@ impl<'a> Lowering<'a> {
                 }
                 None
             }
-            "base" | "pin_roots" | "shadow_stack_len" | "publish" | "publish_roots"
-            | "normalize" | "normalize_roots"
+            "pin_roots" => {
+                // `shadowstack.py` `push_roots` keeps the pin. Erasing it
+                // while a residual `shadow_stack_get` still names the dest
+                // (`dunder_import_inner` `reload_import`) reads a different
+                // Call's Int (`rewrite.py` `gen_write_barrier` /
+                // `llop.gc_writebarrier` VOID) or `get(0)`. rustc may also
+                // reuse the dest for a prior Call. Residualize unless this
+                // plan recorded a unique unbound base whose reads it
+                // answered.
+                if receiver_scope.is_none()
+                    || !self.root_bracket.base_results.contains_key(&dest_local)
+                    || self.local_var[dest_local].is_some()
+                    || !self.root_bracket.pin_dest_has_answered_read(dest_local)
+                {
+                    return Ok(false);
+                }
+                None
+            }
+            "base" | "shadow_stack_len" | "publish" | "publish_roots" | "normalize"
+            | "normalize_roots"
                 if receiver_scope.is_some() =>
             {
                 None

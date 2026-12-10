@@ -2913,7 +2913,7 @@ impl<'a> Lowering<'a> {
         // Regular callees keep the classed-instance Ref bank. Only a
         // residual ABI (dont_look_inside / no body) passes a raw
         // multi-word value as an address integer.
-        if !fun_decl_is_residual(self.llbc, fd, self.dont_look_inside) {
+        if !fun_decl_is_residual(self.llbc, fd, self.dont_look_inside, self.struct_fields) {
             return;
         }
         // `CallTarget::Method` getattr's the leaf off args[0]

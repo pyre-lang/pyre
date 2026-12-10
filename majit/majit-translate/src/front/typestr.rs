@@ -247,9 +247,9 @@ pub fn gckind_from_array_type_id(array_type_id: Option<&str>) -> crate::model::A
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_array_type_id, depth0_sep, fat_box_array_id, gckind_from_array_type_id,
-        nolength_from_array_type_id, peel_pointer_prefix, type_arg_contains_unsubstituted_typevar,
-        type_arg_is_unsubstituted_typevar,
+        canonical_array_type_id, depth0_sep, fat_box_array_id, first_top_level_generic_arg,
+        gckind_from_array_type_id, nolength_from_array_type_id, peel_pointer_prefix,
+        type_arg_contains_unsubstituted_typevar, type_arg_is_unsubstituted_typevar,
     };
     use crate::model::ArrayGcKind;
 

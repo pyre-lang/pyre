@@ -8121,8 +8121,8 @@ impl<M: Clone> MetaInterp<M> {
         let pending_exc_value = self.last_exc_value;
         let pending_exc_class_is_const = self.class_of_last_exc_is_const;
         let portals: Vec<Option<std::sync::Arc<crate::jitcode::JitCode>>> =
-            (0..self.staticdata.jitdrivers_sd.len())
-                .map(|index| self.mainjitcode_of(index).cloned())
+            (0..self.staticdata.jitdrivers_sd_len())
+                .map(|index| self.mainjitcode_of(index))
                 .collect();
         let (action, last_exc_box, last_exc_value, last_exc_class_is_const) = self
             .with_trace_ctx_and_framestack(
@@ -31622,6 +31622,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_exception_uses_code_cursor_when_pc_is_stale_resume_snapshot() {
+        let _test_gil = crate::test_gil();
         // Unique walk leaves `pc` at `setup_resume_at_op` and advances
         // `code_cursor`. `finishframe_exception` (`pyjitpl.py`) reads the
         // single `frame.pc` that already sits just after the raising insn.

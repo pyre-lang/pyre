@@ -2695,6 +2695,11 @@ pub struct FrameLocalsRoot {
 }
 
 impl FrameLocalsRoot {
+    /// Residual when the dest is not a local-aggregate erase: returning
+    /// `Self` is two words and is not ResidualRet-safe. Walked
+    /// `createframe` / `finish_for_call_with_globals_obj` keep this
+    /// constructor so `gc_root_registration` can erase the opener
+    /// (`gctransform/framework.py` roots the frame; the CALL must not stay).
     #[majit_macros::dont_look_inside]
     pub fn new(frame_ptr: *mut PyFrame) -> Self {
         if frame_ptr.is_null() {
@@ -7043,30 +7048,6 @@ impl PyFrame {
         closure: PyObjectRef,
         allocation: FrameLocalsArrayAllocation,
     ) -> Result<Self, crate::PyError> {
-        // The RPython shadowstack transform roots every live call argument
-        // around `pick_builtin`, which may allocate or execute a mapping
-        // lookup.  A JIT residual call passes Rust copies of gcmap-backed
-        // values here; after a collection only the gcmap/shadow slots are
-        // forwarded, so never carry the original slice across that call.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let mut live = Vec::with_capacity(3 + args.len());
-        live.push(code as PyObjectRef);
-        live.push(w_globals);
-        live.push(closure);
-        live.extend_from_slice(args);
-        // Free-function `pin_roots`: `_roots.pin_roots(&live)` casts the
-        // Vec to RootScope (`__cast_instance_intrinsic`) and skips the
-        // looked-inside `funccall_valuestack` graph.
-        let root_base = pyre_object::gc_roots::pin_roots(&live);
-        let w_builtin = crate::baseobjspace::frame_builtin_obj_checked(
-            _roots.get(root_base + 1),
-            execution_context,
-        )?;
-        // Reload the argument tail of `live` from the forwarded slots; the
-        // buffer that published the roots is the one handed on.
-        for i in 0..args.len() {
-            live[3 + i] = _roots.get(root_base + 3 + i);
-        }
         Self::finish_for_call_with_globals_obj(
             code,
             &[],
@@ -7090,20 +7071,6 @@ impl PyFrame {
         closure: PyObjectRef,
         allocation: FrameLocalsArrayAllocation,
     ) -> Result<Self, crate::PyError> {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let mut live = Vec::with_capacity(3 + args.len());
-        live.push(code as PyObjectRef);
-        live.push(w_globals);
-        live.push(closure);
-        live.extend_from_slice(args);
-        let root_base = pyre_object::gc_roots::pin_roots(&live);
-        let w_builtin =
-            crate::baseobjspace::frame_builtin_obj(_roots.get(root_base + 1), execution_context);
-        // Reload the argument tail of `live` from the forwarded slots; the
-        // buffer that published the roots is the one handed on.
-        for i in 0..args.len() {
-            live[3 + i] = _roots.get(root_base + 3 + i);
-        }
         Self::finish_for_call_with_globals_obj(
             code,
             &[],
@@ -7153,10 +7120,21 @@ impl PyFrame {
             code as PyObjectRef,
             w_globals,
             closure,
-            w_builtin,
+            PY_NULL,
         ]);
         let args_base = pyre_object::gc_roots::publish_roots(args);
         _roots.normalize(root_base, 4 + args.len());
+        // `pyframe.py Frame.__init__` resolves `self.builtin` here, with the
+        // args already rooted.
+        let w_builtin = if checked {
+            crate::baseobjspace::frame_builtin_obj_checked(
+                _roots.get(root_base + 1),
+                execution_context,
+            )?
+        } else {
+            crate::baseobjspace::frame_builtin_obj(_roots.get(root_base + 1), execution_context)
+        };
+        _roots.set(root_base + 3, w_builtin);
         // `w_code_get_ptr` yields the host `CodeObject`; sizes come from
         // that body (`varnames` / `ncells` / `max_stackdepth`), which stays
         // filled even when a looked-inside constructor sees a PyCode whose

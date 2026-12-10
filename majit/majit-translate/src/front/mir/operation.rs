@@ -6197,7 +6197,7 @@ impl<'a> Lowering<'a> {
                     // lowers to. Before `resolve_operand` materializes the
                     // integer, and before the int-source arms fall through.
                     if let Some(nullc) =
-                        self.try_emit_const_zero_as_gc_null(mir_bb, &operand, dest_ty)
+                        self.try_emit_const_zero_as_gc_null(mir_bb, &operand, dest_ty)?
                     {
                         return Ok((None, nullc));
                     }
@@ -7518,7 +7518,8 @@ impl<'a> Lowering<'a> {
                 // for 0; a GC destination is the same null a niche None
                 // lowers to. Before `resolve_operand` materializes the
                 // integer, and before the int-source arms fall through.
-                if let Some(nullc) = self.try_emit_const_zero_as_gc_null(mir_bb, &operand, dest_ty)
+                if let Some(nullc) =
+                    self.try_emit_const_zero_as_gc_null(mir_bb, &operand, dest_ty)?
                 {
                     return Ok((None, nullc));
                 }
@@ -8588,7 +8589,10 @@ impl<'a> Lowering<'a> {
                         // slice-index / field read keeps this ctor + FieldWrite path.
                         // The TypeDecl is the `start`/`end` struct (alias-peeled);
                         // a Charon head that is a bare type_id still resolves.
-                        if arg_vars.len() == 2 && self.aggregate_head_is_int_range(&kind, dest_ty) {
+                        if arg_vars.len() == 2
+                            && let Some((narrow, unsigned)) =
+                                self.aggregate_head_int_range(&kind, dest_ty)
+                        {
                             // `0..n` is `Range<usize>` after the per-instantiation
                             // suffix. The for-loop divert matches the ctor result,
                             // not the leaf spelling, and replaces that value with
@@ -8596,7 +8600,10 @@ impl<'a> Lowering<'a> {
                             self.range_iter_new_sites.push(
                                 crate::front::range_iter::RangeNewSite::new(
                                     res.clone(),
-                                    crate::front::range_iter::RangeSiteKind::Exclusive,
+                                    crate::front::range_iter::RangeSiteKind::Exclusive {
+                                        narrow,
+                                        unsigned,
+                                    },
                                 ),
                             );
                             self.slice_index_range_sites.push(
@@ -10523,12 +10530,12 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         operand: &Operand,
         dest_ty: &TyRef,
-    ) -> Option<Variable> {
+    ) -> Result<Option<Variable>, LowerError> {
         if !const_operand_is_zero(operand, self.llbc) {
-            return None;
+            return Ok(None);
         }
         if !matches!(self.value_type_of(dest_ty), ValueType::Ref(_)) {
-            return None;
+            return Ok(None);
         }
         if raw_scalar_address_value_type(dest_ty, self.llbc).is_some()
             || flavor_raw_pointer_class_root(
@@ -10539,9 +10546,9 @@ impl<'a> Lowering<'a> {
             )
             .is_some()
         {
-            return None;
+            return Ok(None);
         }
-        Some(self.push_niche_null_ptr(mir_bb, dest_ty, None))
+        Ok(Some(self.push_niche_null_ptr(mir_bb, dest_ty, None)?))
     }
 
     /// Int-kind source to CCHARP / VOIDP / VOIDPP (`rffi.py`,
@@ -15595,7 +15602,7 @@ impl<'a> Lowering<'a> {
                 let addr = self.item_addr_var(mir_bb, i as usize)?;
                 let value_ty = self.with_item_class_root(self.value_type_of(&place_ty), &place_ty);
                 let helper_ty = Self::pair_helper_item_ty(kind);
-                let null = self.push_niche_null_ptr(mir_bb, &place_ty, Some(i as usize));
+                let null = self.push_niche_null_ptr(mir_bb, &place_ty, Some(i as usize))?;
                 let null = self.retype_word(mir_bb, null, &value_ty, &helper_ty);
                 let item = self.emit_path_call(
                     mir_bb,
@@ -18219,6 +18226,10 @@ impl<'a> Lowering<'a> {
         // use `variant_idx = null`, enum variants index into the
         // `TypeDeclKind::Enum` variant list.
         let resolved = self.resolve_aggregate_adt(kind, Some(dest_ty))?;
+        // A positional `Tuple` / `Array` item is the nullable pointer
+        // (`positional_field_type`), not the host tag + payload pair of a
+        // declared `Option<*mut T>` field.
+        let positional_rows = resolved.is_none();
         let (owner_path, ctor_name, field_rows, owner_id, adt_is_struct, enum_variant_tag) =
             match resolved {
                 Some((owner_path, ctor_name, field_rows, owner_id, is_struct, tag)) => (
@@ -18527,8 +18538,10 @@ impl<'a> Lowering<'a> {
                         .is_some_and(|ty| tyref_f1_fat_data_keeps_list_ref(ty, self.llbc))
                         || (spelling_of_peeled_referent
                             && spelling_f1_fat_data_keeps_list_ref(&field_ty)),
-                    tagged_raw_option: declared_ty
-                        .is_some_and(|ty| tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)),
+                    tagged_raw_option: !positional_rows
+                        && declared_ty.is_some_and(|ty| {
+                            tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)
+                        }),
                     tagged_int_option: if adt_is_struct {
                         declared_ty
                             .and_then(|ty| tyref_tagged_option_word_int_payload_ty(ty, self.llbc))
@@ -19063,52 +19076,51 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// `true` when the `AggregateKind::Adt` head constructs an exclusive
-    /// int `Range { start, end }` whose element type is an integer that
-    /// fits a machine word (anything but `i128` / `u128`) — the
-    /// `for _ in a..b` shape `front::range_iter` diverts to the orthodox
-    /// `range()` builtin. The TypeDecl is the two-field struct (alias
-    /// peeled). A Charon head that is a bare type_id still resolves; the
-    /// element then comes from the dest `TyRef` or the decl instantiation.
-    pub(in crate::front::mir) fn aggregate_head_is_int_range(
+    /// `Some((narrow, unsigned))` when the `AggregateKind::Adt` head
+    /// constructs an exclusive int `Range { start, end }` whose element type
+    /// is an integer that fits a machine word (anything but `i128` /
+    /// `u128`) — the `for _ in a..b` shape `front::range_iter` diverts to
+    /// the orthodox `range()` builtin. The TypeDecl is the two-field struct
+    /// (alias peeled). A Charon head that is a bare type_id still resolves;
+    /// the element then comes from the dest `TyRef` or the decl
+    /// instantiation, and its class is the wide signed one, which the
+    /// `.rev()` underflow gate declines.
+    pub(in crate::front::mir) fn aggregate_head_int_range(
         &self,
         kind: &serde_json::Value,
         dest_ty: &TyRef,
-    ) -> bool {
-        let Some(head) = kind
+    ) -> Option<(bool, bool)> {
+        let head = kind
             .as_object()
             .and_then(|m| m.get("Adt"))
             .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-        else {
-            return false;
-        };
+            .and_then(|a| a.first())?;
         let type_id = head
             .as_u64()
             .or_else(|| head.as_object().and_then(type_decl_ref_adt_id));
-        let Some(td) = type_id.and_then(|id| self.llbc.type_by_id(id)) else {
-            return false;
-        };
+        let td = type_id.and_then(|id| self.llbc.type_by_id(id))?;
         if !type_decl_is_exclusive_range(td, self.llbc) {
-            return false;
+            return None;
         }
-        if let Some(int) = head
-            .as_object()
-            .and_then(|head| type_decl_ref_generics(head, self.llbc))
-            .and_then(|g| g.as_object())
-            .and_then(|g| g.get("types"))
-            .and_then(|t| t.as_array())
-            .and_then(|t| t.first())
-            .and_then(|n| strip_ty_wrappers(n, self.llbc))
-            .and_then(|e| e.as_object())
-            .and_then(|m| m.get("Scalar"))
-            .and_then(|l| l.get("Integer"))
-            .and_then(|l| l.as_object())
+        if let Some(head) = head.as_object()
+            && let Some(int) = type_decl_ref_generics(head, self.llbc)
+                .and_then(|g| g.as_object())
+                .and_then(|g| g.get("types"))
+                .and_then(|t| t.as_array())
+                .and_then(|t| t.first())
+                .and_then(|n| strip_ty_wrappers(n, self.llbc))
+                .and_then(|e| e.as_object())
+                .and_then(|m| m.get("Scalar"))
+                .and_then(|l| l.get("Integer"))
+                .and_then(|l| l.as_object())
         {
-            return integer_scalar_is_word_int(Some(int));
+            return self
+                .int_range_head_narrow(head, "core::ops::range::Range")
+                .or_else(|| integer_scalar_is_word_int(Some(int)).then_some((false, false)));
         }
-        tyref_adt_element_is_word_int(dest_ty, self.llbc)
-            || type_decl_instantiation_element_is_word_int(td, self.llbc)
+        (tyref_adt_element_is_word_int(dest_ty, self.llbc)
+            || type_decl_instantiation_element_is_word_int(td, self.llbc))
+        .then_some((false, false))
     }
 
     /// The `TypeDeclRef` (`{"id", "generics", "builtin"}`) of a field
@@ -19555,7 +19567,7 @@ impl<'a> Lowering<'a> {
         let type_id = type_decl_ref_adt_id(head)?;
         let td = self.llbc.type_by_id(type_id)?;
         let target = std::env::var("TARGET").unwrap_or_default();
-        let layout = td.layout_for_target(self.llbc, &target)?;
+        let layout = harvest_layout_for_target(td, self.llbc, &target)?;
         let offset = usize::try_from(layout.field_offset(
             usize::try_from(variant_idx).ok()?,
             usize::try_from(field_idx).ok()?,
@@ -19570,7 +19582,13 @@ impl<'a> Lowering<'a> {
             json_ty_raw_store_descr(place, self.llbc, self.gc_struct_ids)?
         } else {
             fieldless_enum_raw_store_descr(place_ty, self.llbc)
-                .or_else(|| fieldless_enum_raw_store_descr(field_ty, self.llbc))?
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    fieldless_enum_raw_store_descr(field_ty, self.llbc)
+                        .ok()
+                        .flatten()
+                })?
         };
         let width = match (&ty, signed, size) {
             (ValueType::Int, true, 1 | 2 | 4 | 8) => crate::model::ScalarFieldWidth::Signed,
@@ -22152,7 +22170,7 @@ pub(in crate::front::mir) fn pass_by_value_multiword_kind(
         return None;
     }
     let target = std::env::var("TARGET").unwrap_or_default();
-    let (size, _) = td.size_align_for_target(llbc, &target)?;
+    let (size, _) = harvest_size_align_for_target(td, llbc, &target)?;
     let size = size?;
     if size <= 8 {
         return None;

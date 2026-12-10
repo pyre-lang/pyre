@@ -1916,14 +1916,14 @@ fn ctor_ccharp_field_store(
             .expect("harvested llptr store materialises a Variable");
         return Ok((
             stored,
-        positional_ctor_field_value_type(
-            &ctor.result_owner,
-            &field.name,
-            field
-                .declared_value_type
-                .clone()
-                .unwrap_or_else(|| field.ty.clone()),
-        ),
+            positional_ctor_field_value_type(
+                &ctor.result_owner,
+                &field.name,
+                field
+                    .declared_value_type
+                    .clone()
+                    .unwrap_or_else(|| field.ty.clone()),
+            ),
         ));
     }
     let stored = match &field.narrow_root {

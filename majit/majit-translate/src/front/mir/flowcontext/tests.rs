@@ -29,10 +29,10 @@ use crate::front::mir::tests::{
     i64_field, ident_path, interior_assign, interior_bb, interior_caller, interior_i64,
     interior_local, interior_meta, interior_opaque, interior_place, interior_raw_mut,
     interior_return, interior_struct, interior_use, interior_usize, leftover_fmt_message_paths,
-    llbc_with_types, llbc_with_types_and_traits, llbc_with_types_traits, lower_object_fn, named_adt, ok_ctor_shape,
-    option_adt_node, option_enum, option_int_arg, option_ok_or_else_site, push_fn_const,
-    replace_struct_ctors, result_adt_node, result_enum, rows, same_as_count, some_ctor_ops,
-    some_ctor_shape, struct_ctor_graph, struct_ctor_ops, struct_decl, struct_news,
+    llbc_with_types, llbc_with_types_and_traits, llbc_with_types_traits, lower_object_fn,
+    named_adt, ok_ctor_shape, option_adt_node, option_enum, option_int_arg, option_ok_or_else_site,
+    push_fn_const, replace_struct_ctors, result_adt_node, result_enum, rows, same_as_count,
+    some_ctor_ops, some_ctor_shape, struct_ctor_graph, struct_ctor_ops, struct_decl, struct_news,
     type_decl_struct, tyref_to_attr_value_type, window_call_leafs, window_empty_generics,
     window_graph_ops, window_llbc, window_local, window_meta, window_mut_u8_ptr, window_opaque_fun,
     window_place, window_shared_slice, window_slice, window_span, window_u8,
@@ -18640,6 +18640,7 @@ fn residual_tagged_raw_option_param_is_two_input_words() {
             &empty_s,
             &[],
             crate::ErrorCarrierSpec::default(),
+            false,
             None,
             split,
         );
@@ -18708,6 +18709,7 @@ fn residual_tagged_raw_option_param_splits_when_charon_niches() {
         &empty_s,
         &[],
         crate::ErrorCarrierSpec::default(),
+        false,
         None,
         true,
     );
@@ -18809,6 +18811,7 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
         &empty_s,
         &[],
         crate::ErrorCarrierSpec::default(),
+        false,
         None,
         true,
     );

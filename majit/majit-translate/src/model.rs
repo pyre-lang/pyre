@@ -8689,6 +8689,35 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
         match kind {
             // A dead `same_as` (`IDENTITY_OPS`) is removable.
             OpKind::UnaryOp { op, .. } if op == "same_as" => true,
+            // `lloperation.py` `getfield` has no side effect. A class-word
+            // read whose only reader is a `typeptr` store is dead:
+            // `jtransform.py rewrite_op_setfield` ignores that store.
+            OpKind::FieldRead { field, .. } if is_typeptr_field(field) => true,
+            // `lloperation.py` `cast_ptr_to_int` has no side effect; a
+            // dead address image of a pointer whose round trip was folded
+            // back to the pointer is removable, and so is the `r_uint`
+            // retype `gen_cast` puts after it for an unsigned destination.
+            OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => true,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if args.len() == 1
+                && (segments.iter().map(String::as_str).eq([
+                    "rpython",
+                    "rtyper",
+                    "lltypesystem",
+                    "lltype",
+                    "cast_ptr_to_int",
+                ]) || segments.iter().map(String::as_str).eq([
+                    "rpython",
+                    "rlib",
+                    "rarithmetic",
+                    "r_uint",
+                ])) =>
+            {
+                true
+            }
             // A fresh `newlist` whose result is never read (`simplify.py`
             // `transform_dead_op_vars` / `malloc.py` `remove_simple_mallocs`),
             // e.g. the `&[...]` slice left behind after `shadow_stack_erase`
