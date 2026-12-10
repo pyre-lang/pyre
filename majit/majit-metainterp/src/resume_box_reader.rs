@@ -14,36 +14,14 @@
 
 use majit_ir::OpRef;
 
-/// Default `VRawBuffer` array-descr factory for consumers that never
-/// materialize raw-buffer virtuals (e.g. a `#[jit_interp]` interpreter with no
-/// ctypes/array virtuals). Mints a fresh `SimpleArrayDescr` via majit-ir,
-/// ignoring `len_offset` (raw stores read only item size, and no length field
-/// is consulted). A consumer that DOES virtualize raw buffers must inject its
-/// own gccache-keyed factory instead.
-pub fn default_bridge_array_descr(
-    base_size: usize,
-    item_size: usize,
-    _len_offset: Option<usize>,
-    item_type: majit_ir::Type,
-    signed: bool,
-) -> majit_ir::DescrRef {
-    majit_ir::descr::make_array_descr_signed(base_size, item_size, item_type, signed)
-}
-
 /// resume.py VirtualCache — per-virtual-number `OpRef` banks the box
 /// reader probes before allocating, plus the concrete `GcRef`/int shadows a
-/// consumer may seed for branch-fold parity. `mint_raw_array_descr` is the
-/// consumer-provided array-descr factory for `VRawBuffer` materialization (the
-/// only virtual kind whose descr is minted rather than looked up in a parent
-/// `SizeDescr`); descr identity is the consumer's gccache concern, so it is
-/// injected rather than fixed in core.
+/// consumer may seed for branch-fold parity.
 pub struct BridgeVirtualCache<'a> {
     virtuals_ptr_cache: Vec<Option<OpRef>>,
     virtuals_int_cache: Vec<Option<OpRef>>,
     concrete_ptr_cache: Vec<Option<majit_ir::GcRef>>,
     concrete_int_cache: Vec<Option<i64>>,
-    mint_raw_array_descr:
-        fn(usize, usize, Option<usize>, majit_ir::Type, bool) -> majit_ir::DescrRef,
     /// The applying half of resume.py's reader pair, present only for the
     /// entry `ResumeDataBoxReader` serves upstream: one that no direct reader
     /// preceded.  `allocate_with_vtable` there is
@@ -141,17 +119,8 @@ pub struct PendingRefArrayWrite {
 impl<'a> BridgeVirtualCache<'a> {
     /// The recording-only reader, for a bridge entered after a direct reader
     /// has already applied this guard's writes.
-    pub fn new(
-        size: usize,
-        mint_raw_array_descr: fn(
-            usize,
-            usize,
-            Option<usize>,
-            majit_ir::Type,
-            bool,
-        ) -> majit_ir::DescrRef,
-    ) -> Self {
-        Self::recording(size, mint_raw_array_descr, &[], &[], &[])
+    pub fn new(size: usize) -> Self {
+        Self::recording(size, &[], &[], &[])
     }
 
     /// Shared construction for [`Self::recording`] and [`Self::executing`].
@@ -165,13 +134,6 @@ impl<'a> BridgeVirtualCache<'a> {
     /// unwinds both `concrete_roots` and `fail_ref_roots`.
     fn with_fail_copy(
         size: usize,
-        mint_raw_array_descr: fn(
-            usize,
-            usize,
-            Option<usize>,
-            majit_ir::Type,
-            bool,
-        ) -> majit_ir::DescrRef,
         executing: Option<&'a dyn crate::resume::BlackholeAllocator>,
         fail_values: &[i64],
         fail_types: &[majit_ir::Type],
@@ -181,7 +143,6 @@ impl<'a> BridgeVirtualCache<'a> {
             virtuals_int_cache: vec![None; size],
             concrete_ptr_cache: vec![None; size],
             concrete_int_cache: vec![None; size],
-            mint_raw_array_descr,
             executing,
             pending_ref_array_writes: Vec::new(),
             fail_values: fail_values.to_vec(),
@@ -219,13 +180,6 @@ impl<'a> BridgeVirtualCache<'a> {
     /// and does not apply writes.
     pub fn recording(
         size: usize,
-        mint_raw_array_descr: fn(
-            usize,
-            usize,
-            Option<usize>,
-            majit_ir::Type,
-            bool,
-        ) -> majit_ir::DescrRef,
         all_virtuals: &[Option<majit_ir::GcRef>],
         fail_values: &[i64],
         fail_types: &[majit_ir::Type],
@@ -237,8 +191,7 @@ impl<'a> BridgeVirtualCache<'a> {
         // reader uses; `Drop` unregisters it. Seed from `all_virtuals` after
         // that registration: this `vec!` can collect, and the source slice
         // is the direct reader's rooted cache.
-        let mut cache =
-            Self::with_fail_copy(size, mint_raw_array_descr, None, fail_values, fail_types);
+        let mut cache = Self::with_fail_copy(size, None, fail_values, fail_types);
         for (vidx, slot) in all_virtuals.iter().enumerate() {
             if let Some(gcref) = *slot {
                 cache.set_concrete_ptr(vidx, gcref);
@@ -251,24 +204,11 @@ impl<'a> BridgeVirtualCache<'a> {
     /// `allocator` as it records it.
     pub fn executing(
         size: usize,
-        mint_raw_array_descr: fn(
-            usize,
-            usize,
-            Option<usize>,
-            majit_ir::Type,
-            bool,
-        ) -> majit_ir::DescrRef,
         allocator: &'a dyn crate::resume::BlackholeAllocator,
         fail_values: &[i64],
         fail_types: &[majit_ir::Type],
     ) -> Self {
-        Self::with_fail_copy(
-            size,
-            mint_raw_array_descr,
-            Some(allocator),
-            fail_values,
-            fail_types,
-        )
+        Self::with_fail_copy(size, Some(allocator), fail_values, fail_types)
     }
 
     /// Publish a freshly allocated virtual as a root and remember which
@@ -1093,8 +1033,11 @@ pub fn materialize_bridge_virtual(
                 OpCode::NewArray
             };
             // resume.py AbstractVArrayInfo.__init__ asserts arraydescr is
-            // not None; resume.py allocate reads self.arraydescr directly.
-            let array_descr = arraydescr.clone().expect("VArrayInfo: arraydescr is None");
+            // not None; resume.py VArrayInfoClear.allocate reads
+            // self.arraydescr directly.
+            let array_descr = arraydescr
+                .clone()
+                .expect("resume.py VArrayInfoClear.allocate: self.arraydescr is required");
             ctx.profiler().count_ops(alloc_opcode, crate::counters::OPS);
             ctx.profiler()
                 .count_ops(alloc_opcode, crate::counters::RECORDED_OPS);
@@ -1194,7 +1137,7 @@ pub fn materialize_bridge_virtual(
             // directly.
             let array_descr = arraydescr
                 .as_ref()
-                .expect("VArrayStructInfo: arraydescr is None");
+                .expect("resume.py VArrayStructInfo.allocate: self.arraydescr is required");
             ctx.profiler()
                 .count_ops(OpCode::NewArrayClear, crate::counters::OPS);
             ctx.profiler()
@@ -1348,19 +1291,10 @@ pub fn materialize_bridge_virtual(
                 let item = decode_fieldnum(ctx, fnum, rd_virtuals, resume_data, cache);
                 // resume.py: setrawbuffer_item (direct reader).
                 // Dispatches pointer/float/int via arraydescr — all types allowed.
-                let di = &descrs[i];
-                let tp = match di.item_type {
-                    0 => majit_ir::Type::Ref,
-                    2 => majit_ir::Type::Float,
-                    _ => majit_ir::Type::Int,
-                };
-                let store_descr = (cache.mint_raw_array_descr)(
-                    di.base_size,
-                    di.item_size,
-                    di.len_offset,
-                    tp,
-                    di.is_signed,
-                );
+                let store_descr = descrs[i].clone();
+                let ad = store_descr
+                    .as_array_descr()
+                    .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
                 let offset_ref = ctx.const_int(off);
                 ctx.profiler()
                     .count_ops(OpCode::RawStore, crate::counters::OPS);
@@ -1369,20 +1303,22 @@ pub fn materialize_bridge_virtual(
                 ctx.record_op_with_descr(
                     OpCode::RawStore,
                     &[buffer, offset_ref, item],
-                    store_descr,
+                    store_descr.clone(),
                 );
                 if let (Some(allocator), Some(addr)) = (cache.allocator(), buffer_addr) {
                     let Some(value) = operand_concrete(ctx, cache, item) else {
                         return OpRef::NONE;
                     };
-                    match (di.item_type, value) {
-                        (2, majit_ir::Value::Float(f)) => {
-                            allocator.bh_raw_store_f(addr, off, f.to_bits() as i64, di)
-                        }
-                        (_, majit_ir::Value::Int(n)) => allocator.bh_raw_store_i(addr, off, n, di),
-                        _ => {
+                    if ad.is_array_of_floats() {
+                        let majit_ir::Value::Float(f) = value else {
                             return OpRef::NONE;
-                        }
+                        };
+                        allocator.bh_raw_store_f(addr, off, f.to_bits() as i64, &store_descr);
+                    } else {
+                        let majit_ir::Value::Int(n) = value else {
+                            return OpRef::NONE;
+                        };
+                        allocator.bh_raw_store_i(addr, off, n, &store_descr);
                     }
                 }
             }
@@ -2122,7 +2058,7 @@ mod tests {
     fn materialize_raw_slice(base: i16, fail_arg_types: Vec<Type>) -> (OpRef, Vec<OpCode>) {
         let mut ctx = crate::TraceCtx::for_test_types(&fail_arg_types);
         let resume_data = empty_resume_data(fail_arg_types);
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawSliceInfo {
             offset: 7,
             fieldnums: vec![base],
@@ -2172,11 +2108,15 @@ mod tests {
                 buffer: i64,
                 offset: i64,
                 value: i64,
-                descr: &majit_ir::ArrayDescrInfo,
+                descr: &majit_ir::DescrRef,
             ) {
+                let item_size = descr
+                    .as_array_descr()
+                    .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"))
+                    .item_size();
                 let addr = (buffer as usize).wrapping_add(offset as usize);
                 unsafe {
-                    match descr.item_size {
+                    match item_size {
                         8 => (addr as *mut i64).write_unaligned(value),
                         other => panic!("unexpected item_size {other}"),
                     }
@@ -2199,20 +2139,13 @@ mod tests {
         let alloc = RecAllocator {
             buf: RefCell::new(Vec::new()),
         };
-        let mut cache =
-            BridgeVirtualCache::executing(1, default_bridge_array_descr, &alloc, &[], &[]);
+        let mut cache = BridgeVirtualCache::executing(1, &alloc, &[], &[]);
+        let store_descr = majit_ir::make_array_descr(0, 8, Type::Int);
         let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawBufferInfo {
             func: 0x1000,
             size: 16,
             offsets: vec![0],
-            descrs: vec![majit_ir::ArrayDescrInfo {
-                index: 0,
-                base_size: 0,
-                item_size: 8,
-                item_type: 1,
-                is_signed: true,
-                len_offset: None,
-            }],
+            descrs: vec![store_descr],
             fieldnums: vec![tag_int(42)],
         })];
         let resume_data = empty_resume_data(Vec::new());
@@ -2229,7 +2162,7 @@ mod tests {
     /// virtual's allocation collects.
     #[test]
     fn recording_cache_forwards_a_concrete_virtual_across_collection() {
-        let mut cache = BridgeVirtualCache::new(2, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(2);
         cache.set_concrete_ptr(0, majit_ir::GcRef(0x1000));
         cache.set_concrete_ptr(1, majit_ir::GcRef(0x2000));
         majit_gc::shadow_stack::walk_resume_ref_roots(|root| {
@@ -2247,13 +2180,7 @@ mod tests {
     /// after a collection, not from the unrooted `concrete_ptr_cache` copy.
     #[test]
     fn seed_direct_virtuals_rereads_concrete_roots_after_collect() {
-        let cache = BridgeVirtualCache::recording(
-            1,
-            default_bridge_array_descr,
-            &[Some(majit_ir::GcRef(0x1000))],
-            &[],
-            &[],
-        );
+        let cache = BridgeVirtualCache::recording(1, &[Some(majit_ir::GcRef(0x1000))], &[], &[]);
         assert_eq!(cache.get_concrete_ptr(0), Some(majit_ir::GcRef(0x1000)));
         majit_gc::shadow_stack::walk_resume_ref_roots(|root| {
             if root.0 == 0x1000 {
@@ -2280,13 +2207,7 @@ mod tests {
 
         let resume_data = empty_resume_data(fail_types.to_vec());
         let alloc = DummyAlloc;
-        let mut cache = BridgeVirtualCache::executing(
-            1,
-            default_bridge_array_descr,
-            &alloc,
-            &fail_values,
-            &fail_types,
-        );
+        let mut cache = BridgeVirtualCache::executing(1, &alloc, &fail_values, &fail_types);
         let tagged = tag_box(0);
         let first = decode_fieldnum(&mut ctx, tagged, None, &resume_data, &mut cache);
         assert_eq!(first, live);
@@ -2313,13 +2234,7 @@ mod tests {
         assert_eq!(ctx.box_value(live), None);
 
         let resume_data = empty_resume_data(fail_types.clone());
-        let mut cache = BridgeVirtualCache::recording(
-            0,
-            default_bridge_array_descr,
-            &[],
-            &fail_values,
-            &fail_types,
-        );
+        let mut cache = BridgeVirtualCache::recording(0, &[], &fail_values, &fail_types);
         let tagged = tag_box(8);
         let first = decode_fieldnum(&mut ctx, tagged, None, &resume_data, &mut cache);
         assert_eq!(first, live);
@@ -2343,13 +2258,7 @@ mod tests {
         assert_eq!(ctx.box_value(hole), None);
 
         let resume_data = empty_resume_data(fail_types.to_vec());
-        let mut cache = BridgeVirtualCache::recording(
-            1,
-            default_bridge_array_descr,
-            &[],
-            &fail_values,
-            &fail_types,
-        );
+        let mut cache = BridgeVirtualCache::recording(1, &[], &fail_values, &fail_types);
         let tagged = tag_box(1);
         let first = decode_fieldnum(&mut ctx, tagged, None, &resume_data, &mut cache);
         assert_eq!(first, hole);
@@ -2457,8 +2366,7 @@ mod tests {
         })];
         let alloc = RecAllocator::default();
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
-        let mut cache =
-            BridgeVirtualCache::executing(1, default_bridge_array_descr, &alloc, &[], &[]);
+        let mut cache = BridgeVirtualCache::executing(1, &alloc, &[], &[]);
         let result =
             materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
         assert!(!result.is_none(), "pointer-field virtual must materialize");
@@ -2525,7 +2433,7 @@ mod tests {
             num_failargs: 1,
             fail_arg_types: vec![Type::Ref].into(),
         };
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let seeded = seed_bridge_virtualizable_boxes(
             &mut ctx,
             &info,
@@ -2595,8 +2503,7 @@ mod tests {
             fieldnums: vec![tag0, tag1],
         })];
         let alloc = DummyAlloc;
-        let mut cache =
-            BridgeVirtualCache::executing(1, default_bridge_array_descr, &alloc, &[], &[]);
+        let mut cache = BridgeVirtualCache::executing(1, &alloc, &[], &[]);
         let result =
             materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
         assert!(!result.is_none(), "concat virtual must materialize");
@@ -2664,8 +2571,7 @@ mod tests {
             fieldnums: vec![tag0, tag1],
         })];
         let seed = GcRef(0xFEED);
-        let mut cache =
-            BridgeVirtualCache::recording(1, default_bridge_array_descr, &[Some(seed)], &[], &[]);
+        let mut cache = BridgeVirtualCache::recording(1, &[Some(seed)], &[], &[]);
         CALLS.store(0, Ordering::SeqCst);
         let result =
             materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
@@ -2693,7 +2599,7 @@ mod tests {
     fn new_with_vtable_stamps_heapcache_new_and_class() {
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let descr = majit_ir::make_size_descr_with_vtable(0, 16, 0, 0x1000);
         let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
             descr: Some(descr),
@@ -2717,7 +2623,7 @@ mod tests {
     fn new_stamps_heapcache_new_without_class() {
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let descr = majit_ir::make_size_descr_full(0, 16, 0);
         let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStructInfo {
             typedescr: Some(descr),
@@ -2741,7 +2647,7 @@ mod tests {
     fn new_array_stamps_heapcache_new_array() {
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
             arraydescr: Some(arraydescr),
@@ -2767,7 +2673,7 @@ mod tests {
     fn setarrayitem_stamps_heapcache() {
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
             arraydescr: Some(arraydescr.clone()),
@@ -2793,7 +2699,7 @@ mod tests {
     fn setinteriorfield_stamps_heapcache() {
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let fielddescr = majit_ir::make_field_descr(0, 8, Type::Int, majit_ir::ArrayFlag::Signed);
         let virtuals = vec![std::rc::Rc::new(
@@ -2848,8 +2754,7 @@ mod tests {
         };
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache =
-            BridgeVirtualCache::executing(1, default_bridge_array_descr, &allocator, &[], &[]);
+        let mut cache = BridgeVirtualCache::executing(1, &allocator, &[], &[]);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let fielddescr = majit_ir::make_field_descr(0, 8, Type::Int, majit_ir::ArrayFlag::Signed);
         let virtuals = vec![std::rc::Rc::new(
@@ -2900,8 +2805,7 @@ mod tests {
         let arraydescr: majit_ir::DescrRef = arr;
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache =
-            BridgeVirtualCache::executing(1, default_bridge_array_descr, &allocator, &[], &[]);
+        let mut cache = BridgeVirtualCache::executing(1, &allocator, &[], &[]);
         let virtuals = vec![std::rc::Rc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
                 arraydescr: Some(arraydescr),
@@ -2938,7 +2842,7 @@ mod tests {
     fn new_array_struct_stamps_heapcache_new_array() {
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
-        let mut cache = BridgeVirtualCache::new(1, default_bridge_array_descr);
+        let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let virtuals = vec![std::rc::Rc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
@@ -2979,13 +2883,7 @@ mod tests {
         let fail_values = [virt_addr as i64, vref_addr as i64];
         let mut ctx = crate::TraceCtx::for_test_input_layout(&fail_types, &[true, true]);
         let alloc = DummyAlloc;
-        let cache = BridgeVirtualCache::executing(
-            0,
-            default_bridge_array_descr,
-            &alloc,
-            &fail_values,
-            &fail_types,
-        );
+        let cache = BridgeVirtualCache::executing(0, &alloc, &fail_values, &fail_types);
         let virt = OpRef::input_arg_ref(0);
         let vref = OpRef::input_arg_ref(1);
         reconnect_virtualrefs(&mut ctx, vec![(virt, 0x1000), (vref, 0x2000)], &cache);
@@ -2999,7 +2897,7 @@ mod tests {
 
         // A recording reader roots no failargs: the decoded box value is
         // the only concrete, and reconnection must not turn it into NULL.
-        let recording = BridgeVirtualCache::new(0, default_bridge_array_descr);
+        let recording = BridgeVirtualCache::new(0);
         let mut ctx = crate::TraceCtx::for_test_input_layout(&fail_types, &[true, true]);
         reconnect_virtualrefs(
             &mut ctx,
@@ -3010,6 +2908,89 @@ mod tests {
             ctx.snapshot_virtualref_boxes(),
             vec![(virt, virt_addr), (vref, vref_addr)],
             "a box the cache does not root keeps its decoded concrete"
+        );
+    }
+
+    /// resume.py AbstractVArrayInfo.allocate uses self.arraydescr.
+    /// Two box readers of the same virtual record that live descr.
+    #[test]
+    fn two_bridge_readers_reuse_the_live_varray_descr() {
+        let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
+        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
+            arraydescr: Some(arraydescr.clone()),
+            kind: 1,
+            fieldnums: vec![majit_ir::resumedata::UNINITIALIZED_TAG],
+        })];
+        let resume_data = empty_resume_data(Vec::new());
+        let descrs: Vec<_> = (0..2)
+            .map(|_| {
+                let mut ctx = crate::TraceCtx::for_test_types(&[]);
+                let mut cache = BridgeVirtualCache::new(1);
+                let _ = materialize_bridge_virtual(
+                    &mut ctx,
+                    0,
+                    Some(&virtuals),
+                    &resume_data,
+                    &mut cache,
+                );
+                ctx.into_recorder()
+                    .ops()
+                    .iter()
+                    .find(|op| op.opcode == OpCode::NewArrayClear)
+                    .and_then(|op| op.getdescr())
+                    .expect("NEW_ARRAY_CLEAR must carry the arraydescr")
+            })
+            .collect();
+        assert!(
+            std::sync::Arc::ptr_eq(&descrs[0], &arraydescr),
+            "first reader must use the live arraydescr"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&descrs[1], &arraydescr),
+            "second reader must use the live arraydescr"
+        );
+    }
+
+    /// resume.py VRawBufferInfo.allocate / setrawbuffer_item records
+    /// RAW_STORE with the live ArrayDescr from visit_vrawbuffer.
+    #[test]
+    fn bridge_rawbuffer_raw_store_uses_the_live_descr() {
+        use std::sync::Arc;
+
+        let store_descr = majit_ir::make_array_descr(0, 8, Type::Int);
+        let mut cic = majit_ir::CallInfoCollection::new();
+        cic.add(
+            majit_ir::OopSpecIndex::RawMallocVarsizeChar,
+            majit_ir::make_call_descr(
+                vec![Type::Int],
+                Type::Int,
+                majit_ir::EffectInfo::MOST_GENERAL,
+            ),
+            0,
+        );
+        let cic = Arc::new(cic);
+        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawBufferInfo {
+            func: 0x1000,
+            size: 16,
+            offsets: vec![0],
+            descrs: vec![store_descr.clone()],
+            fieldnums: vec![tag_int(42)],
+        })];
+        let resume_data = empty_resume_data(Vec::new());
+        let mut ctx = crate::TraceCtx::for_test_types(&[]);
+        ctx.callinfocollection = Some(cic);
+        let mut cache = BridgeVirtualCache::new(1);
+        let _ = materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
+        let recorded = ctx
+            .into_recorder()
+            .ops()
+            .iter()
+            .find(|op| op.opcode == OpCode::RawStore)
+            .and_then(|op| op.getdescr())
+            .expect("RAW_STORE must carry the live arraydescr");
+        assert!(
+            std::sync::Arc::ptr_eq(&recorded, &store_descr),
+            "RAW_STORE descr must be the live VRawBufferInfo.descrs entry"
         );
     }
 }

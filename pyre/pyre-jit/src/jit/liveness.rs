@@ -266,12 +266,9 @@ fn _compute_liveness_must_continue(
                     | DescrOperand::VableStaticField(_) => {
                         // RPython `liveness.py:59-78` ignores non-`SwitchDictDescr`
                         // descrs — they contribute no control-flow edges.
-                        // `CallDescrStub` is a pyre-only dispatch tag at the
-                        // calldescr slot, `VableArrayField` / `VableArray`
-                        // carry only an array-idx byte that the assembler
-                        // dispatch lowers to bytecode, and `VableStaticField`
-                        // similarly carries a single field-idx byte; none
-                        // contributes an edge.
+                        // The residual-call CallDescr, `VableArrayField` /
+                        // `VableArray`, and `VableStaticField` carry no
+                        // control-flow edges.
                     }
                 },
                 _ => {}

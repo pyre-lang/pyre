@@ -233,8 +233,8 @@ pub enum ResumeVirtualLayoutSummary {
         size: usize,
         /// resume.py: self.offsets — signed (rawbuffer.py __init__).
         offsets: Vec<i64>,
-        /// resume.py:697: self.descrs
-        descrs: Vec<crate::ArrayDescrInfo>,
+        /// resume.py:697: self.descrs — live ArrayDescr objects.
+        descrs: Vec<crate::DescrRef>,
         /// resume.py:693: fieldnums (decoded)
         values: Vec<ResumeValueLayoutSummary>,
     },

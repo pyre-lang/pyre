@@ -660,7 +660,7 @@ fn reconstruct_ctor_tail_recipe(
         num_failargs: 0,
         fail_arg_types: Vec::new().into(),
     };
-    let mut cache = majit_metainterp::BridgeVirtualCache::new(0, crate::descr::make_array_descr);
+    let mut cache = majit_metainterp::BridgeVirtualCache::new(0);
     crate::state::reconstruct_inline_recipe(
         ctx,
         frame,

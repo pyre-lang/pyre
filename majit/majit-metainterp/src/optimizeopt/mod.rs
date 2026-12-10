@@ -2699,36 +2699,14 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
         offsets: &[i64],
         descrs: &[majit_ir::DescrRef],
     ) -> Self::VInfo {
-        let descr_infos: Vec<majit_ir::ArrayDescrInfo> = descrs
-            .iter()
-            .map(|d| {
-                let ad = d.as_array_descr();
-                majit_ir::ArrayDescrInfo {
-                    index: d.index(),
-                    base_size: ad.map_or(0, |a| a.base_size()),
-                    item_size: ad.map_or(8, |a| a.item_size()),
-                    // descr.py ArrayDescr.lendescr.offset — preserved
-                    // across the resume summary so the materialize path
-                    // sees the same length word offset the producer used.
-                    len_offset: ad.and_then(|a| a.len_descr().map(|fd| fd.offset())),
-                    item_type: ad.map_or(1, |a| {
-                        if a.is_array_of_pointers() {
-                            0
-                        } else if a.is_array_of_floats() {
-                            2
-                        } else {
-                            1
-                        }
-                    }),
-                    is_signed: ad.is_none_or(|a| a.is_item_signed()),
-                }
-            })
-            .collect();
+        // resume.py visit_vrawbuffer → VRawBufferInfo(func, size, offsets, descrs)
+        // stores the live ArrayDescr objects; allocate / setrawbuffer_item
+        // reuse them.
         Some(majit_ir::RdVirtualInfo::VRawBufferInfo {
             func,
             size,
             offsets: offsets.to_vec(),
-            descrs: descr_infos,
+            descrs: descrs.to_vec(),
             fieldnums: Vec::new(),
         })
     }

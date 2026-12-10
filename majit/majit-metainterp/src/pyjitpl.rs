@@ -24116,7 +24116,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &[],
             0,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
         assert!(!ok);
         assert!(meta.framestack.frames.is_empty());
@@ -24139,7 +24139,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &[],
             0,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
     }
 
@@ -24177,7 +24177,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness_two_ints(),
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
         assert!(ok);
         assert_eq!(meta.framestack.frames.len(), 1);
@@ -24217,7 +24217,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness_two_ints(),
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         ));
         assert_eq!(meta.framestack.frames[0].pc, 0);
         meta.framestack.frames[0].pc = 99;
@@ -24228,7 +24228,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness_two_ints(),
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         ));
         assert_eq!(meta.framestack.frames[0].pc, 0);
     }
@@ -24252,7 +24252,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness_two_ints(),
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
         assert!(ok);
         assert_eq!(meta.framestack.frames.len(), 2);
@@ -24305,7 +24305,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness_two_ints(),
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
         assert!(ok);
         assert_eq!(RVMPROF_COUNT.load(Ordering::SeqCst), 2);
@@ -24356,7 +24356,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness_one_ref(),
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
         assert!(ok);
         assert_eq!(meta.framestack.frames.len(), 1);
@@ -24458,7 +24458,7 @@ mod portal_resume_rebuild_tests {
             &materialized,
             &resume_liveness,
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
         assert!(ok, "getvirtual_ptr allocates; consume_boxes does not abort");
         assert_eq!(meta.framestack.frames.len(), 2);
@@ -24524,8 +24524,7 @@ mod portal_resume_rebuild_tests {
             .as_ref()
             .map(|storage| storage.rd_virtuals().unwrap_or(&[]));
         let virtual_count = rd_virtuals.map_or(0, |entries| entries.len());
-        let mut cache =
-            crate::BridgeVirtualCache::new(virtual_count, crate::default_bridge_array_descr);
+        let mut cache = crate::BridgeVirtualCache::new(virtual_count);
         let first = crate::materialize_bridge_virtual(
             &mut tracing,
             0,
@@ -24575,7 +24574,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness_two_ints(),
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
     }
 
@@ -24608,7 +24607,7 @@ mod portal_resume_rebuild_tests {
             &[],
             &liveness,
             BC_LIVE,
-            &mut crate::BridgeVirtualCache::new(4, crate::default_bridge_array_descr),
+            &mut crate::BridgeVirtualCache::new(4),
         );
     }
 
@@ -24696,13 +24695,7 @@ mod portal_resume_rebuild_tests {
         let mut fail_values = [FROM_SPACE];
         let fail_types = [majit_ir::Type::Ref];
         let _dead = unsafe { crate::resume::DeadFrameRefRoots::enter(&mut fail_values, |_| true) };
-        let mut cache = crate::BridgeVirtualCache::executing(
-            1,
-            crate::default_bridge_array_descr,
-            &alloc,
-            &fail_values,
-            &fail_types,
-        );
+        let mut cache = crate::BridgeVirtualCache::executing(1, &alloc, &fail_values, &fail_types);
         let mut liveness = vec![0, 2, 0];
         liveness.extend(encode_liveness(&[0, 1]));
         let frames = [section(

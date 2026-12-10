@@ -405,11 +405,30 @@ pub(crate) fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit
     }
     let size = descr.as_size();
     let vtable = descr.get_vtable();
-    let type_id = descr.get_type_id() as u32;
+    let type_id = descr.get_type_id();
+    // descr.py get_size_descr keys cache[STRUCT]; type_id 0 is the
+    // no-STRUCT-identity sentinel, so there is nothing to intern under.
+    if type_id != 0 {
+        let sd = majit_ir::descr::gc_cache().lock().get_size_descr_fieldless(
+            majit_ir::descr::LLType::Struct(type_id),
+            size,
+            vtable,
+            false,
+            majit_ir::descr::FieldlessShell::ExecuteNew,
+        );
+        // Headerlessness is a property of STRUCT, so cache[STRUCT] must
+        // already agree with the incoming descr.
+        assert_eq!(
+            sd.as_size_descr().map(|s| s.headerless()),
+            Some(headerless),
+            "size_descr_ref_from_bh: cache[STRUCT] disagrees on headerless"
+        );
+        return sd;
+    }
     let mut sd = if vtable != 0 {
-        majit_ir::descr::SimpleSizeDescr::with_vtable(u32::MAX, size, type_id, vtable)
+        majit_ir::descr::SimpleSizeDescr::with_vtable(u32::MAX, size, 0, vtable)
     } else {
-        majit_ir::descr::SimpleSizeDescr::new(u32::MAX, size, type_id)
+        majit_ir::descr::SimpleSizeDescr::new(u32::MAX, size, 0)
     };
     sd.set_headerless(headerless);
     let sd: majit_ir::DescrRef = Arc::new(sd);
@@ -7582,6 +7601,114 @@ mod tests {
                 .len(),
             1,
             "the group builder completes the shell's field list"
+        );
+    }
+
+    /// Two fieldless `BhDescr::Size` reconstructions with the same STRUCT
+    /// identity intern as `descr.py get_size_descr` `cache[STRUCT]`.
+    #[test]
+    fn fieldless_size_descr_ref_from_bh_interns_in_cache_size() {
+        const TID: u64 = 0xEC01_0A00_0C04_0001;
+        const SIZE: usize = 24;
+        const VTABLE: usize = 0x1234;
+        let bh = crate::blackhole::BhDescr::Size {
+            size: SIZE,
+            type_id: TID,
+            vtable: VTABLE as u64,
+            owner: String::new(),
+            all_fielddescrs: Vec::new(),
+            is_gc_managed: true,
+        };
+        let first = size_descr_ref_from_bh(&bh);
+        let second = size_descr_ref_from_bh(&bh);
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "get_size_descr returns cache[STRUCT] for every caller"
+        );
+        let cached = {
+            let gc = majit_ir::descr::gc_cache().lock();
+            gc._cache_size
+                .get(&majit_ir::descr::LLType::Struct(TID))
+                .cloned()
+                .expect("_cache_size[STRUCT]")
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached),
+            "the interned Arc is cache[STRUCT]"
+        );
+        let sd = first.as_size_descr().expect("SizeDescr");
+        assert_eq!(sd.size(), SIZE);
+        assert_eq!(sd.vtable(), VTABLE, "the requested vtable survives intern");
+        assert!(
+            !sd.headerless(),
+            "assembler new_with_vtable owner is empty; headerless stays false"
+        );
+        assert_eq!(sd.cache_key(), TID);
+    }
+
+    /// `descr.py get_size_descr` is first-write-wins: a later fielded
+    /// reconstruction assigns `all_fielddescrs` onto the same Arc
+    /// (`register_keyed_size`).
+    #[test]
+    fn fielded_size_descr_ref_from_bh_completes_a_fieldless_shell() {
+        const TID: u64 = 0xEC01_0A00_0C04_0002;
+        const SIZE: usize = 16;
+        let fieldless = crate::blackhole::BhDescr::Size {
+            size: SIZE,
+            type_id: TID,
+            vtable: 0,
+            owner: String::new(),
+            all_fielddescrs: Vec::new(),
+            is_gc_managed: true,
+        };
+        let shell = size_descr_ref_from_bh(&fieldless);
+        assert!(
+            shell
+                .as_size_descr()
+                .expect("SizeDescr")
+                .all_fielddescrs()
+                .is_empty(),
+            "the fieldless tail mints a get_size_descr shell"
+        );
+
+        let spec = majit_jitcode::jitcode::BhFieldSpec {
+            index: 0,
+            field_key: "slot".to_string(),
+            declaring_struct_key: 0,
+            name: "slot".to_string(),
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Int,
+            field_flag: majit_ir::descr::ArrayFlag::Signed,
+            is_field_signed: true,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: 0,
+            is_class_word: None,
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let fielded = crate::blackhole::BhDescr::Size {
+            size: SIZE,
+            type_id: TID,
+            vtable: 0,
+            owner: String::new(),
+            all_fielddescrs: vec![spec],
+            is_gc_managed: true,
+        };
+        let completed = size_descr_ref_from_bh(&fielded);
+        assert!(
+            std::sync::Arc::ptr_eq(&shell, &completed),
+            "cache[STRUCT] is the shell; fields are assigned in place"
+        );
+        assert_eq!(
+            completed
+                .as_size_descr()
+                .expect("SizeDescr")
+                .all_fielddescrs()
+                .len(),
+            1,
+            "register_keyed_size assigns the incoming field list onto the shell"
         );
     }
 

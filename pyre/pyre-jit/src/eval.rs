@@ -17357,7 +17357,7 @@ fn materialize_virtual_from_rd(
             // resume.py: allocate_array(len, arraydescr, clear)
             let arraydescr = arraydescr
                 .as_ref()
-                .expect("VArrayInfo.allocate requires self.arraydescr");
+                .expect("resume.py VArrayInfoClear.allocate: self.arraydescr is required");
             let ad = arraydescr
                 .as_array_descr()
                 .expect("VArrayInfo.arraydescr must be an ArrayDescr");
@@ -17415,37 +17415,25 @@ fn materialize_virtual_from_rd(
             arraydescr,
             size,
             fielddescrs,
-            item_size,
             fieldnums,
             ..
         } => {
-            // resume.py: VArrayStructInfo.allocate
+            // resume.py VArrayStructInfo.allocate →
+            // decoder.allocate_array(self.size, self.arraydescr, clear=True)
             let num_fields = fielddescrs.len();
-            // resume.py: array = decoder.allocate_array(self.size, self.arraydescr, clear=True)
-            // item_size from arraydescr (RPython: self.arraydescr)
-            let is = arraydescr
+            let arraydescr = arraydescr
                 .as_ref()
-                .and_then(|d| d.as_array_descr())
-                .map(|ad| ad.item_size())
-                .unwrap_or(*item_size);
+                .expect("resume.py VArrayStructInfo.allocate: self.arraydescr is required");
+            let ad = arraydescr
+                .as_array_descr()
+                .expect("VArrayStructInfo.arraydescr must be an ArrayDescr");
             // `allocate_array_struct` places items at
             // `GC_TYPED_ARRAY_ITEMS_OFFSET`. `arraydescr.basesize` is the
-            // aligned `GcArray<T>` offset (`GcEntries` on wasm32). The
-            // rebuilt block has to use that base or the next interior read
-            // strides early.
-            let items_base = arraydescr
-                .as_ref()
-                .and_then(|descr| descr.as_array_descr())
-                .map(|array| array.base_size())
-                .unwrap_or(pyre_object::GC_TYPED_ARRAY_ITEMS_OFFSET);
-            // `resume.py VArrayStructInfo.allocate` →
-            // `decoder.allocate_array(..., clear=True)`. `tid` is
-            // `ArrayDescr.tid` (`gc.py` `init_array_descr`).
-            let tid = arraydescr
-                .as_ref()
-                .and_then(|descr| descr.as_array_descr())
-                .map(|array| array.type_id())
-                .unwrap_or(0);
+            // aligned `GcArray<T>` offset (`GcEntries` on wasm32).
+            let items_base = ad.base_size();
+            let is = ad.item_size();
+            // `tid` is `ArrayDescr.tid` (`gc.py` `init_array_descr`).
+            let tid = ad.type_id();
             let array = pyre_object::allocate_array_struct_at_typed(*size, is, items_base, tid);
             // resume.py: decoder.virtuals_cache.set_ptr(index, array)
             virtuals_cache.insert(vidx, Value::Ref(majit_ir::GcRef(array as usize)));
@@ -17559,15 +17547,18 @@ fn materialize_virtual_from_rd(
             for i in 0..offsets.len() {
                 let fnum = fieldnums[i];
                 let di = &descrs[i];
-                let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr_info(di);
+                let ad = di
+                    .as_array_descr()
+                    .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
+                let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr(ad);
                 // resume.py:1544: assert not descr.is_array_of_pointers()
                 assert!(
-                    !bh_descr.is_array_of_pointers(),
+                    !ad.is_array_of_pointers(),
                     "raw buffer entry must not be pointer type"
                 );
                 let offset = offsets[i] as i64;
                 // resume.py:1545-1550: descr drives decode AND store
-                if di.item_type == 2 {
+                if ad.is_array_of_floats() {
                     // resume.py: newvalue = self.decode_float(fieldnum)
                     let fval = decode_float(fnum, dead_frame, num_failargs, rd_consts);
                     // resume.py:1547: self.cpu.bh_raw_store_f(buffer, offset, newvalue, descr)
@@ -17838,14 +17829,14 @@ fn materialize_virtual_from_rd(
             typedescr: &'a Option<majit_ir::DescrRef>,
         },
     }
-    let (kind, fielddescrs, fieldnums, descr_size) = match entry.as_ref() {
+    let (kind, fielddescrs, fieldnums, descr_size, type_id) = match entry.as_ref() {
         majit_ir::RdVirtualInfo::VirtualInfo {
             descr,
+            type_id,
             known_class,
             fielddescrs,
             fieldnums,
             descr_size,
-            ..
         } => (
             VirtualKind::Instance {
                 descr,
@@ -17854,18 +17845,20 @@ fn materialize_virtual_from_rd(
             fielddescrs.as_slice(),
             fieldnums.as_slice(),
             *descr_size,
+            *type_id,
         ),
         majit_ir::RdVirtualInfo::VStructInfo {
             typedescr,
+            type_id,
             fielddescrs,
             fieldnums,
             descr_size,
-            ..
         } => (
             VirtualKind::Struct { typedescr },
             fielddescrs.as_slice(),
             fieldnums.as_slice(),
             *descr_size,
+            *type_id,
         ),
         _ => unreachable!(),
     };
@@ -17895,19 +17888,19 @@ fn materialize_virtual_from_rd(
             } else if ob_type == float_type_addr {
                 pyre_object::floatobject::w_float_new(0.0) as usize
             } else if ob_type != 0 {
-                // resume.py: allocate_with_vtable(descr=self.descr).
+                // resume.py VirtualInfo.allocate: allocate_with_vtable(descr=self.descr).
+                // EncodedResumeData.rd_virtuals (compile.py storage.rd_virtuals)
+                // keeps the live SizeDescr; there is no mint fallback.
                 if let Some(d) = descr {
                     allocate_with_vtable(
                         d.as_size_descr()
                             .expect("VirtualInfo descr must be SizeDescr"),
                     )
                 } else {
-                    // Fallback: no live descr (decoded from EncodedResumeData).
-                    debug_assert!(descr_size > 0, "VirtualInfo must have descr_size");
-                    let size = if descr_size > 0 { descr_size } else { 16 };
-                    let fallback =
-                        majit_ir::make_size_descr_with_vtable(0, size, 0, ob_type as usize);
-                    allocate_with_vtable(fallback.as_size_descr().unwrap())
+                    panic!(
+                        "resume.py VirtualInfo.allocate: self.descr is required \
+                         (type_id={type_id} descr_size={descr_size})"
+                    );
                 }
             } else {
                 if majit_metainterp::majit_log_enabled() {
@@ -17918,22 +17911,19 @@ fn materialize_virtual_from_rd(
                 return Value::Ref(majit_ir::GcRef::NULL);
             }
         }
-        // resume.py: VStructInfo.allocate → allocate_struct(self.typedescr)
+        // resume.py VStructInfo.allocate → allocate_struct(self.typedescr).
+        // EncodedResumeData.rd_virtuals keeps the live SizeDescr.
         VirtualKind::Struct { typedescr, .. } => {
             if let Some(td) = typedescr {
                 let sd = td
                     .as_size_descr()
                     .expect("VStruct typedescr must be SizeDescr");
                 allocate_struct(sd)
-            } else if descr_size > 0 {
-                let fallback = majit_ir::make_size_descr_full(0, descr_size, 0);
-                let sd = fallback.as_size_descr().unwrap();
-                allocate_struct(sd)
             } else {
-                if majit_metainterp::majit_log_enabled() {
-                    eprintln!("[jit] materialize_virtual: vidx={vidx} Struct with no typedescr",);
-                }
-                return Value::Ref(majit_ir::GcRef::NULL);
+                panic!(
+                    "resume.py VStructInfo.allocate: self.typedescr is required \
+                     (type_id={type_id} descr_size={descr_size})"
+                );
             }
         }
     };
@@ -19753,28 +19743,22 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
     }
 
     /// resume.py:1547 cpu.bh_raw_store_f(buffer, offset, value, descr).
-    fn bh_raw_store_f(
-        &self,
-        buffer: i64,
-        offset: i64,
-        value: i64,
-        descr: &majit_ir::ArrayDescrInfo,
-    ) {
-        let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr_info(descr);
+    fn bh_raw_store_f(&self, buffer: i64, offset: i64, value: i64, descr: &majit_ir::DescrRef) {
+        let ad = descr
+            .as_array_descr()
+            .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
+        let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr(ad);
         let (driver, _) = driver_pair();
         let backend = driver.meta_interp().backend();
         backend.bh_raw_store_f(buffer, offset, f64::from_bits(value as u64), &bh_descr);
     }
 
     /// resume.py:1550 cpu.bh_raw_store_i(buffer, offset, value, descr).
-    fn bh_raw_store_i(
-        &self,
-        buffer: i64,
-        offset: i64,
-        value: i64,
-        descr: &majit_ir::ArrayDescrInfo,
-    ) {
-        let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr_info(descr);
+    fn bh_raw_store_i(&self, buffer: i64, offset: i64, value: i64, descr: &majit_ir::DescrRef) {
+        let ad = descr
+            .as_array_descr()
+            .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
+        let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr(ad);
         let (driver, _) = driver_pair();
         let backend = driver.meta_interp().backend();
         backend.bh_raw_store_i(buffer, offset, value, &bh_descr);
@@ -20284,6 +20268,230 @@ mod tests {
             after_obj.value,
             cache.live_ptr(0) as i64,
             "store must hit the forwarded failarg_refs slot"
+        );
+    }
+
+    /// Spy SizeDescr: `allocate_with_vtable` / `allocate_struct` call `size()`.
+    /// A mint fallback would never touch this object.
+    #[derive(Debug)]
+    struct LiveSizeDescr {
+        used: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        nbytes: usize,
+        vtable: usize,
+    }
+
+    impl majit_ir::descr::Descr for LiveSizeDescr {
+        fn as_size_descr(&self) -> Option<&dyn majit_ir::descr::SizeDescr> {
+            Some(self)
+        }
+    }
+
+    impl majit_ir::descr::SizeDescr for LiveSizeDescr {
+        fn size(&self) -> usize {
+            self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.nbytes
+        }
+        fn type_id(&self) -> u32 {
+            7
+        }
+        fn is_immutable(&self) -> bool {
+            false
+        }
+        fn is_gc_managed(&self) -> bool {
+            false
+        }
+        fn vtable(&self) -> usize {
+            self.vtable
+        }
+    }
+
+    fn live_size_descr(
+        nbytes: usize,
+        vtable: usize,
+    ) -> (
+        majit_ir::DescrRef,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let descr: majit_ir::DescrRef = std::sync::Arc::new(LiveSizeDescr {
+            used: used.clone(),
+            nbytes,
+            vtable,
+        });
+        (descr, used)
+    }
+
+    /// resume.py VirtualInfo.allocate uses self.descr. The formerly-fallback
+    /// Instance path must call through the live SizeDescr, not a minted copy.
+    #[test]
+    fn materialize_virtual_instance_uses_the_live_descr() {
+        init_gc_subsystem();
+        let _ = driver_pair();
+        let vtable = 0x1111_0000usize;
+        assert_ne!(vtable as i64, &pyre_object::INT_TYPE as *const _ as i64);
+        assert_ne!(vtable as i64, &pyre_object::FLOAT_TYPE as *const _ as i64);
+        let (descr, used) = live_size_descr(32, vtable);
+        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            descr: Some(descr),
+            type_id: 7,
+            known_class: Some(vtable as i64),
+            fielddescrs: Vec::new(),
+            fieldnums: Vec::new(),
+            descr_size: 32,
+        })];
+        let mut cache = DirectVirtualsCache::new(1);
+        let value = materialize_virtual_from_rd(0, &[], 0, &[], Some(&virtuals), &mut cache, None);
+        match value {
+            Value::Ref(r) => assert_ne!(r.0, 0, "live descr must allocate"),
+            other => panic!("expected Ref, got {other:?}"),
+        }
+        assert!(
+            used.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "allocate_with_vtable must call live descr.size()"
+        );
+    }
+
+    /// resume.py VStructInfo.allocate uses self.typedescr.
+    #[test]
+    fn materialize_virtual_struct_uses_the_live_typedescr() {
+        init_gc_subsystem();
+        let _ = driver_pair();
+        let (descr, used) = live_size_descr(24, 0);
+        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStructInfo {
+            typedescr: Some(descr),
+            type_id: 7,
+            fielddescrs: Vec::new(),
+            fieldnums: Vec::new(),
+            descr_size: 24,
+        })];
+        let mut cache = DirectVirtualsCache::new(1);
+        let value = materialize_virtual_from_rd(0, &[], 0, &[], Some(&virtuals), &mut cache, None);
+        match value {
+            Value::Ref(r) => assert_ne!(r.0, 0, "live typedescr must allocate"),
+            other => panic!("expected Ref, got {other:?}"),
+        }
+        assert!(
+            used.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "allocate_struct must call live typedescr.size()"
+        );
+    }
+
+    /// Spy ArrayDescr: `from_array_descr` / struct allocation call `item_size()`.
+    /// Layout is `GcArray(Signed)` so `bh_new_array` has `lendescr` and a
+    /// collector tid (`gc.py init_array_descr`).
+    #[derive(Debug)]
+    struct LiveArrayDescr {
+        used: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        base_size: usize,
+        item_size: usize,
+        type_id: u32,
+        lendescr: majit_ir::DescrRef,
+    }
+
+    impl majit_ir::descr::Descr for LiveArrayDescr {
+        fn as_array_descr(&self) -> Option<&dyn majit_ir::descr::ArrayDescr> {
+            Some(self)
+        }
+    }
+
+    impl majit_ir::descr::ArrayDescr for LiveArrayDescr {
+        fn base_size(&self) -> usize {
+            self.base_size
+        }
+        fn item_size(&self) -> usize {
+            self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.item_size
+        }
+        fn type_id(&self) -> u32 {
+            self.type_id
+        }
+        fn item_type(&self) -> majit_ir::Type {
+            majit_ir::Type::Int
+        }
+        fn is_gc_managed(&self) -> bool {
+            true
+        }
+        fn len_descr(&self) -> Option<&dyn majit_ir::descr::FieldDescr> {
+            self.lendescr.as_field_descr()
+        }
+    }
+
+    fn live_array_descr() -> (
+        majit_ir::DescrRef,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let token = pyre_object::TYPED_ITEMS_BLOCK_INT_TOKEN;
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lendescr: majit_ir::DescrRef =
+            std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+                0,
+                token.len_offset,
+                std::mem::size_of::<usize>(),
+                Type::Int,
+                false,
+            ));
+        let descr: majit_ir::DescrRef = std::sync::Arc::new(LiveArrayDescr {
+            used: used.clone(),
+            base_size: token.base_size,
+            item_size: token.item_size,
+            type_id: pyre_object::object_array::gc_int_array_gc_type_id(),
+            lendescr,
+        });
+        (descr, used)
+    }
+
+    /// resume.py VArrayInfoClear.allocate uses self.arraydescr.
+    #[test]
+    fn materialize_virtual_array_uses_the_live_arraydescr() {
+        init_gc_subsystem();
+        let _ = driver_pair();
+        let (descr, used) = live_array_descr();
+        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
+            arraydescr: Some(descr),
+            kind: 1,
+            fieldnums: Vec::new(),
+        })];
+        let mut cache = DirectVirtualsCache::new(1);
+        let value = materialize_virtual_from_rd(0, &[], 0, &[], Some(&virtuals), &mut cache, None);
+        match value {
+            Value::Ref(r) => assert_ne!(r.0, 0, "live arraydescr must allocate"),
+            other => panic!("expected Ref, got {other:?}"),
+        }
+        assert!(
+            used.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "bh_new_array must call live arraydescr.item_size()"
+        );
+    }
+
+    /// resume.py VArrayStructInfo.allocate uses self.arraydescr.
+    #[test]
+    fn materialize_virtual_arraystruct_uses_the_live_arraydescr() {
+        init_gc_subsystem();
+        let _ = driver_pair();
+        let (descr, used) = live_array_descr();
+        let virtuals = vec![std::rc::Rc::new(
+            majit_ir::RdVirtualInfo::VArrayStructInfo {
+                arraydescr: Some(descr),
+                size: 0,
+                fielddescrs: Vec::new(),
+                fielddescr_indices: Vec::new(),
+                field_types: Vec::new(),
+                base_size: 16,
+                item_size: 8,
+                field_offsets: Vec::new(),
+                field_sizes: Vec::new(),
+                fieldnums: Vec::new(),
+            },
+        )];
+        let mut cache = DirectVirtualsCache::new(1);
+        let value = materialize_virtual_from_rd(0, &[], 0, &[], Some(&virtuals), &mut cache, None);
+        match value {
+            Value::Ref(r) => assert_ne!(r.0, 0, "live arraydescr must allocate"),
+            other => panic!("expected Ref, got {other:?}"),
+        }
+        assert!(
+            used.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "allocate_array_struct must call live arraydescr.item_size()"
         );
     }
 

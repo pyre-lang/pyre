@@ -12,7 +12,7 @@ use majit_ir::resumedata::{
     PendingFieldLayoutSummary, ResumeValueKind, ResumeValueLayoutSummary, ResumeVirtualKind,
     ResumeVirtualLayoutSummary, opt_descr_arc_ptr_eq,
 };
-use majit_ir::{ArrayDescrInfo, Const, DescrRef, FieldDescrInfo};
+use majit_ir::{Const, DescrRef, FieldDescrInfo};
 
 /// Tagged source for a value that must be reconstructed on resume.
 ///
@@ -224,8 +224,8 @@ pub enum VirtualInfo {
         /// resume.py:695: self.offsets — byte offsets for each stored
         /// value. Signed to match rawbuffer.py __init__.
         offsets: Vec<i64>,
-        /// resume.py:697: self.descrs — per-entry ArrayDescr snapshots.
-        descrs: Vec<ArrayDescrInfo>,
+        /// resume.py:697: self.descrs — live ArrayDescr objects.
+        descrs: Vec<DescrRef>,
         /// resume.py:693: fieldnums — per-entry source (decoded from tagged fieldnums).
         values: Vec<VirtualFieldSource>,
     },

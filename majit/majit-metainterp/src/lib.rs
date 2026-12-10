@@ -284,10 +284,9 @@ pub use pyjitpl::{
     trace_jitcode_with_args_and_runtime,
 };
 pub use resume_box_reader::{
-    BridgeVirtualCache, PendingRefArrayWrite, decode_fieldnum, default_bridge_array_descr,
-    emit_pending_field_op, live_bridge_ref_addr, materialize_bridge_virtual,
-    rebuilt_value_to_opref, reconnect_virtualrefs, replay_pending_fields,
-    seed_bridge_virtualizable_boxes,
+    BridgeVirtualCache, PendingRefArrayWrite, decode_fieldnum, emit_pending_field_op,
+    live_bridge_ref_addr, materialize_bridge_virtual, rebuilt_value_to_opref,
+    reconnect_virtualrefs, replay_pending_fields, seed_bridge_virtualizable_boxes,
 };
 pub use trace_ctx::AbortedWalkImage;
 pub use trace_ctx::BridgeInlineCarrier;

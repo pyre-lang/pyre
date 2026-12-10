@@ -1694,38 +1694,29 @@ impl JitDriverStaticData {
         sd
     }
 
-    /// `warmspot.py:1013-1017` `jd.portal_calldescr = self.cpu.calldescrof(
+    /// `warmspot.py` `jd.portal_calldescr = self.cpu.calldescrof(
     ///     jd._PTR_PORTAL_FUNCTYPE.TO, ...ARGS, ...RESULT, EffectInfo.MOST_GENERAL)`.
+    /// `calldescrof` is `descr.py get_call_descr`, memoized in `_cache_call`.
     ///
     /// Populates `self.portal_calldescr` from `self.vars` (green + red
-    /// types, in declaration order) and `self.result_type`.  Idempotent:
-    /// a fresh descriptor is built every call so subsequent mutations of
-    /// `result_type` propagate.
+    /// types, in declaration order) and `self.result_type`. A later call
+    /// after `result_type` changes returns the descr for the new result
+    /// type: the cache key includes `RESULT`.
     pub fn build_portal_calldescr(&mut self) {
-        use majit_ir::{EffectInfo, SimpleCallDescr};
-        use std::sync::atomic::{AtomicU32, Ordering};
-        // `warmspot.py` passes `EffectInfo.MOST_GENERAL` — the portal
-        // runner can do anything.
-        static NEXT_IDX: AtomicU32 = AtomicU32::new(0x4100_0000);
-        let idx = NEXT_IDX.fetch_add(1, Ordering::Relaxed);
         // `warmspot.py` `jd._PTR_PORTAL_FUNCTYPE.TO.ARGS`: the full
         // argument list of the portal runner, i.e. green + red (same
         // order as `vars`).  pyre keeps the same layout via `VarKind`.
         let arg_types: Vec<Type> = self.vars.iter().map(|v| v.tp).collect();
-        // `descr.py:478` `result_signed = True` for signed ints; pyre
-        // defaults to signed since `Type::Int` is the 64-bit signed slot.
-        let result_size = match self.result_type {
-            Type::Void => 0,
-            _ => 8,
-        };
-        let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleCallDescr::new(
-            idx,
+        // `descr.py get_call_descr`: signed iff FLAG_SIGNED (Int), size 0
+        // for Void and 8 otherwise (`call_descr.rs` `result_metadata`).
+        let (result_signed, result_size) = crate::call_descr::result_metadata(self.result_type);
+        let descr = majit_ir::descr::gc_cache().lock().get_call_descr(
             arg_types,
             self.result_type,
-            true,
+            result_signed,
             result_size,
-            EffectInfo::MOST_GENERAL,
-        ));
+            majit_ir::EffectInfo::MOST_GENERAL,
+        );
         self.portal_calldescr = Some(descr);
     }
 
@@ -1928,6 +1919,71 @@ impl JitDriverStaticData {
     /// [`Self::virtualizable_arg_index`].
     pub fn flat_entry_contract(&self) -> Option<FlatEntryContract> {
         self.flat_entry
+    }
+}
+
+#[cfg(test)]
+mod portal_calldescr_cache_tests {
+    use super::JitDriverStaticData;
+    use majit_ir::Type;
+    use std::sync::Arc;
+
+    /// `warmspot.py` `cpu.calldescrof` → `descr.py get_call_descr`: the
+    /// same `(ARGS, RESULT, MOST_GENERAL)` key returns the same object.
+    #[test]
+    fn build_portal_calldescr_interns_in_gc_cache() {
+        let mut jd = JitDriverStaticData::new(vec![("g", Type::Int)], vec![("r", Type::Ref)]);
+        jd.build_portal_calldescr();
+        let first = jd
+            .portal_calldescr
+            .clone()
+            .expect("portal_calldescr after first build");
+        let cached = majit_ir::descr::gc_cache().lock().get_call_descr(
+            vec![Type::Int, Type::Ref],
+            Type::Ref,
+            false,
+            8,
+            majit_ir::EffectInfo::MOST_GENERAL,
+        );
+        assert!(
+            Arc::ptr_eq(&first, &cached),
+            "Ref-result portal must share _cache_call with get_call_descr(..., signed=false)"
+        );
+        assert!(
+            !first
+                .as_call_descr()
+                .expect("portal_calldescr is a CallDescr")
+                .is_result_signed(),
+            "Ref-result portal is_result_signed is false"
+        );
+        jd.build_portal_calldescr();
+        let second = jd
+            .portal_calldescr
+            .clone()
+            .expect("portal_calldescr after second build");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "same vars/result_type must reuse the _cache_call descr"
+        );
+
+        jd.result_type = Type::Int;
+        jd.build_portal_calldescr();
+        let third = jd
+            .portal_calldescr
+            .clone()
+            .expect("portal_calldescr after result_type change");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "a different RESULT is a different get_call_descr key"
+        );
+        let third_cd = third
+            .as_call_descr()
+            .expect("portal_calldescr is a CallDescr");
+        assert_eq!(third_cd.result_type(), Type::Int);
+        assert!(
+            third_cd.is_result_signed(),
+            "Int-result portal is_result_signed is true"
+        );
     }
 }
 
@@ -2914,7 +2970,6 @@ impl<S: JitState> JitDriver<S> {
     /// then virtualref reconnection (`pyjitpl.py
     /// rebuild_state_after_failure` after that return).
     ///
-    /// Uses `S::mint_bridge_array_descr` like `start_bridge_tracing`.
     /// The generatorentry (jd2) path calls this because `driver_pair()`
     /// is typed for `PyreJitState`.
     pub fn resume_bridge_from_executing_reader(
@@ -2936,13 +2991,8 @@ impl<S: JitState> JitDriver<S> {
             .storage
             .as_deref()
             .map_or(0, |storage| storage.rd_virtuals().map_or(0, <[_]>::len));
-        let mut reader = crate::BridgeVirtualCache::executing(
-            virtual_count,
-            S::mint_bridge_array_descr,
-            allocator,
-            fail_values,
-            fail_types,
-        );
+        let mut reader =
+            crate::BridgeVirtualCache::executing(virtual_count, allocator, fail_values, fail_types);
         if !self
             .meta
             .apply_state_independent_bridge_resume(descr_arc, resume_data, &mut reader)
@@ -6834,14 +6884,12 @@ impl<S: JitState> JitDriver<S> {
             let mut virt_cache = match allocator {
                 Some(allocator) => crate::BridgeVirtualCache::executing(
                     virtual_count,
-                    S::mint_bridge_array_descr,
                     allocator,
                     raw_values,
                     &fail_types,
                 ),
                 None => crate::BridgeVirtualCache::recording(
                     virtual_count,
-                    S::mint_bridge_array_descr,
                     &[],
                     raw_values,
                     &fail_types,
@@ -12595,7 +12643,6 @@ impl<S: JitState> JitDriver<S> {
             let mut reader = match replay_allocator {
                 Some(allocator) => crate::BridgeVirtualCache::executing(
                     virtual_count,
-                    S::mint_bridge_array_descr,
                     allocator,
                     frontend_fail_values,
                     &retrace.fail_types,
@@ -12608,7 +12655,6 @@ impl<S: JitState> JitDriver<S> {
                         .collect();
                     crate::BridgeVirtualCache::recording(
                         virtual_count,
-                        S::mint_bridge_array_descr,
                         &all_virtuals,
                         frontend_fail_values,
                         &retrace.fail_types,

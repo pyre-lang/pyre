@@ -15,6 +15,8 @@ use majit_ir::IndexMapExt;
 use majit_metainterp::jitcode::{JitCallArg, JitCode, JitCodeBuilder, JitCodeIntOperand};
 use vecset::VecSet;
 
+use majit_ir::Descr;
+
 use super::flatten::{DescrOperand, Insn, Kind, ListOfKind, Operand, Register, SSARepr, TLabel};
 
 /// `assembler.py` `count_regs = dict.fromkeys(KINDS, 0)` override.
@@ -2037,16 +2039,21 @@ fn dispatch_residual_call(
         }
         cursor += 1;
     }
-    // CallDescrStub slot.
-    let stub = match &args[cursor] {
+    // CallDescr slot (`descr.py get_call_descr`).
+    let call = match &args[cursor] {
         Operand::Descr(rc) => match &**rc {
-            DescrOperand::CallDescrStub(stub) => stub,
-            other => panic!(
-                "residual_call: expected CallDescrStub descr at index {cursor}, got {other:?}"
-            ),
+            DescrOperand::CallDescrStub(descr) => descr
+                .as_call_descr()
+                .expect("residual CallDescrStub holds a CallDescr"),
+            other => {
+                panic!("residual_call: expected CallDescr descr at index {cursor}, got {other:?}")
+            }
         },
         other => panic!("residual_call: expected Descr operand at index {cursor}, got {other:?}"),
     };
+    let arg_kinds = super::flatten::call_descr_arg_kinds(call);
+    let result_kind = super::flatten::call_descr_result_kind(call);
+    let effect_info = call.get_extra_info();
 
     // Reassemble flat `&[JitCallArg]` in C-function parameter order.
     // `ListOfKind` slots admit `Variable | Constant`
@@ -2055,11 +2062,11 @@ fn dispatch_residual_call(
     // `num_regs_kind + pool_idx` pseudo-register byte (mirrors
     // `assembler.py emit_const` and the `expect_list_regs_or_pool`
     // helper used by `jit_merge_point` lowering).
-    let mut call_args: Vec<JitCallArg> = Vec::with_capacity(stub.arg_kinds.len());
+    let mut call_args: Vec<JitCallArg> = Vec::with_capacity(arg_kinds.len());
     let mut i_cursor = 0usize;
     let mut r_cursor = 0usize;
     let mut f_cursor = 0usize;
-    for &ak in &stub.arg_kinds {
+    for ak in arg_kinds {
         match ak {
             Kind::Int => {
                 let reg = expect_int_reg_or_pool(state, &int_list[i_cursor]);
@@ -2093,71 +2100,52 @@ fn dispatch_residual_call(
     // `descr.result_type` and the opname suffix as a redundant pair
     // that MUST agree per `descr.create_call_stub` round-trip. Pyre
     // mirrors that invariant: the opname tail decodes to `reskind`,
-    // `CallDescrStub.result_kind` carries the descr-side answer, and
+    // `CallDescr.result_type` carries the descr-side answer, and
     // they cross-validate here. Use `assert_eq!` (not
     // `debug_assert_eq!`) so the invariant survives release builds —
     // RPython's invariants are runtime-enforced, and a silent release
     // bypass would let a producer's bad opname/result_kind pair reach
     // the dispatch branch undetected.
     assert_eq!(
-        stub.result_kind,
+        result_kind,
         reskind.to_kind(),
         "residual_call: descr result_kind {:?} disagrees with opname-tail reskind {:?}",
-        stub.result_kind,
+        result_kind,
         reskind,
     );
 
     // Derive the dispatch branch
-    // from `stub.effect_info`. Mirrors `pyjitpl.py do_residual_call
+    // from `call.get_extra_info()`. Mirrors `pyjitpl.py do_residual_call
     // do_residual_call`'s precedence — the optimizer upstream picks
     // `call_may_force` / `call_release_gil` / `call_loopinvariant` /
     // `call_pure` from the same effectinfo bits, so pyre's pre-baked
     // codewriter branch resolves to the same builder method through the
     // predicates instead of a producer-side enum.
-    let dispatch_kind = dispatch_kind_for_effect_info(&stub.effect_info);
+    let dispatch_kind = dispatch_kind_for_effect_info(effect_info);
     if reskind == ResKind::Void {
         if dispatch_kind.is_pure() {
             panic!("dispatch_residual_call: pure void call is not a valid rewrite_call shape");
         }
         state
             .builder
-            .residual_call_void_canonical_via_target_with_effect_info_and_word_abi(
-                fn_idx,
-                &call_args,
-                stub.effect_info.clone(),
-                stub.void_word_abi,
-            );
+            .residual_call_void_canonical_via_target_with_call_descr(fn_idx, &call_args, call);
         return;
     }
 
-    // The int / ref / float arms route through the
-    // canonical `residual_call_<kind>_canonical_via_target_with_effect_info`
-    // wrappers (jitcode/assembler.rs), threading
-    // `stub.effect_info` end-to-end exactly like the
-    // `residual_call_void_canonical_via_target_with_effect_info_and_word_abi`
-    // arm above.  RPython `pyjitpl.py do_residual_call` carries
-    // the same calldescr across every result kind via
-    // `record_nospec(opnum, ..., calldescr)`; pyre now matches that for
-    // i / r / f as well — the policy is encoded inside
-    // `stub.effect_info` (already shaped by `effect_info_for_call_flavor`
-    // in `flatten.rs`), and the canonical typed recording arms in
-    // pyjitpl/dispatch.rs read it back via
+    // The int / ref / float arms append the supplied interned CallDescr
+    // (`assembler.py write_insn` `self.descrs.append(x)`), via
+    // `BhCallDescr::from_call_descr`. Policy lives on
+    // `call.get_extra_info()` (`effect_info_for_call_flavor` in
+    // `flatten.rs`); pyjitpl/dispatch.rs reads it back via
     // `effectinfo.is_call_release_gil()` /
     // `check_forces_virtual_or_virtualizable()` /
     // `extraeffect == LoopInvariant`.
     //
-    // `CallFlavor::Pure*` flows through
-    // the canonical `residual_call_*_canonical_via_target_with_effect_info`
-    // catchalls below.  `effect_info_for_call_flavor(Pure*)`
-    // (`flatten.rs`) returns the matching `EF_ELIDABLE_*` per
-    // `call.py:292-299`'s 3-way pick, which lands on the
-    // calldescr's `extra_info`; the canonical
-    // `BC_RESIDUAL_CALL_*_{I,R,F}` walker
-    // (`majit-metainterp/src/pyjitpl/dispatch.rs`) reads
-    // `effectinfo.check_is_elidable()` and routes the result through
-    // `record_result_of_call_pure` mirroring `pyjitpl.py`.
-    // ReleaseGil + Ref still panics per `resoperation.py # no
-    // such thing`.
+    // `CallFlavor::Pure*` flows through the same `*_with_call_descr`
+    // catchalls. `effect_info_for_call_flavor(Pure*)` (`flatten.rs`)
+    // returns the matching `EF_ELIDABLE_*` per `call.py:292-299`'s
+    // 3-way pick. ReleaseGil + Ref still panics per
+    // `resoperation.py` `# no such thing`.
     match (dispatch_kind, reskind) {
         (CallFlavor::ReleaseGil, ResKind::Ref) => {
             // RPython `resoperation.py call_release_gil_for_descr`
@@ -2183,33 +2171,24 @@ fn dispatch_residual_call(
             let dst = expect_result_reg(result, Kind::Int, "residual_call int needs result");
             state
                 .builder
-                .residual_call_int_canonical_via_target_with_effect_info(
-                    fn_idx,
-                    &call_args,
-                    dst,
-                    stub.effect_info.clone(),
+                .residual_call_int_canonical_via_target_with_call_descr(
+                    fn_idx, &call_args, dst, call,
                 );
         }
         (_, ResKind::Ref) => {
             let dst = expect_result_reg(result, Kind::Ref, "residual_call ref needs result");
             state
                 .builder
-                .residual_call_ref_canonical_via_target_with_effect_info(
-                    fn_idx,
-                    &call_args,
-                    dst,
-                    stub.effect_info.clone(),
+                .residual_call_ref_canonical_via_target_with_call_descr(
+                    fn_idx, &call_args, dst, call,
                 );
         }
         (_, ResKind::Float) => {
             let dst = expect_result_reg(result, Kind::Float, "residual_call float needs result");
             state
                 .builder
-                .residual_call_float_canonical_via_target_with_effect_info(
-                    fn_idx,
-                    &call_args,
-                    dst,
-                    stub.effect_info.clone(),
+                .residual_call_float_canonical_via_target_with_call_descr(
+                    fn_idx, &call_args, dst, call,
                 );
         }
         (_, ResKind::Void) => unreachable!("void residual calls returned before policy dispatch"),
@@ -2636,7 +2615,9 @@ fn source_operand<'a>(args: &'a [Operand], result: Option<&Register>) -> MoveSou
 
 #[cfg(test)]
 mod tests {
-    use super::super::flatten::{CallDescrStub, CallFlavor, DescrOperand, Label, SwitchDictDescr};
+    use super::super::flatten::{
+        CallFlavor, DescrOperand, Label, SwitchDictDescr, intern_call_descr_stub,
+    };
     use super::*;
 
     fn r(kind: Kind, index: u16) -> Register {
@@ -3487,14 +3468,11 @@ mod tests {
                     Kind::Float,
                     vec![Operand::Register(Register::new(Kind::Float, 0))],
                 )),
-                Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-                    effect_info: super::super::flatten::effect_info_for_call_flavor(
-                        CallFlavor::PureCanRaise,
-                    ),
-                    arg_kinds: vec![Kind::Int, Kind::Ref, Kind::Float],
-                    result_kind: Some(Kind::Float),
-                    void_word_abi: false,
-                })),
+                Operand::descr(DescrOperand::CallDescrStub(intern_call_descr_stub(
+                    super::super::flatten::effect_info_for_call_flavor(CallFlavor::PureCanRaise),
+                    vec![Kind::Int, Kind::Ref, Kind::Float],
+                    Some(Kind::Float),
+                ))),
             ],
             Register::new(Kind::Float, 1),
         ));
@@ -3530,17 +3508,16 @@ mod tests {
                     Kind::Ref,
                     vec![Operand::Register(Register::new(Kind::Ref, 0))],
                 )),
-                Operand::descr(DescrOperand::CallDescrStub(CallDescrStub {
-                    // `call.py` `getcalldescr` fills the target from
-                    // `_call_aroundstate_target_`.
-                    effect_info: majit_ir::EffectInfo {
+                // `call.py` `getcalldescr` fills the target from
+                // `_call_aroundstate_target_`.
+                Operand::descr(DescrOperand::CallDescrStub(intern_call_descr_stub(
+                    majit_ir::EffectInfo {
                         call_release_gil_target: (0x7777, 0),
                         ..majit_ir::EffectInfo::MOST_GENERAL.clone()
                     },
-                    arg_kinds: vec![Kind::Int, Kind::Ref],
-                    result_kind: None,
-                    void_word_abi: false,
-                })),
+                    vec![Kind::Int, Kind::Ref],
+                    None,
+                ))),
             ],
         ));
 
@@ -3565,6 +3542,125 @@ mod tests {
             .unwrap()
             .as_calldescr();
         assert!(descr.extra_info.is_call_release_gil());
+    }
+
+    fn residual_call_bh_descr(
+        jitcode: &JitCode,
+    ) -> &majit_jitcode::codewriter::jitcode::BhCallDescr {
+        jitcode
+            .exec
+            .descrs
+            .iter()
+            .find_map(|d| match d.as_bh_descr() {
+                Some(majit_jitcode::codewriter::jitcode::BhDescr::Call { calldescr }) => {
+                    Some(calldescr)
+                }
+                _ => None,
+            })
+            .expect("assembled residual call stores a Call descr")
+    }
+
+    #[test]
+    fn assemble_residual_call_r_i_keeps_interned_call_descr_layout() {
+        use majit_ir::descr::CallDescr;
+        let ei = super::super::flatten::effect_info_for_call_flavor(CallFlavor::Plain);
+        let interned = intern_call_descr_stub(ei, vec![Kind::Ref], Some(Kind::Int));
+        let cd = interned.as_call_descr().expect("CallDescr");
+        let from_cd = majit_jitcode::codewriter::jitcode::BhCallDescr::from_call_descr(cd);
+        let from_sig = majit_jitcode::codewriter::jitcode::BhCallDescr::from_signature(
+            cd.arg_classes(),
+            cd.result_type(),
+            cd.get_extra_info().clone(),
+        );
+        assert_eq!(from_cd.arg_classes, from_sig.arg_classes);
+        assert_eq!(from_cd.result_type, from_sig.result_type);
+        assert_eq!(from_cd.result_signed, from_sig.result_signed);
+        assert_eq!(from_cd.result_size, from_sig.result_size);
+        assert_eq!(from_cd.result_erased, from_sig.result_erased);
+        assert_eq!(from_cd.void_word_abi, from_sig.void_word_abi);
+        assert_eq!(from_cd.extra_info, from_sig.extra_info);
+        assert!(!from_cd.void_word_abi);
+
+        let mut ssarepr = SSARepr::new("residual_call_r_i");
+        let mut builder = JitCodeBuilder::default();
+        let fn_idx = builder.add_fn_ptr(0x1111usize as *const ());
+        ssarepr.insns.push(Insn::op_with_result(
+            "residual_call_r_i",
+            vec![
+                Operand::ConstInt(fn_idx as i64),
+                Operand::ListOfKind(ListOfKind::new(
+                    Kind::Ref,
+                    vec![Operand::Register(Register::new(Kind::Ref, 0))],
+                )),
+                Operand::descr(DescrOperand::CallDescrStub(interned.clone())),
+            ],
+            Register::new(Kind::Int, 0),
+        ));
+        let jitcode = assemble(
+            &mut ssarepr,
+            builder,
+            Some(NumRegs {
+                int: 1,
+                ref_: 1,
+                ..NumRegs::default()
+            }),
+        );
+        let bh = residual_call_bh_descr(&jitcode);
+        assert_eq!(bh.arg_classes, cd.arg_classes());
+        assert_eq!(bh.result_signed, cd.is_result_signed());
+        assert_eq!(bh.result_size, cd.result_size());
+        assert!(bh.result_signed);
+        assert_eq!(bh.result_size, 8);
+        assert_eq!(bh.arg_classes, "r");
+    }
+
+    #[test]
+    fn assemble_residual_call_r_i_keeps_unsigned_int_result_signed_false() {
+        use majit_ir::descr::CallDescr;
+        let ei = super::super::flatten::effect_info_for_call_flavor(CallFlavor::Plain);
+        let interned = majit_ir::descr::gc_cache().lock().get_call_descr(
+            vec![majit_ir::Type::Ref],
+            majit_ir::Type::Int,
+            false,
+            8,
+            ei,
+        );
+        assert!(
+            !interned
+                .as_call_descr()
+                .expect("CallDescr")
+                .is_result_signed()
+        );
+
+        let mut ssarepr = SSARepr::new("residual_call_r_i_unsigned");
+        let mut builder = JitCodeBuilder::default();
+        let fn_idx = builder.add_fn_ptr(0x2222usize as *const ());
+        ssarepr.insns.push(Insn::op_with_result(
+            "residual_call_r_i",
+            vec![
+                Operand::ConstInt(fn_idx as i64),
+                Operand::ListOfKind(ListOfKind::new(
+                    Kind::Ref,
+                    vec![Operand::Register(Register::new(Kind::Ref, 0))],
+                )),
+                Operand::descr(DescrOperand::CallDescrStub(interned)),
+            ],
+            Register::new(Kind::Int, 0),
+        ));
+        let jitcode = assemble(
+            &mut ssarepr,
+            builder,
+            Some(NumRegs {
+                int: 1,
+                ref_: 1,
+                ..NumRegs::default()
+            }),
+        );
+        let bh = residual_call_bh_descr(&jitcode);
+        assert!(!bh.result_signed);
+        assert_eq!(bh.result_size, 8);
+        assert_eq!(bh.arg_classes, "r");
+        assert_eq!(bh.result_type, 'i');
     }
 
     #[test]

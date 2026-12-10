@@ -207,9 +207,16 @@ fn the_x86_site_emits_nothing_until_invalidated() {
         "the unpatched trace has no JMP rel32 at the guard"
     );
     assert_eq!(after[site], 0xE9, "invalidate_loop writes JMP rel32");
+    // The 256-byte window can run past this loop's block into a neighbour
+    // in the shared `AsmMemoryManager` arena, which a concurrently running
+    // test may rewrite. Compare only up to the recovery stub the JMP
+    // targets: that range is this loop's own code.
+    let rel = i32::from_le_bytes(after[site + 1..site + 5].try_into().unwrap());
+    let stub = ((site + 5) as i64 + rel as i64) as usize;
+    let end = stub.clamp(site + 5, before.len());
     assert_eq!(
-        &before[site + 5..],
-        &after[site + 5..],
+        &before[site + 5..end],
+        &after[site + 5..end],
         "only the five bytes at the site change"
     );
     // `patch_pending_failure_recoveries`: `adr_jump_offset` is the raw

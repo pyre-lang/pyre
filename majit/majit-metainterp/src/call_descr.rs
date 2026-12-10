@@ -723,7 +723,11 @@ pub fn make_call_descr_from_target_slot(
     make_call_descr_with_effect(arg_types, result_type, effect_info_for_slot(slot))
 }
 
-fn result_metadata(result_type: Type) -> (bool, usize) {
+/// `descr.py get_call_descr`: `result_signed = get_type_flag(RESULT) ==
+/// FLAG_SIGNED`, size 0 for Void and 8 otherwise. Shared by
+/// [`make_call_may_force_descr`] and `jitdriver.rs`
+/// `JitDriverStaticData::build_portal_calldescr`.
+pub(crate) fn result_metadata(result_type: Type) -> (bool, usize) {
     let result_size = match result_type {
         Type::Int | Type::Ref | Type::Float => 8,
         Type::Void => 0,
@@ -955,76 +959,23 @@ fn make_call_descr_sized_with_cell(
 
 /// Create a CallDescr for CALL_MAY_FORCE_* operations.
 ///
-/// The trait-dispatch leg records a residual through this descr; the walker
-/// leg records the equivalent residual through a calldescr the codewriter
-/// builds with `forces_virtual_or_virtualizable_effect_info()`
-/// (`CallFlavor::MayForce`). Both must carry the same
-/// `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE` `EffectInfo` so the optimizer and
-/// `do_residual_call` treat the two legs' may-force ops identically
-/// (`MetaCallMayForceDescr::get_extra_info` mirrors that constructor).
+/// `pyjitpl.py do_residual_call` records CALL_MAY_FORCE with the calldescr
+/// the codewriter built (`descr.py get_call_descr`), so the trait-dispatch
+/// leg and the walker intern path share one `_cache_call` object. Both
+/// carry `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE`
+/// (`forces_virtual_or_virtualizable_effect_info`). `result_signed` /
+/// `result_size` follow `descr.py get_call_descr` (`FLAG_SIGNED` /
+/// `symbolic.get_size(RESULT)`): signed iff `Int`, size 0 for `Void`
+/// and 8 otherwise.
 pub fn make_call_may_force_descr(arg_types: &[Type], result_type: Type) -> DescrRef {
-    #[derive(Debug)]
-    struct MetaCallMayForceDescr {
-        arg_types: Vec<Type>,
-        result_type: Type,
-    }
-
-    impl majit_ir::Descr for MetaCallMayForceDescr {
-        fn index(&self) -> u32 {
-            u32::MAX
-        }
-        fn as_call_descr(&self) -> Option<&dyn CallDescr> {
-            Some(self)
-        }
-    }
-
-    impl CallDescr for MetaCallMayForceDescr {
-        fn arg_types(&self) -> &[Type] {
-            &self.arg_types
-        }
-        fn result_type(&self) -> Type {
-            self.result_type
-        }
-        fn result_size(&self) -> usize {
-            0
-        }
-        fn get_extra_info(&self) -> &EffectInfo {
-            // Byte-identical to `forces_virtual_or_virtualizable_effect_info()`
-            // (the `CallFlavor::MayForce` row the codewriter stamps on the
-            // walker-leg calldescr): `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE`
-            // with analyzer-empty read/write bitsets. The two legs must
-            // agree on the descr shape for the same residual.
-            //
-            // `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE` is the only extraeffect
-            // consistent with the `CALL_MAY_FORCE_*` opcode this descr
-            // accompanies: `check_forces_virtual_or_virtualizable()` reads
-            // `extraeffect >= EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE`, so the
-            // earlier `EF_CAN_RAISE` (5 < 6) failed that test while still
-            // riding a may-force op. `> EF_CANNOT_RAISE` keeps
-            // `check_can_raise()` true so the may-force sequence still
-            // records its trailing `GUARD_NO_EXCEPTION`.
-            //
-            // The empty bitsets are faithful, not a shortcut: the
-            // analyzer-absent fallback (`effectinfo_from_writeanalyze` with
-            // `bottom_result()`) produces empty `read/write_descrs_*`, so
-            // `force_from_effectinfo` finds no descr bits set and leaves
-            // cached heap state live across the call. Promoting instead to
-            // `EF_RANDOM_EFFECTS` would trip `has_random_effects()` and
-            // route OptHeap through `clean_caches`, over-invalidating heap
-            // PyPy keeps live for analyzer-empty virtualizable-forcing
-            // callees.
-            static INFO: EffectInfo = EffectInfo::const_new(
-                ExtraEffect::ForcesVirtualOrVirtualizable,
-                OopSpecIndex::None,
-            );
-            &INFO
-        }
-    }
-
-    Arc::new(MetaCallMayForceDescr {
-        arg_types: arg_types.to_vec(),
+    let (result_signed, result_size) = result_metadata(result_type);
+    majit_ir::descr::gc_cache().lock().get_call_descr(
+        arg_types.to_vec(),
         result_type,
-    })
+        result_signed,
+        result_size,
+        forces_virtual_or_virtualizable_effect_info(),
+    )
 }
 
 /// `pyjitpl.py compile_trace` records `descr=ptoken` on the tentative JUMP.
@@ -1349,8 +1300,9 @@ mod set_effect_bitstrings_tests {
     }
 
     /// The trait-dispatch leg's `make_call_may_force_descr` and the walker
-    /// leg's `forces_virtual_or_virtualizable_effect_info()` must classify a
-    /// may-force residual identically: `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE`
+    /// intern path (`make_call_descr_with_effect` +
+    /// `forces_virtual_or_virtualizable_effect_info`) must share one
+    /// `_cache_call` descr: `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE`
     /// (consistent with the `CALL_MAY_FORCE_*` opcode), can-raise (trailing
     /// `GUARD_NO_EXCEPTION` retained), no random effects (no `clean_caches`
     /// over-invalidation), and no oopspec.
@@ -1358,6 +1310,22 @@ mod set_effect_bitstrings_tests {
     fn may_force_descr_matches_forces_virtual_effect_info() {
         let canonical = forces_virtual_or_virtualizable_effect_info();
         let descr = make_call_may_force_descr(&[Type::Ref], Type::Ref);
+        let again = make_call_may_force_descr(&[Type::Ref], Type::Ref);
+        assert!(
+            Arc::ptr_eq(&descr, &again),
+            "same args twice reuse the _cache_call descr"
+        );
+
+        let codewriter = make_call_descr_with_effect(
+            &[Type::Ref],
+            Type::Ref,
+            forces_virtual_or_virtualizable_effect_info(),
+        );
+        assert!(
+            Arc::ptr_eq(&descr, &codewriter),
+            "history may-force and the interned MayForce calldescr are one object"
+        );
+
         let ei = descr.as_call_descr().unwrap().get_extra_info();
 
         assert_eq!(ei.extraeffect, canonical.extraeffect);
