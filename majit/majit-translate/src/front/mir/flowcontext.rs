@@ -898,6 +898,44 @@ pub(in crate::front::mir) struct Lowering<'a> {
     pub(in crate::front::mir) return_merge: InteriorMerge,
 }
 
+/// Two startblock Inputs for a residual tagged `Option<*mut T>` formal:
+/// discriminant then payload (`descr.py get_call_descr` one register per
+/// lltype word). The MIR local binds the payload (niched overlay).
+fn emit_tagged_raw_option_startblock_inputs(
+    graph: &mut FunctionGraph,
+    input_ops: &mut Vec<SpaceOperation>,
+    startblock_args: &mut Vec<Variable>,
+    name: &str,
+    local_index: usize,
+    payload: Variable,
+    payload_ty: ValueType,
+    payload_class_root: Option<String>,
+) {
+    let disc = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    let disc_name = format!("{name}__discriminant");
+    graph.name_value_var(&disc, disc_name.clone());
+    input_ops.push(SpaceOperation {
+        result: Some(disc.clone()),
+        kind: OpKind::Input {
+            name: disc_name,
+            ty: ValueType::Int,
+            class_root: None,
+            param: Some(crate::model::InputParam::TaggedOptionDisc(local_index)),
+        },
+    });
+    startblock_args.push(disc);
+    input_ops.push(SpaceOperation {
+        result: Some(payload.clone()),
+        kind: OpKind::Input {
+            name: name.to_string(),
+            ty: payload_ty,
+            class_root: payload_class_root,
+            param: Some(crate::model::InputParam::TaggedOptionPayload(local_index)),
+        },
+    });
+    startblock_args.push(payload);
+}
+
 /// `rtyper.py` `setconcretetype` of a parameter from `FUNC.ARGS`.
 /// Parameters are minted `Unknown`; `getcalldescr` maps that cell to
 /// `'r'` (`resolve_non_void_arg_types_from_vars`). Stamp the Input bank
@@ -1285,6 +1323,23 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         paint_str_param_gcref(&var, &ty);
         if class_root.as_deref() == Some("CCHARP") {
             stamp_as_ccharp(&var);
+        }
+        if split_tagged_raw_option
+            && len_slot.is_none()
+            && (tyref_is_host_tagged_option_of_raw_ptr(&local.ty, llbc)
+                || trampoline_tagged.get(i - 1).copied().unwrap_or(false))
+        {
+            emit_tagged_raw_option_startblock_inputs(
+                graph,
+                &mut input_ops,
+                &mut startblock_args,
+                &name,
+                i,
+                var,
+                ty,
+                class_root,
+            );
+            continue;
         }
         let param = if len_slot.is_some() {
             crate::model::InputParam::Data(i)
@@ -2367,6 +2422,23 @@ impl<'a> Lowering<'a> {
             paint_str_param_gcref(&var, &ty);
             if class_root.as_deref() == Some("CCHARP") {
                 stamp_as_ccharp(&var);
+            }
+            if self_dont_look_inside
+                && len_slot.is_none()
+                && (tyref_is_host_tagged_option_of_raw_ptr(&local.ty, llbc)
+                    || trampoline_tagged.get(i - 1).copied().unwrap_or(false))
+            {
+                emit_tagged_raw_option_startblock_inputs(
+                    &mut graph,
+                    &mut input_ops,
+                    &mut startblock_args,
+                    &name,
+                    i,
+                    var,
+                    ty,
+                    class_root,
+                );
+                continue;
             }
             let param = if len_slot.is_some() {
                 crate::model::InputParam::Data(i)

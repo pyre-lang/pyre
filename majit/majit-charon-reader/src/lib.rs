@@ -2135,10 +2135,10 @@ mod tests {
             }]}}"#;
         let l = Llbc::from_slice(doc.as_bytes()).expect("fixture parses");
         let decl = l.type_by_id(0).expect("decl");
-        assert!(decl.layout_for_target(&l, "t").is_none());
+        assert!(matches!(decl.layout_for_target(&l, "t"), Ok(None)));
         assert_eq!(
             decl.size_align_for_target(&l, "t"),
-            Some((Some(16), Some(8)))
+            Ok(Some((Some(16), Some(8))))
         );
     }
 

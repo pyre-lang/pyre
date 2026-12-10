@@ -746,7 +746,9 @@ impl Trace {
                 .collect(),
         );
         self.trb = Some(Box::new(trb));
-        self.ensure_const_ptr_area();
+        if !self.const_ptr_indexes.borrow().is_empty() {
+            self.ensure_const_ptr_area();
+        }
     }
 
     fn byte_mode(&self) -> bool {

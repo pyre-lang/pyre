@@ -8063,33 +8063,35 @@ impl PyPyJitDriver {
         // `PYRE_PORTAL_METATRACE=1`; skip the never-inlined probe on the
         // warm back-edge (`warmstate.py maybe_compile_and_run`).
         drop(pycode_root);
-        if portal_metatrace_maybe(
-            driver,
-            info,
-            &env,
-            green_key,
-            matched_cell,
-            next_instr,
-            frame_root.frame() as *mut PyFrame,
-            ec,
-        ) {
-            portal_diag_bump(1);
-            return true;
-        }
-        let pycode_root = PortalPycodeRoot::pin(frame_root.frame().pycode);
-        let Some(loop_result) = maybe_compile_and_run(
-            &mut frame_root,
-            resolved,
-            next_instr,
-            &pycode_root,
-            driver,
-            info,
-            &env,
-        ) else {
-            // `execute_assembler` / blackhole CRN may have moved the frame
-            // and rewritten `last_instr` / `valuestackdepth`. Reload before
-            // the interpreter reads them on Fallthrough.
-            let _ = frame_root.frame();
+        let frame = if portal_metatrace_enabled() {
+            let mut frame_root = FrameRoot::new(frame);
+            let matched_cell = Some(resolved.clone());
+            let green_key = resolved.cell_key().unwrap_or(green_key_hash);
+            if portal_metatrace_maybe(
+                driver,
+                info,
+                &env,
+                green_key,
+                matched_cell,
+                next_instr,
+                frame_root.frame() as *mut PyFrame,
+                ec,
+            ) {
+                portal_diag_bump(1);
+                return true;
+            }
+            // `gctransform/shadowstack.py`: every reference used after a
+            // collection point is reloaded from its root. Drop this root
+            // before `maybe_compile_and_run` pins its own.
+            let reloaded = frame_root.frame() as *mut PyFrame;
+            drop(frame_root);
+            unsafe { &mut *reloaded }
+        } else {
+            frame
+        };
+        let Some(loop_result) =
+            maybe_compile_and_run(frame, resolved, next_instr, driver, info, &env)
+        else {
             return false;
         };
         set_pending_loop_exit(ec, loop_result);
@@ -12749,12 +12751,12 @@ fn drive_list_extend_trace(
         (
             majit_metainterp::JitArgKind::Int,
             majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-            root_base,
+            root_base + 1,
         ),
         (
             majit_metainterp::JitArgKind::Int,
             majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
-            root_base + 1,
+            root_base,
         ),
         (
             majit_metainterp::JitArgKind::Int,
@@ -12766,8 +12768,8 @@ fn drive_list_extend_trace(
         strategy_type,
         greenkey: pyre_object::PY_NULL,
         save_point: majit_ir::OpRef::input_arg_typed(0, majit_ir::Type::Int),
-        root_base: majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-        items_slot: majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
+        items_slot: majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
+        root_base: majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
         count: majit_ir::OpRef::input_arg_typed(3, majit_ir::Type::Int),
     };
     let header_pc = {
@@ -13043,12 +13045,12 @@ fn drive_filter_trace(
         (
             majit_metainterp::JitArgKind::Int,
             majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-            root_base,
+            root_base + 1,
         ),
         (
             majit_metainterp::JitArgKind::Int,
             majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
-            root_base + 1,
+            root_base,
         ),
     ];
     let mut sym = pyre_jit_trace::filter_state::FilterSym {
@@ -13056,8 +13058,8 @@ fn drive_filter_trace(
         callable_greenkey,
         greenkey: pyre_object::PY_NULL,
         save_point: majit_ir::OpRef::input_arg_typed(0, majit_ir::Type::Int),
-        root_base: majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-        pred_slot: majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
+        pred_slot: majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
+        root_base: majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
     };
     let header_pc = {
         use majit_metainterp::JitCodeSym;
@@ -13740,19 +13742,19 @@ fn drive_unpack_into_trace(
         (
             majit_metainterp::JitArgKind::Int,
             majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-            root_base,
+            root_base + 1,
         ),
         (
             majit_metainterp::JitArgKind::Int,
             majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
-            root_base + 1,
+            root_base,
         ),
     ];
     let mut sym = pyre_jit_trace::unpack_into_state::UnpackIntoSym {
         pycode: pyre_object::PY_NULL,
         save_point: majit_ir::OpRef::input_arg_typed(0, majit_ir::Type::Int),
-        root_base: majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-        list_slot: majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
+        list_slot: majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
+        root_base: majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
     };
     let header_pc = {
         use majit_metainterp::JitCodeSym;
@@ -15414,11 +15416,12 @@ pub extern "C" fn ll_list_extend_portal_runner_shim(
     _strategy_type: i64,
     greenkey: pyre_object::PyObjectRef,
     _save_point: i64,
-    root_base: i64,
     list_slot: i64,
+    root_base: i64,
     count: i64,
 ) -> i64 {
-    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds.
+    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds
+    // in extracted merge-point order: save_point, items_slot, root_base, count.
     let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
     let w_list = pyre_object::gc_roots::shadow_stack_get(list_slot as usize);
     pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(
@@ -15426,17 +15429,15 @@ pub extern "C" fn ll_list_extend_portal_runner_shim(
     )
 }
 
-/// `warmspot.py handle_jitexception` reconstructs each red from its
-/// declared bank index. These split portals carry RootScope.save_point
-/// before root_base; a surrounding root scope may make the two different.
+/// unpack_into reds: `[save_point, list_slot, root_base]`.
 fn novable_portal_root_base(red_int: &[i64]) -> usize {
-    red_int.get(1).copied().expect("portal root_base red") as usize
+    red_int.get(2).copied().expect("portal root_base red") as usize
 }
 
 /// `warmspot.py handle_jitexception` for `_do_extend_jitdriver`.
 ///
 /// Greens are `strategy_type` (Int) and `greenkey` (Ref). Extracted reds
-/// are `root_base`, `items_slot`, `i`, and the `RootScope` cell. Reload the
+/// are `save_point`, `items_slot`, `root_base`, and `i`. Reload the
 /// pinned iterator and list the portal function still takes.
 fn list_extend_portal_runner(
     exc: &majit_metainterp::jitexc::JitException,
@@ -15452,10 +15453,14 @@ fn list_extend_portal_runner(
     };
     let greenkey = args.green_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
     // `warmspot.py` `ll_portal_runner` rebuilds each argument from its own
-    // bank index: `jd3_live_values_at` is `[save_point, root_base,
-    // items_slot, count]`.
-    let root_base = novable_portal_root_base(&args.red_int);
-    let list_slot = args.red_int.get(2).copied().unwrap_or(0) as usize;
+    // bank index: `jd3_live_values_at` is `[save_point, items_slot,
+    // root_base, count]`.
+    let list_slot = args.red_int.get(1).copied().unwrap_or(0) as usize;
+    let root_base = args
+        .red_int
+        .get(2)
+        .copied()
+        .expect("list_extend root_base red") as usize;
     let count = args.red_int.get(3).copied().unwrap_or(0);
     let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base);
     let w_list = pyre_object::gc_roots::shadow_stack_get(list_slot);
@@ -15502,12 +15507,13 @@ pub extern "C" fn ll_filter_portal_runner_shim(
     callable_greenkey: pyre_object::PyObjectRef,
     greenkey: pyre_object::PyObjectRef,
     _save_point: i64,
+    pred_slot: i64,
     root_base: i64,
-    _pred_slot: i64,
 ) -> i64 {
-    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds.
+    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds
+    // in extracted merge-point order: save_point, pred_slot, root_base.
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
-    let w_predicate = pyre_object::gc_roots::shadow_stack_get(root_base as usize + 1);
+    let w_predicate = pyre_object::gc_roots::shadow_stack_get(pred_slot as usize);
     pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(filter_ll_portal_runner(
         reverse,
         callable_greenkey,
@@ -15520,7 +15526,7 @@ pub extern "C" fn ll_filter_portal_runner_shim(
 /// `warmspot.py handle_jitexception` for `filter_jitdriver`.
 ///
 /// Greens are `reverse` (Int), `callable_greenkey` (Ref), `greenkey` (Ref).
-/// Extracted reds are `root_base`, `pred_slot`, and the `RootScope` cell.
+/// Extracted reds are `save_point`, `pred_slot`, and `root_base`.
 /// Reload the pinned iterator and predicate the portal function still takes.
 fn filter_portal_runner(
     exc: &majit_metainterp::jitexc::JitException,
@@ -15538,9 +15544,10 @@ fn filter_portal_runner(
     let callable_greenkey =
         args.green_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
     let greenkey = args.green_ref.get(1).copied().unwrap_or(0) as pyre_object::PyObjectRef;
-    let root_base = novable_portal_root_base(&args.red_int);
+    let pred_slot = args.red_int.get(1).copied().unwrap_or(0) as usize;
+    let root_base = args.red_int.get(2).copied().expect("filter root_base red") as usize;
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let w_predicate = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
+    let w_predicate = pyre_object::gc_roots::shadow_stack_get(pred_slot);
     assert!(
         !greenkey.is_null() && !w_iterable.is_null(),
         "filter portal runner: ContinueRunningNormally missing extracted reds \
@@ -15578,10 +15585,11 @@ fn unpack_into_w_ll_portal_runner(
 pub extern "C" fn ll_unpack_into_w_portal_runner_shim(
     pycode: pyre_object::PyObjectRef,
     _save_point: i64,
-    root_base: i64,
     _list_slot: i64,
+    root_base: i64,
 ) -> i64 {
-    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds.
+    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds
+    // in extracted merge-point order: save_point, list_slot, root_base.
     let w_gen = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
     let w_list = pyre_object::gc_roots::shadow_stack_get(root_base as usize + 1);
     pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(unpack_into_w_ll_portal_runner(
@@ -15592,8 +15600,8 @@ pub extern "C" fn ll_unpack_into_w_portal_runner_shim(
 
 /// `warmspot.py handle_jitexception` for `unpack_into`.
 ///
-/// Greens are `pycode` (Ref). Extracted reds are `root_base`, `list_slot`,
-/// and the `RootScope` cell. Reload the pinned generator and list the
+/// Greens are `pycode` (Ref). Extracted reds are `save_point`, `list_slot`,
+/// and `root_base`. Reload the pinned generator and list the
 /// portal function still takes.
 fn unpack_into_w_portal_runner(
     exc: &majit_metainterp::jitexc::JitException,
@@ -22201,15 +22209,32 @@ mod tests {
 
     #[test]
     fn novable_portal_reds_keep_scope_and_iterator_slots_distinct() {
-        assert_eq!(super::novable_portal_root_base(&[11, 17, 18, 3]), 17);
-        assert_eq!(super::novable_portal_root_base(&[23, 29, 30]), 29);
-        // The descriptor's bank order is the extracted merge-point order.
+        // unpack_into: `[save_point, list_slot, root_base]`.
+        assert_eq!(super::novable_portal_root_base(&[11, 18, 17]), 17);
+        assert_eq!(
+            pyre_jit_trace::unpack_into_state::unpack_into_live_values_at(17),
+            vec![
+                majit_ir::Value::Int(17),
+                majit_ir::Value::Int(18),
+                majit_ir::Value::Int(17),
+            ]
+        );
+        // Extracted list_extend / filter banks put root_base at index 2.
+        assert_eq!(
+            pyre_jit_trace::extend_state::jd3_live_values_at(17, 3),
+            vec![
+                majit_ir::Value::Int(17),
+                majit_ir::Value::Int(18),
+                majit_ir::Value::Int(17),
+                majit_ir::Value::Int(3),
+            ]
+        );
         assert_eq!(
             pyre_jit_trace::filter_state::jd4_live_values_at(17),
             vec![
                 majit_ir::Value::Int(17),
-                majit_ir::Value::Int(17),
                 majit_ir::Value::Int(18),
+                majit_ir::Value::Int(17),
             ]
         );
     }

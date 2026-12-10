@@ -5702,9 +5702,10 @@ mod tests {
         /// pyre pointers are raw words, not lltype tagged immediates.
         #[test]
         fn convert_and_run_cast_ptr_int_is_identity_on_an_even_word() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::{MIFrame, MIFrameStack};
             use majit_ir::OpRef;
-            use majit_translate::insns;
+            use majit_jitcode::insns;
 
             const PTR: i64 = 0x1000;
             assert_eq!(PTR & 1, 0, "fixture: the word must be even");
@@ -14969,20 +14970,11 @@ fn vable_clear_token_and_get_vinfo(
     bh: &mut BlackholeInterpreter,
     vable: i64,
 ) -> Result<(&'static crate::virtualizable::VirtualizableInfo, i64), DispatchError> {
-    if bh.virtualizable_info.is_null() {
-        // A helper body interpreted because its fnaddr is still symbolic
-        // can reach a vable opcode on a frame that never received the
-        // portal vinfo. Hand the continuation back to the interpreter
-        // rather than treat the missing handle as a process-fatal bug.
-        bh.aborted = true;
-        bh.abort_permanent_bail = true;
-        return Err(DispatchError::LeaveFrame);
-    }
-    let bh_vinfo = unsafe { &*bh.virtualizable_info };
-    // blackhole.py `fielddescr.get_vinfo().clear_vable_token(struct)`;
-    // `bh.virtualizable_info` is that vinfo (the backref `finalize_arc`
-    // stamps on its field descrs points to it), so the token is cleared
-    // on it directly.
+    // blackhole.py `fielddescr.get_vinfo().clear_vable_token(struct)`.
+    // `bh_vable_type_info` is that vinfo: the current driver's when the
+    // resume seeded it, otherwise the TYPE vinfo on `jitdrivers_sd`
+    // (`descr.py` `ArrayOrFieldDescr.get_vinfo`).
+    let bh_vinfo = bh_vable_type_info(bh);
     let vable =
         unsafe { crate::virtualizable::bh_clear_vable_token(bh_vinfo, vable as *mut u8) } as i64;
     Ok((bh_vinfo, vable))

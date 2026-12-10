@@ -38766,6 +38766,117 @@ fn nested_mut_ref_keeps_a_distinct_outer_write_level() {
     assert!(!super::tyref_is_nested_mut_ref(&shared_outer, &llbc));
 }
 
+#[test]
+fn refcount_header_follows_ptr_field_without_allocator_argument() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "sync::Arc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<sync::ArcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "sync::ArcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("data".to_string(), "??TypeVar#0".to_string()),
+        ],
+    );
+    reg.fields.insert(
+        "Payload".to_string(),
+        vec![("value".to_string(), "usize".to_string())],
+    );
+    let handle =
+        super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload,alloc::alloc::Global>")
+            .expect("the handle's declared ptr field identifies its header");
+    let header = super::refcount_header_struct_ptr_lltype(&reg, "sync::ArcInner<Payload>")
+        .expect("header TYPE");
+    assert_eq!(handle, header, "allocator is not a header type argument");
+    assert!(!super::is_refcount_header_or_thin_handle_path(
+        "Arc<Payload>"
+    ));
+    assert!(!super::is_refcount_header_or_thin_handle_path(
+        "user::ArcInner<Payload>"
+    ));
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "&sync::ArcInner<Payload>"
+    ));
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "NonNull<sync::ArcInner<Payload>>"
+    ));
+    assert!(super::refcount_header_struct_ptr_lltype(&reg, "Arc<Payload>").is_none());
+
+    // Harvest preserves the actual header TYPE, including its namespace.
+    reg.fields.insert(
+        "sync::Arc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "*mut sync::ArcInner<??TypeVar#0>".to_string(),
+        )],
+    );
+    let harvested = super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload>")
+        .expect("qualified header from one_word_handle_field_spelling");
+    assert_eq!(harvested, header);
+    for unrelated in [
+        "ArcInner<Payload>",
+        "user::ArcInner<Payload>",
+        "*mut *mut sync::ArcInner<Payload>",
+    ] {
+        assert!(
+            super::refcount_header_struct_ptr_lltype(&reg, unrelated).is_none(),
+            "neither user owners nor an extra pointer level are the header TYPE: {unrelated}"
+        );
+    }
+}
+
+#[test]
+fn refcount_header_rc_uses_declared_header_name() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "rc::Rc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<rc::RcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "rc::RcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("value".to_string(), "usize".to_string()),
+        ],
+    );
+    let handle = super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>")
+        .expect("declared RcInner pointee");
+    let header =
+        super::refcount_header_struct_ptr_lltype(&reg, "rc::RcInner<usize>").expect("header TYPE");
+    assert_eq!(handle, header);
+    reg.fields.remove("rc::Rc");
+    assert!(
+        super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>").is_none(),
+        "a header name cannot be guessed when the handle declaration is absent"
+    );
+}
+
+#[test]
+fn spelling_type_args_keep_return_arrow() {
+    assert_eq!(
+        super::spelling_type_args("Foo<fn() -> u8>"),
+        vec!["fn() -> u8"]
+    );
+}
+
+#[test]
+fn cow_class_root_payload_keeps_return_arrow() {
+    assert_eq!(
+        super::cow_class_root_payload("Cow<'a, Foo<fn() -> u8, i32>>"),
+        Some("Foo<fn() -> u8, i32>")
+    );
+}
+
 /// Empty-generics TyRefs of the harvested-foreign `CodeObject` template
 /// intern as `bytecode::CodeObject<ConstantData>` — the same class root
 /// `adt_node_class_root_identity` gives the Instantiated copy.

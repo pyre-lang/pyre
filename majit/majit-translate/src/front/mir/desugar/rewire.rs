@@ -849,25 +849,36 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
         } else {
             field_store_value(value, &ty)
         };
+        let field_desc = crate::model::FieldDescriptor {
+            name: field.name.clone(),
+            owner_root: Some(field_owner),
+            owner_id: field_owner_id,
+            // Built by value: the store is not a dereference of a
+            // live container (`base_is_local_aggregate`).
+            base_is_deref: Some(false),
+            taken_by_address: false,
+            inline_vec: false,
+            vec_part: None,
+            owner_declared_gc,
+            owner_typeptr_hint: false,
+            host_index: None,
+            scalar_word: None,
+        };
+        if field.tagged_raw_option {
+            emit_tagged_raw_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
                 base: res.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: field.name.clone(),
-                    owner_root: Some(field_owner),
-                    owner_id: field_owner_id,
-                    // Built by value: the store is not a dereference of a
-                    // live container (`base_is_local_aggregate`).
-                    base_is_deref: Some(false),
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: field_desc,
                 value: crate::model::LinkArg::Value(value),
                 ty,
             },
@@ -944,25 +955,36 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
         } else {
             field_store_value(value, &ty)
         };
+        let field_desc = crate::model::FieldDescriptor {
+            name: field.name.clone(),
+            owner_root: Some(field_owner),
+            owner_id: field_owner_id,
+            // Built by value: the store is not a dereference of a
+            // live container (`base_is_local_aggregate`).
+            base_is_deref: Some(false),
+            taken_by_address: false,
+            inline_vec: false,
+            vec_part: None,
+            owner_declared_gc,
+            owner_typeptr_hint: false,
+            host_index: None,
+            scalar_word: None,
+        };
+        if field.tagged_raw_option {
+            emit_tagged_raw_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
                 base: res.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: field.name.clone(),
-                    owner_root: Some(field_owner),
-                    owner_id: field_owner_id,
-                    // Built by value: the store is not a dereference of a
-                    // live container (`base_is_local_aggregate`).
-                    base_is_deref: Some(false),
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: field_desc,
                 value: crate::model::LinkArg::Value(value),
                 ty,
             },
@@ -1145,14 +1167,14 @@ fn ctor_ccharp_field_store(
             .expect("harvested llptr store materialises a Variable");
         return Ok((
             stored,
-        positional_ctor_field_value_type(
-            &ctor.result_owner,
-            &field.name,
-            field
-                .declared_value_type
-                .clone()
-                .unwrap_or_else(|| field.ty.clone()),
-        ),
+            positional_ctor_field_value_type(
+                &ctor.result_owner,
+                &field.name,
+                field
+                    .declared_value_type
+                    .clone()
+                    .unwrap_or_else(|| field.ty.clone()),
+            ),
         ));
     }
     let stored = match &field.narrow_root {

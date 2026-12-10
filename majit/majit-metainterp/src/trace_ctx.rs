@@ -7862,11 +7862,15 @@ impl TraceCtx {
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            let op = self.vable_getarrayitem_int_descr(array_opref, index, adescr.clone());
-            let value = self.concrete_of_opref(op).or_else(|| {
-                self.array_live_value(array_opref, index_runtime_value, &adescr, Type::Int)
-            });
-            return (op, value);
+            let item = self.vable_getarrayitem_int_descr(array_opref, index, adescr.clone());
+            let live = self.nonstandard_getarrayitem_live(
+                array_opref,
+                item,
+                index_runtime_value,
+                &adescr,
+                Type::Int,
+            );
+            return (item, live);
         }
         // pyjitpl.py:1170,1177,1184,1228 — the reader asserts the shadow is
         // coherent; it never repairs it.
@@ -8113,7 +8117,16 @@ impl TraceCtx {
             self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
             let item = self.vable_getarrayitem_ref_descr(array_opref, index, adescr.clone());
-            if let Some(v) = fwd {
+            let live = fwd.or_else(|| {
+                self.nonstandard_getarrayitem_live(
+                    array_opref,
+                    item,
+                    index_runtime_value,
+                    &adescr,
+                    Type::Ref,
+                )
+            });
+            if let Some(v) = live {
                 self.set_opref_concrete(item, v);
                 return (item, Some(v));
             }
@@ -8205,11 +8218,15 @@ impl TraceCtx {
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            let op = self.vable_getarrayitem_float_descr(array_opref, index, adescr.clone());
-            let value = self.concrete_of_opref(op).or_else(|| {
-                self.array_live_value(array_opref, index_runtime_value, &adescr, Type::Float)
-            });
-            return (op, value);
+            let item = self.vable_getarrayitem_float_descr(array_opref, index, adescr.clone());
+            let live = self.nonstandard_getarrayitem_live(
+                array_opref,
+                item,
+                index_runtime_value,
+                &adescr,
+                Type::Float,
+            );
+            return (item, live);
         }
         if let Some(flat_idx) =
             self.get_arrayitem_vable_index(pc, index, index_runtime_value, &fdescr)
@@ -9197,7 +9214,7 @@ mod tests {
     struct LiveMemTestCpu;
     impl majit_backend::Backend for LiveMemTestCpu {
         fn compile_loop(
-            &mut self,
+            &self,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
             _token: &majit_backend::JitCellToken,
@@ -9205,7 +9222,7 @@ mod tests {
             unimplemented!("LiveMemTestCpu::compile_loop")
         }
         fn compile_bridge(
-            &mut self,
+            &self,
             _fail_descr: &dyn majit_ir::FailDescr,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],

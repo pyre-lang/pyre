@@ -10727,6 +10727,7 @@ fn struct_root_refuses_classdef_new(
         || struct_root_is_core_option_or_result_template(root, registry)
         || (struct_root_is_gcarray_ptr_wrapper(root, registry)
             && !registry.is_some_and(|reg| reg.is_list_items_gcarray_owner(root)))
+        || crate::front::mir::is_refcount_header_or_thin_handle_path(root)
         || registry.is_some_and(|reg| {
             struct_root_is_gcarray_item(reg, root)
                 || struct_root_template_is_gcarray_item(reg, root)

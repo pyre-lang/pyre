@@ -23247,20 +23247,9 @@ pub fn zip_longest_next_w(obj: PyObjectRef) -> PyResult {
 
 /// functional.py W_Filter.next_w.
 pub fn filter_next_w(obj: PyObjectRef) -> PyResult {
-    unsafe {
-        // `pypy/module/__builtin__/functional.py W_Filter.next_w`
-        // (reverse=False): pull from the iterator until the predicate (or
-        // truthiness, when None) passes.
-        //
-        //     def next_w(self):
-        //         w_obj = self.space.next(self.w_iterable)  # may raise w_StopIteration
-        //         if self.w_predicate is None:
-        //             pred = self.space.is_true(w_obj)
-        //         else:
-        //             w_pred = self.space.call_function(self.w_predicate, w_obj)
-        //             pred = self.space.is_true(w_pred)
-        //         if pred ^ self.reverse:
-        //             return w_obj
+    // `functional.py` `W_Filter.next_w` (`reverse = False`).
+    filter_next_unroll(obj, false)
+}
 
 /// `functional.py` `W_Filter.next_w`: unroll one iteration, then
 /// `_filter_jitdriver` when that item does not pass `pred ^ reverse`.

@@ -2486,6 +2486,8 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         by_value_struct: None,
         option_of_rust_vec: false,
         declared_value_type: None,
+        ty: ValueType::Int,
+        skip_signed_paint: false,
     }
 }
 
@@ -2520,6 +2522,7 @@ fn emit_aggregate_ctor_splits_tagged_raw_option_field() {
             scalar_aggregate_field("w_value"),
             traceback,
         ],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[w_type, w_value, none]).expect("ctor");
     let writes: Vec<_> = graph.blocks[block.0]
@@ -2575,6 +2578,7 @@ fn emit_aggregate_ctor_stores_option_of_rust_vec_as_unsigned() {
         owner_path: vec!["argument".into()],
         ctor_name: "Arguments".into(),
         fields: vec![scalar_aggregate_field("arguments_w"), names],
+        raw: false,
     };
     let none_id = none.id();
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[args_w, none]).expect("ctor");
@@ -2665,7 +2669,9 @@ fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
         by_value_struct: None,
         option_of_rust_vec: false,
         pair_slice: false,
-        declared_value_type: Some(ty),
+        declared_value_type: Some(ty.clone()),
+        ty,
+        skip_signed_paint: false,
     }
 }
 
@@ -2702,6 +2708,7 @@ fn named_struct_ctor_field_write_uses_declared_field_types() {
                 ValueType::Ref(Some("pyobject::PyObject".into())),
             ),
         ],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, entry, &ctor, &[ratio, flag, obj])
         .expect("named struct ctor");

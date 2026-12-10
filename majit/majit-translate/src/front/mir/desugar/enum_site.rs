@@ -2923,6 +2923,98 @@ impl<'a> Lowering<'a> {
         self.graph.set_goto(egg, target_bb, args);
     }
 
+    /// Cell-local `is_some`. `BlockRecorder.guessbool` (inside
+    /// `FlowContext.not_` / `cmp_is_not`) forks on `v_is`; each exit
+    /// continues with a constant. The constant is stored with
+    /// [`Self::emit_cell_store`]. The cell pointer stays in `local_var`
+    /// and is an egg inputarg, so the store's base is defined in the
+    /// egg. Each egg then gotos `target`. The eggs are recorded on
+    /// `exception_cascade_blocks` so `framestate_mir_successors` reaches
+    /// `target` (`close_fn_niche_is_some_eggs`).
+    fn close_fn_niche_is_some_cell_eggs(
+        &mut self,
+        mir_bb: usize,
+        bb_id: crate::model::BlockId,
+        dest_local: usize,
+        target: usize,
+        v_is: Variable,
+    ) -> Result<(), LowerError> {
+        let ptr = self.defined_local(mir_bb, dest_local)?;
+        let link_vars = self.edge_args(mir_bb, target)?;
+        let target_bb = self.block_id[target];
+        let carried = diamond_arm_sources(&link_vars, std::slice::from_ref(&ptr));
+        let (false_egg, false_inputs) = self.graph.create_block_with_arg_vars(carried.len());
+        let (true_egg, true_inputs) = self.graph.create_block_with_arg_vars(carried.len());
+        let eggs = [
+            (false_egg, false_inputs, true),
+            (true_egg, true_inputs, false),
+        ];
+        for (egg, inputs, is_some_value) in eggs {
+            let ptr_in_egg = crate::front::option_variant::map_source(&carried, &inputs, &ptr)
+                .expect("is_some cell pointer carried into the egg");
+            self.emit_fn_niche_is_some_cell_store(
+                mir_bb,
+                dest_local,
+                egg,
+                ptr_in_egg,
+                is_some_value,
+            )?;
+            let args = link_vars
+                .iter()
+                .map(|var| {
+                    crate::front::option_variant::map_source(&carried, &inputs, var)
+                        .expect("is_some cell edge arg carried")
+                })
+                .collect();
+            self.graph.set_goto(egg, target_bb, args);
+        }
+        let false_link = crate::model::Link::from_variables(
+            &self.graph,
+            carried.clone(),
+            false_egg,
+            Some(crate::model::ExitCase::Bool(false)),
+        )
+        .with_llexitcase_from_exitcase();
+        let true_link = crate::model::Link::from_variables(
+            &self.graph,
+            carried,
+            true_egg,
+            Some(crate::model::ExitCase::Bool(true)),
+        )
+        .with_llexitcase_from_exitcase();
+        self.graph.set_control_flow_metadata(
+            bb_id,
+            Some(crate::model::ExitSwitch::Value(v_is)),
+            vec![false_link, true_link],
+        );
+        self.exception_cascade_blocks.push(false_egg);
+        self.exception_cascade_blocks.push(true_egg);
+        Ok(())
+    }
+
+    /// Point [`Self::emit_cell_store`] at `egg`. `emit_cell_store` writes
+    /// `emit_bb(mir_bb)` and reads the cell pointer from `local_var`, so
+    /// both are swapped to the egg's input copy for the store and then
+    /// restored. Same cursor move as `store_enum_variant`.
+    fn emit_fn_niche_is_some_cell_store(
+        &mut self,
+        mir_bb: usize,
+        dest_local: usize,
+        egg: crate::model::BlockId,
+        ptr_in_egg: Variable,
+        is_some_value: bool,
+    ) -> Result<(), LowerError> {
+        let saved_block = self.emit_bb(mir_bb);
+        let saved_local = self.local_var[dest_local].clone();
+        self.emit_block.set(mir_bb, egg);
+        self.local_var[dest_local] = Some(LocalValue::One(ptr_in_egg));
+        let produced = push_block_op(&mut self.graph, egg, OpKind::ConstBool(is_some_value));
+        let stored = self.emit_cell_store(mir_bb, dest_local, produced);
+        self.emit_block.set(mir_bb, saved_block);
+        self.local_var[dest_local] = saved_local;
+        stored
+    }
+
     /// Payload (or the Option word itself) lives in the int bank: a raw
     /// `Ptr` / borrow of a raw struct / `Vec` header (`history.py` `getkind`
     /// `'int'`). The niche `None` is Address `NULL`, not `null_mut()`.
@@ -4487,11 +4579,11 @@ impl<'a> Lowering<'a> {
             || crate::front::result_exc::tyref_option_payload(option_ty, self.llbc)
                 .is_some_and(|payload| tyref_is_gcref_spelling(&payload, self.llbc))
         {
-            return emit_typed_nullptr(
+            return Ok(emit_typed_nullptr(
                 &mut self.graph,
                 bb_id,
                 (*crate::translator::rtyper::lltypesystem::lltype::GCREF).clone(),
-            );
+            ));
         }
         // Int-banked niche (`Option<fn>` / raw Address): `rnone.py`
         // `rtype_is_None` compares against a null of the operand's own

@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use common::{
     INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC,
-    build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc, lower_named,
-    lower_named_with_static_addrs,
+    build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,
+    lower_function, lower_named, lower_named_with_static_addrs,
 };
 use majit_charon_reader::Llbc;
 use majit_translate::{

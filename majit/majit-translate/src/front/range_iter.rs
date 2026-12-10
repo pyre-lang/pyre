@@ -273,9 +273,37 @@ fn rewire_one_range_iter_site(
         }
     };
 
+    // The `Range::rev` adapter is matched first: the preheader test below
+    // also holds for the range a `rev()` consumes.
+    // 2b. Reversed exclusive range `(a..b).rev()` → `range(b - 1, a - 1, -1)`
+    //     + `iter` (`rrange.py` `ll_rangenext_down`).
+    if let Some((site, rev_var)) =
+        find_reversed_exclusive_range_site(graph, flow, &iter_arg, range_sites)
+    {
+        let res = site.result_var.clone();
+        let RangeSiteKind::Exclusive { narrow, unsigned } = site.kind else {
+            return Err(format!("{name}: Range::rev on non-exclusive range"));
+        };
+        if !range_feeds_only_forloop(graph, flow, &res, &rev_var) {
+            return Err(format!(
+                "{name}: reversed range value has a consumer other than Range::rev — declining"
+            ));
+        }
+        if !range_feeds_only_forloop(graph, flow, &rev_var, next_opt) {
+            return Err(format!(
+                "{name}: Range::rev result has a non-iteration consumer — declining"
+            ));
+        }
+        let iter_phi = (*iter_arg).clone();
+        rewire_reversed_exclusive_range_iter(graph, &name, &res, &rev_var, narrow, unsigned)?;
+        fix_iterator_phi_links(graph, flow, &rev_var, &iter_phi);
+        return Ok(());
+    }
+
     // 2. Backward-trace the iterator operand to a captured int-range
     //    site (the reflexive `into_iter` aliases the range value into
-    //    the loop iterator, so the trace reaches the ctor / `new` result var).
+    //    the loop iterator, so the trace reaches the ctor / `new` result var),
+    //    or through a single `Range::rev(r)` adapter for `(a..b).rev()`.
     //    The ctor is also the origin when it is a link arg into a
     //    predecessor of the `next()` block: the preheader may then emit
     //    `ConstNone` in the iterator slot (`emit_unit` of an unbound
@@ -308,31 +336,6 @@ fn rewire_one_range_iter_site(
             }
         }
         fix_iterator_phi_links(graph, flow, &res, &iter_phi);
-        return Ok(());
-    }
-
-    // 2b. Reversed exclusive range `(a..b).rev()` → `range(b - 1, a - 1, -1)`
-    //     + `iter` (`rrange.py` `ll_rangenext_down`).
-    if let Some((site, rev_var)) =
-        find_reversed_exclusive_range_site(graph, flow, &iter_arg, range_sites)
-    {
-        let res = site.result_var.clone();
-        let RangeSiteKind::Exclusive { narrow, unsigned } = site.kind else {
-            return Err(format!("{name}: Range::rev on non-exclusive range"));
-        };
-        if !range_feeds_only_forloop(graph, flow, &res, &rev_var) {
-            return Err(format!(
-                "{name}: reversed range value has a consumer other than Range::rev — declining"
-            ));
-        }
-        if !range_feeds_only_forloop(graph, flow, &rev_var, next_opt) {
-            return Err(format!(
-                "{name}: Range::rev result has a non-iteration consumer — declining"
-            ));
-        }
-        let iter_phi = (*iter_arg).clone();
-        rewire_reversed_exclusive_range_iter(graph, &name, &res, &rev_var, narrow, unsigned)?;
-        fix_iterator_phi_links(graph, flow, &rev_var, &iter_phi);
         return Ok(());
     }
 
@@ -373,7 +376,7 @@ fn find_reversed_exclusive_range_site<'a>(
                 && let Some(src) = args[0].as_variable()
                 && let Some(site) = range_sites.iter().find(|s| {
                     matches!(s.kind, RangeSiteKind::Exclusive { .. })
-                        && range_iter_origin_matches(flow, src, &s.result_var)
+                        && range_iter_origin_matches(graph, flow, src, &s.result_var)
                 })
             {
                 return Some((site, v));
@@ -1201,6 +1204,7 @@ pub(crate) fn range_builtin_call_with_step(
                 segments: vec![crate::runtime_names::shims::RANGE.to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
                 is_closure_body: false,
             },
@@ -1374,7 +1378,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite::new(range.clone(), RangeSiteKind::Exclusive)],
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 1, "the range for-loop must be diverted");
@@ -1855,7 +1865,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite::new(range.clone(), RangeSiteKind::Exclusive)],
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 1, "two-hop range for-loop must be diverted");
@@ -1928,7 +1944,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite::new(range.clone(), RangeSiteKind::Exclusive)],
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 1, "ConstNone preheader must still divert");
@@ -2002,7 +2024,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite::new(range.clone(), RangeSiteKind::Exclusive)],
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 1, "the range for-loop must be diverted");
@@ -2106,7 +2134,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite::new(range.clone(), RangeSiteKind::Exclusive)],
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 1, "the looping range for-loop must be diverted");
@@ -2418,7 +2452,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite::new(range.clone(), RangeSiteKind::Exclusive)],
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 0, "a second range consumer declines the divert");
@@ -2485,7 +2525,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite::new(range.clone(), RangeSiteKind::Exclusive)],
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
+                    narrow: false,
+                    unsigned: true,
+                },
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 1, "the range for-loop must be diverted");
@@ -2558,13 +2604,13 @@ mod tests {
 
         let rewritten = rewire_range_iter_sites(
             &mut g,
-            &[RangeNewSite {
-                result_var: range.clone(),
-                kind: RangeSiteKind::Exclusive {
+            &[RangeNewSite::new(
+                range.clone(),
+                RangeSiteKind::Exclusive {
                     narrow: false,
                     unsigned: true,
                 },
-            }],
+            )],
             &[opt],
         );
         assert_eq!(rewritten, 1, "reversed range for-loop must divert");

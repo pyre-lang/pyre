@@ -1453,6 +1453,7 @@ impl<'a> Lowering<'a> {
                 nolength,
                 gckind,
                 pure: false,
+                taken_by_address: false,
             },
         });
         loaded
@@ -7814,7 +7815,7 @@ fn tyref_vec_one_word_str_view_item_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
-    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let node = tyref_rust_vec_adt_node(ty, llbc)?;
     let item = adt_node_type_subst(node, llbc).into_iter().next()?;
     let item_ty = TyRef::Other(item.into());
     let item_node = tyref_node(&item_ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
@@ -7873,6 +7874,10 @@ pub(in crate::front::mir) fn rust_vec_item_kind_of_item_node(
             ValueType::Ref(_) => Some(majit_ir::rvec::VecItemKind::Ref),
             ValueType::Int | ValueType::Unsigned => Some(majit_ir::rvec::VecItemKind::Int),
             ValueType::Float => Some(majit_ir::rvec::VecItemKind::Float),
+            // Ptr(STR) is a reference word in the slice; recast to
+            // SomeString at the list boundary (`rlist.py`
+            // `AbstractBaseListRepr.recast`).
+            ValueType::Str => Some(majit_ir::rvec::VecItemKind::Ref),
             _ => None,
         };
     }
@@ -12721,55 +12726,62 @@ pub(in crate::front::mir) fn place_base_local(place: &Place) -> Option<usize> {
 }
 
 /// Item kind of the `Vec` of one-word items whose `deref` / `deref_mut`
-/// / `as_mut_slice` defines MIR `local`, walking copy / reborrow aliases.
+/// call defines MIR `local`.
+/// Item kind of the one-word `Vec` whose `Deref` / `DerefMut` / `as_mut_slice`
+/// call defines MIR `local` (possibly through Charon forwarding copies /
+/// reborrows matching [`rust_vec_deref_reverse_only_watched`]).
 pub(in crate::front::mir) fn local_is_rust_vec_deref(
     body: &Unstructured,
     llbc: &Llbc,
     local: usize,
 ) -> Option<majit_ir::rvec::VecItemKind> {
     let forward_blocks = forward_reachable_mask(llbc, body);
-    let mut cur = local;
-    let mut seen = bit_set::BitSet::new();
-    loop {
-        if !seen.insert(cur) {
+    let mut origin = local;
+    let mut visited = bit_set::BitSet::new();
+    while visited.insert(origin) {
+        let mut next = None;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                if matches!(place.kind, PlaceKind::Local(i) if i as usize == origin)
+                    && let Some(src) = slice_forward_source(rvalue)
+                {
+                    next = Some(src);
+                    break;
+                }
+            }
+            if next.is_some() {
+                break;
+            }
+        }
+        match next {
+            Some(src) => origin = src,
+            None => break,
+        }
+    }
+    body.body().iter().enumerate().find_map(|(bb_idx, bb)| {
+        if !forward_blocks[bb_idx] {
             return None;
         }
-        let from_call = body.body().iter().enumerate().find_map(|(bb_idx, bb)| {
-            if !forward_blocks[bb_idx] {
-                return None;
-            }
-            let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
-                return None;
-            };
-            if !matches!(call.dest.kind, PlaceKind::Local(i) if i as usize == cur) {
-                return None;
-            }
-            let CallFunc::Regular(reg) = &call.func else {
-                return None;
-            };
-            if !(is_rust_vec_slice_view_call(reg, llbc) || is_deref_call(reg, llbc)) {
-                return None;
-            }
-            tyref_rust_vec_item_kind(operand_tyref(call.args.first()?)?, llbc)
-        });
-        if from_call.is_some() {
-            return from_call;
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            return None;
+        };
+        if !matches!(call.dest.kind, PlaceKind::Local(i) if i as usize == origin) {
+            return None;
         }
-        cur = body.body().iter().enumerate().find_map(|(bb_idx, bb)| {
-            if !forward_blocks[bb_idx] {
-                return None;
-            }
-            bb.statements.iter().find_map(|stmt| {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    return None;
-                };
-                if place_base_local(place) != Some(cur) {
-                    return None;
-                }
-                assign_copy_source(rvalue)
-            })
-        })?;
-    }
+        let CallFunc::Regular(reg) = &call.func else {
+            return None;
+        };
+        if !is_deref_call(reg, llbc) {
+            return None;
+        }
+        tyref_rust_vec_item_kind(operand_tyref(call.args.first()?)?, llbc)
+    })
 }
 
 pub(in crate::front::mir) fn is_rust_vec_slice_view_call(reg: &RegularCall, llbc: &Llbc) -> bool {

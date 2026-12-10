@@ -17887,6 +17887,7 @@ impl<'a> Transformer<'a> {
             self.stamp_value_kind_from_value_type(graph, dest.clone(), result_ty);
         }
         let result_kind = self.resolve_call_result(dest.as_ref(), result_ty).kind;
+        Self::assert_inline_call_result_kind(&jitcode.name, result_kind, callee_return_kind);
         self.stamp_call_result(graph, dest.clone(), result_ty);
 
         self.notes.push(GraphTransformNote {
@@ -17912,6 +17913,61 @@ impl<'a> Transformer<'a> {
                 kind: OpKind::live(),
             },
         ])
+    }
+
+    /// `jtransform.py` `handle_regular_call` and `flatten.py` read the same
+    /// annotated result concretetype. A non-void inline-call destination must
+    /// therefore use the callee return's register bank. Void calls have no
+    /// destination bank and may discard a returned value.
+    fn assert_inline_call_result_kind(
+        callee: &str,
+        result_kind: char,
+        callee_return_kind: Option<char>,
+    ) {
+        if result_kind != 'v'
+            && let Some(callee_return_kind) = callee_return_kind
+        {
+            assert_eq!(
+                result_kind, callee_return_kind,
+                "inline call to {callee} has result kind {result_kind}, but the callee returns {callee_return_kind}"
+            );
+        }
+    }
+
+    /// `flatten.py` `make_return`: read the return bank from an already
+    /// assembled callee body. A shell has no body yet, so its caller cannot
+    /// validate the pair until that jitcode is known.
+    fn known_inline_callee_return_kind(jitcode: &crate::jitcode::JitCode) -> Option<char> {
+        let body = jitcode.try_body()?;
+        let startpoints = body.startpoints.as_ref()?;
+        let mut found = None;
+        for pc in startpoints {
+            let kind = match body.code.get(*pc).copied()? {
+                crate::insns::BC_INT_RETURN | crate::insns::BC_INT_RETURN_C => Some('i'),
+                crate::insns::BC_REF_RETURN => Some('r'),
+                crate::insns::BC_FLOAT_RETURN => Some('f'),
+                crate::insns::BC_VOID_RETURN => Some('v'),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                assert!(
+                    found.is_none_or(|prior| prior == kind),
+                    "jitcode {} has returns in two register banks",
+                    jitcode.name
+                );
+                found = Some(kind);
+            }
+        }
+        let descr_kind = jitcode
+            .calldescr
+            .get()
+            .map(|descr| match descr.result_type {
+                'S' | 'L' => 'i',
+                kind => kind,
+            });
+        // An impossible returnblock has `void_return` while the callable
+        // contract remains non-void; no value can land in a destination bank.
+        (descr_kind == found).then_some(found).flatten()
     }
 
     /// Stamp portal reds whose driver kind is GCREF (`history.py getkind`)
@@ -19058,21 +19114,32 @@ impl<'a> Transformer<'a> {
         // instead of falling back to `'r'` from the Unknown default.
         let result_kind = self.resolve_call_result(op.result.as_ref(), result_ty).kind;
         self.stamp_call_result(graph, op.result.clone(), result_ty);
+        // `jtransform.py handle_residual_call` passes `op.args[0]` (the
+        // funcptr Constant) to `rewrite_call`. `flatten.py getcolor` of
+        // that Constant is the Constant; `assembler.py emit_const` writes
+        // a `constants_i` slot. A published `fnaddr_binding_for_target`
+        // is that Constant (`CallFuncPtr::Target`). A miss is a
+        // `symbolic_fnaddr_for_path` hash, not a function pointer:
+        // `compute_reachable_symbolic_residuals` would treat a
+        // constant-window operand as an unpublished residual and
+        // `refuse_reachable_symbolic_residuals` would abort the portal
+        // before the walk. Keep the hash on `direct_funcptr_value`'s
+        // `ConstFnAddr` / working register; the call-site
+        // `report_symbolic_residual_call_target` still refuses if the
+        // walk reaches it.
         let instantiated_path = self.callcontrol.as_deref().and_then(|cc| {
             cc.target_to_path(target).map(|path| {
                 crate::residual_shim::residual_instance_callpath(path, target.generic_rust_args())
             })
         });
-        let (funcptr, funcptr_op) = if let Some(path) = instantiated_path.as_ref() {
-            self.direct_funcptr_value_for_path(graph, path)
-        } else {
-            self.direct_funcptr_value(graph, target)
-        };
         if let Some(cc) = self.callcontrol.as_mut()
-            && let Some(path) = instantiated_path
+            && let Some(path) = instantiated_path.clone()
         {
             cc.note_residual_call_descr(path, descriptor.clone());
         }
+        // A generic residual instance has its own shim address; only the
+        // uninstantiated target can be the published `CallFuncPtr::Target`.
+        let instance_path = instantiated_path.filter(|_| !target.generic_rust_args().is_empty());
         // RPython jtransform.py:469-470: residual_call followed by -live-
         // if the call can raise or may call jitcodes.
         // jtransform.py: `handle_regular_indirect_call` passes
@@ -19099,7 +19166,22 @@ impl<'a> Transformer<'a> {
             .as_deref()
             .is_some_and(|cc| !cc.fnaddr_binding_for_target(target).symbolic);
         let mut ops = Vec::new();
-        let funcptr = if published {
+        // The instance spelling is the funcptr only when it has its own
+        // address; a host that published the uninstantiated funcobj
+        // (`core::ptr::write_bytes` for every byte instance) keeps that
+        // Constant instead of an unbound instance hash.
+        let instance_path = instance_path.filter(|path| {
+            !published
+                || self
+                    .callcontrol
+                    .as_deref()
+                    .is_some_and(|cc| !cc.fnaddr_binding_for_path(path).symbolic)
+        });
+        let funcptr = if let Some(path) = instance_path.as_ref() {
+            let (var, funcptr_op) = self.direct_funcptr_value_for_path(graph, path);
+            ops.push(funcptr_op);
+            CallFuncPtr::Value(var)
+        } else if published {
             CallFuncPtr::Target(target.clone())
         } else {
             let (var, funcptr_op) = self.direct_funcptr_value(graph, target);
@@ -50363,6 +50445,307 @@ mod tests {
             ConcreteType::Signed,
             "flavor-raw Ref(Some) call dest is int-banked"
         );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "inline call to option_map_fn_leaf has result kind r, but the callee returns i"
+    )]
+    fn inline_call_result_kind_mismatch_names_callee() {
+        Transformer::assert_inline_call_result_kind("option_map_fn_leaf", 'r', Some('i'));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "inline call to gc_header has result kind i, but the callee returns r"
+    )]
+    fn inline_call_int_result_cannot_discard_ref_return() {
+        Transformer::assert_inline_call_result_kind("gc_header", 'i', Some('r'));
+    }
+
+    /// `call.py RESULT == FUNC.RESULT`: a unique FrozenPBC dest is Void
+    /// (`rpbc.py SingleFrozenPBCRepr`) while the callee's declared RESULT
+    /// is still Ref. Honor that RESULT so `rewrite_call` emits `_r`
+    /// rather than `_v` / `NO_RETURN_REG`.
+    #[test]
+    fn declared_ref_void_dest_uses_func_result() {
+        use majit_ir::value::Type;
+
+        let config = GraphTransformConfig::default();
+        let transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("cached_base_exception");
+        let dest = graph.alloc_value_var_with_type(ConcreteType::Void);
+        assert_eq!(
+            transformer.effective_call_result_ty(Some(Type::Ref), Some(&dest), &ValueType::Void),
+            ValueType::Ref(None)
+        );
+        transformer.stamp_gcref_func_result(Some(Type::Ref), Some(&dest));
+        assert_eq!(FunctionGraph::concretetype_of(&dest), ConcreteType::GcRef);
+
+        let kept = graph.alloc_value_var_with_type(ConcreteType::Void);
+        assert_eq!(
+            transformer.effective_call_result_ty(Some(Type::Void), Some(&kept), &ValueType::Void),
+            ValueType::Void
+        );
+        transformer.stamp_gcref_func_result(Some(Type::Void), Some(&kept));
+        assert_eq!(
+            FunctionGraph::concretetype_of(&kept),
+            ConcreteType::Void,
+            "true erased FrozenPBC FUNC.RESULT stays Void"
+        );
+    }
+
+    /// Producer `object_space` (`FUNC.RESULT` Ref, dest Void) then
+    /// consumer `w_base_exception` (`FUNC.ARGS` Ref). The producer
+    /// result register is the consumer receiver; no ConstRefAddr.
+    #[test]
+    fn declared_ref_void_producer_result_feeds_ref_consumer_receiver() {
+        use crate::call::CallControl;
+
+        let mut producer = FunctionGraph::new("object_space").with_return_type("ObjSpace");
+        producer.set_return(producer.startblock, None);
+
+        let mut consumer = FunctionGraph::new("w_base_exception");
+        let self_var = consumer.alloc_value_var();
+        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
+        consumer.push_op_with_result_var(
+            consumer.startblock,
+            OpKind::Input {
+                name: "self".to_string(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            self_var,
+        );
+        consumer.set_return(consumer.startblock, None);
+
+        let mut cc = CallControl::new();
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["object_space"]),
+            producer,
+        );
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["w_base_exception"]),
+            consumer.with_return_type("W_Root"),
+        );
+        cc.find_all_graphs_for_tests();
+
+        let mut caller = FunctionGraph::new("cached_base_exception");
+        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["object_space"]),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Void,
+            },
+            space.clone(),
+        );
+        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["w_base_exception"]),
+                args: crate::model::call_args(vec![space.clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+            exc.clone(),
+        );
+        caller.set_return(caller.startblock, Some(exc));
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        let ops = &transformed.graph.block(caller.startblock).operations;
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+            "receiver comes from the producer result, not a materialized constant: {ops:?}"
+        );
+        let inlines: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InlineCall {
+                    jitcode,
+                    args_r,
+                    result_kind,
+                    arg_classes,
+                    ..
+                } => Some((
+                    jitcode.0.name.as_str(),
+                    args_r.clone(),
+                    *result_kind,
+                    arg_classes.clone(),
+                    op.result.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
+        assert_eq!(inlines[0].0, "object_space");
+        assert!(inlines[0].1.is_empty(), "object_space takes no args");
+        assert_eq!(
+            inlines[0].2, 'r',
+            "declared Ref RESULT encodes a result register, not NO_RETURN_REG"
+        );
+        assert_eq!(inlines[0].4, Some(space.clone()));
+        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
+        assert_eq!(inlines[1].0, "w_base_exception");
+        assert_eq!(inlines[1].1, vec![space.clone()]);
+        assert_eq!(inlines[1].2, 'r');
+        assert_eq!(inlines[1].3, "r");
+    }
+
+    /// Look-inside producer with unstamped `return_type` still carries
+    /// FUNC.RESULT on `residual_return_type`. That token must restamp a
+    /// Void dest so the consumer's Ref actual is the producer result.
+    #[test]
+    fn residual_ref_void_producer_result_feeds_ref_consumer_receiver() {
+        use crate::call::CallControl;
+
+        let mut producer = FunctionGraph::new("object_space");
+        producer.set_return(producer.startblock, None);
+        producer.residual_return_type = Some("ref".into());
+
+        let mut consumer = FunctionGraph::new("w_base_exception");
+        let self_var = consumer.alloc_value_var();
+        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
+        consumer.push_op_with_result_var(
+            consumer.startblock,
+            OpKind::Input {
+                name: "self".to_string(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            self_var,
+        );
+        consumer.set_return(consumer.startblock, None);
+
+        let mut cc = CallControl::new();
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["object_space"]),
+            producer,
+        );
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["w_base_exception"]),
+            consumer.with_return_type("W_Root"),
+        );
+        cc.find_all_graphs_for_tests();
+
+        let mut caller = FunctionGraph::new("cached_base_exception");
+        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["object_space"]),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Void,
+            },
+            space.clone(),
+        );
+        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
+        caller.push_op_with_result_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["w_base_exception"]),
+                args: crate::model::call_args(vec![space.clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+            exc.clone(),
+        );
+        caller.set_return(caller.startblock, Some(exc));
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        let ops = &transformed.graph.block(caller.startblock).operations;
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+            "receiver comes from the producer result, not a materialized constant: {ops:?}"
+        );
+        let inlines: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InlineCall {
+                    jitcode,
+                    args_r,
+                    result_kind,
+                    arg_classes,
+                    ..
+                } => Some((
+                    jitcode.0.name.as_str(),
+                    args_r.clone(),
+                    *result_kind,
+                    arg_classes.clone(),
+                    op.result.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
+        assert_eq!(inlines[0].0, "object_space");
+        assert!(inlines[0].1.is_empty(), "object_space takes no args");
+        assert_eq!(
+            inlines[0].2, 'r',
+            "residual Ref FUNC.RESULT encodes a result register, not NO_RETURN_REG"
+        );
+        assert_eq!(inlines[0].4, Some(space.clone()));
+        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
+        assert_eq!(inlines[1].0, "w_base_exception");
+        assert_eq!(inlines[1].1, vec![space.clone()]);
+        assert_eq!(inlines[1].2, 'r');
+        assert_eq!(inlines[1].3, "r");
+    }
+
+    /// A front-dropped dest of a callee that declares Ref is minted from
+    /// `FUNC.RESULT`: `rewrite_call` reads
+    /// `getkind(op.result.concretetype)`, and `op.result` is always typed.
+    #[test]
+    fn unused_declared_ref_result_takes_the_func_result_bank() {
+        use crate::call::CallControl;
+
+        let mut producer = FunctionGraph::new("object_space").with_return_type("ObjSpace");
+        producer.set_return(producer.startblock, None);
+        let mut cc = CallControl::new();
+        cc.register_function_graph(
+            crate::parse::CallPath::from_segments(["object_space"]),
+            producer,
+        );
+        cc.find_all_graphs_for_tests();
+
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        let mut graph = FunctionGraph::new("unused_object_space");
+        let target = CallTarget::function_path(["object_space"]);
+        let result_ty = ValueType::Void;
+        let op = SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![]),
+                result_ty: result_ty.clone(),
+            },
+        };
+        let RewriteResult::Replace(ops) = transformer.rewrite_op_direct_call(
+            &op,
+            &target,
+            &[],
+            &result_ty,
+            "unused_object_space",
+            &mut graph,
+        ) else {
+            panic!("expected Replace");
+        };
+        let result_kind = ops.iter().find_map(|op| match &op.kind {
+            OpKind::InlineCall { result_kind, .. } => Some(*result_kind),
+            _ => None,
+        });
+        assert_eq!(result_kind, Some('r'));
     }
 
     /// lib.rs clones `program.raw_alloc_flavor_structs` onto CallControl

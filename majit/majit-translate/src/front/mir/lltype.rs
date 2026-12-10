@@ -4505,6 +4505,88 @@ pub(in crate::front::mir) fn tyref_is_raw_value(
     )
 }
 
+/// Class-root spelling of a by-value or borrowed `RootScope`.
+///
+/// Name is the fact: PhantomData on the defining crate can look like a
+/// second field, and a depending crate may see Opaque / a published copy.
+/// The residual ABI is one `save_point` word either way
+/// (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+pub(in crate::front::mir) fn tyref_rootscope_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let src = tyref_shared_borrow_rootscope_pointee(ty, llbc).unwrap_or_else(|| ty.clone());
+    let root = tyref_node(&src, llbc)
+        .and_then(|n| strip_ty_indirections(n, llbc))
+        .and_then(|n| adt_node_class_root_with(n, llbc, tombstoned))?;
+    super::gcroot::is_root_scope_class_root(&root).then_some(root)
+}
+
+/// `RootScope` is one `save_point` word (`history.py` `getkind` of a
+/// `Ptr` whose `TO._gckind == 'raw'` is int; `llmemory.Address` is the
+/// same bank). Residual `push_roots` must not occupy a JITFRAME GCREF slot.
+pub(in crate::front::mir) fn tyref_is_rootscope_word(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    _gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    tyref_shared_borrow_rootscope_pointee(ty, llbc).is_none()
+        && tyref_rootscope_class_root(ty, llbc, tombstoned).is_some()
+}
+
+/// `&RootScope` is the save_point word: `Rvalue::Ref` is identity on a
+/// one-word raw ADT, so a `fn f(&self)` method receives the int
+/// (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+///
+/// Peels one `Ref` only (`&` / `&mut`), matching
+/// [`tyref_is_borrowed_fieldless_enum_free`]. `*const RootScope` stays an
+/// address other code may compare.
+pub(in crate::front::mir) fn tyref_is_borrowed_rootscope_word(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    _gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    tyref_shared_borrow_rootscope_pointee(ty, llbc).is_some()
+        && tyref_rootscope_class_root(ty, llbc, tombstoned).is_some()
+}
+
+fn tyref_shared_borrow_rootscope_pointee(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let mut v: &serde_json::Value = match ty {
+        TyRef::Inline { value: (_, v) } | TyRef::Other(v) => v,
+        TyRef::Dedup { id } => llbc.dedup_body(*id)?,
+    };
+    let mut peeled_ref = false;
+    loop {
+        let obj = v.as_object()?;
+        if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            v = llbc.dedup_body(id)?;
+            continue;
+        }
+        if let Some(arr) = obj.get("Value").and_then(serde_json::Value::as_array)
+            && arr.len() == 2
+        {
+            v = &arr[1];
+            continue;
+        }
+        if obj.get("RawPtr").is_some() {
+            return None;
+        }
+        if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
+            if peeled_ref {
+                return None;
+            }
+            peeled_ref = true;
+            v = arr.get(1)?;
+            continue;
+        }
+        break;
+    }
+    peeled_ref.then(|| TyRef::Other(v.clone().into()))
+}
+
 /// `history.py` `getkind` of a by-value raw struct (`Position`, a
 /// depth-word guard) is `'int'`. The annotator paints `Ref`
 /// (`tyref_is_raw_struct_value`, a named `Option<raw struct>` intern
@@ -4986,9 +5068,7 @@ pub(in crate::front::mir) fn pointee_is_raw_word(
             return node_declared_raw(node, llbc, gc_struct_ids);
         }
         let target = std::env::var("TARGET").unwrap_or_default();
-        if td
-            .layout_for_target(llbc, &target)
-            .is_some_and(|layout| layout.size == Some(0))
+        if harvest_layout_for_target(td, llbc, &target).is_some_and(|layout| layout.size == Some(0))
         {
             return true;
         }
@@ -5905,6 +5985,12 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
         raw_alloc_flavor_structs,
     ) {
         return ValueType::Ref(Some(root));
+    }
+    // `RootScope.save_point` is the shadow-stack depth word
+    // (`shadowstack.py` `root_stack_top`). `history.py` `getkind` of a
+    // raw `Ptr` / `llmemory.Address` is int.
+    if tyref_is_rootscope_word(ty, llbc, tombstoned, gc_struct_ids) {
+        return ValueType::Int;
     }
     // Shaped `[T; N]` / non-empty tuple: `rffi.CFixedArray` /
     // `CConfig.in6_addr.s6_addr`. `tyref_to_value_type` otherwise reports
@@ -17203,10 +17289,10 @@ pub(in crate::front::mir) fn json_ty_packed_copy_struct_byte_size(
         return None;
     }
     let target = std::env::var("TARGET").unwrap_or_default();
-    let size = td
-        .layout_for_target(llbc, &target)
+    let size = harvest_layout_for_target(td, llbc, &target)
         .and_then(|layout| layout.size)
-        .or_else(|| td.size_align_for_target(llbc, &target)?.0)? as usize;
+        .or_else(|| harvest_size_align_for_target(td, llbc, &target).and_then(|(size, _)| size))?
+        as usize;
     matches!(size, 1 | 2 | 4 | 8).then_some(size)
 }
 
@@ -20739,11 +20825,13 @@ pub(in crate::front::mir) fn charon_fn_ptr_to_ast_string(
 /// `traitref` names the trait via `trait_decl_ref.id`
 /// (possibly behind `Value`/`Deduplicated` / `skip_binder` indirections);
 /// `assoc` selects the associated item (an index in current Charon
-/// output).  Returns `None` — keeping the caller's `??TraitType`
-/// fallback — when the trait id cannot be recovered, when zero or
-/// more than one impl of the trait exists in this LLBC (a multi-impl
-/// projection is genuinely instantiation-dependent), or when the
-/// unique impl carries no binding for the selected item.
+/// output).  A unique impl of the trait, a `TraitImpl` ref, or the
+/// single impl whose `impl_trait` generics unify with this projection's
+/// predicate (`getuniqueclassdef`) supplies the binding; a generic
+/// impl's own type parameters are substituted into that binding.
+/// Returns `None` — keeping the caller's `??TraitType` fallback — when
+/// the trait id cannot be recovered, when zero or more than one impl
+/// applies, or when the selected impl carries no binding for the item.
 pub(crate) fn resolve_trait_assoc_type(
     traitref: &serde_json::Value,
     assoc: &serde_json::Value,

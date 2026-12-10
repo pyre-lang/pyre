@@ -94,7 +94,7 @@ where
         table[jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD as usize] =
             Self::opimpl_record_quasiimmut_field;
         table[jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD_I as usize] =
-            Self::opimpl_record_quasiimmut_field_i;
+            Self::opimpl_record_quasiimmut_field_idd;
         table[jitcode::insns::BC_JIT_FORCE_QUASI_IMMUTABLE as usize] =
             Self::opimpl_jit_force_quasi_immutable;
         table[jitcode::insns::BC_JIT_FORCE_QUASI_IMMUTABLE_I as usize] =
@@ -1777,9 +1777,9 @@ where
         _runtime: &R,
         bytecode: u8,
     ) -> TraceAction {
-        // pyjitpl.py `opimpl_getfield_raw_r` (for pure only):
-        // `execute_with_descr(rop.GETFIELD_RAW_R, fielddescr, box)`.
-        // `blackhole.py bhimpl_getfield_raw_r` (`id>r`).
+        // pyjitpl.py `opimpl_getfield_raw_r`:
+        // `execute_with_descr(rop.GETFIELD_RAW_R, fielddescr, box)`
+        // (pure only). `blackhole.py bhimpl_getfield_raw_r` (`id>r`).
         let (struct_reg, descr_idx, dest) = {
             let frame = self.frames.current_mut();
             frame.read_getfield_gc()
@@ -1787,26 +1787,24 @@ where
         let (offset, fielddescr) = {
             let frame = self.frames.current_mut();
             let bh = frame.runtime_bh_descr(descr_idx).unwrap_or_else(|| {
-                panic!("BC_GETFIELD_RAW_R: descrs[{descr_idx}] is not a BhDescr entry")
+                panic!("getfield_raw_r: descrs[{descr_idx}] is not a BhDescr entry")
             });
-            let offset = field_offset_from_bh(bh, "BC_GETFIELD_RAW_R");
+            let offset = field_offset_from_bh(bh, "getfield_raw_r");
             let fielddescr = frame
                 .runtime_optimizer_descr(descr_idx)
                 .unwrap_or_else(|| field_descr_ref_from_bh(bh).1);
             (offset, fielddescr)
         };
         let (struct_opref, struct_ptr) = self.read_int_reg(ctx, struct_reg);
-        // `llmodel.py bh_getfield_raw_r = bh_getfield_gc_r` /
-        // `read_ref_at_mem`: GCREF width, not FLOATSTORAGE.
         let loaded = if struct_ptr == 0 {
             0
+        } else if let Some(fd) = fielddescr.as_field_descr() {
+            self.cpu
+                .bh_getfield_gc_r(struct_ptr as usize, fd)
+                .0 as i64
         } else {
             let addr = (struct_ptr as usize).wrapping_add(offset);
-            let acquire = fielddescr
-                .as_field_descr()
-                .map(|f| f.load_is_acquire())
-                .unwrap_or(false);
-            unsafe { majit_backend::llmodel::read_ref_at_mem(addr, acquire) as i64 }
+            unsafe { core::ptr::read_unaligned(addr as *const usize) as i64 }
         };
         ctx.profiler()
             .count_ops(OpCode::GetfieldRawR, crate::counters::OPS);
@@ -3363,7 +3361,7 @@ where
     }
 
     #[inline(never)]
-    fn opimpl_record_quasiimmut_field_i(
+    fn opimpl_record_quasiimmut_field_idd(
         &mut self,
         ctx: &mut TraceCtx,
         _sym: &mut S,
@@ -3383,9 +3381,8 @@ where
         //   @arguments("box", "descr", "descr", "orgpc")
         // last_opcode_position is orgpc: execute_one_instruction saved
         // the cursor before consuming the opcode byte.
-        // `/rdd` reads the owner from the ref bank; `/idd` from the int
-        // bank (`jtransform.py rewrite_op_getfield` on a headerless raw
-        // owner). The rest of the body is the same.
+        // `/idd` is the same body with the struct in the Int bank
+        // (address of a non-GC static).
         let opcode_pc = self.frames.current_mut().last_opcode_position;
         let (struct_reg, field_idx, mutate_idx) = {
             let frame = self.frames.current_mut();
@@ -5207,11 +5204,38 @@ where
                     jdindex,
                     result_dst,
                     &green_values,
-                    &[],
-                    &[],
-                    &[],
-                    prebuilt_reds,
-                ) {
+                    mp_green_ints.len(),
+                    mp_green_refs.len(),
+                    mp_green_floats.len(),
+                    &redboxes,
+                    &walk_reds,
+                );
+                if matches!(action, TraceAction::Abort) && ctx.symbolic_residual_abort {
+                    // `MIFrame.opimpl_jit_merge_point` has already executed
+                    // this callee's prefix. If `do_recursive_call` cannot run,
+                    // `convert_and_run_from_pyjitpl` must resume its merge
+                    // point, not replay the caller's original portal call.
+                    let caller = self.frames.current_mut();
+                    (caller.pc, caller.code_cursor) = caller_position;
+                    popped.pc = popped.last_opcode_position;
+                    popped.code_cursor = popped.last_opcode_position;
+                    if popped.portal_entered {
+                        ctx.adjust_portal_call_depth(1);
+                    }
+                    if let Some(entry) = inline_entry {
+                        ctx.inline_frames.push(entry);
+                    }
+                    if let Some(snapshot) = callee_scalar_state {
+                        sym.restore_inline_scalar_state(snapshot);
+                    }
+                    self.frames.push(popped);
+                    return action;
+                }
+                if popped.portal_trace_logged {
+                    ctx.push_portal_trace_event(popped.portal_jd, None, pop_position);
+                }
+                self.frames.recycle_frame(popped);
+                match action {
                     TraceAction::Continue => {}
                     // Abort propagates (missing fresh-reds / target).
                     other => return other,
@@ -9884,9 +9908,10 @@ where
     }
 
     // pyjitpl.py `opimpl_current_trace_length`:
-    // `return ConstInt(self.metainterp.history.length())`. No IR.
+    // `return ConstInt(self.metainterp.history.length())`. No IR op.
     // Operand layout `/>i`: `[dst]`.
     #[inline(never)]
+    #[allow(unused_variables)]
     fn opimpl_current_trace_length(
         &mut self,
         ctx: &mut TraceCtx,
@@ -9894,13 +9919,10 @@ where
         _runtime: &R,
         _bytecode: u8,
     ) -> TraceAction {
-        let dest = {
-            let frame = self.frames.current_mut();
-            frame.next_reg() as usize
-        };
-        let value = ctx.num_ops() as i64;
-        let dest_box = ctx.const_int(value);
-        self.set_int_reg(ctx, dest, Some(dest_box), Some(value));
+        let dest = self.frames.current_mut().next_reg() as usize;
+        let len = ctx.num_ops() as i64;
+        let dest_box = ctx.const_int(len);
+        self.set_int_reg(ctx, dest, Some(dest_box), Some(len));
         TraceAction::Continue
     }
 
