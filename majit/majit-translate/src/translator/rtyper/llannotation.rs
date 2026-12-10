@@ -29,8 +29,8 @@ use crate::annotator::argument::ArgumentsForTranslation;
 use crate::annotator::bookkeeper;
 use crate::annotator::model::{
     AnnotatorError, KnownType, SomeAddress, SomeBool, SomeBuiltinMethod, SomeChar, SomeFloat,
-    SomeInstance, SomeInteger, SomeLongFloat, SomeObject, SomeObjectTrait, SomePtr, SomeRustVec,
-    SomeSingleFloat, SomeUnicodeCodePoint, SomeValue, SomeValueTag, s_bool, s_none, s_str0,
+    SomeInteger, SomeLongFloat, SomeObject, SomeObjectTrait, SomePtr, SomeRustVec, SomeSingleFloat,
+    SomeUnicodeCodePoint, SomeValue, SomeValueTag, s_bool, s_none,
 };
 use crate::flowspace::model::{ConstValue, Constant};
 use crate::flowspace::operation::{CanOnlyThrow, HLOperation, OpKind, Specialization, pure};
@@ -427,30 +427,6 @@ impl SomePtr {
     }
 }
 
-/// High-level spelling applied by `SomeInteriorPtr.load_through_ptr`
-/// and `interior_leaf_store_value_fits`, not by `SomePtr.getattr`.
-/// `project_struct_field_type` of `rstr.STRPTR` is nullable SomeString;
-/// a registered class-root `Ptr(GcStruct)` is the nullable instance.
-/// `llannotation.py` `lltype_to_annotation` of `Ptr` is SomePtr; the
-/// class-root arm is the same adaptation as
-/// [`gc_class_root_ptr_as_instance`].
-///
-/// `SomePtr.getattr` (`lltype.py`) of a `STRPTR` field stays
-/// `SomePtr(Ptr(STR))`. The mix-level load is `hlstr`
-/// (`annlowlevel.py` `HLStrEntry`); the mix-level store is `llstr`
-/// (`LLStrEntry`). An `OBJECTPTR` field stays SomePtr; mix-level code
-/// converts with `cast_base_ptr_to_instance`
-/// (`CastBasePtrToInstanceEntry`).
-fn highlevel_of_ptr_field_annotation(s: SomeValue) -> SomeValue {
-    if let Some(s_str) = strptr_as_somestring(&s) {
-        return s_str;
-    }
-    if let Some(inst) = gc_class_root_ptr_as_instance(&s) {
-        return inst;
-    }
-    s
-}
-
 /// `heaptracker.py` `all_fielddescrs` / `lltype.Struct._note_inlined_into`:
 /// a by-value nested struct is flattened to a dotted leaf on the outer
 /// owner (`key.hash`, `key.__pos_0`). `_ptr.getattr` looks up one name.
@@ -533,98 +509,6 @@ fn interior_ptr_field_annotation(ip: &lltype::InteriorPtr, attr: &str) -> Option
         return None;
     }
     Some(lltype_to_annotation(field_t))
-}
-
-/// Interior-load spelling of a field whose lltype is `rstr.STRPTR`
-/// (`Ptr(GcStruct('rpy_string'))`): nullable SomeString, what
-/// [`highlevel_of_ptr_field_annotation`] returns for
-/// `SomeInteriorPtr.load_through_ptr`. `project_struct_field_type` of
-/// `*mut Utf8Str` / `*mut BytesBlock` is that annotation; wrap
-/// (`BytesDictStrategy.wrap` / `newbytes`) takes the STR, not a W_Root.
-/// `SomePtr.getattr` (`lltype.py`) of the same field stays
-/// `SomePtr(Ptr(STR))`; the mix-level load is `hlstr`
-/// (`annlowlevel.py` `HLStrEntry`).
-fn strptr_as_somestring(s: &SomeValue) -> Option<SomeValue> {
-    let SomeValue::Ptr(p) = s else {
-        return None;
-    };
-    let ty = lltype::LowLevelType::from(p.ll_ptrtype.clone());
-    if !lltype_is_strptr(&ty) {
-        return None;
-    }
-    s_str0().noneify().ok()
-}
-
-fn lltype_is_strptr(ty: &lltype::LowLevelType) -> bool {
-    if ty == &*crate::translator::rtyper::lltypesystem::rstr::STRPTR {
-        return true;
-    }
-    let lltype::LowLevelType::Ptr(p) = ty else {
-        return false;
-    };
-    match &p.TO {
-        lltype::PtrTarget::Struct(st) => st._name == "rpy_string",
-        lltype::PtrTarget::ForwardReference(fwd) => fwd.resolved().is_some_and(|resolved| {
-            matches!(resolved, lltype::LowLevelType::Struct(st) if st._name == "rpy_string")
-        }),
-        _ => false,
-    }
-}
-
-/// A field read off a raw struct whose value points at a GC struct that is
-/// a class root (`Terminator.w_cls: *mut PyObject` in the raw `MapNode`)
-/// reads as that class's nullable instance. It is the annotation
-/// `project_struct_field_type` gives the same field type on a GC owner, so
-/// the value meets the owner-side reads of that class at a merge.
-fn gc_class_root_ptr_as_instance(s: &SomeValue) -> Option<SomeValue> {
-    let SomeValue::Ptr(p) = s else {
-        return None;
-    };
-    if let lltype::PtrTarget::Struct(st) = &p.ll_ptrtype.TO {
-        let leaf = st._name.rsplit("::").next().unwrap_or(&st._name);
-        // `ObjectKey` is a Rust-repr aggregate (`rclass.py` `getinstancerepr`).
-        // Raw gckind intern is SomePtr (`raw_struct_ptr_annotation`); leftover
-        // FieldRead dest Ref writes SomeInstance. Surface the classed Instance
-        // so getattr / setattr / mergeinputargs share one kind.
-        if leaf == "ObjectKey" {
-            let bk = bookkeeper::getbookkeeper()?;
-            let classdef = bk.getuniqueclassdef_for_struct_root(&st._name).ok()?;
-            return Some(SomeValue::Instance(SomeInstance::new(
-                Some(classdef),
-                false,
-                std::collections::BTreeMap::new(),
-            )));
-        }
-    }
-    let classdef = gc_class_root_classdef(&p.ll_ptrtype)?;
-    Some(SomeValue::Instance(SomeInstance::new(
-        Some(classdef),
-        true,
-        std::collections::BTreeMap::new(),
-    )))
-}
-
-/// Classdef whose `InstanceRepr.lowleveltype` is `ptrtype`: the pointee is
-/// a GC struct registered as a class root.
-fn gc_class_root_classdef(
-    ptrtype: &lltype::Ptr,
-) -> Option<std::rc::Rc<std::cell::RefCell<crate::annotator::classdesc::ClassDef>>> {
-    let lltype::PtrTarget::Struct(st) = &ptrtype.TO else {
-        return None;
-    };
-    if st._gckind != lltype::GcKind::Gc {
-        return None;
-    }
-    let bk = bookkeeper::getbookkeeper()?;
-    let registered = bk
-        .struct_fields
-        .borrow()
-        .as_ref()
-        .is_some_and(|reg| reg.fields.contains_key(st._name.as_str()));
-    if !registered {
-        return None;
-    }
-    bk.getuniqueclassdef_for_struct_root(&st._name).ok()
 }
 
 /// Item struct of `CArrayPtr(Struct)`.
@@ -972,7 +856,11 @@ impl SomeInteriorPtr {
     }
 
     /// Load through a leaf-TO interior pointer. The field type already
-    /// lives in `TO`.
+    /// lives in `TO`. `llannotation.py` `lltype_to_annotation` of a `Ptr`
+    /// is `SomePtr`; a `STRPTR` / class-root pointer stays that word.
+    /// Mix-level `hlstr` / `cast_base_ptr_to_instance` (`annlowlevel.py`
+    /// `HLStrEntry` / `CastBasePtrToInstanceEntry`) convert a value the
+    /// source writes as high-level.
     pub fn load_through_ptr(&self) -> Result<SomeValue, AnnotatorError> {
         if self.ll_ptrtype.TO.is_container_type() {
             return Err(AnnotatorError::new(format!(
@@ -980,9 +868,7 @@ impl SomeInteriorPtr {
                 self.ll_ptrtype.TO
             )));
         }
-        Ok(highlevel_of_ptr_field_annotation(lltype_to_annotation(
-            (*self.ll_ptrtype.TO).clone(),
-        )))
+        Ok(lltype_to_annotation((*self.ll_ptrtype.TO).clone()))
     }
 }
 
@@ -1385,7 +1271,7 @@ fn address_address_sub(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotator::model::{KnownType, SomeBool};
+    use crate::annotator::model::{KnownType, SomeBool, SomeInstance, s_str0};
 
     #[test]
     fn init_address_pairtypes_registers_getitem_setitem_add_sub() {
@@ -1963,6 +1849,91 @@ mod tests {
                 || msg.contains("store through interior ptr"),
             "got {err:?}"
         );
+    }
+
+    /// `SomeInteriorPtr.load_through_ptr` is `lltype_to_annotation(TO)`
+    /// (`llannotation.py`). A STRPTR leaf stays `SomePtr`; storing that
+    /// value back fits `annotation_to_lltype` (`lltype.py` `_ptr._setattr`).
+    #[test]
+    fn load_through_ptr_strptr_leaf_stores_back() {
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let parent = lltype::LowLevelType::Array(Box::new(lltype::Array::gc(
+            lltype::LowLevelType::Struct(Box::new(lltype::Struct::new(
+                "Entry",
+                vec![("key".into(), STRPTR.clone())],
+            ))),
+        )));
+        let ptr = SomeInteriorPtr::new(lltype::InteriorPtr {
+            PARENTTYPE: Box::new(parent),
+            TO: Box::new(STRPTR.clone()),
+            offsets: vec![
+                lltype::InteriorOffset::Index(0),
+                lltype::InteriorOffset::Field("key".into()),
+            ],
+        });
+        let loaded = ptr
+            .load_through_ptr()
+            .expect("leaf-TO load-through of STRPTR");
+        let SomeValue::Ptr(p) = &loaded else {
+            panic!("STRPTR load is SomePtr, got {loaded:?}");
+        };
+        assert_eq!(lltype::LowLevelType::from(p.ll_ptrtype.clone()), *STRPTR);
+        ptr.store_through_ptr(&loaded)
+            .expect("store of the loaded STRPTR word");
+    }
+
+    /// A class-root pointer leaf loads as `SomePtr`, not `SomeInstance`.
+    /// Mix-level code converts with `cast_base_ptr_to_instance`
+    /// (`annlowlevel.py` `CastBasePtrToInstanceEntry`).
+    #[test]
+    fn load_through_ptr_class_root_leaf_stores_back() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+
+        let root = "test::WRoot";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(root.to_string(), vec![("x".into(), "i64".into())]);
+        let bk = std::rc::Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(std::rc::Rc::new(reg));
+        let _classdef = bk
+            .getuniqueclassdef_for_struct_root(root)
+            .expect("registered struct root has a classdef");
+
+        let root_ptr = lltype::LowLevelType::Ptr(Box::new(lltype::Ptr {
+            TO: lltype::PtrTarget::Struct(lltype::Struct::gc(
+                root,
+                vec![("x".into(), lltype::LowLevelType::Signed)],
+            )),
+        }));
+        let parent = lltype::LowLevelType::Array(Box::new(lltype::Array::gc(
+            lltype::LowLevelType::Struct(Box::new(lltype::Struct::new(
+                "Entry",
+                vec![("value".into(), root_ptr.clone())],
+            ))),
+        )));
+        let ptr = SomeInteriorPtr::new(lltype::InteriorPtr {
+            PARENTTYPE: Box::new(parent),
+            TO: Box::new(root_ptr.clone()),
+            offsets: vec![
+                lltype::InteriorOffset::Index(0),
+                lltype::InteriorOffset::Field("value".into()),
+            ],
+        });
+
+        bk.enter(None);
+        let loaded = ptr
+            .load_through_ptr()
+            .expect("leaf-TO load-through of class-root ptr");
+        let stored = ptr.store_through_ptr(&loaded);
+        bk.leave();
+
+        let SomeValue::Ptr(p) = &loaded else {
+            panic!("class-root pointer load is SomePtr, got {loaded:?}");
+        };
+        assert_eq!(lltype::LowLevelType::from(p.ll_ptrtype.clone()), root_ptr);
+        stored.expect("store of the loaded class-root pointer word");
     }
 
     /// `SomePtr.setattr` checks `annotation_to_lltype(s_value)` against

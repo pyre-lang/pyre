@@ -215,15 +215,26 @@ impl<'a> Lowering<'a> {
             None => self.emit_gc_null(mir_bb),
         };
         let len_slot = self.len_shadow[local].expect("pair slice local has a length slot");
+        let start = match start {
+            Some(start) => Some(start),
+            None if self.start_shadow.get(local).copied().flatten().is_some() => {
+                Some(self.emit_const_uint(mir_bb, 0))
+            }
+            None => None,
+        };
         self.local_var[local] = Some(LocalValue::Pair(
             ptr,
             len.clone(),
             Some(owner.clone()),
-            start,
+            start.clone(),
         ));
         self.local_var[len_slot] = Some(LocalValue::One(len));
         if let Some(owner_slot) = self.owner_shadow.get(local).copied().flatten() {
             self.local_var[owner_slot] = Some(LocalValue::One(owner));
+        }
+        if let Some(start_slot) = self.start_shadow.get(local).copied().flatten() {
+            let start = start.expect("Repeat view start_shadow has a start word");
+            self.local_var[start_slot] = Some(LocalValue::One(start));
         }
         self.positional_aggregate_locals.remove(&local);
         self.string_byte_view_locals.retain(|&l| l != local);
@@ -838,6 +849,7 @@ impl<'a> Lowering<'a> {
         local: usize,
         index: Variable,
         items: Variable,
+        start: Option<Variable>,
     ) {
         let len_slot = self.len_shadow[local].expect("slice iterator local has a shadow slot");
         self.local_var[local] = Some(LocalValue::SliceIter {
@@ -845,6 +857,11 @@ impl<'a> Lowering<'a> {
             index,
         });
         self.local_var[len_slot] = Some(LocalValue::One(items));
+        if let Some(start_slot) = self.start_shadow.get(local).copied().flatten() {
+            if let Some(start) = start {
+                self.local_var[start_slot] = Some(LocalValue::One(start));
+            }
+        }
         self.positional_aggregate_locals.remove(&local);
     }
 
@@ -1082,14 +1099,6 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         opt: usize,
     ) -> Result<(), LowerError> {
-        if self.bound_local_var(opt).is_some_and(|var| {
-            matches!(
-                var.annotation.borrow().as_deref(),
-                Some(crate::annotator::model::SomeValue::Tuple(_))
-            )
-        }) {
-            return Ok(());
-        }
         let iter = self.repeat_enumerate_option_iter(opt).ok_or_else(|| {
             LowerError::Unsupported(format!(
                 "bb{mir_bb}: enumerate option local {opt} has no iterator"
@@ -1105,6 +1114,7 @@ impl<'a> Lowering<'a> {
         };
         stamp_gcref_gcarray(&items);
         let index = self.enumerate_option_pos0(mir_bb, opt)?;
+        let item_index = self.repeat_backing_index(mir_bb, iter, index.clone());
         let opt_ty = clone_tyref(
             &self
                 .body
@@ -1135,7 +1145,7 @@ impl<'a> Lowering<'a> {
             ))
         })?;
         let bb_id = self.emit_bb(mir_bb);
-        let interior = self.emit_item_interior(bb_id, items, index.clone(), &item_ty);
+        let interior = self.emit_item_interior(bb_id, items, item_index, &item_ty);
         let usize_ty =
             TyRef::Other(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}).into());
         let kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
@@ -1183,6 +1193,7 @@ impl<'a> Lowering<'a> {
                 .then(|| op.result.clone())
                 .flatten()
         }) {
+            stamp_enumerate_counter(&existing);
             return Ok(existing);
         }
         let res = self
@@ -1197,6 +1208,7 @@ impl<'a> Lowering<'a> {
                 pure: false,
             },
         });
+        stamp_enumerate_counter(&res);
         Ok(res)
     }
 
@@ -1263,27 +1275,223 @@ impl<'a> Lowering<'a> {
         self.repeat_view.get(local).copied().unwrap_or(false)
     }
 
-    fn emit_int_add(&mut self, mir_bb: usize, lhs: Variable, rhs: Variable) -> Variable {
+    /// Backing-array index of a Repeat view: `start + i` (`ll_getitem_fast`).
+    fn repeat_backing_index(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+        view_index: Variable,
+    ) -> Variable {
+        let Some(start) = self.pair_start_of_local(local) else {
+            return view_index;
+        };
+        let start = self.retype_word(mir_bb, start, &ValueType::Unsigned, &ValueType::Unsigned);
+        let view_index = self.retype_word(
+            mir_bb,
+            view_index,
+            &ValueType::Unsigned,
+            &ValueType::Unsigned,
+        );
+        self.emit_uint_binop(mir_bb, "add", start, view_index)
+    }
+
+    /// `getarrayitem_gc` of a Repeat object-pointer array
+    /// (`rlist.py` `ll_fixed_getitem_fast`).
+    fn emit_repeat_array_read(
+        &mut self,
+        mir_bb: usize,
+        array: Variable,
+        index: Variable,
+        item_ty: &ValueType,
+    ) -> Variable {
+        stamp_gcref_gcarray(&array);
         let bb_id = self.emit_bb(mir_bb);
-        let res = self
+        let loaded = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let array_type_id = Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string());
+        let nolength = crate::front::typestr::nolength_from_array_type_id(array_type_id.as_deref());
+        let gckind = crate::front::typestr::gckind_from_array_type_id(array_type_id.as_deref());
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(res.clone()),
-            kind: OpKind::BinOp {
-                op: "add".to_string(),
-                lhs,
-                rhs,
-                result_ty: ValueType::Int,
+            result: Some(loaded.clone()),
+            kind: OpKind::ArrayRead {
+                base: array,
+                index,
+                item_ty: item_ty.clone(),
+                array_type_id,
+                array: None,
+                nolength,
+                gckind,
+                pure: false,
             },
         });
-        res
+        loaded
+    }
+
+    /// `setarrayitem_gc` of a Repeat object-pointer array
+    /// (`rlist.py` `ll_fixed_setitem_fast`).
+    fn emit_repeat_array_write(
+        &mut self,
+        mir_bb: usize,
+        array: Variable,
+        index: Variable,
+        value: Variable,
+        value_ty: &ValueType,
+    ) {
+        stamp_gcref_gcarray(&array);
+        let bb_id = self.emit_bb(mir_bb);
+        let array_type_id = Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string());
+        let nolength = crate::front::typestr::nolength_from_array_type_id(array_type_id.as_deref());
+        let gckind = crate::front::typestr::gckind_from_array_type_id(array_type_id.as_deref());
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::ArrayWrite {
+                base: array,
+                index,
+                value: crate::model::LinkArg::Value(value),
+                item_ty: value_ty.clone(),
+                array_type_id,
+                array: None,
+                nolength,
+                gckind,
+            },
+        });
+    }
+
+    /// `Option<&T>` / `Option<&mut T>` of a Repeat view: in-bounds item
+    /// at `start + i` (`rlist.py` `ll_fixed_getitem_fast`; `rptr.py`
+    /// `InteriorPtrRepr`). Out of bounds is typed GC null (the
+    /// Option-of-ref niche).
+    fn emit_repeat_view_option_item(
+        &mut self,
+        mir_bb: usize,
+        recv: usize,
+        array: Variable,
+        view_len: Variable,
+        view_index: Variable,
+        payload_ty: &TyRef,
+        mutable: bool,
+    ) -> Result<Variable, LowerError> {
+        let index = self.repeat_backing_index(mir_bb, recv, view_index.clone());
+        let in_bounds = self.emit_uint_binop(mir_bb, "lt", view_index, view_len);
+        self.emit_repeat_option_diamond(mir_bb, in_bounds, array, index, payload_ty, mutable)
+    }
+
+    /// Some-arm reads or interiors at `index`; None-arm is `ConstRefNull`.
+    /// The ArrayRead / Interior must not run out of bounds
+    /// (`slice_get.rs` Option-of-ref diamond).
+    fn emit_repeat_option_diamond(
+        &mut self,
+        mir_bb: usize,
+        cond: Variable,
+        array: Variable,
+        index: Variable,
+        payload_ty: &TyRef,
+        mutable: bool,
+    ) -> Result<Variable, LowerError> {
+        let head = self.emit_bb(mir_bb);
+        for word in [&array, &index, &cond] {
+            if !self.graph.variable_defined_in_block(head, word) {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: Repeat Option join carries a word defined outside the block"
+                )));
+            }
+        }
+        let forwarded = self.forwarded_head_words(head, &[array.clone(), index.clone()]);
+        let array_at = forwarded
+            .iter()
+            .position(|word| word.id() == array.id())
+            .expect("array is forwarded");
+        let index_at = forwarded
+            .iter()
+            .position(|word| word.id() == index.id())
+            .expect("index is forwarded");
+        let then_bb = self.graph.create_block();
+        let else_bb = self.graph.create_block();
+        let join = self.graph.create_block();
+        let then_copies: Vec<Variable> = forwarded.iter().map(Variable::copy).collect();
+        let else_copies: Vec<Variable> = forwarded.iter().map(Variable::copy).collect();
+        let join_copies: Vec<Variable> = forwarded.iter().map(Variable::copy).collect();
+        let payload_phi = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        for copy in &then_copies {
+            self.graph.push_inputarg_var(then_bb, copy.clone());
+        }
+        for copy in &else_copies {
+            self.graph.push_inputarg_var(else_bb, copy.clone());
+        }
+        for copy in &join_copies {
+            self.graph.push_inputarg_var(join, copy.clone());
+        }
+        self.graph.push_inputarg_var(join, payload_phi.clone());
+        self.graph.set_branch(
+            head,
+            cond,
+            then_bb,
+            forwarded.clone(),
+            else_bb,
+            forwarded.clone(),
+        );
+        self.emit_block.set(mir_bb, then_bb);
+        let then_array = then_copies[array_at].clone();
+        let then_index = then_copies[index_at].clone();
+        let then_payload = if mutable {
+            stamp_gcref_gcarray(&then_array);
+            let bb_id = self.emit_bb(mir_bb);
+            self.emit_item_interior(bb_id, then_array, then_index, payload_ty)
+        } else {
+            let item_ty = tyref_ref_pointee_value_type(
+                payload_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: Repeat Option payload is not a reference"
+                ))
+            })?;
+            let item_ty = self.with_item_class_root(item_ty, payload_ty);
+            self.emit_repeat_array_read(mir_bb, then_array, then_index, &item_ty)
+        };
+        let mut then_args = then_copies;
+        then_args.push(then_payload);
+        self.graph.set_goto(then_bb, join, then_args);
+        self.emit_block.set(mir_bb, else_bb);
+        let null = self.emit_gc_null(mir_bb);
+        let mut else_args = else_copies;
+        else_args.push(null);
+        self.graph.set_goto(else_bb, join, else_args);
+        let remap: std::collections::HashMap<u64, Variable> = forwarded
+            .iter()
+            .zip(join_copies.iter())
+            .map(|(orig, copy)| (orig.id(), copy.clone()))
+            .collect();
+        for value in self.local_var.iter_mut().flatten() {
+            value.remap_words(&remap);
+        }
+        self.remap_forwarded_provenance(&remap);
+        self.emit_block.set(mir_bb, join);
+        Ok(payload_phi)
     }
 
     fn pair_start_of_local(&self, local: usize) -> Option<Variable> {
         match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
-            Some(LocalValue::Pair(_, _, _, start)) => start.clone(),
-            _ => None,
+            Some(LocalValue::Pair(_, _, _, Some(start))) => Some(start.clone()),
+            _ => self
+                .start_shadow
+                .get(local)
+                .copied()
+                .flatten()
+                .and_then(
+                    |slot| match self.local_var.get(slot).and_then(|s| s.as_ref()) {
+                        Some(LocalValue::One(v)) => Some(v.clone()),
+                        _ => None,
+                    },
+                ),
         }
     }
 
@@ -1312,46 +1520,19 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Range start of `pair_subslice`. `None` is 0 (`RangeTo` / `RangeFull`).
-    fn pair_range_start(&self, range: &Variable, range_is_full: bool) -> Option<Variable> {
-        if range_is_full {
-            return None;
-        }
-        if let Some(site) = self
-            .slice_index_range_sites
-            .iter()
-            .find(|site| site.range_result == *range)
-        {
-            return Some(site.start.clone());
-        }
-        if let Some(site) = self
-            .slice_index_rangefrom_sites
-            .iter()
-            .find(|site| site.range_result == *range)
-        {
-            return Some(site.start.clone());
-        }
-        None
-    }
-
-    /// Start index kept on a Repeat GC-array view (`ListIteratorRepr`).
-    fn pair_view_start_after_subslice(
+    /// Repeat view start after a subslice: receiver start plus the
+    /// forked range start (`ListIteratorRepr`).
+    fn combine_repeat_view_start(
         &mut self,
         mir_bb: usize,
         recv: Option<usize>,
-        range: &Variable,
-        range_is_full: bool,
-        offset_items: bool,
+        range_start: Option<Variable>,
     ) -> Option<Variable> {
-        if offset_items {
-            return None;
-        }
         let recv_start = recv.and_then(|local| self.pair_start_of_local(local));
-        let range_start = self.pair_range_start(range, range_is_full);
         match (recv_start, range_start) {
             (None, None) => None,
             (Some(start), None) | (None, Some(start)) => Some(start),
-            (Some(lhs), Some(rhs)) => Some(self.emit_int_add(mir_bb, lhs, rhs)),
+            (Some(lhs), Some(rhs)) => Some(self.emit_uint_binop(mir_bb, "add", lhs, rhs)),
         }
     }
 
@@ -2584,6 +2765,12 @@ impl<'a> Lowering<'a> {
         let index = self.item_seq_index(mir_bb, seq, index_payload)?;
         let len = self.item_seq_len(mir_bb, seq)?;
         let (ptr, index) = self.guard_item_index(mir_bb, len, ptr, index)?;
+        if let ItemSeq::Pair(local) = seq
+            && self.local_is_repeat_view(local)
+        {
+            let index = self.repeat_backing_index(mir_bb, local, index);
+            return Ok(self.emit_repeat_array_read(mir_bb, ptr, index, item_ty));
+        }
         let helper_ty = Self::pair_helper_item_ty(kind);
         let item = self.emit_path_call(
             mir_bb,
@@ -2657,6 +2844,7 @@ impl<'a> Lowering<'a> {
         if ref_kind_is_mut(payload_ty, self.llbc) {
             if self.local_is_repeat_view(iter) {
                 stamp_gcref_gcarray(&ptr);
+                let index = self.repeat_backing_index(mir_bb, iter, index);
                 let bb_id = self.emit_bb(mir_bb);
                 return Ok(self.emit_item_interior(bb_id, ptr, index, payload_ty));
             }
@@ -2679,6 +2867,10 @@ impl<'a> Lowering<'a> {
             ))
         })?;
         let item_ty = self.with_item_class_root(item_ty, payload_ty);
+        if self.local_is_repeat_view(iter) {
+            let index = self.repeat_backing_index(mir_bb, iter, index);
+            return Ok(self.emit_repeat_array_read(mir_bb, ptr, index, &item_ty));
+        }
         let helper_ty = Self::pair_helper_item_ty(kind);
         let item = self.emit_path_call(
             mir_bb,
@@ -2700,6 +2892,13 @@ impl<'a> Lowering<'a> {
     ) -> Result<(), LowerError> {
         let (ptr, kind) = self.item_seq_ptr(mir_bb, seq)?;
         let index = self.item_seq_index(mir_bb, seq, index_payload)?;
+        if let ItemSeq::Pair(local) = seq
+            && self.local_is_repeat_view(local)
+        {
+            let index = self.repeat_backing_index(mir_bb, local, index);
+            self.emit_repeat_array_write(mir_bb, ptr, index, value, value_ty);
+            return Ok(());
+        }
         self.emit_slice_setitem(mir_bb, ptr, index, kind, value, value_ty);
         Ok(())
     }
@@ -2807,10 +3006,12 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: pair slice constant"
             )));
         }
-        // A copy of an enumerate adapter carries the slice iterator's
-        // index and item pointer. `pair()` would publish those as a
-        // `(ptr, len)` window and the later store would miss the buffer.
-        if tyref_is_object_enumerate_value(&dest_ty, self.llbc)
+        // A copy of an enumerate adapter or Repeat `IterMut` carries the
+        // slice iterator's index and item pointer (`ListIteratorRepr`).
+        // `pair()` would publish those as a `(ptr, len)` window and the
+        // later store would miss the buffer.
+        if (tyref_is_object_enumerate_value(&dest_ty, self.llbc)
+            || self.pair_iter_kind(&dest_ty).is_some())
             && let Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) = &rvalue
             && let PlaceKind::Local(src) = place.kind
             && let Some(LocalValue::SliceIter { index, items }) = self
@@ -2818,7 +3019,7 @@ impl<'a> Lowering<'a> {
                 .get(src as usize)
                 .and_then(|slot| slot.clone())
         {
-            self.bind_slice_iter(dest, index, items);
+            self.bind_slice_iter(dest, index, items, self.pair_start_of_local(src as usize));
             return Ok(());
         }
         if matches!(
@@ -3672,6 +3873,14 @@ impl<'a> Lowering<'a> {
                 | "core::slice::<Impl>::first"
                 | "core::slice::<Impl>::last"
                 | "alloc::slice::<Impl>::to_vec" => !window_recv && !mut_u8_recv,
+                // FUN_DECL_IDENT spelling. Non-Repeat first/last stay the
+                // residual `slice_first` diamond (`desugar/call.rs`).
+                "core::slice::[v0]::first" | "core::slice::[v0]::last" => {
+                    !window_recv
+                        && !mut_u8_recv
+                        && operand_deref_or_local(call.args.first())
+                            .is_some_and(|local| self.local_is_repeat_view(local))
+                }
                 // Only the scalar `SliceIndex` instantiation yields one item.
                 "core::slice::<Impl>::get" | "core::slice::[v0]::get" => {
                     !window_recv
@@ -3685,6 +3894,33 @@ impl<'a> Lowering<'a> {
                                     .or_else(|| const_operand_tyref(op, self.llbc))
                             })
                             .is_some_and(|ty| tyref_to_ast_string(&ty, self.llbc) == "usize")
+                }
+                "core::slice::<Impl>::first_mut" | "core::slice::<Impl>::last_mut" => {
+                    !window_recv
+                        && !mut_u8_recv
+                        && operand_deref_or_local(call.args.first())
+                            .is_some_and(|local| self.local_is_repeat_view(local))
+                }
+                "core::slice::<Impl>::get_mut" | "core::slice::[v0]::get_mut" => {
+                    !window_recv
+                        && !mut_u8_recv
+                        && operand_deref_or_local(call.args.first())
+                            .is_some_and(|local| self.local_is_repeat_view(local))
+                        && call
+                            .args
+                            .get(1)
+                            .and_then(|op| {
+                                operand_tyref(op)
+                                    .map(clone_tyref)
+                                    .or_else(|| const_operand_tyref(op, self.llbc))
+                            })
+                            .is_some_and(|ty| tyref_to_ast_string(&ty, self.llbc) == "usize")
+                }
+                "core::slice::<Impl>::swap" => {
+                    !window_recv
+                        && !mut_u8_recv
+                        && operand_deref_or_local(call.args.first())
+                            .is_some_and(|local| self.local_is_repeat_view(local))
                 }
                 _ => false,
             }
@@ -3845,14 +4081,16 @@ impl<'a> Lowering<'a> {
                     "bb{mir_bb}: enumerate adapter from {name}"
                 )));
             };
-            self.bind_slice_iter(dest_local, index, items);
+            self.bind_slice_iter(dest_local, index, items, self.pair_start_of_local(recv));
         } else if self.pair_local_is_iter(dest_local)
             && arg_is_pair_iter
             && name == "core::iter::traits::collect::<Impl>::into_iter"
             && let Some((0, item_ptr)) = pair_lens.first().cloned()
         {
             // The reflexive `into_iter` of an iterator is the iterator.
-            self.bind_slice_iter(dest_local, args[0].clone(), item_ptr);
+            let start =
+                operand_local(call.args.first()).and_then(|local| self.pair_start_of_local(local));
+            self.bind_slice_iter(dest_local, args[0].clone(), item_ptr, start);
         } else if self.pair_local_is_iter(dest_local) {
             // `for x in s` / `s.iter()`: a range iterator over `0..len`
             // with the item pointer beside it.  `for x in &v` over a `Vec`
@@ -3888,25 +4126,17 @@ impl<'a> Lowering<'a> {
             let bb_id = self.emit_bb(mir_bb);
             let len_int =
                 self.retype_word(mir_bb, len.clone(), &ValueType::Unsigned, &ValueType::Int);
-            let (start, add_len) = if self.local_is_repeat_view(dest_local) {
+            // `ListIteratorRepr.ll_listiter` starts `index` at 0; the Repeat
+            // view's start is a separate coordinate (`rrange.py`
+            // `EnumerateIteratorRepr.rtype_next`).
+            let view_start = if self.local_is_repeat_view(dest_local) {
                 stamp_gcref_gcarray(&args[0]);
-                match operand_local(call.args.first())
-                    .and_then(|local| self.pair_start_of_local(local))
-                {
-                    Some(bound) => (
-                        self.retype_word(mir_bb, bound, &ValueType::Unsigned, &ValueType::Int),
-                        true,
-                    ),
-                    None => (self.emit_int_zero(mir_bb), false),
-                }
+                operand_local(call.args.first()).and_then(|local| self.pair_start_of_local(local))
             } else {
-                (self.emit_int_zero(mir_bb), false)
+                None
             };
-            let stop = if add_len {
-                self.emit_int_add(mir_bb, start.clone(), len_int)
-            } else {
-                len_int
-            };
+            let start = self.emit_int_zero(mir_bb);
+            let stop = len_int;
             let range = self.graph.alloc_value_var();
             let iter = self.graph.alloc_value_var();
             let ops = &mut self.graph.block_mut(bb_id).operations;
@@ -3919,7 +4149,7 @@ impl<'a> Lowering<'a> {
                 iter.clone(),
                 range,
             ));
-            self.bind_slice_iter(dest_local, iter, args[0].clone());
+            self.bind_slice_iter(dest_local, iter, args[0].clone(), view_start);
         } else if self.len_shadow[dest_local].is_some()
             && (tyref_is_u8_window(&dest_ty, self.llbc)
                 || tyref_is_mut_u8_slice(&dest_ty, self.llbc))
@@ -3990,18 +4220,21 @@ impl<'a> Lowering<'a> {
             };
             let mut repeat_header = None;
             let src_owner = args.first().and_then(|v| self.owner_for_window_source(v));
-            let range_for_view = args.get(1).cloned();
+            let mut range_start = None;
             let (ptr, len) = match (name.as_str(), vec_kind) {
-                _ if let Some((ptr, len, kind)) = array_receiver => self.pair_subslice(
-                    mir_bb,
-                    kind,
-                    ptr,
-                    len,
-                    &args[1],
-                    arg_is_range_full,
-                    true,
-                    true,
-                )?,
+                _ if let Some((ptr, len, kind)) = array_receiver => {
+                    let (ptr, len, _) = self.pair_subslice(
+                        mir_bb,
+                        kind,
+                        ptr,
+                        len,
+                        &args[1],
+                        arg_is_range_full,
+                        true,
+                        true,
+                    )?;
+                    (ptr, len)
+                }
                 // `Repeat` of an object-pointer `[T; N]` is
                 // `__array_repeat`: the GcArray itself
                 // (`rlist.py` `FixedSizeListRepr.ll_fixed_items`).
@@ -4012,7 +4245,7 @@ impl<'a> Lowering<'a> {
                     stamp_gcref_gcarray(&header);
                     repeat_header = Some(header.clone());
                     let len = self.emit_const_uint(mir_bb, len_n);
-                    self.pair_subslice(
+                    let (ptr, len, start) = self.pair_subslice(
                         mir_bb,
                         majit_ir::rvec::VecItemKind::Ref,
                         header,
@@ -4021,7 +4254,9 @@ impl<'a> Lowering<'a> {
                         arg_is_range_full,
                         true,
                         false,
-                    )?
+                    )?;
+                    range_start = start;
+                    (ptr, len)
                 }
                 // Inherent `alloc::vec::<Impl>::deref` and the trait-impl
                 // residual `vec::Vec::<impl Deref<Vec<…>>>::deref` (and
@@ -4035,7 +4270,7 @@ impl<'a> Lowering<'a> {
                     if args.len() == 2 =>
                 {
                     let (ptr, len) = self.pair_of_vec(mir_bb, kind, args[0].clone());
-                    self.pair_subslice(
+                    let (ptr, len, _) = self.pair_subslice(
                         mir_bb,
                         kind,
                         ptr,
@@ -4044,7 +4279,8 @@ impl<'a> Lowering<'a> {
                         arg_is_range_full,
                         true,
                         true,
-                    )?
+                    )?;
+                    (ptr, len)
                 }
                 ("core::slice::<Impl>::get" | "core::slice::[v0]::get", _)
                     if args.len() == 2 && matches!(pair_lens.as_slice(), [(0, _)]) =>
@@ -4090,7 +4326,7 @@ impl<'a> Lowering<'a> {
                     let len = pair_lens[0].1.clone();
                     let offset_items = operand_local(call.args.first())
                         .is_none_or(|local| !self.local_is_repeat_view(local));
-                    self.pair_subslice(
+                    let (ptr, len, start) = self.pair_subslice(
                         mir_bb,
                         kind,
                         args[0].clone(),
@@ -4099,7 +4335,9 @@ impl<'a> Lowering<'a> {
                         arg_is_range_full,
                         true,
                         offset_items,
-                    )?
+                    )?;
+                    range_start = start;
+                    (ptr, len)
                 }
                 _ if is_slice_from_ref_name(&name) && args.len() == 1 => {
                     let ptr_ty = arg_tys[0].as_ref().map(|ty| self.value_type_of(ty));
@@ -4266,16 +4504,11 @@ impl<'a> Lowering<'a> {
                 .or(src_owner)
                 .or(repeat_header);
             let view_start = if self.local_is_repeat_view(dest_local) {
-                match range_for_view.as_ref() {
-                    Some(range) => self.pair_view_start_after_subslice(
-                        mir_bb,
-                        operand_local(call.args.first()),
-                        range,
-                        arg_is_range_full,
-                        false,
-                    ),
-                    None => None,
-                }
+                self.combine_repeat_view_start(
+                    mir_bb,
+                    operand_local(call.args.first()),
+                    range_start,
+                )
             } else {
                 None
             };
@@ -4294,6 +4527,27 @@ impl<'a> Lowering<'a> {
                 return Err(LowerError::Schema(format!(
                     "bb{mir_bb}: {name} has no mut-u8 pair handler"
                 )));
+            }
+            let recv_local = operand_deref_or_local(call.args.first());
+            let repeat_recv = recv_local.is_some_and(|local| self.local_is_repeat_view(local));
+            if repeat_recv {
+                let raw_items_addr = matches!(
+                    core_slice_inherent_leaf(&name),
+                    Some(
+                        "as_ptr"
+                            | "as_mut_ptr"
+                            | "reverse"
+                            | "rotate_left"
+                            | "rotate_right"
+                            | "contains"
+                            | "copy_from_slice"
+                    )
+                ) || name == "alloc::slice::<Impl>::to_vec";
+                if raw_items_addr {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: {name} of a Repeat GC array: no raw address into a GC array (`FixedSizeListRepr` / `ll_fixed_items`)"
+                    )));
+                }
             }
             let result = match name.as_str() {
                 "core::slice::<Impl>::len" | "core::slice::[v0]::len" => len,
@@ -4478,19 +4732,48 @@ impl<'a> Lowering<'a> {
                     stamp_rust_vec_header(&result, &dest_ty, self.llbc);
                     result
                 }
+                "core::slice::<Impl>::swap" if repeat_recv => {
+                    let idx_a = args.get(1).cloned().ok_or_else(|| {
+                        LowerError::Schema(format!("bb{mir_bb}: {name} without indexes"))
+                    })?;
+                    let idx_b = args.get(2).cloned().ok_or_else(|| {
+                        LowerError::Schema(format!("bb{mir_bb}: {name} without indexes"))
+                    })?;
+                    let recv = recv_local.expect("repeat receiver");
+                    let idx_a = self.repeat_backing_index(mir_bb, recv, idx_a);
+                    let idx_b = self.repeat_backing_index(mir_bb, recv, idx_b);
+                    let item_ty = ValueType::Ref(None);
+                    let item_a = self.emit_repeat_array_read(
+                        mir_bb,
+                        args[0].clone(),
+                        idx_a.clone(),
+                        &item_ty,
+                    );
+                    let item_b = self.emit_repeat_array_read(
+                        mir_bb,
+                        args[0].clone(),
+                        idx_b.clone(),
+                        &item_ty,
+                    );
+                    self.emit_repeat_array_write(mir_bb, args[0].clone(), idx_a, item_b, &item_ty);
+                    self.emit_repeat_array_write(mir_bb, args[0].clone(), idx_b, item_a, &item_ty);
+                    let bb_id = self.emit_bb(mir_bb);
+                    self.emit_unit(bb_id)
+                }
                 "core::slice::<Impl>::first"
                 | "core::slice::[v0]::first"
                 | "core::slice::<Impl>::last"
                 | "core::slice::[v0]::last"
                 | "core::slice::<Impl>::get"
-                | "core::slice::[v0]::get" => {
-                    let kind = self.pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"));
-                    let kind = kind.expect("pair receiver");
-                    let index = match name.as_str() {
-                        "core::slice::<Impl>::first" | "core::slice::[v0]::first" => {
-                            self.emit_const_uint(mir_bb, 0)
-                        }
-                        "core::slice::<Impl>::last" | "core::slice::[v0]::last" => {
+                | "core::slice::[v0]::get"
+                | "core::slice::<Impl>::first_mut"
+                | "core::slice::<Impl>::last_mut"
+                | "core::slice::<Impl>::get_mut"
+                | "core::slice::[v0]::get_mut" => {
+                    let leaf = core_slice_inherent_leaf(&name);
+                    let index = match leaf {
+                        Some("first" | "first_mut") => self.emit_const_uint(mir_bb, 0),
+                        Some("last" | "last_mut") => {
                             // `len - 1` wraps to the largest index for an
                             // empty slice, which is out of bounds.
                             let one = self.emit_const_uint(mir_bb, 1);
@@ -4509,16 +4792,49 @@ impl<'a> Lowering<'a> {
                             });
                             index
                         }
-                        _ => args[1].clone(),
+                        _ => args.get(1).cloned().ok_or_else(|| {
+                            LowerError::Schema(format!("bb{mir_bb}: {name} without an index"))
+                        })?,
                     };
-                    let addr = self.emit_path_call(
-                        mir_bb,
-                        majit_ir::rvec::slice_helper_path(majit_ir::rvec::SliceOp::GetAddr, kind),
-                        vec![args[0].clone(), len, index],
-                        ValueType::Unsigned,
-                    );
-                    self.local_var[dest_local] = Some(LocalValue::ItemAddr(addr.clone()));
-                    addr
+                    if repeat_recv {
+                        let recv = recv_local.expect("repeat receiver");
+                        let payload_ty =
+                            crate::front::result_exc::tyref_option_payload(&dest_ty, self.llbc)
+                                .ok_or_else(|| {
+                                    LowerError::Unsupported(format!(
+                                        "bb{mir_bb}: Repeat {name} dest is not Option<&T>"
+                                    ))
+                                })?;
+                        let mutable = matches!(leaf, Some("first_mut" | "last_mut" | "get_mut"));
+                        self.emit_repeat_view_option_item(
+                            mir_bb,
+                            recv,
+                            args[0].clone(),
+                            len,
+                            index,
+                            &payload_ty,
+                            mutable,
+                        )?
+                    } else if matches!(leaf, Some("first_mut" | "last_mut" | "get_mut")) {
+                        return Err(LowerError::Schema(format!(
+                            "bb{mir_bb}: {name} is not a pair slice method"
+                        )));
+                    } else {
+                        let kind =
+                            self.pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"));
+                        let kind = kind.expect("pair receiver");
+                        let addr = self.emit_path_call(
+                            mir_bb,
+                            majit_ir::rvec::slice_helper_path(
+                                majit_ir::rvec::SliceOp::GetAddr,
+                                kind,
+                            ),
+                            vec![args[0].clone(), len, index],
+                            ValueType::Unsigned,
+                        );
+                        self.local_var[dest_local] = Some(LocalValue::ItemAddr(addr.clone()));
+                        addr
+                    }
                 }
                 _ => {
                     return Err(LowerError::Schema(format!(
@@ -4563,9 +4879,9 @@ impl<'a> Lowering<'a> {
         range_is_full: bool,
         checked: bool,
         offset_items: bool,
-    ) -> Result<(Variable, Variable), LowerError> {
+    ) -> Result<(Variable, Variable, Option<Variable>), LowerError> {
         if range_is_full {
-            return Ok((ptr, len));
+            return Ok((ptr, len, None));
         }
         let (start, end) = if let Some(site) = self
             .slice_index_range_sites
@@ -4592,11 +4908,11 @@ impl<'a> Lowering<'a> {
         };
         let Some(start) = start else {
             if !checked {
-                return Ok((ptr, end));
+                return Ok((ptr, end, None));
             }
             let in_bounds = self.emit_uint_binop(mir_bb, "le", end.clone(), len);
             let carried = self.fork_in_bounds(mir_bb, in_bounds, &[ptr, end])?;
-            return Ok((carried[0].clone(), carried[1].clone()));
+            return Ok((carried[0].clone(), carried[1].clone(), None));
         };
         let (ptr, start, end) = if checked {
             let start_le_end = self.emit_uint_binop(mir_bb, "le", start.clone(), end.clone());
@@ -4617,8 +4933,8 @@ impl<'a> Lowering<'a> {
         } else {
             ptr
         };
-        let len = self.emit_uint_binop(mir_bb, "sub", end, start);
-        Ok((ptr, len))
+        let len = self.emit_uint_binop(mir_bb, "sub", end, start.clone());
+        Ok((ptr, len, Some(start)))
     }
 
     /// Item kind of `Option<&[T]>` / `Option<&mut [T]>` when `&[T]` is a pair.
@@ -4740,7 +5056,7 @@ impl<'a> Lowering<'a> {
         let in_bounds = self.emit_uint_binop(mir_bb, "bitand", start_le_end, end_le_len);
         let full = range_is_full || spelling == "RangeFull";
         let offset_items = !var_is_gcarray_ptr(&ptr);
-        let (sub_ptr, sub_len) =
+        let (sub_ptr, sub_len, _) =
             self.pair_subslice(mir_bb, kind, ptr, len, range, full, false, offset_items)?;
         let ptr = self.emit_uint_select(mir_bb, in_bounds.clone(), sub_ptr, zero.clone());
         let len = self.emit_uint_select(mir_bb, in_bounds, sub_len, zero);
@@ -6489,10 +6805,52 @@ pub(in crate::front::mir) fn slice_next_iters(
     out
 }
 
+/// Keep the slice iterator live in the Some-arm that reads `next`'s
+/// payload (`ListIteratorRepr` / `FrameState.copy`). MIR of a
+/// non-looping extract does not spell `it` there.
+pub(in crate::front::mir) fn slice_iter_payload_extra_live(
+    body: &Unstructured,
+    slice_next_iter: &[Option<usize>],
+) -> Vec<Vec<usize>> {
+    let mut extra = vec![Vec::new(); body.body().len()];
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) = rvalue else {
+                continue;
+            };
+            let Some(opt) = option_local_of_payload_place(place) else {
+                continue;
+            };
+            if let Some(iter) = slice_next_iter.get(opt).copied().flatten() {
+                extra[bb_idx].push(iter);
+            }
+        }
+    }
+    extra
+}
+
+fn option_local_of_payload_place(place: &Place) -> Option<usize> {
+    let PlaceKind::Projection(inner, ProjectionElem::Tagged(elem)) = &place.kind else {
+        return None;
+    };
+    if elem.get("Field").is_none() {
+        return None;
+    }
+    match &inner.kind {
+        PlaceKind::Local(opt) => Some(*opt as usize),
+        PlaceKind::Projection(..) => option_local_of_payload_place(inner),
+        _ => None,
+    }
+}
+
 pub(in crate::front::mir) fn item_addr_locals(
     body: &Unstructured,
     llbc: &Llbc,
     slice_next_iter: &[Option<usize>],
+    repeat_view: &[bool],
 ) -> Vec<bool> {
     let n = body.locals.locals.len();
     let mut addr = vec![false; n];
@@ -6530,9 +6888,10 @@ pub(in crate::front::mir) fn item_addr_locals(
                             iter.is_some()
                                 && ref_kind_is_mut(&place.ty, llbc)
                                 && iter.is_some_and(|iter| {
-                                    body.locals.locals.get(iter).is_none_or(|loc| {
-                                        !tyref_is_object_enumerate_value(&loc.ty, llbc)
-                                    })
+                                    !repeat_view.get(iter).copied().unwrap_or(false)
+                                        && body.locals.locals.get(iter).is_none_or(|loc| {
+                                            !tyref_is_object_enumerate_value(&loc.ty, llbc)
+                                        })
                                 })
                         } else {
                             false
@@ -6565,10 +6924,7 @@ pub(in crate::front::mir) fn item_addr_locals(
                 Operand::Copy(place) | Operand::Move(place) => Some(place),
                 Operand::Const(_) => None,
             });
-            let recv = recv_place.and_then(|place| match place.kind {
-                PlaceKind::Local(local) => Some(local as usize),
-                _ => None,
-            });
+            let recv = operand_deref_or_local(call.args.first());
             let pair_recv = recv_place.is_some_and(|place| {
                 tyref_pair_slice_item_kind(&place.ty, llbc)
                     .is_some_and(|kind| PAIR_SLICE_ITEM_KINDS.contains(&kind))
@@ -6580,7 +6936,11 @@ pub(in crate::front::mir) fn item_addr_locals(
                 | "core::slice::<Impl>::last"
                 | "core::slice::[v0]::last"
                 | "core::slice::<Impl>::get"
-                | "core::slice::[v0]::get" => pair_recv,
+                | "core::slice::[v0]::get" => {
+                    pair_recv
+                        && recv
+                            .is_none_or(|local| !repeat_view.get(local).copied().unwrap_or(false))
+                }
                 "core::option::<Impl>::copied" | "core::option::<Impl>::cloned" => {
                     recv.is_some_and(|local| addr.get(local).copied().unwrap_or(false))
                 }
@@ -7897,20 +8257,22 @@ pub(in crate::front::mir) fn objectptr_pair_view_and_repeat(
                         }
                     }
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
-                        if repeat_view[dest] || !tyref_is_object_enumerate_value(&place.ty, llbc) {
+                        if repeat_view[dest] {
                             continue;
                         }
                         let PlaceKind::Local(src_local) = src.kind else {
                             continue;
                         };
                         let src_local = src_local as usize;
-                        if repeat_view.get(src_local).copied().unwrap_or(false)
-                            && body
-                                .locals
-                                .locals
-                                .get(src_local)
-                                .is_some_and(|loc| tyref_is_object_enumerate_value(&loc.ty, llbc))
-                        {
+                        if !repeat_view.get(src_local).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let src_ty = body.locals.locals.get(src_local).map(|loc| &loc.ty);
+                        let dest_enum = tyref_is_object_enumerate_value(&place.ty, llbc)
+                            && src_ty.is_some_and(|ty| tyref_is_object_enumerate_value(ty, llbc));
+                        let dest_iter = iter_mut_item_is_object_pointer(&place.ty, llbc)
+                            && src_ty.is_some_and(|ty| iter_mut_item_is_object_pointer(ty, llbc));
+                        if dest_enum || dest_iter {
                             repeat_view[dest] = true;
                             view[dest] = true;
                             changed = true;
@@ -8926,6 +9288,74 @@ pub(in crate::front::mir) fn pair_owner_shadows_of(
             })
         })
         .collect()
+}
+
+/// Extra SSA slot for a Repeat GC-array view's start index
+/// (`ListIteratorRepr`). Same locals as [`pair_len_shadows_of`] that
+/// are Repeat views.
+pub(in crate::front::mir) fn pair_start_shadows_of(
+    len_shadow: &[Option<usize>],
+    repeat_view: &[bool],
+    start_slot: usize,
+) -> Vec<Option<usize>> {
+    let mut next = start_slot;
+    len_shadow
+        .iter()
+        .enumerate()
+        .map(|(i, len)| {
+            (len.is_some() && repeat_view.get(i).copied().unwrap_or(false)).then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
+}
+
+/// Locals bound to a constant pair slice's length only
+/// (`FixedSizeListRepr.prepare_const`). Copies keep the classification.
+pub(in crate::front::mir) fn length_only_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
+    let n = body.locals.locals.len();
+    let mut out = vec![false; n];
+    let mut changed = true;
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks.get(bb_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = place.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if dest >= n || out[dest] {
+                    continue;
+                }
+                let mark = match rvalue {
+                    Rvalue::Use(Operand::Const(_), _) => {
+                        tyref_pair_slice_item_kind(&place.ty, llbc)
+                            .is_some_and(|kind| PAIR_SLICE_ITEM_KINDS.contains(&kind))
+                    }
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => match &src.kind {
+                        PlaceKind::Local(src_local) => {
+                            out.get(*src_local as usize).copied().unwrap_or(false)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if mark {
+                    out[dest] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The role of a MIR local in a `[T; N]` array the lowering keeps in a raw

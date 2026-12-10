@@ -8178,10 +8178,9 @@ impl<'a> Lowering<'a> {
                 },
             });
         }
-        // `TupleRepr.newtuple` / `SomeTuple`: item annotations live on
-        // the tuple. `getitem_internal` then reads field N with
-        // `lltypes[index]`.
-        stamp_tuple_from_item_vars(&res, args);
+        // `TupleRepr.newtuple` / `NewTuple.consider`: the annotator
+        // builds `SomeTuple` from the operand annotations when it
+        // reaches the op. Do not pre-stamp the result.
         res
     }
 

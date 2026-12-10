@@ -267,6 +267,13 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Extra slot carrying a window's GC owner (`rffi.get_raw_address_of_string`
     /// / list header) across block inputargs. Not a startblock ABI param.
     pub(in crate::front::mir) owner_shadow: Vec<Option<usize>>,
+    /// Extra slot carrying a Repeat GC-array view's start index
+    /// (`ListIteratorRepr`). Not a startblock ABI param; `FrameState.copy`
+    /// / `union` forward it with the other live words.
+    pub(in crate::front::mir) start_shadow: Vec<Option<usize>>,
+    /// Body-derived locals that hold only a constant slice length
+    /// (`FixedSizeListRepr.prepare_const`). Hydration must not pair them.
+    pub(in crate::front::mir) length_only: Vec<bool>,
     /// Per-local captured parent and dynamic-index slots for an atomic
     /// receiver's copy chain (`rptr.py InteriorPtrRepr`: the parent
     /// pointer is the value, the field names are static; `rptr.py
@@ -1826,15 +1833,18 @@ impl<'a> Lowering<'a> {
         let mut graph = FunctionGraph::new(name);
         let raw_array = raw_array_roles(body, llbc);
         let slice_next_iter = slice_next_iters(body, llbc);
-        let item_addr = item_addr_locals(body, llbc, &slice_next_iter);
         let repeat_view = objectptr_pair_view_and_repeat(body, llbc).1;
+        let item_addr = item_addr_locals(body, llbc, &slice_next_iter, &repeat_view);
+        let length_only = length_only_locals(body, llbc);
         let owner_start = n_locals + len_shadow.iter().flatten().count();
         let owner_shadow = pair_owner_shadows_of(&len_shadow, owner_start);
         let owner_end = owner_start + owner_shadow.iter().flatten().count();
         // `pair_owner_shadows_of` numbers the owner shadows consecutively
-        // from `owner_start`. Atomic parent and index shadows follow, before
-        // the trailing return-length slot.
+        // from `owner_start`. Repeat start shadows follow, then atomic
+        // parent and index shadows, before the trailing return-length slot.
         let owner_slots = owner_start..owner_end;
+        let start_shadow = pair_start_shadows_of(&len_shadow, &repeat_view, owner_end);
+        let start_end = owner_end + start_shadow.iter().flatten().count();
         let forward_reached = forward_reachable_mask(llbc, body);
         let (atomic_class, atomic_template, atomic_shadow) = classify_atomic_locals(
             body,
@@ -1843,9 +1853,9 @@ impl<'a> Lowering<'a> {
             gc_struct_ids,
             raw_alloc_flavor_structs,
             &gc_mut_ref_params,
-            owner_end,
+            start_end,
         );
-        let n_slots = owner_end + atomic_shadow_slot_count(&atomic_shadow);
+        let n_slots = start_end + atomic_shadow_slot_count(&atomic_shadow);
         // A body returning a pair slice, a window, or a fat dyn takes
         // the address of the caller's length/metadata slot as a trailing
         // parameter (`rtuple.py` `TupleRepr`; `rclass.py`
@@ -2241,6 +2251,13 @@ impl<'a> Lowering<'a> {
                 extra_live[bb_idx].extend(locals);
             }
         }
+        let iter_payload_live = slice_iter_payload_extra_live(body, &slice_next_iter);
+        if extra_live.len() < iter_payload_live.len() {
+            extra_live.resize(iter_payload_live.len(), Vec::new());
+        }
+        for (bb_idx, locals) in iter_payload_live.into_iter().enumerate() {
+            extra_live[bb_idx].extend(locals);
+        }
         let glue_call_drops = glue_call_drop_blocks(body, llbc);
         // A root-bracket guard's `Drop` lowers to a call that takes the
         // guard's one word, so the dropping block reads it.  Every
@@ -2377,7 +2394,8 @@ impl<'a> Lowering<'a> {
         }
         // Owner slots are not startblock ABI params (`(data, len)` only).
         // Function-scope residual-`&T` cells are the same: malloc on
-        // entry, free on exit, live-in everywhere except bb0.
+        // entry, free on exit, live-in everywhere except bb0. Repeat start
+        // indexes travel the same way (`FrameState.copy`).
         for (mir_bb, live) in &mut block_live_in {
             if *mir_bb == 0 {
                 continue;
@@ -2387,6 +2405,11 @@ impl<'a> Lowering<'a> {
                 .filter_map(|local| owner_shadow.get(local).copied().flatten())
                 .collect();
             live.extend(owners);
+            let starts: Vec<usize> = live
+                .iter()
+                .filter_map(|local| start_shadow.get(local).copied().flatten())
+                .collect();
+            live.extend(starts);
             live.extend(function_scope_start..n_slots);
         }
         for (mir_bb, live) in &mut block_live_in {
@@ -2554,6 +2577,8 @@ impl<'a> Lowering<'a> {
             local_var,
             len_shadow,
             owner_shadow,
+            start_shadow,
+            length_only,
             atomic_shadow,
             atomic_class,
             atomic_template,
@@ -3263,13 +3288,26 @@ impl<'a> Lowering<'a> {
                     Some(LocalValue::One(v)) => Some(v),
                     _ => None,
                 });
+            let start = self
+                .start_shadow
+                .get(local)
+                .copied()
+                .flatten()
+                .and_then(|slot| match out.get(slot).cloned().flatten() {
+                    Some(LocalValue::One(v)) => Some(v),
+                    _ => None,
+                });
+            if self.length_only.get(local).copied().unwrap_or(false) {
+                out[local] = Some(LocalValue::One(first));
+                continue;
+            }
             out[local] = Some(if is_iter {
                 LocalValue::SliceIter {
                     index: first,
                     items: second,
                 }
             } else {
-                LocalValue::Pair(first, second, owner, None)
+                LocalValue::Pair(first, second, owner, start)
             });
         }
         for (local, is_addr) in self.item_addr.iter().enumerate() {
@@ -5056,6 +5094,12 @@ impl<'a> Lowering<'a> {
             ) {
                 self.local_var[shadow] = Some(LocalValue::One(items.clone()));
             }
+            if let (Some(src_slot), Some(dst_slot)) = (
+                self.start_shadow.get(iter as usize).copied().flatten(),
+                self.start_shadow.get(i as usize).copied().flatten(),
+            ) {
+                self.local_var[dst_slot] = self.local_var.get(src_slot).cloned().flatten();
+            }
             return Ok(());
         }
         if self.cell_address_escapes_scope(&dest, &rvalue) {
@@ -6480,6 +6524,10 @@ impl<'a> Lowering<'a> {
                 None => {
                     if self.owner_shadow.contains(&Some(local_idx)) {
                         args.push(self.emit_gc_null(from_bb));
+                        continue;
+                    }
+                    if self.start_shadow.contains(&Some(local_idx)) {
+                        args.push(self.emit_const_uint(from_bb, 0));
                         continue;
                     }
                     if atomic_shadow_is_parent_slot(&self.atomic_shadow, local_idx)

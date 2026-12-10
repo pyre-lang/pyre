@@ -40595,6 +40595,57 @@ fn var_traces_to_repeat(graph: &crate::model::FunctionGraph, start: u64, repeat_
     false
 }
 
+/// `*slot = v` after `slot = enumerate_tuple.__pos_1`. Lowering leaves
+/// `StoreThroughPtr` of that getitem; `pairtype(SomeTuple, SomeInteger).getitem`
+/// / `rewrite_op_setarrayitem` run after annotation.
+fn enumerate_tuple_store_traces_repeat(
+    graph: &crate::model::FunctionGraph,
+    store: &SpaceOperation,
+    repeat_id: u64,
+) -> bool {
+    use crate::model::OpKind;
+    let OpKind::StoreThroughPtr { ptr, .. } = &store.kind else {
+        return false;
+    };
+    let ops = graph_ops(graph);
+    let Some(tuple) = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldRead { base, field, .. }
+            if op.result.as_ref().map(|var| var.id()) == Some(ptr.id())
+                && field.name == "__pos_1"
+                && field
+                    .owner_root
+                    .as_deref()
+                    .is_some_and(majit_ir::descr::is_shaped_tuple_name) =>
+        {
+            Some(base.id())
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(interior) = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if base.id() == tuple && field.name == "__pos_1" => {
+            value.as_variable().map(|var| var.id())
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(array) = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if base.id() == interior && field.name == "ptr" => {
+            value.as_variable().map(|var| var.id())
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    var_traces_to_repeat(graph, array, repeat_id)
+}
+
 fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
     use crate::model::{ArrayGcKind, CallTarget, OpKind};
     let ops = graph_ops(graph);
@@ -40636,28 +40687,42 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
             )
         })
         .collect();
-    assert_eq!(stores.len(), 1, "one GC array store; ops={ops:?}");
-    let OpKind::ArrayWrite { base, .. } = &stores[0].kind else {
-        unreachable!("filtered ArrayWrite");
-    };
-    assert!(
-        var_traces_to_repeat(graph, base.id(), repeat_id),
-        "GC array store base must be the Repeat array; base={} repeat={repeat_id}",
-        base.id()
+    let through: Vec<&SpaceOperation> = ops
+        .iter()
+        .copied()
+        .filter(|op| {
+            matches!(&op.kind, OpKind::StoreThroughPtr { .. })
+                && enumerate_tuple_store_traces_repeat(graph, op, repeat_id)
+        })
+        .collect();
+    assert_eq!(
+        stores.len() + through.len(),
+        1,
+        "one GC array store or getitem StoreThroughPtr; ops={ops:?}"
     );
-    // `ListIteratorRepr` keeps the traced array; after Interior SROA the
-    // store still names that pointer (`rewrite_op_setarrayitem`).
-    assert!(
-        matches!(
-            base.concretetype(),
-            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ref parent))
-                if matches!(
-                    parent.TO,
-                    crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
-                )
-        ),
-        "iterator items stay Ptr(GcArray); base={base:?}"
-    );
+    if let Some(store) = stores.first() {
+        let OpKind::ArrayWrite { base, .. } = &store.kind else {
+            unreachable!("filtered ArrayWrite");
+        };
+        assert!(
+            var_traces_to_repeat(graph, base.id(), repeat_id),
+            "GC array store base must be the Repeat array; base={} repeat={repeat_id}",
+            base.id()
+        );
+        // `ListIteratorRepr` keeps the traced array; after Interior SROA the
+        // store still names that pointer (`rewrite_op_setarrayitem`).
+        assert!(
+            matches!(
+                base.concretetype(),
+                Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ref parent))
+                    if matches!(
+                        parent.TO,
+                        crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
+                    )
+            ),
+            "iterator items stay Ptr(GcArray); base={base:?}"
+        );
+    }
     // `EnumerateIteratorRepr.rtype_next` yields the index as `__pos_0`
     // of the `Some` payload; the item is the GC array store above.
     assert!(
@@ -40725,8 +40790,8 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
 }
 
 /// `[T; N]` Repeat of an object pointer, then `&mut arr[..n].iter_mut().enumerate()`
-/// and `*slot = v`. The store is `setarrayitem_gc` on the GC array
-/// (`FixedSizeListRepr` / `InteriorPtrRepr` / `rewrite_op_setarrayitem`),
+/// and `*slot = v`. The store is `setarrayitem_gc` on the GC array after
+/// `getitem` (`FixedSizeListRepr` / `InteriorPtrRepr` / `rewrite_op_setarrayitem`),
 /// not a raw store of an integer items address.
 #[test]
 fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
@@ -41196,6 +41261,1808 @@ fn repeat_object_array_enumerate_tuple_temp_store_writes_gc_array() {
     let graph = crate::test_support::lower_function(&llbc, "repeat_tuple_temp")
         .unwrap_or_else(|err| panic!("lower repeat_tuple_temp: {err}"));
     assert_repeat_object_array_gc_store(&graph);
+}
+
+fn var_traces_to_const_uint(graph: &crate::model::FunctionGraph, start: u64, value: u64) -> bool {
+    use crate::model::{CallTarget, OpKind};
+    let ops = graph_ops(graph);
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![start];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        for op in &ops {
+            if op.result.as_ref().map(|var| var.id()) != Some(id) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::ConstUInt(n) if *n == value => return true,
+                OpKind::BinOp { op, lhs, rhs, .. } if op == "add" => {
+                    stack.push(lhs.id());
+                    stack.push(rhs.id());
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|leaf| {
+                    leaf == "intmask" || leaf == "r_uint" || leaf == "same_as"
+                }) =>
+                {
+                    if let Some(arg) = crate::model::call_arg_vars(args).first() {
+                        stack.push(arg.id());
+                    }
+                }
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" => {
+                    stack.push(operand.id());
+                }
+                _ => {}
+            }
+        }
+        for block in &graph.blocks {
+            for (slot, inp) in block.inputargs.iter().enumerate() {
+                if inp.id() != id {
+                    continue;
+                }
+                for pred in &graph.blocks {
+                    for link in &pred.exits {
+                        if link.target != block.id {
+                            continue;
+                        }
+                        if let Some(arg) = link.args.get(slot).and_then(LinkArg::as_variable) {
+                            stack.push(arg.id());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn repeat_interior_index_ids(graph: &crate::model::FunctionGraph) -> Vec<u64> {
+    use crate::model::OpKind;
+    graph_ops(graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, value, .. }
+                if field.name == "index" && field.owner_root.as_deref() == Some("Interior") =>
+            {
+                value.as_variable().map(|var| var.id())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn repeat_gc_array_index_ids(graph: &crate::model::FunctionGraph) -> Vec<u64> {
+    use crate::model::{ArrayGcKind, OpKind};
+    graph_ops(graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::ArrayRead {
+                index,
+                gckind: ArrayGcKind::Gc,
+                ..
+            }
+            | OpKind::ArrayWrite {
+                index,
+                gckind: ArrayGcKind::Gc,
+                ..
+            } => Some(index.id()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn repeat_call_leaves(graph: &crate::model::FunctionGraph) -> Vec<String> {
+    use crate::model::{CallTarget, OpKind};
+    graph_ops(graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `a[2..4]` is iterated in a successor block; the item index is backing
+/// offset 2 (`FrameState.copy` of `ListIteratorRepr`).
+#[test]
+fn repeat_object_array_range_iter_after_goto_uses_start() {
+    let span = fixture_span();
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let range_generics = serde_json::json!({
+        "regions": [],
+        "types": [usize_ty.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "4"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
+    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
+    let slice_ty = serde_json::json!({
+        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
+    });
+    let iter_ty = serde_json::json!({
+        "Adt": {"id": 1, "generics": {"types": [objptr.clone()]}}
+    });
+    let iter_mut = serde_json::json!({"Ref": ["'_", iter_ty, "Mut"]});
+    let range_ty = serde_json::json!({
+        "Adt": {"id": 4, "generics": range_generics.clone()}
+    });
+    let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
+    let opt_ty = serde_json::json!({
+        "Adt": {"id": 3, "generics": {"types": [slot_ty.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
+    let call = |fun: u64,
+                args: Vec<serde_json::Value>,
+                dest: serde_json::Value,
+                target: u64,
+                statements: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "statements": statements,
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": generics}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 6
+            }}}
+        })
+    };
+    let deref_of = |index: u64, ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"Projection": [place(index, ty), "Deref"]},
+            "ty": ty
+        })
+    };
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [place(13, &opt_ty), {"Field": [1, 0]}]},
+        "ty": slot_ty
+    });
+    let deref_slot = serde_json::json!({
+        "kind": {"Projection": [place(14, &slot_ty), "Deref"]},
+        "ty": objptr
+    });
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": body
+        })
+    };
+    let usize_const = |digits: &str| {
+        serde_json::json!({"Use": [{"Const": [
+            {"Integer": {"Unsigned": ["Usize", digits]}},
+            usize_ty
+        ]}, "No"]})
+    };
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 1, "locals": [
+            local(0, Some("ret"), &unit),
+            local(1, Some("value"), &objptr),
+            local(2, Some("items"), &array_ty),
+            local(3, Some("items_mut"), &array_mut),
+            local(4, Some("start"), &usize_ty),
+            local(5, Some("end"), &usize_ty),
+            local(6, Some("window"), &range_ty),
+            local(7, Some("sub"), &slice_ty),
+            local(8, Some("sub_mut"), &slice_ty),
+            local(9, Some("iter"), &iter_ty),
+            local(10, Some("carrier"), &iter_ty),
+            local(11, Some("carrier_mut"), &iter_mut),
+            local(12, Some("carrier_re"), &iter_mut),
+            local(13, Some("next"), &opt_ty),
+            local(14, Some("slot"), &slot_ty)
+        ]},
+        "body": [
+            call(1, vec![
+                serde_json::json!({"Read": place(3, &array_mut)}),
+                serde_json::json!({"Read": place(6, &range_ty)})
+            ], place(7, &slice_ty), 1, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(0, &unit),
+                    {"Aggregate": ["Tuple", []]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(2, &array_ty),
+                    {"Repeat": {
+                        "operand": {"Read": place(1, &objptr)},
+                        "count": null,
+                        "elem_is_copy": true,
+                        "elem_is_sized": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(3, &array_mut),
+                    {"Ref": {
+                        "place": place(2, &array_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(4, &usize_ty),
+                    usize_const("2")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(5, &usize_ty),
+                    usize_const("4")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(6, &range_ty),
+                    {"Aggregate": [
+                        {"Adt": [{"id": 4, "generics": range_generics.clone()}, 0, null]},
+                        [
+                            {"Read": place(4, &usize_ty)},
+                            {"Read": place(5, &usize_ty)}
+                        ]
+                    ]}
+                ]}})
+            ]),
+            {"statements": [], "terminator": {"span": span, "kind": {"Goto": {"target": 2}}}},
+            call(2, vec![serde_json::json!({"Read": place(8, &slice_ty)})], place(9, &iter_ty), 3, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(8, &slice_ty),
+                    {"Ref": {
+                        "place": deref_of(7, &slice_ty),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            call(3, vec![serde_json::json!({"Read": place(12, &iter_mut)})], place(13, &opt_ty), 4, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(10, &iter_ty),
+                    {"Use": [{"Read": place(9, &iter_ty)}, "No"]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(11, &iter_mut),
+                    {"Ref": {
+                        "place": place(10, &iter_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(12, &iter_mut),
+                    {"Ref": {
+                        "place": deref_of(11, &iter_mut),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            {"statements": [
+                {"span": span, "kind": {"Assign": [
+                    place(14, &slot_ty),
+                    {"Use": [{"Read": payload_field}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    deref_slot,
+                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
+                ]}}
+            ], "terminator": {"span": span, "kind": {"Goto": {"target": 5}}}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let range_fields = serde_json::json!([
+        {"name": "start", "ty": usize_ty.clone(), "attr_info": null},
+        {"name": "end", "ty": usize_ty.clone(), "attr_info": null}
+    ]);
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
+                {"def_id": 1, "item_meta": meta(&["core", "slice", "iter", "IterMut"]), "kind": {"Struct": []}},
+                null,
+                {"def_id": 3, "item_meta": meta(&["core", "option", "Option"]), "kind": {"Enum": []}},
+                struct_decl(4, ident_path(&["core", "ops", "range", "Range"]), range_fields, false)
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "repeat_range_goto"], vec![objptr.clone()], unit.clone(), body),
+                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
+                fun(2, &["core", "slice", "<Impl>", "iter_mut"], vec![slice_ty.clone()], iter_ty.clone(), serde_json::json!("Opaque")),
+                fun(3, &["core", "slice", "iter", "<Impl>", "next"], vec![iter_mut.clone()], opt_ty.clone(), serde_json::json!("Opaque"))
+            ],
+            "global_decls": [], "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeat_range_goto")
+        .unwrap_or_else(|err| panic!("lower repeat_range_goto: {err}"));
+    let indexes = repeat_interior_index_ids(&graph);
+    let gc_indexes = repeat_gc_array_index_ids(&graph);
+    assert!(
+        indexes
+            .iter()
+            .chain(gc_indexes.iter())
+            .any(|&id| var_traces_to_const_uint(&graph, id, 2)),
+        "successor-block iteration must address start 2; interior={indexes:?} gc={gc_indexes:?} ops={:?}",
+        graph_ops(&graph)
+    );
+}
+
+/// Ordinary `iter_mut` of a Repeat array stores through a typed GC array
+/// (`rtype_setitem`), not `ll_slice_setitem_fast` of an `ItemAddr`.
+#[test]
+fn repeat_object_array_iter_mut_store_is_typed_array_write() {
+    let span = fixture_span();
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "2"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
+    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
+    let slice_ty = serde_json::json!({
+        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
+    });
+    let iter_ty = serde_json::json!({
+        "Adt": {"id": 1, "generics": {"types": [objptr.clone()]}}
+    });
+    let iter_mut = serde_json::json!({"Ref": ["'_", iter_ty, "Mut"]});
+    let range_ty = serde_json::json!({
+        "Adt": {"id": 4, "generics": {"types": [usize_ty.clone()]}}
+    });
+    let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
+    let opt_ty = serde_json::json!({
+        "Adt": {"id": 3, "generics": {"types": [slot_ty.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
+    let call = |fun: u64,
+                args: Vec<serde_json::Value>,
+                dest: serde_json::Value,
+                target: u64,
+                statements: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "statements": statements,
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": generics}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 5
+            }}}
+        })
+    };
+    let deref_of = |index: u64, ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"Projection": [place(index, ty), "Deref"]},
+            "ty": ty
+        })
+    };
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [place(12, &opt_ty), {"Field": [1, 0]}]},
+        "ty": slot_ty
+    });
+    let deref_slot = serde_json::json!({
+        "kind": {"Projection": [place(13, &slot_ty), "Deref"]},
+        "ty": objptr
+    });
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": body
+        })
+    };
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 2, "locals": [
+            local(0, Some("ret"), &unit),
+            local(1, Some("value"), &objptr),
+            local(2, Some("end"), &usize_ty),
+            local(3, Some("items"), &array_ty),
+            local(4, Some("items_mut"), &array_mut),
+            local(5, Some("window"), &range_ty),
+            local(6, Some("sub"), &slice_ty),
+            local(7, Some("sub_mut"), &slice_ty),
+            local(8, Some("iter"), &iter_ty),
+            local(9, Some("carrier"), &iter_ty),
+            local(10, Some("carrier_mut"), &iter_mut),
+            local(11, Some("carrier_re"), &iter_mut),
+            local(12, Some("next"), &opt_ty),
+            local(13, Some("slot"), &slot_ty)
+        ]},
+        "body": [
+            call(1, vec![
+                serde_json::json!({"Read": place(4, &array_mut)}),
+                serde_json::json!({"Read": place(5, &range_ty)})
+            ], place(6, &slice_ty), 1, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(0, &unit),
+                    {"Aggregate": ["Tuple", []]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(3, &array_ty),
+                    {"Repeat": {
+                        "operand": {"Read": place(1, &objptr)},
+                        "count": null,
+                        "elem_is_copy": true,
+                        "elem_is_sized": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(4, &array_mut),
+                    {"Ref": {
+                        "place": place(3, &array_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(5, &range_ty),
+                    {"Aggregate": [
+                        {"Adt": [4, null, null]},
+                        [{"Read": place(2, &usize_ty)}]
+                    ]}
+                ]}})
+            ]),
+            call(2, vec![serde_json::json!({"Read": place(7, &slice_ty)})], place(8, &iter_ty), 2, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(7, &slice_ty),
+                    {"Ref": {
+                        "place": deref_of(6, &slice_ty),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            call(3, vec![serde_json::json!({"Read": place(11, &iter_mut)})], place(12, &opt_ty), 3, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(9, &iter_ty),
+                    {"Use": [{"Read": place(8, &iter_ty)}, "No"]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(10, &iter_mut),
+                    {"Ref": {
+                        "place": place(9, &iter_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(11, &iter_mut),
+                    {"Ref": {
+                        "place": deref_of(10, &iter_mut),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            {"statements": [
+                {"span": span, "kind": {"Assign": [
+                    place(13, &slot_ty),
+                    {"Use": [{"Read": payload_field}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    deref_slot,
+                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
+                ]}}
+            ], "terminator": {"span": span, "kind": {"Goto": {"target": 4}}}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let range_fields = serde_json::json!([{
+        "name": "end",
+        "ty": usize_ty.clone(),
+        "attr_info": null
+    }]);
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
+                {"def_id": 1, "item_meta": meta(&["core", "slice", "iter", "IterMut"]), "kind": {"Struct": []}},
+                null,
+                {"def_id": 3, "item_meta": meta(&["core", "option", "Option"]), "kind": {"Enum": []}},
+                struct_decl(4, ident_path(&["core", "ops", "range", "RangeTo"]), range_fields, false)
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "repeat_iter_mut_store"], vec![objptr.clone(), usize_ty.clone()], unit.clone(), body),
+                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
+                fun(2, &["core", "slice", "<Impl>", "iter_mut"], vec![slice_ty.clone()], iter_ty.clone(), serde_json::json!("Opaque")),
+                fun(3, &["core", "slice", "iter", "<Impl>", "next"], vec![iter_mut.clone()], opt_ty.clone(), serde_json::json!("Opaque"))
+            ],
+            "global_decls": [], "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeat_iter_mut_store")
+        .unwrap_or_else(|err| panic!("lower repeat_iter_mut_store: {err}"));
+    assert!(
+        !repeat_gc_array_index_ids(&graph).is_empty(),
+        "iter_mut store is setarrayitem_gc; ops={:?}",
+        graph_ops(&graph)
+    );
+    let leaves = repeat_call_leaves(&graph);
+    for forbidden in [
+        "ll_slice_setitem_fast_r",
+        "ll_slice_setitem_fast",
+        "index_mut",
+        "iter_mut",
+    ] {
+        assert!(
+            !leaves.iter().any(|leaf| leaf == forbidden),
+            "{forbidden} must not stay residual: {leaves:?}"
+        );
+    }
+}
+
+/// `view[i]` of `a[2..4]` is `setarrayitem_gc` at `2+i` (`ll_setitem_fast`).
+#[test]
+fn repeat_object_array_view_index_addresses_start_plus_i() {
+    let span = fixture_span();
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let range_generics = serde_json::json!({
+        "regions": [],
+        "types": [usize_ty.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "4"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
+    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
+    let slice_ty = serde_json::json!({
+        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
+    });
+    let range_ty = serde_json::json!({
+        "Adt": {"id": 4, "generics": range_generics.clone()}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
+    let call = |fun: u64,
+                args: Vec<serde_json::Value>,
+                dest: serde_json::Value,
+                target: u64,
+                statements: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "statements": statements,
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": generics}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 3
+            }}}
+        })
+    };
+    let deref_sub = serde_json::json!({
+        "kind": {"Projection": [place(8, &slice_ty), "Deref"]},
+        "ty": slice_ty
+    });
+    let index_place = serde_json::json!({
+        "kind": {"Projection": [deref_sub, {"Index": {
+            "offset": {"Read": place(2, &usize_ty)},
+            "from_end": false
+        }}]},
+        "ty": objptr
+    });
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": body
+        })
+    };
+    let usize_const = |digits: &str| {
+        serde_json::json!({"Use": [{"Const": [
+            {"Integer": {"Unsigned": ["Usize", digits]}},
+            usize_ty
+        ]}, "No"]})
+    };
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 2, "locals": [
+            local(0, Some("ret"), &unit),
+            local(1, Some("value"), &objptr),
+            local(2, Some("i"), &usize_ty),
+            local(3, Some("items"), &array_ty),
+            local(4, Some("items_mut"), &array_mut),
+            local(5, Some("start"), &usize_ty),
+            local(6, Some("end"), &usize_ty),
+            local(7, Some("window"), &range_ty),
+            local(8, Some("sub"), &slice_ty)
+        ]},
+        "body": [
+            call(1, vec![
+                serde_json::json!({"Read": place(4, &array_mut)}),
+                serde_json::json!({"Read": place(7, &range_ty)})
+            ], place(8, &slice_ty), 1, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(0, &unit),
+                    {"Aggregate": ["Tuple", []]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(3, &array_ty),
+                    {"Repeat": {
+                        "operand": {"Read": place(1, &objptr)},
+                        "count": null,
+                        "elem_is_copy": true,
+                        "elem_is_sized": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(4, &array_mut),
+                    {"Ref": {
+                        "place": place(3, &array_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(5, &usize_ty),
+                    usize_const("2")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(6, &usize_ty),
+                    usize_const("4")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(7, &range_ty),
+                    {"Aggregate": [
+                        {"Adt": [{"id": 4, "generics": range_generics.clone()}, 0, null]},
+                        [
+                            {"Read": place(5, &usize_ty)},
+                            {"Read": place(6, &usize_ty)}
+                        ]
+                    ]}
+                ]}})
+            ]),
+            {"statements": [
+                {"span": span, "kind": {"Assign": [
+                    index_place,
+                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
+                ]}}
+            ], "terminator": {"span": span, "kind": {"Goto": {"target": 2}}}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let range_fields = serde_json::json!([
+        {"name": "start", "ty": usize_ty.clone(), "attr_info": null},
+        {"name": "end", "ty": usize_ty.clone(), "attr_info": null}
+    ]);
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
+                null,
+                null,
+                null,
+                struct_decl(4, ident_path(&["core", "ops", "range", "Range"]), range_fields, false)
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "repeat_view_index"], vec![objptr.clone(), usize_ty.clone()], unit.clone(), body),
+                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque"))
+            ],
+            "global_decls": [], "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeat_view_index")
+        .unwrap_or_else(|err| panic!("lower repeat_view_index: {err}"));
+    let indexes = repeat_gc_array_index_ids(&graph);
+    assert!(
+        !indexes.is_empty(),
+        "view[i] is setarrayitem_gc; ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|&id| var_traces_to_const_uint(&graph, id, 2)),
+        "view[i] must address start+i; indexes={indexes:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    let leaves = repeat_call_leaves(&graph);
+    for forbidden in [
+        "ll_slice_setitem_fast_r",
+        "ll_slice_setitem_fast",
+        "ll_slice_getitem_fast_r",
+    ] {
+        assert!(
+            !leaves.iter().any(|leaf| leaf == forbidden),
+            "{forbidden} must not stay residual: {leaves:?}"
+        );
+    }
+}
+
+/// A constant length-only slice that crosses a Goto stays `One(len)`
+/// (`FixedSizeListRepr.prepare_const`); `as_ptr` does not see a pointer pair.
+#[test]
+fn const_length_only_slice_after_goto_is_not_a_pointer_pair() {
+    let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
+    let ptr_ty = serde_json::json!({"RawPtr": [usize_ty(), "Const"]});
+    let path = ["fixture", "<Impl>", "OFFSETS"];
+    let tref = serde_json::json!({
+        "kind": {
+            "TraitImpl": {
+                "id": 0,
+                "generics": empty_generics()
+            }
+        }
+    });
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "offsets_as_ptr_goto"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": ptr_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": ptr_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty}
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 1}, "ty": slice_ty},
+                            {"Use": [{"Const": [
+                                {"TraitConst": [tref, 0]},
+                                slice_ty
+                            ]}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Goto": {"target": 2}}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 2},
+                                "generics": empty_generics()
+                            }},
+                            "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
+                        },
+                        "dest": {"kind": {"Local": 0}, "ty": ptr_ty},
+                        "target": 3,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let n = 1usize;
+    let elem = usize_ty();
+    let array_ty = serde_json::json!({"Array": [elem.clone(), n, null]});
+    let array_ref_ty = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Shared"]});
+    let consts = vec![serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        elem.clone()
+    ]})];
+    let local = |index: u64, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": null,
+            "span": span_json(),
+            "ty": ty
+        })
+    };
+    let assign = |dest: u64, dest_ty: &serde_json::Value, rvalue: serde_json::Value| {
+        serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [
+                {"kind": {"Local": dest}, "ty": dest_ty},
+                rvalue
+            ]}
+        })
+    };
+    let init_body = serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            local(0, &slice_ty),
+            local(1, &array_ref_ty),
+            local(2, &array_ref_ty),
+            local(3, &array_ref_ty),
+            local(6, &array_ty)
+        ]},
+        "body": [{
+            "statements": [
+                assign(6, &array_ty, serde_json::json!({
+                    "Aggregate": [{"Array": [elem, n, null]}, consts]
+                })),
+                assign(3, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {"kind": {"Local": 6}, "ty": array_ty},
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(2, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {
+                            "kind": {"Projection": [
+                                {"kind": {"Local": 3}, "ty": array_ref_ty},
+                                "Deref"
+                            ]},
+                            "ty": array_ty
+                        },
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(1, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {
+                            "kind": {"Projection": [
+                                {"kind": {"Local": 2}, "ty": array_ref_ty},
+                                "Deref"
+                            ]},
+                            "ty": array_ty
+                        },
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(0, &slice_ty, serde_json::json!({
+                    "UnaryOp": [
+                        {"Cast": {"Unsize": [slice_ty, {"Length": n}, []]}},
+                        {"Move": {"kind": {"Local": 1}, "ty": array_ref_ty}}
+                    ]
+                }))
+            ],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }});
+    let mut init = init_fun(1, &path, init_body);
+    init["signature"]["output"] = slice_ty.clone();
+    let as_ptr = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["core", "slice", "<Impl>", "as_ptr"], "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [slice_ty],
+            "output": ptr_ty
+        },
+        "body": "Opaque"
+    });
+    let mut global = named_const_global(1, &path, "", true, "NamedConst", 1);
+    global["ty"] = slice_ty.clone();
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [reader, init, as_ptr],
+            "global_decls": [null, global],
+            "trait_decls": [],
+            "trait_impls": [{
+                "def_id": 0,
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [slice_ty],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                },
+                "consts": [{"id": 1}]
+            }]
+        }
+    });
+    let llbc =
+        Llbc::from_slice(file.to_string().as_bytes()).expect("const slice goto fixture parses");
+    let err = crate::test_support::lower_function(&llbc, "offsets_as_ptr_goto")
+        .expect_err("item-reading consumer of a constant slice stays Unsupported");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("pair slice constant"),
+        "length-only slice after Goto must not hydrate into a pointer pair: {msg}"
+    );
+}
+
+/// `a[2..4].iter().enumerate()` yields counters from 0 and items at 2
+/// (`EnumerateIteratorRepr.rtype_next`).
+#[test]
+fn repeat_object_array_enumerate_keeps_counter_and_backing_index() {
+    let span = fixture_span();
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let range_generics = serde_json::json!({
+        "regions": [],
+        "types": [usize_ty.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "4"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
+    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
+    let slice_ty = serde_json::json!({
+        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
+    });
+    let iter_ty = serde_json::json!({
+        "Adt": {"id": 1, "generics": {"types": [objptr.clone()]}}
+    });
+    let enum_ty = serde_json::json!({
+        "Adt": {"id": 2, "generics": {"types": [iter_ty.clone()]}}
+    });
+    let enum_mut = serde_json::json!({"Ref": ["'_", enum_ty, "Mut"]});
+    let range_ty = serde_json::json!({
+        "Adt": {"id": 4, "generics": range_generics.clone()}
+    });
+    let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [usize_ty.clone(), slot_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ty = serde_json::json!({
+        "Adt": {"id": 3, "generics": {"types": [tuple_ty.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
+    let call = |fun: u64,
+                args: Vec<serde_json::Value>,
+                dest: serde_json::Value,
+                target: u64,
+                statements: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "statements": statements,
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": generics}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 7
+            }}}
+        })
+    };
+    let deref_of = |index: u64, ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"Projection": [place(index, ty), "Deref"]},
+            "ty": ty
+        })
+    };
+    let tuple_field = serde_json::json!({
+        "kind": {"Projection": [place(15, &opt_ty), {"Field": [1, 0]}]},
+        "ty": tuple_ty
+    });
+    let item_field = serde_json::json!({
+        "kind": {"Projection": [tuple_field, {"Field": [null, 1]}]},
+        "ty": slot_ty
+    });
+    let deref_slot = serde_json::json!({
+        "kind": {"Projection": [place(16, &slot_ty), "Deref"]},
+        "ty": objptr
+    });
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": body
+        })
+    };
+    let usize_const = |digits: &str| {
+        serde_json::json!({"Use": [{"Const": [
+            {"Integer": {"Unsigned": ["Usize", digits]}},
+            usize_ty
+        ]}, "No"]})
+    };
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 1, "locals": [
+            local(0, Some("ret"), &unit),
+            local(1, Some("value"), &objptr),
+            local(2, Some("items"), &array_ty),
+            local(3, Some("items_mut"), &array_mut),
+            local(4, Some("start"), &usize_ty),
+            local(5, Some("end"), &usize_ty),
+            local(6, Some("window"), &range_ty),
+            local(7, Some("sub"), &slice_ty),
+            local(8, Some("sub_mut"), &slice_ty),
+            local(9, Some("iter"), &iter_ty),
+            local(10, Some("enumerated"), &enum_ty),
+            local(11, Some("into"), &enum_ty),
+            local(12, Some("carrier"), &enum_ty),
+            local(13, Some("carrier_mut"), &enum_mut),
+            local(14, Some("carrier_re"), &enum_mut),
+            local(15, Some("next"), &opt_ty),
+            local(16, Some("slot"), &slot_ty)
+        ]},
+        "body": [
+            call(1, vec![
+                serde_json::json!({"Read": place(3, &array_mut)}),
+                serde_json::json!({"Read": place(6, &range_ty)})
+            ], place(7, &slice_ty), 1, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(0, &unit),
+                    {"Aggregate": ["Tuple", []]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(2, &array_ty),
+                    {"Repeat": {
+                        "operand": {"Read": place(1, &objptr)},
+                        "count": null,
+                        "elem_is_copy": true,
+                        "elem_is_sized": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(3, &array_mut),
+                    {"Ref": {
+                        "place": place(2, &array_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(4, &usize_ty),
+                    usize_const("2")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(5, &usize_ty),
+                    usize_const("4")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(6, &range_ty),
+                    {"Aggregate": [
+                        {"Adt": [{"id": 4, "generics": range_generics.clone()}, 0, null]},
+                        [
+                            {"Read": place(4, &usize_ty)},
+                            {"Read": place(5, &usize_ty)}
+                        ]
+                    ]}
+                ]}})
+            ]),
+            call(2, vec![serde_json::json!({"Read": place(8, &slice_ty)})], place(9, &iter_ty), 2, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(8, &slice_ty),
+                    {"Ref": {
+                        "place": deref_of(7, &slice_ty),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            call(3, vec![serde_json::json!({"Read": place(9, &iter_ty)})], place(10, &enum_ty), 3, vec![]),
+            call(4, vec![serde_json::json!({"Read": place(10, &enum_ty)})], place(11, &enum_ty), 4, vec![]),
+            call(5, vec![serde_json::json!({"Read": place(14, &enum_mut)})], place(15, &opt_ty), 5, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(12, &enum_ty),
+                    {"Use": [{"Read": place(11, &enum_ty)}, "No"]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(13, &enum_mut),
+                    {"Ref": {
+                        "place": place(12, &enum_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(14, &enum_mut),
+                    {"Ref": {
+                        "place": deref_of(13, &enum_mut),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            {"statements": [
+                {"span": span, "kind": {"Assign": [
+                    place(16, &slot_ty),
+                    {"Use": [{"Read": item_field}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    deref_slot,
+                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
+                ]}}
+            ], "terminator": {"span": span, "kind": {"Goto": {"target": 6}}}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let range_fields = serde_json::json!([
+        {"name": "start", "ty": usize_ty.clone(), "attr_info": null},
+        {"name": "end", "ty": usize_ty.clone(), "attr_info": null}
+    ]);
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
+                {"def_id": 1, "item_meta": meta(&["core", "slice", "iter", "IterMut"]), "kind": {"Struct": []}},
+                {"def_id": 2, "item_meta": meta(&["core", "iter", "adapters", "enumerate", "Enumerate"]), "kind": {"Struct": []}},
+                {"def_id": 3, "item_meta": meta(&["core", "option", "Option"]), "kind": {"Enum": []}},
+                struct_decl(4, ident_path(&["core", "ops", "range", "Range"]), range_fields, false)
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "repeat_enumerate_coords"], vec![objptr.clone()], unit.clone(), body),
+                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
+                fun(2, &["core", "slice", "<Impl>", "iter_mut"], vec![slice_ty.clone()], iter_ty.clone(), serde_json::json!("Opaque")),
+                fun(3, &["core", "iter", "traits", "iterator", "Iterator", "enumerate"], vec![iter_ty.clone()], enum_ty.clone(), serde_json::json!("Opaque")),
+                fun(4, &["core", "iter", "traits", "collect", "<Impl>", "into_iter"], vec![enum_ty.clone()], enum_ty.clone(), serde_json::json!("Opaque")),
+                fun(5, &["core", "iter", "adapters", "enumerate", "Enumerate", "next"], vec![enum_mut.clone()], opt_ty.clone(), serde_json::json!("Opaque"))
+            ],
+            "global_decls": [], "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeat_enumerate_coords")
+        .unwrap_or_else(|err| panic!("lower repeat_enumerate_coords: {err}"));
+    use crate::model::{CallTarget, OpKind};
+    let ops = graph_ops(&graph);
+    let range_args: Vec<Vec<u64>> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "__majit_range") => Some(
+                crate::model::call_arg_vars(args)
+                    .into_iter()
+                    .map(|var| var.id())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(range_args.len(), 1, "one list iterator range; ops={ops:?}");
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::ConstInt(0) => {
+                op.result
+                    .as_ref()
+                    .is_some_and(|var| range_args[0].first() == Some(&var.id()))
+            }
+            _ => false,
+        }),
+        "enumerate counter range starts at 0; range_args={range_args:?} ops={ops:?}"
+    );
+    let indexes = repeat_interior_index_ids(&graph);
+    let gc_indexes = repeat_gc_array_index_ids(&graph);
+    assert!(
+        indexes
+            .iter()
+            .chain(gc_indexes.iter())
+            .any(|&id| var_traces_to_const_uint(&graph, id, 2)),
+        "enumerate item uses backing start 2; interior={indexes:?} gc={gc_indexes:?} ops={ops:?}"
+    );
+    use crate::annotator::model::{SomeTuple, SomeValue};
+    let mut tuple_items: Option<Vec<crate::flowspace::model::Variable>> = None;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if !majit_ir::descr::is_shaped_tuple_name(name) {
+                continue;
+            }
+            let Some(tuple) = op.result.as_ref() else {
+                continue;
+            };
+            let mut by_index = Vec::new();
+            for write in &block.operations {
+                let OpKind::FieldWrite {
+                    base, field, value, ..
+                } = &write.kind
+                else {
+                    continue;
+                };
+                if base.id() != tuple.id() {
+                    continue;
+                }
+                let Some(idx) = field
+                    .name
+                    .strip_prefix("__pos_")
+                    .and_then(|rest| rest.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                let Some(var) = value.as_variable() else {
+                    continue;
+                };
+                by_index.push((idx, var.clone()));
+            }
+            by_index.sort_by_key(|(idx, _)| *idx);
+            if by_index.len() == 2 && by_index[0].0 == 0 && by_index[1].0 == 1 {
+                tuple_items = Some(by_index.into_iter().map(|(_, var)| var).collect());
+                break;
+            }
+        }
+        if tuple_items.is_some() {
+            break;
+        }
+    }
+    let items = tuple_items.expect("enumerate newtuple writes both items");
+    let considered = SomeTuple::new(
+        items
+            .iter()
+            .map(|item| {
+                item.annotation
+                    .borrow()
+                    .as_deref()
+                    .expect("enumerate operands carry producer annotations")
+                    .clone()
+            })
+            .collect(),
+    );
+    assert!(
+        matches!(considered.items[0], SomeValue::Integer(_)),
+        "enumerate counter is SomeInteger, got {:?}",
+        considered.items[0]
+    );
+    assert!(
+        !matches!(considered.items[1], SomeValue::Object(_)),
+        "enumerate item is the producer annotation, got {:?}",
+        considered.items[1]
+    );
+    assert!(
+        considered
+            .items
+            .iter()
+            .all(|item| !matches!(item, SomeValue::Object(_))),
+        "NewTuple.consider must not invent SomeObject, got {:?}",
+        considered.items
+    );
+}
+
+/// `a[2..4].first()` / `.get(0)` / `.last()` are `getarrayitem_gc` at
+/// `start + i`, not `ll_slice_getaddr` of the header.
+#[test]
+fn repeat_object_array_view_first_get_last_are_typed_array_reads() {
+    let span = fixture_span();
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let range_generics = serde_json::json!({
+        "regions": [],
+        "types": [usize_ty.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "4"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
+    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
+    let slice_ty = serde_json::json!({
+        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
+    });
+    let range_ty = serde_json::json!({
+        "Adt": {"id": 4, "generics": range_generics.clone()}
+    });
+    let shared_slot = serde_json::json!({"Ref": ["'_", objptr.clone(), "Shared"]});
+    let opt_ty = serde_json::json!({
+        "Adt": {"id": 3, "generics": {"types": [shared_slot.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
+    let call = |fun: u64,
+                args: Vec<serde_json::Value>,
+                dest: serde_json::Value,
+                target: u64,
+                statements: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "statements": statements,
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": generics}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 5
+            }}}
+        })
+    };
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": body
+        })
+    };
+    let usize_const = |digits: &str| {
+        serde_json::json!({"Use": [{"Const": [
+            {"Integer": {"Unsigned": ["Usize", digits]}},
+            usize_ty
+        ]}, "No"]})
+    };
+    let deref_sub = serde_json::json!({
+        "kind": {"Projection": [place(7, &slice_ty), "Deref"]},
+        "ty": slice_ty
+    });
+    let index_place = serde_json::json!({
+        "kind": {"Projection": [deref_sub, {"Index": {
+            "offset": {"Read": place(8, &usize_ty)},
+            "from_end": false
+        }}]},
+        "ty": objptr
+    });
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 1, "locals": [
+            local(0, Some("ret"), &unit),
+            local(1, Some("value"), &objptr),
+            local(2, Some("items"), &array_ty),
+            local(3, Some("items_mut"), &array_mut),
+            local(4, Some("start"), &usize_ty),
+            local(5, Some("end"), &usize_ty),
+            local(6, Some("window"), &range_ty),
+            local(7, Some("sub"), &slice_ty),
+            local(8, Some("idx0"), &usize_ty),
+            local(9, Some("first"), &opt_ty),
+            local(10, Some("got"), &opt_ty),
+            local(11, Some("last"), &opt_ty)
+        ]},
+        "body": [
+            call(1, vec![
+                serde_json::json!({"Read": place(3, &array_mut)}),
+                serde_json::json!({"Read": place(6, &range_ty)})
+            ], place(7, &slice_ty), 1, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(2, &array_ty),
+                    {"Repeat": {
+                        "operand": {"Read": place(1, &objptr)},
+                        "count": null,
+                        "elem_is_copy": true,
+                        "elem_is_sized": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(3, &array_mut),
+                    {"Ref": {
+                        "place": place(2, &array_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(4, &usize_ty),
+                    usize_const("2")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(5, &usize_ty),
+                    usize_const("4")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(6, &range_ty),
+                    {"Aggregate": [
+                        {"Adt": [{"id": 4, "generics": range_generics.clone()}, 0, null]},
+                        [
+                            {"Read": place(4, &usize_ty)},
+                            {"Read": place(5, &usize_ty)}
+                        ]
+                    ]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(8, &usize_ty),
+                    usize_const("0")
+                ]}})
+            ]),
+            call(2, vec![serde_json::json!({"Read": place(7, &slice_ty)})], place(9, &opt_ty), 2, vec![]),
+            call(3, vec![
+                serde_json::json!({"Read": place(7, &slice_ty)}),
+                serde_json::json!({"Read": place(8, &usize_ty)})
+            ], place(10, &opt_ty), 3, vec![]),
+            call(4, vec![serde_json::json!({"Read": place(7, &slice_ty)})], place(11, &opt_ty), 4, vec![]),
+            {"statements": [
+                {"span": span, "kind": {"Assign": [
+                    place(0, &unit),
+                    {"Aggregate": ["Tuple", []]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    index_place.clone(),
+                    {"Use": [{"Read": place(9, &opt_ty)}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    index_place.clone(),
+                    {"Use": [{"Read": place(10, &opt_ty)}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    index_place,
+                    {"Use": [{"Read": place(11, &opt_ty)}, "No"]}
+                ]}}
+            ], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let range_fields = serde_json::json!([
+        {"name": "start", "ty": usize_ty.clone(), "attr_info": null},
+        {"name": "end", "ty": usize_ty.clone(), "attr_info": null}
+    ]);
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
+                null,
+                null,
+                {"def_id": 3, "item_meta": meta(&["core", "option", "Option"]), "kind": {"Enum": []}},
+                struct_decl(4, ident_path(&["core", "ops", "range", "Range"]), range_fields, false)
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "repeat_view_first_get_last"], vec![objptr.clone()], unit.clone(), body),
+                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
+                fun(2, &["core", "slice", "<Impl>", "first"], vec![slice_ty.clone()], opt_ty.clone(), serde_json::json!("Opaque")),
+                fun(3, &["core", "slice", "<Impl>", "get"], vec![slice_ty.clone(), usize_ty.clone()], opt_ty.clone(), serde_json::json!("Opaque")),
+                fun(4, &["core", "slice", "<Impl>", "last"], vec![slice_ty.clone()], opt_ty.clone(), serde_json::json!("Opaque"))
+            ],
+            "global_decls": [], "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeat_view_first_get_last")
+        .unwrap_or_else(|err| panic!("lower repeat_view_first_get_last: {err}"));
+    let indexes: Vec<u64> = graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::ArrayRead {
+                index,
+                gckind: crate::model::ArrayGcKind::Gc,
+                ..
+            } => Some(index.id()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        indexes.len() >= 3,
+        "first/get/last each ArrayRead; indexes={indexes:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|&id| var_traces_to_const_uint(&graph, id, 2)),
+        "first/get address start 2; indexes={indexes:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    let leaves = repeat_call_leaves(&graph);
+    for forbidden in [
+        "ll_slice_getaddr_r",
+        "ll_slice_getaddr",
+        "ll_slice_getitem_fast_r",
+        "ll_slice_getitem_fast",
+    ] {
+        assert!(
+            !leaves.iter().any(|leaf| leaf == forbidden),
+            "{forbidden} must not stay residual: {leaves:?}"
+        );
+    }
+}
+
+/// `a[2..4].get_mut(0)` is the Interior carrier at backing index 2.
+#[test]
+fn repeat_object_array_view_get_mut_is_interior() {
+    let span = fixture_span();
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let range_generics = serde_json::json!({
+        "regions": [],
+        "types": [usize_ty.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "4"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
+    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
+    let slice_ty = serde_json::json!({
+        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
+    });
+    let range_ty = serde_json::json!({
+        "Adt": {"id": 4, "generics": range_generics.clone()}
+    });
+    let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
+    let opt_ty = serde_json::json!({
+        "Adt": {"id": 3, "generics": {"types": [slot_ty.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
+    let call = |fun: u64,
+                args: Vec<serde_json::Value>,
+                dest: serde_json::Value,
+                target: u64,
+                statements: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "statements": statements,
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": generics}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 4
+            }}}
+        })
+    };
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [place(9, &opt_ty), {"Field": [1, 0]}]},
+        "ty": slot_ty
+    });
+    let deref_slot = serde_json::json!({
+        "kind": {"Projection": [place(10, &slot_ty), "Deref"]},
+        "ty": objptr
+    });
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": body
+        })
+    };
+    let usize_const = |digits: &str| {
+        serde_json::json!({"Use": [{"Const": [
+            {"Integer": {"Unsigned": ["Usize", digits]}},
+            usize_ty
+        ]}, "No"]})
+    };
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 1, "locals": [
+            local(0, Some("ret"), &unit),
+            local(1, Some("value"), &objptr),
+            local(2, Some("items"), &array_ty),
+            local(3, Some("items_mut"), &array_mut),
+            local(4, Some("start"), &usize_ty),
+            local(5, Some("end"), &usize_ty),
+            local(6, Some("window"), &range_ty),
+            local(7, Some("sub"), &slice_ty),
+            local(8, Some("idx0"), &usize_ty),
+            local(9, Some("got"), &opt_ty),
+            local(10, Some("slot"), &slot_ty)
+        ]},
+        "body": [
+            call(1, vec![
+                serde_json::json!({"Read": place(3, &array_mut)}),
+                serde_json::json!({"Read": place(6, &range_ty)})
+            ], place(7, &slice_ty), 1, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(0, &unit),
+                    {"Aggregate": ["Tuple", []]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(2, &array_ty),
+                    {"Repeat": {
+                        "operand": {"Read": place(1, &objptr)},
+                        "count": null,
+                        "elem_is_copy": true,
+                        "elem_is_sized": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(3, &array_mut),
+                    {"Ref": {
+                        "place": place(2, &array_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(4, &usize_ty),
+                    usize_const("2")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(5, &usize_ty),
+                    usize_const("4")
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(6, &range_ty),
+                    {"Aggregate": [
+                        {"Adt": [{"id": 4, "generics": range_generics.clone()}, 0, null]},
+                        [
+                            {"Read": place(4, &usize_ty)},
+                            {"Read": place(5, &usize_ty)}
+                        ]
+                    ]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(8, &usize_ty),
+                    usize_const("0")
+                ]}})
+            ]),
+            call(2, vec![
+                serde_json::json!({"Read": place(7, &slice_ty)}),
+                serde_json::json!({"Read": place(8, &usize_ty)})
+            ], place(9, &opt_ty), 2, vec![]),
+            {"statements": [
+                {"span": span, "kind": {"Assign": [
+                    place(10, &slot_ty),
+                    {"Use": [{"Read": payload_field}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    deref_slot,
+                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
+                ]}}
+            ], "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let range_fields = serde_json::json!([
+        {"name": "start", "ty": usize_ty.clone(), "attr_info": null},
+        {"name": "end", "ty": usize_ty.clone(), "attr_info": null}
+    ]);
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
+                null,
+                null,
+                {"def_id": 3, "item_meta": meta(&["core", "option", "Option"]), "kind": {"Enum": []}},
+                struct_decl(4, ident_path(&["core", "ops", "range", "Range"]), range_fields, false)
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "repeat_view_get_mut"], vec![objptr.clone()], unit.clone(), body),
+                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
+                fun(2, &["core", "slice", "<Impl>", "get_mut"], vec![slice_ty.clone(), usize_ty.clone()], opt_ty.clone(), serde_json::json!("Opaque"))
+            ],
+            "global_decls": [], "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeat_view_get_mut")
+        .unwrap_or_else(|err| panic!("lower repeat_view_get_mut: {err}"));
+    let indexes = repeat_interior_index_ids(&graph);
+    let gc_indexes = repeat_gc_array_index_ids(&graph);
+    assert!(
+        indexes
+            .iter()
+            .chain(gc_indexes.iter())
+            .any(|&id| var_traces_to_const_uint(&graph, id, 2)),
+        "get_mut must address start 2; interior={indexes:?} gc={gc_indexes:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    let leaves = repeat_call_leaves(&graph);
+    for forbidden in [
+        "ll_slice_getaddr_r",
+        "ll_slice_getaddr",
+        "ll_slice_setitem_fast_r",
+        "ll_slice_setitem_fast",
+    ] {
+        assert!(
+            !leaves.iter().any(|leaf| leaf == forbidden),
+            "{forbidden} must not stay residual: {leaves:?}"
+        );
+    }
 }
 
 /// A constant `&[usize]` may feed `len` / `is_empty`. An item-reading
