@@ -22279,19 +22279,27 @@ fn classmethod_descr_new(args: &[PyObjectRef]) -> crate::PyResult {
     let _ = roots.pin_root(cls);
     let function_slot = cls_slot + 1;
     let _ = roots.pin_root(function);
-    let obj = pyre_object::function::ClassMethod::allocate_instance(
-        pyre_object::function::ClassMethod {
-            ob: pyre_object::PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
-            },
-            w_function: PY_NULL,
-            w_dict: PY_NULL,
-            mutate_w_function: pyre_object::quasiimmut::null_mutate_word(),
-            mutate_w_function_lock: pyre_object::quasiimmut::null_mutate_lock(),
-        },
-        roots.get(cls_slot),
-    );
+    let cls = roots.get(cls_slot);
+    let instantiate =
+        pyre_object::pyobject::get_instantiate(&pyre_object::function::CLASSMETHOD_TYPE);
+    let obj =
+        if cls.is_null() || std::ptr::eq(cls, classmethod_type) || std::ptr::eq(cls, instantiate) {
+            pyre_object::function::w_classmethod_new(PY_NULL)
+        } else {
+            pyre_object::function::ClassMethod::allocate_instance(
+                pyre_object::function::ClassMethod {
+                    ob: pyre_object::PyObject {
+                        ob_type: std::ptr::null(),
+                        w_class: std::ptr::null_mut(),
+                    },
+                    w_function: PY_NULL,
+                    w_dict: PY_NULL,
+                    mutate_w_function: pyre_object::quasiimmut::null_mutate_word(),
+                    mutate_w_function_lock: pyre_object::quasiimmut::null_mutate_lock(),
+                },
+                cls,
+            )
+        };
     let obj_slot = function_slot + 1;
     let _ = roots.pin_root(obj);
     // `allocate_instance` enqueues `maybe_register_finalizer` for a

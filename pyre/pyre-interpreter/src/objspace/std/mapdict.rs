@@ -6861,10 +6861,12 @@ pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
     // dict_w = strategy.unerase(strategy.get_empty_storage()); set_strategy(Object);
     // w_dict.dstorage = strategy.erase(dict_w).
     let dstorage = pyre_object::dictmultiobject::OBJECT_DICT_STRATEGY.get_empty_storage();
+    let storage_slot = pyre_object::gc_roots::pin_roots(&[dstorage as pyre_object::PyObjectRef]);
     let dict = unsafe {
         &mut *(pyre_object::gc_roots::shadow_stack_get(dict_slot) as *mut pyre_object::W_DictObject)
     };
-    dict.dstorage = dstorage;
+    dict.dstorage =
+        pyre_object::gc_roots::shadow_stack_get(storage_slot) as pyre_object::gc_hook::GCREF;
     dict.dstrategy = pyre_object::dictmultiobject::object_dict_strategy_ref();
     // `setfield_gc` on `w_dict.dstorage`: the fresh table is born young and
     // an already-old dict has to be remembered before the next minor.
@@ -6891,10 +6893,12 @@ pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
         unsafe { mapdict_strategy_unerase(pyre_object::gc_roots::shadow_stack_get(dict_slot)) };
     let w_obj = pyre_object::gc_roots::pin_root(w_obj);
     let dstorage = pyre_object::dictmultiobject::UNICODE_DICT_STRATEGY.get_empty_storage();
+    let storage_slot = pyre_object::gc_roots::pin_roots(&[dstorage as pyre_object::PyObjectRef]);
     let dict = unsafe {
         &mut *(pyre_object::gc_roots::shadow_stack_get(dict_slot) as *mut pyre_object::W_DictObject)
     };
-    dict.dstorage = dstorage;
+    dict.dstorage =
+        pyre_object::gc_roots::shadow_stack_get(storage_slot) as pyre_object::gc_hook::GCREF;
     dict.dstrategy = pyre_object::dictmultiobject::unicode_dict_strategy_ref();
     // `setfield_gc` on `w_dict.dstorage`: the fresh table is born young and
     // an already-old dict has to be remembered before the next minor.

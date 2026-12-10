@@ -2,9 +2,13 @@
 
 use pyre_object::*;
 
-fn store(mut ns: PyObjectRef, name: &str, mut ty: PyObjectRef) {
-    // Both words already exist. Sequential `pin_root(ns)` would be a
-    // safepoint while `ty` is still unpublished (`RootScope::pin_roots`).
+fn store(ns_slot: usize, name: &str, mut ty: PyObjectRef) {
+    // `ty` is built in the caller (a collecting `gettypeobject`). Reload
+    // `ns` here so a left-to-right argument eval cannot pin a from-space
+    // dict (`shadowstack.py` `pop_roots`). Both words already exist;
+    // sequential `pin_root(ns)` would be a safepoint while `ty` is still
+    // unpublished (`RootScope::pin_roots`).
+    let mut ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     crate::__pyre_store!(ns, name, ty);
 }
 
@@ -60,147 +64,143 @@ pub fn init(ns: PyObjectRef) -> Result<(), crate::PyError> {
         &crate::function::FUNCTION_TYPE,
     ));
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "AsyncGeneratorType",
         crate::typedef::gettypeobject(&pyre_object::generator::ASYNC_GENERATOR_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "BuiltinFunctionType",
         crate::typedef::gettypeobject(&crate::function::BUILTIN_FUNCTION_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "BuiltinMethodType",
         crate::typedef::gettypeobject(&crate::function::BUILTIN_FUNCTION_TYPE),
     );
+    store(ns_slot, "CapsuleType", capsule_type());
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
-        "CapsuleType",
-        capsule_type(),
-    );
-    store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "CellType",
         crate::typedef::gettypeobject(&pyre_object::nestedscope::CELL_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "ClassMethodDescriptorType",
         crate::typedef::gettypeobject(&crate::function::CLASSMETHOD_DESCRIPTOR_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "CodeType",
         crate::typedef::gettypeobject(&crate::pycode::CODE_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "CoroutineType",
         crate::typedef::gettypeobject(&pyre_object::generator::COROUTINE_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "EllipsisType",
         crate::typedef::gettypeobject(&pyre_object::ELLIPSIS_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "FrameLocalsProxyType",
         crate::pyframe::frame_locals_proxy::type_object(),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "FrameType",
         crate::typedef::gettypeobject(&crate::pyframe::FRAME_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "FunctionType",
         pyre_object::gc_roots::shadow_stack_get(function_slot),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "GeneratorType",
         crate::typedef::gettypeobject(&pyre_object::generator::GENERATOR_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "GenericAlias",
         crate::typedef::gettypeobject(&pyre_object::GENERIC_ALIAS_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "GetSetDescriptorType",
         crate::typedef::gettypeobject(&pyre_object::typedef::GETSET_DESCRIPTOR_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "LambdaType",
         pyre_object::gc_roots::shadow_stack_get(function_slot),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "LazyImportType",
         crate::typedef::gettypeobject(&pyre_object::LAZY_IMPORT_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "MappingProxyType",
         crate::typedef::gettypeobject(&pyre_object::MAPPING_PROXY_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "MemberDescriptorType",
         crate::typedef::gettypeobject(&pyre_object::typedef::MEMBER_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "MethodDescriptorType",
         crate::typedef::gettypeobject(&crate::function::METHOD_DESCRIPTOR_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "MethodType",
         crate::typedef::gettypeobject(&pyre_object::function::METHOD_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "MethodWrapperType",
         crate::typedef::gettypeobject(&crate::function::METHOD_WRAPPER_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "ModuleType",
         crate::typedef::gettypeobject(&pyre_object::MODULE_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "NoneType",
         crate::typedef::gettypeobject(&pyre_object::NONE_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "NotImplementedType",
         crate::typedef::gettypeobject(&pyre_object::NOTIMPLEMENTED_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "SimpleNamespace",
         crate::module::sys::vm::simple_namespace_type(),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "TracebackType",
         crate::typedef::gettypeobject(&crate::pytraceback::PYTRACEBACK_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "UnionType",
         crate::typedef::gettypeobject(&pyre_object::UNION_TYPE),
     );
     store(
-        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        ns_slot,
         "WrapperDescriptorType",
         crate::typedef::gettypeobject(&crate::function::SLOT_WRAPPER_TYPE),
     );

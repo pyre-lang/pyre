@@ -5027,15 +5027,20 @@ pub fn new_builtin_module_dict() -> pyre_object::PyObjectRef {
     let w_dict = pyre_object::w_module_dict_new();
     let _roots = pyre_object::gc_roots::push_roots();
     let save_point = pyre_object::gc_roots::shadow_stack_len();
-    let w_dict = pyre_object::gc_roots::pin_root(w_dict);
+    let _ = pyre_object::gc_roots::pin_root(w_dict);
     let name_obj = pyre_object::w_str_new("builtins");
     let _ = pyre_object::gc_roots::pin_root(name_obj);
-    install_default_builtins(w_dict);
+    // Header is `malloc_fixedsize`; `install_default_builtins` collects.
+    // `w_str_new` is already a collection point, so the rust copy `pin_root`
+    // returned is stale; reload the dict from its slot.
+    install_default_builtins(pyre_object::gc_roots::shadow_stack_get(save_point));
+    let w_dict = pyre_object::gc_roots::shadow_stack_get(save_point);
     let keys: Vec<String> = unsafe { pyre_object::w_dict_str_entries(w_dict) }
         .into_iter()
         .map(|(key, _)| key)
         .collect();
     for key in &keys {
+        let w_dict = pyre_object::gc_roots::shadow_stack_get(save_point);
         if let Some(value) = unsafe { pyre_object::w_dict_getitem_str(w_dict, key) } {
             unsafe {
                 // MixedModule._load_lazily: a function directly in the builtins
@@ -5048,7 +5053,7 @@ pub fn new_builtin_module_dict() -> pyre_object::PyObjectRef {
             }
         }
     }
-    w_dict
+    pyre_object::gc_roots::shadow_stack_get(save_point)
 }
 
 /// `print`'s `sep`/`end` type check, applied up front: `None` (or absent)

@@ -3707,8 +3707,10 @@ pub fn execute_import_name<E: OpcodeStepExecutor>(
     };
     let packed = namei.get(op_arg).as_u32();
     let name_idx = import_name_index(packed);
-    let name = executor.getname_u(name_idx)?;
-    executor.import_name(name, name_idx, packed & 3)?;
+    // `getname_u` collects (`getname_w` / intern). Pin the frame and the
+    // globals dict first (`OpcodeStepExecutor::import_name`); reading the
+    // name string afterwards matches `pyopcode.py IMPORT_NAME`.
+    executor.import_name("", name_idx, packed & 3)?;
     Ok(StepResult::Continue)
 }
 

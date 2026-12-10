@@ -1892,7 +1892,6 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // list is built from those slots (`RootedItems`). `w_list_new` of a
     // `Vec` built first would leave every element unpublished. `ns` lives in
     // `ns_slot` across those allocations (`ShadowStackFrameworkGCTransformer.push_roots`).
-    let mut ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     let mut w_orig_argv = {
         let mut items = pyre_object::gc_roots::RootedItems::new();
         for arg in crate::importing::sys_orig_argv().iter() {
@@ -1900,6 +1899,10 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         }
         w_list_new(items.take())
     };
+    // `w_list_new` is a collection point. Reload the namespace from the pin
+    // after it (`shadowstack.py` `pop_roots`); a rust copy taken before the
+    // list is from-space under nursery poison.
+    let mut ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     crate::__pyre_store!(ns, "orig_argv", w_orig_argv);
     // `app_main.py _parse_command_line`:
     //   sys._xoptions = dict(x.split('=', 1) if '=' in x else (x, True)
@@ -2000,8 +2003,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         " 32 bit (Intel)"
     };
     let compiler = format!("{name}{arch}");
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "version",
         w_str_new(&format!("3.15.0 (pyre 0.0.1) [{compiler}]")),
     );
@@ -2014,8 +2017,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // no process to fork, no home directory and no signal delivery, which is
     // what this target is.  Reported for both wasm hosts: what the guest can
     // do is the same on either side of the browser boundary.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "platform",
         w_str_new(if cfg!(target_os = "macos") {
             "darwin"
@@ -2046,7 +2049,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // v3.15.0, and `lib-python/3/site.py _get_path` builds the user site
     // directory from `sys.winver.replace('.', '')`.
     #[cfg(windows)]
-    module_ns_store(roots.get(ns_slot), "winver", w_str_new("3.15t"));
+    crate::__pyre_put_new!(ns_slot, "winver", w_str_new("3.15t"));
     // sys.dllhandle — the handle of the DLL exporting the Python C API,
     // published beside `winver` because both come from the same `MS_COREDLL`
     // block.  `ctypes/__init__.py` builds `pythonapi` out of it with no
@@ -2056,16 +2059,16 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // handle names an API this interpreter does not export, and reporting the
     // executable's own module would only make `pythonapi` fail one call later.
     #[cfg(windows)]
-    module_ns_store(roots.get(ns_slot), "dllhandle", w_int_new(0));
+    crate::__pyre_put_new!(ns_slot, "dllhandle", w_int_new(0));
     // sys._vpath — the build's relative path from the executable's directory to
     // the prefix. `sysconfig._init_config_vars` subscripts it under `os.name ==
     // 'nt'`, so it is an AttributeError out of the first `get_config_var` call
     // when absent; it is stored into `_CONFIG_VARS['VPATH']` and read nowhere
     // else, `sys._stdlib_dir` being what locates the stdlib here.
     #[cfg(windows)]
-    module_ns_store(roots.get(ns_slot), "_vpath", w_str_new(r"..\.."));
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(ns_slot, "_vpath", w_str_new(r"..\.."));
+    crate::__pyre_put_new!(
+        ns_slot,
         "byteorder",
         w_str_new(if cfg!(target_endian = "little") {
             "little"
@@ -2083,13 +2086,14 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 "sys.version_info",
                 &["major", "minor", "micro", "releaselevel", "serial"],
             ));
+        let ty_slot = roots.pin_roots(&[version_info_type]);
         let mut fields = pyre_object::gc_roots::RootedItems::new();
         fields.push(w_int_new(3));
         fields.push(w_int_new(15));
         fields.push(w_int_new(0));
         fields.push(w_str_new("final"));
         fields.push(w_int_new(0));
-        let vi = crate::_structseq::new_instance(version_info_type, fields.take());
+        let vi = crate::_structseq::new_instance(roots.get(ty_slot), fields.take());
         module_ns_store(roots.get(ns_slot), "version_info", vi);
     }
     // PyPy exposes its implementation release independently from the Python
@@ -2101,6 +2105,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             "sys.pyre_version_info",
             &["major", "minor", "micro", "releaselevel", "serial"],
         );
+        let ty_slot = roots.pin_roots(&[pyre_version_info_type]);
         let parse_component = |value: &str| value.parse::<i64>().unwrap_or(0);
         let mut fields = pyre_object::gc_roots::RootedItems::new();
         fields.push(w_int_new(parse_component(env!("CARGO_PKG_VERSION_MAJOR"))));
@@ -2108,12 +2113,12 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         fields.push(w_int_new(parse_component(env!("CARGO_PKG_VERSION_PATCH"))));
         fields.push(w_str_new("final"));
         fields.push(w_int_new(0));
-        let vi = crate::_structseq::new_instance(pyre_version_info_type, fields.take());
+        let vi = crate::_structseq::new_instance(roots.get(ty_slot), fields.take());
         module_ns_store(roots.get(ns_slot), "pyre_version_info", vi);
     }
     // sys.modules — live dict synced with the import cache.
-    let modules_dict = w_dict_new();
-    crate::importing::set_sys_modules_dict(modules_dict);
+    let mut modules_dict = w_dict_new();
+    pyre_object::with_roots!(modules_dict => crate::importing::set_sys_modules_dict(modules_dict));
     module_ns_store(roots.get(ns_slot), "modules", modules_dict);
     // `sys.lazy_modules` — `_PyImport_InitLazyModules` / `PySet_New`.
     {
@@ -2158,8 +2163,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     module_ns_store(roots.get(ns_slot), "__stdin__", roots.get(stdin_slot));
     // `vm.py _getframe` (arguments) over `vm.py getframe` (the walk) —
     // see [`sys_getframe`] and [`getframe`], which keep upstream's split.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_getframe",
         crate::make_builtin_function("_getframe", sys_getframe),
     );
@@ -2175,8 +2180,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // `globals["__name__"]` — the value `__module__` is initialised from.  A
     // function whose `__module__` was reassigned after definition therefore
     // still reports its defining module.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_getframemodulename",
         crate::gateway::function_set_null_positional_defaults(
             crate::make_builtin_function_with_signature(
@@ -2296,6 +2301,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 ],
             ),
         );
+        let ty_slot = roots.pin_roots(&[flags_type]);
         let _flag_roots = pyre_object::gc_roots::push_roots();
         let gil_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_int_new(i64::from(
@@ -2348,7 +2354,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             crate::module::sys::state::int_max_str_digits() as i64
         ));
         let flags = crate::_structseq::new_instance_with_extra(
-            flags_type,
+            roots.get(ty_slot),
             fields.take(),
             vec![
                 // `-X gil` is not accepted; the value reflects the internal
@@ -2371,8 +2377,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         module_ns_store(roots.get(ns_slot), "flags", flags);
     }
     // sys.getdefaultencoding
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getdefaultencoding",
         make_builtin_function_with_arity("getdefaultencoding", |_| Ok(w_str_new("utf-8")), 0),
     );
@@ -2394,8 +2400,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // Windows only; evidence is the C source at v3.14.6 (`platform.py
     // _win32_ver` reads `winver.platform_version or winver[:3]`).
     #[cfg(windows)]
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getwindowsversion",
         make_builtin_function_with_arity(
             "getwindowsversion",
@@ -2484,8 +2490,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // the affinity mask or aliases `cpu_count`, so a `posix` that publishes
     // `sched_getaffinity` and a `sys` that does not answer this makes
     // `import os` raise.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_get_cpu_count_config",
         make_builtin_function_with_arity(
             "_get_cpu_count_config",
@@ -2497,8 +2503,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // The runtime stack budget lives in `crate::stack_check`; both
     // helpers route through it so the interpreter, JIT prologue probe,
     // and blackhole resume see a consistent recursion budget.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getrecursionlimit",
         make_builtin_function_with_arity(
             "getrecursionlimit",
@@ -2514,8 +2520,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "setrecursionlimit",
         make_builtin_function_with_arity(
             "setrecursionlimit",
@@ -2547,8 +2553,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         ),
     );
     // `sys_set_lazy_imports_impl` / `sys_get_lazy_imports_impl`.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "set_lazy_imports",
         make_builtin_function_with_arity(
             "set_lazy_imports",
@@ -2586,8 +2592,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "get_lazy_imports",
         make_builtin_function_with_arity(
             "get_lazy_imports",
@@ -2606,8 +2612,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "set_lazy_imports_filter",
         make_builtin_function_with_arity(
             "set_lazy_imports_filter",
@@ -2625,8 +2631,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "get_lazy_imports_filter",
         make_builtin_function_with_arity(
             "get_lazy_imports_filter",
@@ -2641,8 +2647,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getswitchinterval",
         make_builtin_function_with_arity(
             "getswitchinterval",
@@ -2663,8 +2669,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "setswitchinterval",
         make_builtin_function_with_arity(
             "setswitchinterval",
@@ -2693,8 +2699,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_current_frames",
         make_builtin_function_with_arity(
             "_current_frames",
@@ -2709,8 +2715,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_current_exceptions",
         make_builtin_function_with_arity(
             "_current_exceptions",
@@ -2721,8 +2727,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // PyPy: pypy/module/sys/state.py:get_int_max_str_digits and
     // set_int_max_str_digits. The limit is object-space state, shared by
     // every caller rather than thread-local state.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "get_int_max_str_digits",
         make_builtin_function_with_arity(
             "get_int_max_str_digits",
@@ -2743,8 +2749,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "set_int_max_str_digits",
         make_builtin_function_with_arity_and_maybe_sig(
             "set_int_max_str_digits",
@@ -2777,8 +2783,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         ),
     );
     // sys.intern
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "intern",
         make_builtin_function_with_arity(
             "intern",
@@ -2812,9 +2818,9 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(roots.get(ns_slot), "api_version", w_int_new(1013));
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(ns_slot, "api_version", w_int_new(1013));
+    crate::__pyre_put_new!(
+        ns_slot,
         "_git",
         w_tuple_new(vec![w_str_new("pyre"), w_str_new(""), w_str_new("")]),
     );
@@ -2887,7 +2893,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // namespace-shaped records. Tuple storage is observable through indexing,
     // unpacking, repr, pickling and the n_* class attributes.
     {
-        let ty = crate::_structseq::make_struct_seq(
+        let ty_slot = roots.pin_roots(&[crate::_structseq::make_struct_seq(
             "sys.hash_info",
             &[
                 "width",
@@ -2900,7 +2906,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 "seed_bits",
                 "cutoff",
             ],
-        );
+        )]);
         let mut fields = pyre_object::gc_roots::RootedItems::new();
         fields.push(w_int_new(64));
         fields.push(w_int_new((1i64 << 61) - 1));
@@ -2911,11 +2917,11 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         fields.push(w_int_new(64));
         fields.push(w_int_new(128));
         fields.push(w_int_new(0));
-        let value = crate::_structseq::new_instance(ty, fields.take());
+        let value = crate::_structseq::new_instance(roots.get(ty_slot), fields.take());
         module_ns_store(roots.get(ns_slot), "hash_info", value);
     }
     {
-        let ty = crate::_structseq::make_struct_seq(
+        let ty_slot = roots.pin_roots(&[crate::_structseq::make_struct_seq(
             "sys.float_info",
             &[
                 "max",
@@ -2930,7 +2936,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 "radix",
                 "rounds",
             ],
-        );
+        )]);
         let mut fields = pyre_object::gc_roots::RootedItems::new();
         fields.push(w_float_new(f64::MAX));
         fields.push(w_int_new(1024));
@@ -2943,26 +2949,28 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         fields.push(w_float_new(f64::EPSILON));
         fields.push(w_int_new(2));
         fields.push(w_int_new(1));
-        let value = crate::_structseq::new_instance(ty, fields.take());
+        let value = crate::_structseq::new_instance(roots.get(ty_slot), fields.take());
         module_ns_store(roots.get(ns_slot), "float_info", value);
     }
     // sysmodule.c — `sys.float_repr_style` is "short" wherever float repr
     // uses David Gay's shortest-round-trip algorithm (always, here).
-    module_ns_store(roots.get(ns_slot), "float_repr_style", w_str_new("short"));
+    crate::__pyre_put_new!(ns_slot, "float_repr_style", w_str_new("short"));
     {
-        let ty =
-            crate::_structseq::make_struct_seq("sys.thread_info", &["name", "lock", "version"]);
+        let ty_slot = roots.pin_roots(&[crate::_structseq::make_struct_seq(
+            "sys.thread_info",
+            &["name", "lock", "version"],
+        )]);
         let mut fields = pyre_object::gc_roots::RootedItems::new();
         fields.push(w_str_new(if cfg!(windows) { "nt" } else { "pthread" }));
         // [3.15-spec] `PyThread_GetInfo` (Python/thread.c) reports "pymutex";
         // `system.py get_thread_info` reports "semaphore" or "mutex+cond".
         fields.push(w_str_new("pymutex"));
         fields.push(gnu_libpthread_version().map_or_else(w_none, |v| w_str_new(&v)));
-        let value = crate::_structseq::new_instance(ty, fields.take());
+        let value = crate::_structseq::new_instance(roots.get(ty_slot), fields.take());
         module_ns_store(roots.get(ns_slot), "thread_info", value);
     }
     {
-        let ty = crate::_structseq::make_struct_seq(
+        let ty_slot = roots.pin_roots(&[crate::_structseq::make_struct_seq(
             "sys.int_info",
             &[
                 "bits_per_digit",
@@ -2970,16 +2978,16 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 "default_max_str_digits",
                 "str_digits_check_threshold",
             ],
-        );
+        )]);
         let mut fields = pyre_object::gc_roots::RootedItems::new();
         fields.push(w_int_new(30));
         fields.push(w_int_new(4));
         fields.push(w_int_new(4300));
         fields.push(w_int_new(640));
-        let value = crate::_structseq::new_instance(ty, fields.take());
+        let value = crate::_structseq::new_instance(roots.get(ty_slot), fields.take());
         module_ns_store(roots.get(ns_slot), "int_info", value);
     }
-    module_ns_store(roots.get(ns_slot), "hexversion", w_int_new(0x030F00F0));
+    crate::__pyre_put_new!(ns_slot, "hexversion", w_int_new(0x030F00F0));
     #[cfg(feature = "host_env")]
     {
         // `app_main.setup_bootstrap_path` obtains all five values from one
@@ -3010,16 +3018,16 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     }
     #[cfg(not(feature = "host_env"))]
     {
-        module_ns_store(roots.get(ns_slot), "executable", w_str_new(""));
-        module_ns_store(roots.get(ns_slot), "_base_executable", w_str_new(""));
-        module_ns_store(roots.get(ns_slot), "prefix", w_str_new(""));
-        module_ns_store(roots.get(ns_slot), "exec_prefix", w_str_new(""));
-        module_ns_store(roots.get(ns_slot), "base_prefix", w_str_new(""));
-        module_ns_store(roots.get(ns_slot), "base_exec_prefix", w_str_new(""));
+        crate::__pyre_put_new!(ns_slot, "executable", w_str_new(""));
+        crate::__pyre_put_new!(ns_slot, "_base_executable", w_str_new(""));
+        crate::__pyre_put_new!(ns_slot, "prefix", w_str_new(""));
+        crate::__pyre_put_new!(ns_slot, "exec_prefix", w_str_new(""));
+        crate::__pyre_put_new!(ns_slot, "base_prefix", w_str_new(""));
+        crate::__pyre_put_new!(ns_slot, "base_exec_prefix", w_str_new(""));
         module_ns_store(roots.get(ns_slot), "_stdlib_dir", w_none());
     }
     // sys._framework — macOS framework name (empty string on non-framework builds)
-    module_ns_store(roots.get(ns_slot), "_framework", w_str_new(""));
+    crate::__pyre_put_new!(ns_slot, "_framework", w_str_new(""));
     // sys._jit — namespace with is_enabled/is_available methods.
     // Python 3.14+ introduced sys._jit for CPython tier-2 JIT support checks.
     {
@@ -3202,8 +3210,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // which `sysmodule.c` copies into `sys.platlibdir`. Windows only;
     // `lib-python/3/test/test_sysconfig.py` `test_get_path` overrides "the
     // native platlibdir name" with 'lib' when `os.name == 'nt'`.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "platlibdir",
         w_str_new(if cfg!(windows) { "DLLs" } else { "lib" }),
     );
@@ -3221,8 +3229,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // followed by `/`, so `sys.exit(code=0)` is TypeError
     // "sys.exit() takes no keyword arguments". Evidence: clinic input in
     // `sysmodule.c` at v3.15.0, measured on python3.15t.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "exit",
         crate::gateway::function_set_positional_defaults(
             crate::make_module_builtin_function_with_arity_and_sig(
@@ -3260,7 +3268,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // `test_disable_gil_abi` asserts `'t' in sys.abiflags` equals
     // `support.Py_GIL_DISABLED` elsewhere.
     #[cfg(not(windows))]
-    module_ns_store(roots.get(ns_slot), "abiflags", w_str_new("t"));
+    crate::__pyre_put_new!(ns_slot, "abiflags", w_str_new("t"));
     // sys.argv — pick up pending argv from set_sys_argv if available.
     let pending = crate::importing::take_pending_sys_argv();
     let argv = if pending.is_null() {
@@ -3285,8 +3293,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // which reads the same registry `import` resolves against, so the
     // advertised set cannot drift from what is actually importable on a build.
     let builtin_names = crate::importing::builtin_module_names();
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "builtin_module_names",
         w_tuple_new(builtin_names.into_iter().map(w_str_new).collect()),
     );
@@ -3601,8 +3609,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         "zlib",
         "zoneinfo",
     ];
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "stdlib_module_names",
         pyre_object::setobject::w_frozenset_from_items(
             &STDLIB_MODULE_NAMES
@@ -3613,13 +3621,13 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     );
     // sys.exception() — the value half of `sys.exc_info()`: the exception
     // instance currently being handled, or None outside an `except` block.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "exception",
         make_builtin_function_with_arity("exception", __majit_wrap_sys_exception, 0),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "call_tracing",
         make_builtin_function_with_arity(
             "call_tracing",
@@ -3654,8 +3662,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             2,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_clear_internal_caches",
         make_builtin_function_with_arity(
             "_clear_internal_caches",
@@ -3667,8 +3675,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_clear_type_cache",
         make_builtin_function_with_arity(
             "_clear_type_cache",
@@ -3685,13 +3693,13 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_debugmallocstats",
         make_builtin_function_with_arity("_debugmallocstats", |_| Ok(w_none()), 0),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getallocatedblocks",
         make_builtin_function_with_arity(
             "getallocatedblocks",
@@ -3701,8 +3709,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getunicodeinternedsize",
         crate::gateway::function_set_kwonly_default_pairs(
             crate::make_builtin_function_with_signature(
@@ -3726,8 +3734,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             &[("_only_immortal", pyre_object::w_bool_from(false))],
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_is_interned",
         make_builtin_function_with_arity(
             "_is_interned",
@@ -3746,8 +3754,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_is_immortal",
         make_builtin_function_with_arity(
             "_is_immortal",
@@ -3759,8 +3767,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_is_gil_enabled",
         // Whether the interpreter is *currently* running with the lock on,
         // which is a separate question from the `t` ABI `sysconfig` publishes.
@@ -3772,8 +3780,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "activate_stack_trampoline",
         make_builtin_function_with_arity(
             "activate_stack_trampoline",
@@ -3781,13 +3789,13 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "deactivate_stack_trampoline",
         make_builtin_function_with_arity("deactivate_stack_trampoline", |_| Ok(w_none()), 0),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "is_stack_trampoline_active",
         make_builtin_function_with_arity(
             "is_stack_trampoline_active",
@@ -3795,8 +3803,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_dump_tracelets",
         make_builtin_function_with_arity(
             "_dump_tracelets",
@@ -3807,13 +3815,13 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             1,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_baserepl",
         make_builtin_function_with_arity("_baserepl", sys_baserepl, 0),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "remote_exec",
         make_builtin_function_with_arity(
             "remote_exec",
@@ -3833,8 +3841,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     );
     // sys.is_remote_debug_enabled() — no remote-debug interface is wired,
     // so always False.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "is_remote_debug_enabled",
         make_builtin_function_with_arity(
             "is_remote_debug_enabled",
@@ -3843,12 +3851,12 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         ),
     );
     // sys.copyright — informational string consumed by `site` and `test`.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "copyright",
         w_str_new("Copyright (c) 2001-2024 Python Software Foundation.\nAll Rights Reserved."),
     );
-    module_ns_store(roots.get(ns_slot), "getsizeof", {
+    crate::__pyre_put_new!(ns_slot, "getsizeof", {
         let function = crate::gateway::function_set_null_positional_defaults(
             make_builtin_function_with_signature(
                 "getsizeof",
@@ -3896,8 +3904,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // `_objects` keepalive; bytes records that real ownership transition in
     // its object payload, while other tracing-GC objects report the stable
     // call/argument baseline.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getrefcount",
         make_builtin_function_with_arity(
             "getrefcount",
@@ -3913,39 +3921,39 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         ),
     );
     // sys.gettrace / settrace
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "gettrace",
         make_builtin_function_with_arity("gettrace", sys_gettrace_impl, 0),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "settrace",
         make_builtin_function_with_arity("settrace", sys_settrace_impl, 1),
     );
     // sys.getprofile / setprofile
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getprofile",
         make_builtin_function_with_arity("getprofile", sys_getprofile_impl, 0),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "setprofile",
         make_builtin_function_with_arity("setprofile", sys_setprofile_impl, 1),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_settraceallthreads",
         make_builtin_function_with_arity("_settraceallthreads", sys_settraceallthreads_impl, 1),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_setprofileallthreads",
         make_builtin_function_with_arity("_setprofileallthreads", sys_setprofileallthreads_impl, 1),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "get_coroutine_origin_tracking_depth",
         make_builtin_function_with_arity(
             "get_coroutine_origin_tracking_depth",
@@ -3953,8 +3961,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             0,
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "set_coroutine_origin_tracking_depth",
         // `depth` is positional-or-keyword, so this cannot take the
         // fixed-arity carrier (which rejects keywords before the body runs).
@@ -3964,13 +3972,13 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             Signature::new(vec!["depth"], None, None, 0, 0),
         ),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "get_asyncgen_hooks",
         make_builtin_function_with_arity("get_asyncgen_hooks", sys_get_asyncgen_hooks_impl, 0),
     );
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "set_asyncgen_hooks",
         crate::gateway::function_set_null_positional_defaults(
             make_builtin_function_with_signature(
@@ -3982,8 +3990,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         ),
     );
     // sys.getfilesystemencoding
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getfilesystemencoding",
         make_builtin_function_with_arity(
             "getfilesystemencoding",
@@ -3995,8 +4003,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // `surrogatepass`, every other platform on `surrogateescape`. `os.fsencode`
     // reads this at import, so it decides the app-level conversion the same way
     // `gateway::fsencode` decides the interpreter's.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "getfilesystemencodeerrors",
         make_builtin_function_with_arity(
             "getfilesystemencodeerrors",
@@ -4005,8 +4013,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         ),
     );
     #[cfg(windows)]
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_enablelegacywindowsfsencoding",
         make_builtin_function_with_arity(
             "_enablelegacywindowsfsencoding",
@@ -4043,8 +4051,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     );
     // `vm.py audit` — `@unwrap_spec(event="text")`, so the event name is
     // required and must be a str; everything after it is the argument tuple.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "audit",
         crate::gateway::with_module(
             "sys",
@@ -4058,14 +4066,14 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // sys._clear_type_descriptors(cls) — remove the descriptors owned by the
     // original class before `dataclasses._add_slots` copies its namespace into
     // the replacement slotted class.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "_clear_type_descriptors",
         make_builtin_function_with_arity("_clear_type_descriptors", sys_clear_type_descriptors, 1),
     );
     // sys.is_finalizing
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "is_finalizing",
         make_builtin_function_with_arity(
             "is_finalizing",
@@ -4139,7 +4147,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // sys.path_hooks / path_importer_cache
     let path_hooks = w_list_new(vec![]);
     module_ns_store(roots.get(ns_slot), "path_hooks", path_hooks);
-    module_ns_store(roots.get(ns_slot), "path_importer_cache", w_dict_new());
+    crate::__pyre_put_new!(ns_slot, "path_importer_cache", w_dict_new());
     // sys.meta_path — empty
     let meta_path = w_list_new(vec![]);
     module_ns_store(roots.get(ns_slot), "meta_path", meta_path);
@@ -4157,15 +4165,15 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // bytecode path before `dont_write_bytecode` is consulted.  The path is
     // decoded the way `sys._xoptions` decodes the same bytes, so one the host
     // cannot spell in UTF-8 arrives with the surrogates that re-encode to it.
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "pycache_prefix",
         crate::importing::pycache_prefix()
             .map_or_else(w_none, |path| crate::gateway::fsdecode_os_str(&path)),
     );
     // `vm.py addaudithook`
-    module_ns_store(
-        roots.get(ns_slot),
+    crate::__pyre_put_new!(
+        ns_slot,
         "addaudithook",
         make_builtin_function_with_arity("addaudithook", sys_addaudithook, 1),
     );

@@ -2649,20 +2649,22 @@ impl ExecutionContext {
         let dict = pyre_object::dictmultiobject::w_module_dict_new();
         // Root the fresh dict while installing `__builtins__`: allocating its
         // module-dict cell may trigger a minor collection before the caller
-        // has stored the new namespace anywhere else.
+        // has stored the new namespace anywhere else. `pin_root` writes the
+        // live word; the store can move the header, so reload it from the slot.
         let _root = pyre_object::gc_roots::push_roots();
-        let dict = pyre_object::gc_roots::pin_root(dict);
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(dict);
         unsafe {
             let w_builtin = self.get_builtin();
             if !w_builtin.is_null() {
                 pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                    dict,
+                    pyre_object::gc_roots::shadow_stack_get(slot),
                     "__builtins__",
                     w_builtin,
                 );
             }
         }
-        dict
+        pyre_object::gc_roots::shadow_stack_get(slot)
     }
 
     /// `baseobjspace.py ObjSpace.make_builtins`: the dictionary of the

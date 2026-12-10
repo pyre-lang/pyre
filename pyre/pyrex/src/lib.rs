@@ -1640,34 +1640,41 @@ fn run_module(module: &str, no_site: bool, run_code: bool) -> Option<MainSession
     // `__main__.__dict__` and `globals()` share one identity (module.py getdict
     // Module.getdict()).
     let w_globals = execution_context.fresh_module_globals();
-    let _root = pyre_object::gc_roots::push_roots();
-    let w_globals = pyre_object::gc_roots::pin_root(w_globals);
+    let ctor = pyre_object::gc_roots::push_roots();
+    let gslot = ctor.pin_roots(&[w_globals]);
     unsafe {
-        pyre_object::w_dict_setitem_str(w_globals, "__name__", pyre_object::w_str_new("__main__"))
+        pyre_object::w_dict_setitem_str(
+            ctor.get(gslot),
+            "__name__",
+            pyre_object::w_str_new("__main__"),
+        )
     };
-    let canonical = w_globals;
     // PyPy `module.py Module` is an ordinary GC object. The managed twin
     // matches that, so detaching `sys.modules` can make the module/dict
     // cycle unreachable. The allocation can collect: the dict is already
-    // on `_root`, and the result is pinned before `set_sys_module`.
+    // on `ctor`, and the result is pinned before `set_sys_module`.
     let main_module = pyre_object::module::w_module_new_aliasing_dict_managed(
         pyre_object::w_str_new("__main__"),
-        canonical,
+        ctor.get(gslot),
     );
-    let main_module = pyre_object::gc_roots::pin_root(main_module);
-    importing::set_sys_module("__main__", main_module);
+    let g = ctor.get(gslot);
+    drop(ctor);
+    let ns = MainNs::pin(g, main_module);
+    importing::set_sys_module("__main__", ns.main_module());
 
     let result = (|| -> Result<(), pyre_interpreter::PyError> {
-        importing::init_importlib_bootstrap(canonical, ec_ptr)?;
-        import_site(no_site, canonical, ec_ptr);
-        runpy_run_module_as_main(canonical, ec_ptr, module, true)?;
+        importing::init_importlib_bootstrap(ns.canonical(), ec_ptr)?;
+        import_site(no_site, ns.canonical(), ec_ptr);
+        runpy_run_module_as_main(ns.canonical(), ec_ptr, module, true)?;
         Ok(())
     })();
     // Drop the launcher pin on `canonical` before `finalize_modules`
     // collects. `sys.modules` still owns `__main__` until
     // `release_sys_modules_for_shutdown`; `finalize_runtime` re-pins
     // `canonical` only until that detach.
-    drop(_root);
+    let canonical = ns.canonical();
+    let main_module = ns.main_module();
+    drop(ns);
 
     let inspect = prompt_requested(run_code);
     if let Err(e) = result {
@@ -1989,13 +1996,64 @@ pub(crate) fn main_name_for_warnings(
         .unwrap_or(pyre_object::PY_NULL)
 }
 
+/// Pin `__main__`'s globals dict and module for a launcher session.
+///
+/// `w_module_dict_new` is `malloc_fixedsize`; the header can move. Every
+/// collecting call reloads both words from these slots (`framework.py`
+/// `pop_roots`).
+pub(crate) struct MainNs {
+    roots: pyre_object::gc_roots::RootScope,
+    base: usize,
+}
+
+impl MainNs {
+    pub(crate) fn pin(
+        canonical: pyre_object::PyObjectRef,
+        main_module: pyre_object::PyObjectRef,
+    ) -> Self {
+        let roots = pyre_object::gc_roots::push_roots();
+        let base = roots.pin_roots(&[canonical, main_module]);
+        Self { roots, base }
+    }
+
+    pub(crate) fn canonical(&self) -> pyre_object::PyObjectRef {
+        self.roots.get(self.base)
+    }
+
+    pub(crate) fn main_module(&self) -> pyre_object::PyObjectRef {
+        self.roots.get(self.base + 1)
+    }
+
+    /// Drop the launcher pin, then return the live words.
+    ///
+    /// `Module` is an ordinary GC object (`module.py`). The pin must not
+    /// survive into `finalize_modules`: a `__main__` global's `__del__` has
+    /// to observe the detached `sys.modules` (`ObjSpace.finish` does not
+    /// hold the module). `finalize_runtime` re-pins `canonical` only until
+    /// `release_sys_modules_for_shutdown`.
+    pub(crate) fn into_parts(self) -> (pyre_object::PyObjectRef, pyre_object::PyObjectRef) {
+        let canonical = self.canonical();
+        let main_module = self.main_module();
+        drop(self);
+        (canonical, main_module)
+    }
+}
+
+fn finish_after_ns(
+    inspect: bool,
+    execution_context: ExecutionContextRef,
+    ns: MainNs,
+) -> Option<MainSession> {
+    let (canonical, main_module) = ns.into_parts();
+    finish_or_inspect(inspect, execution_context, canonical, main_module)
+}
+
 fn eval_program_in_main(
     program: MainProgram<'_>,
     filename: &str,
     main_file: Option<&str>,
     execution_context: ExecutionContextRef,
-    canonical: pyre_object::PyObjectRef,
-    main_module: pyre_object::PyObjectRef,
+    ns: MainNs,
     no_site: bool,
     run_code: bool,
 ) -> Option<MainSession> {
@@ -2004,14 +2062,14 @@ fn eval_program_in_main(
     // The frame below takes the context by value; the prompt needs it too.
     let session_context = execution_context;
 
-    pyre_interpreter::app_main::seed_main_module_attrs(canonical, main_module, main_file);
+    pyre_interpreter::app_main::seed_main_module_attrs(ns.canonical(), ns.main_module(), main_file);
     let script_file = if filename == "<stdin>" {
         None
     } else {
         main_file
     };
-    seed_main_loader(canonical, script_file, sourceless, ec_ptr);
-    import_site(no_site, canonical, ec_ptr);
+    seed_main_loader(ns.canonical(), script_file, sourceless, ec_ptr);
+    import_site(no_site, ns.canonical(), ec_ptr);
 
     // `main.c pymain_header`, which runs once startup is complete -- after
     // `site` and the warnings bootstrap, so it follows the import trace `-v`
@@ -2044,11 +2102,15 @@ fn eval_program_in_main(
                 Ok(code) => code,
                 Err(error) => {
                     let inspect = prompt_requested(run_code);
-                    report_or_end_on_main_error(error, inspect, canonical, ec_ptr);
-                    return finish_or_inspect(inspect, session_context, canonical, main_module);
+                    if inspect {
+                        report_or_end_on_main_error(error, true, ns.canonical(), ec_ptr);
+                        return finish_after_ns(true, session_context, ns);
+                    }
+                    let (canonical, _) = ns.into_parts();
+                    handle_main_error(error, canonical, ec_ptr);
                 }
             };
-            PyFrame::new_with_context_and_globals_obj(code, execution_context, canonical)
+            PyFrame::new_with_context_and_globals_obj(code, execution_context, ns.canonical())
         }
         MainProgram::Source(read_source, mode) => {
             let text = read_source();
@@ -2065,7 +2127,7 @@ fn eval_program_in_main(
                                 as usize,
                         ..Default::default()
                     },
-                    main_name_for_warnings(canonical),
+                    main_name_for_warnings(ns.canonical()),
                 ) {
                     Ok(code) => code,
                     Err(pyre_interpreter::syntax_warnings::SourceCompileError::Compile(e)) => {
@@ -2074,23 +2136,23 @@ fn eval_program_in_main(
                             pyre_interpreter::eprint_syntax_error(&err);
                         }
                         if prompt_requested(run_code) {
-                            return finish_or_inspect(
-                                true,
-                                session_context,
-                                canonical,
-                                main_module,
-                            );
+                            return finish_after_ns(true, session_context, ns);
                         }
+                        let (canonical, _) = ns.into_parts();
                         end_after_startup_failure(canonical, ec_ptr, 1);
                     }
                     Err(pyre_interpreter::syntax_warnings::SourceCompileError::Warning(error)) => {
                         let inspect = prompt_requested(run_code);
-                        report_or_end_on_main_error(error, inspect, canonical, ec_ptr);
-                        return finish_or_inspect(inspect, session_context, canonical, main_module);
+                        if inspect {
+                            report_or_end_on_main_error(error, true, ns.canonical(), ec_ptr);
+                            return finish_after_ns(true, session_context, ns);
+                        }
+                        let (canonical, _) = ns.into_parts();
+                        handle_main_error(error, canonical, ec_ptr);
                     }
                 };
             source = Some(text);
-            PyFrame::new_with_context_and_globals(code, execution_context, canonical)
+            PyFrame::new_with_context_and_globals(code, execution_context, ns.canonical())
         }
     };
 
@@ -2123,7 +2185,7 @@ fn eval_program_in_main(
                 && let Some(source) = source.as_deref()
             {
                 let _ = repl::register_interactive_code(
-                    canonical,
+                    ns.canonical(),
                     ec_ptr,
                     frame.fget_f_code(),
                     source,
@@ -2144,8 +2206,9 @@ fn eval_program_in_main(
         Err(e) => {
             pyre_interpreter::eprint_exception(&e, true);
             if prompt_requested(run_code) {
-                return finish_or_inspect(true, session_context, canonical, main_module);
+                return finish_after_ns(true, session_context, ns);
             }
+            let (canonical, _) = ns.into_parts();
             end_after_startup_failure(canonical, ec_ptr, 1);
         }
     };
@@ -2154,9 +2217,14 @@ fn eval_program_in_main(
     // the prompt below.
     let inspect = prompt_requested(run_code);
     if let Some(e) = failure {
-        report_or_end_on_main_error(e, inspect, canonical, ec_ptr);
+        if inspect {
+            report_or_end_on_main_error(e, true, ns.canonical(), ec_ptr);
+        } else {
+            let (canonical, _) = ns.into_parts();
+            handle_main_error(e, canonical, ec_ptr);
+        }
     }
-    finish_or_inspect(inspect, session_context, canonical, main_module)
+    finish_after_ns(inspect, session_context, ns)
 }
 
 /// Report a script that could not be opened and end the run.
@@ -2238,13 +2306,15 @@ fn run_script_path(
     let ec_ptr = execution_context.as_ptr();
     let (canonical, main_module) =
         pyre_interpreter::app_main::prepare_main_module(&execution_context);
+    let ns = MainNs::pin(canonical, main_module);
+    let canon_slot = ns.base;
 
     let result = (|| -> Result<bool, pyre_interpreter::PyError> {
         // Import `sys` up front so its creation flushes the native search-path
         // seed into `sys.path` before `site` and user code read it.
         let _ = importing::importhook(
             rustpython_wtf8::Wtf8::new("sys"),
-            canonical,
+            ns.canonical(),
             pyre_object::PY_NULL,
             0,
             ec_ptr,
@@ -2252,10 +2322,10 @@ fn run_script_path(
         // pylifecycle.c init_importlib before site: install the importlib
         // bootstrap so `sys.meta_path` / `sys.path_hooks` are populated before
         // the run target is chosen.
-        if let Err(e) = importing::init_importlib_bootstrap(canonical, ec_ptr) {
+        if let Err(e) = importing::init_importlib_bootstrap(ns.canonical(), ec_ptr) {
             eprintln!("pyre: importlib bootstrap failed: {}", e.message_text());
         }
-        path_hook_accepts(filename, canonical, ec_ptr)
+        path_hook_accepts(filename, ns.canonical(), ec_ptr)
     })();
 
     match result {
@@ -2266,18 +2336,23 @@ fn run_script_path(
             // reads the main module finds it already there.  This target has no
             // source file of its own to bind, and runpy rebinds the attribute to
             // the package's own loader when it runs `__main__` below.
-            seed_main_loader(canonical, None, false, ec_ptr);
-            import_site(no_site, canonical, ec_ptr);
-            let outcome = runpy_run_module_as_main(canonical, ec_ptr, "__main__", false);
+            seed_main_loader(ns.canonical(), None, false, ec_ptr);
+            import_site(no_site, ns.canonical(), ec_ptr);
+            let outcome = runpy_run_module_as_main(ns.canonical(), ec_ptr, "__main__", false);
             // Asked after the entry point has run, the way the source-file and
             // `-m` paths ask it: `pymain_run_python` reads `PYTHONINSPECT` at
             // the end "to give programs the opportunity to set it from Python",
             // and a directory or zipapp `__main__` is such a program.
             let inspect = prompt_requested(run_code);
             if let Err(e) = outcome {
-                report_or_end_on_main_error(e, inspect, canonical, ec_ptr);
+                if inspect {
+                    report_or_end_on_main_error(e, true, ns.canonical(), ec_ptr);
+                } else {
+                    let (canonical, _) = ns.into_parts();
+                    handle_main_error(e, canonical, ec_ptr);
+                }
             }
-            finish_or_inspect(inspect, execution_context, canonical, main_module)
+            finish_after_ns(inspect, execution_context, ns)
         }
         Ok(false) => {
             let main_file = absolute_script_path(filename);
@@ -2292,9 +2367,13 @@ fn run_script_path(
                 MainProgram::Bytecode(Box::new(move || {
                     let bytes = match importing::read_source_bytes(Path::new(filename)) {
                         Ok(bytes) => bytes,
-                        Err(e) => {
-                            end_on_unopenable_script(binary_name, filename, &e, canonical, ec_ptr)
-                        }
+                        Err(e) => end_on_unopenable_script(
+                            binary_name,
+                            filename,
+                            &e,
+                            pyre_object::gc_roots::shadow_stack_get(canon_slot),
+                            ec_ptr,
+                        ),
                     };
                     importing::load_pyc_script(&bytes)
                 }))
@@ -2306,7 +2385,14 @@ fn run_script_path(
                     // relative argv against the new one -- opening a different
                     // same-named file than the one `__file__` names, or none.  The
                     // file a run opens and the file it reports are the same file.
-                    Box::new(|| read_script_source(filename, binary_name, canonical, ec_ptr)),
+                    Box::new(move || {
+                        read_script_source(
+                            filename,
+                            binary_name,
+                            pyre_object::gc_roots::shadow_stack_get(canon_slot),
+                            ec_ptr,
+                        )
+                    }),
                     Mode::Exec,
                 )
             };
@@ -2315,16 +2401,19 @@ fn run_script_path(
                 filename,
                 main_file.as_deref(),
                 execution_context,
-                canonical,
-                main_module,
+                ns,
                 no_site,
                 run_code,
             )
         }
         Err(e) => {
             let inspect = prompt_requested(run_code);
-            report_or_end_on_main_error(e, inspect, canonical, ec_ptr);
-            finish_or_inspect(inspect, execution_context, canonical, main_module)
+            if inspect {
+                report_or_end_on_main_error(e, true, ns.canonical(), ec_ptr);
+                return finish_after_ns(true, execution_context, ns);
+            }
+            let (canonical, _) = ns.into_parts();
+            handle_main_error(e, canonical, ec_ptr);
         }
     }
 }
@@ -2346,6 +2435,7 @@ fn run_source(
     let ec_ptr = execution_context.as_ptr();
     let (canonical, main_module) =
         pyre_interpreter::app_main::prepare_main_module(&execution_context);
+    let ns = MainNs::pin(canonical, main_module);
 
     // `moduledef.py` `startup_at_translation_time_only` reads `sys` with
     // `space.getbuiltinmodule('sys')`. The module is already registered by
@@ -2358,7 +2448,7 @@ fn run_source(
     // `sys.meta_path` / `sys.path_hooks` from the first user statement.
     // A failure (no reachable stdlib) is non-fatal — the native importer
     // keeps serving imports, the minimal-importer role.
-    if let Err(e) = importing::init_importlib_bootstrap(canonical, ec_ptr) {
+    if let Err(e) = importing::init_importlib_bootstrap(ns.canonical(), ec_ptr) {
         eprintln!("pyre: importlib bootstrap failed: {}", e.message_text());
     }
 
@@ -2367,8 +2457,7 @@ fn run_source(
         filename,
         main_file.as_deref(),
         execution_context,
-        canonical,
-        main_module,
+        ns,
         no_site,
         run_code,
     )

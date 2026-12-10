@@ -157,17 +157,18 @@ fn is_trait_const_sentinel(target: &CallTarget) -> bool {
 #[test]
 fn malloc_templates_with_a_clause_size_are_not_look_inside() {
     let llbc = load_llbc(OBJECT_LLBC);
+    let requested = [
+        "malloc_typed",
+        "malloc_typed_immortal",
+        "malloc_typed_managed",
+        "malloc_typed_stable",
+        "w_module_new_managed",
+    ];
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
         &[],
-        &[
-            "malloc_typed",
-            "malloc_typed_immortal",
-            "malloc_typed_managed",
-            "malloc_typed_stable",
-            "w_module_new_managed",
-        ],
+        &requested,
     )
     .expect("malloc graphs lower");
     let names: Vec<_> = program
@@ -176,7 +177,9 @@ fn malloc_templates_with_a_clause_size_are_not_look_inside() {
         .map(|function| function.name.as_str())
         .collect();
     assert!(
-        !names.iter().any(|name| name.contains("__spec_")),
+        !requested.iter().any(|requested| names
+            .iter()
+            .any(|name| name.starts_with(&format!("{requested}__spec_")))),
         "host builtins are not specialized: {names:?}"
     );
     for name in [

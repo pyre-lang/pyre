@@ -300,11 +300,21 @@ fn run_harness(program: &str, name: &str, vacuity_label: &str) -> Result<(), Str
 
     // Reuse the canonical globals dict as the __main__ module's dict so
     // `globals()` / `function.__globals__` share one identity
-    // (`run_source` parity).
-    let canonical = frame.get_w_globals();
-    let main_module =
-        pyre_object::w_module_new_aliasing_dict(pyre_object::w_str_new("__main__"), canonical);
-    importing::set_sys_module("__main__", main_module);
+    // (`run_source` parity). `w_str_new` collects; pin the dict first.
+    let _main_roots = pyre_object::gc_roots::push_roots();
+    let canonical_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(frame.get_w_globals());
+    let name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new("__main__"));
+    let module_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_module_new_aliasing_dict(
+        pyre_object::gc_roots::shadow_stack_get(name_slot),
+        pyre_object::gc_roots::shadow_stack_get(canonical_slot),
+    ));
+    importing::set_sys_module(
+        "__main__",
+        pyre_object::gc_roots::shadow_stack_get(module_slot),
+    );
 
     // An uncaught `assert` in the program surfaces here as `Err`, so a
     // successful return means every read-back assertion held.

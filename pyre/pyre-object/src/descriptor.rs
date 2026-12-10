@@ -203,10 +203,7 @@ pub struct W_Property {
     /// "w_fset?", "w_fdel?"]`).
     ///
     /// Holds no GC pointers, so the derived `PTR_OFFSETS` has nothing to walk
-    /// here.  The allocation is [`crate::gc_hook::try_gc_alloc_stable_raw`],
-    /// i.e. non-moving, which is [`crate::quasiimmut::QuasiImmutField`]'s
-    /// stated precondition: the lock cannot be remapped out from under a
-    /// holder.  A GC object's `Drop` never runs, so the field cannot reclaim
+    /// here.  A GC object's `Drop` never runs, so the field cannot reclaim
     /// its own instance; `property_destructor` in `pyre-jit/src/eval.rs` takes
     /// it back on sweep instead.  `W_TypeObject` and `Function`'s inline
     /// `mutate_<name>` fields carry the same pattern.
@@ -285,33 +282,76 @@ pub fn w_property_new(
     fdel: PyObjectRef,
     w_subtype: PyObjectRef,
 ) -> PyObjectRef {
-    // Pin the accessors and `w_subtype` across `allocate_instance`
-    // (`objspace.py`). A property whose `fget`/`fset`/`fdel` is reachable
-    // only through it must be GC-traced. The `w_doc`/`w_name` setters
-    // already carry the write barrier (`set_doc`/`set_name`).
+    // Pin the accessors and `w_subtype` across the malloc (`objspace.py`).
+    // Exact `W_Property` is `instantiate` / `malloc_fixedsize` (collecting
+    // nursery), matching `w_super_new`. A user subclass is `_getusercls`.
     let _roots = crate::gc_roots::push_roots();
     let base = crate::gc_roots::pin_roots(&[fget, fset, fdel, w_subtype]);
-    W_Property::allocate_instance(
-        W_Property {
-            ob: PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
+    let w_subtype = crate::gc_roots::shadow_stack_get(base + 3);
+    if !w_subtype.is_null()
+        && !std::ptr::eq(w_subtype, crate::pyobject::get_instantiate(&PROPERTY_TYPE))
+    {
+        return W_Property::allocate_instance(
+            W_Property {
+                ob: PyObject {
+                    ob_type: std::ptr::null(),
+                    w_class: std::ptr::null_mut(),
+                },
+                fget: crate::gc_roots::shadow_stack_get(base),
+                fset: crate::gc_roots::shadow_stack_get(base + 1),
+                fdel: crate::gc_roots::shadow_stack_get(base + 2),
+                w_doc: PY_NULL,
+                w_name: PY_NULL,
+                getter_doc: false,
+                mutate_fget: crate::quasiimmut::NULL_MUTATE_WORD,
+                mutate_fget_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+                mutate_fset: crate::quasiimmut::NULL_MUTATE_WORD,
+                mutate_fset_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+                mutate_fdel: crate::quasiimmut::NULL_MUTATE_WORD,
+                mutate_fdel_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
             },
-            fget: crate::gc_roots::shadow_stack_get(base),
-            fset: crate::gc_roots::shadow_stack_get(base + 1),
-            fdel: crate::gc_roots::shadow_stack_get(base + 2),
-            w_doc: PY_NULL,
-            w_name: PY_NULL,
-            getter_doc: false,
-            mutate_fget: crate::quasiimmut::NULL_MUTATE_WORD,
-            mutate_fget_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
-            mutate_fset: crate::quasiimmut::NULL_MUTATE_WORD,
-            mutate_fset_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
-            mutate_fdel: crate::quasiimmut::NULL_MUTATE_WORD,
-            mutate_fdel_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+            w_subtype,
+        );
+    }
+    let raw = crate::gc_hook::GcAllocOutcome::from_hook(crate::gc_hook::try_gc_alloc_collecting(
+        W_PROPERTY_GC_TYPE_ID,
+        W_PROPERTY_OBJECT_SIZE,
+    ))
+    .allocated_or_raise()
+    .unwrap_or(std::ptr::null_mut());
+    let value = W_Property {
+        ob: PyObject {
+            ob_type: &PROPERTY_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&PROPERTY_TYPE),
         },
-        crate::gc_roots::shadow_stack_get(base + 3),
-    )
+        fget: crate::gc_roots::shadow_stack_get(base),
+        fset: crate::gc_roots::shadow_stack_get(base + 1),
+        fdel: crate::gc_roots::shadow_stack_get(base + 2),
+        w_doc: PY_NULL,
+        w_name: PY_NULL,
+        getter_doc: false,
+        mutate_fget: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_fget_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+        mutate_fset: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_fset_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+        mutate_fdel: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_fdel_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+    };
+    if raw.is_null() {
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return crate::PY_NULL;
+        }
+        let obj = crate::lltype::malloc_typed(value) as PyObjectRef;
+        crate::gc_hook::maybe_register_finalizer(obj);
+        return obj;
+    }
+    unsafe {
+        std::ptr::write(raw as *mut W_Property, value);
+        crate::gc_hook::try_gc_write_barrier_managed(raw);
+    }
+    let obj = raw as PyObjectRef;
+    crate::gc_hook::maybe_register_finalizer(obj);
+    obj
 }
 
 /// # Safety

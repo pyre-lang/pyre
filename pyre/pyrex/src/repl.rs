@@ -38,7 +38,7 @@ enum ShellExecResult {
 
 struct ReplRuntime {
     ctx_ptr: *const PyExecutionContext,
-    w_globals: pyre_object::PyObjectRef,
+    ns: crate::MainNs,
     sys_module: pyre_object::PyObjectRef,
 }
 
@@ -68,18 +68,18 @@ pub fn run_repl(quiet: bool, no_site: bool, resume: Option<crate::MainSession>) 
         eprintln!("pyre: could not load REPL history: {err}");
     }
 
-    let _root = pyre_object::gc_roots::push_roots();
     // A resumed prompt is `pymain_repl`, the one that follows a program; a fresh
     // one is `pymain_run_stdin`.  Only the second runs the startup file.
     let resumed = resume.is_some();
-    let (execution_context, canonical, main_module) = match resume {
+    let (execution_context, ns) = match resume {
         Some(session) => {
             // The root scope the program pinned these in is gone with the
             // frame that ran it, and the prompt holds them for the rest of the
             // process, so pin them here and read the pins back.
-            let canonical = pyre_object::gc_roots::pin_root(session.canonical);
-            let main_module = pyre_object::gc_roots::pin_root(session.main_module);
-            (session.execution_context, canonical, main_module)
+            (
+                session.execution_context,
+                crate::MainNs::pin(session.canonical, session.main_module),
+            )
         }
         None => {
             let execution_context = alloc_execution_context();
@@ -97,54 +97,30 @@ pub fn run_repl(quiet: bool, no_site: bool, resume: Option<crate::MainSession>) 
                 );
             }
 
-            let w_globals = execution_context.fresh_module_globals();
-            let w_globals = pyre_object::gc_roots::pin_root(w_globals);
-            unsafe {
-                pyre_object::w_dict_setitem_str(
-                    w_globals,
-                    "__name__",
-                    pyre_object::w_str_new("__main__"),
-                )
-            };
-
-            // PyPy `module.py Module.getdict()` parity: use the canonical
-            // W_DictObject so REPL STORE_NAME writes, `globals()`,
-            // `f.__globals__`, and `__main__.__dict__` all share one identity.
-            let canonical = w_globals;
-            // PyPy `module.py Module` is an ordinary GC object. The managed twin
-            // matches that, so detaching `sys.modules` can make the module/dict
-            // cycle unreachable. The allocation can collect: the dict is already
-            // on `_root`, and the result is pinned before `set_sys_module`.
-            let main_module = pyre_object::module::w_module_new_aliasing_dict_managed(
-                pyre_object::w_str_new("__main__"),
-                canonical,
-            );
-            let main_module = pyre_object::gc_roots::pin_root(main_module);
-            importing::set_sys_module("__main__", main_module);
+            // `w_str_new` / module allocation collect; `prepare_main_module`
+            // reloads from pins (`shadowstack.py` `pop_roots`) so the
+            // dictionary stamped onto `__main__` is the forwarded word.
+            let (canonical, main_module) =
+                pyre_interpreter::app_main::prepare_main_module(&execution_context);
+            let ns = crate::MainNs::pin(canonical, main_module);
 
             // pylifecycle.c init_importlib before site — see run_source.
             if let Err(e) =
-                importing::init_importlib_bootstrap(canonical, execution_context.as_ptr())
+                importing::init_importlib_bootstrap(ns.canonical(), execution_context.as_ptr())
             {
                 eprintln!("pyre: importlib bootstrap failed: {}", e.message_text());
             }
 
             pyre_interpreter::app_main::seed_main_loader(
-                canonical,
+                ns.canonical(),
                 None,
                 false,
                 execution_context.as_ptr(),
             );
-            crate::import_site(no_site, canonical, execution_context.as_ptr());
-            (execution_context, canonical, main_module)
+            crate::import_site(no_site, ns.canonical(), execution_context.as_ptr());
+            (execution_context, ns)
         }
     };
-
-    // `import_site` and the importlib bootstrap ran Python since the fresh arm
-    // above minted its `__main__`, and the resumed one has a whole program
-    // behind it, so the module is read back off a pin rather than trusted as a
-    // local -- the same reason the resumed arm pins what the session carried.
-    let main_module = pyre_object::gc_roots::pin_root(main_module);
 
     // The prompt reads `sys.ps1`/`ps2` off the interpreter's own `sys`, the way
     // `_PySys_GetOptionalAttr` reads `PyInterpreterState.sysdict`.  Importing
@@ -160,7 +136,7 @@ pub fn run_repl(quiet: bool, no_site: bool, resume: Option<crate::MainSession>) 
 
     let runtime = ReplRuntime {
         ctx_ptr: execution_context.as_ptr(),
-        w_globals: canonical,
+        ns,
         sys_module,
     };
 
@@ -177,9 +153,9 @@ pub fn run_repl(quiet: bool, no_site: bool, resume: Option<crate::MainSession>) 
     }
 
     if !resumed {
-        run_startup_file(&runtime, canonical, main_module);
+        run_startup_file(&runtime);
     }
-    run_interactive_hook(&runtime, canonical);
+    run_interactive_hook(&runtime);
 
     let mut full_input = String::new();
     let mut continuing_block = false;
@@ -299,7 +275,7 @@ pub fn run_repl(quiet: bool, no_site: bool, resume: Option<crate::MainSession>) 
     // collects. `sys.modules` still owns `__main__` until
     // `release_sys_modules_for_shutdown`; `finalize_runtime` re-pins
     // `canonical` only until that detach.
-    drop(_root);
+    let (canonical, _) = runtime.ns.into_parts();
 
     // `Py_FinalizeEx` runs after the prompt, not before it, and it is the same
     // one the program would have reached had no `-i` followed: `atexit`
@@ -344,7 +320,7 @@ fn exec_in_main(runtime: &ReplRuntime, w_code: pyre_object::PyObjectRef) -> Resu
     let code_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let mut frame = pyre_interpreter::pyframe::createframe_obj(
         pyre_object::gc_roots::shadow_stack_get(code_slot) as *const (),
-        runtime.w_globals,
+        runtime.ns.canonical(),
         runtime.ctx_ptr,
         None,
     )?;
@@ -360,11 +336,7 @@ fn exec_in_main(runtime: &ReplRuntime, w_code: pyre_object::PyObjectRef) -> Resu
 /// A file that will not open is reported and skipped: the two lines are the
 /// fixed `Could not open PYTHONSTARTUP` and the `OSError` built from the errno,
 /// printed the way every other failure here is.
-fn run_startup_file(
-    runtime: &ReplRuntime,
-    canonical: pyre_object::PyObjectRef,
-    main_module: pyre_object::PyObjectRef,
-) {
+fn run_startup_file(runtime: &ReplRuntime) {
     if importing::ignore_environment_flag() {
         return;
     }
@@ -389,7 +361,7 @@ fn run_startup_file(
             let w_filename = pyre_interpreter::gateway::fsdecode_filename_bytes(&filename_bytes);
             report_or_exit_before_prompt(
                 PyError::os_error_syscall(e.raw_os_error().unwrap_or(0), w_filename),
-                canonical,
+                runtime.ns.canonical(),
                 runtime.ctx_ptr,
             );
             return;
@@ -400,7 +372,7 @@ fn run_startup_file(
     let source = match pyre_interpreter::decode_file_source_bytes(&bytes, &display, false) {
         Ok(source) => source,
         Err(error) => {
-            report_or_exit_before_prompt(error, canonical, runtime.ctx_ptr);
+            report_or_exit_before_prompt(error, runtime.ns.canonical(), runtime.ctx_ptr);
             return;
         }
     };
@@ -410,15 +382,15 @@ fn run_startup_file(
     // The prompt's `__main__` has neither, so the startup file sees its own
     // path and the prompt that follows sees no `__file__` at all.
     let bind_file_name =
-        pyre_interpreter::baseobjspace::getattr_str(main_module, "__file__").is_err();
+        pyre_interpreter::baseobjspace::getattr_str(runtime.ns.main_module(), "__file__").is_err();
     if bind_file_name {
         let _ = pyre_interpreter::baseobjspace::setattr_str(
-            main_module,
+            runtime.ns.main_module(),
             "__file__",
             pyre_interpreter::gateway::fsdecode_filename_bytes(&filename_bytes),
         );
         let _ = pyre_interpreter::baseobjspace::setattr_str(
-            main_module,
+            runtime.ns.main_module(),
             "__cached__",
             pyre_object::w_none(),
         );
@@ -440,7 +412,7 @@ fn run_startup_file(
                 as usize,
             ..Default::default()
         },
-        crate::main_name_for_warnings(canonical),
+        crate::main_name_for_warnings(runtime.ns.canonical()),
     );
     let outcome = match compiled {
         Ok(code) => match pyre_interpreter::box_code_object(code) {
@@ -462,11 +434,11 @@ fn run_startup_file(
         Err(pyre_interpreter::syntax_warnings::SourceCompileError::Warning(error)) => Err(error),
     };
     if bind_file_name {
-        let _ = pyre_interpreter::baseobjspace::delattr_str(main_module, "__file__");
-        let _ = pyre_interpreter::baseobjspace::delattr_str(main_module, "__cached__");
+        let _ = pyre_interpreter::baseobjspace::delattr_str(runtime.ns.main_module(), "__file__");
+        let _ = pyre_interpreter::baseobjspace::delattr_str(runtime.ns.main_module(), "__cached__");
     }
     if let Err(error) = outcome {
-        report_or_exit_before_prompt(error, canonical, runtime.ctx_ptr);
+        report_or_exit_before_prompt(error, runtime.ns.canonical(), runtime.ctx_ptr);
     }
 }
 
@@ -476,7 +448,7 @@ fn run_startup_file(
 /// Every prompt calls it, the one that follows a program included.  The name is
 /// read off the interpreter's own `sys` for the reason `ps1` is; a missing one
 /// is not a failure, which is what an `-S` run relies on.
-fn run_interactive_hook(runtime: &ReplRuntime, canonical: pyre_object::PyObjectRef) {
+fn run_interactive_hook(runtime: &ReplRuntime) {
     // `findattr`, which is `PyObject_GetOptionalAttr`: only a missing name reads
     // as "no hook".  A `sys` whose lookup raises -- a module `__getattr__`, a
     // descriptor -- has failed to produce the hook, and that is reported rather
@@ -487,7 +459,7 @@ fn run_interactive_hook(runtime: &ReplRuntime, canonical: pyre_object::PyObjectR
             Ok(None) => return,
             Err(error) => {
                 eprintln!("Failed calling sys.__interactivehook__");
-                report_or_exit_before_prompt(error, canonical, runtime.ctx_ptr);
+                report_or_exit_before_prompt(error, runtime.ns.canonical(), runtime.ctx_ptr);
                 return;
             }
         };
@@ -500,7 +472,7 @@ fn run_interactive_hook(runtime: &ReplRuntime, canonical: pyre_object::PyObjectR
     );
     if let Err(error) = called {
         eprintln!("Failed calling sys.__interactivehook__");
-        report_or_exit_before_prompt(error, canonical, runtime.ctx_ptr);
+        report_or_exit_before_prompt(error, runtime.ns.canonical(), runtime.ctx_ptr);
     }
 }
 
@@ -631,7 +603,7 @@ fn shell_exec(
             // and `inspect` lookups — so a failure must not discard the
             // statement the user just typed.
             let _ = register_interactive_code(
-                runtime.w_globals,
+                runtime.ns.canonical(),
                 runtime.ctx_ptr,
                 w_code,
                 source,
@@ -639,7 +611,7 @@ fn shell_exec(
             );
             let mut frame = match pyre_interpreter::pyframe::createframe_obj(
                 pyre_object::gc_roots::shadow_stack_get(code_slot) as *const (),
-                runtime.w_globals,
+                runtime.ns.canonical(),
                 runtime.ctx_ptr,
                 None,
             ) {

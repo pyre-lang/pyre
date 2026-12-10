@@ -570,46 +570,44 @@ pub const CLASSMETHOD_MUTATE_W_FUNCTION_OFFSET: usize =
     std::mem::offset_of!(ClassMethod, mutate_w_function);
 
 pub fn w_classmethod_new(func: PyObjectRef) -> PyObjectRef {
-    // `gct_fv_gc_malloc` bracket pattern (`framework.py`): pin the
-    // wrapped function across the GC malloc and read its relocated address.
+    // Exact `ClassMethod` is `instantiate` / `malloc_fixedsize` (collecting
+    // nursery), matching `w_super_new`. Pin the wrapped function across that
+    // malloc and reload it afterwards.
     let _roots = crate::gc_roots::push_roots();
     let save_point = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(func);
-    let header = PyObject {
-        ob_type: &CLASSMETHOD_TYPE as *const PyType,
-        w_class: get_instantiate(&CLASSMETHOD_TYPE),
-    };
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
+    let raw = crate::gc_hook::GcAllocOutcome::from_hook(crate::gc_hook::try_gc_alloc_collecting(
         W_CLASSMETHOD_GC_TYPE_ID,
         W_CLASSMETHOD_OBJECT_SIZE,
-    );
+    ))
+    .allocated_or_raise()
+    .unwrap_or(std::ptr::null_mut());
     let func = crate::gc_roots::shadow_stack_get(save_point);
-    if !raw.is_null() {
-        unsafe {
-            std::ptr::write(
-                raw as *mut ClassMethod,
-                ClassMethod {
-                    ob: header,
-                    w_function: func,
-                    w_dict: PY_NULL,
-                    mutate_w_function: crate::quasiimmut::NULL_MUTATE_WORD,
-                    mutate_w_function_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
-                },
-            );
-        }
-        crate::gc_hook::try_gc_write_barrier(raw);
-        return raw as PyObjectRef;
-    }
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return crate::PY_NULL;
-    }
-    ClassMethod::allocate(ClassMethod {
-        ob: header,
+    let value = ClassMethod {
+        ob: PyObject {
+            ob_type: &CLASSMETHOD_TYPE as *const PyType,
+            w_class: get_instantiate(&CLASSMETHOD_TYPE),
+        },
         w_function: func,
         w_dict: PY_NULL,
         mutate_w_function: crate::quasiimmut::NULL_MUTATE_WORD,
         mutate_w_function_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
-    })
+    };
+    if raw.is_null() {
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return crate::PY_NULL;
+        }
+        let obj = crate::lltype::malloc_typed(value) as PyObjectRef;
+        crate::gc_hook::maybe_register_finalizer(obj);
+        return obj;
+    }
+    unsafe {
+        std::ptr::write(raw as *mut ClassMethod, value);
+        crate::gc_hook::try_gc_write_barrier_managed(raw);
+    }
+    let obj = raw as PyObjectRef;
+    crate::gc_hook::maybe_register_finalizer(obj);
+    obj
 }
 
 /// # Safety

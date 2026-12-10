@@ -284,7 +284,7 @@ pub mod test_hooks {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pyre_put_new {
-    ($ns_slot:expr, $name:expr, $value:expr) => {{
+    ($ns_slot:expr, $name:expr, $value:expr $(,)?) => {{
         let _pyre_store_roots = ::pyre_object::gc_roots::push_roots();
         let __pyre_stored_value = $value;
         let __pyre_value_slot = ::pyre_object::gc_roots::shadow_stack_len();

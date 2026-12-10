@@ -49,7 +49,9 @@ pyre_interpreter::py_module! {
         // `cmath.log(z, base=<unrepresentable>, /)`: optional base is a
         // trailing positional default (`interp2app._getdefaults`).
         if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "log") } {
-            function = pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1);
+            function = pyre_object::with_roots!(ns => {
+                pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1)
+            });
             pyre_interpreter::__pyre_store!(ns, "log", function);
         }
         // `cmath.isclose($module, /, a, b, *, rel_tol=1e-09, abs_tol=0.0)`.

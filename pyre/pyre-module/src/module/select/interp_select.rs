@@ -354,7 +354,12 @@ fn prepare_fd_set(
     #[cfg(unix)]
     {
         let ptr = majit_rlib::rffi::malloc_opaque::<majit_rlib::_rsocket_rffi::fd_set>().map_err(
-            |e| pyre_interpreter::error::get_converted_unexpected_exception(pyre_object::PY_NULL, &e),
+            |e| {
+                pyre_interpreter::error::get_converted_unexpected_exception(
+                    pyre_object::PY_NULL,
+                    &e,
+                )
+            },
         )?;
         unsafe {
             majit_rlib::_rsocket_rffi::FD_ZERO(ptr);
@@ -366,8 +371,7 @@ fn prepare_fd_set(
     }
     #[cfg(windows)]
     {
-        let mut set =
-            Box::new(unsafe { core::mem::zeroed::<majit_rlib::_rsocket_rffi::fd_set>() });
+        let mut set = Box::new(unsafe { core::mem::zeroed::<majit_rlib::_rsocket_rffi::fd_set>() });
         unsafe {
             majit_rlib::_rsocket_rffi::FD_ZERO(&mut *set);
             for &(_, fd) in fds {
@@ -440,6 +444,7 @@ fn select_failure(e: std::io::Error) -> Result<(), pyre_interpreter::PyError> {
 /// which POSIX alone has.  epoll is not implemented yet.
 pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
     let _root_scope = pyre_object::gc_roots::push_roots();
+    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
     let mut ns = pyre_object::gc_roots::pin_root(ns);
     pyre_interpreter::__pyre_store!(
         ns,
@@ -698,6 +703,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
         // Poll.typedef.acceptable_as_base_class = False`.
         let _ = type_object();
         unsafe { pyre_object::w_type_set_acceptable_as_base_class(type_object(), false) };
+        ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
         pyre_interpreter::__pyre_store!(
             ns,
             "poll", // A module-level function, not a descriptor: `selectors.py` keeps
@@ -748,6 +754,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                 false,
             );
         }
+        ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
         macro_rules! kq {
             ($name:literal, $val:expr) => {
                 pyre_interpreter::__pyre_store!(ns, $name, pyre_object::w_int_new($val as i64));
@@ -800,6 +807,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
     // `except select.error` catches what selectors raise.
     let mut w_os_error = pyre_interpreter::builtins::lookup_exc_class("OSError")
         .expect("OSError must be installed before select init");
+    ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     pyre_interpreter::__pyre_store!(ns, "error", w_os_error);
     #[cfg(unix)]
     {

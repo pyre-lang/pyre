@@ -196,9 +196,10 @@ impl KwargsDictStrategy {
             roots.publish(&[kwargs_at(&old.0, i), kwargs_at(&old.1, i)]);
         }
         let fresh = crate::dictmultiobject::UNICODE_DICT_STRATEGY.get_empty_storage();
+        let fresh_slot = roots.publish(&[fresh as crate::PyObjectRef]);
         let w_dict = roots.get(dict_slot);
         let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
-        dict.dstorage = fresh;
+        dict.dstorage = roots.get(fresh_slot) as crate::gc_hook::GCREF;
         dict.dstrategy = crate::dictmultiobject::unicode_dict_strategy_ref();
         crate::dictmultiobject::dict_write_barrier(w_dict);
         for i in 0..len {
@@ -451,11 +452,10 @@ impl DictStrategy for KwargsDictStrategy {
         crate::dictmultiobject::StrategyKind::Kwargs
     }
 
-    /// `kwargsdict.py get_empty_storage` — erased `([], [])`, born young
-    /// like the nursery tuple upstream erases.  GC-managed box (`setfield_gc`
-    /// on reassign).
+    /// `kwargsdict.py get_empty_storage` — erased `([], [])`, a nursery
+    /// tuple (`malloc_fixedsize`). GC-managed box (`setfield_gc` on reassign).
     fn get_empty_storage(&self) -> crate::gc_hook::GCREF {
-        crate::gc_storage::gc_alloc_young_storage_box(
+        crate::gc_storage::gc_alloc_nursery_storage_box(
             KwargsDictStorage::default(),
             kwargs_dict_storage_gc_type_id(),
         ) as crate::gc_hook::GCREF
@@ -644,12 +644,14 @@ impl DictStrategy for KwargsDictStrategy {
             !storage.0.is_empty()
         };
         let fresh = self.get_empty_storage();
+        let fresh_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(fresh as crate::PyObjectRef);
         let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
         let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
         if nonempty {
             dict.keys_version = dict.keys_version.wrapping_add(1);
         }
-        dict.dstorage = fresh;
+        dict.dstorage = crate::gc_roots::shadow_stack_get(fresh_slot) as crate::gc_hook::GCREF;
         crate::dictmultiobject::dict_write_barrier(w_dict);
     }
 

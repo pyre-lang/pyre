@@ -936,6 +936,11 @@ fn run_python_impl(source: &str) -> String {
     // identity, and `sys.modules['__main__']` / `import __main__` resolve.
     let (canonical, main_module) =
         pyre_interpreter::app_main::prepare_main_module(&execution_context);
+    // `w_module_dict_new` is `malloc_fixedsize`; the header can move.
+    // Reload both words from these slots after every collecting call
+    // (`framework.py` `pop_roots`), matching pyrex `MainNs`.
+    let ns_roots = pyre_object::gc_roots::push_roots();
+    let ns_base = ns_roots.pin_roots(&[canonical, main_module]);
 
     let script_path = SCRIPT_PATH.with(|p| p.borrow().clone());
     let main_file = script_path.clone();
@@ -959,7 +964,7 @@ fn run_python_impl(source: &str) -> String {
     // warning raised before the first `import sys` disappeared.
     let _ = pyre_interpreter::importing::importhook(
         rustpython_wtf8::Wtf8::new("sys"),
-        canonical,
+        ns_roots.get(ns_base),
         pyre_object::PY_NULL,
         0,
         pyre_interpreter::call::getexecutioncontext(),
@@ -975,7 +980,7 @@ fn run_python_impl(source: &str) -> String {
     // A failure (no reachable stdlib) is non-fatal, as it is natively: the
     // native importer keeps serving imports, the minimal-importer role.
     if let Err(e) = pyre_interpreter::importing::init_importlib_bootstrap(
-        canonical,
+        ns_roots.get(ns_base),
         pyre_interpreter::call::getexecutioncontext(),
     ) {
         pyre_interpreter::host_seam::emit_stderr(
@@ -986,8 +991,8 @@ fn run_python_impl(source: &str) -> String {
     // `__spec__` / `__package__` / `__doc__`, and `__file__` / `__cached__`
     // for a script run by path.
     pyre_interpreter::app_main::seed_main_module_attrs(
-        canonical,
-        main_module,
+        ns_roots.get(ns_base),
+        ns_roots.get(ns_base + 1),
         main_file.as_deref(),
     );
 
@@ -997,14 +1002,14 @@ fn run_python_impl(source: &str) -> String {
     {
         let ec_ptr = pyre_interpreter::call::getexecutioncontext();
         pyre_interpreter::app_main::seed_main_loader(
-            canonical,
+            ns_roots.get(ns_base),
             main_file.as_deref(),
             false,
             ec_ptr,
         );
         if !pyre_interpreter::app_main::import_site(
             pyre_interpreter::importing::no_site_flag(),
-            canonical,
+            ns_roots.get(ns_base),
             ec_ptr,
         ) {
             EXIT_CODE.with(|c| c.set(1));
@@ -1034,7 +1039,7 @@ fn run_python_impl(source: &str) -> String {
     let mut frame = match pyre_interpreter::pyframe::PyFrame::new_with_context_and_globals(
         code,
         execution_context,
-        canonical,
+        ns_roots.get(ns_base),
     ) {
         Ok(frame) => frame,
         Err(e) => return format!("Error: {e}"),
@@ -1082,9 +1087,18 @@ fn run_python_impl(source: &str) -> String {
     // flush and module teardown. Same function the native launcher runs.
     // Only the one-shot `wasm-host` guest exits here; the `web` build keeps
     // one interpreter alive across `run_python` calls.
+    // Drop the launcher pin before `finalize_modules` collects, matching
+    // pyrex `MainNs::into_parts`: a `__main__` global's `__del__` has to
+    // observe the detached `sys.modules`. The frame pin is the inner
+    // scope (`eval_program_in_main`); close it first so `ns_roots` drop
+    // truncates to the outer save point.
+    drop(_main_frame_root);
+    #[cfg(feature = "wasm-host")]
+    let canonical = ns_roots.get(ns_base);
+    drop(ns_roots);
     #[cfg(feature = "wasm-host")]
     pyre_interpreter::shutdown::finalize_runtime(
-        frame.get_w_globals(),
+        canonical,
         pyre_interpreter::call::getexecutioncontext(),
     );
 

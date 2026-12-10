@@ -717,8 +717,8 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
     // The immortal fallback (pre-GC / snapshot tools) keeps an immortal STR that
     // an immortal holder can never grey. The type alloc above may collect; bases
     // / dict are pinned. `bh_alloc_str_nofill` does not collect, so the STR cannot
-    // be swept before it is stored into the type below. `qualname` stays a
-    // `NameStorage` box.
+    // be swept before it is stored into the type below. `qualname` is a
+    // `NameStorage` box born by `malloc_fixedsize` (nursery bump).
     let (name, qualname, raw) = if raw.is_null() {
         if crate::gc_hook::gc_alloc_failed_pending() {
             return crate::PY_NULL;
@@ -733,16 +733,18 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
         let _ = crate::gc_roots::pin_root(raw as PyObjectRef);
         let name_utf8 = crate::unicodeobject::alloc_utf8_payload(name.as_bytes(), true);
         let _ = crate::gc_roots::pin_root(name_utf8 as PyObjectRef);
-        let qualname = crate::gc_storage::gc_alloc_young_storage_box(
+        let qualname = crate::gc_storage::gc_alloc_nursery_storage_box(
             name.to_string(),
             name_storage_gc_type_id(),
         );
+        let _ = crate::gc_roots::pin_root(qualname as PyObjectRef);
         crate::gc_hook::try_gc_write_barrier(
             crate::gc_roots::shadow_stack_get(save_point + 2) as crate::gc_hook::GCREF
         );
         let raw = crate::gc_roots::shadow_stack_get(save_point + 2) as crate::gc_hook::GCREF;
         let name_utf8 = crate::gc_roots::shadow_stack_get(save_point + 3)
             as *mut crate::unicodeobject::UnicodeValueStorage;
+        let qualname = crate::gc_roots::shadow_stack_get(save_point + 4) as *mut String;
         (name_utf8, qualname, raw)
     };
     // Install the forwarded bases and managed namespace addresses rather than the

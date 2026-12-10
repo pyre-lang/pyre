@@ -791,26 +791,31 @@ pub fn w_member_new_with_doc(
         crate::lltype::malloc_raw(doc) as *const String
     });
     let w_cls = crate::gc_roots::shadow_stack_get(root_base);
-    // Managed (`allocate_stable`), not the movable `malloc_typed` immortal a
-    // bare `allocate` would give: a `__slots__` member outlives the statement
-    // that created it (`d = C.x` keeps the descriptor after `C` is dropped),
-    // and `w_cls` is then its only reference to the owning type.  An immortal
-    // is outside the collector's sweep set, so the marker takes GCFLAG_VISITED
-    // on it during the first major and never clears it again; from the second
-    // major on it is skipped, `w_cls` is never re-marked, and the type is swept
-    // while the descriptor still points at it.  A stable managed allocation
-    // keeps the address fixed for the raw `*mut W_MemberDescr` accessors below
-    // while putting the object under the ordinary mark-and-clear cycle.
-    W_MemberDescr::allocate_stable(W_MemberDescr {
+    // Managed (`malloc_typed_managed` / `malloc_fixedsize`), not the immortal
+    // `malloc_typed` a bare `allocate` would give: a `__slots__` member
+    // outlives the statement that created it (`d = C.x` keeps the descriptor
+    // after `C` is dropped), and `w_cls` is then its only reference to the
+    // owning type.  An immortal is outside the collector's sweep set, so the
+    // marker takes GCFLAG_VISITED on it during the first major and never
+    // clears it again; from the second major on it is skipped, `w_cls` is
+    // never re-marked, and the type is swept while the descriptor still
+    // points at it.  Nursery birth matches `malloc_fixedsize`; the accessors
+    // take a live `PyObjectRef` and do not hold a raw `*mut W_MemberDescr`
+    // across a collecting call.
+    let obj = crate::lltype::malloc_typed_managed(W_MemberDescr {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &MEMBER_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&MEMBER_TYPE),
         },
         index,
         name,
         doc,
         w_cls,
-    })
+    });
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
+    obj as PyObjectRef
 }
 
 /// Create one of Python 3.14's direct function member descriptors.
@@ -873,7 +878,7 @@ pub unsafe fn w_member_get_cls(obj: PyObjectRef) -> PyObjectRef {
 /// Two remembered-set notifications, because the descriptor can be either
 /// shape: the prebuilt-family bit covers a descriptor that predates the
 /// managed-allocation hooks and so fell back to `malloc_typed`, and the write
-/// barrier covers the ordinary `allocate_stable` case, where an old descriptor
+/// barrier covers the ordinary managed allocation, where an old descriptor
 /// gaining a young or unmarked `w_cls` must re-enter the collector's worklist.
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime

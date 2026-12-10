@@ -52,9 +52,27 @@ fn import_module(name: &str) -> Result<PyObjectRef, PyError> {
 /// dict itself is what gives the same reachability: resolving
 /// `sys.modules['_warnings']` per access would put a lookup on the path of
 /// every warning and would lose the state the moment app code rebinds the
-/// name.  Module namespaces are Box-immortal, so the captured pointer stays
-/// valid and unmoved.
+/// name.
+///
+/// The dict is nursery-born (`malloc_typed_managed`). A store into this
+/// prebuilt slot is `remember_young_pointer_from_prebuilt`;
+/// [`walk_state_ns`] forwards the raw copy, matching `SYS_MODULES_DICT`.
 static STATE_NS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Forward the captured `_warnings` State namespace.
+///
+/// The same dict is also reachable as `_warnings.__dict__`, but this cell
+/// holds an independent raw copy. A collection relocates the dict and
+/// leaves the cell pointing at the vacated slot unless it is rewritten here.
+pub(crate) fn walk_state_ns(visitor: &mut dyn FnMut(&mut PyObjectRef)) {
+    use std::sync::atomic::Ordering;
+    let mut dict = STATE_NS.load(Ordering::Acquire) as PyObjectRef;
+    if dict.is_null() {
+        return;
+    }
+    visitor(&mut dict);
+    STATE_NS.store(dict as usize, Ordering::Release);
+}
 
 /// The captured `State` namespace, or `PY_NULL` before the module is built —
 /// the single read seam every traced reader of `STATE_NS` goes through.
@@ -1172,6 +1190,7 @@ crate::py_module! {
             );
             crate::__pyre_put_new!(ns_slot, "warn", function);
         }
+        pyre_object::gc_roots::mark_prebuilt_roots_dirty();
         STATE_NS.store(ns() as usize, std::sync::atomic::Ordering::Release);
     },
 }

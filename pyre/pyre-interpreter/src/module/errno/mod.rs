@@ -29,13 +29,20 @@ pyre_interpreter::py_module! {
         // collection anywhere in that run relocates the dict — being reachable
         // from the module namespace keeps it alive but does not hold it still
         // — so the word lives in a root slot and is read back for every
-        // insertion.  `ns` is a module dict, which is allocated stable, so it
-        // stays valid across the same run.
+        // insertion.  The module dict itself is `malloc_fixedsize` and
+        // moves too (`w_module_dict_new`); pin it before `w_dict_new`
+        // and reload it at every store (`shadowstack.py` `pop_roots`).
         let roots = pyre_object::gc_roots::push_roots();
-        let errorcode_slot = roots.base();
+        let extra_ns_slot = roots.base();
+        let _ = roots.pin_root(ns);
+        let errorcode_slot = extra_ns_slot + 1;
         let _ = roots.pin_root(pyre_object::w_dict_new());
-        crate::__pyre_store!(ns, "errorcode", roots.get(errorcode_slot));
+        {
+            let mut ns = roots.get(extra_ns_slot);
+            crate::__pyre_store!(ns, "errorcode", roots.get(errorcode_slot));
+        }
         let mut store = |name: &str, value: i64| {
+            let mut ns = roots.get(extra_ns_slot);
             crate::__pyre_store!(ns, name, pyre_object::w_int_new(value));
             // Call arguments evaluate left to right, so the key and the value
             // are built first: reading the dict slot inline with them would

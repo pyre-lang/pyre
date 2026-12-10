@@ -1746,6 +1746,22 @@ unsafe fn pyframe_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut ma
     f(&mut frame.ob_header.w_class as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
     f(&mut frame.f_backref as *mut *mut PyFrame as *mut majit_ir::GcRef);
     f(&mut frame.pycode as *mut *const () as *mut majit_ir::GcRef);
+    // The extra-area stdalloc walker names `PyCode.w_globals` (and the
+    // other enrolled code slots) after the `pycode` pointer. A GC frame
+    // stops that walker, so the same interiors have to be named here:
+    // an old code object is not entered during a minor unless it sits
+    // on the remembered set, and `get_w_globals` reads `pycode.w_globals`
+    // when the debug payload has no override.
+    if !frame.pycode.is_null() {
+        unsafe {
+            pyre_interpreter::eval::walk_enrolled_code_roots(
+                frame.pycode as pyre_object::PyObjectRef,
+                &mut |slot: &mut majit_ir::GcRef| {
+                    f(slot as *mut majit_ir::GcRef);
+                },
+            );
+        }
+    }
     f(&mut frame.vable_token as *mut usize as *mut majit_ir::GcRef);
 
     // locals_cells_stack_w: visit the field slot for every GC array so both
@@ -1830,32 +1846,23 @@ unsafe fn pyframe_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut ma
                     as *mut majit_ir::GcRef,
             );
         }
-        // A GC-managed payload forwards its own fields, whatever generation
-        // it is in: FRAME_DEBUG_DATA_GC_TYPE_ID declares every PyObjectRef
-        // offset, so `trace_and_update_object` walks them, and
-        // `remember_frame_debug_data` (both exits of `getorcreate_debug_data`,
-        // plus `clone_debugdata_ptr` / `set_w_globals`) puts an old payload
-        // holding a young value into the remembered set. That is the shape
-        // of `FrameDebugData` upstream, a plain RPython instance whose
-        // `setfield_gc` stores are write-barriered by `transform_generic_set`;
-        // `PyFrame` carries no trace hook at all. The drain re-arms
-        // TRACK_YOUNG_PTRS unconditionally, so the barrier stays armed for
-        // the next store.
-        //
-        // Walking a managed payload's fields from here as well would hand
-        // the collector slots it does not own — an extra area whose header
-        // the barrier, not this hook, is responsible for. Only a raw
-        // `malloc_raw` payload, which has no GC header and is never entered
-        // by `trace_and_update_object`, still needs the in-place walk.
-        let walk_fields = !managed;
-        if walk_fields {
-            let d = unsafe { &mut *frame.debugdata };
-            f(&mut d.w_globals as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-            f(&mut d.w_locals as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-            f(&mut d.w_extra_locals as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-            f(&mut d.w_f_trace as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-            f(&mut d.hidden_operationerr as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-        }
+        // Scan the payload fields after the managed slot is forwarded so
+        // `frame.debugdata` is the live block. A GC-managed old payload is
+        // not entered during a minor unless it sits on the remembered set;
+        // `FrameDebugData::init` fills `w_globals` at birth rather than
+        // through a setfield, so that set can miss. The extra-area stdalloc
+        // walker already names these slots; this is the same list for a
+        // header-tagged frame. A young payload is also scanned by its
+        // FRAME_DEBUG_DATA_GC_TYPE_ID offset walker; a second visit of an
+        // already-forwarded child is a no-op. A raw `malloc_raw` payload
+        // has no GC header and is never entered by `trace_and_update_object`,
+        // so this walk is its only forwarding path.
+        let d = unsafe { &mut *frame.debugdata };
+        f(&mut d.w_globals as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
+        f(&mut d.w_locals as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
+        f(&mut d.w_extra_locals as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
+        f(&mut d.w_f_trace as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
+        f(&mut d.hidden_operationerr as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
     }
 }
 

@@ -179,12 +179,13 @@ pyre_interpreter::py_module! {
         "get_hot_code"             / 0 = |_| Ok(w_list_new(vec![])),
     },
     extra_init: |ns| {
-        if let Some(function) = unsafe { pyre_object::w_dict_getitem_str(ns, "stack_effect") } {
-            let mut function = crate::gateway::function_set_null_positional_defaults(function, 1);
-            function = crate::function_set_kwonly_default_pairs(
-                function,
-                &[("jump", pyre_object::w_none())],
-            );
+        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "stack_effect") } {
+            function = pyre_object::with_roots!(ns => {
+                crate::function_set_kwonly_default_pairs(
+                    crate::gateway::function_set_null_positional_defaults(function, 1),
+                    &[("jump", pyre_object::w_none())],
+                )
+            });
             crate::__pyre_store!(ns, "stack_effect", function);
         }
         // `Python/bytecodes.c` exposes `ENABLE_SPECIALIZATION`; pyre has no

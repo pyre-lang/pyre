@@ -2450,7 +2450,11 @@ impl BlackholeInterpreter {
                     }
                     return BhRunOutcome::ContinueRunningNormally(args);
                 }
-                Err(DispatchError::RaiseException { exc, .. }) => {
+                Err(DispatchError::RaiseException {
+                    exc,
+                    resume_position,
+                    ..
+                }) => {
                     // blackhole.py: except Exception → handle_exception_in_frame
                     if trace {
                         crate::debug::log_one(
@@ -2458,6 +2462,10 @@ impl BlackholeInterpreter {
                             &format!("exception at pos={pos_before} exc=0x{exc:x}"),
                         );
                     }
+                    // Same post-op cursor the specialized opcode match
+                    // writes: `catch_exception` sits after the residual
+                    // `-live-` (`_get_method` except Exception).
+                    self.position = resume_position;
                     if self.handle_exception_in_frame(exc) {
                         // Handler found, continue execution at handler target
                         position = self.position;

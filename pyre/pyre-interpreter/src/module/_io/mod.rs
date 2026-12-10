@@ -1910,7 +1910,9 @@ crate::py_module! {
         let _ = pyre_object::gc_roots::pin_root(ns);
         ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
         if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "open") } {
-            function = crate::gateway::function_set_null_positional_defaults(function, 7);
+            function = pyre_object::with_roots!(ns => {
+                crate::gateway::function_set_null_positional_defaults(function, 7)
+            });
             crate::__pyre_store!(ns, "open", function);
         }
         // `Modules/_io/_iomodule.c`:

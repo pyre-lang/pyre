@@ -721,7 +721,9 @@ cmp_to_key = staticmethod(cmp_to_key)
     },
     extra_init: |ns| {
         if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "reduce") } {
-            function = pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1);
+            function = pyre_object::with_roots!(ns => {
+                pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1)
+            });
             pyre_interpreter::__pyre_store!(ns, "reduce", function);
         }
         let Some(partial_cls) = (unsafe { pyre_object::w_dict_getitem_str(ns, "partial") }) else {

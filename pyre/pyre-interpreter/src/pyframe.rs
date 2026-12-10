@@ -4418,6 +4418,26 @@ impl PyFrame {
         Ok(())
     }
 
+    /// Write already-forwarded globals/locals into the debug snapshot.
+    ///
+    /// `get_w_globals` / `get_w_locals` read these fields when debugdata
+    /// exists (`pyframe.py`). A collection that moved the mapping must
+    /// update this copy; the code object's `w_globals` slot is a different
+    /// word.
+    pub fn refresh_debug_mappings(&mut self, w_globals: PyObjectRef, w_locals: PyObjectRef) {
+        if self.debugdata.is_null() {
+            return;
+        }
+        let d = unsafe { &mut *self.debugdata };
+        if !w_globals.is_null() {
+            d.w_globals = w_globals;
+        }
+        if !w_locals.is_null() {
+            d.w_locals = w_locals;
+        }
+        remember_frame_debug_data(self.debugdata);
+    }
+
     /// pyframe.py get_w_f_trace
     #[inline]
     pub fn get_w_f_trace(&self) -> PyObjectRef {
@@ -5076,12 +5096,21 @@ impl PyFrame {
         // construction; `createframe_obj` publishes `w_globals` to the code
         // on its first use, or stores a later distinct dictionary on the
         // frame's debug data, and both locations root it once they return.
+        // `box_code_object` collects; reload the pins (`shadowstack.py`
+        // `pop_roots`) instead of the pre-allocation locals.
         let _root = pyre_object::gc_roots::push_roots();
+        let ec_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(execution_context.as_ptr() as PyObjectRef);
-        let w_globals = pyre_object::gc_roots::pin_root(w_globals);
+        let globals_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_globals);
         let w_code = pyre_object::gc_roots::pin_root(crate::box_code_object(code)?);
-        let ctx_ptr = execution_context.as_ptr();
-        crate::createframe_obj(w_code as *const (), w_globals, ctx_ptr, None)
+        let ctx_ptr = pyre_object::gc_roots::shadow_stack_get(ec_slot) as *const PyExecutionContext;
+        crate::createframe_obj(
+            w_code as *const (),
+            pyre_object::gc_roots::shadow_stack_get(globals_slot),
+            ctx_ptr,
+            None,
+        )
     }
 
     /// PyPy `space.createframe(code, w_globals, None)` for an already wrapped

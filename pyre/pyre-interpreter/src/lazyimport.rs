@@ -1078,21 +1078,25 @@ fn is_module_level_frame() -> bool {
 }
 
 fn check_lazy_import_compatibility(
-    mut globals: PyObjectRef,
-    mut name: PyObjectRef,
+    globals: PyObjectRef,
+    name: PyObjectRef,
     level: i32,
 ) -> Result<bool, crate::PyError> {
+    let globals_anchor = ShadowGcRef::new(globals);
+    let name_anchor = ShadowGcRef::new(name);
+    let globals = globals_anchor.get();
     if globals.is_null() || unsafe { is_none(globals) } {
         return Ok(false);
     }
-    let Some(lazy_modules) = pyre_object::with_roots!(globals, name => {
-        crate::baseobjspace::finditem_str(globals, "__lazy_modules__")
-    })?
+    let Some(lazy_modules) =
+        crate::baseobjspace::finditem_str(globals_anchor.get(), "__lazy_modules__")?
     else {
         return Ok(false);
     };
     let mut lazy_modules = lazy_modules;
-    let abs = pyre_object::with_roots!(lazy_modules => import_abs_name(name, globals, level))?;
+    let abs = pyre_object::with_roots!(lazy_modules => {
+        import_abs_name(name_anchor.get(), globals_anchor.get(), level)
+    })?;
     crate::baseobjspace::contains(lazy_modules, abs)
 }
 
@@ -1468,6 +1472,31 @@ pub fn lazy_import_module_level(
     Ok(res)
 }
 
+/// Pin a GCREF on the collector shadow stack (`FrameAnchor`'s channel).
+/// Phase 1b `walk_roots` forwards it; `pyre_object` extra-area pins are
+/// a second copy that a nested `with_roots` can drop.
+struct ShadowGcRef {
+    depth: usize,
+}
+
+impl ShadowGcRef {
+    fn new(obj: PyObjectRef) -> Self {
+        Self {
+            depth: majit_gc::shadow_stack::push(majit_ir::GcRef(obj as usize)),
+        }
+    }
+
+    fn get(&self) -> PyObjectRef {
+        majit_gc::shadow_stack::get(self.depth).0 as PyObjectRef
+    }
+}
+
+impl Drop for ShadowGcRef {
+    fn drop(&mut self) {
+        majit_gc::shadow_stack::try_pop_to(self.depth);
+    }
+}
+
 fn level_from_obj(level: PyObjectRef) -> Result<i32, crate::PyError> {
     if level.is_null() || unsafe { is_none(level) } {
         return Ok(0);
@@ -1497,25 +1526,41 @@ pub fn eval_lazy_import_name(
 ) -> Result<PyObjectRef, crate::PyError> {
     let mut lazy = explicit_lazy;
     let mode = crate::module::sys::state::lazy_imports_mode();
+    // The frame is `malloc_fixedsize` and can move. Reload it before
+    // every `get_w_globals` / `get_w_locals` read.
+    let _frame_anchor = crate::eval::FrameAnchor::new(frame);
     if mode == LAZY_ALL && !lazy {
-        lazy = is_module_level_frame_of(frame);
+        lazy = is_module_level_frame_of(unsafe { &*_frame_anchor.live() });
     } else if mode == LAZY_NORMAL {
         // keep the IMPORT_NAME explicit-lazy bit
     }
-    if !lazy && is_module_level_frame_of(frame) {
-        let mut globals = frame.get_w_globals();
-        let level = pyre_object::with_roots!(fromlist, globals, level_obj, name => {
-            level_from_obj(level_obj)
-        })?;
-        lazy = pyre_object::with_roots!(fromlist, level_obj, name => {
-            check_lazy_import_compatibility(globals, name, level)
-        })?;
+    if !lazy && is_module_level_frame_of(unsafe { &*_frame_anchor.live() }) {
+        let globals = unsafe { (*_frame_anchor.live()).get_w_globals() };
+        // Pin on the collector shadow stack before any other root query:
+        // `pin_roots` normalize is a safepoint. Phase 1b `walk_roots`
+        // forwards this word (`shadowstack.py` / `FrameAnchor`).
+        let globals_anchor = ShadowGcRef::new(globals);
+        let compat = pyre_object::gc_roots::push_roots();
+        let base = compat.pin_roots(&[fromlist, globals_anchor.get(), level_obj, name]);
+        let level = level_from_obj(compat.get(base + 2))?;
+        fromlist = compat.get(base);
+        level_obj = compat.get(base + 2);
+        name = compat.get(base + 3);
+        lazy = check_lazy_import_compatibility(globals_anchor.get(), compat.get(base + 3), level)?;
+        fromlist = compat.get(base);
+        level_obj = compat.get(base + 2);
+        name = compat.get(base + 3);
     }
     if !lazy {
-        return crate::importing::import_name(frame, name, fromlist, level_obj);
+        return crate::importing::import_name(
+            unsafe { &mut *_frame_anchor.live() },
+            name,
+            fromlist,
+            level_obj,
+        );
     }
     let mut builtins = pyre_object::with_roots!(fromlist, level_obj, name => {
-        builtins_mapping_from_frame(frame)
+        builtins_mapping_from_frame(unsafe { &*_frame_anchor.live() })
     });
     let lazy_import_func = if builtins.is_null() {
         None
@@ -1528,15 +1573,15 @@ pub fn eval_lazy_import_name(
         crate::PyError::new(crate::PyErrorKind::ImportError, "__lazy_import__ not found")
     })?;
     if is_default_lazy_import(lazy_import_func) {
-        let mut globals = frame.get_w_globals();
-        let mut locals = crate::importing::import_locals(frame);
+        let mut globals = unsafe { (*_frame_anchor.live()).get_w_globals() };
+        let mut locals = crate::importing::import_locals(unsafe { &*_frame_anchor.live() });
         let level = pyre_object::with_roots!(builtins, fromlist, globals, locals, name => {
             level_from_obj(level_obj)
         })?;
         return lazy_import_module_level(name, builtins, globals, locals, fromlist, level);
     }
-    let globals = frame.get_w_globals();
-    let locals = crate::importing::import_locals(frame);
+    let globals = unsafe { (*_frame_anchor.live()).get_w_globals() };
+    let locals = crate::importing::import_locals(unsafe { &*_frame_anchor.live() });
     crate::call::call_function_impl_result(
         lazy_import_func,
         &[name, globals, locals, fromlist, level_obj],

@@ -42,10 +42,25 @@ fn run_harness(program: &str, name: &str) -> Result<(), String> {
     let mut frame = PyFrame::new_with_context(code, execution_context)
         .map_err(|e| format!("frame setup error: {}", e.message_text()))?;
 
-    let canonical = frame.get_w_globals();
-    let main_module =
-        pyre_object::w_module_new_aliasing_dict(pyre_object::w_str_new("__main__"), canonical);
-    importing::set_sys_module("__main__", main_module);
+    // Reuse the canonical globals dict as the __main__ module's dict so
+    // `globals()` / `function.__globals__` share one identity
+    // (`run_source` parity). `w_str_new` / `w_module_new_aliasing_dict`
+    // collect; pin the dict first (`w_module_dict_new` is
+    // `malloc_fixedsize`).
+    let _main_roots = pyre_object::gc_roots::push_roots();
+    let canonical_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(frame.get_w_globals());
+    let name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new("__main__"));
+    let module_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_module_new_aliasing_dict(
+        pyre_object::gc_roots::shadow_stack_get(name_slot),
+        pyre_object::gc_roots::shadow_stack_get(canonical_slot),
+    ));
+    importing::set_sys_module(
+        "__main__",
+        pyre_object::gc_roots::shadow_stack_get(module_slot),
+    );
 
     // An `AssertionError` a program raises is object-backed, so its `message`
     // field is empty and only `message_text` derives the text from

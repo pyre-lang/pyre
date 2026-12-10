@@ -144,12 +144,12 @@ fn kwargs_get_empty_storage_is_newtuple_of_empty_vecs() {
     );
 }
 
-/// `gc_alloc_young_storage_box` is one `dont_look_inside` body
+/// `gc_alloc_nursery_storage_box` is one `dont_look_inside` body
 /// (`monomorphize: false`). Every `get_empty_storage` young-box call
 /// goes through an `__inst_` copy (`annlowlevel.specialize` /
 /// `getfunctionptr`); kwargs Tuple storage is the one boxed shape.
 #[test]
-fn gc_alloc_young_storage_box_gets_one_residual_per_storage_shape() {
+fn gc_alloc_nursery_storage_box_gets_one_residual_per_storage_shape() {
     let llbc = object_llbc();
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[llbc],
@@ -186,9 +186,9 @@ fn gc_alloc_young_storage_box_gets_one_residual_per_storage_shape() {
             let Some(leaf) = segments.last() else {
                 continue;
             };
-            if leaf == "gc_alloc_young_storage_box" {
+            if leaf == "gc_alloc_nursery_storage_box" {
                 unspecialized += 1;
-            } else if leaf.starts_with("gc_alloc_young_storage_box__inst_") {
+            } else if leaf.starts_with("gc_alloc_nursery_storage_box__inst_") {
                 inst_leaves.insert(leaf.clone());
             }
         }
@@ -269,11 +269,11 @@ fn gc_alloc_young_storage_box_gets_one_residual_per_storage_shape() {
 }
 
 /// `specialize.py` `specialize_argtype`: the `__inst_` copy of
-/// `gc_alloc_young_storage_box` (`dont_look_inside`, `*mut T`) carries
+/// `gc_alloc_nursery_storage_box` (`dont_look_inside`, `*mut T`) carries
 /// the residual token of the substituted kwargs storage output. The
 /// generic template stays `None`. kwargs storage is unrooted `ref`.
 #[test]
-fn gc_alloc_young_storage_box_inst_gets_substituted_return_token() {
+fn gc_alloc_nursery_storage_box_inst_gets_substituted_return_token() {
     let llbc = object_llbc();
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[llbc],
@@ -284,15 +284,15 @@ fn gc_alloc_young_storage_box_inst_gets_substituted_return_token() {
             "gc_storage",
             "identitydict",
         ],
-        &["get_empty_storage", "gc_alloc_young_storage_box"],
+        &["get_empty_storage", "gc_alloc_nursery_storage_box"],
     )
-    .expect("lower get_empty_storage callers and young-box residual");
+    .expect("lower get_empty_storage callers and nursery-box residual");
 
     let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
     let generic = program
         .functions
         .iter()
-        .find(|f| f.name.rsplit("::").next() == Some("gc_alloc_young_storage_box"));
+        .find(|f| f.name.rsplit("::").next() == Some("gc_alloc_nursery_storage_box"));
     if let Some(generic) = generic {
         assert!(
             generic.return_class_root.is_none() && generic.graph().return_class_root.is_none(),
@@ -305,7 +305,7 @@ fn gc_alloc_young_storage_box_inst_gets_substituted_return_token() {
         f.name
             .rsplit("::")
             .next()
-            .is_some_and(|leaf| leaf.starts_with("gc_alloc_young_storage_box__inst_"))
+            .is_some_and(|leaf| leaf.starts_with("gc_alloc_nursery_storage_box__inst_"))
     });
     // Unrooted `ref` keeps the template stub (`materialize_residual_inst`).
     let subject = inst.or(generic).expect(&format!(

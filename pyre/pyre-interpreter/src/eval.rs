@@ -984,6 +984,47 @@ unsafe fn is_stdalloc_fallback_pyframe(frame: *mut PyFrame) -> bool {
     unsafe { (*majit_gc::header::header_of(frame as usize)).type_id() == 0 }
 }
 
+/// Enrolled `PyCode.w_globals` / debugdata mappings for a collector-owned
+/// `PyFrame`. `get_w_globals` reads those slots, and an old GC frame is not
+/// field-walked during a minor unless it is remembered — the extra-area
+/// `CURRENT_FRAME` root (or a vref's `forced` frame) is the edge that
+/// names them.
+unsafe fn walk_gc_pyframe_enrolled_globals(
+    frame: *mut PyFrame,
+    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
+) {
+    if frame.is_null() {
+        return;
+    }
+    unsafe {
+        let pycode_slot = &mut (*frame).pycode as *mut *const ();
+        visitor(&mut *(pycode_slot as *mut majit_ir::GcRef));
+        if !(*frame).debugdata.is_null()
+            && pyre_object::gc_hook::try_gc_owns_object(
+                (*frame).debugdata as pyre_object::gc_hook::GCREF,
+            )
+        {
+            let debugdata_slot =
+                &mut (*frame).debugdata as *mut *mut crate::pyframe::FrameDebugData;
+            visitor(&mut *(debugdata_slot as *mut majit_ir::GcRef));
+        }
+        // Snapshot the (possibly forwarded) words, then drop `frame` before
+        // `walk_enrolled_code_roots`. That call is opaque to the reachability
+        // scan; a live `*mut PyFrame` across it is a `frames_unresolved_calls`
+        // row (`gc-root-reachability` frame scan).
+        let pycode = (*frame).pycode;
+        let debugdata = (*frame).debugdata;
+        if !pycode.is_null() {
+            walk_enrolled_code_roots(pycode as PyObjectRef, visitor);
+        }
+        if !debugdata.is_null() {
+            let d = &mut *debugdata;
+            visitor(&mut *(&mut d.w_globals as *mut PyObjectRef as *mut majit_ir::GcRef));
+            visitor(&mut *(&mut d.w_locals as *mut PyObjectRef as *mut majit_ir::GcRef));
+        }
+    }
+}
+
 /// Continue only through the non-GC fallback frame chain.
 ///
 /// A managed `PyFrame` or `JitVirtualRef` has already been exposed through the
@@ -1193,14 +1234,38 @@ pub unsafe fn walk_pyframe_roots_area(
             // `f_backref` at `PYFRAME_F_BACKREF_OFFSET` past that object.
             if unsafe { forward_virtual_ref_forced(frame as pyre_object::gc_hook::GCREF, visitor) }
             {
+                // The slot visitor forwarded `vref.forced`. The forced
+                // frame may be old; name the same enrolled globals the
+                // GC-frame branch walks so `get_w_globals` does not read
+                // a from-space module dict (`pyopcode.py IMPORT_NAME`).
+                unsafe {
+                    let vref = frame as *mut majit_metainterp::virtualref::JitVirtualRef;
+                    let forced = (*vref).forced as *mut PyFrame;
+                    // `forced` may be a sentinel (`0x1000` in the unit
+                    // test) or another non-heap word. Read the header
+                    // only after the collector claims the address.
+                    if pyre_object::gc_hook::try_gc_owns_object(
+                        forced as pyre_object::gc_hook::GCREF,
+                    ) && !majit_metainterp::virtualref::ptr_is_virtual_ref(
+                        forced as pyre_object::gc_hook::GCREF,
+                    ) && (*majit_gc::header::header_of(forced as usize)).type_id()
+                        == crate::pyframe::PYFRAME_GC_TYPE_ID
+                    {
+                        walk_gc_pyframe_enrolled_globals(forced, visitor);
+                    }
+                }
                 break;
             }
             // A collector-owned PyFrame or any other non-zero type_id was
             // exposed by the CURRENT_FRAME slot (or by the preceding raw
-            // frame's f_backref slot). Stop here and let the type tracer
-            // follow its fields after the gray/remembered-set phase. Same
-            // predicate as `raw_chain_next_frame`.
+            // frame's f_backref slot). Stop the stdalloc field walk here so
+            // the type tracer owns the rest of the interiors. An old GC
+            // frame is not entered during a minor unless it sits on the
+            // remembered set, and `get_w_globals` reads `pycode.w_globals`
+            // when the debug payload has no override — the same enrolled
+            // code / debugdata slots the stdalloc walk names below.
             if unsafe { !is_stdalloc_fallback_pyframe(frame) } {
+                unsafe { walk_gc_pyframe_enrolled_globals(frame, visitor) };
                 break;
             }
             let _stdalloc = majit_gc::shadow_stack::extra_area_scope("pyframe.stdalloc");
@@ -1576,6 +1641,9 @@ fn walk_global_prebuilt_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
         // gated walk visits those static slots once. Immortal modules
         // themselves are traced through `prebuilt_root_objects`.
         crate::importing::walk_process_import_roots(&mut forward);
+        // `_warnings` State namespace is another process-owned raw copy of a
+        // nursery-movable module dict (`space.fromcache(State)` analog).
+        crate::module::_warnings::walk_state_ns(&mut forward);
     }
     if is_minor {
         pyre_object::gc_roots::clear_prebuilt_roots_dirty();
@@ -5180,29 +5248,52 @@ impl OpcodeStepExecutor for PyFrame {
         self.call_module_helper("_typing", helper, &[arg1, arg2])
     }
 
-    fn import_name(&mut self, name: &str, nameindex: usize, flags: u32) -> Result<(), PyError> {
+    fn import_name(&mut self, _name: &str, nameindex: usize, flags: u32) -> Result<(), PyError> {
         // `pyopcode.py IMPORT_NAME`: the popped fromlist / level stay
         // livevars across `getname_w` and `__import__`.  `intern_str_value`
         // (the no-table fallback of `w_code_getname_w_or_new`) and the
         // import itself both collect, so the copies must sit on the
         // shadow stack the way `build_interpolation_op` roots its pops.
-        // Pass `self` into `importing::import_name` / `eval_lazy_import_name`:
-        // a reloaded frame (`FrameAnchor.live` or `pin_root`+`get`) as that
-        // argument Skips `importing::import_name`. The anchor covers the
-        // push after `__import__` (`shadowstack.py` pop_roots).
+        // Pass `self` into `importing::import_name`: a reloaded frame
+        // (`FrameAnchor.live` or `pin_root`+`get`) as that argument Skips
+        // `importing::import_name`. The anchor covers the push after
+        // `__import__` (`shadowstack.py` pop_roots).
         let _import_roots = pyre_object::gc_roots::push_roots();
         let fromlist_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(self.pop());
         let flag_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(self.pop());
+        // Frame first: `getname_u` / `w_code_getname_w_or_new` collect.
+        // `pyopcode.py IMPORT_NAME` reads `get_w_globals` after `getname_w`;
+        // the frame livevar is what makes that safe upstream. Do not write
+        // the mapping into `debugdata.w_globals` — that slot is an override
+        // only, and `get_w_globals` would then read a second word the
+        // payload may not forward.
         let anchor = FrameAnchor::new(self);
-        let w_modulename =
-            unsafe { crate::pycode::w_code_getname_w_or_new(self.getcode_w(), nameindex, name) };
+        let _ = pyre_object::gc_roots::pin_root(unsafe { (*anchor.live()).get_w_globals() });
+        let locals_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(unsafe { (*anchor.live()).get_w_locals() });
+        let name = unsafe { (*anchor.live()).getname_u(nameindex)? };
+        let w_modulename = unsafe {
+            crate::pycode::w_code_getname_w_or_new((*anchor.live()).getcode_w(), nameindex, name)
+        };
         let name_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_modulename);
+        unsafe {
+            (*anchor.live()).refresh_debug_mappings(
+                pyre_object::PY_NULL,
+                pyre_object::gc_roots::shadow_stack_get(locals_slot),
+            );
+        }
+        // `w_code_getname_w_or_new` can collect. The frame is
+        // `malloc_fixedsize` and may move; `self` is then from-space.
+        // `eval_lazy_import_name` is already `dont_look_inside`, so
+        // reloading through the anchor does not Skip a looked-inside
+        // graph. `importing::import_name` still takes `self` so the
+        // prepass does not Skip that body.
         let w_obj = if flags & 2 == 0 {
             crate::lazyimport::eval_lazy_import_name(
-                self,
+                unsafe { &mut *anchor.live() },
                 pyre_object::gc_roots::shadow_stack_get(name_slot),
                 pyre_object::gc_roots::shadow_stack_get(fromlist_slot),
                 pyre_object::gc_roots::shadow_stack_get(flag_slot),

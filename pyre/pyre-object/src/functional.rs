@@ -53,18 +53,37 @@ pub fn w_enumerate_new(
 ) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let base = crate::gc_roots::pin_roots(&[w_iter_or_list, w_index, w_subtype]);
-    W_Enumerate::allocate_instance(
-        W_Enumerate {
-            ob: PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
+    let w_subtype = crate::gc_roots::shadow_stack_get(base + 2);
+    if !w_subtype.is_null()
+        && !std::ptr::eq(w_subtype, crate::pyobject::get_instantiate(&ENUMERATE_TYPE))
+    {
+        return W_Enumerate::allocate_instance(
+            W_Enumerate {
+                ob: PyObject {
+                    ob_type: std::ptr::null(),
+                    w_class: std::ptr::null_mut(),
+                },
+                w_iter_or_list: crate::gc_roots::shadow_stack_get(base),
+                index: start,
+                w_index: crate::gc_roots::shadow_stack_get(base + 1),
             },
-            w_iter_or_list: crate::gc_roots::shadow_stack_get(base),
-            index: start,
-            w_index: crate::gc_roots::shadow_stack_get(base + 1),
+            w_subtype,
+        );
+    }
+    let obj = crate::lltype::malloc_typed_managed(W_Enumerate {
+        ob: PyObject {
+            ob_type: &ENUMERATE_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&ENUMERATE_TYPE),
         },
-        crate::gc_roots::shadow_stack_get(base + 2),
-    )
+        w_iter_or_list: crate::gc_roots::shadow_stack_get(base),
+        index: start,
+        w_index: crate::gc_roots::shadow_stack_get(base + 1),
+    }) as PyObjectRef;
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
+    crate::gc_hook::maybe_register_finalizer(obj);
+    obj
 }
 
 /// # Safety
@@ -233,17 +252,35 @@ pub fn w_reversed_new(
 ) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let base = crate::gc_roots::pin_roots(&[w_sequence, w_subtype]);
-    W_ReversedIterator::allocate_instance(
-        W_ReversedIterator {
-            ob: PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
+    let w_subtype = crate::gc_roots::shadow_stack_get(base + 1);
+    if !w_subtype.is_null()
+        && !std::ptr::eq(w_subtype, crate::pyobject::get_instantiate(&REVERSED_TYPE))
+    {
+        return W_ReversedIterator::allocate_instance(
+            W_ReversedIterator {
+                ob: PyObject {
+                    ob_type: std::ptr::null(),
+                    w_class: std::ptr::null_mut(),
+                },
+                w_sequence: crate::gc_roots::shadow_stack_get(base),
+                remaining,
             },
-            w_sequence: crate::gc_roots::shadow_stack_get(base),
-            remaining,
+            w_subtype,
+        );
+    }
+    let obj = crate::lltype::malloc_typed_managed(W_ReversedIterator {
+        ob: PyObject {
+            ob_type: &REVERSED_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&REVERSED_TYPE),
         },
-        crate::gc_roots::shadow_stack_get(base + 1),
-    )
+        w_sequence: crate::gc_roots::shadow_stack_get(base),
+        remaining,
+    }) as PyObjectRef;
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
+    crate::gc_hook::maybe_register_finalizer(obj);
+    obj
 }
 
 /// # Safety
@@ -324,18 +361,36 @@ pub fn w_map_new(
 ) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let base = crate::gc_roots::pin_roots(&[w_fun, w_iterators, w_subtype]);
-    W_Map::allocate_instance(
-        W_Map {
-            ob: PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
+    let w_subtype = crate::gc_roots::shadow_stack_get(base + 2);
+    if !w_subtype.is_null() && !std::ptr::eq(w_subtype, crate::pyobject::get_instantiate(&MAP_TYPE))
+    {
+        return W_Map::allocate_instance(
+            W_Map {
+                ob: PyObject {
+                    ob_type: std::ptr::null(),
+                    w_class: std::ptr::null_mut(),
+                },
+                w_fun: crate::gc_roots::shadow_stack_get(base),
+                w_iterators: crate::gc_roots::shadow_stack_get(base + 1),
+                strict,
             },
-            w_fun: crate::gc_roots::shadow_stack_get(base),
-            w_iterators: crate::gc_roots::shadow_stack_get(base + 1),
-            strict,
+            w_subtype,
+        );
+    }
+    let obj = crate::lltype::malloc_typed_managed(W_Map {
+        ob: PyObject {
+            ob_type: &MAP_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&MAP_TYPE),
         },
-        crate::gc_roots::shadow_stack_get(base + 2),
-    )
+        w_fun: crate::gc_roots::shadow_stack_get(base),
+        w_iterators: crate::gc_roots::shadow_stack_get(base + 1),
+        strict,
+    }) as PyObjectRef;
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
+    crate::gc_hook::maybe_register_finalizer(obj);
+    obj
 }
 
 /// # Safety

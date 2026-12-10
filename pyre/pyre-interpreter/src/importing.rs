@@ -5130,6 +5130,8 @@ fn exec_code_module(
 #[doc(hidden)]
 pub trait AppleveldefNamespace {
     fn store(&mut self, name: &str, value: PyObjectRef) -> Result<(), crate::PyError>;
+    fn as_obj(&self) -> PyObjectRef;
+    fn set_obj(&mut self, live: PyObjectRef);
 }
 
 impl AppleveldefNamespace for PyObjectRef {
@@ -5158,7 +5160,16 @@ impl AppleveldefNamespace for PyObjectRef {
             name,
             pyre_object::gc_roots::shadow_stack_get(stored_slot),
         );
+        *self = pyre_object::gc_roots::shadow_stack_get(ns_slot);
         Ok(())
+    }
+
+    fn as_obj(&self) -> PyObjectRef {
+        *self
+    }
+
+    fn set_obj(&mut self, live: PyObjectRef) {
+        *self = live;
     }
 }
 
@@ -5220,6 +5231,10 @@ pub fn appleveldef_install_seeded(
     // the store.
     let cache_key = format!("applevel.{modname}.{filename}");
     let _root = pyre_object::gc_roots::push_roots();
+    // The module dict is `malloc_fixedsize` and can move during compile /
+    // `execute_frame`. Reload it before each `store`.
+    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(ns.as_obj());
     let seed_base = if seed.is_empty() {
         0
     } else {
@@ -5297,7 +5312,9 @@ pub fn appleveldef_install_seeded(
             )
         } {
             Some(val) => {
+                ns.set_obj(pyre_object::gc_roots::shadow_stack_get(ns_slot));
                 ns.store(name, val)?;
+                pyre_object::gc_roots::shadow_stack_set(ns_slot, ns.as_obj());
             }
             None => panic!("appleveldef `{filename}`: name `{name}` not bound by source"),
         }

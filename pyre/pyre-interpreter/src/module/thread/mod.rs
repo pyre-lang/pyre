@@ -3080,10 +3080,12 @@ crate::py_module! {
         if let Some(mut function) =
             unsafe { pyre_object::w_dict_getitem_str(ns, "start_joinable_thread") }
         {
-            function = crate::gateway::function_set_positional_defaults(
-                function,
-                &[pyre_object::w_none(), pyre_object::w_bool_from(true)],
-            );
+            function = pyre_object::with_roots!(ns => {
+                crate::gateway::function_set_positional_defaults(
+                    function,
+                    &[pyre_object::w_none(), pyre_object::w_bool_from(true)],
+                )
+            });
             crate::__pyre_store!(ns, "start_joinable_thread", function);
         }
         // extra_init's `ns` is a copy of the outer pin; publish it into the

@@ -92,25 +92,7 @@ impl crate::lltype::GcType for Module {
 ///   case (`moduledef.py:106-108`, PyPy `Module(space, None, ...)`)
 ///   in which `Module.__init__` skips the `__name__` setitem.
 ///
-fn module_value(name: &str) -> Module {
-    // `pypy/interpreter/module.py Module.__init__` opens
-    // `w_dict = space.newdict(module=True)` per `dictmultiobject.py
-    // _newdict(module=True)`, which lands on `W_ModuleDictObject`
-    // (ModuleDictStrategy + cell-cache). Pyre routes through
-    // `w_module_dict_new`; `pypy/objspace/std/celldict.py` strategy semantics
-    // (`get_global_cache`, `invalidate_caches`,
-    // `switch_to_object_strategy`) cover the module surface.
-    let w_name = if name.is_empty() {
-        PY_NULL
-    } else {
-        crate::w_str_new(name)
-    };
-    let w_dict = crate::dictmultiobject::w_module_dict_new();
-    if !w_name.is_null() {
-        unsafe {
-            crate::dictmultiobject::w_dict_setitem_str(w_dict, "__name__", w_name);
-        }
-    }
+fn module_from_parts(w_name: PyObjectRef, w_dict: PyObjectRef) -> Module {
     Module {
         ob_header: PyObject {
             ob_type: &MODULE_TYPE as *const PyType,
@@ -130,7 +112,30 @@ fn module_value(name: &str) -> Module {
 /// (`incminimark.py` `remember_young_pointer`), and the collector traces
 /// it through `W_MODULE_GC_TYPE_ID` / `W_MODULE_GC_PTR_OFFSETS`.
 pub fn w_module_new(name: &str) -> PyObjectRef {
-    let obj = crate::lltype::malloc_typed_immortal(module_value(name)) as PyObjectRef;
+    let w_name = if name.is_empty() {
+        PY_NULL
+    } else {
+        crate::w_str_new(name)
+    };
+    let w_dict = crate::dictmultiobject::w_module_dict_new();
+    // The dict header and strategy are `malloc_fixedsize` and can
+    // move. Reload both locals after `setitem` (`framework.py` `pop_roots`)
+    // before the immortal birth stores them.
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_dict, w_name]);
+    if !crate::gc_roots::shadow_stack_get(base + 1).is_null() {
+        unsafe {
+            crate::dictmultiobject::w_dict_setitem_str(
+                crate::gc_roots::shadow_stack_get(base),
+                "__name__",
+                crate::gc_roots::shadow_stack_get(base + 1),
+            );
+        }
+    }
+    let obj = crate::lltype::malloc_typed_immortal(module_from_parts(
+        crate::gc_roots::shadow_stack_get(base + 1),
+        crate::gc_roots::shadow_stack_get(base),
+    )) as PyObjectRef;
     // Construction wrote the pointer fields with no per-store barrier.
     // One barrier behind the bulk write enrolls the immortal module in
     // `prebuilt_root_objects` (`incminimark.py` `remember_young_pointer`),
@@ -147,7 +152,27 @@ pub fn w_module_new(name: &str) -> PyObjectRef {
 /// objects flow into JIT traces as promoted constants (globals lookups,
 /// attribute caches), and a baked pointer must survive later collections.
 pub fn w_module_new_managed(name: &str) -> PyObjectRef {
-    crate::lltype::malloc_typed_stable(module_value(name)) as PyObjectRef
+    let w_name = if name.is_empty() {
+        PY_NULL
+    } else {
+        crate::w_str_new(name)
+    };
+    let w_dict = crate::dictmultiobject::w_module_dict_new();
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_dict, w_name]);
+    if !crate::gc_roots::shadow_stack_get(base + 1).is_null() {
+        unsafe {
+            crate::dictmultiobject::w_dict_setitem_str(
+                crate::gc_roots::shadow_stack_get(base),
+                "__name__",
+                crate::gc_roots::shadow_stack_get(base + 1),
+            );
+        }
+    }
+    crate::lltype::malloc_typed_stable(module_from_parts(
+        crate::gc_roots::shadow_stack_get(base + 1),
+        crate::gc_roots::shadow_stack_get(base),
+    )) as PyObjectRef
 }
 
 /// `typedef.py` `_getusercls(Module)`. The base payload stays at offset 0,
@@ -196,14 +221,16 @@ impl crate::lltype::GcType for ModuleUser {
 /// and a later minor collection has to forward it. The caller enqueues a
 /// finalizer when the subtype defines `__del__`.
 pub fn w_module_user_new(w_class: PyObjectRef) -> PyObjectRef {
+    let w_dict = crate::dictmultiobject::w_module_dict_new();
     let _roots = crate::gc_roots::push_roots();
-    let cls_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(w_class);
-    let mut value = module_value("");
-    let w_class = crate::gc_roots::shadow_stack_get(cls_slot);
+    let base = crate::gc_roots::pin_roots(&[w_class, PY_NULL, w_dict]);
+    let mut value = module_from_parts(
+        crate::gc_roots::shadow_stack_get(base + 1),
+        crate::gc_roots::shadow_stack_get(base + 2),
+    );
     value.ob_header = PyObject {
         ob_type: &MODULE_USER_TYPE as *const PyType,
-        w_class,
+        w_class: crate::gc_roots::shadow_stack_get(base),
     };
     crate::lltype::malloc_typed_stable(ModuleUser {
         base: value,
