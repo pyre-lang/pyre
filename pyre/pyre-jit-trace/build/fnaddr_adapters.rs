@@ -147,11 +147,37 @@ fn is_pyerror_adt(ty: &TyShape) -> bool {
     matches!(ty, TyShape::Adt { path, .. } if path == PYERROR_PATH)
 }
 
-fn pyerror_ref_mutability(ty: &TyShape) -> Option<bool> {
+#[derive(Clone)]
+struct HandleRefPlan {
+    mutable: bool,
+    rust_type: String,
+    cell: bool,
+}
+
+/// A graph-cell argument is classified by `SymbolicFnaddrTarget::cell_args`,
+/// which comes from the translated graph's `MutRef<T>` input stamp. The ADT
+/// path here chooses only the Rust handle type used to rebuild the word.
+/// Direct `PyError` reference adapters retain their existing local-handle
+/// conversion even when the graph ABI is the instance word.
+fn handle_ref_plan(ty: &TyShape, cell: bool) -> Option<HandleRefPlan> {
     match ty {
         TyShape::Ref {
-            mutable, pointee, ..
-        } if is_pyerror_adt(pointee) => Some(*mutable),
+            mutable,
+            sized: true,
+            pointee,
+        } => {
+            let TyShape::Adt { path, .. } = pointee.as_ref() else {
+                return None;
+            };
+            if !cell && path != PYERROR_PATH {
+                return None;
+            }
+            Some(HandleRefPlan {
+                mutable: *mutable,
+                rust_type: rust_path_from_canonical(path)?,
+                cell,
+            })
+        }
         _ => None,
     }
 }
@@ -229,7 +255,7 @@ struct SelectedAdapter<'a> {
     rust_path: String,
     arg_abi: &'a str,
     result_abi: char,
-    handle_refs: Vec<Option<bool>>,
+    handle_refs: Vec<Option<HandleRefPlan>>,
 }
 
 fn select_target<'a>(
@@ -275,13 +301,33 @@ fn select_target<'a>(
     let Some(rust_path) = rust_path_from_canonical(rust_decl_path) else {
         return Err("path");
     };
+    let cell_args = if target.cell_args.is_empty() {
+        vec![false; decl.inputs.len()]
+    } else if target.cell_args.len() == decl.inputs.len() {
+        target.cell_args.clone()
+    } else {
+        return Err("arity");
+    };
+    let handle_refs: Vec<_> = decl
+        .inputs
+        .iter()
+        .zip(cell_args)
+        .map(|(ty, cell)| handle_ref_plan(ty, cell))
+        .collect();
+    if handle_refs
+        .iter()
+        .zip(&target.cell_args)
+        .any(|(plan, cell)| *cell && plan.is_none())
+    {
+        return Err("arg-shape");
+    }
     Ok(SelectedAdapter {
         index,
         path: &target.path,
         rust_path,
         arg_abi,
         result_abi,
-        handle_refs: decl.inputs.iter().map(pyerror_ref_mutability).collect(),
+        handle_refs,
     })
 }
 
@@ -321,9 +367,39 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         'f' => out.push_str(") -> f64 {\n"),
         _ => out.push_str(") {\n"),
     }
-    out.push_str(
-        "    ::pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(unsafe {\n        ",
-    );
+    let rooted_args: Vec<_> = adapter
+        .handle_refs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, plan)| plan.as_ref().map(|plan| (i, plan)))
+        .collect();
+    if !rooted_args.is_empty() {
+        out.push_str("    let adapter_roots = ::pyre_object::gc_roots::push_roots();\n");
+        out.push_str("    let adapter_root_base = adapter_roots.pin_roots(&[\n");
+        for (i, _) in &rooted_args {
+            let _ = writeln!(out, "        a{i} as usize as ::pyre_object::PyObjectRef,");
+        }
+        out.push_str("    ]);\n");
+    }
+    // `shadowstack.py` `push_roots`: publish the complete live set before
+    // reloading and unpacking any handle. Nothing between this loop and the
+    // native call can collect.
+    for (root_index, (i, plan)) in rooted_args.iter().enumerate() {
+        let binding = if plan.mutable { "let mut" } else { "let" };
+        let reg = if plan.cell {
+            format!(
+                "unsafe {{ *(adapter_roots.get(adapter_root_base + {root_index}) as *const i64) }}"
+            )
+        } else {
+            format!("adapter_roots.get(adapter_root_base + {root_index}) as usize as i64")
+        };
+        let _ = write!(
+            out,
+            "    {binding} a{i}_h = unsafe {{ <{} as ::pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg({reg}) }};\n",
+            plan.rust_type,
+        );
+    }
+    out.push_str("    let result = unsafe {\n        ");
     out.push_str(&adapter.rust_path);
     out.push('(');
     if adapter.arg_abi.is_empty() {
@@ -331,18 +407,43 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     } else {
         out.push('\n');
         for i in 0..adapter.arg_abi.len() {
-            // A `&PyError` parameter borrows a handle rebuilt from the word (`JitWordArg for PyError`).
-            match adapter.handle_refs.get(i) {
-                Some(&Some(true)) => out.push_str("            &mut "),
-                Some(&Some(false)) => out.push_str("            &"),
-                _ => out.push_str("            "),
+            match adapter.handle_refs.get(i).and_then(Option::as_ref) {
+                Some(plan) if plan.mutable => {
+                    let _ = write!(out, "            &mut a{i}_h,\n");
+                }
+                Some(_) => {
+                    let _ = write!(out, "            &a{i}_h,\n");
+                }
+                None => {
+                    out.push_str(
+                        "            unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a",
+                    );
+                    let _ = write!(out, "{i}) }},\n");
+                }
             }
-            out.push_str("unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a");
-            let _ = write!(out, "{i}) }},\n");
         }
         out.push_str("        )");
     }
-    out.push_str("\n    })\n}\n\n");
+    out.push_str("\n    };\n");
+    for (root_index, (i, plan)) in rooted_args.iter().enumerate() {
+        if !plan.cell || !plan.mutable {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "    let a{i}_cell = adapter_roots.get(adapter_root_base + {root_index});"
+        );
+        let _ = writeln!(
+            out,
+            "    ::pyre_object::gc_hook::try_gc_write_barrier(a{i}_cell as ::pyre_object::gc_hook::GCREF);"
+        );
+        let _ = writeln!(
+            out,
+            "    unsafe {{ *(a{i}_cell as *mut i64) = <{} as ::pyre_interpreter::jit_word_adapter::JitWordHandle>::handle_word(&a{i}_h); }}",
+            plan.rust_type,
+        );
+    }
+    out.push_str("    ::pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(result)\n}\n\n");
 }
 
 fn emit_table(out: &mut String, selected: &[SelectedAdapter<'_>]) {

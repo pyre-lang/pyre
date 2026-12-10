@@ -6512,6 +6512,31 @@ impl StructLayout {
         )
     }
 
+    /// The `MutRef<T>` cell is a one-word GC cell whose `value` is the GC
+    /// reference `mut_ref_cell_root_of` proved `T` lowers to
+    /// (`descr.py get_field_descr` / `get_type_flag`: a GC `Ptr` field is
+    /// `FLAG_POINTER`).
+    pub fn mut_ref_cell() -> Self {
+        let word = crate::layout::target_word_size();
+        StructLayout {
+            size: word,
+            align: word,
+            gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+            repr_transparent: false,
+            fields: vec![StructFieldLayout {
+                name: "value".to_string(),
+                offset: 0,
+                size: word,
+                flag: majit_ir::descr::ArrayFlag::Pointer,
+                field_type: majit_ir::value::Type::Ref,
+                rank: None,
+            }],
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
     /// Build a StructLayout from type-string heuristic.
     /// Used at pipeline init to populate struct_layouts from struct_fields.
     /// The runtime can later override with actual layout via set_struct_layout().
@@ -7845,28 +7870,27 @@ impl CallControl {
         {
             return None;
         }
-        let pairs: Vec<(String, String)> = if mut_ref {
-            crate::front::mir::mut_ref_shape_rows(name)?
-                .iter()
-                .map(|row| (row.name.clone(), row.ty.clone()))
-                .collect()
-        } else if let Some(rows) = ll_tuple {
-            rows
+        let layout = if mut_ref {
+            std::rc::Rc::new(StructLayout::mut_ref_cell())
         } else {
-            crate::front::mir::positional_shape_rows(name)?
-                .iter()
-                .map(|row| (row.name.clone(), row.ty.clone()))
-                .collect()
+            let pairs: Vec<(String, String)> = if let Some(rows) = ll_tuple {
+                rows
+            } else {
+                crate::front::mir::positional_shape_rows(name)?
+                    .iter()
+                    .map(|row| (row.name.clone(), row.ty.clone()))
+                    .collect()
+            };
+            std::rc::Rc::new(StructLayout::from_type_strings(
+                &pairs,
+                &self.known_struct_names,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &self.raw_alloc_flavor_structs,
+                &HashMap::new(),
+            ))
         };
-        let layout = std::rc::Rc::new(StructLayout::from_type_strings(
-            &pairs,
-            &self.known_struct_names,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &self.raw_alloc_flavor_structs,
-            &HashMap::new(),
-        ));
         self.struct_layouts.borrow_mut().insert(sid, layout.clone());
         Some(layout)
     }
@@ -22766,7 +22790,7 @@ mod tests {
     }
 
     /// Nested-struct rows stay on the owner so `getattr(STRUCT, fieldname)`
-    /// hits the layout. `MutRef<T>.value` is this shape.
+    /// hits the layout.
     #[test]
     fn from_type_strings_keeps_nested_struct_field_rows() {
         use majit_ir::descr::ArrayFlag;
@@ -22788,6 +22812,41 @@ mod tests {
         assert_eq!(layout.fields[0].size, 8);
         assert_eq!(layout.fields[0].flag, ArrayFlag::Struct);
         assert_eq!(layout.size, 8);
+    }
+
+    #[test]
+    fn mut_ref_cell_layout_value_is_a_gc_pointer_word() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let layout = StructLayout::mut_ref_cell();
+        let word = crate::layout::target_word_size();
+        assert_eq!(layout.fields.len(), 1);
+        assert_eq!(layout.fields[0].name, "value");
+        assert_eq!(layout.fields[0].offset, 0);
+        assert_eq!(layout.fields[0].size, word);
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Pointer);
+        assert_eq!(layout.fields[0].field_type, Type::Ref);
+        assert_eq!(layout.size, word);
+        assert_eq!(layout.gckind, GcKind::Gc);
+        assert!(layout.holds_gc_pointer());
+        assert_eq!(layout.effective_gckind(), GcKind::Gc);
+
+        // Even when the pointee is a known by-value struct (`PyError`),
+        // `CallControl::struct_layout_for("MutRef<PyError>")` must synthesize
+        // the one-word GC pointer cell (`ArrayFlag::Pointer`), never a nested
+        // `ArrayFlag::Struct` row that flattens `PyError.__pos_0`.
+        let mut cc = CallControl::new();
+        cc.known_struct_names.insert("PyError".to_string());
+        let resolved = cc
+            .struct_layout_for("MutRef<PyError>")
+            .expect("MutRef<PyError> must synthesize a cell layout");
+        assert_eq!(resolved.fields.len(), 1);
+        assert_eq!(resolved.fields[0].name, "value");
+        assert_eq!(resolved.fields[0].flag, ArrayFlag::Pointer);
+        assert_eq!(resolved.fields[0].field_type, Type::Ref);
+        assert_eq!(resolved.gckind, GcKind::Gc);
     }
 
     /// A pointer-typed field of a known struct pointee is FLAG_POINTER /

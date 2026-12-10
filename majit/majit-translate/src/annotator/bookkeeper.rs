@@ -7676,6 +7676,20 @@ impl Bookkeeper {
     /// entry; unknown bare names fall to `Impossible`.
     pub fn project_struct_field_type(self: &Rc<Self>, field_ty: &str) -> SomeValue {
         let t = field_ty.trim();
+        // `signature.py` `_compute_annotation` projects every tuple item
+        // through its own representation. Synthetic GC-reference cells have
+        // `mut_ref_shape_rows`, not Charon declaration rows; use the same
+        // ClassDef as a direct cell input (`Bookkeeper.getuniqueclassdef`).
+        if crate::front::mir::is_mut_ref_cell_name(t) {
+            return match self.getuniqueclassdef_for_struct_root(t) {
+                Ok(classdef) => SomeValue::Instance(super::model::SomeInstance::new(
+                    Some(classdef),
+                    false,
+                    std::collections::BTreeMap::new(),
+                )),
+                Err(_) => SomeValue::Impossible,
+            };
+        }
         // rlist.py ListRepr / listdef.py ListDef: every Vec spelling
         // (bare `Vec<…>` and `vec::Vec<…>` / `alloc::vec::Vec<…>`) is
         // one list projector. Rewrite the qualified template onto the

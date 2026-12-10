@@ -6484,49 +6484,31 @@ unsafe fn setitem_bytearray_slice(
     if sequence2.len() as i64 != slicelength {
         crate::builtins::bytearray_check_exports(obj)?;
     }
-    let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(obj);
-    let old_size = vec.len();
-    if step == 1 {
-        let cur = vec.len();
-        let s = (start.max(0) as usize).min(cur);
-        let e = (stop.max(start) as usize).min(cur).max(s);
-        if s == 0 && sequence2.len() < e - s {
-            pyre_object::bytearrayobject::w_bytearray_advance_logical_start(
-                obj,
-                e - s - sequence2.len(),
-            );
-        }
-        vec.splice(s..e, sequence2.iter().copied());
-        pyre_object::bytearrayobject::w_bytearray_sync_alloc(obj, old_size);
-        return Ok(w_none());
-    }
-    // Extended slice: `descr_setitem` forbids resizing — the source length
-    // must equal the slice length; positions are written in order.
-    if sequence2.len() != slicelength as usize {
+    let len2 = sequence2.len() as i64;
+    // `_setitem_slice_helper`: no resize for extended slices.
+    if step != 1 && len2 != slicelength {
         return Err(PyError::new(
             PyErrorKind::ValueError,
             format!(
                 "attempt to assign bytes of size {} to extended slice of size {}",
-                sequence2.len(),
-                slicelength
+                len2, slicelength
             ),
         ));
     }
-    // `bytearrayobject.py setitem__Bytearray_ANY_ANY`: the extended arm is a
-    // plain `for i in range(slicelength)` walk.  Spell it as a scalar while
-    // loop for the translator and avoid computing the unused successor after
-    // the final write: a normalized Python slice step may be `i64::MAX`.
-    let mut i = start;
-    let mut k = 0usize;
-    while k < sequence2.len() {
-        if i >= 0 && (i as usize) < vec.len() {
-            vec[i as usize] = sequence2[k];
+    let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(obj);
+    let old_size = vec.len();
+    let mut slicelength = slicelength;
+    // `descr_setitem`: a shrinking prefix write is `_delete_from_start`.
+    if start == 0 && step == 1 && len2 <= slicelength {
+        let n = (slicelength - len2) as usize;
+        if n > 0 {
+            pyre_object::bytearrayobject::w_bytearray_advance_logical_start(obj, n);
+            vec.drain(0..n);
         }
-        k += 1;
-        if k < sequence2.len() {
-            i += step;
-        }
+        slicelength = len2;
     }
+    pyre_object::bytearrayobject::_setitem_slice_helper(vec, start, step, slicelength, &sequence2);
+    pyre_object::bytearrayobject::w_bytearray_sync_alloc(obj, old_size);
     Ok(w_none())
 }
 

@@ -31244,6 +31244,66 @@ fn generic_unspecialized_template_is_not_a_subject() {
     );
 }
 
+/// A nullary generic is reachable only through a call carrying its concrete
+/// generic arguments. `FunctionDesc.cachedgraph` is that specialized copy;
+/// the unsubstituted template is not a graph (`FunctionDesc.pycall` /
+/// `specialize_argtype`).
+#[test]
+#[ignore]
+fn rordereddict_new_does_not_keep_unresolved_default_call() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let program =
+        crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &[llbc],
+            crate::HostStaticAddrs::default(),
+            &["identitydict", "rordereddict"],
+            &["get_empty_storage", "new"],
+        )
+        .expect("lower concrete RDict::new specialization");
+    let new_functions: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|function| {
+            function
+                .self_ty_root
+                .as_deref()
+                .and_then(|root| root.rsplit("::").next())
+                == Some("RDict")
+                && crate::front::clause_spec::unspecialized_leaf(&function.name) == "new"
+        })
+        .collect();
+    assert!(
+        new_functions
+            .iter()
+            .any(|function| function.name.contains("__spec_")),
+        "a concrete RDict::new specialization must be declared; functions={:?}",
+        new_functions
+            .iter()
+            .map(|function| &function.name)
+            .collect::<Vec<_>>()
+    );
+    for function in new_functions {
+        let graph = function.graph();
+        let unresolved = graph_ops(graph).iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &["Default".to_string(), "default".to_string()]
+            )
+        });
+        assert!(
+            !unresolved,
+            "{} retained unresolved Default::default:\n{}",
+            function.name,
+            graph.dump()
+        );
+    }
+}
+
 /// `specialize.py` `specialize_argtype` / `FunctionDesc.cachedgraph`: an
 /// `__inst_` copy of a generic `dont_look_inside` `fn<T>(T, u32) -> *mut T`
 /// is annotated with the substituted output. Unbound `*mut T` stays
@@ -69769,6 +69829,409 @@ fn deref_store_through_option_mut_gc_handle_lowers() {
     );
 }
 
+/// `pypy/interpreter/executioncontext.py` `ExecutionContext.exception_trace`
+/// passes `Some(operationerr)` to `ExecutionContext._trace`; that edge and
+/// the ordinary `None` edge share `_trace`'s nullable MutRef formal.
+#[test]
+fn exception_trace_option_mut_ref_preserves_nullable_cell_abi() {
+    let unit = interior_unit_ty();
+    let operation_error = interior_adt(1);
+    let payload = interior_adt(2);
+    let mut_operation_error = serde_json::json!({
+        "Ref": ["Erased", operation_error.clone(), "Mut"]
+    });
+    let option_mut_operation_error = option_adt_node(0, mut_operation_error.clone());
+    let option_head = serde_json::json!({
+        "id": 0,
+        "generics": {
+            "regions": [],
+            "types": [mut_operation_error.clone()],
+            "const_generics": [],
+            "trait_refs": []
+        },
+        "builtin": null
+    });
+    let none = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head.clone(), 0, null]},
+            []
+        ]
+    });
+    let some = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head, 1, null]},
+            [{"Move": interior_place(5, &mut_operation_error)}]
+        ]
+    });
+    let four_units = || vec![unit.clone(), unit.clone(), unit.clone(), unit.clone()];
+    let trace = interior_fun(
+        1,
+        "_trace",
+        5,
+        {
+            let mut inputs = four_units();
+            inputs.push(option_mut_operation_error.clone());
+            inputs
+        },
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("self"), &unit),
+            interior_local(2, Some("frame"), &unit),
+            interior_local(3, Some("event"), &unit),
+            interior_local(4, Some("w_arg"), &unit),
+            interior_local(5, Some("operr"), &option_mut_operation_error),
+        ],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let call_args = |option_local: u64| {
+        vec![
+            interior_copy(interior_place(1, &unit)),
+            interior_copy(interior_place(2, &unit)),
+            interior_copy(interior_place(3, &unit)),
+            interior_copy(interior_place(4, &unit)),
+            serde_json::json!({"Move": interior_place(
+                option_local,
+                &option_mut_operation_error,
+            )}),
+        ]
+    };
+    let exception_trace = interior_caller(
+        "exception_trace",
+        5,
+        {
+            let mut inputs = four_units();
+            inputs.push(mut_operation_error.clone());
+            inputs
+        },
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("self"), &unit),
+            interior_local(2, Some("frame"), &unit),
+            interior_local(3, Some("event"), &unit),
+            interior_local(4, Some("w_arg"), &unit),
+            interior_local(5, Some("operr"), &mut_operation_error),
+            interior_local(6, Some("none"), &option_mut_operation_error),
+            interior_local(7, Some("some"), &option_mut_operation_error),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(6, &option_mut_operation_error),
+                    none,
+                )],
+                interior_call(1, call_args(6), interior_place(0, &unit), 1, 3),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(7, &option_mut_operation_error),
+                    some,
+                )],
+                interior_call(1, call_args(7), interior_place(0, &unit), 2, 3),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let operation_error_decl = interior_struct(
+        1,
+        &["fixture", "OperationError"],
+        &[("value", interior_raw_mut(payload))],
+        8,
+        &[0],
+        true,
+    );
+    let payload_decl = interior_struct(2, &["fixture", "Payload"], &[], 0, &[], false);
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), operation_error_decl, payload_decl],
+        vec![exception_trace, trace],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(2)],
+    );
+
+    let graph = crate::test_support::lower_function(&llbc, "exception_trace")
+        .expect("lower exception_trace");
+    let ops = graph_ops(&graph);
+    let mut_ref_vars: std::collections::HashSet<u64> = ops
+        .iter()
+        .filter_map(|op| {
+            let root = match &op.kind {
+                OpKind::Input {
+                    ty: ValueType::Ref(Some(root)),
+                    ..
+                } => Some(root.as_str()),
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } => Some(name.as_str()),
+                other => crate::model::cast_instance_root(other),
+            }?;
+            (root.starts_with("MutRef<"))
+                .then(|| op.result.as_ref().map(|var| var.id()))
+                .flatten()
+        })
+        .collect();
+    let trace_operr_args: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, args, .. }
+                if matches!(
+                    target,
+                    CallTarget::FunctionPath { segments, .. }
+                        if segments.last().map(String::as_str) == Some("_trace")
+                ) =>
+            {
+                args.get(4).and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        trace_operr_args.len(),
+        2,
+        "exception_trace has None and Some calls to _trace; graph={}",
+        graph.dump()
+    );
+    assert!(
+        trace_operr_args
+            .iter()
+            .all(|arg| mut_ref_vars.contains(&arg.id())),
+        "both _trace operr actuals must be nullable MutRef cells, got {trace_operr_args:?}; graph={}",
+        graph.dump()
+    );
+
+    let trace_graph = crate::test_support::lower_function(&llbc, "_trace").expect("lower _trace");
+    let operr = trace_graph
+        .block(trace_graph.startblock)
+        .operations
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::Input { name, .. } if name == "operr"))
+        .expect("_trace operr input");
+    assert!(
+        matches!(
+            &operr.kind,
+            OpKind::Input {
+                ty: ValueType::Ref(Some(root)),
+                class_root: Some(class_root),
+                ..
+            } if root.starts_with("MutRef<") && class_root.starts_with("Option<MutRef<")
+        ),
+        "_trace operr formal must be the nullable MutRef cell, got {:?}",
+        operr.kind
+    );
+}
+
+/// `PyError::pin` is a translator residual. The closure's `(x,)` item stays the
+/// `MutRef` cell, and the residual call reads the cell's `value`; `_trace`'s
+/// by-value receiver is passed unwrapped.
+#[test]
+fn trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc], crate::HostStaticAddrs::default(), &["executioncontext"], &["_trace"],
+    ).expect("lower _trace and its Option::map specialization");
+    let mut checked_map_tuple = false;
+    for function in &program.functions {
+        if !function.name.starts_with("map__spec_") {
+            continue;
+        }
+        let map = function.graph();
+        if !graph_ops(map).iter().any(|op| {
+            matches!(&op.kind,
+                OpKind::Input { class_root: Some(root), .. } if root.starts_with("Option<MutRef<")
+            )
+        }) {
+            continue;
+        }
+        for block in &map.blocks {
+            for op in &block.operations {
+                if let OpKind::FieldWrite {
+                    field, value, ty, ..
+                } = &op.kind
+                    && field.name == "__pos_0"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|root| root.starts_with("Tuple<MutRef<"))
+                {
+                    assert!(
+                        matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<"))
+                    );
+                    assert_eq!(
+                        value.as_variable(),
+                        block.inputargs.first(),
+                        "Option::map must put its Some-arm self cell directly in (x,); graph={}",
+                        map.dump()
+                    );
+                    checked_map_tuple = true;
+                }
+            }
+        }
+    }
+    assert!(
+        checked_map_tuple,
+        "must exercise the real Option::map caller tuple"
+    );
+
+    let mut closures: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            let name = fd.item_meta.name_path_str();
+            name.contains("executioncontext")
+                && name.contains("::_trace::")
+                && name.rsplit("::").next() == Some("call_once")
+                && fd.has_unstructured_body()
+        })
+        .collect();
+    closures.sort_by_key(|fd| fd.item_meta.name_path_str().len());
+
+    let mut pin_graph = None;
+    for closure in closures {
+        let name = closure.item_meta.name_path_str();
+        let Ok(graph) = crate::test_support::lower_function(llbc, name) else {
+            continue;
+        };
+        if graph_ops(&graph).iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("pin")
+            )
+        }) {
+            pin_graph = Some(graph);
+            break;
+        }
+    }
+    let graph = pin_graph.expect("_trace operr.pin closure");
+    let ops = graph_ops(&graph);
+
+    let tupled_args = ops
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::Input { name, .. } if name == "tupled_args"))
+        .expect("FnOnce tupled_args input");
+    assert!(
+        matches!(
+            &tupled_args.kind,
+            OpKind::Input { class_root: Some(class_root), .. } if class_root.starts_with("Tuple<MutRef<")
+        ),
+        "FnOnce arguments must remain Tuple<MutRef<PyError>>, got {:?}",
+        tupled_args.kind
+    );
+
+    let OpKind::Input {
+        class_root: Some(tuple_root),
+        ..
+    } = &tupled_args.kind
+    else {
+        unreachable!("tuple shape checked above");
+    };
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(
+        crate::front::StructFieldRegistry::default(),
+    ));
+    let crate::annotator::model::SomeValue::Tuple(tuple) = bk.project_shaped_tuple(tuple_root)
+    else {
+        panic!("closure input must seed SomeTuple");
+    };
+    let crate::annotator::model::SomeValue::Instance(item) = &tuple.items[0] else {
+        panic!(
+            "closure tuple item must seed the cell, got {:?}",
+            tuple.items[0]
+        );
+    };
+    assert!(
+        item.classdef
+            .as_ref()
+            .expect("cell ClassDef")
+            .borrow()
+            .name
+            .starts_with("MutRef<")
+    );
+
+    let (field_result, field_root) = ops
+        .iter()
+        .find_map(|op| match (&op.result, &op.kind) {
+            (
+                Some(result),
+                OpKind::FieldRead {
+                    field,
+                    ty: ValueType::Ref(Some(root)),
+                    ..
+                },
+            ) if field.name == "__pos_0" => Some((result, root)),
+            _ => None,
+        })
+        .expect("tupled_args.__pos_0 field read");
+    assert!(
+        field_root.starts_with("MutRef<"),
+        "FnOnce argument field must be the MutRef cell pointer, got {field_root}; graph={}",
+        graph.dump()
+    );
+
+    let pin_receiver = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("pin") => {
+                args.first().and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .expect("PyError::pin receiver");
+    assert!(
+        ops.iter().any(|op| op.result.as_ref() == Some(pin_receiver)
+            && matches!(&op.kind,
+                OpKind::FieldRead { base, field, .. }
+                    if base.id() == field_result.id()
+                        && field.name == "value"
+                        && field.owner_root.as_deref().is_some_and(|root| root.starts_with("MutRef<"))
+            )),
+        "residual pin must receive the value of tupled_args.__pos_0's MutRef cell; graph={}",
+        graph.dump()
+    );
+
+    // `_trace` also pins a by-value carrier when its callback raises; the residual takes it as is.
+    let trace = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::executioncontext::<Impl>::_trace",
+    )
+    .expect("lower _trace");
+    let trace_ops = graph_ops(&trace);
+    let receivers: Vec<_> = trace_ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("pin") => {
+                args.first().and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !receivers.is_empty(),
+        "_trace must exercise the direct pin path"
+    );
+    for receiver in receivers {
+        assert!(!trace_ops.iter().any(|op| {
+            op.result.as_ref() == Some(receiver) && matches!(&op.kind,
+                OpKind::Call { target: CallTarget::SyntheticTransparentCtor { name, .. }, .. }
+                    if name.starts_with("MutRef<")
+            )
+        }), "_trace's by-value receiver goes to the residual pin unwrapped; graph={}", trace.dump());
+    }
+}
+
 /// `Atomic<u32>` is Opaque; the stored word is `T` (`tyref_atomic_arg`).
 /// The Struct arm still builds a field-wise move plan.
 #[test]
@@ -83104,6 +83567,94 @@ fn option_take_path_is_inlined_mem_exchange() {
     ));
 }
 
+/// `PyFrame.locals2fast` passes a string item from either name array.
+/// Follow the SSA edges so the check covers the varname projection as
+/// well as the cell/free-name join (`binaryop.py` list `getitem`).
+#[test]
+fn locals2fast_name_producers_are_strings() {
+    use crate::model::{LinkArg, OpKind, ValueType};
+
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph =
+        crate::test_support::lower_function(llbc, "pyre_interpreter::pyframe::<Impl>::locals2fast")
+            .expect("lower locals2fast");
+    let ops = graph_ops(&graph);
+    let mut checked = 0;
+    for op in &ops {
+        let OpKind::Call { target, args, .. } = &op.kind else {
+            continue;
+        };
+        if !target
+            .path_segments()
+            .is_some_and(|segs| segs.last() == Some(&"finditem_str_object"))
+        {
+            continue;
+        }
+        checked += 1;
+        let mut pending = vec![args[1].as_variable().expect("name variable").clone()];
+        let mut seen = Vec::new();
+        while let Some(value) = pending.pop() {
+            if seen.contains(&value.id()) {
+                continue;
+            }
+            seen.push(value.id());
+            if let Some(producer) = ops.iter().find(|op| op.result.as_ref() == Some(&value)) {
+                let string = matches!(
+                    &producer.kind,
+                    OpKind::Input {
+                        ty: ValueType::Str,
+                        ..
+                    } | OpKind::UnaryOp {
+                        result_ty: ValueType::Str,
+                        ..
+                    } | OpKind::Call {
+                        result_ty: ValueType::Str,
+                        ..
+                    } | OpKind::FieldRead {
+                        ty: ValueType::Str,
+                        ..
+                    }
+                ) || crate::model::cast_instance_root(&producer.kind) == Some("str");
+                assert!(
+                    string,
+                    "name has a non-string producer: {producer:?}\n{}",
+                    graph.dump()
+                );
+                continue;
+            }
+            let (block, pos) = graph
+                .blocks
+                .iter()
+                .find_map(|block| {
+                    block
+                        .inputargs
+                        .iter()
+                        .position(|arg| arg == &value)
+                        .map(|pos| (block.id, pos))
+                })
+                .expect("name is a block parameter");
+            let incoming: Vec<_> = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.exits)
+                .filter(|link| link.target == block)
+                .map(|link| link.args[pos].clone())
+                .collect();
+            assert!(!incoming.is_empty(), "name has no incoming definition");
+            for arg in incoming {
+                let LinkArg::Value(arg) = arg else {
+                    panic!("name must be a string variable");
+                };
+                pending.push(arg);
+            }
+        }
+    }
+    assert!(
+        checked >= 2,
+        "both name loops must reach finditem_str_object"
+    );
+}
+
 /// `ExecutionContext::take_pending_loop_exit` does
 /// `self.pending_loop_exit.take()` on a niche `Option<PendingLoopExit>`
 /// field. Inlining is `old = f; f = None`: a field read of
@@ -84203,4 +84754,144 @@ fn gil_ready_word_stays_int_banked_after_promote() {
         }),
         "raw-flavor static must stay llmemory.Address after Skip-arm resolve and promote_gc_field_bases, got {const_ref:?} owners={field_owners:?} harvest={harvested:?}"
     );
+}
+
+/// Fixed-size arrays are RPython `FixedSizeArray` values: scalar indexing is
+/// getarrayitem/setarrayitem, not a residual Rust trait call.
+#[test]
+fn interpreter_fixed_array_scalar_indexes_are_array_ops() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let name = "pyre_interpreter::builtins::builtin_super";
+    let graph = crate::test_support::lower_function(llbc, name)
+        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+    let ops = graph_ops(&graph);
+    let residual: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.starts_with(&["core".to_string(), "array".to_string()])
+                && segments
+                    .last()
+                    .is_some_and(|leaf| leaf == "index" || leaf == "index_mut") =>
+            {
+                Some(segments)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residual.is_empty(),
+        "{name} must lower fixed-array scalar indexing to array ops; residual={residual:?}\n{}",
+        graph.dump()
+    );
+}
+
+/// A value-used `w_none` function item is the function PBC passed by the caller.
+/// `tyref_fn_def_input_class_root` names it with the `"fn"` root so the
+/// `Option::unwrap_or_else` template does not seed its `f` argument as a
+/// classdef-less instance before `FunctionDesc.pycall` propagates that PBC.
+#[test]
+fn real_unwrap_or_else_fn_item_input_starts_at_bottom() {
+    use crate::annotator::model::SomeValue;
+    use crate::model::OpKind;
+    use crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells;
+
+    let interpreter =
+        crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[interpreter, object],
+        crate::HostStaticAddrs {
+            error_carrier: crate::ErrorCarrierSpec {
+                carrier_path: "pyre_interpreter::error::PyError",
+                carrier_class: "",
+                carrier_wrappers: &[],
+                to_exc_object: Some(&[
+                    "pyre_interpreter",
+                    "error",
+                    "pyerror_to_exc_object",
+                ]),
+                from_exc_object: Some(("PyError", "from_exc_object")),
+            },
+            ..Default::default()
+        },
+        &[],
+        &["sys_displayhook", "unwrap_or_else", "w_none"],
+    )
+    .expect("lower the real Option::unwrap_or_else<w_none> specialization");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let function = program
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("unwrap_or_else__spec_") && f.name.contains("w_none"))
+        .unwrap_or_else(|| panic!("missing unwrap_or_else<w_none>; functions={names:?}"));
+    let graph = function.graph();
+    let f_input = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Input {
+                name, class_root, ..
+            } if name == "f" => Some(class_root.as_deref()),
+            _ => None,
+        });
+    assert_eq!(
+        f_input,
+        Some(Some("fn")),
+        "function-item input must retain its callable marker; graph={}",
+        graph.dump()
+    );
+
+    let cells = derive_subject_inputcells(graph, None)
+        .expect("real unwrap_or_else Inputs must have annotation seeds");
+    assert!(
+        matches!(cells.get(1), Some(SomeValue::Impossible)),
+        "slot 1 (`f`) must start at bottom for the caller's function PBC; cells={cells:?}\n{}",
+        graph.dump()
+    );
+}
+
+/// `call.py` `CallControl.guess_call_kind`: a call is residual when its
+/// funcobj has no graph. `_lsprof`'s `RDict::get_value` is Opaque in the
+/// module artefact, but the object artefact carries its graph, so the call
+/// is regular; a std function with no loaded graph stays residual.
+#[test]
+fn opaque_import_with_a_loaded_graph_is_not_residual() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::MODULE_ULLBC);
+    let no_dont_look_inside = std::collections::HashSet::new();
+    let find = |suffix: &str| {
+        llbc.iter_fun_decls()
+            .find(|fd| fd.item_meta.name_path_str().ends_with(suffix))
+            .unwrap_or_else(|| panic!("no FunDecl ending in {suffix}"))
+    };
+    let get_value = find("rordereddict::<Impl>::get_value");
+    assert!(!get_value.has_unstructured_body());
+    let now = find("time::<Impl>::now");
+    assert!(!now.has_unstructured_body());
+    // Stand-alone MODULE_ULLBC does not seed the prepass crate-root set.
+    // `fun_decl_has_body_in_loaded_crate` treats an Opaque import as a
+    // loaded graph only when that first segment is a local crate root.
+    let crate_root = get_value
+        .item_meta
+        .name_path_str()
+        .split("::")
+        .next()
+        .expect("get_value crate root");
+    crate::local_crates::with_local_crate_root(crate_root, || {
+        assert!(!super::lltype::fun_decl_is_residual(
+            llbc,
+            get_value,
+            &no_dont_look_inside,
+            None,
+        ));
+        assert!(super::lltype::fun_decl_is_residual(
+            llbc,
+            now,
+            &no_dont_look_inside,
+            None,
+        ));
+    });
 }

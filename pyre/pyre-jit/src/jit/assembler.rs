@@ -1760,6 +1760,13 @@ fn dispatch_op(
                 .builder
                 .ptr_nonzero(dst, expect_reg(&args[0], Kind::Ref));
         }
+        // `jtransform.py Transformer.handle_getfield_typeptr`.
+        "guard_class" => {
+            let dst = expect_result_reg(result, Kind::Int, "guard_class needs result");
+            state
+                .builder
+                .guard_class(dst, expect_reg(&args[0], Kind::Ref));
+        }
         // `jtransform.py promote_greens`: `{kind}_guard_value` on every
         // green that is a Variable, before `jit_merge_point`.
         "int_guard_value" => {

@@ -1582,6 +1582,24 @@ pub(crate) fn clear_residual_pc_advanced<Sym: WalkSym>(ctx: &WalkContext<'_, '_,
     state.residual_dest_written = false;
 }
 
+/// Drop residual-call rewind state when control leaves the call via an
+/// exception edge (`pyjitpl.py` `finishframe_exception` moves `MIFrame.pc`
+/// to the `catch_exception` target). A raising call never populates its
+/// normal-return dest, so parking `residual_call_pc` into
+/// `unpopulated_residual_call_pc` would make any later abort inside the
+/// handler or operation-error preamble rewind blackhole execution back to
+/// the raising CALL with registers already overwritten by the handler.
+pub(crate) fn discard_residual_pc_advanced_in_state(state: &mut WalkFrameStateData) {
+    state.residual_call_pc = None;
+    state.unpopulated_residual_call_pc = None;
+    state.residual_call_next_pc = None;
+    state.residual_dest_written = false;
+}
+
+pub(crate) fn discard_residual_pc_advanced<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) {
+    discard_residual_pc_advanced_in_state(&mut ctx.frame_state.borrow_mut());
+}
+
 pub(crate) fn abort_latch_resume_pc_from_state(
     state: &WalkFrameStateData,
     opcode_position: usize,
@@ -14739,6 +14757,31 @@ mod tests {
             abort_latch_resume_pc_from_state(&state.borrow(), 1137),
             1134,
             "live/ must not drop the unpopulated CALL"
+        );
+    }
+
+    /// A raising residual CALL leaves via `catch_exception` without writing
+    /// its normal-return dest (`pyjitpl.py` `finishframe_exception`).
+    /// Discarding its rewind state on catch prevents a later abort inside the
+    /// handler or operation-error preamble from rewinding back to the CALL.
+    #[test]
+    fn abort_latch_does_not_rewind_to_raising_call_after_catch_edge() {
+        let state = WalkFrameState::default();
+        state.borrow_mut().residual_call_next_pc = Some(1180);
+        state.borrow_mut().residual_call_pc = Some(1171);
+        discard_residual_pc_advanced_in_state(&mut state.borrow_mut());
+        {
+            let mut data = state.borrow_mut();
+            if let Some(pc) = data.residual_call_pc.take() {
+                data.unpopulated_residual_call_pc = Some(pc);
+            }
+            data.residual_call_next_pc = None;
+            data.residual_dest_written = false;
+        }
+        assert_eq!(
+            abort_latch_resume_pc_from_state(&state.borrow(), 1246),
+            1246,
+            "handler/preamble abort after caught raise must resume at the handler op"
         );
     }
 

@@ -1485,6 +1485,53 @@ mod tests {
         assert!(!unpaired.contains_key(&0x1111));
     }
 
+    #[repr(C)]
+    struct TestMutRef {
+        value: pyre_object::PyObjectRef,
+    }
+
+    impl pyre_object::lltype::GcType for TestMutRef {
+        fn type_id() -> u32 {
+            0
+        }
+
+        const SIZE: usize = std::mem::size_of::<Self>();
+    }
+
+    /// `getfunctionptr(graph)` accepts the graph's `MutRef<PyError>` input.
+    /// `error::PyError::get_w_value` is a generated adapter whose receiver is
+    /// that cell: it reads the handle word from the real one-field GC cell and
+    /// calls the Rust `&mut PyError` function without retaining an interior
+    /// reference across its safepoints.
+    #[test]
+    fn pyerror_receiver_adapter_takes_the_mutref_cell() {
+        pyre_interpreter::typedef::init_typeobjects();
+        let (_, addr) = super::generated_fnaddr_adapters::generated_fnaddr_adapters()
+            .into_iter()
+            .find(|(path, _)| *path == "error::PyError::get_w_value")
+            .expect("get_w_value adapter is generated");
+        let adapter: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
+        let err = pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::ValueError, "x");
+        let cell = pyre_object::lltype::malloc_typed(TestMutRef {
+            value: err.as_gc_ref(),
+        });
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let cell = roots.pin_root(cell.cast()) as *mut TestMutRef;
+        let via_adapter = adapter(cell as usize as i64, pyre_object::PY_NULL as usize as i64);
+        let cell = roots.get(slot) as *mut TestMutRef;
+
+        let mut from_cell = unsafe {
+            <pyre_interpreter::PyError as pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg(
+                (*cell).value as usize as i64,
+            )
+        };
+        assert_eq!(
+            from_cell.get_w_value(pyre_object::PY_NULL) as usize,
+            via_adapter as usize
+        );
+    }
+
     /// Build a fresh `Arc<JitCode>` whose body carries `descs` plus a
     /// `constants_r` pre-seeded with the matching sentinels, mirroring the
     /// assembler's emit (ordinal == position in `str_consts`).
@@ -2813,8 +2860,13 @@ mod tests {
     }
 
     /// Test-only oracle: HEAD's `patch_static_addr_constants`. Disarm first,
-    /// then rewrite every remaining word in both pools by
-    /// `STATIC_ADDR_CORRESPONDENCE`.
+    /// then rewrite remaining words by `STATIC_ADDR_CORRESPONDENCE`.
+    ///
+    /// FnAddr / Vtable reloc slots are left to the fnaddr oracle: a patched
+    /// function address can equal some other static's build address, and a
+    /// value scan would then replace `getfunctionptr(graph)` with that
+    /// static (`EXC_REFERENCE_ERROR_TYPE` colliding with
+    /// `argument::Arguments::freeze_gc_arrays`).
     fn old_value_based_patch_static_addr_constants(jitcodes: &mut [Arc<JitCode>]) {
         let correspondence = &*STATIC_ADDR_CORRESPONDENCE;
         old_value_based_disarm_unpaired_build_addrs(jitcodes);
@@ -2825,11 +2877,26 @@ mod tests {
             let jc = Arc::get_mut(arc).expect("old-value oracle: Arc already shared");
             if jc.try_body().is_some() {
                 let body = jc.body_mut();
-                for c in body
-                    .constants_i
-                    .iter_mut()
-                    .chain(body.constants_r.iter_mut().map(|slot| slot.get_mut()))
-                {
+                let skip_i: std::collections::HashSet<usize> = body
+                    .reloc_consts_i
+                    .iter()
+                    .filter(|desc| {
+                        matches!(
+                            desc.kind,
+                            ConstIRelocKind::FnAddr { .. } | ConstIRelocKind::Vtable { .. }
+                        )
+                    })
+                    .map(|desc| desc.constants_i_index)
+                    .collect();
+                for (index, c) in body.constants_i.iter_mut().enumerate() {
+                    if skip_i.contains(&index) {
+                        continue;
+                    }
+                    if let Some(&runtime) = correspondence.get(c) {
+                        *c = runtime;
+                    }
+                }
+                for c in body.constants_r.iter_mut().map(|slot| slot.get_mut()) {
                     if let Some(&runtime) = correspondence.get(c) {
                         *c = runtime;
                     }

@@ -269,6 +269,24 @@ CHARON_ARGS = [
     # `interp_sre` cannot lift `Request::new` / `StrDrive` / `State`.
     "--include",
     "rustpython_sre_engine::_",
+    # `rustpython_sre_engine` keeps its marks as `optional::Optioned<usize>`;
+    # its methods (`some`, `none`, `unpack`, `is_none`, ...) and the `Noned`
+    # impls stay `opacity: Foreign` / `body: "Opaque"` unless included, so
+    # `_match` cannot lift `Optioned::unpack`.
+    "--include",
+    "optional::Optioned",
+    "--include",
+    "optional::_::unpack",
+    "--include",
+    "optional::_::some",
+    "--include",
+    "optional::_::none",
+    "--include",
+    "optional::_::is_none",
+    "--include",
+    "optional::_::is_some",
+    "--include",
+    "optional::Noned",
     # `rustpython_wtf8::CodePoint` items a crate reaches otherwise stay
     # `opacity: Foreign` / `kind: Opaque` / `body: "Opaque"`, so the
     # translator cannot read `value: u32` or the inherent methods

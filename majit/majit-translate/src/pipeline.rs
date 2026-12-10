@@ -170,6 +170,11 @@ pub struct SymbolicFnaddrTarget {
     /// Rust spelling an adapter calls. `None` when `decl` is `None`.
     #[serde(default)]
     pub decl_path: Option<String>,
+    /// Word arguments whose graph input is the caller-owned GC cell used for
+    /// an exclusive borrow. This is graph ABI, not Rust declaration ABI:
+    /// `getfunctionptr(graph)` accepts the graph's own inputargs.
+    #[serde(default)]
+    pub cell_args: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

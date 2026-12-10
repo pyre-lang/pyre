@@ -2391,57 +2391,6 @@ fn emit_previous_traceback_frame_escape<Sym: WalkSym>(
         .heapcache_setfield_cached(tb_frame, flags_descr.index(), new_flags);
 }
 
-/// IR-virtual traceback record for an exception the walk itself built: the
-/// node starts a FRESH chain, so `w_next` is NULL rather than the
-/// exception's current traceback.  Sound only where the caller has proven
-/// the exception carries no prior node (`fbw_built_exc_take`); the general
-/// case is [`record_prepend_application_traceback`].
-///
-/// Returns `false` when nothing was emitted; the caller then keeps the
-/// opaque hook.
-fn record_fresh_application_traceback<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    exc: OpRef,
-    exc_concrete: ConcreteValue,
-    opcode_position: usize,
-) -> Result<Option<OpRef>, DispatchError> {
-    let copied = match exc_concrete {
-        ConcreteValue::Ref(ptr) => ptr,
-        _ => pyre_object::PY_NULL,
-    };
-    let (exc_pin, exc_ptr) = pin_exc_from_holder(ctx, exc, copied);
-    if exc_ptr.is_null()
-        || !(unsafe { pyre_object::is_exception(exc_ptr) }
-            || pyre_interpreter::error::is_pyerror_object(exc_ptr))
-    {
-        return Ok(None);
-    }
-    let Some(site) = traceback_node_site(ctx, opcode_position) else {
-        return Ok(None);
-    };
-    if site.frame.is_none() {
-        // Same disposition as the prepend sibling, for the same reason: the
-        // opaque inline hook fabricates a frame from the promoted callee
-        // metadata, while a null one answers None and breaks every consumer
-        // that follows `tb_frame.f_code` — `traceback.print_exc` among them.
-        return Ok(None);
-    }
-    let exc_ptr = exc_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(exc_ptr);
-    let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
-        crate::descr::pyerror_application_traceback_descr()
-    } else {
-        let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
-        let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
-        crate::descr::w_exception_traceback_descr_for(kind, user)
-    };
-    let w_next = ctx.trace_ctx.const_ref(0);
-    let node = emit_traceback_node(ctx, exc, traceback_descr, &site, w_next, opcode_position)?;
-    Ok(Some(node))
-}
-
 /// Compile-time-constant frame fields of an inlined callee.
 ///
 /// The callee's globals and `W_Code` are GCREFs, so they live on the walked
@@ -6802,47 +6751,9 @@ pub fn walk<Sym: WalkSym>(
                     // `op.opname` is only the part before the `/`.
                     let raised_in_this_frame = decode_op_at(code, opcode_position)
                         .is_some_and(|op| matches!(op.key, "raise/r" | "reraise/"));
-                    // finishframe_exception propagates into this frame
-                    // before catch_exception/L enters its handler. Record
-                    // that frame-boundary step once; handler entry itself
-                    // does not add a traceback node.
-                    //
-                    // The node has to exist on the compiled run too: the
-                    // handler is part of the trace, so this frame never
-                    // surfaces an error the interpreter's `handle_exception`
-                    // could record from.  A raise the `raise/r` / `reraise/`
-                    // arm already routed here is the exception — that arm
-                    // emits the runtime record itself, so emitting again
-                    // would give the frame two nodes.
-                    let recording_opcode_position = ctx.session.borrow().recording_opcode_position;
-                    let node_position = if ctx.is_top_level {
-                        recording_opcode_position
-                    } else {
-                        opcode_position
-                    };
-                    let node = if raised_in_this_frame {
-                        None
-                    } else {
-                        record_prepend_application_traceback(ctx, exc, exc_concrete, node_position)?
-                    };
                     if let Some(pin) = &exc_pin {
                         exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
                     }
-                    let emit_runtime = !raised_in_this_frame && node.is_none();
-                    // `RaiseWithExplicitTraceback` (`RAISE_VARARGS 0`, `RERAISE`)
-                    // re-raises the handled instance and does not write
-                    // `__context__` (`pyopcode.py handle_bytecode` sends it
-                    // around `OperationError.record_context`).  The catch
-                    // compensation's residual still takes `exc` as an argument,
-                    // which forces a pendingfields reconstruction of a virtual
-                    // exception the handler never reads.  PyPy's reraise
-                    // bridge DCEs that object; skip the call here so the heap
-                    // optimizer can too.
-                    // `recording_raise_keeps_existing_traceback` is also true
-                    // for `FOR_ITER`, which keeps the iterator's traceback
-                    // but still writes `__context__` for a non-StopIteration.
-                    // Gate on `raised_in_this_frame` (`raise/r` / `reraise/`)
-                    // so this skip is exactly the bare-reraise opcode case.
                     if raised_in_this_frame
                         && recording_raise_keeps_existing_traceback(ctx, opcode_position)
                     {
@@ -6853,31 +6764,8 @@ pub fn walk<Sym: WalkSym>(
                     if let Some(pin) = &exc_pin {
                         exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
                     }
-                    record_inline_application_traceback(
-                        ctx,
-                        exc,
-                        &mut exc_concrete,
-                        opcode_position,
-                        true,
-                        emit_runtime,
-node,
-                    );
-                    if let Some(pin) = &exc_pin {
-                        exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
-                    }
-                    record_top_level_application_traceback(
-                        ctx,
-                        exc,
-                        &mut exc_concrete,
-                        recording_opcode_position,
-                        true,
-                        emit_runtime,
-node,
-                    );
-                    if let Some(pin) = &exc_pin {
-                        exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
-                    }
                     ctx.set_last_exc_value(exc, exc_concrete);
+                    residual_call::discard_residual_pc_advanced(ctx);
                     // pyjitpl.py `finishframe_exception` only
                     // unwinds frames and selects the handler.  The shared
                     // MetaInterp exception-class state was established by
@@ -18491,45 +18379,7 @@ fn handle<Sym: WalkSym>(
             }
             ctx.set_last_exc_value(exc, concrete_exc);
             ctx.fbw_mode.class_of_last_exc_is_const = true;
-            let freshly_normalized = fbw_built_exc_take(exc);
-            if !recording_raise_keeps_existing_traceback(ctx, op.pc) {
-                let caught_in_frame = try_catch_exception_at(code, op.next_pc).is_some();
-                if caught_in_frame {
-                    // Unless this walk built the exception it may already
-                    // carry callee nodes, so the general case prepends onto
-                    // its chain rather than starting a fresh one.  Either
-                    // recorder declining leaves the node to the opaque hook,
-                    // which builds a frame from the callee's code + globals
-                    // for the level the walk has no box for.  That frame
-                    // carries no locals and its own identity, so it is a
-                    // weaker node than the live one — still a node whose
-                    // `tb_frame.f_code` answers the right code object.
-                    let node = if freshly_normalized {
-                        record_fresh_application_traceback(ctx, exc, concrete_exc, op.pc)?
-                    } else {
-                        record_prepend_application_traceback(ctx, exc, concrete_exc, op.pc)?
-                    };
-                    let emit_runtime = node.is_none();
-                    record_inline_application_traceback(
-                        ctx,
-                        exc,
-                        &mut concrete_exc,
-                        op.pc,
-                        false,
-                        emit_runtime,
-                        node,
-                    );
-                    record_top_level_application_traceback(
-                        ctx,
-                        exc,
-                        &mut concrete_exc,
-                        op.pc,
-                        false,
-                        emit_runtime,
-                        node,
-                    );
-                }
-            }
+            let _ = fbw_built_exc_take(exc);
             // Route the top-level raise through `SubRaise` so walk()'s
             // SubRaise arm runs the in-frame
             // `catch_exception/L` lookahead (`finishframe_lookahead_at`) and
@@ -18577,6 +18427,7 @@ fn handle<Sym: WalkSym>(
             // registration so it's ready when an except-handler arm
             // (e.g. `BC_LAST_EXC_VALUE` consumer in CPython 3.14
             // `LOAD_SPECIAL`/`CHECK_EXC_MATCH` lowering) lands.
+            residual_call::discard_residual_pc_advanced(ctx);
             let exc = ctx
                 .last_exc_value()
                 .ok_or(DispatchError::LastExcValueWithoutActiveException { pc: op.pc })?;

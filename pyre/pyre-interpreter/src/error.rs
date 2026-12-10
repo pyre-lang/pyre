@@ -681,29 +681,6 @@ pub extern "C" fn exc_cell_w_value_jit_abi(word: PyObjectRef) -> PyObjectRef {
     exc_cell_w_value(word)
 }
 
-/// Native `bhimpl_inline_call_r` entry for the translated method: its
-/// receiver is the `OperationError` GCREF, not a Rust reference to a handle.
-pub extern "C" fn to_exc_object_method_jit_abi(word: PyObjectRef) -> PyObjectRef {
-    majit_ir::icf_identity!("error::to_exc_object_method_jit_abi");
-    PyError::from_raw(word).to_exc_object()
-}
-
-/// `OperationError.normalize_exception` at the blackhole native-call ABI.
-/// Its `Result` returns a value word or raises through the exception cells.
-pub extern "C" fn normalize_exception_method_jit_abi(
-    word: PyObjectRef,
-    space: PyObjectRef,
-) -> PyObjectRef {
-    majit_ir::icf_identity!("error::normalize_exception_method_jit_abi");
-    match PyError::from_raw(word).normalize_exception(space) {
-        Ok(value) => value,
-        Err(error) => {
-            crate::runtime_ops::jit_publish_residual_error(error);
-            pyre_object::PY_NULL
-        }
-    }
-}
-
 /// Runtime GC tid. `build_gc` stamps this after the module classes so no
 /// earlier id moves.
 pub static PYERROR_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
@@ -1263,10 +1240,6 @@ impl PyError {
         }
     }
 
-    fn write_barrier(&self) {
-        pyre_object::gc_hook::try_gc_write_barrier(self.0.as_ptr() as pyre_object::gc_hook::GCREF);
-    }
-
     fn raw(&self) -> *mut PyErrorObject {
         self.0.as_ptr() as *mut PyErrorObject
     }
@@ -1275,14 +1248,20 @@ impl PyError {
         unsafe { (*self.raw()).kind = kind };
     }
 
+    /// The barrier is spelled beside the store: `rewrite.py
+    /// handle_write_barrier_setfield` owns the barrier of a traced
+    /// `setfield_gc`, and the codewriter drops this call only when it
+    /// sees the store next to it. Every GC-field setter uses this shape.
     pub fn set_w_type(&mut self, w_type: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).w_type = w_type };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).w_type = w_type };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_message_ptr(&mut self, message: pyre_object::gc_hook::GCREF) {
-        unsafe { (*self.raw()).message = message };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).message = message };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_display_message(&mut self, message: DisplayMessage) {
@@ -1300,13 +1279,15 @@ impl PyError {
     }
 
     pub fn set_exc_object(&mut self, exc_object: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).exc_object = exc_object };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).exc_object = exc_object };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_application_traceback(&mut self, application_traceback: PyObjectRef) {
-        unsafe { (*self.raw()).application_traceback = application_traceback };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).application_traceback = application_traceback };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_attach_tb(&mut self, attach_tb: bool) {
@@ -1322,18 +1303,21 @@ impl PyError {
     }
 
     pub fn set_w_name_context(&mut self, w_name_context: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).w_name_context = w_name_context };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).w_name_context = w_name_context };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_w_obj_context(&mut self, w_obj_context: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).w_obj_context = w_obj_context };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).w_obj_context = w_obj_context };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_fmt_x0(&mut self, fmt_x0: pyre_object::gc_hook::GCREF) {
-        unsafe { (*self.raw()).fmt_x0 = fmt_x0 };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).fmt_x0 = fmt_x0 };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn as_raw(&self) -> *mut PyErrorObject {
@@ -1598,6 +1582,46 @@ pub unsafe fn pyerror_normalize_exception(
         };
     }
     Ok(w_value)
+}
+
+/// The slow half of [`operation_error_normalize_exception`]: the same body
+/// as [`pyerror_to_exc_object`], opaque because `PyError::to_exc_object`
+/// allocates under a root bracket.
+///
+/// # Safety
+/// `err` must be a live `PyErrorObject` (the [`PyError`] handle word).
+#[majit_macros::dont_look_inside]
+pub unsafe fn pyerror_slow_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object::PyObject {
+    unsafe { pyerror_to_exc_object(err) }
+}
+
+/// `error.py OperationError.normalize_exception` as
+/// `pyopcode.py PyFrame.handle_operation_error` calls it before
+/// `pushvalue`: an error whose value is already an exception instance
+/// answers that instance after publishing the carrier's traceback on it
+/// (`w_value.w_traceback = tb`), one field read + one store.
+///
+/// # Safety
+/// `err` must be a live `PyErrorObject`.
+#[inline(never)]
+#[majit_macros::getfunctionptr]
+pub unsafe fn operation_error_normalize_exception(
+    err: *mut PyErrorObject,
+) -> *mut pyre_object::PyObject {
+    unsafe {
+        let w_value = (*err).exc_object;
+        if !w_value.is_null() && pyre_object::is_exception(w_value) {
+            let tb = (*err).application_traceback;
+            if tb.is_null() {
+                return w_value;
+            }
+            if crate::pytraceback::is_pytraceback(tb) {
+                pyre_object::interp_exceptions::w_exception_set_traceback(w_value, tb);
+                return w_value;
+            }
+        }
+        pyerror_slow_to_exc_object(err)
+    }
 }
 
 /// [`PyError::from_exc_object`] behind the residual-call ABI:

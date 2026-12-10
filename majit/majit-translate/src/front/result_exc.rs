@@ -6897,17 +6897,17 @@ fn rewire_one_carrier_combinator_site(
     Ok(())
 }
 
-struct UnwrapOrInspect {
-    u: usize,
-    unwrap_idx: usize,
-    recv: Variable,
+pub(crate) struct UnwrapOrInspect {
+    pub(crate) u: usize,
+    pub(crate) unwrap_idx: usize,
+    pub(crate) recv: Variable,
     /// `Some` for [`CarrierCatchKind::JoinDefault`]; `None` for
     /// [`CarrierCatchKind::RaiseImplicit`] (`expect`/`unwrap` drop the panic
     /// message and have no default).
-    default: Option<LinkArg>,
-    out_var: Variable,
-    cast: Option<(String, ValueType)>,
-    saved_exit: Link,
+    pub(crate) default: Option<LinkArg>,
+    pub(crate) out_var: Variable,
+    pub(crate) cast: Option<(String, ValueType)>,
+    pub(crate) saved_exit: Link,
 }
 
 struct TrackedHop {
@@ -7099,7 +7099,7 @@ fn plan_carrier_combinator_site(
     ))
 }
 
-fn inspect_unwrap_or_block(
+pub(crate) fn inspect_unwrap_or_block(
     graph: &FunctionGraph,
     site: &CarrierCombinatorSite,
 ) -> Result<UnwrapOrInspect, String> {
@@ -7166,18 +7166,21 @@ fn inspect_unwrap_or_block(
     })
 }
 
+/// Combinator ident, seeing through a `FunctionDesc.cachedgraph` spec
+/// copy (`spec_leaf` `{leaf}__spec_{readable}_{hash}`).
 fn combinator_leaf_name(target: &CallTarget) -> Option<&str> {
-    match target {
-        CallTarget::Method { name, .. } => Some(name.as_str()),
-        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
-        _ => None,
-    }
+    let raw = match target {
+        CallTarget::Method { name, .. } => name.as_str(),
+        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str)?,
+        _ => return None,
+    };
+    Some(crate::front::clause_spec::unspecialized_leaf(raw))
 }
 
 /// Receiver (and `unwrap_or` default) of a recorded carrier combinator.
 /// `expect`'s panic-message operand is dropped — it only feeds the panic
 /// string (`core` `Result::expect`).
-fn combinator_operands(
+pub(crate) fn combinator_operands(
     kind: &OpKind,
     catch: CarrierCatchKind,
 ) -> Option<(Variable, Option<LinkArg>)> {
@@ -11256,7 +11259,7 @@ fn map_err_call_args(kind: &OpKind) -> Option<(LinkArg, LinkArg)> {
     }
 }
 
-fn replace_var_everywhere(graph: &mut FunctionGraph, from: &Variable, to: &Variable) {
+pub(crate) fn replace_var_everywhere(graph: &mut FunctionGraph, from: &Variable, to: &Variable) {
     for block in 0..graph.blocks.len() {
         rename_block_variables(graph, block, from, to);
     }

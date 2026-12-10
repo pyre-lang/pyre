@@ -1721,7 +1721,7 @@ unsafe fn boxed_from_ascii(obj_slot: usize, we_are_jitted: bool) -> Result<Vec<P
         let item = if repeated {
             crate::gc_roots::shadow_stack_get(crate::gc_roots::shadow_stack_len() - 1)
         } else {
-            let value = ascii_items(obj_slot).as_slice()[i];
+            let value = ascii_items(obj_slot).getitem_unerased(i);
             w_str_from_storage(value as *mut _)
         };
         if crate::gc_hook::gc_alloc_failed_pending() && item.is_null() {
@@ -4168,7 +4168,7 @@ pub fn ll_list_ascii_getitem_fast(
     l: &W_ListObject,
     index: usize,
 ) -> *const crate::unicodeobject::UnicodeValueStorage {
-    l.ascii_items[index]
+    l.ascii_items.getitem_unerased(index)
 }
 
 /// Allocated capacity for AsciiListStrategy. `ll_append`'s resize-ge fast

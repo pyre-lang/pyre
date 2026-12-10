@@ -760,6 +760,26 @@ static BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock:
 /// Leaf name is unique in the translated helper closure.
 static EXC_CELL_W_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+
+static OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+static ERROR_FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+static OPERATION_ERROR_NORMALIZE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+
+pub fn operation_error_attach_tb_access_directly_jitcode_index() -> Option<usize> {
+    *OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX.get_or_init(|| {
+        compute_named_jitcode_index("handle_operation_error_attach_tb__AccessDirect_None")
+    })
+}
+
+pub fn error_from_exc_object_jitcode_index() -> Option<usize> {
+    *ERROR_FROM_EXC_OBJECT_JITCODE_INDEX
+        .get_or_init(|| compute_named_jitcode_index("from_exc_object"))
+}
+
+pub fn operation_error_normalize_exception_jitcode_index() -> Option<usize> {
+    *OPERATION_ERROR_NORMALIZE_JITCODE_INDEX
+        .get_or_init(|| compute_named_jitcode_index("operation_error_normalize_exception"))
+}
 /// Generated Regular `executioncontext.py call_trace` graph.
 static CALL_TRACE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Translated `gil_ready_word` body (`gil.py` `gil_ready?` quasi-immut).
@@ -4414,6 +4434,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn operation_error_preamble_optional_indices_select_exact_artifacts() {
+        assert_eq!(
+            compute_named_jitcode_index("__missing_operation_error_preamble__"),
+            None
+        );
+        let from = error_from_exc_object_jitcode_index().expect("from artifact");
+        let attach =
+            operation_error_attach_tb_access_directly_jitcode_index().expect("AD artifact");
+        assert_eq!(Some(from), compute_named_jitcode_index("from_exc_object"));
+        assert_eq!(
+            Some(attach),
+            compute_named_jitcode_index("handle_operation_error_attach_tb__AccessDirect_None",)
+        );
+        assert_ne!(
+            Some(attach),
+            compute_named_jitcode_index("handle_operation_error_attach_tb")
+        );
+    }
+
+    #[test]
     fn fresh_gc_cache_stamps_at_mint_and_unresolved_drain_skips_stamped() {
         use majit_gc::collector::MiniMarkGC;
         use majit_gc::trace::TypeInfo;
@@ -7142,7 +7182,6 @@ mod tests {
             "getlistitem_gc_f/ridd>f",
             "getlistitem_gc_i/ridd>i",
             "getlistitem_gc_r/ridd>r",
-            "guard_class/r>i",
             "newlist/idddd>r",
             "newlist_clear/idddd>r",
             "newlist_hint/idddd>r",

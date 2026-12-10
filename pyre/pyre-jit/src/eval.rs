@@ -13617,9 +13617,20 @@ fn exit_frame_diag_enabled() -> bool {
 /// deliveries all pass read the same -- so the passes are printed too, which
 /// makes a refusal a share of something.  The eval loop prints the verdict it
 /// does not act on, which is how much delivery traffic bypasses the gate.
+/// `matched` says whether the frame's exception table covers `last_instr`.
 fn report_exit_frame_delivery(site: &str, frame: &PyFrame, refused: bool) {
+    // Whether the frame's own table covers `last_instr`: a delivery that
+    // matches names an op whose jitcode exception edge did not take it.
+    let matched = frame.last_instr >= 0
+        && pyre_interpreter::pycode::unpack_exceptiontable_lookup(unsafe {
+            pyre_interpreter::pycode::w_code_lookup_exceptiontable(
+                frame.pycode as pyre_object::PyObjectRef,
+                (frame.last_instr as u32) * 2,
+            )
+        })
+        .is_some();
     eprintln!(
-        "[exit-frame] site={site} last_instr={} vsd={} floor={} refused={refused}",
+        "[exit-frame] site={site} last_instr={} vsd={} floor={} refused={refused} matched={matched}",
         frame.last_instr,
         frame.valuestackdepth,
         frame.stack_base(),
@@ -13943,6 +13954,48 @@ macro_rules! reload_loop_frame {
     };
 }
 
+/// `pyopcode.py PyFrame.handle_bytecode`'s `except OperationError` arm on the
+/// portal frame: `operr.record_context(space, ec)`, then
+/// `handle_operation_error`'s `if attach_tb:` block and its unwind. The
+/// attach_tb block is called here on the `hint(self, access_directly=True)`
+/// frame, as `handle_bytecode` calls it on `self`, so the translator
+/// specializes it AccessDirect. Evaluates to whether a handler took the
+/// exception; `$next_instr` then names the handler.
+macro_rules! portal_handle_operation_error {
+    ($f:ident, $root_slot:expr, $err:ident, $next_instr:ident) => {{
+        if !pyre_interpreter::eval::handle_bytecode_record_context(
+            &mut $err,
+            pyre_interpreter::eval::ContextSource::GeneratorChain,
+        ) {
+            false
+        } else {
+            // `record_context` allocates; re-seed the frame.
+            $f = reload_loop_frame!($f, $root_slot);
+            let mut attach_ok = true;
+            if $err.attach_tb {
+                match pyre_interpreter::eval::handle_operation_error_attach_tb(
+                    unsafe { &mut *$f },
+                    $err.clone(),
+                ) {
+                    Ok(operr) => $err = operr,
+                    Err(trace_err) => {
+                        $err = trace_err;
+                        attach_ok = false;
+                    }
+                }
+                // The attach_tb block collects; re-seed the frame.
+                $f = reload_loop_frame!($f, $root_slot);
+            }
+            attach_ok
+                && pyre_interpreter::eval::handle_operation_error_unwind(
+                    unsafe { &mut *$f },
+                    &mut $err,
+                    &mut $next_instr,
+                )
+        }
+    }};
+}
+
 /// warmspot.py portal_runner parity: execute a frame through the JIT-enabled
 /// interpreter. Used by bhimpl_recursive_call (blackhole.py:1074-1093) for
 /// recursive portal depth. Returns PyObjectRef (NULL on void/exception).
@@ -14244,11 +14297,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                                 // `handle_exception` finds the covering handler.
                                 f = reload_loop_frame!(f, root_slot);
                                 let mut next_instr = unsafe { &*f }.next_instr();
-                                if pyre_interpreter::eval::handle_exception(
-                                    unsafe { &mut *f },
-                                    &mut err,
-                                    &mut next_instr,
-                                ) {
+                                if portal_handle_operation_error!(f, root_slot, err, next_instr) {
                                     // handle_exception may allocate; re-seed before the
                                     // final frame write.
                                     f = reload_loop_frame!(f, root_slot);
@@ -14275,11 +14324,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                     // the target frame's surrounding try/except.
                     f = reload_loop_frame!(f, root_slot);
                     let mut next_instr = unsafe { &*f }.next_instr();
-                    if pyre_interpreter::eval::handle_exception(
-                        unsafe { &mut *f },
-                        &mut err,
-                        &mut next_instr,
-                    ) {
+                    if portal_handle_operation_error!(f, root_slot, err, next_instr) {
                         f = reload_loop_frame!(f, root_slot);
                         unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);
                         continue 'dispatch;
@@ -14392,11 +14437,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                                 unsafe { &mut *f }.set_frame_finished_execution(true);
                                 return Err(err);
                             }
-                            if pyre_interpreter::eval::handle_exception(
-                                unsafe { &mut *f },
-                                &mut err,
-                                &mut next_instr,
-                            ) {
+                            if portal_handle_operation_error!(f, root_slot, err, next_instr) {
                                 // handle_exception may allocate → re-seed.
                                 f = reload_loop_frame!(f, root_slot);
                                 unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);
@@ -14433,11 +14474,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                     // execute_opcode_step (above) is a collection point and this arm
                     // re-reads the frame; seed a fresh pointer.
                     f = reload_loop_frame!(f, root_slot);
-                    if pyre_interpreter::eval::handle_exception(
-                        unsafe { &mut *f },
-                        &mut err,
-                        &mut next_instr,
-                    ) {
+                    if portal_handle_operation_error!(f, root_slot, err, next_instr) {
                         // handle_exception may allocate → re-seed before the write.
                         f = reload_loop_frame!(f, root_slot);
                         unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);

@@ -603,6 +603,70 @@ pub unsafe fn _delitem_slice_helper(items: &mut Vec<u8>, start: i64, step: i64, 
     }
 }
 
+/// `bytearrayobject.py` `_setitem_slice_helper` with `empty_elem = '\x00'`.
+/// A `step == 1` slice may resize; an extended slice may not, and its
+/// `len(sequence2) != slicelength` error is raised by the caller, which owns
+/// the error type.
+///
+/// pyre keeps the payload at `Vec[0]`, so `start` is already a logical index.
+///
+/// # Safety
+/// `items` is the live bytearray buffer; `start` / `step` / `slicelength`
+/// come from `_unpack_slice` / `slice_adjust_indices`.
+pub unsafe fn _setitem_slice_helper(
+    items: &mut Vec<u8>,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    sequence2: &[u8],
+) {
+    debug_assert!(slicelength >= 0);
+    let oldsize = items.len();
+    let len2 = sequence2.len();
+    let mut start = start;
+    if step == 1 {
+        let delta = slicelength - len2 as i64;
+        if delta < 0 {
+            let delta = delta.wrapping_neg();
+            let newsize = oldsize as i64 + delta;
+            let mut n = 0i64;
+            while n < delta {
+                items.push(0);
+                n += 1;
+            }
+            let lim = start + len2 as i64;
+            // Taken after the pushes: growing may move the buffer.
+            let p = items.as_mut_ptr();
+            let mut i = newsize - 1;
+            while i >= lim {
+                unsafe {
+                    *p.add(i as usize) = *p.add((i - delta) as usize);
+                }
+                i -= 1;
+            }
+        } else if delta > 0 {
+            debug_assert!(start >= 0);
+            let s = start as usize;
+            let e = s + delta as usize;
+            items.drain(s..e);
+        }
+    } else {
+        debug_assert_eq!(len2 as i64, slicelength);
+    }
+    let p = items.as_mut_ptr();
+    let mut k = 0usize;
+    while k < len2 {
+        unsafe {
+            *p.add(start as usize) = sequence2[k];
+        }
+        k += 1;
+        // A normalized step may be `i64::MAX`; skip the unused successor.
+        if k < len2 {
+            start += step;
+        }
+    }
+}
+
 /// `bytearrayobject.py` `_memcmp`.
 ///
 /// `for i in range(length)`: `selfvalue[i] < buffer[i]` is -1, `>` is 1,

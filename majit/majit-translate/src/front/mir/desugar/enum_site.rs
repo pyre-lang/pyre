@@ -404,6 +404,16 @@ impl<'a> Lowering<'a> {
         {
             return Some(root);
         }
+        // A thin `Box<T>` is the owning spelling of the same nullable
+        // instance pointer.  Preserve T's class as
+        // `SomeInstance.noneify` does, so `Option::take` does not turn the
+        // extracted payload into a classdef-less instance before a field
+        // projection (`Bookkeeper.getuniqueclassdef`).
+        if type_node_is_thin_box(payload, self.llbc) {
+            let pointee = type_node_box_pointee(payload, self.llbc)?;
+            let pointee = strip_ty_wrappers(pointee, self.llbc)?;
+            return adt_node_class_root_with(pointee, self.llbc, self.tombstoned_leaves);
+        }
         let pointee = payload.as_object()?.get("Ref")?.as_array()?.get(1)?;
         let pointee = strip_ty_indirections(pointee, self.llbc)?;
         let pointee = type_node_peel_aliases(pointee, self.llbc).unwrap_or(pointee);

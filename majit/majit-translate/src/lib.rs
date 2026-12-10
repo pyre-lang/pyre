@@ -647,12 +647,41 @@ fn symbolic_fnaddr_targets_from(
                 [i] => (Some(decls[*i].0.clone()), Some(decls[*i].1.clone())),
                 _ => (None, None),
             };
+            // `lltype.getfunctionptr(graph)` exposes the graph's own
+            // inputargs. The MIR front end stamps an exclusive GC-handle
+            // borrow as the synthetic `MutRef<T>` input class; preserve that
+            // already-decided ABI for pyre's runtime adapter generator.
+            let cell_args = call_control
+                .function_graphs()
+                .get(&call_path)
+                .map(|graph| {
+                    graph
+                        .block(graph.startblock)
+                        .operations
+                        .iter()
+                        .filter_map(|op| match &op.kind {
+                            crate::model::OpKind::Input {
+                                ty,
+                                class_root,
+                                param: Some(_),
+                                ..
+                            } if !matches!(ty, crate::model::ValueType::Void) => Some(
+                                class_root
+                                    .as_deref()
+                                    .is_some_and(crate::front::mir::is_mut_ref_cell_name),
+                            ),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             pipeline::SymbolicFnaddrTarget {
                 path: path.clone(),
                 abi,
                 exception_transformed,
                 decl,
                 decl_path,
+                cell_args,
             }
         })
         .collect()

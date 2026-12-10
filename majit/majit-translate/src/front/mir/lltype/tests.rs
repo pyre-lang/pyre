@@ -28787,9 +28787,9 @@ fn by_value_gc_handle_auto_ref_wraps_as_mut_ref_cell() {
     );
 }
 
-/// Imported Opaque handle + Opaque method FunDecl: wrap from the
-/// signature (`gc_mut_ref_signature` does not skip a body-less
-/// `&mut T` GC formal).
+/// Opaque method imported from another loaded local crate: its defining
+/// graph is in the corpus, so the call is regular and the `&mut T` GC
+/// formal is wrapped as a MutRef cell (`FunctionDesc.pycall`).
 #[test]
 fn opaque_gc_handle_auto_ref_wraps_as_mut_ref_cell() {
     use crate::model::{CallTarget, OpKind};
@@ -28841,7 +28841,7 @@ fn opaque_gc_handle_auto_ref_wraps_as_mut_ref_cell() {
     let method_decl = serde_json::json!({
         "def_id": 1,
         "item_meta": meta(vec![
-            ident("fixture"),
+            ident("fixture_defs"),
             ident("Handle"),
             impl_seg,
             ident("set_flag"),
@@ -28970,7 +28970,10 @@ fn opaque_gc_handle_auto_ref_wraps_as_mut_ref_cell() {
             .is_some_and(|root| root.starts_with("MutRef<")),
         "&mut Opaque Handle occupies a MutRef cell"
     );
-    let graph = crate::test_support::lower_function(&llbc, "caller").expect("lower caller");
+    let graph = crate::local_crates::with_local_crate_root("fixture_defs", || {
+        crate::test_support::lower_function(&llbc, "caller")
+    })
+    .expect("lower caller");
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -33010,4 +33013,20 @@ fn fun_decl_body_has_backedge(
     }
     seen.insert(0);
     dfs(llbc, body, 0, &mut seen, &mut seeing)
+}
+
+#[test]
+fn nested_mut_ref_keeps_a_distinct_outer_write_level() {
+    let llbc = empty_llbc();
+    let leaf = serde_json::json!({"Scalar": "Bool"});
+    let inner = serde_json::json!({"Ref": ["Erased", leaf, "Mut"]});
+    let nested = serde_json::json!({"Ref": ["Erased", inner.clone(), "Mut"]});
+    let shared_outer = serde_json::json!({"Ref": ["Erased", inner.clone(), "Shared"]});
+    let inner: TyRef = serde_json::from_value(inner).unwrap();
+    let nested: TyRef = serde_json::from_value(nested).unwrap();
+    let shared_outer: TyRef = serde_json::from_value(shared_outer).unwrap();
+
+    assert!(!super::tyref_is_nested_mut_ref(&inner, &llbc));
+    assert!(super::tyref_is_nested_mut_ref(&nested, &llbc));
+    assert!(!super::tyref_is_nested_mut_ref(&shared_outer, &llbc));
 }

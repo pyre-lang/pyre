@@ -682,6 +682,12 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// (`front::checked_arith`) that runs after the body lowering
     /// completes, rewriting each into an `*_ovf` op + OverflowError edge.
     pub(in crate::front::mir) checked_arith_call_results: Vec<Variable>,
+    /// List-family `Vec::pop()` call results (`Option<T>`-typed) recorded
+    /// for the vec-pop rewiring pass (`front::vec_pop`) that runs after
+    /// the body lowering completes, rewriting each residual into a raising
+    /// `[__vec_pop]` marker + IndexError edge (`rlist.py`
+    /// `rtype_method_pop` / `ll_pop_default`).
+    pub(in crate::front::mir) vec_pop_call_results: Vec<Variable>,
     /// `Option::ok_or_else` continuations that may directly consume one of
     /// the signed checked-arith results above.  Type-owned closure/Result
     /// metadata is captured here so `front::checked_arith` can fuse that
@@ -2205,6 +2211,7 @@ impl<'a> Lowering<'a> {
             &forward_reached,
             dont_look_inside,
             &oopspec_fns,
+            struct_fields,
         );
         let function_scope_plan = collect_function_scope_spill_cells(
             llbc,
@@ -2215,6 +2222,7 @@ impl<'a> Lowering<'a> {
             dont_look_inside,
             &oopspec_fns,
             &cell_plan.locals,
+            struct_fields,
         );
         let function_scope_start = n_slots;
         n_slots += function_scope_plan.len();
@@ -2670,6 +2678,7 @@ impl<'a> Lowering<'a> {
             iterator_find_sites: Vec::new(),
             iterator_position_sites: Vec::new(),
             checked_arith_call_results: Vec::new(),
+            vec_pop_call_results: Vec::new(),
             checked_arith_ok_or_else_sites: Vec::new(),
             checked_arith_uint_sites: Vec::new(),
             tagged_pair_aggregate_sites: Vec::new(),
@@ -4141,27 +4150,109 @@ impl<'a> Lowering<'a> {
         if self.multi_assigned_locals.contains(&dest_local) {
             return;
         }
+        let dest_is_gc_mut_ref_option =
+            self.body
+                .locals
+                .locals
+                .get(dest_local)
+                .is_some_and(|local| {
+                    tyref_option_gc_mut_ref_cell_root(
+                        &local.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                });
         match rvalue {
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
                 if let PlaceKind::Local(src_local) = src.kind {
                     let src_local = src_local as usize;
                     if self.gc_mut_ref_params.contains(&src_local) {
-                        self.gc_mut_ref_params.insert(dest_local);
+                        if dest_is_gc_mut_ref_option {
+                            self.gc_mut_ref_option_params.insert(dest_local);
+                        } else {
+                            self.gc_mut_ref_params.insert(dest_local);
+                        }
                     }
                     if self.gc_mut_ref_option_params.contains(&src_local) {
                         self.gc_mut_ref_option_params.insert(dest_local);
                     }
                 }
-                if let Some(opt_local) = option_some_payload_local(src)
-                    && self.gc_mut_ref_option_params.contains(&opt_local)
+                if let Some(opt_base) = option_some_payload_base(src, self.llbc) {
+                    let opt_is_cell = match &opt_base.kind {
+                        PlaceKind::Local(opt_local) => self
+                            .gc_mut_ref_option_params
+                            .contains(&(*opt_local as usize)),
+                        PlaceKind::Projection(inner, ProjectionElem::Tagged(field))
+                            if field.get("Field").is_some()
+                                && tyref_is_tuple(&inner.ty, self.llbc) =>
+                        {
+                            tyref_option_gc_mut_ref_cell_root(
+                                &opt_base.ty,
+                                self.llbc,
+                                self.tombstoned_leaves,
+                                self.gc_struct_ids,
+                                &self.raw_alloc_flavor_structs,
+                                self.struct_fields,
+                            )
+                            .is_some()
+                        }
+                        _ => false,
+                    };
+                    if opt_is_cell {
+                        self.gc_mut_ref_params.insert(dest_local);
+                    }
+                }
+                // `rtuple.py` `TupleRepr.getitem_internal`: a tuple item
+                // whose repr is a GC-reference cell yields that cell, not
+                // the tuple or the pointee. Preserve it across a local copy
+                // and the subsequent exclusive reborrow.
+                if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
+                    && field.get("Field").is_some()
+                    && tyref_is_tuple(&inner.ty, self.llbc)
                 {
-                    self.gc_mut_ref_params.insert(dest_local);
+                    if tyref_gc_mut_ref_cell_root(
+                        &src.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                    {
+                        self.gc_mut_ref_params.insert(dest_local);
+                    } else if tyref_option_gc_mut_ref_cell_root(
+                        &src.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                    {
+                        self.gc_mut_ref_option_params.insert(dest_local);
+                    }
                 }
             }
+            Rvalue::Aggregate(_, operands)
+                if dest_is_gc_mut_ref_option
+                    && (operands.is_empty()
+                        || operands.iter().any(|operand| {
+                            operand_local(Some(operand)).is_some_and(|src_local| {
+                                self.gc_mut_ref_params.contains(&src_local)
+                                    || self.gc_mut_ref_option_params.contains(&src_local)
+                            })
+                        })) =>
+            {
+                self.gc_mut_ref_option_params.insert(dest_local);
+            }
             Rvalue::Ref { place, .. } => {
-                if let Some(cell) = deref_of_local(place)
-                    && self.gc_mut_ref_params.contains(&cell)
-                {
+                if self.reborrow_cell_param(place).is_some() {
                     self.gc_mut_ref_params.insert(dest_local);
                 }
             }
@@ -6879,11 +6970,41 @@ pub(in crate::front::mir) fn option_some_payload_local(place: &Place) -> Option<
     None
 }
 
-fn peel_option_base(place: &Place, mut saw_some: bool) -> Option<usize> {
+/// Base `Option` place beneath a `Some` payload projection (`Field[1, 0]`,
+/// `Downcast(1)` then `Field[null, 0]`, or `Field[null, 0]` directly on an
+/// `Option` place), peeling through `Deref` and `Downcast(1)`.
+fn option_some_payload_base<'a>(place: &'a Place, llbc: &Llbc) -> Option<&'a Place> {
+    let PlaceKind::Projection(inner, elem) = &place.kind else {
+        return None;
+    };
+    let field = elem.field_payload()?.as_array()?;
+    if field.len() != 2 || field[1].as_u64() != Some(0) {
+        return None;
+    }
+    if field[0].as_u64() == Some(0) {
+        return None;
+    }
+    if field[0].as_u64() == Some(1) {
+        return peel_option_base_place(inner, true);
+    }
+    if field[0].is_null() {
+        let bare_option = crate::front::result_exc::tyref_is_option(&inner.ty, llbc);
+        return peel_option_base_place(inner, bare_option);
+    }
+    None
+}
+
+fn peel_option_base(place: &Place, saw_some: bool) -> Option<usize> {
+    match peel_option_base_place(place, saw_some)?.kind {
+        PlaceKind::Local(i) => Some(i as usize),
+        _ => None,
+    }
+}
+
+fn peel_option_base_place(place: &Place, mut saw_some: bool) -> Option<&Place> {
     let mut cur = place;
     for _ in 0..8 {
         match &cur.kind {
-            PlaceKind::Local(i) => return saw_some.then_some(*i as usize),
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
                 cur = inner;
             }
@@ -6893,7 +7014,7 @@ fn peel_option_base(place: &Place, mut saw_some: bool) -> Option<usize> {
                 saw_some = true;
                 cur = inner;
             }
-            _ => return None,
+            _ => return saw_some.then_some(cur),
         }
     }
     None

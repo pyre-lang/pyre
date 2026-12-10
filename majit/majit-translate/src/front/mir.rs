@@ -4828,12 +4828,20 @@ impl<'l> CrateLowering<'l> {
         if fun_decl_is_jit_conditional_call(fd) {
             return false;
         }
-        // A foreign generic template is not a graph of this artefact
-        // (`specialize.py` `FunctionDesc.cachedgraph`). Spec copies are
-        // declared from the caller's concrete arguments. A local generic
-        // template stays: this artefact's own `cachedgraph` (`execute_opcode_step`
-        // with a clause) is the dispatcher the codewriter looks up.
-        if crate::front::clause_spec::decl_is_generic(fd) && !fd.item_meta.is_local {
+        // A foreign generic template is not a graph of this artefact, and a
+        // nullary generic has no input annotation from which to select a
+        // graph (`description.py` `FunctionDesc.pycall` / `specialize.py`
+        // `specialize_argtype`). Spec copies are declared from the caller's
+        // concrete generic arguments. A local generic with inputs stays:
+        // this artefact's own `cachedgraph` (`execute_opcode_step` with a
+        // clause) is the dispatcher the codewriter looks up.
+        //
+        // Keeping a nullary template would lower its unsubstituted trait
+        // clauses as a graph even though every reachable call has already
+        // queued the concrete `FunctionDesc.cachedgraph` copy.
+        if crate::front::clause_spec::decl_is_generic(fd)
+            && (!fd.item_meta.is_local || fd.signature.inputs.is_empty())
+        {
             return false;
         }
         // Harvest keys impl methods `{owner}::{leaf}` (`fun_decl_hint_keys`);
@@ -6012,7 +6020,7 @@ fn note_body_crate_root_into(
 /// that crate's artefact carries (`is_crate_alias_root`). An Opaque
 /// FunDecl of the artefact's own crate has no graph (`extfunc.py`). A
 /// harvested foreign callable is the same (`foreign_callables`).
-fn fun_decl_has_body_in_loaded_crate(
+pub(in crate::front::mir) fn fun_decl_has_body_in_loaded_crate(
     fd: &FunDecl,
     fields: Option<&crate::front::semantic::StructFieldRegistry>,
     llbc: &Llbc,
@@ -6975,6 +6983,11 @@ pub(crate) fn positional_field_type(ty: &str) -> String {
 
 pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
     let type_name = type_name.trim();
+    // `rtuple.py` `TupleRepr` stores each item's own low-level repr. A
+    // mutable GC-reference carrier is the one-field cell, not its pointee.
+    if is_mut_ref_cell_name(type_name) {
+        return ValueType::Ref(Some(type_name.to_string()));
+    }
     // A one-word-item Vec is `Ptr(Struct(raw) "RustVec")`
     // (`rrustvec.rs rust_vec_lltype`); `getkind` of a raw pointer is
     // `'int'`. Same recognizer as `Bookkeeper::project_rust_vec`.
@@ -12481,6 +12494,7 @@ fn lower_unstructured_body(
             || residual_slice_iter_next
             || skip_rewritten > 0
             || !lo.checked_arith_call_results.is_empty()
+            || !lo.vec_pop_call_results.is_empty()
             || !lo.result_try_sites.is_empty()
             || !lo.disc_combinator_sites.is_empty()
             || !lo.slice_index_rangefrom_sites.is_empty()
@@ -12819,6 +12833,22 @@ fn lower_unstructured_body(
                 &lo.checked_arith_uint_sites,
             )
         };
+        // The vec-pop rewrite (`front::vec_pop`) runs on the same
+        // simplified graph as the checked-arith / `next`-diamond rewrites:
+        // the Option discriminant switch's default→Abort arm must be
+        // pruned first.  It is fail-safe — a non-diamond `Option` match is
+        // left as the residual call — so it runs over every recorded site
+        // and reports how many it actually rewrote.  Only an actual
+        // rewrite detaches the discriminant switch's block, so the
+        // unreachable-block sweep is gated on that count.
+        let vec_pop_rewritten = if lo.vec_pop_call_results.is_empty() {
+            0
+        } else {
+            crate::front::vec_pop::rewire_vec_pop_call_sites(
+                &mut lo.graph,
+                &lo.vec_pop_call_results,
+            )
+        };
         // `rewire_checked_arith_ok_or_else` rebuilds `Result::Ok(sum)` /
         // `Result::Err(closure())` shells on the two edges it fuses, and it
         // runs after the callee rule above.  A scoped callee whose return WAS
@@ -13058,6 +13088,7 @@ fn lower_unstructured_body(
             || result_map_err_rewritten > 0
             || next_rewritten > 0
             || checked_arith_rewritten.total > 0
+            || vec_pop_rewritten > 0
             || checked_arith_uint_rewritten > 0
             || from_size_align_call_rewritten > 0
             || from_size_align_rewritten > 0

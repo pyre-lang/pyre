@@ -15709,10 +15709,15 @@ pub(crate) fn builtin_super(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     let w_self = pyre_object::descriptor::w_super_new(PY_NULL, PY_NULL, PY_NULL, PY_NULL);
     let w_self = pyre_object::gc_roots::pin_root(w_self);
     let mut args_w = [PY_NULL; 2];
-    for (i, arg) in args_w[..args.len()].iter_mut().enumerate() {
-        *arg = unsafe { pyre_object::gc_roots::shadow_stack_get(save_point + i) };
+    for i in 0..args.len() {
+        args_w[i] = unsafe { pyre_object::gc_roots::shadow_stack_get(save_point + i) };
     }
-    descr_init(w_self, &args_w[..args.len()])?;
+    let args_w = match args.len() {
+        0 => &[] as &[PyObjectRef],
+        1 => std::slice::from_ref(&args_w[0]),
+        _ => &args_w,
+    };
+    descr_init(w_self, args_w)?;
     Ok(unsafe { pyre_object::gc_roots::shadow_stack_get(save_point + args.len()) })
 }
 

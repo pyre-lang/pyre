@@ -3964,6 +3964,31 @@ pub(in crate::front::mir) fn vec_index_regular_leaf_with_callsite(
     .then_some(leaf)
 }
 
+/// The fixed-array Index/IndexMut leaf at a scalar call site.
+///
+/// Arrays and vectors use the same RPython getarrayitem/setarrayitem
+/// operation once their integer index has been proved. Range indices keep
+/// their slice semantics and therefore do not enter this path.
+pub(in crate::front::mir) fn array_index_regular_leaf_with_callsite(
+    reg: &RegularCall,
+    index_ty: Option<&TyRef>,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> Option<&'static str> {
+    let leaf = array_index_regular_unchecked_leaf(reg, llbc)?;
+    callsite_or_generic_index_is_scalar(
+        reg,
+        index_ty,
+        llbc,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    )
+    .then_some(leaf)
+}
+
 /// Whether either source Charon preserves proves an integer-bank index.
 ///
 /// The substitution and the call-site operand are the two spellings of the
@@ -4018,6 +4043,28 @@ pub(in crate::front::mir) fn vec_index_regular_unchecked_leaf(
     llbc.fn_by_id(*id).and_then(|fd| {
         impl_method_owner_for_fundecl(llbc, fd).and_then(|(owner, leaf)| {
             if owner != "vec::Vec" {
+                return None;
+            }
+            match leaf.as_str() {
+                "index" => Some("index"),
+                "index_mut" => Some("index_mut"),
+                _ => None,
+            }
+        })
+    })
+}
+
+/// The array Index/IndexMut leaf before classifying its index argument.
+pub(in crate::front::mir) fn array_index_regular_unchecked_leaf(
+    reg: &RegularCall,
+    llbc: &Llbc,
+) -> Option<&'static str> {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return None;
+    };
+    llbc.fn_by_id(*id).and_then(|fd| {
+        impl_method_owner_for_fundecl(llbc, fd).and_then(|(owner, leaf)| {
+            if owner != "array" {
                 return None;
             }
             match leaf.as_str() {
@@ -4149,6 +4196,24 @@ pub(in crate::front::mir) fn is_vec_index_mut_call(
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> bool {
     vec_index_regular_leaf_with_callsite(
+        reg,
+        index_ty,
+        llbc,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    ) == Some("index_mut")
+}
+
+pub(in crate::front::mir) fn is_array_index_mut_call(
+    reg: &RegularCall,
+    index_ty: Option<&TyRef>,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> bool {
+    array_index_regular_leaf_with_callsite(
         reg,
         index_ty,
         llbc,

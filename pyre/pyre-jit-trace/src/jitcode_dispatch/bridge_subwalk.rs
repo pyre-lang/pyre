@@ -9,64 +9,6 @@
 
 use super::*;
 
-/// Record the catching frame's own `PyTraceback` node at a bridge handler
-/// entry.
-///
-/// `pyopcode.py handle_operation_error` runs
-/// `pytraceback.record_application_traceback` BEFORE `lookup_exceptiontable`
-/// routes to the handler, so the frame that catches contributes a node whether
-/// or not it is the frame that raised.  Upstream meta-traces that interpreter
-/// loop, so the attach lands in the bridge on its own; pyre synthesizes the
-/// loop and has to emit it at each catch entry.
-///
-/// The five in-trace handler-entry paths already did this; these two bridge
-/// arms did not, and the frame they lost is always the OUTERMOST one: on the
-/// bridge leg the raising callee ran as real frames (a residual call), so those
-/// frames attach their own nodes through the interpreted raise machinery, while
-/// the catching frame is the compiled one whose node exists only if the trace
-/// records it.
-///
-/// A delivery that reaches the parent trace's own handler-entry record as well
-/// would get two adjacent nodes for this frame; `record_caught_blackhole_
-/// traceback` drops the later one.
-fn record_bridge_handler_entry_traceback<Sym: WalkSym>(
-    wc: &mut WalkContext<'_, '_, Sym>,
-    exc: OpRef,
-    mut exc_concrete: ConcreteValue,
-    position: usize,
-) -> Result<(), DispatchError> {
-    // The handler is part of the trace, so once this bridge runs compiled it
-    // catches the exception itself and the frame never surfaces an error the
-    // interpreter's `handle_exception` could record a node from — hence the
-    // runtime emit when the IR-virtual prepend declines.
-    //
-    // The concrete leg of each record mutates the live exception; both
-    // recorders journal their own attach, so a walk that is later discarded
-    // does not leave the node behind for the metainterp's own delivery to
-    // record on top of.
-    let node = record_prepend_application_traceback(wc, exc, exc_concrete, position)?;
-    let emit_runtime = node.is_none();
-    record_inline_application_traceback(
-        wc,
-        exc,
-        &mut exc_concrete,
-        position,
-        true,
-        emit_runtime,
-        node,
-    );
-    record_top_level_application_traceback(
-        wc,
-        exc,
-        &mut exc_concrete,
-        position,
-        true,
-        emit_runtime,
-        node,
-    );
-    Ok(())
-}
-
 fn jitcode_op_start(code: &[u8], pc: usize) -> bool {
     crate::jitcode_runtime::decoded_ops(code).any(|op| op.pc == pc)
 }
@@ -608,7 +550,6 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             // first, BEFORE the catching frame's own node: both recorders
             // prepend, so emission order is the chain read outermost-first.
             record_exc_edge_discarded_tracebacks(&mut wc, value_op, &mut exc_edge_box);
-            record_bridge_handler_entry_traceback(&mut wc, value_op, exc_edge_box, position)?;
             // The exception is now caught by this frame's handler; drain the
             // residual-call cell (`blackhole.rs route_to_catch`).
             majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
@@ -632,12 +573,6 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             wc.fbw_mode.class_of_last_exc_is_const = true;
             majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
             if let Some(catch_target) = seed.catch_target {
-                record_bridge_handler_entry_traceback(
-                    &mut wc,
-                    seed.exc,
-                    seed.exc_concrete,
-                    position,
-                )?;
                 catch_target
             } else {
                 // No handler in the root frame: `finishframe_exception` ran out
@@ -1476,7 +1411,6 @@ fn route_deepest_carrier_exc_edge<Sym: WalkSym>(
     sub_wc.set_last_exc_value(value_op, exc_box);
     sub_wc.fbw_mode.class_of_last_exc_is_const = true;
     record_exc_edge_discarded_tracebacks(sub_wc, value_op, &mut exc_box);
-    record_bridge_handler_entry_traceback(sub_wc, value_op, exc_box, resume_pc)?;
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     Ok(catch_target)
 }
@@ -2252,19 +2186,6 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                 sub_wc.set_last_exc_value(exc, exc_concrete);
                 sub_wc.fbw_mode.class_of_last_exc_is_const = true;
                 majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
-                if let Err(error) =
-                    record_bridge_handler_entry_traceback(&mut sub_wc, exc, exc_concrete, entry)
-                {
-                    if fbw_debug_abort_enabled() {
-                        eprintln!(
-                            "[bridge-setup] handler traceback variant={} pc={} entry={entry} catch_target={catch_target}",
-                            error.variant_name(),
-                            error.stop_pc(),
-                        );
-                    }
-                    drop(bank_guard);
-                    return Some(Err(error));
-                }
                 catch_target
             }
             Some(FrameHandlerEntry::Restored {
@@ -2333,18 +2254,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                 // Handler consumed the standing exception (`route_to_catch`).
                 majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
                 match catch_target {
-                    Some(catch_target) => {
-                        if let Err(error) = record_bridge_handler_entry_traceback(
-                            &mut sub_wc,
-                            value_op,
-                            exc_box,
-                            entry,
-                        ) {
-                            drop(bank_guard);
-                            return Some(Err(error));
-                        }
-                        catch_target
-                    }
+                    Some(catch_target) => catch_target,
                     None => {
                         // No `catch_exception` here: the frame is popped with
                         // its own traceback node, as the walk's sub-frame

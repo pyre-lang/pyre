@@ -2252,6 +2252,8 @@ pub unsafe fn w_exception_set_traceback(obj: PyObjectRef, value: PyObjectRef) {
         crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_BaseException)).w_traceback = value;
     }
+    // Spelled beside the store; see `exception_write_barrier`.
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
 }
 
 // W_BaseException.getdict / setdict run under PyPy's GIL

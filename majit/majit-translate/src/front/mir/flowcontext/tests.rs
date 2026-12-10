@@ -14870,11 +14870,132 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
     );
 }
 
-/// A `dont_look_inside` callee is not given a cell signature (the Rust
-/// ABI takes the address of the word). An Opaque import of a `&mut` GC
-/// pointer still wraps so pycall of the defining graph sees the cell
-/// (`expand_pop_roots`). The traced callee with the same formal is a
-/// cell.
+/// `if let (Some(err), Some(slot)) = (opt_mut, opt_slot)` reads `Some.0`
+/// off a tuple field whose type is `Option<&mut T>`. The extracted local
+/// already holds the `MutRef<T>` cell and joins `gc_mut_ref_params` so
+/// passing `err` to a `&mut T` callee does not wrap it in a second cell.
+#[test]
+fn gc_mut_ref_tuple_option_some_payload_joins_the_cell_set() {
+    use majit_charon_reader::ullbc::{Place, Rvalue};
+
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let pointee = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pointee, "Mut"]});
+    let option_ty = option_adt_node(0, mut_ref.clone());
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [option_ty, i64_ty]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 1,
+            "locals": [
+                local(0, None, &unit),
+                local(1, Some("pair"), &tuple_ty),
+                local(2, Some("err"), &mut_ref),
+                local(3, Some("opt"), &option_ty)
+            ]
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let mut lowering = super::Lowering::new(
+        &llbc,
+        "fixture::reload".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        tomb,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &raw_alloc,
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+
+    let pair_place = serde_json::json!({"kind": {"Local": 1}, "ty": tuple_ty});
+    let tuple_item = serde_json::json!({
+        "kind": {"Projection": [pair_place, {"Field": [null, 0]}]},
+        "ty": option_ty
+    });
+    let some_field = serde_json::json!({
+        "kind": {"Projection": [tuple_item.clone(), {"Field": [1, 0]}]},
+        "ty": mut_ref
+    });
+    let err_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 2}, "ty": mut_ref})).unwrap();
+    let payload_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": some_field}, "No"]
+    }))
+    .unwrap();
+    let _ = lowering.lower_assign(0, err_dest, payload_rv);
+    assert!(
+        lowering.gc_mut_ref_params.contains(&2),
+        "Some payload of a tuple-item Option<&mut GC-handle> must join gc_mut_ref_params"
+    );
+
+    let opt_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 3}, "ty": option_ty})).unwrap();
+    let item_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": tuple_item}, "No"]
+    }))
+    .unwrap();
+    let _ = lowering.lower_assign(0, opt_dest, item_rv);
+    assert!(
+        lowering.gc_mut_ref_option_params.contains(&3),
+        "tuple-item Option<&mut GC-handle> copied to a local must join gc_mut_ref_option_params"
+    );
+}
+
+/// A residual callee is not given a cell signature (the native ABI takes
+/// the address of the word). That includes `dont_look_inside` and a
+/// bodyless declaration from this artefact. A loaded sibling's Opaque
+/// import is regular and still wraps so `FunctionDesc.pycall` sees the
+/// cell (`expand_pop_roots`). A traced callee does the same.
 #[test]
 fn mut_ref_cell_signature_skips_a_residual_callee() {
     let span = serde_json::json!({"data": {
@@ -14942,17 +15063,20 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
     assert!(!super::fun_decl_is_residual(
         &llbc,
         llbc.fn_by_id(0).unwrap(),
-        &dont_look_inside
+        &dont_look_inside,
+        None,
     ));
     assert!(super::fun_decl_is_residual(
         &llbc,
         llbc.fn_by_id(1).unwrap(),
-        &dont_look_inside
+        &dont_look_inside,
+        None,
     ));
     assert!(super::fun_decl_is_residual(
         &llbc,
         llbc.fn_by_id(2).unwrap(),
-        &dont_look_inside
+        &dont_look_inside,
+        None,
     ));
 
     let subject: super::Unstructured = serde_json::from_value(serde_json::json!({
@@ -15002,11 +15126,7 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
         .expect("a traced &mut GC pointer is a cell");
     assert_eq!(traced.0, Some(0));
     assert!(traced.1[0].1.starts_with("MutRef<"));
-    let opaque = lowering
-        .gc_mut_ref_signature(&call(1), &[])
-        .expect("an Opaque &mut GC pointer is a cell");
-    assert_eq!(opaque.0, Some(1));
-    assert!(opaque.1[0].1.starts_with("MutRef<"));
+    assert!(lowering.gc_mut_ref_signature(&call(1), &[]).is_none());
     assert!(lowering.gc_mut_ref_signature(&call(2), &[]).is_none());
 }
 

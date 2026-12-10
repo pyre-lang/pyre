@@ -1025,14 +1025,18 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     /// `may_contain_equal_elements`.
     fn may_contain_equal_elements(&self, other: SetStrategyKind) -> bool;
 
-    /// `unerase`. The cast is the same for every unwrapped box.
+    /// `unerase`. Each concrete strategy owns its erasing pair
+    /// (`rerased.new_erasing_pair`), so each one names its own dict type.
     unsafe fn storage_ptr(
         &self,
         set: &W_SetObject,
-    ) -> *mut crate::rordereddict::RDict<Self::Key, (), Self::Hasher> {
-        debug_assert_eq!(set.strategy.kind, self.kind());
-        set.sstorage as *mut crate::rordereddict::RDict<Self::Key, (), Self::Hasher>
-    }
+    ) -> *mut crate::rordereddict::RDict<Self::Key, (), Self::Hasher>;
+    /// `_ll_dictnext` on this strategy's own dict.
+    unsafe fn storage_next_slot(&self, set: &W_SetObject, from: usize) -> isize;
+    /// `d.num_ever_used_items` of this strategy's own dict.
+    unsafe fn storage_entry_slots(&self, set: &W_SetObject) -> usize;
+    /// `entries[slot].key` of this strategy's own dict, `None` on a dead slot.
+    unsafe fn storage_key_at(&self, set: &W_SetObject, slot: usize) -> Option<Self::Key>;
 
     /// `get_empty_storage` — `erase(get_empty_dict())`.
     fn get_empty_storage(&self) -> GCREF
@@ -1166,11 +1170,7 @@ unsafe fn key_at_slot<S: AbstractUnwrappedSetStrategy>(
     set: &W_SetObject,
     slot: usize,
 ) -> Option<S::Key> {
-    unsafe {
-        (*strategy.storage_ptr(set))
-            .get_slot(slot)
-            .map(|(key, _)| *key)
-    }
+    unsafe { strategy.storage_key_at(set, slot) }
 }
 
 /// Snapshot live keys, rooting GC blocks first.
@@ -2020,9 +2020,39 @@ unsafe fn update_object_from_other(dst_slot: usize, src_slot: usize) -> Result<(
     }
 }
 
+/// The storage methods each concrete strategy owns. `setobject.py`
+/// `AbstractUnwrappedSetStrategy` is `_mixin_ = True`: every concrete class
+/// gets its own copy, over its own erasing pair and its own dict type.
+macro_rules! unwrapped_storage_methods {
+    ($storage:ty, $key:ty) => {
+        /// `unerase`.
+        unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut $storage {
+            debug_assert_eq!(set.strategy.kind, self.kind());
+            set.sstorage as *mut $storage
+        }
+        unsafe fn storage_next_slot(&self, set: &W_SetObject, from: usize) -> isize {
+            let storage = unsafe { &*(set.sstorage as *const $storage) };
+            crate::rordereddict::ll_dictnext(storage, from)
+        }
+        unsafe fn storage_entry_slots(&self, set: &W_SetObject) -> usize {
+            let storage = unsafe { &*(set.sstorage as *const $storage) };
+            storage.entry_slots()
+        }
+        unsafe fn storage_key_at(&self, set: &W_SetObject, slot: usize) -> Option<$key> {
+            let storage = unsafe { &*(set.sstorage as *const $storage) };
+            match storage.slot_key(slot) {
+                Some(key) => Some(*key),
+                None => None,
+            }
+        }
+    };
+}
+
 impl AbstractUnwrappedSetStrategy for IntegerSetStrategy {
     type Key = i64;
     type Hasher = crate::dictmultiobject::IntKeyHash;
+
+    unwrapped_storage_methods!(IntSetStorage, i64);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Int
@@ -2057,6 +2087,8 @@ impl AbstractUnwrappedSetStrategy for IntegerSetStrategy {
 impl AbstractUnwrappedSetStrategy for BytesSetStrategy {
     type Key = crate::dictmultiobject::BytesKey;
     type Hasher = crate::dictmultiobject::BytesKeyHash;
+
+    unwrapped_storage_methods!(BytesSetStorage, crate::dictmultiobject::BytesKey);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Bytes
@@ -2107,6 +2139,8 @@ impl AbstractUnwrappedSetStrategy for BytesSetStrategy {
 impl AbstractUnwrappedSetStrategy for AsciiSetStrategy {
     type Key = crate::celldict::StrKey;
     type Hasher = crate::dictmultiobject::StrKeyBuildHasher;
+
+    unwrapped_storage_methods!(AsciiSetStorage, crate::celldict::StrKey);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Ascii
@@ -2165,6 +2199,8 @@ impl AbstractUnwrappedSetStrategy for AsciiSetStrategy {
 impl AbstractUnwrappedSetStrategy for IdentitySetStrategy {
     type Key = IdentitySetKey;
     type Hasher = crate::dictmultiobject::ObjectKeyBuildHasher;
+
+    unwrapped_storage_methods!(IdentitySetStorage, IdentitySetKey);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Identity
@@ -2310,7 +2346,7 @@ where
 
     unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> isize {
         let set = unsafe { &*(w_set as *const W_SetObject) };
-        unsafe { crate::rordereddict::ll_dictnext(&*self.storage_ptr(set), from) }
+        unsafe { self.storage_next_slot(set, from) }
     }
 
     unsafe fn key_at(&self, w_set: PyObjectRef, slot: usize) -> PyObjectRef {
@@ -2322,7 +2358,7 @@ where
 
     unsafe fn num_ever_used_items(&self, w_set: PyObjectRef) -> usize {
         let set = unsafe { &*(w_set as *const W_SetObject) };
-        unsafe { (*self.storage_ptr(set)).entry_slots() }
+        unsafe { self.storage_entry_slots(set) }
     }
 
     unsafe fn iterkey_at(&self, w_set: PyObjectRef, index: usize) -> *mut PyObject {
@@ -4993,7 +5029,16 @@ pub unsafe fn w_set_listview_int(obj: PyObjectRef) -> Option<Vec<i64>> {
         return None;
     }
     let storage = &*(set.sstorage as *const IntSetStorage);
-    Some(storage.keys().copied().collect())
+    // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+    let mut keys = Vec::with_capacity(storage.len());
+    let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+    while slot >= 0 {
+        if let Some(key) = storage.slot_key(slot as usize) {
+            keys.push(*key);
+        }
+        slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+    }
+    Some(keys)
 }
 
 /// `BytesSetStrategy.listview_bytes`.
@@ -5015,12 +5060,16 @@ pub unsafe fn w_set_listview_bytes(
         return None;
     }
     let storage = &*(set.sstorage as *const BytesSetStorage);
-    Some(
-        storage
-            .keys()
-            .map(|key| key.0 as *const crate::bytesobject::BytesBlock)
-            .collect(),
-    )
+    // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+    let mut keys = Vec::with_capacity(storage.len());
+    let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+    while slot >= 0 {
+        if let Some(key) = storage.slot_key(slot as usize) {
+            keys.push(key.0 as *const crate::bytesobject::BytesBlock);
+        }
+        slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+    }
+    Some(keys)
 }
 
 /// `AsciiSetStrategy.listview_ascii`.
@@ -5042,12 +5091,16 @@ pub unsafe fn w_set_listview_ascii(
         return None;
     }
     let storage = &*(set.sstorage as *const AsciiSetStorage);
-    Some(
-        storage
-            .keys()
-            .map(|key| key.0 as *const crate::unicodeobject::UnicodeValueStorage)
-            .collect(),
-    )
+    // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+    let mut keys = Vec::with_capacity(storage.len());
+    let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+    while slot >= 0 {
+        if let Some(key) = storage.slot_key(slot as usize) {
+            keys.push(key.0 as *const crate::unicodeobject::UnicodeValueStorage);
+        }
+        slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+    }
+    Some(keys)
 }
 
 /// `objspace.py listview_bytes` for an exact list or an exact dict.
@@ -5068,10 +5121,15 @@ unsafe fn listview_bytes_of(
         }
         let storage = unsafe { crate::dictmultiobject::w_dict_bytes_storage(obj) };
         // rordereddict.py `ll_dict_keys` / dictmultiobject.py
-        // `BytesDictStrategy.listview_bytes` build the key list by appending.
+        // `BytesDictStrategy.listview_bytes`: walk the live slots by index
+        // (`_ll_dictnext`) and append each key.
         let mut keys = Vec::with_capacity(storage.len());
-        for key in storage.keys() {
-            keys.push(key.0 as *const crate::bytesobject::BytesBlock);
+        let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+        while slot >= 0 {
+            if let Some((key, _)) = storage.get_slot(slot as usize) {
+                keys.push(key.0 as *const crate::bytesobject::BytesBlock);
+            }
+            slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
         }
         return Some(keys);
     }
@@ -5107,11 +5165,27 @@ unsafe fn listview_int_of(obj: PyObjectRef) -> Option<Vec<i64>> {
             return None;
         }
         let storage = unsafe { crate::dictmultiobject::w_dict_int_storage(obj) };
-        return Some(storage.keys().copied().collect());
+        // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+        let mut keys = Vec::with_capacity(storage.len());
+        let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+        while slot >= 0 {
+            if let Some((key, _)) = storage.get_slot(slot as usize) {
+                keys.push(*key);
+            }
+            slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+        }
+        return Some(keys);
     }
     if unsafe { crate::is_exact_type(obj, &crate::BYTES_TYPE) } {
         let data = unsafe { crate::w_bytes_data(obj) };
-        return Some(data.iter().map(|&byte| i64::from(byte)).collect());
+        // Index loop over the bytes, as `_create_list_from_bytes` does.
+        let mut ints = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            ints.push(i64::from(data[i]));
+            i += 1;
+        }
+        return Some(ints);
     }
     None
 }

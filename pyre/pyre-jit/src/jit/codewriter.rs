@@ -3323,6 +3323,7 @@ fn emit_trace_arm_exception_dispatch(
     catch_sites: &[ExceptionCatchSite],
     unwind_memo: &mut Vec<SharedUnwindEntry>,
     depth_at_pc: &[u16],
+    preamble_fns: OperationErrorPreambleFns,
     offset: i64,
     all_walker_blocks: &mut Vec<SpamBlockRef>,
     arm_blocks: &mut Vec<super::flow::BlockRef>,
@@ -3334,29 +3335,29 @@ fn emit_trace_arm_exception_dispatch(
     let seeded = exception_landing_state(graph, armed_state);
     // Seeded state must already carry the guessexception pair
     // (`flowcontext.py guessexception`). Check before creating
-    // `dispatch_x`: an early return after
+    // `ingress`: an early return after
     // `attach_materialized_exception_edge` would leave that block with
     // no exits.
     if seeded.last_exception.is_none() {
         return;
     }
 
-    let dispatch_x = SpamBlockRef::new(graph.new_block(Vec::new()), None);
-    all_walker_blocks.push(dispatch_x.clone());
-    arm_blocks.push(dispatch_x.block());
-    trace_arm_blocks.push(dispatch_x.block());
-    attach_materialized_exception_edge(graph, &tr_armed.block(), &dispatch_x, &seeded, &[]);
-    let x_state = match dispatch_x.framestate() {
+    let ingress = SpamBlockRef::new(graph.new_block(Vec::new()), None);
+    all_walker_blocks.push(ingress.clone());
+    arm_blocks.push(ingress.block());
+    trace_arm_blocks.push(ingress.block());
+    attach_materialized_exception_edge(graph, &tr_armed.block(), &ingress, &seeded, &[]);
+    let ingress_state = match ingress.framestate() {
         Some(state) => state,
         None => {
             // The attach already marked `tr_armed` canraise and linked
-            // here. Close `dispatch_x` with the function-level raise
+            // here. Close `ingress` with the function-level raise
             // (`flatten.py make_return` of the exceptblock pair) rather
             // than leaving it with no exits.
             let default_case: super::flow::FlowValue =
                 super::flow::Constant::string("default").into();
             append_exit(
-                &dispatch_x.block(),
+                &ingress.block(),
                 super::flow::Link::new(
                     exceptblock_link_args(&seeded),
                     Some(graph.exceptblock.clone()),
@@ -3368,6 +3369,22 @@ fn emit_trace_arm_exception_dispatch(
             return;
         }
     };
+    let first_preamble_block = all_walker_blocks.len();
+    let (dispatch_x, x_state, _) = emit_operation_error_preamble(
+        graph,
+        &ingress,
+        &ingress_state,
+        None,
+        frame_var,
+        preamble_fns,
+        offset,
+        all_walker_blocks,
+        None,
+    );
+    for block in &all_walker_blocks[first_preamble_block..] {
+        arm_blocks.push(block.block());
+        trace_arm_blocks.push(block.block());
+    }
     // `handle_operation_error`: `lookup_exceptiontable(self.last_instr)`
     // reads the frame after the hook raised, so a trace callback that
     // wrote `last_instr` (`fset_f_lineno`) selects the handler.
@@ -3430,6 +3447,7 @@ fn emit_trace_arm_exception_dispatch(
                 &edge_state,
                 &site.landing,
                 raising_depth,
+                false,
             );
             update_catch_landing_state(graph, &landing, &edge_state);
             let Some(target_state) = landing.framestate() else {
@@ -3518,6 +3536,7 @@ fn emit_dispatch_bytecode_jitted_trace_arm(
     catch_sites: &[ExceptionCatchSite],
     unwind_memo: &mut Vec<SharedUnwindEntry>,
     depth_at_pc: &[u16],
+    preamble_fns: OperationErrorPreambleFns,
     all_walker_blocks: &mut Vec<SpamBlockRef>,
     arm_blocks: &mut Vec<super::flow::BlockRef>,
     trace_arm_blocks: &mut Vec<super::flow::BlockRef>,
@@ -3634,6 +3653,7 @@ fn emit_dispatch_bytecode_jitted_trace_arm(
         catch_sites,
         unwind_memo,
         depth_at_pc,
+        preamble_fns,
         offset,
         all_walker_blocks,
         arm_blocks,
@@ -3683,6 +3703,7 @@ fn emit_dispatch_loop_head(
     catch_sites: &[ExceptionCatchSite],
     unwind_memo: &mut Vec<SharedUnwindEntry>,
     depth_at_pc: &[u16],
+    preamble_fns: OperationErrorPreambleFns,
     all_walker_blocks: &mut Vec<SpamBlockRef>,
     arm_blocks: &mut Vec<super::flow::BlockRef>,
     trace_arm_blocks: &mut Vec<super::flow::BlockRef>,
@@ -3785,6 +3806,7 @@ fn emit_dispatch_loop_head(
         catch_sites,
         unwind_memo,
         depth_at_pc,
+        preamble_fns,
         all_walker_blocks,
         arm_blocks,
         trace_arm_blocks,
@@ -4033,6 +4055,7 @@ fn emit_jump_absolute_slow_residual(
             site,
             unwind_memo,
             depth_at_pc,
+            true,
         );
     }
     // The residual call is canraise (`flatten.py insert_exits`); reload
@@ -5427,6 +5450,42 @@ fn new_shadow_graph(code: &CodeObject) -> super::flow::FunctionGraph {
     new_shadow_graph_with_portal_inputs(code, FrameInputs::None)
 }
 
+/// The callees of `pyopcode.py PyFrame.handle_bytecode`'s except arm that
+/// the dispatch jitcode inlines: `from_exc_object`, the AccessDirect
+/// `handle_operation_error_attach_tb`, and the
+/// `operation_error_normalize_exception` jitcode.
+#[derive(Clone, Copy)]
+struct OperationErrorPreambleFns {
+    from_index: usize,
+    attach_index: usize,
+    normalize_index: usize,
+}
+
+fn resolve_operation_error_preamble_fns(
+    _assembler: &mut SSAReprEmitter,
+) -> Option<OperationErrorPreambleFns> {
+    use pyre_jit_trace::jitcode_runtime as rt;
+    let from_index = rt::error_from_exc_object_jitcode_index()?;
+    let attach_index = rt::operation_error_attach_tb_access_directly_jitcode_index()?;
+    let normalize_index = rt::operation_error_normalize_exception_jitcode_index()?;
+    rt::install_global_build_descr_pool();
+    for index in [from_index, attach_index, normalize_index] {
+        let body = rt::get_runtime_jitcode_by_index(index)?;
+        body.startpoints.as_ref()?;
+        if body.fnaddr == 0
+            || majit_jitcode::codewriter::call::is_symbolic_fnaddr(body.fnaddr)
+            || !body.reachable_symbolic_residuals().targets.is_empty()
+        {
+            return None;
+        }
+    }
+    Some(OperationErrorPreambleFns {
+        from_index,
+        attach_index,
+        normalize_index,
+    })
+}
+
 /// One shared exception-unwind block per `(handler, table depth, push_lasti,
 /// raising depth)`.
 ///
@@ -5442,10 +5501,21 @@ struct SharedUnwindEntry {
     site_stack_depth: u16,
     push_lasti: bool,
     raising_depth: u16,
+    attach_tb: bool,
     lasti_int: Option<super::flow::Variable>,
     landing: SpamBlockRef,
-    /// The landing body has been emitted.
+    pre_landing: Option<SpamBlockRef>,
+    /// The ingress and unwind bodies have been emitted.
     processed: bool,
+}
+
+impl SharedUnwindEntry {
+    fn entry_block(&self) -> SpamBlockRef {
+        match &self.pre_landing {
+            Some(block) => block.clone(),
+            None => self.landing.clone(),
+        }
+    }
 }
 
 fn lookup_or_create_shared_unwind(
@@ -5455,102 +5525,303 @@ fn lookup_or_create_shared_unwind(
     edge_state: &FrameState,
     target: &SpamBlockRef,
     raising_depth: u16,
+    attach_tb: bool,
 ) -> (SpamBlockRef, Option<super::flow::Variable>) {
     if let Some(index) = memo.iter().position(|entry| {
         entry.handler_py_pc == site.handler_py_pc
             && entry.site_stack_depth == site.stack_depth
             && entry.push_lasti == site.push_lasti
             && entry.raising_depth == raising_depth
+            && entry.attach_tb == attach_tb
     }) {
-        let entry = &memo[index];
-        if !entry.processed {
-            return (entry.landing.clone(), entry.lasti_int);
+        let old = memo[index].entry_block();
+        let old_lasti = memo[index].lasti_int;
+        if !memo[index].processed {
+            return (old, old_lasti);
         }
-        // `flowcontext.py FlowContext.mergeblock`: an emitted landing whose
-        // state already covers this edge is reused; otherwise the edge gets a
-        // new landing carrying the generalized state, queued for emission.
-        // The old landing is retired and forwards to the new one.
-        let generalized = entry.landing.framestate().and_then(|existing| {
+        let old_state = old.framestate();
+        let generalized = old_state.as_ref().and_then(|existing| {
             let mut fresh = |kind| fresh_variable_for_state(graph, kind);
             existing
                 .union(edge_state, &mut fresh)
-                .map(|state| (state.matches(&existing), state))
+                .map(|state| (state.matches(existing), state))
         });
         if let Some((true, _)) = &generalized {
-            return (entry.landing.clone(), entry.lasti_int);
+            return (old, old_lasti);
         }
         let landing = SpamBlockRef::new(graph.new_block(Vec::new()), None);
+        let pre_landing = attach_tb.then(|| SpamBlockRef::new(graph.new_block(Vec::new()), None));
+        let ingress = match &pre_landing {
+            Some(block) => block.clone(),
+            None => landing.clone(),
+        };
         if let Some((false, state)) = generalized {
-            landing.block().borrow_mut().inputargs = state.getvariables();
-            landing.set_framestate(state);
+            ingress.block().borrow_mut().inputargs = state.getvariables();
+            ingress.set_framestate(state);
         }
         let lasti_int = site.push_lasti.then(|| graph.fresh_variable(Kind::Int));
-        if let Some(lasti_int) = lasti_int {
-            landing
-                .block()
-                .borrow_mut()
-                .inputargs
-                .push(lasti_int.into());
+        if let Some(lasti) = lasti_int {
+            ingress.block().borrow_mut().inputargs.push(lasti.into());
         }
-        if let Some(new_state) = landing.framestate() {
-            let old = entry.landing.clone();
-            let old_state = old
-                .framestate()
-                .expect("emitted unwind landing carries a FrameState");
-            let old_lasti = entry.lasti_int;
+        if let (Some(new_state), Some(old_state)) = (ingress.framestate(), old_state) {
             old.mark_dead();
             old.block().borrow_mut().operations.clear();
             old.block().borrow_mut().exitswitch = None;
             let mut args = old_state.getoutputargs(&new_state);
-            if site.push_lasti {
-                if let Some(old_lasti) = old_lasti {
-                    args.push(old_lasti.into());
-                }
+            if let Some(lasti) = old_lasti {
+                args.push(lasti.into());
             }
-            let forward = super::flow::Link::new(args, Some(landing.block()), None).into_ref();
+            let forward = super::flow::Link::new(args, Some(ingress.block()), None).into_ref();
             old.block().recloseblock(vec![forward.clone()]);
-            // The new landing is not emitted yet, so a later edge can still
-            // widen its FrameState in place (`update_catch_landing_state`),
-            // and a local that one edge leaves unbound drops out of the
-            // union.  The retired landing's forwarding link is rewritten
-            // with the exception edges, or it keeps the old arity.
-            landing.add_incoming_exception_link(forward);
+            ingress.add_incoming_exception_link(forward);
         }
-        let entry = &mut memo[index];
-        entry.landing = landing.clone();
-        entry.lasti_int = lasti_int;
-        entry.processed = false;
-        return (landing, lasti_int);
+        memo[index].landing = landing;
+        memo[index].pre_landing = pre_landing;
+        memo[index].lasti_int = lasti_int;
+        memo[index].processed = false;
+        return (ingress, lasti_int);
     }
-    let landing = if memo.iter().any(|entry| entry.landing == *target) {
+    let landing = if memo.iter().any(|entry| entry.landing == *target)
+        || !target.block().borrow().operations.is_empty()
+        || !target.block().borrow().exits.is_empty()
+        || target.dead()
+    {
         SpamBlockRef::new(graph.new_block(Vec::new()), None)
     } else {
         target.clone()
     };
-    let lasti_int = if site.push_lasti {
-        Some(graph.fresh_variable(Kind::Int))
-    } else {
-        None
+    let pre_landing = attach_tb.then(|| SpamBlockRef::new(graph.new_block(Vec::new()), None));
+    let ingress = match &pre_landing {
+        Some(block) => block.clone(),
+        None => landing.clone(),
     };
-    // Extra Int lives past `getvariables()` so `update_catch_landing_state`
-    // preserves it and `model.py Link.__init__` sees matching arity.
-    if let Some(lasti_int) = lasti_int {
-        landing
-            .block()
-            .borrow_mut()
-            .inputargs
-            .push(lasti_int.into());
+    let lasti_int = site.push_lasti.then(|| graph.fresh_variable(Kind::Int));
+    if let Some(lasti) = lasti_int {
+        ingress.block().borrow_mut().inputargs.push(lasti.into());
     }
     memo.push(SharedUnwindEntry {
         handler_py_pc: site.handler_py_pc,
         site_stack_depth: site.stack_depth,
         push_lasti: site.push_lasti,
         raising_depth,
+        attach_tb,
         lasti_int,
-        landing: landing.clone(),
+        landing,
+        pre_landing,
         processed: false,
     });
-    (landing, lasti_int)
+    (ingress, lasti_int)
+}
+
+fn preamble_continuation(
+    graph: &mut super::flow::FunctionGraph,
+    state: &FrameState,
+    carry_lasti: bool,
+    all_walker_blocks: &mut Vec<SpamBlockRef>,
+) -> (
+    SpamBlockRef,
+    FrameState,
+    super::flow::Variable,
+    Option<super::flow::Variable>,
+) {
+    let mut fresh = |kind| fresh_variable_for_state(graph, kind);
+    let state = state.copy(&mut fresh);
+    let block = SpamBlockRef::new(graph.new_block(state.getvariables()), Some(state.clone()));
+    let payload = graph.fresh_variable(Kind::Ref);
+    let lasti = carry_lasti.then(|| graph.fresh_variable(Kind::Int));
+    block.block().borrow_mut().inputargs.push(payload.into());
+    if let Some(lasti) = lasti {
+        block.block().borrow_mut().inputargs.push(lasti.into());
+    }
+    all_walker_blocks.push(block.clone());
+    (block, state, payload, lasti)
+}
+
+fn close_preamble_call(
+    graph: &mut super::flow::FunctionGraph,
+    source: &SpamBlockRef,
+    state: &FrameState,
+    lasti: Option<super::flow::Variable>,
+    result: super::flow::Variable,
+    target: &SpamBlockRef,
+    target_state: &FrameState,
+) {
+    let mut args = state.getoutputargs(target_state);
+    args.push(result.into());
+    if let Some(lasti) = lasti {
+        args.push(lasti.into());
+    }
+    append_exit(
+        &source.block(),
+        super::flow::Link::new(args, Some(target.block()), None).into_ref(),
+    );
+    let failure = exception_landing_state(graph, state);
+    let (etype, evalue) = exception_edge_extravars(&failure);
+    let mut link = super::flow::Link::new(
+        exceptblock_link_args(&failure),
+        Some(graph.exceptblock.clone()),
+        None,
+    );
+    link.extravars(Some(etype), Some(evalue));
+    append_exit(&source.block(), link.into_ref());
+    source.block().borrow_mut().exitswitch = Some(super::flow::ExitSwitch::Value(
+        super::flow::c_last_exception().into(),
+    ));
+    restore_canraise_exit_order(&source.block());
+}
+
+fn emit_preamble_inline_ref_call(
+    graph: &mut super::flow::FunctionGraph,
+    block: &super::flow::BlockRef,
+    index: usize,
+    refs: Vec<super::flow::FlowValue>,
+    offset: i64,
+) -> super::flow::Variable {
+    use super::flow::{FlowListOfKind, SpaceOperationArg};
+    emit_graph_op_with_result(
+        graph,
+        block,
+        "inline_call_r_r",
+        vec![
+            pyre_jit_trace::descr::make_jitcode_descr(index).into(),
+            SpaceOperationArg::ListOfKind(FlowListOfKind::new(Kind::Ref, refs)),
+        ],
+        Kind::Ref,
+        offset,
+    )
+}
+
+fn emit_operation_error_preamble(
+    graph: &mut super::flow::FunctionGraph,
+    ingress: &SpamBlockRef,
+    ingress_state: &FrameState,
+    ingress_lasti: Option<super::flow::Variable>,
+    frame_var: super::flow::Variable,
+    fns: OperationErrorPreambleFns,
+    offset: i64,
+    all_walker_blocks: &mut Vec<SpamBlockRef>,
+    mut continuations: Option<(&mut Vec<InlineCallContinuation>, usize)>,
+) -> (SpamBlockRef, FrameState, Option<super::flow::Variable>) {
+    let (_, caught_value) = exception_edge_extravars(ingress_state);
+    let (attach, attach_state, carrier_in, attach_lasti) = preamble_continuation(
+        graph,
+        ingress_state,
+        ingress_lasti.is_some(),
+        all_walker_blocks,
+    );
+    let carrier = emit_preamble_inline_ref_call(
+        graph,
+        &ingress.block(),
+        fns.from_index,
+        vec![caught_value.into()],
+        offset,
+    );
+    // The caller frame stays paused at the call's trailing `-live-` while the helper runs
+    // (`pyjitpl.py MIFrame.get_list_of_active_boxes(in_a_call=True)`, `capture_resumedata`);
+    // the row gives resume the block's own frame image instead of the owning opcode's.
+    if let Some((rows, py_pc)) = continuations.as_mut() {
+        rows.push(InlineCallContinuation {
+            block: ingress.block(),
+            result: carrier,
+            state: ingress_state.clone(),
+            py_pc: *py_pc,
+            result_on_stack: false,
+        });
+    }
+    close_preamble_call(
+        graph,
+        ingress,
+        ingress_state,
+        ingress_lasti,
+        carrier,
+        &attach,
+        &attach_state,
+    );
+    let (value, value_state, carrier2_in, value_lasti) = preamble_continuation(
+        graph,
+        &attach_state,
+        attach_lasti.is_some(),
+        all_walker_blocks,
+    );
+    let carrier2 = emit_preamble_inline_ref_call(
+        graph,
+        &attach.block(),
+        fns.attach_index,
+        vec![frame_var.into(), carrier_in.into()],
+        offset,
+    );
+    if let Some((rows, py_pc)) = continuations.as_mut() {
+        rows.push(InlineCallContinuation {
+            block: attach.block(),
+            result: carrier2,
+            state: attach_state.clone(),
+            py_pc: *py_pc,
+            result_on_stack: false,
+        });
+    }
+    close_preamble_call(
+        graph,
+        &attach,
+        &attach_state,
+        attach_lasti,
+        carrier2,
+        &value,
+        &value_state,
+    );
+    let (done, mut done_state, converted_in, done_lasti) = preamble_continuation(
+        graph,
+        &value_state,
+        value_lasti.is_some(),
+        all_walker_blocks,
+    );
+    let converted = emit_preamble_inline_ref_call(
+        graph,
+        &value.block(),
+        fns.normalize_index,
+        vec![carrier2_in.into()],
+        offset,
+    );
+    if let Some((rows, py_pc)) = continuations.as_mut() {
+        rows.push(InlineCallContinuation {
+            block: value.block(),
+            result: converted,
+            state: value_state.clone(),
+            py_pc: *py_pc,
+            result_on_stack: false,
+        });
+    }
+    close_preamble_call(
+        graph,
+        &value,
+        &value_state,
+        value_lasti,
+        converted,
+        &done,
+        &done_state,
+    );
+    // `jtransform.py Transformer.handle_getfield_typeptr`: the class of a
+    // non-constant instance is `-live-` + `guard_class`, an Int like the
+    // `last_exception` slot.
+    record_graph_op(
+        &done.block(),
+        super::flatten::OPNAME_LIVE,
+        Vec::new(),
+        None,
+        offset,
+    );
+    let etype = emit_graph_op_with_result(
+        graph,
+        &done.block(),
+        "guard_class",
+        vec![converted_in.into()],
+        Kind::Int,
+        offset,
+    );
+    let new_value: super::flow::FlowValue = converted_in.into();
+    done_state.last_exception = Some((etype.into(), new_value));
+    // Keep done's stored ENTRY state: etype is defined in its body.
+    // Return the EXIT state separately for outgoing links.
+    (done, done_state, done_lasti)
 }
 
 fn attach_materialized_exception_edge(
@@ -5624,6 +5895,7 @@ fn attach_catch_exception_edge(
     site: &ExceptionCatchSite,
     unwind_memo: &mut Vec<SharedUnwindEntry>,
     depth_at_pc: &[u16],
+    attach_tb: bool,
 ) -> super::flow::LinkRef {
     // `flowcontext.py guessexception` synthesises the
     // `(last_exception, last_exc_value)` Variable pair for this
@@ -5663,6 +5935,7 @@ fn attach_catch_exception_edge(
         &edge_state,
         target,
         raising_depth,
+        attach_tb,
     );
     let extra_link_args: Vec<super::flow::FlowValue> = if lasti_int.is_some() {
         vec![super::flow::Constant::signed(site.lasti_py_pc as i64).into()]
@@ -9141,6 +9414,7 @@ impl CodeWriter {
                     flavor: _eval_lazy_import_name_fn_flavor,
                 },
         } = register_helper_fn_pointers(&mut assembler, self.cpu());
+        let operation_error_preamble_fns = resolve_operation_error_preamble_fns(&mut assembler)?;
 
         // Every per-code Python body carries the portal markers because all
         // Python code shares the one jitdriver (`interp_jit.py pypyjitdriver`,
@@ -9873,7 +10147,7 @@ impl CodeWriter {
         // explicit-raise shape that the catch-landing union path
         // expects.
         macro_rules! emit_raise {
-            ($src:expr, $evalue:expr, $offset:expr, $try_catch_adjacency:expr) => {{
+            ($src:expr, $evalue:expr, $offset:expr, $try_catch_adjacency:expr, $attach_tb:expr) => {{
                 let _ = $src;
                 let evalue_fv: super::flow::FlowValue = $evalue;
                 let offset = $offset;
@@ -9927,6 +10201,7 @@ impl CodeWriter {
                         &site,
                         &mut unwind_memo,
                         &depth_at_pc,
+                        $attach_tb,
                     );
                 } else {
                     // `flowcontext.py Raise.nomoreblocks` shape:
@@ -9998,7 +10273,7 @@ impl CodeWriter {
                     Kind::Ref,
                     py_pc as i64,
                 );
-                emit_raise!(0u16, exc_value.into(), py_pc as i64, true);
+                emit_raise!(0u16, exc_value.into(), py_pc as i64, true, true);
             }};
         }
 
@@ -10053,7 +10328,7 @@ impl CodeWriter {
         // `catch_landing_{landing_label}` — distinct from the
         // `pc{py_pc}` naming used for PC-indexed labels.
         macro_rules! emit_catch_exception {
-            ($catch_label:expr) => {{
+            ($catch_label:expr, $attach_tb:expr) => {{
                 let catch_label = $catch_label;
                 // attach the exception edge to the
                 // current PC's block. In RPython this is the
@@ -10076,6 +10351,7 @@ impl CodeWriter {
                     &site,
                     &mut unwind_memo,
                     &depth_at_pc,
+                    $attach_tb,
                 );
             }};
         }
@@ -10098,9 +10374,9 @@ impl CodeWriter {
         // through the link so `regalloc.py make_dependencies`, which
         // computes liveness per block from `inputargs`, sees them live.
         macro_rules! emit_catch_exception_and_split {
-            ($catch_label:expr, $py_pc:expr, $threaded:expr) => {{
+            ($catch_label:expr, $py_pc:expr, $threaded:expr, $attach_tb:expr) => {{
                 let py_pc = $py_pc;
-                emit_catch_exception!($catch_label);
+                emit_catch_exception!($catch_label, $attach_tb);
                 let mut next_state = current_state.clone();
                 next_state.next_offset = py_pc;
                 next_state.blocklist = frame_blocks_for_offset(code, py_pc);
@@ -11710,7 +11986,12 @@ impl CodeWriter {
                             // `guessbool` closes the block with the two Bool
                             // exits.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception_and_split!(catch_label, py_pc, [bool_value]);
+                                emit_catch_exception_and_split!(
+                                    catch_label,
+                                    py_pc,
+                                    [bool_value],
+                                    true
+                                );
                                 exception_edge_handled = true;
                             }
                             // flowcontext.py `block.exitswitch = w_cond`.
@@ -11789,7 +12070,12 @@ impl CodeWriter {
                             // `__bool__`, so cut the block here when the PC is
                             // covered by a `try` range.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception_and_split!(catch_label, py_pc, [bool_value]);
+                                emit_catch_exception_and_split!(
+                                    catch_label,
+                                    py_pc,
+                                    [bool_value],
+                                    true
+                                );
                                 exception_edge_handled = true;
                             }
                             // flowcontext.py `block.exitswitch = w_cond`.
@@ -12552,7 +12838,8 @@ impl CodeWriter {
                                     emit_catch_exception_and_split!(
                                         catch_label,
                                         py_pc,
-                                        [normalized_exc_fv.clone()]
+                                        [normalized_exc_fv.clone()],
+                                        true
                                     );
                                 }
                                 // RAISE_VARARGS argc>=1: explicit
@@ -12561,7 +12848,7 @@ impl CodeWriter {
                                 // is consulted to emit
                                 // `catch_exception/L` adjacent to
                                 // `raise/r`.
-                                emit_raise!(exc_reg, normalized_exc_fv, py_pc as i64, true);
+                                emit_raise!(exc_reg, normalized_exc_fv, py_pc as i64, true, true);
                                 exception_edge_handled = true;
                             } else {
                                 // Bare `raise` (argc==0): re-raise the active
@@ -12661,7 +12948,7 @@ impl CodeWriter {
 
                                     current_block = nonnull_block;
                                     current_state = nonnull_state;
-                                    emit_raise!(0u16, current_exc, py_pc as i64, true);
+                                    emit_raise!(0u16, current_exc, py_pc as i64, true, false);
                                     exception_edge_handled = true;
 
                                     current_block = null_block;
@@ -12679,7 +12966,7 @@ impl CodeWriter {
                                     )
                                     .map(super::flow::FlowValue::from)
                                     .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                    emit_raise!(0u16, reraise_value, py_pc as i64, true);
+                                    emit_raise!(0u16, reraise_value, py_pc as i64, true, true);
                                     exception_edge_handled = true;
                                 } else if covered {
                                     // Catch-covered bare raise with a live
@@ -12709,7 +12996,7 @@ impl CodeWriter {
                                     )
                                     .map(super::flow::FlowValue::from)
                                     .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                    emit_raise!(0u16, reraise_value, py_pc as i64, true);
+                                    emit_raise!(0u16, reraise_value, py_pc as i64, true, false);
                                 } else {
                                     // No enclosing handler, but the state carries a
                                     // live `last_exception` pair: function-level
@@ -13162,7 +13449,7 @@ impl CodeWriter {
                             // through `emit_reraise!` instead would hit its
                             // materialized-pair assertion, so the explicit raise
                             // is the parity-correct port here, not a deviation.
-                            emit_raise!(exc_reg, exc_value, py_pc as i64, true);
+                            emit_raise!(exc_reg, exc_value, py_pc as i64, true, false);
                         }
 
                         Instruction::WithExceptStart => {
@@ -13659,7 +13946,7 @@ impl CodeWriter {
                             // reads so blackhole exception dispatch sees the
                             // validator's own exception edge.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception!(catch_label);
+                                emit_catch_exception!(catch_label, true);
                                 exception_edge_handled = true;
 
                                 // Carry the normalized tuple across the graph
@@ -14037,18 +14324,53 @@ impl CodeWriter {
                                     &site,
                                     &mut unwind_memo,
                                     &depth_at_pc,
+                                    true,
                                 );
                                 link
                             } else {
-                                let (exc_type, exc_value) =
-                                    exception_edge_extravars(&stop_match_state);
+                                // `PyFrame.FOR_ITER` re-raises only after
+                                // `OperationError.match` rejects StopIteration.
+                                // Run `PyFrame.handle_operation_error` on that
+                                // mismatch, not on the raw opcode-local catch,
+                                // because the true edge consumes the exception.
+                                let mismatch_block = SpamBlockRef::new(
+                                    graph.new_block(Vec::new()),
+                                    Some(stop_match_state.clone()),
+                                );
+                                mismatch_block.block().borrow_mut().inputargs =
+                                    stop_match_state.getvariables();
+                                all_walker_blocks.push(mismatch_block.clone());
                                 let link = super::flow::Link::new(
-                                    vec![exc_type.into(), exc_value.into()],
-                                    Some(graph.exceptblock.clone()),
+                                    stop_match_state.getoutputargs(&stop_match_state),
+                                    Some(mismatch_block.block()),
                                     None,
                                 )
                                 .into_ref();
                                 append_exit(&stop_match.block(), link.clone());
+
+                                let (done, done_state, _) = emit_operation_error_preamble(
+                                    &mut graph,
+                                    &mismatch_block,
+                                    &stop_match_state,
+                                    None,
+                                    frame_var,
+                                    operation_error_preamble_fns,
+                                    py_pc as i64,
+                                    &mut all_walker_blocks,
+                                    Some((&mut inline_call_continuations, py_pc)),
+                                );
+                                // `PyFrame.FOR_ITER` re-raises the converted value: the
+                                // `raise` of `flowcontext.py Raise.nomoreblocks` carries
+                                // `[w_type, w_value]` as plain exceptblock args, so
+                                // `flatten.py make_link` emits `raise` rather than
+                                // `generate_last_exc` (no exception is in flight after the
+                                // preamble).
+                                let except_link = super::flow::Link::new(
+                                    exceptblock_link_args(&done_state),
+                                    Some(graph.exceptblock.clone()),
+                                    None,
+                                );
+                                append_exit(&done.block(), except_link.into_ref());
                                 link
                             };
                             {
@@ -14539,7 +14861,8 @@ impl CodeWriter {
                                         emit_catch_exception_and_split!(
                                             catch_label,
                                             py_pc,
-                                            threaded
+                                            threaded,
+                                            true
                                         );
                                     }
                                 }
@@ -14754,7 +15077,8 @@ impl CodeWriter {
                                         emit_catch_exception_and_split!(
                                             catch_label,
                                             py_pc,
-                                            threaded
+                                            threaded,
+                                            true
                                         );
                                     }
                                 }
@@ -15606,7 +15930,7 @@ impl CodeWriter {
                             // This is the starred-unpack sibling of the
                             // UNPACK_SEQUENCE split above.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception!(catch_label);
+                                emit_catch_exception!(catch_label, true);
                                 exception_edge_handled = true;
 
                                 current_state.stack.push(tuple_value.clone());
@@ -16845,7 +17169,7 @@ impl CodeWriter {
                                 .borrow_mut()
                                 .operations
                                 .split_off(split_at);
-                            emit_catch_exception!(catch_label);
+                            emit_catch_exception!(catch_label, true);
                             // Successor continuation: identity split — same
                             // Variables, no freshening (the UNPACK_SEQUENCE /
                             // FOR_ITER split precedent).  The block's own
@@ -16961,9 +17285,8 @@ impl CodeWriter {
             // earlier landing has been processed.
             let mut emitted_catch_landing = false;
             for entry_index in 0..unwind_memo.len() {
-                if unwind_memo[entry_index].processed
-                    || unwind_memo[entry_index].landing.framestate().is_none()
-                {
+                let ingress = unwind_memo[entry_index].entry_block();
+                if unwind_memo[entry_index].processed || ingress.framestate().is_none() {
                     continue;
                 }
                 unwind_memo[entry_index].processed = true;
@@ -16972,7 +17295,38 @@ impl CodeWriter {
                 let handler_py_pc = unwind_memo[entry_index].handler_py_pc;
                 let site_stack_depth = unwind_memo[entry_index].site_stack_depth;
                 let push_lasti = unwind_memo[entry_index].push_lasti;
-                let lasti_int = unwind_memo[entry_index].lasti_int;
+                let ingress_lasti = unwind_memo[entry_index].lasti_int;
+                let lasti_int = if unwind_memo[entry_index].attach_tb {
+                    let ingress_state = ingress.framestate()?;
+                    all_walker_blocks.push(ingress.clone());
+                    let (done, done_state, done_lasti) = emit_operation_error_preamble(
+                        &mut graph,
+                        &ingress,
+                        &ingress_state,
+                        ingress_lasti,
+                        frame_var,
+                        operation_error_preamble_fns,
+                        -1,
+                        &mut all_walker_blocks,
+                        Some((&mut inline_call_continuations, handler_py_pc)),
+                    );
+                    let landing_lasti = push_lasti.then(|| graph.fresh_variable(Kind::Int));
+                    if let Some(lasti) = landing_lasti {
+                        landing.block().borrow_mut().inputargs.push(lasti.into());
+                    }
+                    update_catch_landing_state(&mut graph, &landing, &done_state);
+                    let landing_state = landing.framestate()?;
+                    let mut args = done_state.getoutputargs(&landing_state);
+                    if let Some(lasti) = done_lasti {
+                        args.push(lasti.into());
+                    }
+                    let link = super::flow::Link::new(args, Some(landing.block()), None).into_ref();
+                    append_exit(&done.block(), link.clone());
+                    landing.add_incoming_exception_link(link);
+                    landing_lasti
+                } else {
+                    ingress_lasti
+                };
                 emit_mark_label_catch_landing!(landing.clone());
                 // `emit_mark_label_catch_landing!` reassigns
                 // `current_block` to the shared catch landing
@@ -17214,6 +17568,7 @@ impl CodeWriter {
                     &catch_sites,
                     &mut unwind_memo,
                     &depth_at_pc,
+                    operation_error_preamble_fns,
                     &mut all_walker_blocks,
                     &mut arm_blocks,
                     &mut trace_arm_blocks,
@@ -18003,7 +18358,8 @@ impl CodeWriter {
         // `_stack_start`).
         let inline_call_continuations = inline_call_continuations
             .into_iter()
-            .map(|entry| {
+            .filter_map(|entry| {
+                let &result_color = ref_coloring.get(&entry.result.id)?;
                 let mut slots = Vec::new();
                 let mut constants = Vec::new();
                 let values = entry
@@ -18028,9 +18384,9 @@ impl CodeWriter {
                         None => {}
                     }
                 }
-                ColoredInlineCallContinuation {
+                Some(ColoredInlineCallContinuation {
                     block: entry.block,
-                    result_color: ref_coloring[&entry.result.id],
+                    result_color,
                     py_pc: entry.py_pc,
                     depth: entry.state.stack.len() as u16,
                     result_slot: entry.result_on_stack.then(|| {
@@ -18042,7 +18398,7 @@ impl CodeWriter {
                     }),
                     slots,
                     constants,
-                }
+                })
             })
             .collect();
         self.finalize_jitcode(
@@ -20832,11 +21188,41 @@ mod tests {
             .enumerate()
             .filter_map(|(index, op)| (op.key == "catch_exception/L").then_some(index))
             .collect();
+        // The internal FOR_ITER catch, then one per can-raise call of the
+        // operation-error preamble on the uncovered StopIteration mismatch.
         assert_eq!(
             catch_positions.len(),
-            1,
-            "a loop outside a Python try has exactly the internal FOR_ITER catch"
+            4,
+            "a loop outside a Python try has the FOR_ITER catch plus the three preamble catches"
         );
+        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
+        let attach = pyre_jit_trace::jitcode_runtime::
+            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+        let normalize =
+            pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
+                .unwrap();
+        for &position in &catch_positions[1..] {
+            assert_eq!(ops[position - 1].key, "live/");
+        }
+        assert!(inline_call_names_jitcode(
+            &pyjit.jitcode,
+            &ops[catch_positions[1] - 2],
+            from
+        ));
+        assert!(inline_call_names_jitcode(
+            &pyjit.jitcode,
+            &ops[catch_positions[2] - 2],
+            attach
+        ));
+        assert!(
+            ops[catch_positions[3] - 2].key.starts_with("inline_call_"),
+            "the catch-arm preamble's third step is an inline_call of operation_error_normalize_exception"
+        );
+        assert!(inline_call_names_jitcode(
+            &pyjit.jitcode,
+            &ops[catch_positions[3] - 2],
+            normalize
+        ));
         let catch_index = catch_positions[0];
         assert_eq!(ops[catch_index - 1].key, "live/");
         assert!(
@@ -20912,6 +21298,122 @@ mod tests {
                 .iter()
                 .any(|op| op.key.starts_with("setarrayitem_vable_r")),
             "the continue successor must still push the next item"
+        );
+    }
+
+    #[test]
+    fn for_iter_uncovered_mismatch_runs_operation_error_preamble_after_match() {
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+        let code = first_nested_function_code(
+            "def f(it):\n    for _ in it:\n        pass\n    return 0\n",
+        );
+        let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+        let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(w_code) };
+        let writer = CodeWriter::new();
+        writer.setup_jitdriver(crate::jit::call::JitDriverStaticData {
+            portal_graph: code_ptr,
+            mainjitcode: None,
+        });
+        writer.make_jitcodes();
+
+        let pyjit = writer
+            .callcontrol()
+            .find_compiled_jitcode_arc(code_ptr)
+            .expect("uncovered FOR_ITER must produce a jitcode");
+        let bytes = pyjit.jitcode.code.as_slice();
+        let ops: Vec<_> = pyre_jit_trace::jitcode_runtime::decoded_ops(bytes).collect();
+        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
+        let attach = pyre_jit_trace::jitcode_runtime::
+            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+        let normalize =
+            pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
+                .unwrap();
+        let inline_target = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp| {
+            (op.opname == "inline_call_r_r")
+                .then(|| {
+                    [from, attach, normalize]
+                        .into_iter()
+                        .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
+                })
+                .flatten()
+        };
+        let last_exc_value_index = ops
+            .iter()
+            .position(|op| op.key == "last_exc_value/>r")
+            .expect("FOR_ITER catch must materialize its exception value");
+        let match_call_index = ops
+            .iter()
+            .enumerate()
+            .skip(last_exc_value_index + 1)
+            .find_map(|(index, op)| {
+                (op.key.starts_with("residual_call_") && op.key.ends_with(">i")).then_some(index)
+            })
+            .expect("FOR_ITER must call the StopIteration matcher");
+        let split_index = ops
+            .iter()
+            .enumerate()
+            .skip(match_call_index + 1)
+            .find_map(|(index, op)| (op.key == "goto_if_not/iL").then_some(index))
+            .expect("the StopIteration matcher must feed a boolean split");
+        let split = &ops[split_index];
+        let mismatch_pc = u16::from_le_bytes([bytes[split.pc + 2], bytes[split.pc + 3]]) as usize;
+        let mismatch_index = ops
+            .iter()
+            .position(|op| op.pc == mismatch_pc)
+            .expect("the false target must be an instruction boundary");
+        let preamble_start = ops
+            .iter()
+            .enumerate()
+            .skip(mismatch_index)
+            .find_map(|(index, op)| (op.opname != "live").then_some(index))
+            .expect("the false target must reach an operation past its live marker");
+        assert_eq!(
+            inline_target(&ops[preamble_start]),
+            Some(from),
+            "the post-match false target runs from_exc_object first"
+        );
+
+        let attach_index = ops
+            .iter()
+            .enumerate()
+            .skip(preamble_start + 1)
+            .find_map(|(index, op)| (inline_target(op) == Some(attach)).then_some(index))
+            .expect("from_exc_object must flow to handle_operation_error_attach_tb");
+        let convert_index = ops
+            .iter()
+            .enumerate()
+            .skip(attach_index + 1)
+            .find_map(|(index, op)| (inline_target(op) == Some(normalize)).then_some(index))
+            .expect("attach_tb must flow to operation_error_normalize_exception");
+        let guard_class_index = ops
+            .iter()
+            .enumerate()
+            .skip(convert_index + 1)
+            .find_map(|(index, op)| op.key.starts_with("guard_class/r>").then_some(index))
+            .expect("operation_error_normalize_exception must rebuild the exception class");
+        let exceptblock_raise_index = ops
+            .iter()
+            .enumerate()
+            .skip(guard_class_index + 1)
+            .find_map(|(index, op)| (op.key == "raise/r").then_some(index))
+            .expect("the converted mismatch must leave through exceptblock");
+        assert!(preamble_start < attach_index);
+        assert!(attach_index < convert_index);
+        assert!(convert_index < guard_class_index);
+        assert!(guard_class_index < exceptblock_raise_index);
+
+        let true_pc = split.next_pc;
+        let true_index = ops
+            .iter()
+            .position(|op| op.pc == true_pc)
+            .expect("the StopIteration-true fallthrough must be an instruction boundary");
+        let true_op = ops[true_index..]
+            .iter()
+            .find(|op| op.opname != "live")
+            .expect("the StopIteration-true edge must reach an operation past its live marker");
+        assert!(
+            !matches!(inline_target(true_op), Some(index) if index == from || index == attach),
+            "the StopIteration-true edge must not enter the operation-error preamble"
         );
     }
 
@@ -23011,6 +23513,28 @@ mod tests {
         u16::from_le_bytes([code[pc + offset], code[pc + offset + 1]]) as usize
     }
 
+    /// Whether the `inline_call_*` op at `op` names the jitcode
+    /// `ALL_JITCODES[index]`. The assembler stores an inline-call target as
+    /// `RuntimeBhDescr::JitCode(Arc<JitCode>)`, so the callee is read off that
+    /// `Arc` rather than off a `BhDescr::JitCode` index.
+    fn inline_call_names_jitcode(
+        jitcode: &majit_metainterp::jitcode::JitCode,
+        op: &pyre_jit_trace::jitcode_runtime::DecodedOp,
+        index: usize,
+    ) -> bool {
+        let Some(callee) = jitcode
+            .descr_at(decoded_descr_u16(&jitcode.code, op.pc, 1))
+            .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_jitcode)
+        else {
+            return false;
+        };
+        pyre_jit_trace::jitcode_runtime::get_runtime_jitcode_by_index(index).is_some_and(
+            |expected| {
+                std::sync::Arc::ptr_eq(callee, &expected) || callee.name() == expected.name()
+            },
+        )
+    }
+
     fn vable_field_index(
         jitcode: &majit_metainterp::jitcode::JitCode,
         descr_idx: usize,
@@ -24225,7 +24749,9 @@ def f(x):
         let arm_pc = ops
             .iter()
             .find(|op| {
-                op.opname == "inline_call_r_r" && pyjit.metadata.dispatch_head_contains(op.pc)
+                op.opname == "inline_call_r_r"
+                    && pyre_jit_trace::jitcode_runtime::bytecode_only_trace_access_directly_jitcode_index()
+                        .is_some_and(|index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
             })
             .map(|op| op.pc)
             .expect("bytecode_only_trace arm");
@@ -24329,7 +24855,11 @@ def f(x):
             pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
         let arm_pc = ops
             .iter()
-            .find(|op| op.opname == "inline_call_r_r")
+            .find(|op| {
+                op.opname == "inline_call_r_r"
+                    && pyre_jit_trace::jitcode_runtime::bytecode_only_trace_access_directly_jitcode_index()
+                        .is_some_and(|index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
+            })
             .map(|op| op.pc)
             .expect("bytecode_only_trace arm");
         let arm_idx = ops.iter().position(|op| op.pc == arm_pc).unwrap();
@@ -24521,7 +25051,11 @@ def f(x):
             pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
         let arm_pc = ops
             .iter()
-            .find(|op| op.opname == "inline_call_r_r")
+            .find(|op| {
+                op.opname == "inline_call_r_r"
+                    && pyre_jit_trace::jitcode_runtime::bytecode_only_trace_access_directly_jitcode_index()
+                        .is_some_and(|index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
+            })
             .map(|op| op.pc)
             .expect("bytecode_only_trace arm");
         assert!(
@@ -24703,6 +25237,31 @@ def f(x):
     }
 
     #[test]
+    fn operation_error_preamble_memo_key_separates_attach_tb() {
+        let code = first_nested_function_code("def f():\n    return 1\n");
+        let mut graph = new_shadow_graph(&code);
+        let target = SpamBlockRef::new(graph.new_block(Vec::new()), None);
+        let site = synthetic_catch_site(&target);
+        let source = FrameState::new(Vec::new(), Vec::new(), None, Vec::new(), 0);
+        let seeded = exception_landing_state(&mut graph, &source);
+        let edge = unwind_landing_state_from_catch_site(&code, &mut graph, &seeded, &site);
+        let mut memo = Vec::new();
+        let (plain, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, false);
+        let (attached, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, true);
+        let (same, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, true);
+        assert_ne!(plain, attached);
+        assert_eq!(attached, same);
+        assert_eq!(memo.len(), 2);
+        assert!(!memo[0].attach_tb);
+        assert!(memo[1].attach_tb);
+        assert!(plain.block().borrow().operations.is_empty());
+        assert!(attached.block().borrow().operations.is_empty());
+    }
+
+    #[test]
     fn attach_catch_exception_edge_marks_block_as_canraise() {
         let code = first_nested_function_code("def f():\n    return 1\n");
         let mut graph = new_shadow_graph(&code);
@@ -24721,6 +25280,7 @@ def f(x):
             &site,
             &mut Vec::new(),
             &[],
+            false,
         );
         let startblock = graph.startblock.borrow();
 
@@ -24763,6 +25323,7 @@ def f(x):
             &site,
             &mut Vec::new(),
             &[],
+            false,
         );
 
         let link_borrow = link.borrow();
@@ -24802,6 +25363,7 @@ def f(x):
             &site,
             &mut Vec::new(),
             &[],
+            false,
         );
 
         let inputargs = catch_block.borrow().inputargs.clone();
@@ -24835,6 +25397,204 @@ def f(x):
             inputargs.len(),
             "Link.__init__ invariant: len(args) == len(target.inputargs)",
         );
+    }
+
+    #[test]
+    fn operation_error_preamble_graph_call_order_and_replacement() {
+        let code = first_nested_function_code(
+            "def f(x):\n    try:\n        return 10 // x\n    except Exception:\n        return 0\n",
+        );
+        let mut graph = new_shadow_graph(&code);
+        let frame = graph.fresh_variable(Kind::Ref);
+        let local = graph.fresh_variable(Kind::Ref);
+        let mut state = FrameState::new(vec![Some(local.into())], Vec::new(), None, Vec::new(), 0);
+        state.portal_extras = Some((frame.into(), None));
+        let target = SpamBlockRef::new(graph.new_block(Vec::new()), None);
+        let mut site = synthetic_catch_site(&target);
+        site.push_lasti = true;
+        let source = graph.new_block(state.getvariables());
+        let mut memo = Vec::new();
+        let link = attach_catch_exception_edge(
+            &code,
+            &mut graph,
+            &source,
+            &target,
+            &state,
+            &site,
+            &mut memo,
+            &[],
+            true,
+        );
+        let ingress = memo[0].entry_block();
+        assert_eq!(link.borrow().target, Some(ingress.block()));
+        assert_ne!(ingress, memo[0].landing);
+        let ingress_state = ingress.framestate().unwrap();
+        let mut assembler = SSAReprEmitter::new();
+        let fns = resolve_operation_error_preamble_fns(&mut assembler).unwrap();
+        let mut blocks = vec![ingress.clone()];
+        let (done, exit_state, lasti) = emit_operation_error_preamble(
+            &mut graph,
+            &ingress,
+            &ingress_state,
+            memo[0].lasti_int,
+            frame,
+            fns,
+            0,
+            &mut blocks,
+            None,
+        );
+        assert_eq!(blocks.len(), 4);
+        assert!(lasti.is_some());
+        for (block, expected) in
+            blocks[..3]
+                .iter()
+                .zip(["inline_call_r_r", "inline_call_r_r", "inline_call_r_r"])
+        {
+            let b = block.block();
+            let b = b.borrow();
+            assert_eq!(
+                b.operations
+                    .iter()
+                    .map(|op| op.opname.as_str())
+                    .collect::<Vec<_>>(),
+                vec![expected, crate::jit::flatten::OPNAME_LIVE]
+            );
+            assert_eq!(b.exits.len(), 2);
+            let failure = b.exits[1].borrow();
+            assert_eq!(failure.target, Some(graph.exceptblock.clone()));
+            assert!(failure.last_exception.is_some());
+            assert!(failure.last_exc_value.is_some());
+            let normal = b.exits[0].borrow();
+            assert!(normal.last_exception.is_none());
+            assert!(normal.last_exc_value.is_none());
+            assert_eq!(
+                normal.args.len(),
+                normal.target.as_ref().unwrap().borrow().inputargs.len()
+            );
+        }
+        let done_block = done.block();
+        assert_eq!(
+            done_block
+                .borrow()
+                .operations
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect::<Vec<_>>(),
+            vec!["-live-", "guard_class"]
+        );
+        let (new_type, new_value) = exit_state.last_exception.as_ref().unwrap();
+        assert!(exit_state.stack.is_empty());
+        assert_ne!(
+            Some((new_type.clone(), new_value.clone())),
+            done.framestate().unwrap().last_exception
+        );
+        assert_eq!(exit_state.portal_extras, Some((frame.into(), None)));
+    }
+
+    #[test]
+    fn operation_error_preamble_processed_widening_retires_only_ingress() {
+        let code = first_nested_function_code("def f(x):\n    return x\n");
+        let mut graph = new_shadow_graph(&code);
+        let local = graph.fresh_variable(Kind::Ref);
+        let source = FrameState::new(vec![Some(local.into())], Vec::new(), None, Vec::new(), 0);
+        let target = SpamBlockRef::new(graph.new_block(Vec::new()), None);
+        let site = synthetic_catch_site(&target);
+        let seeded = exception_landing_state(&mut graph, &source);
+        let edge = unwind_landing_state_from_catch_site(&code, &mut graph, &seeded, &site);
+        let mut memo = Vec::new();
+        let (old, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, true);
+        update_catch_landing_state(&mut graph, &old, &edge);
+        let old_plain = memo[0].landing.clone();
+        record_graph_op(
+            &old.block(),
+            "int_add",
+            vec![Constant::signed(1).into(), Constant::signed(2).into()],
+            Some(graph.fresh_variable(Kind::Int).into()),
+            0,
+        );
+        record_graph_op(
+            &old_plain.block(),
+            "int_add",
+            vec![Constant::signed(3).into(), Constant::signed(4).into()],
+            Some(graph.fresh_variable(Kind::Int).into()),
+            0,
+        );
+        memo[0].processed = true;
+        let mut wider = edge.clone();
+        wider.locals_w[0] = None;
+        let (new, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &wider, &target, 0, true);
+        assert_ne!(old, new);
+        assert!(!memo[0].processed);
+        assert_eq!(memo.len(), 1);
+        assert_ne!(old_plain, memo[0].landing);
+        assert!(old.block().borrow().operations.is_empty());
+        assert!(old.block().borrow().exitswitch.is_none());
+        assert_eq!(old.block().borrow().exits.len(), 1);
+        let forward = old.block().borrow().exits[0].clone();
+        assert_eq!(forward.borrow().target, Some(new.block()));
+        assert_eq!(
+            forward.borrow().args.len(),
+            new.block().borrow().inputargs.len()
+        );
+        assert_eq!(new.incoming_exception_links().len(), 1);
+        assert!(memo[0].attach_tb);
+        // Further pre-emission widening rewrites this registered forward.
+        update_catch_landing_state(&mut graph, &new, &wider);
+        assert_eq!(
+            forward.borrow().args.len(),
+            new.block().borrow().inputargs.len()
+        );
+        let (other_key, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &wider, &target, 0, false);
+        assert_ne!(
+            other_key, old_plain,
+            "do not recycle an emitted stale plain landing"
+        );
+        assert_eq!(memo.len(), 2);
+    }
+
+    #[test]
+    fn operation_error_preamble_assembled_calls_keep_live_catch_adjacency() {
+        let code = first_nested_function_code(
+            "def f(x):\n    try:\n        return 10 // x\n    except Exception:\n        return 0\n",
+        );
+        let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+        let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(w_code) };
+        let writer = CodeWriter::new();
+        writer.setup_jitdriver(crate::jit::call::JitDriverStaticData {
+            portal_graph: code_ptr,
+            mainjitcode: None,
+        });
+        writer.make_jitcodes();
+        let pyjit = writer
+            .callcontrol()
+            .find_compiled_jitcode_arc(code_ptr)
+            .unwrap();
+        let ops: Vec<_> =
+            pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
+        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
+        let attach = pyre_jit_trace::jitcode_runtime::
+            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+        let mut from_count = 0;
+        let mut attach_count = 0;
+        for (i, op) in ops.iter().enumerate() {
+            if op.opname != "inline_call_r_r" {
+                continue;
+            }
+            let idx = [from, attach]
+                .into_iter()
+                .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index));
+            if idx == Some(from) || idx == Some(attach) {
+                assert_eq!(ops[i + 1].opname, "live");
+                assert_eq!(ops[i + 2].opname, "catch_exception");
+                from_count += usize::from(idx == Some(from));
+                attach_count += usize::from(idx == Some(attach));
+            }
+        }
+        assert!(from_count > 0);
+        assert_eq!(from_count, attach_count);
     }
 
     #[test]

@@ -140,6 +140,22 @@ pub fn w_pytraceback_new(
     w_next: PyObjectRef,
     lineno: i64,
 ) -> PyObjectRef {
+    if majit_metainterp::jit::we_are_jitted() {
+        // `PyTraceback.__init__`: the instance allocation and four field
+        // stores. A trace's `new_with_vtable` is the nursery malloc
+        // (`rewrite.py handle_malloc_operation`), so the collecting bracket
+        // below belongs to the host arm only.
+        return pyre_object::lltype::malloc_typed_managed(PyTraceback {
+            ob_header: PyObject {
+                ob_type: &PYTRACEBACK_TYPE as *const PyType,
+                w_class: get_instantiate(&PYTRACEBACK_TYPE),
+            },
+            frame,
+            lasti,
+            w_next,
+            lineno,
+        }) as PyObjectRef;
+    }
     // `pytraceback.py PyTraceback.__init__` stores `self.frame = frame` as
     // an ordinary traced field.  A non-null frame is GC-owned whenever a
     // collector is installed (`gc_owns_object_hook_installed`); the
@@ -484,11 +500,10 @@ pub unsafe fn w_pytraceback_for_frame(
         let lasti = if last_instruction < 0 {
             last_instruction
         } else {
-            crate::pyopcode::owning_instruction(
-                &(*frame).code().instructions,
-                last_instruction as usize,
-            ) as i64
-                * 2
+            crate::pycode::w_code_owning_instruction(
+                (*frame).pycode as PyObjectRef,
+                last_instruction,
+            ) * 2
         };
         // `PyTraceback(space, frame, last_instruction, w_next)` leaves
         // `lineno` at `LINENO_NOT_COMPUTED`; `get_lineno` resolves it from
@@ -563,7 +578,12 @@ pub unsafe fn record_application_traceback(
         // `w_pytraceback_for_frame`, which collects; the local is not
         // rewritten, so re-read the pin after that constructor — the same
         // address the walker writes back into the in-flight cell.
-        crate::eval::set_in_flight_exception(cell);
+        // A trace keeps the exception in a live box and the blackhole in a
+        // ref register; only a host `PyError` on the native stack needs the
+        // side root.
+        if !majit_metainterp::jit::we_are_jitted() {
+            crate::eval::set_in_flight_exception(cell);
+        }
         // `tb = operror.get_traceback()` — the read that grows the chain
         // marks the previous head's frame, matching `get_traceback`.
         let prev_tb = crate::error::exc_cell_application_traceback(roots.get(cell_slot));
@@ -582,7 +602,9 @@ pub unsafe fn record_application_traceback(
         }
         let cell = roots.get(cell_slot);
         crate::error::set_exc_cell_application_traceback(cell, new_tb);
-        crate::eval::set_in_flight_exception(cell);
+        if !majit_metainterp::jit::we_are_jitted() {
+            crate::eval::set_in_flight_exception(cell);
+        }
     }
     true
 }

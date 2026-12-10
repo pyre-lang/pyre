@@ -264,7 +264,7 @@ fn collapse_dead_overflow_tail_forward_exception(
 /// local, so a value that is only *forwarded* through the subgraph is
 /// dead-threaded and may be safely substituted.  Used to admit a dead
 /// `opt` thread through the overflow arm (`rewire_one_checked_arith_site`).
-fn var_read_in_reachable(
+pub(crate) fn var_read_in_reachable(
     graph: &FunctionGraph,
     start: crate::model::BlockId,
     var: &Variable,

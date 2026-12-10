@@ -3437,6 +3437,16 @@ impl JitCodeBuilder {
         self.push_u8(dst as u8);
     }
 
+    /// `guard_class/r>i` (`blackhole.py bhimpl_guard_class`): the class of
+    /// the ref in `src`, as an int, into `dst`.
+    pub fn guard_class(&mut self, dst: u16, src: u16) {
+        self.touch_reg(dst);
+        self.touch_ref_reg(src);
+        self.write_insn("guard_class/r>i");
+        self.push_u8(src as u8);
+        self.push_u8(dst as u8);
+    }
+
     pub fn new_label(&mut self) -> u16 {
         // A label id addresses `self.labels`. The id space ends at
         // `u16::MAX`; past it the `as u16` truncation would alias a

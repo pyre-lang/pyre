@@ -3832,6 +3832,24 @@ impl<'a> Lowering<'a> {
             );
         }
         if let Some(local) = inner_local
+            && self.gc_mut_ref_param_root(local).is_some()
+            && self
+                .body
+                .locals
+                .locals
+                .get(local)
+                .is_some_and(|local| tyref_is_nested_mut_ref(&local.ty, self.llbc))
+            && tyref_mut_ref_pointee(dest_ty, self.llbc).is_some()
+        {
+            // `rptr.py` `PtrRepr.rtype_setattr`: writing through the outer
+            // pointer replaces its pointer-valued field. The current carrier
+            // has only the innermost MutRef cell, so lowering this as a write
+            // to that cell's `value` would silently overwrite the pointee.
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: write through nested mutable reference requires an outer cell"
+            )));
+        }
+        if let Some(local) = inner_local
             && let Some(root) = self.gc_mut_ref_param_root(local)
         {
             return Ok(Some(OpKind::FieldWrite {
@@ -6423,6 +6441,11 @@ impl<'a> Lowering<'a> {
                 // (`PtrRepr.rtype_getattr` `getsubstruct`). The shared
                 // inlined-struct case above is the exception: it is the
                 // leaf copy, and `taken_by_address` stays unset.
+                let string_item = !borrow_kind_is_exclusive(&kind)
+                    && tyref_is_rust_heap_string(&place.ty, self.llbc)
+                    && matches!(&place.kind,
+                        PlaceKind::Projection(_, ProjectionElem::Tagged(index))
+                            if index.get("Index").is_some());
                 let v = self.resolve_borrowed_place(
                     mir_bb,
                     place,
@@ -6430,6 +6453,22 @@ impl<'a> Lowering<'a> {
                     borrow_kind_is_exclusive(&kind),
                     shared_struct,
                 )?;
+                if string_item {
+                    // `binaryop.py` `pairtype(SomeList, SomeInteger).getitem`
+                    // yields the string item. The host array projection is
+                    // its header address; convert at the shared item borrow,
+                    // as `bind_str_view_of_receiver` does for `as_ref`.
+                    let value = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+                    stamp_as_rstr_str(&value);
+                    let bb = self.emit_bb(mir_bb);
+                    self.graph
+                        .block_mut(bb)
+                        .operations
+                        .push(str_render_op(&v, value.clone()));
+                    return Ok((None, value));
+                }
                 // Remaining-pointer `&mut owner.gc_field` keeps the
                 // `taken_by_address` FieldRead (`InteriorPtrRepr`
                 // `numitemoffsets==0`). The leftover Variable is that

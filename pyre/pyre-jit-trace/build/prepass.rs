@@ -833,6 +833,21 @@ fn real_main() {
                     "baseobjspace",
                     "generator_frame_is_finished",
                 ]),
+                // The dispatch jitcode's exception-edge `inline_call` target:
+                // `pyopcode.py PyFrame.handle_operation_error`'s `if attach_tb:`
+                // block. The portal reaches it only through the
+                // `dont_look_inside` `handle_exception_with_context`, so the
+                // portal closure never names this graph.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "eval",
+                    "handle_operation_error_attach_tb",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "error",
+                    "operation_error_normalize_exception",
+                ]),
                 // SET_ADD's `inline_call` target (`flatten.rs
                 // inline_call_targets::SET_ADD`). `pyopcode.py SET_ADD` is
                 // `space.call_method(w_set, 'add', w_value)`; the exact-set

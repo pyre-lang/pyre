@@ -619,6 +619,26 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// `[T; N][i]` / `[T; N][i] = x` with an integer index. `lltype.py`
+    /// `FixedSizeArray` exposes these as getarrayitem/setarrayitem, matching
+    /// `rlist.py` `AbstractBaseListRepr.rtype_getitem` / `rtype_setitem`;
+    /// range indices remain slice operations.
+    pub(in crate::front::mir) fn is_array_index_call(
+        &self,
+        reg: &RegularCall,
+        index_ty: Option<&TyRef>,
+    ) -> bool {
+        array_index_regular_leaf_with_callsite(
+            reg,
+            index_ty,
+            self.llbc,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_some()
+    }
+
     /// `core::slice::index::<Impl>::index(_mut)` — the trait shim for both
     /// scalar `s[i]` and range `s[a..b]`. Scalar sites take
     /// [`Self::is_slice_scalar_index_call`]; range sites take the

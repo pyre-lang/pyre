@@ -3050,6 +3050,7 @@ enum FunctionPathHighLevel<'a> {
     NewlistHint,
     VecFromElem,
     VecPush,
+    VecPop,
     VecSetLen,
     VecTruncate,
     DelsliceRange,
@@ -3274,6 +3275,9 @@ fn function_path_high_level_kind<'a>(
     }
     if is_vec_push_segments(segments) {
         return Some(FunctionPathHighLevel::VecPush);
+    }
+    if crate::front::vec_pop::is_vec_pop_segments(segments) && nargs == 1 {
+        return Some(FunctionPathHighLevel::VecPop);
     }
     if is_vec_set_len_segments(segments) {
         return Some(FunctionPathHighLevel::VecSetLen);
@@ -3695,6 +3699,30 @@ fn emit_function_path_high_level_op(
                     bound_method.clone(),
                 ),
                 FlowspaceOp::new("simple_call", vec![bound_method, item], result),
+            ])
+        }
+        FunctionPathHighLevel::VecPop => {
+            if arg_hls.len() != 1 {
+                return Err(TyperError::message(format!(
+                    "Vec::pop requires exactly one arg (receiver), got {}",
+                    arg_hls.len()
+                )));
+            }
+            let mut iter = arg_hls.into_iter();
+            let receiver = iter.next().ok_or_else(|| {
+                TyperError::message("Vec::pop requires a receiver arg".to_string())
+            })?;
+            let bound_method = Hlvalue::Variable(Variable::new());
+            Ok(vec![
+                FlowspaceOp::new(
+                    "getattr",
+                    vec![
+                        receiver,
+                        Hlvalue::Constant(Constant::new(ConstValue::byte_str("pop"))),
+                    ],
+                    bound_method.clone(),
+                ),
+                FlowspaceOp::new("simple_call", vec![bound_method], result),
             ])
         }
         FunctionPathHighLevel::VecSetLen => {
@@ -13577,6 +13605,51 @@ mod tests {
             assert_eq!(translated[0].args[2], new_len);
             assert_eq!(translated[0].result, result);
         }
+    }
+
+    #[test]
+    fn translate_op_vec_pop_marker_chains_getattr_simple_call() {
+        // `[__vec_pop](recv)` → `getattr(recv, "pop") + simple_call(bound)`,
+        // the same method shape as `Vec::push`; reaches
+        // `ListRepr::rtype_method("pop")` (`rlist.py` `rtype_method_pop`).
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_vec_pop_fixture");
+        let vars = mint_vars(&mut graph, 2);
+        let recv = Hlvalue::Variable(Variable::new());
+        let result_var = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[0].clone(), recv.clone());
+        value_map.insert(vars[1].clone(), result_var.clone());
+        let op = SpaceOperation {
+            result: Some(vars[1].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath {
+                    segments: crate::front::vec_pop::vec_pop_op_segments(),
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![vars[0].clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+        };
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("[__vec_pop] marker must lower");
+        assert_eq!(translated.len(), 2);
+        assert_eq!(translated[0].opname, "getattr");
+        assert_eq!(translated[0].args.len(), 2);
+        assert_eq!(translated[0].args[0], recv);
+        let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
+            panic!("pop getattr name must be a Constant");
+        };
+        assert!(matches!(
+            name_const.value,
+            ConstValue::ByteStr(ref bytes) if bytes == b"pop"
+        ));
+        let bound = &translated[0].result;
+        assert_eq!(translated[1].opname, "simple_call");
+        assert_eq!(translated[1].args.len(), 1);
+        assert_eq!(&translated[1].args[0], bound);
+        assert_eq!(translated[1].result, result_var);
     }
 
     #[test]

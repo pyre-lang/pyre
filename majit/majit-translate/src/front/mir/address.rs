@@ -332,7 +332,7 @@ fn fun_decl_has_oopspec(fd: &FunDecl, oopspec_fns: &OopspecFns<'_>) -> bool {
     oopspec_fns.contains(fd.item_meta.name_path_stripped())
 }
 
-fn call_substituted_inputs(
+pub(in crate::front::mir) fn call_substituted_inputs(
     fd: &FunDecl,
     generics: &serde_json::Value,
     llbc: &Llbc,
@@ -507,8 +507,9 @@ fn residual_scalar_ref_callee(
     fd: &FunDecl,
     dont_look_inside: &std::collections::HashSet<String>,
     oopspec_fns: &OopspecFns<'_>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> bool {
-    fun_decl_is_residual(llbc, fd, dont_look_inside)
+    fun_decl_is_residual(llbc, fd, dont_look_inside, struct_fields)
         && !fun_decl_has_oopspec(fd, oopspec_fns)
         && !is_inlined_mem_exchange_path(fd.item_meta.name_path_str())
 }
@@ -521,6 +522,7 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
     forward: &[bool],
     dont_look_inside: &std::collections::HashSet<String>,
     oopspec_fns: &OopspecFns<'_>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> CellScalarPlan {
     let n_locals = body.locals.locals.len();
     let mut locals = bit_set::BitSet::with_capacity(n_locals);
@@ -546,7 +548,7 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
             .as_deref()
             .unwrap_or(fd.signature.inputs.as_slice());
         let residual_ref_callee =
-            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns);
+            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
@@ -878,6 +880,7 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
     dont_look_inside: &std::collections::HashSet<String>,
     oopspec_fns: &OopspecFns<'_>,
     cell_locals: &bit_set::BitSet,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Vec<FunctionScopeCellPlan> {
     let mut out = Vec::new();
     for (bb_idx, block) in body.body().iter().enumerate() {
@@ -901,7 +904,7 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
             .as_deref()
             .unwrap_or(fd.signature.inputs.as_slice());
         let residual_ref_callee =
-            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns);
+            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
@@ -1366,23 +1369,28 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn deref_cell_param_local(&self, place: &Place) -> Option<usize> {
-        let PlaceKind::Projection(inner, elem) = &place.kind else {
-            return None;
-        };
-        if !matches!(elem, ProjectionElem::Atom(name) if name == "Deref") {
-            return None;
-        }
-        let PlaceKind::Local(local) = &inner.kind else {
-            return None;
-        };
-        let local = *local as usize;
+        let local = deref_of_local(place)?;
         self.gc_mut_ref_params.contains(&local).then_some(local)
     }
 
     /// `&mut *p` where `p` is a cell, or a temp whose borrow peels to one.
     pub(in crate::front::mir) fn reborrow_cell_param(&self, place: &Place) -> Option<usize> {
-        if let Some(cell) = self.deref_cell_param_local(place) {
-            return Some(cell);
+        // Nested mutable references share the innermost cell. An exclusive
+        // reborrow keeps its pointer (`rclass.py` `InstanceRepr`); only a
+        // value read loads `value`. Do not treat an aggregate field as its
+        // base local: that field has its own cell-valued binding.
+        let mut current = place;
+        while let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &current.kind
+            && name == "Deref"
+        {
+            if let Some(cell) = self.deref_cell_param_local(current)
+                && self.mut_ref_cell_root(&place.ty).is_some_and(|root| {
+                    self.gc_mut_ref_param_root(cell).as_deref() == Some(root.as_str())
+                })
+            {
+                return Some(cell);
+            }
+            current = inner;
         }
         let PlaceKind::Projection(inner, elem) = &place.kind else {
             return None;
@@ -1887,42 +1895,43 @@ impl<'a> Lowering<'a> {
             CallFunc::Regular(reg) => {
                 let id = regular_call_fun_decl_id(&reg.kind)?;
                 let fd = self.llbc.fn_by_id(id)?;
-                // A `dont_look_inside` body is entered through its Rust
-                // ABI, which takes the address of the word
-                // (`unwrap_residual_gc_mut_ref`). An Opaque import still
-                // has `&mut T` in its signature: wrap so pycall of the
-                // defining graph (`FunctionDesc.pycall`) sees the cell
-                // (`expand_pop_roots`).
-                if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) {
+                // A residual call takes the native address of the word
+                // (`unwrap_residual_gc_mut_ref`). An Opaque import whose
+                // defining graph is loaded is regular: wrap so
+                // `FunctionDesc.pycall` sees the cell (`expand_pop_roots`).
+                if fun_decl_is_residual(self.llbc, fd, self.dont_look_inside, self.struct_fields) {
                     return None;
                 }
                 let mut cells = Vec::new();
                 for (index, ty) in fd.signature.inputs.iter().enumerate() {
-                    let root = tyref_gc_mut_ref_cell_root(
-                        ty,
-                        self.llbc,
-                        self.tombstoned_leaves,
-                        self.gc_struct_ids,
-                        &self.raw_alloc_flavor_structs,
-                        self.struct_fields,
-                    )
-                    .or_else(|| {
+                    let cell_root = |ty: &TyRef| {
+                        tyref_gc_mut_ref_cell_root(
+                            ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        )
+                        .or_else(|| {
+                            tyref_option_gc_mut_ref_cell_root(
+                                ty,
+                                self.llbc,
+                                self.tombstoned_leaves,
+                                self.gc_struct_ids,
+                                &self.raw_alloc_flavor_structs,
+                                self.struct_fields,
+                            )
+                        })
+                    };
+                    let root = cell_root(ty).or_else(|| {
                         if !tyref_is_type_var(ty, self.llbc) {
                             return None;
                         }
                         call_arg_tys
                             .get(index)
                             .and_then(Option::as_ref)
-                            .and_then(|arg_ty| {
-                                tyref_gc_mut_ref_cell_root(
-                                    arg_ty,
-                                    self.llbc,
-                                    self.tombstoned_leaves,
-                                    self.gc_struct_ids,
-                                    &self.raw_alloc_flavor_structs,
-                                    self.struct_fields,
-                                )
-                            })
+                            .and_then(cell_root)
                     });
                     let Some(root) = root else {
                         continue;
@@ -1971,6 +1980,40 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn callee_formal_is_option_gc_mut_ref(&self, fun_id: u64, index: usize) -> bool {
+        self.llbc.fn_by_id(fun_id).is_some_and(|fd| {
+            fd.signature.inputs.get(index).is_some_and(|ty| {
+                tyref_option_gc_mut_ref_cell_root(
+                    ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                )
+                .is_some()
+            })
+        })
+    }
+
+    /// `Option<&mut T>` of a GC handle is already the nullable MutRef
+    /// cell (`gc_mut_ref_input_stamp`). A constructed `None` / `Some`
+    /// dest of that type is the cell, even before provenance inherit
+    /// records it.
+    fn local_option_gc_mut_ref_cell(&self, local: usize) -> bool {
+        self.body.locals.locals.get(local).is_some_and(|decl| {
+            tyref_option_gc_mut_ref_cell_root(
+                &decl.ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .is_some()
+        })
+    }
+
     /// `CellParam` only when the local already holds a MutRef cell.
     /// A `&mut T` GC local or a by-value GC ADT that is not yet a cell
     /// is `WholeLocal` so `install_gc_mut_ref_call` wraps it
@@ -1982,7 +2025,10 @@ impl<'a> Lowering<'a> {
         operand: Option<&Operand>,
     ) -> Result<GcMutRefArg, LowerError> {
         if let Some(local) = arg_local {
-            if self.gc_mut_ref_params.contains(&local) {
+            if self.gc_mut_ref_params.contains(&local)
+                || self.gc_mut_ref_option_params.contains(&local)
+                || self.local_option_gc_mut_ref_cell(local)
+            {
                 return Ok(GcMutRefArg::CellParam(local));
             }
             if let Some(recorded) = self.atomic_ref_place.get(&local).cloned() {
@@ -2092,14 +2138,25 @@ impl<'a> Lowering<'a> {
                 let Some(arg) = args.get(*index).and_then(LinkArg::as_variable) else {
                     continue;
                 };
-                if arg != &resolved_args[*index] {
+                let option_formal =
+                    fun_id.is_some_and(|id| self.callee_formal_is_option_gc_mut_ref(id, *index));
+                if !option_formal && arg != &resolved_args[*index] {
                     continue;
                 }
-                let arg_local = arg_locals.get(*index).copied().flatten();
+                let operand = arg_operands.get(*index);
+                let arg_local = arg_locals.get(*index).copied().flatten().or_else(|| {
+                    if !option_formal {
+                        return None;
+                    }
+                    let (Operand::Copy(place) | Operand::Move(place)) = operand? else {
+                        return None;
+                    };
+                    option_some_payload_local(place)
+                });
                 plan.push((
                     *index,
                     root.clone(),
-                    self.classify_gc_mut_ref_arg(arg_local, arg_operands.get(*index))?,
+                    self.classify_gc_mut_ref_arg(arg_local, operand)?,
                 ));
             }
             plan
@@ -2291,8 +2348,13 @@ impl<'a> Lowering<'a> {
         let inputs = subst_inputs
             .as_deref()
             .unwrap_or(fd.signature.inputs.as_slice());
-        let residual_ref_callee =
-            residual_scalar_ref_callee(self.llbc, fd, self.dont_look_inside, &self.oopspec_fns);
+        let residual_ref_callee = residual_scalar_ref_callee(
+            self.llbc,
+            fd,
+            self.dont_look_inside,
+            &self.oopspec_fns,
+            self.struct_fields,
+        );
         let mut spills = Vec::new();
         for (index, declared) in inputs.iter().enumerate() {
             let residual_ref = residual_ref_callee
@@ -2437,7 +2499,13 @@ impl<'a> Lowering<'a> {
         let Some(fd) = self.llbc.fn_by_id(*id) else {
             return Ok(());
         };
-        if !residual_scalar_ref_callee(self.llbc, fd, self.dont_look_inside, &self.oopspec_fns) {
+        if !residual_scalar_ref_callee(
+            self.llbc,
+            fd,
+            self.dont_look_inside,
+            &self.oopspec_fns,
+            self.struct_fields,
+        ) {
             return Ok(());
         }
         let subst_inputs = call_substituted_inputs(fd, &reg.generics, self.llbc);

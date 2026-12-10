@@ -1784,6 +1784,147 @@ impl Repr for ListRepr {
                 };
                 hop.gendirectcall(&extend, vargs)
             }
+            // RPython `AbstractListRepr.rtype_method_pop` (`rlist.py`):
+            //
+            // ```python
+            // def rtype_method_pop(self, hop):
+            //     if hop.has_implicit_exception(IndexError):
+            //         spec = dum_checkidx
+            //     else:
+            //         spec = dum_nocheck
+            //     v_func = hop.inputconst(Void, spec)
+            //     if hop.nb_args == 2:
+            //         ... ll_pop_zero / ll_pop_nonneg / ll_pop ...
+            //     else:
+            //         args = hop.inputargs(self)
+            //         llfn = ll_pop_default
+            //     hop.exception_is_here()
+            //     v_res = hop.gendirectcall(llfn, v_func, *args)
+            //     return self.recast(hop.llops, v_res)
+            // ```
+            //
+            // `dum_checkidx` vs `dum_nocheck` is specialized into two
+            // helper graphs (the same split `ll_getitem_nonneg_checked`
+            // / `ll_getitem_fast` uses): `ll_pop_default` and
+            // `ll_pop_default_nocheck`. Indexed pop
+            // (`ll_pop_zero` / `ll_pop_nonneg` / `ll_pop`) is unported.
+            "pop" => {
+                use crate::annotator::model::{SomeObjectTrait, SomeValue};
+                let checkidx = hop.has_implicit_exception("IndexError");
+                if hop.nb_args() == 2 {
+                    let helper = {
+                        let args_s = hop.args_s.borrow();
+                        match args_s.get(1) {
+                            Some(s1)
+                                if s1.is_constant()
+                                    && matches!(s1.const_(), Some(ConstValue::Int(0))) =>
+                            {
+                                "ll_pop_zero"
+                            }
+                            Some(SomeValue::Integer(i)) if i.nonneg => "ll_pop_nonneg",
+                            _ => "ll_pop",
+                        }
+                    };
+                    return Err(rlist_runtime_deferred(helper));
+                }
+                let vlist = hop.inputargs(vec![ConvertedTo::Repr(self)])?;
+                let ptr_lltype = self.lltype.clone();
+                let item_lltype = self.item_repr.lowleveltype().clone();
+
+                // Mint sub-helpers in dependency order so each is
+                // annotated before the helper that direct_calls it
+                // builds its graph: rgc.ll_arraycopy <-
+                // `_ll_list_resize_le`; `ll_getitem_fast` +
+                // `ll_setitem_fast` + `_ll_list_resize_le` <-
+                // `ll_pop_default`.
+                let arraycopy = mint_ll_arraycopy(hop.rtyper.as_ref(), item_lltype.clone())?;
+                let getitem_fast = {
+                    let ptr = ptr_lltype.clone();
+                    let item = item_lltype.clone();
+                    hop.rtyper.lowlevel_helper_function_with_builder(
+                        "ll_getitem_fast".to_string(),
+                        vec![ptr_lltype.clone(), LowLevelType::Signed],
+                        item_lltype.clone(),
+                        move |_rtyper, _args, _result| {
+                            build_ll_getitem_fast_helper_graph(
+                                "ll_getitem_fast",
+                                ptr.clone(),
+                                item.clone(),
+                            )
+                        },
+                    )?
+                };
+                let setitem_fast = {
+                    let ptr = ptr_lltype.clone();
+                    let item = item_lltype.clone();
+                    hop.rtyper.lowlevel_helper_function_with_builder(
+                        "ll_setitem_fast".to_string(),
+                        vec![
+                            ptr_lltype.clone(),
+                            LowLevelType::Signed,
+                            item_lltype.clone(),
+                        ],
+                        LowLevelType::Void,
+                        move |_rtyper, _args, _result| {
+                            build_ll_setitem_fast_helper_graph(
+                                "ll_setitem_fast",
+                                ptr.clone(),
+                                item.clone(),
+                            )
+                        },
+                    )?
+                };
+                let resize_le = {
+                    let ptr = ptr_lltype.clone();
+                    let item = item_lltype.clone();
+                    hop.rtyper.lowlevel_helper_function_with_builder(
+                        "_ll_list_resize_le".to_string(),
+                        vec![ptr_lltype.clone(), LowLevelType::Signed],
+                        LowLevelType::Void,
+                        move |rtyper, _args, _result| {
+                            build_ll_list_resize_le_helper_graph(
+                                rtyper,
+                                "_ll_list_resize_le",
+                                ptr.clone(),
+                                item.clone(),
+                                &arraycopy,
+                            )
+                        },
+                    )?
+                };
+                let helper_name = if checkidx {
+                    "ll_pop_default"
+                } else {
+                    "ll_pop_default_nocheck"
+                };
+                let helper_name_owned = helper_name.to_string();
+                let pop_helper = {
+                    let ptr = ptr_lltype.clone();
+                    let item = item_lltype.clone();
+                    hop.rtyper.lowlevel_helper_function_with_builder(
+                        helper_name.to_string(),
+                        vec![ptr_lltype.clone()],
+                        item_lltype.clone(),
+                        move |rtyper, _args, _result| {
+                            build_ll_pop_default_helper_graph(
+                                rtyper,
+                                &helper_name_owned,
+                                checkidx,
+                                ptr.clone(),
+                                item.clone(),
+                                &getitem_fast,
+                                &setitem_fast,
+                                &resize_le,
+                            )
+                        },
+                    )?
+                };
+                hop.exception_is_here()?;
+                let v_res = hop.gendirectcall(&pop_helper, vlist)?.ok_or_else(|| {
+                    TyperError::message("ll_pop_default helper unexpectedly returned Void")
+                })?;
+                list_recast(hop, &self.item_repr, &self.external_item_repr, v_res).map(Some)
+            }
             _ => Err(TyperError::message(format!(
                 "missing ListRepr.rtype_method_{method_name}"
             ))),
@@ -10978,6 +11119,175 @@ fn build_ll_list_getitem_nonneg_checked_helper_graph(
     ))
 }
 
+/// rlist.py `ll_pop_default` — `lst.pop()` with no index.
+///
+/// ```python
+/// def ll_pop_default(func, l):
+///     length = l.ll_length()
+///     if func is dum_checkidx and (length == 0):
+///         raise IndexError
+///     ll_assert(length > 0, "pop from empty list")
+///     index = length - 1
+///     newlength = index
+///     res = l.ll_getitem_fast(index)
+///     null = ll_null_item(l)
+///     if null is not None:
+///         l.ll_setitem_fast(index, null)
+///     l._ll_resize_le(newlength)
+///     return res
+/// ```
+///
+/// `dum_checkidx` vs `dum_nocheck` is specialized into two helper graphs
+/// (the same split `ll_getitem_nonneg_checked` / `ll_getitem_fast` uses).
+/// IndexError on the empty-list path is modelled on
+/// [`build_ll_list_getitem_nonneg_checked_helper_graph`].
+fn build_ll_pop_default_helper_graph(
+    rtyper: &RPythonTyper,
+    name: &str,
+    checkidx: bool,
+    ptr_lltype: LowLevelType,
+    item_lltype: LowLevelType,
+    getitem_fast: &LowLevelFunction,
+    setitem_fast: &LowLevelFunction,
+    resize_le: &LowLevelFunction,
+) -> Result<PyGraph, TyperError> {
+    let getitem_const = sub_helper_funcptr_constant(rtyper, getitem_fast)?;
+    let setitem_const = if list_item_is_ptr(&item_lltype) {
+        Some(sub_helper_funcptr_constant(rtyper, setitem_fast)?)
+    } else {
+        None
+    };
+    let resize_const = sub_helper_funcptr_constant(rtyper, resize_le)?;
+    let null_item = if list_item_is_ptr(&item_lltype) {
+        Some(list_item_null_const(&item_lltype)?)
+    } else {
+        None
+    };
+
+    let emit_body = |block: &BlockRef, l: &Variable, length: &Variable| -> Variable {
+        let gt0 = variable_with_lltype("gt0", LowLevelType::Bool);
+        block.borrow_mut().operations.push(SpaceOperation::new(
+            "int_gt",
+            vec![Hlvalue::Variable(length.clone()), signed_const(0)],
+            Hlvalue::Variable(gt0.clone()),
+        ));
+        emit_debug_assert(block, gt0, "pop from empty list");
+        let index = variable_with_lltype("index", LowLevelType::Signed);
+        block.borrow_mut().operations.push(SpaceOperation::new(
+            "int_sub",
+            vec![Hlvalue::Variable(length.clone()), signed_const(1)],
+            Hlvalue::Variable(index.clone()),
+        ));
+        let res = variable_with_lltype("res", item_lltype.clone());
+        block.borrow_mut().operations.push(SpaceOperation::new(
+            "direct_call",
+            vec![
+                Hlvalue::Constant(getitem_const.clone()),
+                Hlvalue::Variable(l.clone()),
+                Hlvalue::Variable(index.clone()),
+            ],
+            Hlvalue::Variable(res.clone()),
+        ));
+        if let (Some(setitem), Some(null)) = (setitem_const.as_ref(), null_item.as_ref()) {
+            block.borrow_mut().operations.push(SpaceOperation::new(
+                "direct_call",
+                vec![
+                    Hlvalue::Constant(setitem.clone()),
+                    Hlvalue::Variable(l.clone()),
+                    Hlvalue::Variable(index.clone()),
+                    null.clone(),
+                ],
+                Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
+            ));
+        }
+        block.borrow_mut().operations.push(SpaceOperation::new(
+            "direct_call",
+            vec![
+                Hlvalue::Constant(resize_const.clone()),
+                Hlvalue::Variable(l.clone()),
+                Hlvalue::Variable(index),
+            ],
+            Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
+        ));
+        res
+    };
+
+    let l_arg = variable_with_lltype("l", ptr_lltype.clone());
+    let startblock = Block::shared(vec![Hlvalue::Variable(l_arg.clone())]);
+    let return_var = variable_with_lltype("result", item_lltype.clone());
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(return_var),
+    );
+
+    if checkidx {
+        let exc_args = exception_args("IndexError")?;
+        let length = emit_list_length_read(&startblock, ListLayout::Resized, &l_arg);
+        let empty = variable_with_lltype("empty", LowLevelType::Bool);
+        startblock.borrow_mut().operations.push(SpaceOperation::new(
+            "int_eq",
+            vec![Hlvalue::Variable(length.clone()), signed_const(0)],
+            Hlvalue::Variable(empty.clone()),
+        ));
+
+        let l_body = variable_with_lltype("l", ptr_lltype);
+        let length_body = variable_with_lltype("length", LowLevelType::Signed);
+        let block_body = Block::shared(vec![
+            Hlvalue::Variable(l_body.clone()),
+            Hlvalue::Variable(length_body.clone()),
+        ]);
+
+        startblock.borrow_mut().exitswitch = Some(Hlvalue::Variable(empty));
+        startblock.closeblock(vec![
+            Link::new(
+                exc_args,
+                Some(graph.exceptblock.clone()),
+                Some(bool_const(true)),
+            )
+            .into_ref(),
+            Link::new(
+                vec![Hlvalue::Variable(l_arg), Hlvalue::Variable(length)],
+                Some(block_body.clone()),
+                Some(bool_const(false)),
+            )
+            .into_ref(),
+        ]);
+
+        let res = emit_body(&block_body, &l_body, &length_body);
+        block_body.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(res)],
+                Some(graph.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        ]);
+    } else {
+        let length = emit_list_length_read(&startblock, ListLayout::Resized, &l_arg);
+        let res = emit_body(&startblock, &l_arg, &length);
+        startblock.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(res)],
+                Some(graph.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        ]);
+    }
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(
+        graph,
+        vec!["l".to_string()],
+        func,
+    ))
+}
+
 /// rlist.py `ll_getitem` with `func is dum_checkidx` — the negative
 /// index is folded in (`index += length`) then the `0 <= index < length`
 /// window is enforced, raising IndexError otherwise. The r_uint window test
@@ -18578,6 +18888,346 @@ mod tests {
                 "append must mint `{expected}`, got {names:?}"
             );
         }
+        let _keep = ann;
+    }
+
+    fn mint_ll_pop_default_for_test(
+        rtyper: &RPythonTyper,
+        ptr: LowLevelType,
+        item: LowLevelType,
+        checkidx: bool,
+    ) -> PyGraph {
+        let arraycopy = mint_ll_arraycopy(rtyper, item.clone()).expect("ll_arraycopy");
+        let getitem_fast = rtyper
+            .lowlevel_helper_function_with_builder(
+                "ll_getitem_fast".to_string(),
+                vec![ptr.clone(), LowLevelType::Signed],
+                item.clone(),
+                {
+                    let ptr = ptr.clone();
+                    let item = item.clone();
+                    move |_r, _a, _res| {
+                        build_ll_getitem_fast_helper_graph(
+                            "ll_getitem_fast",
+                            ptr.clone(),
+                            item.clone(),
+                        )
+                    }
+                },
+            )
+            .expect("ll_getitem_fast");
+        let setitem_fast = rtyper
+            .lowlevel_helper_function_with_builder(
+                "ll_setitem_fast".to_string(),
+                vec![ptr.clone(), LowLevelType::Signed, item.clone()],
+                LowLevelType::Void,
+                {
+                    let ptr = ptr.clone();
+                    let item = item.clone();
+                    move |_r, _a, _res| {
+                        build_ll_setitem_fast_helper_graph(
+                            "ll_setitem_fast",
+                            ptr.clone(),
+                            item.clone(),
+                        )
+                    }
+                },
+            )
+            .expect("ll_setitem_fast");
+        let resize_le = rtyper
+            .lowlevel_helper_function_with_builder(
+                "_ll_list_resize_le".to_string(),
+                vec![ptr.clone(), LowLevelType::Signed],
+                LowLevelType::Void,
+                {
+                    let ptr = ptr.clone();
+                    let item = item.clone();
+                    move |rtyper, _a, _res| {
+                        build_ll_list_resize_le_helper_graph(
+                            rtyper,
+                            "_ll_list_resize_le",
+                            ptr.clone(),
+                            item.clone(),
+                            &arraycopy,
+                        )
+                    }
+                },
+            )
+            .expect("_ll_list_resize_le");
+        let name = if checkidx {
+            "ll_pop_default"
+        } else {
+            "ll_pop_default_nocheck"
+        };
+        build_ll_pop_default_helper_graph(
+            rtyper,
+            name,
+            checkidx,
+            ptr,
+            item,
+            &getitem_fast,
+            &setitem_fast,
+            &resize_le,
+        )
+        .expect("build_ll_pop_default_helper_graph")
+    }
+
+    /// rlist.py `ll_pop_default` with `func is dum_checkidx`: empty list
+    /// raises IndexError; the live path calls `ll_getitem_fast` and
+    /// `_ll_list_resize_le`.
+    #[test]
+    fn build_ll_pop_default_checked_raises_indexerror_on_empty() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let helper = mint_ll_pop_default_for_test(
+            &rtyper,
+            resized_list_lltype(),
+            LowLevelType::Signed,
+            /* checkidx */ true,
+        );
+        assert_eq!(helper.func.name, "ll_pop_default");
+        assert_eq!(
+            count_links_to_exceptblock(&helper),
+            1,
+            "checked ll_pop_default raises IndexError when length == 0"
+        );
+        let inner = helper.graph.borrow();
+        let callees = direct_call_callees(&inner);
+        assert!(
+            callees.iter().any(|(_, name)| name == "ll_getitem_fast"),
+            "checked ll_pop_default must call ll_getitem_fast, got {callees:?}"
+        );
+        assert!(
+            callees.iter().any(|(_, name)| name == "_ll_list_resize_le"),
+            "checked ll_pop_default must call _ll_list_resize_le, got {callees:?}"
+        );
+        let _keep = ann;
+    }
+
+    /// rlist.py `ll_pop_default` with `func is dum_nocheck`: no IndexError
+    /// raise, still calls `ll_getitem_fast` and `_ll_list_resize_le`.
+    #[test]
+    fn build_ll_pop_default_nocheck_has_no_indexerror_raise() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let helper = mint_ll_pop_default_for_test(
+            &rtyper,
+            resized_list_lltype(),
+            LowLevelType::Signed,
+            /* checkidx */ false,
+        );
+        assert_eq!(helper.func.name, "ll_pop_default_nocheck");
+        assert_eq!(
+            count_links_to_exceptblock(&helper),
+            0,
+            "nocheck ll_pop_default must not raise IndexError"
+        );
+        let inner = helper.graph.borrow();
+        let callees = direct_call_callees(&inner);
+        assert!(
+            callees.iter().any(|(_, name)| name == "ll_getitem_fast"),
+            "nocheck ll_pop_default must call ll_getitem_fast, got {callees:?}"
+        );
+        assert!(
+            callees.iter().any(|(_, name)| name == "_ll_list_resize_le"),
+            "nocheck ll_pop_default must call _ll_list_resize_le, got {callees:?}"
+        );
+        let _keep = ann;
+    }
+
+    /// `ll_null_item` is a nullptr for Ptr items (`rlist.py`): write it
+    /// through `ll_setitem_fast`. Signed items skip that store.
+    #[test]
+    fn build_ll_pop_default_nulls_ptr_items_not_signed() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let ptr = resized_list_lltype();
+        let signed = mint_ll_pop_default_for_test(
+            &rtyper,
+            ptr.clone(),
+            LowLevelType::Signed,
+            /* checkidx */ true,
+        );
+        let signed_callees = direct_call_callees(&signed.graph.borrow());
+        assert!(
+            !signed_callees
+                .iter()
+                .any(|(_, name)| name == "ll_setitem_fast"),
+            "Signed items skip ll_null_item, got {signed_callees:?}"
+        );
+
+        let item_ll = crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
+        assert!(
+            list_item_is_ptr(&item_ll),
+            "GCREF ITEM must be a Ptr, got {item_ll:?}"
+        );
+        let ptr_items =
+            mint_ll_pop_default_for_test(&rtyper, ptr, item_ll, /* checkidx */ true);
+        let ptr_callees = direct_call_callees(&ptr_items.graph.borrow());
+        assert!(
+            ptr_callees
+                .iter()
+                .any(|(_, name)| name == "ll_setitem_fast"),
+            "Ptr items null through ll_setitem_fast, got {ptr_callees:?}"
+        );
+        let _keep = ann;
+    }
+
+    /// `ListRepr.rtype_method("pop")` default form rtypes to a
+    /// `direct_call` of `ll_pop_default` (`rlist.py` `rtype_method_pop`)
+    /// and recasts the item result.
+    #[test]
+    fn resized_list_pop_default_emits_direct_call_to_ll_pop_default() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let list_repr: Arc<ListRepr> = Arc::new(
+            ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
+        );
+        let list_lltype = list_repr.lowleveltype().clone();
+        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+            rtyper.clone(),
+            None,
+        )));
+        let v_list = Variable::new();
+        v_list.set_concretetype(Some(list_lltype));
+        let v_result = Variable::new();
+        v_result.set_concretetype(Some(LowLevelType::Signed));
+        let exitblock = std::rc::Rc::new(std::cell::RefCell::new(Block::new(vec![])));
+        let cls_index = crate::flowspace::model::HOST_ENV
+            .lookup_exception_class("IndexError")
+            .expect("IndexError class");
+        let link_index = std::rc::Rc::new(std::cell::RefCell::new(Link::new(
+            vec![],
+            Some(exitblock),
+            Some(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+                cls_index,
+            )))),
+        )));
+        let hop = HighLevelOp::new(
+            rtyper.clone(),
+            SpaceOperation::new(
+                "simple_call".to_string(),
+                vec![Hlvalue::Variable(v_list)],
+                Hlvalue::Variable(v_result),
+            ),
+            vec![link_index],
+            llops.clone(),
+        );
+        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+        hop.args_s
+            .borrow_mut()
+            .extend([SomeValue::List(SomeList::new(ListDef::new(
+                None,
+                SomeValue::Integer(SomeInteger::new(false, false)),
+                /* mutated */ true,
+                /* resized */ true,
+            )))]);
+        hop.args_r
+            .borrow_mut()
+            .extend([Some(list_repr.clone() as Arc<dyn Repr>)]);
+
+        let result = list_repr
+            .rtype_method("pop", &hop)
+            .unwrap_or_else(|err| panic!("list pop: {err:?}"));
+        assert!(matches!(result, Some(Hlvalue::Variable(_))));
+        let ops = llops.borrow();
+        assert_eq!(ops.ops.len(), 1);
+        assert_eq!(ops.ops[0].opname, "direct_call");
+        assert!(
+            ops._called_exception_is_here_or_cannot_occur,
+            "rtype_method_pop must call hop.exception_is_here()"
+        );
+        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
+            panic!("expected Constant funcptr as direct_call arg 0");
+        };
+        let dbg = format!("{:?}", c.value);
+        assert!(
+            dbg.contains("ll_pop_default") && !dbg.contains("ll_pop_default_nocheck"),
+            "expected checked 'll_pop_default' in {dbg}"
+        );
+        let graphs = ann.translator.graphs.borrow().clone();
+        let names: Vec<String> = graphs.iter().map(|g| g.borrow().name.clone()).collect();
+        for expected in [
+            "ll_pop_default",
+            "ll_getitem_fast",
+            "ll_setitem_fast",
+            "_ll_list_resize_le",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "pop must mint `{expected}`, got {names:?}"
+            );
+        }
+        let _keep = ann;
+    }
+
+    /// Indexed `lst.pop(i)` still names the unported upstream helper
+    /// (`ll_pop_zero` / `ll_pop_nonneg` / `ll_pop`).
+    #[test]
+    fn resized_list_pop_with_index_is_deferred() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        let list_repr: Arc<ListRepr> = Arc::new(
+            ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
+        );
+        let list_lltype = list_repr.lowleveltype().clone();
+        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+            rtyper.clone(),
+            None,
+        )));
+        let v_list = Variable::new();
+        v_list.set_concretetype(Some(list_lltype));
+        let v_idx = Variable::new();
+        v_idx.set_concretetype(Some(LowLevelType::Signed));
+        let v_result = Variable::new();
+        v_result.set_concretetype(Some(LowLevelType::Signed));
+        let hop = HighLevelOp::new(
+            rtyper.clone(),
+            SpaceOperation::new(
+                "simple_call".to_string(),
+                vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_idx)],
+                Hlvalue::Variable(v_result),
+            ),
+            Vec::new(),
+            llops,
+        );
+        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+        hop.args_s.borrow_mut().extend([
+            SomeValue::List(SomeList::new(ListDef::new(
+                None,
+                SomeValue::Integer(SomeInteger::new(false, false)),
+                /* mutated */ true,
+                /* resized */ true,
+            ))),
+            SomeValue::Integer(SomeInteger::new(/* nonneg */ true, false)),
+        ]);
+        hop.args_r.borrow_mut().extend([
+            Some(list_repr.clone() as Arc<dyn Repr>),
+            Some(signed_repr() as Arc<dyn Repr>),
+        ]);
+        let err = list_repr
+            .rtype_method("pop", &hop)
+            .expect_err("indexed pop is unported");
+        assert!(err.is_missing_rtype_operation());
+        assert!(
+            err.to_string().contains("ll_pop_nonneg"),
+            "expected ll_pop_nonneg in {err}"
+        );
         let _keep = ann;
     }
 

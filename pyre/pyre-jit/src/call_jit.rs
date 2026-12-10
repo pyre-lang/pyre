@@ -1113,6 +1113,22 @@ fn try_record_caught_blackhole_traceback(
     let _roots = pyre_object::gc_roots::push_roots();
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(exc_value as pyre_object::PyObjectRef);
+    // Static jitcode shape only: caught edges execute their own pre-landing.
+    let has_catch = pyre_jit_trace::state::pyjitcode_for_jitcode_index(jitcode_index)
+        .and_then(|pjc| {
+            pyre_jit_trace::jitcode_runtime::decoded_ops(&pjc.jitcode.code)
+                .find(|op| op.pc == opcode_position as usize)
+                .and_then(|op| {
+                    pyre_jit_trace::jitcode_dispatch::helper_section_catch_target(
+                        jitcode_index,
+                        op.next_pc as i32,
+                    )
+                })
+        })
+        .is_some();
+    if has_catch {
+        return true;
+    }
     let forwards_existing = pyre_jit_trace::state::jitcode_pc_raise_keeps_existing_traceback(
         jitcode_index,
         opcode_position,

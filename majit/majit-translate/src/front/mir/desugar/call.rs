@@ -2900,11 +2900,12 @@ impl<'a> Lowering<'a> {
                 // read collapses to the bound element), and record the
                 // `(base, index)` pair so the paired `*p = v` write
                 // (`arr[i] = v` desugar) emits `ArrayWrite` from the
-                // `emit_projection_write` `Deref` arm.  `Vec<T>::index` /
-                // `Vec<T>::index_mut` ([`is_vec_index_call`]) lower
-                // identically — the resized-list indirection is supplied
-                // downstream by the repr-dispatched `getitem` / `setitem`,
-                // not here.
+                // `emit_projection_write` `Deref` arm. Fixed arrays and
+                // `Vec<T>::index` / `Vec<T>::index_mut`
+                // ([`is_array_index_call`] / [`is_vec_index_call`]) lower
+                // identically. The resized-list indirection for Vec is
+                // supplied downstream by the repr-dispatched `getitem` /
+                // `setitem`, not here.
                 //
                 // `Vec<T>::index_mut` yields a `&mut T`; binding
                 // `local_var[dest]` to the element value is sound only when
@@ -2916,6 +2917,7 @@ impl<'a> Lowering<'a> {
                 // escape guard (a failing shape stays residual — safe).  The
                 // read leaf (`index`, a value copy) needs no such guard.
                 let workspace_index = self.is_workspace_index_call(&reg);
+                let array_index = self.is_array_index_call(&reg, second_arg_ty.as_ref());
                 // `&vec[..]` / `&mut vec[..]` is Rust's whole-list borrowed
                 // view (`Index<RangeFull>`). RPython has no borrow wrapper:
                 // both sides are the same `SomeList` value.  Preserve that
@@ -3118,6 +3120,17 @@ impl<'a> Lowering<'a> {
                 let index_leg = args.len() == 2
                     && (workspace_index
                         || vable_array_var.is_some()
+                        || (array_index
+                            && (!is_array_index_mut_call(
+                                &reg,
+                                second_arg_ty.as_ref(),
+                                self.llbc,
+                                self.gc_struct_ids,
+                                &self.raw_alloc_flavor_structs,
+                                self.struct_fields,
+                            ) || index_mut_result_is_element(
+                                self.llbc, self.body, dest_local,
+                            )))
                         || (self.is_vec_index_call(&reg, second_arg_ty.as_ref())
                             && (!is_vec_index_mut_call(
                                 &reg,
@@ -3209,6 +3222,18 @@ impl<'a> Lowering<'a> {
                     let array_type_id = if workspace_index {
                         matches!(item_ty, ValueType::Ref(_))
                             .then(|| OBJECT_REF_GCARRAY_TYPE_ID.to_string())
+                    } else if array_index {
+                        first_arg_ty.as_ref().and_then(|ty| {
+                            let spelling = match tyref_reference_layout_string_with(
+                                ty,
+                                self.llbc,
+                                self.tombstoned_leaves,
+                            ) {
+                                Some(spelling) => spelling,
+                                None => tyref_to_ast_string(ty, self.llbc),
+                            };
+                            fixed_array_index_identity(false, &spelling).0
+                        })
                     } else if self.is_vec_index_call(&reg, second_arg_ty.as_ref())
                         && !reaches_declared_vable_array(&self.graph, &args[0])
                     {
@@ -9907,6 +9932,33 @@ impl<'a> Lowering<'a> {
         {
             self.checked_arith_call_results.push(result_var.clone());
         }
+        // Capture list-family `Vec::pop()` results (`Option<T>`-typed) for
+        // the vec-pop rewiring pass (`front::vec_pop`), which rewrites each
+        // into the raising `[__vec_pop]` marker + IndexError edge
+        // (`rlist.py` `rtype_method_pop` / `ll_pop_default`). Recognition
+        // is the same std-`Vec` owner `rust_vec_std_leaf` uses, plus the
+        // one-word vs list-family split `rust_vec_std_call` /
+        // `list_family_vec_call_is_lowered` already make: a one-word
+        // `Vec<T>` (`tyref_rust_vec_item_kind` is `Some`) stays unrecorded
+        // (`RustVecRepr` rejects pop). The rewrite itself validates the
+        // surrounding Option diamond and declines on any other shape.
+        if let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op_kind
+            && rust_vec_std_leaf(segments) == Some("pop")
+            && args.len() == 1
+            && crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc)
+            && first_arg_ty.as_ref().is_some_and(|ty| {
+                let peeled = self.tyref_peel_ref_to_pointee(ty);
+                let vec_ty = peeled.as_ref().unwrap_or(ty);
+                tyref_is_vec_value(vec_ty, self.llbc)
+                    && tyref_rust_vec_item_kind(ty, self.llbc).is_none()
+            })
+        {
+            self.vec_pop_call_results.push(result_var.clone());
+        }
         // Capture `Option::ok_or_else(opt, closure)` as a possible immediate
         // continuation of signed checked arithmetic.  The post-pass still
         // validates the producer/consumer CFG adjacency; this site only keeps
@@ -11004,9 +11056,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// FunDecls this call looks inside (`find_all_graphs`). Empty is
-    /// residual: no graph, or a family that mixes residual candidates
-    /// (`FunctionsPBCRepr.call`). Direct `Fun` and resolved `Trait` are
-    /// one candidate; `CallKind::Ptr` is not a lowerable graph yet.
+    /// residual: no body in this artefact, or a family that mixes residual
+    /// candidates (`FunctionsPBCRepr.call`). Direct `Fun` and resolved
+    /// `Trait` are one candidate; `CallKind::Ptr` is not a lowerable graph
+    /// yet.
     fn look_inside_call_fun_decls(
         &self,
         func: &CallFunc,
@@ -11039,7 +11092,11 @@ impl<'a> Lowering<'a> {
             let Some(fd) = self.llbc.fn_by_id(id) else {
                 return Vec::new();
             };
-            if fun_decl_is_residual(self.llbc, fd, self.dont_look_inside) {
+            // `ensure_cached_graph` lowers this artefact's own body; an import of another
+            // crate's graph takes the cross-crate BindingKey call instead.
+            if !fd.has_unstructured_body()
+                || fun_decl_is_residual(self.llbc, fd, self.dont_look_inside, self.struct_fields)
+            {
                 return Vec::new();
             }
             fds.push(fd);
@@ -11767,8 +11824,13 @@ impl<'a> Lowering<'a> {
         if matches!(crate_root, "core" | "std" | "alloc") {
             return None;
         }
+        // `MethodDesc.func_args` prepends the receiver's own classdef, and
+        // `Bookkeeper.getuniqueclassdef` keys one per instantiation: read
+        // `self` from the call's substituted signature.
+        let self_ty = super::super::address::call_substituted_inputs(fd, &reg.generics, self.llbc)
+            .and_then(|inputs| inputs.into_iter().next());
         tyref_input_class_root(
-            fd.signature.inputs.first()?,
+            self_ty.as_ref().or(fd.signature.inputs.first())?,
             self.llbc,
             self.tombstoned_leaves,
             self.struct_fields,

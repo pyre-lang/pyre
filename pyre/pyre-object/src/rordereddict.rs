@@ -208,7 +208,10 @@ pub struct LiveValues<'a, K, V> {
 impl<'a, K, V> Iterator for LiveValues<'a, K, V> {
     type Item = &'a V;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
+        match self.inner.next() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
     }
 }
 
@@ -292,7 +295,10 @@ pub struct LiveValuesMut<'a, K, V> {
 impl<'a, K, V> Iterator for LiveValuesMut<'a, K, V> {
     type Item = &'a mut V;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
+        match self.inner.next() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
     }
 }
 

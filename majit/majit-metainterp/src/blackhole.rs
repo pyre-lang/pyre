@@ -12880,6 +12880,9 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
         // class out) — emitted once a descended helper reads `ob_type`
         // through a graph the codewriter looks inside.
         ("guard_class/r>r", majit_jitcode::insns::BC_GUARD_CLASS_R),
+        // `jtransform.py Transformer.handle_getfield_typeptr`: the class as
+        // an int, `blackhole.py bhimpl_guard_class`.
+        ("guard_class/r>i", majit_jitcode::insns::BC_GUARD_CLASS),
         ("strlen/r>i", majit_jitcode::insns::BC_STRLEN),
         ("strgetitem/ri>i", majit_jitcode::insns::BC_STRGETITEM),
         ("strgetitem/rc>i", majit_jitcode::insns::BC_STRGETITEM_C),

@@ -4796,6 +4796,35 @@ pub(in crate::front::mir) fn tuple_element_field_value_type(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> ValueType {
+    // `FnOnce::call_once` receives closure arguments in an ordinary tuple.
+    // Its `&mut &mut T` item is the existing `MutRef<T>` cell pointer, just
+    // like the same field type in any other aggregate (`rtuple.py`
+    // `TupleRepr.getitem_internal`).
+    if let Some(root) = element_ty
+        .as_ref()
+        .and_then(|ty| {
+            tyref_gc_mut_ref_cell_root(
+                ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+        })
+        .or_else(|| {
+            tyref_gc_mut_ref_cell_root(
+                place_ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+        })
+    {
+        return ValueType::Ref(Some(root));
+    }
     if let Some(ccharp) = raw_u8_ccharp_bank(place_ty, llbc).or_else(|| {
         element_ty
             .as_ref()
@@ -12144,7 +12173,15 @@ pub(in crate::front::mir) fn struct_instantiation_suffix(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    entry_struct_instantiation_suffix(name_path, adt, llbc, tombstoned)
+    // `get_ll_dict` makes one dictionary type per representation;
+    // `Bookkeeper.getuniqueclassdef` therefore keeps `<K,V,S>` in the key.
+    let rdict = if name_path.ends_with("::rordereddict::RDict") {
+        split_struct_instantiation_suffix(adt, llbc, tombstoned)
+    } else {
+        None
+    };
+    rdict
+        .or_else(|| entry_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
         .or_else(|| gc_entries_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
         .or_else(|| range_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
         .or_else(|| range_inclusive_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
@@ -13157,6 +13194,13 @@ fn niche_option_pointee_class_root(
     let payload_node = tyref_node(&payload, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
     if option_payload_remaining_pointer(payload_node, llbc) {
         return None;
+    }
+    // `SomeInstance.noneify` keeps the pointee ClassDef when the nullable
+    // word is an owning `Box<T>` rather than a borrow.
+    if type_node_is_thin_box(payload_node, llbc) {
+        let pointee = type_node_box_pointee(payload_node, llbc)?;
+        let pointee = strip_ty_wrappers(pointee, llbc)?;
+        return adt_node_class_root_with(pointee, llbc, tombstoned);
     }
     let pointee = payload_node.as_object()?.get("Ref")?.as_array()?.get(1)?;
     let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
@@ -15167,7 +15211,16 @@ pub(in crate::front::mir) fn gc_ref_pointer(
     let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
         return false;
     };
-    if let Some(target) = node.as_object().and_then(pointer_target_json).cloned() {
+    // Core pointer wrappers may be Opaque without layout rows. Their
+    // pointee still follows the same pointer-word lowering as a field
+    // (`rclass.py` `InstanceRepr`, `history.py` `getkind`). An owning Box
+    // is the raw allocation pointer, not `Ptr(GcStruct)` merely because its
+    // payload has ref kind (`lltype.py` `Struct`, `history.py` `getkind`).
+    if let Some(target) = (!type_node_is_thin_box(node, llbc))
+        .then(|| one_level_pointer_pointee(node, llbc))
+        .flatten()
+        .cloned()
+    {
         let Ok(target_ty) = serde_json::from_value::<TyRef>(target) else {
             return false;
         };
@@ -15270,6 +15323,12 @@ pub(in crate::front::mir) fn tyref_mut_ref_pointee(ty: &TyRef, llbc: &Llbc) -> O
     serde_json::from_value(reference.get(1)?.clone()).ok()
 }
 
+pub(in crate::front::mir) fn tyref_is_nested_mut_ref(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_mut_ref_pointee(ty, llbc)
+        .and_then(|pointee| tyref_mut_ref_pointee(&pointee, llbc))
+        .is_some()
+}
+
 /// `&mut T` occupies a MutRef cell when `T` is a GC pointer.
 /// Shared by callee input seeding (`gc_mut_ref_param_locals`), caller
 /// wrapping (`gc_mut_ref_signature`), and Method routing
@@ -15277,6 +15336,10 @@ pub(in crate::front::mir) fn tyref_mut_ref_pointee(ty: &TyRef, llbc: &Llbc) -> O
 /// `InteriorPtrRepr` on the live `FieldInterior` (`rptr.py`
 /// `InteriorPtrRepr.__init__`); this predicate still names `&mut T` of
 /// a GC payload, including `&mut *mut T` when `*mut T` is that payload.
+///
+/// A reborrow `&mut &mut T` of an existing GC-reference carrier keeps the
+/// inner `MutRef<T>` cell. Peel a bounded number of mutable layers so aliases
+/// cannot make the type walk cycle.
 pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     ty: &TyRef,
     llbc: &Llbc,
@@ -15285,16 +15348,25 @@ pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
-    tyref_mut_ref_pointee(ty, llbc).and_then(|pointee| {
-        mut_ref_cell_root_of(
+    let mut current = ty.clone();
+    let mut root = None;
+    for _ in 0..8 {
+        let Some(pointee) = tyref_mut_ref_pointee(&current, llbc) else {
+            break;
+        };
+        if let Some(cell) = mut_ref_cell_root_of(
             &pointee,
             llbc,
             tombstoned,
             gc_struct_ids,
             raw_alloc_flavor_structs,
             struct_fields,
-        )
-    })
+        ) {
+            root = Some(cell);
+        }
+        current = pointee;
+    }
+    root
 }
 
 pub(in crate::front::mir) fn tyref_is_type_var(ty: &TyRef, llbc: &Llbc) -> bool {
@@ -15362,14 +15434,18 @@ mod translator_residual_path_tests {
     }
 }
 
-/// A callee reached through its real Rust ABI. It has no unstructured
-/// body to enter, or its path is in `dont_look_inside`.
+/// A callee reached through its native ABI. It has no graph anywhere in
+/// the loaded corpus, or its path is in `dont_look_inside`. This is
+/// `call.py` `CallControl.guess_call_kind`: a direct call is residual when
+/// its funcobj has no graph, or when policy refuses to look inside it.
 pub(in crate::front::mir) fn fun_decl_is_residual(
     llbc: &Llbc,
     fd: &FunDecl,
     dont_look_inside: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> bool {
-    !fd.has_unstructured_body() || fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside)
+    fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside)
+        || !fun_decl_has_body_in_loaded_crate(fd, struct_fields, llbc)
 }
 
 pub(in crate::front::mir) fn gc_mut_ref_param_locals(
@@ -16666,7 +16742,7 @@ fn transparent_scalar_decl_size(decl: &TypeDecl, llbc: &Llbc) -> u64 {
 }
 
 /// The physical type spelling of a top-level Rust reference field.
-fn tyref_reference_layout_string_with(
+pub(in crate::front::mir) fn tyref_reference_layout_string_with(
     ty: &TyRef,
     llbc: &Llbc,
     ambiguous_leaves: &std::collections::HashSet<String>,
@@ -16873,12 +16949,9 @@ pub(in crate::front::mir) fn pointee_spelling(spelling: &str) -> (&str, bool) {
 }
 
 /// A borrowed `[T; N]` whose `&[T]` reader is a length-prefixed GcArray,
-/// except `u8`. Every indexed `&[u8; N]` / `&mut [u8; N]` in the
-/// interpreter is a host or inline byte array (codec state, hex tables,
-/// md5 chunks, hash secrets, `smallbuf`, `Utf8LocElem::ofs`), so item 0
-/// is the first byte. No `&[i64; N]`, `&[f64; N]`, `&[str; N]`, or
-/// object-pointer fixed-array index exists; a borrow of those is the
-/// ctor value `do_fixed_newlist` allocated.
+/// except `u8`. Indexed `&[u8; N]` / `&mut [u8; N]` values are host or inline
+/// byte arrays, so item 0 is the first byte. Other fixed arrays represented
+/// by `do_fixed_newlist` keep the length-prefixed slice-reader identity.
 pub(in crate::front::mir) fn borrowed_fixed_list_is_gcarray(fixed: &str) -> bool {
     let Some((item, _)) = shaped_array_parts(fixed) else {
         return false;
@@ -19063,11 +19136,41 @@ pub(in crate::front::mir) fn tyref_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> Stri
     let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
         return String::new();
     };
-    node.as_object()
+    let Some(adt) = node
+        .as_object()
         .and_then(|m| m.get("Adt"))
         .and_then(serde_json::Value::as_object)
-        .map(|adt| tuple_shape_suffix(adt, llbc, no_tombstoned_leaves()))
-        .unwrap_or_default()
+    else {
+        return String::new();
+    };
+    let plain = tuple_shape_suffix(adt, llbc, no_tombstoned_leaves());
+    if plain.is_empty() {
+        return plain;
+    }
+    let Some(inputs) = llbc_derived(llbc).value_type_inputs.get() else {
+        return plain;
+    };
+    let arity = tyref_tuple_arity(ty, llbc);
+    let mut args = render_adt_type_args(adt, llbc, 0, no_tombstoned_leaves());
+    if args.len() != arity {
+        return plain;
+    }
+    for (index, arg) in args.iter_mut().enumerate() {
+        let Some(element) = tyref_tuple_element(ty, index, llbc) else {
+            return plain;
+        };
+        if let Some(root) = tyref_gc_mut_ref_cell_root(
+            &element,
+            llbc,
+            no_tombstoned_leaves(),
+            &inputs.gc_struct_ids,
+            &inputs.raw_alloc_flavor_structs,
+            None,
+        ) {
+            *arg = root;
+        }
+    }
+    format!("<{}>", args.join(","))
 }
 
 /// Number of type arguments on a Charon `Tuple` Adt, including `()` as 0.

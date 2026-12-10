@@ -1062,10 +1062,7 @@ pub unsafe fn w_code_filename_obj(w_code: PyObjectRef) -> PyObjectRef {
 /// inserting `CODE_TYPE` into `pytype_to_tid`) makes the foreign loop
 /// skip `CODE_TYPE`, so the net register-call count up to
 /// `W_MODULE_DICT_GC_TYPE_ID = 48` is unchanged and no downstream tid
-/// shifts.  The numeric value coincides with the dormant
-/// `pytraceback::PYTRACEBACK_GC_TYPE_ID` constant, but `PyTraceback`
-/// is still host-allocated and is never GC-registered, so tid 43 only
-/// ever tags a `PyCode` at runtime and the two do not collide.
+/// shifts.  `pytraceback::PYTRACEBACK_GC_TYPE_ID` is 44, the next slot, so the two do not collide.
 pub const W_CODE_GC_TYPE_ID: u32 = 43;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `PyCode`.
 pub static W_CODE_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
@@ -5381,6 +5378,34 @@ pub unsafe extern "C" fn w_code_lookup_exceptiontable(obj: PyObjectRef, instr_of
 /// Residual ABI is one i64 per slot on every backend, including wasm32.
 pub extern "C" fn w_code_lookup_exceptiontable_jit_abi(obj: PyObjectRef, instr_offset: i64) -> i64 {
     unsafe { w_code_lookup_exceptiontable(obj, instr_offset as u32) }
+}
+
+/// [`crate::pyopcode::owning_instruction`] keyed on the code object.
+///
+/// `instructions` is in `_immutable_fields_CodeObject`, so the answer is a
+/// function of `(code, pos)` and a constant pair folds when the trace is
+/// recorded. The residual ABI takes the `PyCode`, not a table slice, for
+/// the reason [`w_code_lookup_exceptiontable`] gives.
+///
+/// # Safety
+/// `obj` must be null or point to a valid `PyCode`.
+#[inline]
+#[majit_macros::elidable]
+pub unsafe extern "C" fn w_code_owning_instruction(obj: PyObjectRef, pos: i64) -> i64 {
+    if obj.is_null() || pos < 0 {
+        return pos;
+    }
+    let code_ptr = unsafe { (*(obj as *const PyCode)).code_ptr };
+    if code_ptr.is_null() {
+        return pos;
+    }
+    let code = unsafe { &*(code_ptr as *const crate::CodeObject) };
+    crate::pyopcode::owning_instruction(&code.instructions, pos as usize) as i64
+}
+
+/// Residual ABI is one i64 per slot on every backend, including wasm32.
+pub extern "C" fn w_code_owning_instruction_jit_abi(obj: PyObjectRef, pos: i64) -> i64 {
+    unsafe { w_code_owning_instruction(obj, pos) }
 }
 
 /// No handler: `-1`. A hit cannot collide because `target`/`depth` are

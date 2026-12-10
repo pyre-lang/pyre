@@ -6598,6 +6598,14 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, 
         Some(&[]),
         LowLevelType::Bool,
     ),
+    // `w_pytraceback_new` asks whether a collector is installed before
+    // asserting the frame is GC-owned.
+    (
+        &["majit_gc", "gc_owns_object_hook_installed"],
+        &[],
+        Some(&[]),
+        LowLevelType::Bool,
+    ),
     // `OnceLock<fn(...)>` for the `sys.exc_info` JIT-direct helper.
     (
         &["pyre_interpreter", "function", "SYS_EXC_INFO_DIRECT_FN"],
