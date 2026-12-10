@@ -5885,6 +5885,12 @@ impl<'a> Lowering<'a> {
                 }
                 if !handled
                     && let Some(call) = user_drop_call_for_place(&place, Some(&fn_ptr), self.llbc)
+                    && matches!(
+                        place.kind,
+                        PlaceKind::Local(local)
+                            if vec_init_at_drop(self.body, self.llbc, mir_bb, local as usize)
+                                == VecInit::Init
+                    )
                 {
                     return self.lower_drop_as_glue_call(
                         mir_bb,

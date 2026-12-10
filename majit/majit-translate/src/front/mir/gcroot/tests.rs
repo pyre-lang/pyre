@@ -5959,3 +5959,171 @@ fn proven_add_and_remove_erases_local_registration() {
         "proven Add/Remove must erase the constructor: {leaves:?}"
     );
 }
+
+/// A local with a user `Drop` impl that was moved into a call (the
+/// `FrameBox::new_placed` `ptr::write(ptr, frame)` / `mem::forget(frame)`
+/// shape) is uninitialised at its trailing Charon `Drop`, so
+/// `elaborate_vec_drops` rewrites that `Drop` to `Goto`.
+#[test]
+fn moved_out_user_drop_elaborates_to_goto() {
+    let span = serde_json::json!({
+        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}},
+        "generated_from_span": null
+    });
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let item_meta = |name: Vec<serde_json::Value>, is_local: bool| {
+        serde_json::json!({
+            "name": name,
+            "span": span,
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": is_local
+        })
+    };
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let unit = serde_json::json!({
+        "Adt": { "id": 0, "builtin": "Tuple", "generics": generics }
+    });
+    let owned_ty = serde_json::json!({
+        "Adt": { "id": 1, "generics": generics }
+    });
+    let owned_value = serde_json::json!({"Value": [1, owned_ty.clone()]});
+    let mut_ref_owned = serde_json::json!({"Ref": [null, owned_ty.clone(), "Mut"]});
+    let drop_impl_seg = serde_json::json!({"Impl": {
+        "Ty": { "skip_binder": owned_value.clone(), "kind": "TraitImpl" },
+        "Trait": 0
+    }});
+    let drop_body = serde_json::json!({
+        "Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    owned_vec_local(0, &unit),
+                    owned_vec_local(1, &mut_ref_owned),
+                ]
+            },
+            "body": [owned_vec_return_unit(&unit)]
+        }
+    });
+    let consume_call = serde_json::json!({"Call": {
+        "call": {
+            "func": {"Regular": { "kind": {"Fun": 1}, "generics": generics }},
+            "args": [{"Move": owned_vec_place(1, &owned_ty)}]
+        },
+        "dest": owned_vec_place(2, &unit),
+        "target": 1,
+        "on_unwind": 3
+    }});
+    let drop_term = serde_json::json!({"Drop": {
+        "place": owned_vec_place(1, &owned_ty),
+        "fn_ptr": { "kind": {"Fun": 0}, "generics": generics },
+        "target": 2,
+        "on_unwind": 3
+    }});
+    let caller_body = serde_json::json!({
+        "Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    owned_vec_local(0, &unit),
+                    owned_vec_local(1, &owned_ty),
+                    owned_vec_local(2, &unit),
+                ]
+            },
+            "body": [
+                owned_vec_block(vec![], consume_call),
+                owned_vec_block(vec![], drop_term),
+                owned_vec_return_unit(&unit),
+                owned_vec_block(vec![], serde_json::json!("UnwindResume")),
+            ]
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                null,
+                {
+                    "def_id": 1,
+                    "item_meta": item_meta(vec![ident("fixture"), ident("Owned")], true),
+                    "kind": {"Struct": []}
+                }
+            ],
+            "fun_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": item_meta(
+                        vec![ident("fixture"), drop_impl_seg, ident("drop")],
+                        true
+                    ),
+                    "signature": { "is_unsafe": false, "inputs": [mut_ref_owned], "output": unit },
+                    "body": drop_body
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": item_meta(vec![ident("fixture"), ident("consume")], true),
+                    "signature": { "is_unsafe": false, "inputs": [owned_ty], "output": unit },
+                    "body": "Opaque"
+                },
+                {
+                    "def_id": 2,
+                    "item_meta": item_meta(vec![ident("fixture"), ident("caller")], true),
+                    "signature": { "is_unsafe": false, "inputs": [owned_ty], "output": unit },
+                    "body": caller_body
+                }
+            ],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": item_meta(
+                    vec![ident("core"), ident("ops"), ident("drop"), ident("Drop")],
+                    false
+                ),
+                "methods": []
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [owned_value],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("user-drop fixture parses");
+    assert!(super::tyref_has_local_user_drop(
+        &llbc
+            .local_fn("caller")
+            .unwrap()
+            .unstructured()
+            .unwrap()
+            .locals
+            .locals[1]
+            .ty,
+        &llbc
+    ));
+    let mut body = llbc.local_fn("caller").unwrap().unstructured().unwrap();
+    super::elaborate_vec_drops(&llbc, &mut body);
+    assert!(
+        drop_term_is_goto(&body, &llbc, 1),
+        "moved-out user-Drop local must elaborate to Goto"
+    );
+}

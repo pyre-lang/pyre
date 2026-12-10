@@ -1579,6 +1579,14 @@ pub(in crate::front::mir) fn user_drop_call_for_place(
     if drop_place_is_object_lock_guard(place, llbc) {
         return None;
     }
+    if owner_root_guard::tyref_is_erased_drop(&place.ty, llbc)
+        || rbigint_gc_root::tyref_is_erased_drop(&place.ty, llbc)
+        || frame_anchor::tyref_is_erased_drop(&place.ty, llbc)
+        || frame_box::erased_tyref_lowering(&place.ty, llbc).is_some()
+        || tyref_is_error_carrier(&place.ty, llbc)
+    {
+        return None;
+    }
     // A `PlaceKind::Local` of the `_virtualizable_` root is a constructor
     // aggregate (`FieldDescriptor::base_is_local_aggregate`), never the
     // portal red. The live virtualizable is a Deref of a pointer/ref and
@@ -8191,16 +8199,19 @@ pub(in crate::front::mir) fn vec_init_at_drop(
 /// Charon keeps the scope-end `Drop _v` that rustc's drop elaboration
 /// (`elaborate_drops`) removes for a local moved out on every path to it.
 /// The same rule [`elaborate_explicit_root_closes`] applies to a root
-/// guard: a `Vec<T>` local definitely moved out at its `Drop` becomes a
-/// `Goto`, a definitely-initialised `Drop` stays (it USES `_v` and
-/// lowers to `ll_vec_free_*`), and a mixed (maybe-initialised) `Drop`
-/// is left for the lowering to decline rather than invent a drop flag.
+/// guard: a `Vec<T>` or local user-`Drop` local definitely moved out at
+/// its `Drop` becomes a `Goto`, a definitely-initialised `Drop` stays
+/// (it USES `_v` and lowers to `ll_vec_free_*` or `Drop::drop`), and a
+/// mixed (maybe-initialised) `Drop` is left for the lowering to decline
+/// rather than invent a drop flag.
 pub(in crate::front::mir) fn elaborate_vec_drops(llbc: &Llbc, body: &mut Unstructured) {
     let vec_locals: Vec<usize> = body
         .locals
         .locals
         .iter()
-        .filter(|local| tyref_is_owned_vec(&local.ty, llbc))
+        .filter(|local| {
+            tyref_is_owned_vec(&local.ty, llbc) || tyref_has_local_user_drop(&local.ty, llbc)
+        })
         .map(|local| local.index as usize)
         .collect();
     if vec_locals.is_empty() {
