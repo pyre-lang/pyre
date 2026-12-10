@@ -515,6 +515,47 @@ pub(in crate::front::mir) fn copy_interior_annotation(from: &Variable, to: &Vari
     *to.annotation.borrow_mut() = Some(std::rc::Rc::new(ann.as_ref().clone()));
 }
 
+/// `TupleRepr.getitem_internal`: `__pos_N` is the operand `newtuple` stored.
+/// The tuple box stays unannotated until the annotator (`NewTuple.consider`);
+/// the FieldWrite of that item still names the interior, so `*slot = v`
+/// sees `SomeInteriorPtr` (`index_only_interior_word`).
+pub(in crate::front::mir) fn stamp_tuple_item_interior_from_write(
+    graph: &crate::model::FunctionGraph,
+    base: &Variable,
+    field_name: &str,
+    res: &Variable,
+) {
+    if !field_name.starts_with("__pos_") {
+        return;
+    }
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let crate::model::OpKind::FieldWrite {
+                base: write_base,
+                field,
+                value,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if write_base != base || field.name != field_name {
+                continue;
+            }
+            let Some(src) = value.as_variable() else {
+                continue;
+            };
+            copy_interior_annotation(src, res);
+            if res.annotation.borrow().is_some()
+                && let Some(ct) = src.concretetype()
+            {
+                res.set_concretetype(Some(ct));
+            }
+            return;
+        }
+    }
+}
+
 /// A merge phi inherits `SomeInteriorPtr` when both predecessors agree
 /// (`unionof` of equal annotations). Disagreement leaves it unset.
 /// Independent of `concretetype`: the path lives on the annotation.
@@ -12097,6 +12138,8 @@ impl<'a> Lowering<'a> {
         if dyn_vtable {
             field = field.with_vec_part(crate::model::VecFieldPart::FatVtable);
         }
+        let field_base = base.clone();
+        let field_name_for_ann = field.name.clone();
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::FieldRead {
@@ -12106,6 +12149,7 @@ impl<'a> Lowering<'a> {
                 pure: false,
             },
         });
+        stamp_tuple_item_interior_from_write(&self.graph, &field_base, &field_name_for_ann, &res);
         if read_rstr_attr {
             stamp_as_rstr_str(&res);
             self.exception_rstr_attr_vars.push(res.clone());
@@ -14249,16 +14293,23 @@ impl<'a> Lowering<'a> {
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                         let field_name = format!("__pos_{idx}");
+                        let field_base = base.clone();
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
                             kind: OpKind::FieldRead {
                                 base,
-                                field: FieldDescriptor::new(field_name, Some(owner))
+                                field: FieldDescriptor::new(field_name.clone(), Some(owner))
                                     .with_inline_vec(inline_vec),
                                 ty,
                                 pure: false,
                             },
                         });
+                        stamp_tuple_item_interior_from_write(
+                            &self.graph,
+                            &field_base,
+                            &field_name,
+                            &res,
+                        );
                         stamp_raw_u8_ccharp(&res, &place_ty, self.llbc);
                         stamp_fn_ptr(
                             &res,

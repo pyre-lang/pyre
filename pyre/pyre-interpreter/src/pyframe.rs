@@ -1599,7 +1599,8 @@ pub static FRAME_DEBUG_DATA_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
 /// `FixedObjectArray` stamps [`pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID`]
 /// into that header and keeps the flags clear. Scalar `value`
 /// allocations route through [`majit_gc::header::alloc_with_gc_header`].
-pub const GC_HEADER_SIZE: usize = majit_gc::header::GcHeader::SIZE;
+/// The header struct's layout size (`gcheader.py` `GCHeaderBuilder.size_gc_header`), spelled as `size_of` so the translator folds it.
+pub const GC_HEADER_SIZE: usize = std::mem::size_of::<majit_gc::header::GcHeader>();
 
 /// Ownership selected by the caller that decides a frame's lifetime.
 /// Normal call frames use `NurseryGc`, matching `PyFrame.__init__`'s fresh

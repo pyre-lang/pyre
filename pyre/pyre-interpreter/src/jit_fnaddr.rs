@@ -6648,6 +6648,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "majit_ir::eval_breaker_word::take_memory_error",
         majit_ir::eval_breaker_word::take_memory_error_jit_abi,
     );
+    cp0!(
+        &mut entries,
+        "majit_gc::rgil::gil_disabled",
+        majit_gc::rgil::gil_disabled_jit_abi,
+    );
     // The portal's prologue arms this bit before the dispatch loop, so it is
     // the first residual an `ENTRY=start` walk of `eval_loop_jit` meets.
     p0!(

@@ -801,6 +801,31 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// The `Vec<PyObjectRef>` header behind `var`: `var` itself, or the
+    /// header a call-edge list recast (`cast_instance`) was applied to.
+    pub(in crate::front::mir) fn object_vec_header_behind_recast(
+        &self,
+        var: &Variable,
+    ) -> Option<Variable> {
+        if self.var_is_object_vec_header(var) {
+            return Some(var.clone());
+        }
+        let (block_id, idx) = resolve_to_producer_op(&self.graph, var)?;
+        let op = self
+            .graph
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .and_then(|block| block.operations.get(idx))?;
+        crate::model::cast_instance_root(&op.kind)?;
+        let OpKind::Call { args, .. } = &op.kind else {
+            return None;
+        };
+        let source = args.first()?.as_variable()?;
+        self.var_is_object_vec_header(source)
+            .then(|| source.clone())
+    }
+
     /// Length receiver whose annotation is rstr `STR` (`SomeString`),
     /// not a GcArray / object list. `rstr.py` `LLHelpers.ll_strlen`
     /// (`len(s.chars)` / getarraysize). Decides from the bound value and

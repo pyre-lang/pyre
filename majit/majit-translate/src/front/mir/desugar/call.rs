@@ -1075,6 +1075,33 @@ impl<'a> Lowering<'a> {
                 args[index] = result;
             }
         }
+        // A mutable object-Vec view stays the header word inside its caller:
+        // slice operations and write-through helpers use that identity. At a
+        // declared object-slice formal, however, it is the destination list
+        // repr. This is the call-edge `convertvar` performed by
+        // `pairtype(AbstractBaseListRepr, AbstractBaseListRepr).convert_from_to`:
+        // the pointer is unchanged, while annotation of the value passed to
+        // `FunctionDesc.pycall` is `SomeList`, never `SomeRustVec`.
+        for (index, formal) in call_formals.iter().enumerate() {
+            let Some(list_root) = object_pointer_slice_list_root(formal, self.llbc) else {
+                continue;
+            };
+            let Some(actual) = args.get(index) else {
+                continue;
+            };
+            if !self.var_is_object_vec_header(actual) {
+                continue;
+            }
+            let converted = self.narrow_value_to_instance_root(
+                bb_id,
+                crate::model::LinkArg::Value(actual.clone()),
+                &list_root,
+            );
+            args[index] = converted
+                .as_variable()
+                .expect("cast_instance of a Variable stays a Variable")
+                .clone();
+        }
         let resolved_call_args = args.clone();
         let gc_mut_ref_sig = self.gc_mut_ref_signature(&call.func, &call_arg_tys);
         // Captured before `call.func` moves into the call-shape match.
@@ -6798,13 +6825,17 @@ impl<'a> Lowering<'a> {
                 // `&mut vec[..]` of `Vec<PyObjectRef>` is the header address.
                 // Write the shadow-stack range into that vec. The codewriter
                 // sends the call back when that argument is not a signed word.
-                let (segments, method_hint) = if args.len() == 2
+                let vec_header = if args.len() == 2
                     && fmt_path_ends_with(
                         &original_segments,
                         &["gc_roots", "shadow_stack_copy_range"],
-                    )
-                    && self.var_is_object_vec_header(&args[1])
-                {
+                    ) {
+                    self.object_vec_header_behind_recast(&args[1])
+                } else {
+                    None
+                };
+                let (segments, method_hint) = if let Some(header) = vec_header {
+                    args[1] = header;
                     (
                         vec![
                             "pyre_object".to_string(),

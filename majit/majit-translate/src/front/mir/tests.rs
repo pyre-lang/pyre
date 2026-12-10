@@ -3214,6 +3214,50 @@ fn funccall_flat_from_args_does_not_residualize_remember_frame_locals() {
     );
 }
 
+/// `parse_into_fresh_frame` owns `scope_w` as a mutable object Vec, while
+/// `Arguments::parse_into_scope` declares the corresponding list/slice
+/// formal. The call edge recasts the shared header word to that list repr;
+/// the callee must never receive the Vec annotation.
+#[test]
+fn parse_into_fresh_frame_recasts_scope_vec_at_slice_formal() {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let name = "pyre_interpreter::call::parse_into_fresh_frame";
+    let graph = crate::test_support::lower_function(llbc, name)
+        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+    let ops = graph_ops(&graph);
+    let scope = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments
+                .last()
+                .is_some_and(|leaf| leaf == "parse_into_scope") =>
+            {
+                args.get(2).and_then(LinkArg::as_variable)
+            }
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                args,
+                ..
+            } if name == "parse_into_scope" => args.get(2).and_then(LinkArg::as_variable),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{name} must call parse_into_scope; graph={}", graph.dump()));
+    assert!(
+        ops.iter().any(|op| {
+            op.result.as_ref() == Some(scope)
+                && crate::model::cast_instance_root(&op.kind)
+                    .is_some_and(|root| root.starts_with('['))
+        }),
+        "scope_w must cross the call edge as a list repr; graph={}",
+        graph.dump()
+    );
+}
+
 /// `w_type_set_w_doc` is `type_write_barrier(obj); t.w_doc = w_doc`.
 /// The barrier call is dropped and the `setfield` stays; the backend
 /// rewrite puts `COND_CALL_GC_WB` in front of it.

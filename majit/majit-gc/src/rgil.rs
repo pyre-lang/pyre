@@ -359,6 +359,11 @@ pub fn gil_disabled() -> bool {
     GIL_DISABLED.load(Ordering::Relaxed)
 }
 
+/// One-word residual-call ABI for [`gil_disabled`].
+pub extern "C" fn gil_disabled_jit_abi() -> i64 {
+    gil_disabled() as i64
+}
+
 /// A mutator may touch the collector: either this thread holds the GIL, or
 /// the GIL is disabled and several mutators run concurrently.
 #[inline]
