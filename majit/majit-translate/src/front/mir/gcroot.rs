@@ -604,7 +604,8 @@ impl<'a> Lowering<'a> {
                 }
                 let option_ty = clone_tyref(&place.ty);
                 let old = self.read_mem_slot(mir_bb, &MemSlot::Place(clone_place(&place)))?;
-                let null = self.push_niche_null_ptr(mir_bb, &option_ty, place_root_local(&place));
+                let null =
+                    self.push_niche_null_ptr(mir_bb, &option_ty, place_root_local(&place))?;
                 self.write_mem_slot(mir_bb, MemSlot::Place(place), null)?;
                 self.local_var[dest_local] = Some(LocalValue::One(old));
             }
@@ -940,8 +941,8 @@ impl<'a> Lowering<'a> {
                 ))
             })?;
         let bb_id = self.emit_bb(mir_bb);
-        let none_vsid = self.stamp_variant_vsid(&option_ty, "None");
-        let some_vsid = self.stamp_variant_vsid(&option_ty, "Some");
+        let none_vsid = self.stamp_variant_vsid(&option_ty, "None")?;
+        let some_vsid = self.stamp_variant_vsid(&option_ty, "Some")?;
         let disc = emit_enum_disc_read(
             &mut self.graph,
             bb_id,

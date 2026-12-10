@@ -2131,11 +2131,12 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
                         Some(ValueType::Ref(Some(ast)))
                     } else {
                         // `exact_layout_ids` is filled from Charon's
-                        // `layout_for_target`. A layout-bearing Opaque
-                        // residual intern's the record class root;
-                        // an Opaque without that layout stays classdef-less.
+                        // harvest layout. A layout-bearing Opaque residual
+                        // intern's the record class root; an Opaque without
+                        // that layout stays classdef-less.
                         let target = std::env::var("TARGET").unwrap_or_default();
-                        let record_root = if td.layout_for_target(llbc, &target).is_some() {
+                        let record_root = if harvest_layout_for_target(td, llbc, &target).is_some()
+                        {
                             let inputs = value_type_inputs(llbc);
                             tyref_record_class_root_with(
                                 output,
@@ -2867,7 +2868,7 @@ pub(in crate::front::mir) fn tyref_adt_has_target_layout(ty: &TyRef, llbc: &Llbc
     let def_id = adt_node_def_id(node)?;
     let td = llbc.type_by_id(def_id)?;
     let target = std::env::var("TARGET").unwrap_or_default();
-    Some(td.has_layout_entry_for(&target))
+    Some(td.has_layout_entry_for(&target) || harvest_layout_for_target(td, llbc, &target).is_some())
 }
 
 /// After exactly one `Ref` ([`strip_ty_indirections`], not
@@ -5349,7 +5350,7 @@ pub(in crate::front::mir) fn tyref_is_zero_sized(ty: &TyRef, llbc: &Llbc) -> boo
     let target = std::env::var("TARGET").unwrap_or_default();
     tyref_adt_def_id_of(ty, llbc)
         .and_then(|def_id| llbc.type_by_id(def_id))
-        .and_then(|td| td.layout_for_target(llbc, &target))
+        .and_then(|td| harvest_layout_for_target(td, llbc, &target))
         .is_some_and(|layout| layout.size == Some(0))
 }
 
@@ -5591,9 +5592,7 @@ pub(in crate::front::mir) fn tyref_option_fieldless_niche(
         }
     }
     let target = std::env::var("TARGET").unwrap_or_default();
-    let storage_ty = td
-        .layout_for_target(llbc, &target)?
-        .discriminant_int_type()?;
+    let storage_ty = harvest_layout_for_target(td, llbc, &target)?.discriminant_int_type()?;
     let none_tag = fieldless_option_none_tag(variants.len(), storage_ty)?;
     Some(FieldlessOptionNiche {
         none_tag,
@@ -5886,7 +5885,7 @@ pub(in crate::front::mir) fn fieldless_enum_field_layout_spelling(
     let decl = tyref_fieldless_enum_def(ty, llbc)
         .or_else(|| tyref_borrowed_fieldless_enum_def(ty, llbc))?;
     let target = std::env::var("TARGET").unwrap_or_default();
-    decl.layout_for_target(llbc, &target)
+    harvest_layout_for_target(decl, llbc, &target)
         .and_then(|layout| layout.discriminant_int_type())
         .map(str::to_string)
 }
@@ -5901,7 +5900,7 @@ pub(in crate::front::mir) fn fieldless_enum_tag_is_unsigned(ty: &TyRef, llbc: &L
         return false;
     };
     let target = std::env::var("TARGET").unwrap_or_default();
-    decl.layout_for_target(llbc, &target)
+    harvest_layout_for_target(decl, llbc, &target)
         .is_some_and(|layout| layout.discriminant_tag_is_unsigned())
 }
 
@@ -5931,7 +5930,12 @@ pub(in crate::front::mir) fn type_decl_is_fieldless_enum(td: &TypeDecl, llbc: &L
                     .iter()
                     .all(|v| v.fields.iter().all(|f| tyref_is_zero_sized(&f.ty, llbc)))
         }
-        TypeDeclKind::Opaque => opaque_fieldless_enum_tags(llbc, td).is_some(),
+        TypeDeclKind::Opaque => {
+            let target = std::env::var("TARGET").unwrap_or_default();
+            harvest_layout_for_target(td, llbc, &target)
+                .and_then(|layout| layout.fieldless_enum_tags())
+                .is_some()
+        }
         _ => false,
     }
 }
@@ -5943,9 +5947,10 @@ pub(in crate::front::mir) fn type_decl_is_fieldless_enum(td: &TypeDecl, llbc: &L
 pub(in crate::front::mir) fn opaque_fieldless_enum_tags(
     llbc: &Llbc,
     td: &TypeDecl,
-) -> Option<Vec<i64>> {
-    td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default())?
-        .fieldless_enum_tags()
+) -> Result<Option<Vec<i64>>, LowerError> {
+    Ok(td
+        .layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default())?
+        .and_then(|layout| layout.fieldless_enum_tags()))
 }
 
 /// `ty` itself, or a `Ref`/`RawPtr` of it, names a fieldless (C-like) enum.
@@ -6000,7 +6005,7 @@ pub(in crate::front::mir) fn tyref_call_result_layout(
         return None;
     }
     if tyref_is_fieldless_enum_free(kind_src, llbc) {
-        if let Some((_, size, signed)) = fieldless_enum_raw_store_descr(kind_src, llbc) {
+        if let Ok(Some((_, size, signed))) = fieldless_enum_raw_store_descr(kind_src, llbc) {
             return (size < 8).then_some((size, signed));
         }
         return None;
@@ -6014,14 +6019,21 @@ pub(in crate::front::mir) fn tyref_call_result_layout(
 pub(in crate::front::mir) fn fieldless_enum_raw_store_descr(
     ty: &TyRef,
     llbc: &Llbc,
-) -> Option<(ValueType, usize, bool)> {
-    let td = tyref_fieldless_enum_pointee(ty, llbc)?;
-    let layout = td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default())?;
+) -> Result<Option<(ValueType, usize, bool)>, LowerError> {
+    let Some(td) = tyref_fieldless_enum_pointee(ty, llbc) else {
+        return Ok(None);
+    };
+    let Some(layout) = td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default())?
+    else {
+        return Ok(None);
+    };
     if let Some(int_ty) = layout.discriminant_int_type() {
-        return discr_int_ty_raw_store(int_ty);
+        return Ok(discr_int_ty_raw_store(int_ty));
     }
-    let size = usize::try_from(layout.size?).ok()?;
-    matches!(size, 1 | 2 | 4 | 8).then_some((ValueType::Int, size, true))
+    let Some(size) = layout.size.and_then(|size| usize::try_from(size).ok()) else {
+        return Ok(None);
+    };
+    Ok(matches!(size, 1 | 2 | 4 | 8).then_some((ValueType::Int, size, true)))
 }
 
 pub(in crate::front::mir) fn discr_int_ty_raw_store(
@@ -8703,9 +8715,11 @@ pub(in crate::front::mir) fn exception_class_raw_owned_attr(
         flavor_raw_pointer_class_root(&pointer, llbc, tombstoned, raw_alloc_flavor_structs)
             .unwrap_or_else(|| panic!("raw-owned attr {type_path} has no class root"));
     let target = std::env::var("TARGET").unwrap_or_default();
-    let layout = td
-        .layout_for_target(llbc, &target)
-        .unwrap_or_else(|| panic!("raw-owned attr {type_path} has no layout"));
+    let layout = match td.layout_for_target(llbc, &target) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => panic!("raw-owned attr {type_path} has no layout"),
+        Err(LayoutUseError::AbsentOnTarget { .. }) => return None,
+    };
     let size = layout
         .size
         .unwrap_or_else(|| panic!("raw-owned attr {type_path} has no size"));
@@ -8770,9 +8784,7 @@ pub(in crate::front::mir) fn exception_class_attr_is_one_word(
         return true;
     }
     let target = std::env::var("TARGET").unwrap_or_default();
-    let size = td
-        .layout_for_target(llbc, &target)
-        .and_then(|layout| layout.size);
+    let size = harvest_layout_for_target(td, llbc, &target).and_then(|layout| layout.size);
     let word = crate::layout::target_word_size() as u64;
     matches!(size, Some(size) if size <= word)
 }
@@ -8864,7 +8876,7 @@ pub(in crate::front::mir) fn type_decl_struct_field_offset(
     field_idx: usize,
 ) -> Option<u64> {
     let target = std::env::var("TARGET").unwrap_or_default();
-    td.layout_for_target(llbc, &target)
+    harvest_layout_for_target(td, llbc, &target)
         .and_then(|layout| layout.struct_field_offset(field_idx))
 }
 
@@ -10135,7 +10147,7 @@ fn type_node_is_rustc_pointer_niche(node: &serde_json::Value, llbc: &Llbc) -> bo
         if let Some(def_id) = adt_node_def_id(stripped)
             && llbc.type_by_id(def_id).is_some_and(|td| {
                 let target = std::env::var("TARGET").unwrap_or_default();
-                match td.layout_for_target(llbc, &target).and_then(|l| l.size) {
+                match harvest_layout_for_target(td, llbc, &target).and_then(|l| l.size) {
                     Some(_) => true,
                     None => type_decl_is_sized_pointee(td, llbc, 0),
                 }
@@ -10504,8 +10516,8 @@ pub(in crate::front::mir) fn opaque_pointer_handle(decl: &TypeDecl, llbc: &Llbc)
     let Some(width) = llbc.target_pointer_size() else {
         return false;
     };
-    decl.layout_for_target(llbc, "")
-        .and_then(|layout| layout.size)
+    let target = std::env::var("TARGET").unwrap_or_default();
+    harvest_layout_for_target(decl, llbc, &target).and_then(|layout| layout.size)
         == Some(u64::from(width))
 }
 
@@ -13173,7 +13185,7 @@ pub(in crate::front::mir) fn tyref_enum_layout_is_pointer_niche(ty: &TyRef, llbc
         return false;
     }
     let target = std::env::var("TARGET").unwrap_or_default();
-    let Some(layout) = td.layout_for_target(llbc, &target) else {
+    let Some(layout) = harvest_layout_for_target(td, llbc, &target) else {
         return false;
     };
     !layout.has_branch_discriminant() && matches!(layout.size, Some(4 | 8))
@@ -13447,7 +13459,7 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
         if let Some(def_id) = adt_node_def_id(stripped)
             && llbc.type_by_id(def_id).is_some_and(|td| {
                 let target = std::env::var("TARGET").unwrap_or_default();
-                match td.layout_for_target(llbc, &target).and_then(|l| l.size) {
+                match harvest_layout_for_target(td, llbc, &target).and_then(|l| l.size) {
                     Some(_) => true,
                     None => type_decl_is_sized_pointee(td, llbc, 0),
                 }
@@ -13496,7 +13508,8 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
             // pointer, not a two-word shell. Reading `__discriminant`
             // off that pointer loads the pointee header and the match
             // falls into `unreachable`.
-            match td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default()) {
+            match harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())
+            {
                 Some(layout) => layout.size.is_some(),
                 None => td.layout.is_none(),
             }
@@ -14259,7 +14272,9 @@ pub(in crate::front::mir) fn type_node_is_thin_box(node: &serde_json::Value, llb
     }
     adt_node_def_id(peeled)
         .and_then(|def_id| llbc.type_by_id(def_id))
-        .and_then(|td| td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default()))
+        .and_then(|td| {
+            harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())
+        })
         .and_then(|layout| layout.size)
         .is_some()
 }
@@ -15699,19 +15714,16 @@ pub(in crate::front::mir) fn json_ty_byte_size(
     let adt = inline_adt_def_id(node)?;
     let target = std::env::var("TARGET").unwrap_or_default();
     let decl = llbc.type_by_id(adt)?;
-    // `layout_for_target` drops the whole layout when a field offset is
-    // still a deduplicated expression. `<*const T>::add` only needs the
-    // byte size (`size_align_for_target`).
-    if let Some(size) = decl
-        .layout_for_target(llbc, &target)
-        .and_then(|layout| layout.size)
+    // Enumeration treats AbsentOnTarget as no layout. A resolved target
+    // size still wins; `layout_for_target` drops the whole layout when a
+    // field offset is still a deduplicated expression, so `size_align`
+    // answers `<*const T>::add`.
+    if let Some(size) =
+        harvest_layout_for_target(decl, llbc, &target).and_then(|layout| layout.size)
     {
         return Some(size as i64);
     }
-    if let Some(size) = decl
-        .size_align_for_target(llbc, &target)
-        .and_then(|(s, _)| s)
-    {
+    if let Some(size) = harvest_size_align_for_target(decl, llbc, &target).and_then(|(s, _)| s) {
         return Some(size as i64);
     }
     // Generic `repr(C)` Adt: Charon leaves size/offsets as OffsetOf.
@@ -16326,7 +16338,7 @@ pub(in crate::front::mir) fn option_raw_adt_ptr_return_is_one_word(
         return false;
     };
     llbc.type_by_id(def_id).is_some_and(|td| {
-        match td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default()) {
+        match harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default()) {
             Some(layout) => layout.size.is_some(),
             None => td.layout.is_none(),
         }
@@ -16647,7 +16659,7 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
 
 fn transparent_scalar_decl_size(decl: &TypeDecl, llbc: &Llbc) -> u64 {
     let target = std::env::var("TARGET").unwrap_or_default();
-    decl.size_align_for_target(llbc, &target)
+    harvest_size_align_for_target(decl, llbc, &target)
         .and_then(|(size, _)| size)
         .or_else(|| external_transparent_scalar_size(&decl.item_meta.name_path()))
         .unwrap_or(8)
@@ -18588,7 +18600,7 @@ pub(in crate::front::mir) fn fieldless_enum_payload_int_ty(
         return None;
     }
     let target = std::env::var("TARGET").unwrap_or_default();
-    let layout = td.layout_for_target(llbc, &target)?;
+    let layout = harvest_layout_for_target(td, llbc, &target)?;
     layout
         .discriminant_int_type()
         .map(intern_fieldless_enum_int_ty)

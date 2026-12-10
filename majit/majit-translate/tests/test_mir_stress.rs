@@ -581,6 +581,12 @@ fn classify_uninitialised_local_rpo_vs_loop_carried() {
                 *reasons.entry(reason_family(&msg)).or_insert(0) += 1;
                 msg
             }
+            Err(LowerError::AbsentOnTarget(name)) => {
+                err_unsupported += 1;
+                let msg = format!("absent on target: {name}");
+                *reasons.entry(reason_family(&msg)).or_insert(0) += 1;
+                msg
+            }
         };
         if !msg.contains(FINDER) {
             continue;

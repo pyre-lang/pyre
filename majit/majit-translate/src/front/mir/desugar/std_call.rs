@@ -950,7 +950,7 @@ impl<'a> Lowering<'a> {
             dest_ty.and_then(|ty| self.instantiated_elem_align_from_tyref(ty, &found.2)),
         );
         let offset = Self::array_field_items_offset(
-            self.array_field_tail_offset(&found.1, &found.2, instantiated_align),
+            self.array_field_tail_offset(&found.1, &found.2, instantiated_align)?,
             &found.1,
             &found.2,
         )?;
@@ -1053,7 +1053,7 @@ impl<'a> Lowering<'a> {
         owner: &str,
         field_name: &str,
         instantiated_elem_align: Option<usize>,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>, LowerError> {
         let leaf = owner
             .rsplit("::")
             .next()
@@ -1093,43 +1093,45 @@ impl<'a> Lowering<'a> {
             saw = true;
             match index {
                 None => index = Some(idx),
-                Some(prev) if prev != idx => return None,
+                Some(prev) if prev != idx => return Ok(None),
                 Some(_) => {}
             }
             if let Some(elem) = array.first()
                 && let Some(align) = self
-                    .size_align_const_from_tyexpr(true, elem)
+                    .size_align_const_from_tyexpr(true, elem)?
                     .and_then(|a| u64::try_from(a).ok())
                     .filter(|&a| a > 0)
             {
                 match elem_align {
                     None => elem_align = Some(align),
-                    Some(prev) if prev != align => return None,
+                    Some(prev) if prev != align => return Ok(None),
                     Some(_) => {}
                 }
             }
-            if let Some(layout) = td.layout_for_target(self.llbc, &target) {
-                let off = layout.struct_field_offset(idx)?;
+            if let Some(layout) = td.layout_for_target(self.llbc, &target)? {
+                let Some(off) = layout.struct_field_offset(idx) else {
+                    continue;
+                };
                 match offset {
                     None => offset = Some(off),
-                    Some(prev) if prev != off => return None,
+                    Some(prev) if prev != off => return Ok(None),
                     Some(_) => {}
                 }
             }
         }
         if let Some(off) = offset {
-            return Some(off);
+            return Ok(Some(off));
         }
         if saw && index == Some(1) {
             let align = elem_align
                 .and_then(|a| usize::try_from(a).ok())
                 .or(instantiated_elem_align);
-            return Self::array_field_tail_offset_fallback(
+            return Ok(Self::array_field_tail_offset_fallback(
                 crate::layout::target_word_size(),
                 align,
-            );
+            ));
         }
-        None
+        Ok(None)
     }
 
     /// Items offset of a length-prefixed `[T; 0]` sitting at field 1 when
@@ -1957,7 +1959,7 @@ impl<'a> Lowering<'a> {
                 let address1 = arg_address(self, 1);
                 if let (Some(place0), Some(place1)) =
                     (self.bare_deref_place(&slot0), self.bare_deref_place(&slot1))
-                    && self.move_plan(&place0.ty).is_some()
+                    && self.move_plan(&place0.ty)?.is_some()
                 {
                     let Some(old0) =
                         self.read_moved_aggregate(mir_bb, &place0, address0.clone())?
@@ -2039,7 +2041,7 @@ impl<'a> Lowering<'a> {
                     };
                     let address = arg_address(self, 0);
                     if let Some(place) = self.bare_deref_place(&slot)
-                        && self.move_plan(&place.ty).is_some()
+                        && self.move_plan(&place.ty)?.is_some()
                     {
                         let fresh = if option_take {
                             // `Option::take` is `replace(self, None)`: no
@@ -2435,7 +2437,7 @@ impl<'a> Lowering<'a> {
         place: &Place,
         address: Option<Variable>,
     ) -> Result<Option<Variable>, LowerError> {
-        let Some(plan) = self.move_plan(&place.ty) else {
+        let Some(plan) = self.move_plan(&place.ty)? else {
             return Ok(None);
         };
         if !plan.arms.is_empty() {
@@ -2456,7 +2458,7 @@ impl<'a> Lowering<'a> {
         value: &Variable,
         address: Option<Variable>,
     ) -> Result<bool, LowerError> {
-        let Some(plan) = self.move_plan(&place.ty) else {
+        let Some(plan) = self.move_plan(&place.ty)? else {
             return Ok(false);
         };
         if !plan.arms.is_empty() {
@@ -2538,15 +2540,25 @@ impl<'a> Lowering<'a> {
         &self,
         base_ty: &TyRef,
         payload: &serde_json::Value,
-    ) -> Option<u64> {
-        let (variant_idx, field_idx) = indexed_field_parts(payload)?;
+    ) -> Result<Option<u64>, LowerError> {
+        let Some((variant_idx, field_idx)) = indexed_field_parts(payload) else {
+            return Ok(None);
+        };
         if variant_idx.is_some() {
-            return None;
+            return Ok(None);
         }
-        let type_id = type_decl_ref_adt_id(self.field_base_adt(base_ty)?)?;
-        let td = self.llbc.type_by_id(type_id)?;
-        if let Some(off) = type_decl_struct_field_offset(td, self.llbc, field_idx) {
-            return Some(off);
+        let Some(type_id) = self.field_base_adt(base_ty).and_then(type_decl_ref_adt_id) else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(type_id) else {
+            return Ok(None);
+        };
+        let target = std::env::var("TARGET").unwrap_or_default();
+        if let Some(off) = td
+            .layout_for_target(self.llbc, &target)?
+            .and_then(|layout| layout.struct_field_offset(field_idx))
+        {
+            return Ok(Some(off));
         }
         // A generic `repr(C)` decl can leave every field offset
         // unresolved (`TypeDecl::layout_for_target` has no row for the
@@ -2556,11 +2568,15 @@ impl<'a> Lowering<'a> {
         // [`Lowering::inline_substruct_field_offset`] uses for a
         // classdef-less `repr(C)` pointee. A decl that is not `repr(C)`
         // stays `None`.
-        let node = tyref_node(base_ty, self.llbc)?;
-        let node = strip_ty_wrappers(node, self.llbc)?;
+        let Some(node) = tyref_node(base_ty, self.llbc) else {
+            return Ok(None);
+        };
+        let Some(node) = strip_ty_wrappers(node, self.llbc) else {
+            return Ok(None);
+        };
         let node = type_node_peel_aliases(node, self.llbc).unwrap_or(node);
         let subst = adt_node_type_subst(node, self.llbc);
-        repr_c_struct_field_offset(self.llbc, td, &subst, field_idx)
+        Ok(repr_c_struct_field_offset(self.llbc, td, &subst, field_idx))
     }
 
     /// Whole-enum move: switch on `__discriminant`, then copy that
@@ -2656,17 +2672,28 @@ impl<'a> Lowering<'a> {
     /// struct field and an enum field are both `getfield`/`setfield`.
     /// Overlapping enum fields keep the wider span. A wide JIT tag must
     /// not swallow the payload that sits in the next bytes.
-    pub(in crate::front::mir) fn move_plan(&self, ty: &TyRef) -> Option<MovePlan> {
-        let id = self.tyref_adt_def_id(ty)?;
-        let td = self.llbc.type_by_id(id)?;
+    pub(in crate::front::mir) fn move_plan(
+        &self,
+        ty: &TyRef,
+    ) -> Result<Option<MovePlan>, LowerError> {
+        let Some(id) = self.tyref_adt_def_id(ty) else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(id) else {
+            return Ok(None);
+        };
         if td.published_struct_copy {
-            return None;
+            return Ok(None);
         }
         let target = std::env::var("TARGET").unwrap_or_default();
-        let layout = td.layout_for_target(self.llbc, &target)?;
-        let size = layout.size?;
+        let Some(layout) = td.layout_for_target(self.llbc, &target)? else {
+            return Ok(None);
+        };
+        let Some(size) = layout.size else {
+            return Ok(None);
+        };
         if size <= 8 {
-            return None;
+            return Ok(None);
         }
         match &td.kind {
             TypeDeclKind::Struct(fields) => {
@@ -2679,15 +2706,19 @@ impl<'a> Lowering<'a> {
                     majit_ir::descr::StructId::from_canonical(&strip_crate_prefix(&name_path));
                 let mut spans = Vec::with_capacity(fields.len());
                 for (i, field) in fields.iter().enumerate() {
-                    let offset = layout.struct_field_offset(i)?;
+                    let Some(offset) = layout.struct_field_offset(i) else {
+                        return Ok(None);
+                    };
                     // `rffi.py` `_get_structcopy_fn.copyfn` copies a
                     // ContainerType field by recursing into its leaves.
                     // A nested container has no recursive plan yet, so
                     // the whole type is declined. Proven scalars stay
                     // one span (`struct_field_span_raw`).
-                    let (_, itemsize, _) = self.struct_field_span_raw(&field.ty)?;
+                    let Some((_, itemsize, _)) = self.struct_field_span_raw(&field.ty)? else {
+                        return Ok(None);
+                    };
                     if itemsize == 0 || itemsize > 8 {
-                        return None;
+                        return Ok(None);
                     }
                     let name = field
                         .name
@@ -2706,13 +2737,13 @@ impl<'a> Lowering<'a> {
                     });
                 }
                 if spans.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
-                Some(MovePlan {
+                Ok(Some(MovePlan {
                     ctor_id: id,
                     spans,
                     arms: Vec::new(),
-                })
+                }))
             }
             TypeDeclKind::Enum(variants) => {
                 let name_path = td.item_meta.name_path_str();
@@ -2725,11 +2756,11 @@ impl<'a> Lowering<'a> {
                 let (Some(disc_offset), Some(int_ty)) =
                     (layout.discriminant_offset(), layout.discriminant_int_type())
                 else {
-                    return None;
+                    return Ok(None);
                 };
                 let itemsize = int_type_byte_width(int_ty) as usize;
                 if itemsize == 0 || itemsize > 8 {
-                    return None;
+                    return Ok(None);
                 }
                 let signed = int_ty.starts_with('i');
                 let item_ty = if signed {
@@ -2749,7 +2780,9 @@ impl<'a> Lowering<'a> {
                 };
                 let mut arms = Vec::with_capacity(variants.len());
                 for (vidx, variant) in variants.iter().enumerate() {
-                    let discr_value = variant.discriminant_i64()?;
+                    let Some(discr_value) = variant.discriminant_i64() else {
+                        return Ok(None);
+                    };
                     let variant_owner = format!("{leaf}::{}", variant.name);
                     let inst_adt = tyref_adt_map(ty, self.llbc);
                     let variant_id = concrete_adt_struct_id(
@@ -2775,16 +2808,20 @@ impl<'a> Lowering<'a> {
                         self.gc_struct_ids,
                         &self.raw_alloc_flavor_structs,
                         &self.struct_layouts,
-                    );
+                    )?;
                     let mut candidates: Vec<MoveSpan> = Vec::new();
                     for (i, field) in variant.fields.iter().enumerate() {
-                        let offset = layout.field_offset(vidx, i)?;
-                        let (_, itemsize, _) = self.span_raw_for_ty(&field.ty)?;
+                        let Some(offset) = layout.field_offset(vidx, i) else {
+                            return Ok(None);
+                        };
+                        let Some((_, itemsize, _)) = self.span_raw_for_ty(&field.ty)? else {
+                            return Ok(None);
+                        };
                         if itemsize == 0 {
                             continue;
                         }
                         if itemsize > 8 {
-                            return None;
+                            return Ok(None);
                         }
                         let name = field.name.clone().unwrap_or_else(|| {
                             majit_charon_reader::ullbc::positional_field_name(i)
@@ -2824,15 +2861,15 @@ impl<'a> Lowering<'a> {
                     });
                 }
                 if arms.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
-                Some(MovePlan {
+                Ok(Some(MovePlan {
                     ctor_id: id,
                     spans: vec![discr],
                     arms,
-                })
+                }))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -3049,11 +3086,11 @@ impl<'a> Lowering<'a> {
         base: Variable,
         container_ty: &TyRef,
         field_payload: &serde_json::Value,
-    ) -> (Variable, Option<u64>) {
+    ) -> Result<(Variable, Option<u64>), LowerError> {
         if self.ty_scan_is_item(container_ty) {
-            return (base, None);
+            return Ok((base, None));
         }
-        let offset = self.struct_field_offset_from_payload(container_ty, field_payload);
+        let offset = self.struct_field_offset_from_payload(container_ty, field_payload)?;
         let sub = match offset {
             Some(0) | None => base,
             Some(n) => {
@@ -3062,7 +3099,7 @@ impl<'a> Lowering<'a> {
                 self.array_items_int_operand(bb_id, addr, n)
             }
         };
-        (sub, offset)
+        Ok((sub, offset))
     }
 
     /// `base` is the interior address of a `GcArray` item, not the
@@ -3140,7 +3177,7 @@ impl<'a> Lowering<'a> {
         field_payload: &serde_json::Value,
         container_field: &FieldDescriptor,
         container_path: &[String],
-    ) -> Variable {
+    ) -> Result<Variable, LowerError> {
         let llbc = self.llbc;
         let leaves = collect_by_value_struct_leaves(
             nested,
@@ -3214,7 +3251,7 @@ impl<'a> Lowering<'a> {
                 spans,
                 arms: Vec::new(),
             };
-            return self.emit_span_aggregate(mir_bb, &plan, &parts);
+            return Ok(self.emit_span_aggregate(mir_bb, &plan, &parts));
         }
         let (sub, offset) = if signed_address {
             (base.clone(), Some(0))
@@ -3224,7 +3261,7 @@ impl<'a> Lowering<'a> {
                 base.clone(),
                 container_ty,
                 field_payload,
-            )
+            )?
         };
         let from_substruct = offset.is_some();
         // `lltype.py` `Struct._first_struct`: declared field 0 at ABI
@@ -3301,7 +3338,7 @@ impl<'a> Lowering<'a> {
             spans,
             arms: Vec::new(),
         };
-        self.emit_span_aggregate(mir_bb, &plan, &parts)
+        Ok(self.emit_span_aggregate(mir_bb, &plan, &parts))
     }
 
     /// Fresh aggregate holding `parts`, in `plan.spans` order. The
@@ -3382,9 +3419,11 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn struct_field_span_raw(
         &self,
         ty: &TyRef,
-    ) -> Option<(ValueType, usize, bool)> {
-        self.span_raw_scalar_ptr_or_atomic(ty)
-            .or_else(|| fieldless_enum_raw_store_descr(ty, self.llbc))
+    ) -> Result<Option<(ValueType, usize, bool)>, LowerError> {
+        if let Some(descr) = self.span_raw_scalar_ptr_or_atomic(ty) {
+            return Ok(Some(descr));
+        }
+        fieldless_enum_raw_store_descr(ty, self.llbc)
     }
 
     /// Byte width of one field for a whole-value move. A literal uses
@@ -3399,15 +3438,17 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn span_raw_for_ty(
         &self,
         ty: &TyRef,
-    ) -> Option<(ValueType, usize, bool)> {
+    ) -> Result<Option<(ValueType, usize, bool)>, LowerError> {
         if let Some(descr) = self.span_raw_scalar_ptr_or_atomic(ty) {
-            return Some(descr);
+            return Ok(Some(descr));
         }
-        let size = self.tyref_layout_byte_size(ty)?;
+        let Some(size) = self.tyref_layout_byte_size(ty)? else {
+            return Ok(None);
+        };
         if size == 0 || size > 8 {
-            return None;
+            return Ok(None);
         }
-        Some((ValueType::Unsigned, size as usize, false))
+        Ok(Some((ValueType::Unsigned, size as usize, false)))
     }
 
     /// `majit_ir::llop::gc_load_indexed::<T, _>(base, index, scale, base_ofs)`
@@ -3468,14 +3509,23 @@ impl<'a> Lowering<'a> {
         Ok(loaded)
     }
 
-    pub(in crate::front::mir) fn tyref_layout_byte_size(&self, ty: &TyRef) -> Option<u64> {
-        let id = self.tyref_adt_def_id(ty)?;
-        let td = self.llbc.type_by_id(id)?;
+    pub(in crate::front::mir) fn tyref_layout_byte_size(
+        &self,
+        ty: &TyRef,
+    ) -> Result<Option<u64>, LowerError> {
+        let Some(id) = self.tyref_adt_def_id(ty) else {
+            return Ok(None);
+        };
+        let Some(td) = self.llbc.type_by_id(id) else {
+            return Ok(None);
+        };
         let target = std::env::var("TARGET").unwrap_or_default();
         // `layout_for_target` refuses a layout whose field offsets are
         // still `Deduplicated`. `size_align_for_target` still answers
         // `size_of` (`DynLike` over `HeldUnion` is 16 bytes).
-        td.size_align_for_target(self.llbc, &target)?.0
+        Ok(td
+            .size_align_for_target(self.llbc, &target)?
+            .and_then(|(size, _)| size))
     }
 
     pub(in crate::front::mir) fn raw_word_descr(
@@ -3701,23 +3751,24 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn atomic_template_final_field_is_quasi_immutable(
         &self,
         template: &Place,
-    ) -> bool {
+    ) -> Result<bool, LowerError> {
         let PlaceKind::Projection(inner, elem) = &template.kind else {
-            return false;
+            return Ok(false);
         };
         let Some(payload) = elem.field_payload() else {
-            return false;
+            return Ok(false);
         };
-        let Some((owner_root, field_name, ..)) = self.resolve_adt_field(&inner.ty, payload) else {
-            return false;
+        let Some((owner_root, field_name, ..)) = self.resolve_adt_field(&inner.ty, payload)? else {
+            return Ok(false);
         };
-        self.immutable_fields
+        Ok(self
+            .immutable_fields
             .get(&owner_root)
             .is_some_and(|fields| {
                 fields
                     .iter()
                     .any(|(name, rank)| name == &field_name && rank.is_quasi_immutable())
-            })
+            }))
     }
 
     /// Foldable interior receiver (`rptr.py InteriorPtrRepr`): `Interior`
@@ -4525,22 +4576,30 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         dest_ty: &TyRef,
         first_arg_ty: Option<&TyRef>,
-    ) -> Option<String> {
-        let fd = deref_callee_fun_decl(reg, first_arg_ty, self.llbc)?;
+    ) -> Result<Option<String>, LowerError> {
+        let Some(fd) = deref_callee_fun_decl(reg, first_arg_ty, self.llbc) else {
+            return Ok(None);
+        };
         if !is_deref_fundecl(fd, self.llbc) {
-            return None;
+            return Ok(None);
         }
         // The body is the impl.  A one-word reinterpret would skip it.
         if crate::front::clause_spec::decl_has_unstructured_body(fd) {
-            return None;
+            return Ok(None);
         }
         if let Some(leaf) = deref_impl_owner_leaf(self.llbc, fd)
             && matches!(leaf.as_str(), "Rc" | "Arc")
         {
-            return None;
+            return Ok(None);
         }
-        let recv = fd.signature.inputs.first()?;
-        let recv_node = strip_ty_indirections(tyref_node(recv, self.llbc)?, self.llbc)?;
+        let Some(recv) = fd.signature.inputs.first() else {
+            return Ok(None);
+        };
+        let Some(recv_node) =
+            tyref_node(recv, self.llbc).and_then(|node| strip_ty_indirections(node, self.llbc))
+        else {
+            return Ok(None);
+        };
         let self_node = if let Some(inner) = recv_node
             .as_object()
             .and_then(|obj| obj.get("Ref"))
@@ -4552,10 +4611,14 @@ impl<'a> Lowering<'a> {
             recv_node
         };
         let self_node = type_node_peel_aliases(self_node, self.llbc).unwrap_or(self_node);
-        if !self.deref_handle_is_one_pointer_word(self_node) {
-            return None;
+        if !self.deref_handle_is_one_pointer_word(self_node)? {
+            return Ok(None);
         }
-        tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)
+        Ok(tyref_class_root_with(
+            dest_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+        ))
     }
 
     /// `Self` of a bodyless `Deref` after peeling `&self`: one pointer
@@ -4564,13 +4627,16 @@ impl<'a> Lowering<'a> {
     /// An Opaque foreign guard with no field list (`MutexGuard`) is one
     /// word iff that layout size is the pointer width — the size half of
     /// [`opaque_pointer_handle`], without requiring `repr(transparent)`.
-    fn deref_handle_is_one_pointer_word(&self, self_node: &serde_json::Value) -> bool {
+    fn deref_handle_is_one_pointer_word(
+        &self,
+        self_node: &serde_json::Value,
+    ) -> Result<bool, LowerError> {
         if one_word_pointer_pointee(self_node, self.llbc).is_some() {
-            return true;
+            return Ok(true);
         }
         let Some(decl) = adt_node_def_id(self_node).and_then(|id| self.llbc.type_by_id(id)) else {
             // Unresolved owner keeps the ordinary thin-pointer treatment.
-            return true;
+            return Ok(true);
         };
         if opaque_pointer_handle(decl, self.llbc)
             || transparent_handle_has_deref_class(
@@ -4582,14 +4648,17 @@ impl<'a> Lowering<'a> {
                 &self.raw_alloc_flavor_structs,
             )
         {
-            return true;
+            return Ok(true);
         }
-        let one_word_layout = self.llbc.target_pointer_size().is_some_and(|width| {
-            decl.layout_for_target(self.llbc, "")
-                .and_then(|layout| layout.size)
-                == Some(u64::from(width))
-        });
-        match &decl.kind {
+        let target = std::env::var("TARGET").unwrap_or_default();
+        let layout_size = decl
+            .layout_for_target(self.llbc, &target)?
+            .and_then(|layout| layout.size);
+        let one_word_layout = self
+            .llbc
+            .target_pointer_size()
+            .is_some_and(|width| layout_size == Some(u64::from(width)));
+        Ok(match &decl.kind {
             TypeDeclKind::Struct(fields) => {
                 let nonzst = fields
                     .iter()
@@ -4597,17 +4666,12 @@ impl<'a> Lowering<'a> {
                     .count();
                 nonzst == 1 && one_word_layout
             }
-            TypeDeclKind::Opaque | TypeDeclKind::Unknown => {
-                match decl
-                    .layout_for_target(self.llbc, "")
-                    .and_then(|layout| layout.size)
-                {
-                    Some(_) => one_word_layout,
-                    None => true,
-                }
-            }
+            TypeDeclKind::Opaque | TypeDeclKind::Unknown => match layout_size {
+                Some(_) => one_word_layout,
+                None => true,
+            },
             _ => false,
-        }
+        })
     }
 
     /// `<String as Deref>::deref(&self) -> &str` / `<Vec<T> as
@@ -6150,7 +6214,7 @@ impl<'a> Lowering<'a> {
             PlaceKind::Projection(_, ProjectionElem::Atom(atom)) if atom == "Deref"
         );
         let base = self.resolve_place(mir_bb, inner)?;
-        let field = match self.resolve_adt_field(&field_base_ty, field_payload) {
+        let field = match self.resolve_adt_field(&field_base_ty, field_payload)? {
             Some((owner_root, field_name, _, owner_id, host_index)) => {
                 FieldDescriptor::new(field_name, Some(owner_root))
                     .with_owner_id(owner_id)
@@ -6901,9 +6965,9 @@ impl<'a> Lowering<'a> {
                 None => return Ok(false),
             }
         };
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let result_ok_vsid = self.stamp_variant_vsid(&output_ty, "Ok");
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None")?;
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some")?;
+        let result_ok_vsid = self.stamp_variant_vsid(&output_ty, "Ok")?;
         let bb_id = self.emit_bb(mir_bb);
         let allow = self
             .graph
@@ -7336,7 +7400,7 @@ impl<'a> Lowering<'a> {
             vec![data, len, replace],
             ValueType::Ref(Some(result_owner.clone())),
         );
-        let result_ok_vsid = self.stamp_variant_vsid(&output_ty, "Ok");
+        let result_ok_vsid = self.stamp_variant_vsid(&output_ty, "Ok")?;
         let disc = emit_enum_disc_read(
             &mut self.graph,
             bb_id,
@@ -7880,11 +7944,7 @@ impl<'a> Lowering<'a> {
                     OpKind::ConstInt(i as i64)
                 },
             });
-            let tuple_shape = self
-                .aggregate_shape(&tuple_kind, &plan.args_ty, 1)
-                .map_err(|msg| {
-                    LowerError::Unsupported(format!("bb{mir_bb}: array::from_fn args tuple: {msg}"))
-                })?;
+            let tuple_shape = self.aggregate_shape(&tuple_kind, &plan.args_ty, 1)?;
             let AggregateShape::Ctor(tuple_ctor) = tuple_shape else {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: array::from_fn args tuple is not an aggregate"
@@ -7909,11 +7969,7 @@ impl<'a> Lowering<'a> {
             });
             elems.push(elem);
         }
-        let array_shape = self
-            .aggregate_shape(&array_kind, &call.dest.ty, n)
-            .map_err(|msg| {
-                LowerError::Unsupported(format!("bb{mir_bb}: array::from_fn dest: {msg}"))
-            })?;
+        let array_shape = self.aggregate_shape(&array_kind, &call.dest.ty, n)?;
         let array = match array_shape {
             AggregateShape::Ctor(ctor) => {
                 let elem_tys = vec![clone_tyref(&plan.elem_ty); n];
@@ -8315,8 +8371,8 @@ impl<'a> Lowering<'a> {
         niche: bool,
         tagged_owners: Option<(String, String, ValueType)>,
     ) -> Result<(), LowerError> {
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some")?;
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None")?;
         let bb_id = self.emit_bb(mir_bb);
         let neg1 = self
             .graph
@@ -9283,8 +9339,8 @@ impl<'a> Lowering<'a> {
                 None => return Ok(false),
             }
         };
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some")?;
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None")?;
         let needle = match kind {
             StrContainsNeedleKind::Char => {
                 self.emit_codepoint_as_utf8(mir_bb, &args[1], needle_operand)?
@@ -9506,7 +9562,10 @@ impl<'a> Lowering<'a> {
     /// `ll_fixed_length`. Follows copies to the producing place; the
     /// decision is [`type_spelling_is_fixed_object_array`] on that
     /// place's published type, not the field it was read from.
-    pub(in crate::front::mir) fn local_is_fixed_object_array(&self, mut local: usize) -> bool {
+    pub(in crate::front::mir) fn local_is_fixed_object_array(
+        &self,
+        mut local: usize,
+    ) -> Result<bool, LowerError> {
         for _ in 0..8 {
             let mut producers = 0usize;
             let mut followed: Option<usize> = None;
@@ -9528,23 +9587,23 @@ impl<'a> Lowering<'a> {
                     };
                     if let PlaceKind::Local(i) = &src.kind {
                         followed = Some(*i as usize);
-                    } else if self.place_lowlevel_is_fixed_object_array(src) {
+                    } else if self.place_lowlevel_is_fixed_object_array(src)? {
                         is_fixed = true;
                     }
                 }
             }
             if producers != 1 {
-                return false;
+                return Ok(false);
             }
             if is_fixed {
-                return true;
+                return Ok(true);
             }
             match followed {
                 Some(next) => local = next,
-                None => return false,
+                None => return Ok(false),
             }
         }
-        false
+        Ok(false)
     }
 
     /// Published lowleveltype of `place`. A field uses
@@ -9553,11 +9612,11 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn place_lowlevel_is_fixed_object_array(
         &self,
         place: &Place,
-    ) -> bool {
+    ) -> Result<bool, LowerError> {
         let spelling = if let PlaceKind::Projection(base, ProjectionElem::Tagged(field)) =
             &place.kind
             && let Some(payload) = field.as_object().and_then(|obj| obj.get("Field"))
-            && let Some((_, name, ty, _, _)) = self.resolve_adt_field(&base.ty, payload)
+            && let Some((_, name, ty, _, _)) = self.resolve_adt_field(&base.ty, payload)?
             && let Some(type_path) = self.field_decl_path(&base.ty)
         {
             let owner_is_closure_env = self
@@ -9585,7 +9644,7 @@ impl<'a> Lowering<'a> {
                 self.struct_fields,
             )
         };
-        type_spelling_is_fixed_object_array(&spelling)
+        Ok(type_spelling_is_fixed_object_array(&spelling))
     }
 
     pub(in crate::front::mir) fn field_decl_path(&self, base_ty: &TyRef) -> Option<String> {

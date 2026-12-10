@@ -715,13 +715,22 @@ impl<'a> Lowering<'a> {
     ///     unconditional sole definer.  Primitive widths (`usize`, `u64`, …)
     ///     fold through the same lane as an inline `size_of`/`align_of` call;
     ///     a pointer / tuple / unresolved layout stays residual.
-    pub(in crate::front::mir) fn fold_size_const_global(&self, def_id: u64) -> Option<OpKind> {
-        let gd = self.llbc.global_by_id(def_id)?;
+    pub(in crate::front::mir) fn fold_size_const_global(
+        &self,
+        def_id: u64,
+    ) -> Result<Option<OpKind>, LowerError> {
+        let Some(gd) = self.llbc.global_by_id(def_id) else {
+            return Ok(None);
+        };
         if gd.global_kind_str() != Some("NamedConst") {
-            return None;
+            return Ok(None);
         }
-        let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
-        let body = self.llbc.fn_by_id(init_id)?.unstructured()?;
+        let Some(init_id) = crate::front::llbc_hints::marker_init_fun_id(gd) else {
+            return Ok(None);
+        };
+        let Some(body) = self.llbc.fn_by_id(init_id).and_then(|fd| fd.unstructured()) else {
+            return Ok(None);
+        };
 
         // The single `size_of`/`align_of` call that defines `_0`, captured
         // as `(want_align, type_argument)`.  `term()`/`stmt_kind()` return
@@ -742,44 +751,55 @@ impl<'a> Lowering<'a> {
                     // A statement writing `_0` means the value is computed,
                     // not the bare `size_of`/`align_of` call result.
                     Ok(StmtKind::Assign(place, _)) if matches!(place.kind, PlaceKind::Local(0)) => {
-                        return None;
+                        return Ok(None);
                     }
                     // An assignment to a temporary cannot reach `_0` without
                     // an `_0` write we already reject, so it is inert here.
                     Ok(StmtKind::Assign(_, _)) => {}
                     // `Assert` statements and anything unparsed: bail.
-                    _ => return None,
+                    _ => return Ok(None),
                 }
             }
             match block.term_ref(self.llbc) {
                 // Data-dependent control flow or an unreadable terminator:
                 // the const value would not be the unconditional size_of.
                 Ok(TermKind::Switch { .. }) | Ok(TermKind::Unknown) | Err(_) => {
-                    return None;
+                    return Ok(None);
                 }
                 Ok(TermKind::Return) => saw_return = true,
                 Ok(TermKind::Call { call, .. })
                     if matches!(call.dest.kind, PlaceKind::Local(0)) =>
                 {
                     let CallFunc::Regular(reg) = &call.func else {
-                        return None;
+                        return Ok(None);
                     };
                     let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-                        return None;
+                        return Ok(None);
                     };
-                    let want_align = match self.llbc.fn_by_id(*id)?.item_meta.name_path_str() {
+                    let Some(fd) = self.llbc.fn_by_id(*id) else {
+                        return Ok(None);
+                    };
+                    let want_align = match fd.item_meta.name_path_str() {
                         "core::mem::size_of" => false,
                         "core::mem::align_of" => true,
                         // `_0` defined by some other function: not a bare
                         // size_of/align_of const.
-                        _ => return None,
+                        _ => return Ok(None),
                     };
                     // A second `_0`-defining call makes the value
                     // order-dependent; only a single one is foldable.
                     if found.is_some() {
-                        return None;
+                        return Ok(None);
                     }
-                    let ty = reg.generics.get("types")?.as_array()?.first()?.clone();
+                    let Some(ty) = reg
+                        .generics
+                        .get("types")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|a| a.first())
+                        .cloned()
+                    else {
+                        return Ok(None);
+                    };
                     found = Some((want_align, ty));
                 }
                 // `Goto` / `Abort` / `UnwindResume` / `Drop` / `Assert`, and
@@ -788,13 +808,16 @@ impl<'a> Lowering<'a> {
                 Ok(_) => {}
             }
         }
-        let (want_align, ty) = found?;
+        let Some((want_align, ty)) = found else {
+            return Ok(None);
+        };
         if !saw_return {
-            return None;
+            return Ok(None);
         }
-        Some(OpKind::ConstUInt(
-            self.size_align_const_uint(want_align, &ty)?,
-        ))
+        let Some(n) = self.size_align_const_uint(want_align, &ty)? else {
+            return Ok(None);
+        };
+        Ok(Some(OpKind::ConstUInt(n)))
     }
 
     /// Fold a `NamedConst` whose initializer computes an integer and wraps
@@ -826,8 +849,11 @@ impl<'a> Lowering<'a> {
         &self,
         want_align: bool,
         ty: &serde_json::Value,
-    ) -> Option<u64> {
-        u64::try_from(self.size_align_const_from_tyexpr(want_align, ty)?).ok()
+    ) -> Result<Option<u64>, LowerError> {
+        let Some(n) = self.size_align_const_from_tyexpr(want_align, ty)? else {
+            return Ok(None);
+        };
+        Ok(u64::try_from(n).ok())
     }
 
     /// The build-time byte size / alignment of a `size_of` / `align_of`
@@ -845,18 +871,20 @@ impl<'a> Lowering<'a> {
         &self,
         want_align: bool,
         ty: &serde_json::Value,
-    ) -> Option<i64> {
+    ) -> Result<Option<i64>, LowerError> {
         if let Some(adt) = self.resolve_tyexpr_to_adt_def_id(ty) {
             // Read the layout for the build's `TARGET` (empty for the host
             // extraction target), matching the target-aware field-offset lookup
             // in `record_struct_id`. A wasm32 cross-build folds the wasm32 byte
             // size, not the host's.
             let target = std::env::var("TARGET").unwrap_or_default();
-            let decl = self.llbc.type_by_id(adt)?;
-            if let Some((size, align)) = decl.size_align_for_target(self.llbc, &target) {
+            let Some(decl) = self.llbc.type_by_id(adt) else {
+                return Ok(None);
+            };
+            if let Some((size, align)) = decl.size_align_for_target(self.llbc, &target)? {
                 let value = if want_align { align } else { size };
                 if let Some(value) = value {
-                    return Some(value as i64);
+                    return Ok(Some(value as i64));
                 }
             }
             // `bytecode::CodeObject` is a foreign struct. Charon records
@@ -869,31 +897,34 @@ impl<'a> Lowering<'a> {
                     .name_path_str()
                     .ends_with("bytecode::CodeObject")
             {
-                return Some(crate::layout::target_word_size() as i64);
+                return Ok(Some(crate::layout::target_word_size() as i64));
             }
             // Charon leaves a generic struct's `chosen` layout null. The
             // declaration-order walk still yields a concrete size once the
             // type arguments are instantiated, when the recorded repr keeps
             // that order (`repr(C)` or `repr(transparent)`).
             if let Some((size, align)) = mem_size_align(self.llbc, ty, &[], 0) {
-                return i64::try_from(if want_align { align } else { size }).ok();
+                return Ok(i64::try_from(if want_align { align } else { size }).ok());
             }
-            return None;
+            return Ok(None);
         }
-        let body = tyexpr_body(self.llbc, ty)?;
-        // `{"RawPtr": [ty, kind]}` / `{"Ref": [region, ty, kind]}`.
-        let pointee = match (body.get("RawPtr"), body.get("Ref")) {
-            (Some(raw), _) => raw.get(0),
-            (_, Some(reference)) => reference.get(1),
-            _ => None,
-        };
-        if let Some(pointee) = pointee {
-            // A pointer to a sized pointee is one address word.
-            let pointee = tyexpr_body(self.llbc, pointee)?;
-            let sized = pointee.get("Scalar").is_some() || nominal_adt_pointee(self.llbc, pointee);
-            return sized.then(|| crate::layout::target_word_size() as i64);
-        }
-        i64::try_from(primitive_size_align(want_align, body.get("Scalar")?)?).ok()
+        Ok((|| {
+            let body = tyexpr_body(self.llbc, ty)?;
+            // `{"RawPtr": [ty, kind]}` / `{"Ref": [region, ty, kind]}`.
+            let pointee = match (body.get("RawPtr"), body.get("Ref")) {
+                (Some(raw), _) => raw.get(0),
+                (_, Some(reference)) => reference.get(1),
+                _ => None,
+            };
+            if let Some(pointee) = pointee {
+                // A pointer to a sized pointee is one address word.
+                let pointee = tyexpr_body(self.llbc, pointee)?;
+                let sized =
+                    pointee.get("Scalar").is_some() || nominal_adt_pointee(self.llbc, pointee);
+                return sized.then(|| crate::layout::target_word_size() as i64);
+            }
+            i64::try_from(primitive_size_align(want_align, body.get("Scalar")?)?).ok()
+        })())
     }
 }
 
@@ -3439,7 +3470,11 @@ pub(in crate::front::mir) fn size_align_of_tyexpr(
     }
     let adt = inline_adt_def_id(body).or_else(|| resolve_tyexpr_to_adt_def_id_free(llbc, ty))?;
     let target = std::env::var("TARGET").unwrap_or_default();
-    let layout = llbc.type_by_id(adt)?.layout_for_target(llbc, &target)?;
+    let td = llbc.type_by_id(adt)?;
+    // Const-init harvest enumerates size_of/align_of arguments. AbsentOnTarget
+    // is no layout (same as unresolved); a graph USE goes through
+    // `size_align_const_from_tyexpr` / `layout_for_target`.
+    let layout = harvest_layout_for_target(td, llbc, &target)?;
     if want_align {
         layout.align
     } else {
@@ -4285,8 +4320,7 @@ pub(in crate::front::mir) fn mem_size_align(
     let decl = llbc.type_by_id(id)?;
     let target = layout_target();
     if args.is_empty()
-        && decl.has_layout_entry_for(&target)
-        && let Some(layout) = decl.layout_for_target(llbc, &target)
+        && let Some(layout) = harvest_layout_for_target(decl, llbc, &target)
         && let (Some(size), Some(align)) = (layout.size, layout.align)
     {
         return Some((size, align));
@@ -4516,8 +4550,7 @@ pub(in crate::front::mir) fn instantiated_field_size_align(
     let id = adt.get("id")?.as_u64()?;
     let decl = llbc.type_by_id(id)?;
     let target = layout_target();
-    if decl.has_layout_entry_for(&target)
-        && let Some((size, align)) = decl.size_align_for_target(llbc, &target)
+    if let Some((size, align)) = harvest_size_align_for_target(decl, llbc, &target)
         && let (Some(s), Some(a)) = (size, align)
     {
         return Some((s, a));
@@ -4603,7 +4636,7 @@ pub(in crate::front::mir) fn repr_c_struct_field_offset(
     field_idx: usize,
 ) -> Option<u64> {
     let target = layout_target();
-    if let Some(layout) = decl.layout_for_target(llbc, &target)
+    if let Some(layout) = harvest_layout_for_target(decl, llbc, &target)
         && let Some(n) = layout.struct_field_offset(field_idx)
         && n != u64::MAX
     {
@@ -4687,7 +4720,7 @@ pub(in crate::front::mir) fn eval_offset_of(llbc: &Llbc, off: &serde_json::Value
     let decl = llbc.type_by_id(id)?;
     let target = std::env::var("TARGET").unwrap_or_default();
     if args.is_empty()
-        && let Some(layout) = decl.layout_for_target(llbc, &target)
+        && let Some(layout) = harvest_layout_for_target(decl, llbc, &target)
         && let Some(n) = layout.field_offset(variant, field_idx)
         && n != u64::MAX
     {

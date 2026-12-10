@@ -239,6 +239,10 @@ fn build_semantic_program_via_active_frontend(
             // `repr(transparent)` scalar returns resolve, and hands it to
             // the `GraphBodyProvider`, which keeps it and the state its
             // decls were lowered with.
+            let use_target_declarations = layout::is_cross_target(
+                &std::env::var("TARGET").unwrap_or_default(),
+                &std::env::var("HOST").unwrap_or_default(),
+            );
             let mut discovered = Vec::new();
             let mut foldable_cross = Vec::new();
             let mut foldable_impl_by_ord = Vec::new();
@@ -285,8 +289,9 @@ fn build_semantic_program_via_active_frontend(
             let mut scope_owning_identities: Vec<String> = Vec::new();
             let mut published_structs: Vec<front::mir::PublishedStructBody> = Vec::new();
             for p in &paths {
-                let llbc = majit_charon_reader::Llbc::load(p)
+                let mut llbc = majit_charon_reader::Llbc::load(p)
                     .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
+                attach_own_layout_sidecar(&mut llbc, p);
                 llbc.register_rewritten_origportal_fns(rewritten_origportals.iter().cloned());
                 // Seed before any query. `DuplicateLeafFacts::discover`
                 // below reads `llbc_exception_class_hints`.
@@ -442,10 +447,6 @@ fn build_semantic_program_via_active_frontend(
             let mut seen_trait_names = std::collections::HashSet::new();
             let mut symbolic_decl_rows: Vec<(String, pipeline::SymbolicTargetDecl, bool)> =
                 Vec::new();
-            let use_target_declarations = layout::is_cross_target(
-                &std::env::var("TARGET").unwrap_or_default(),
-                &std::env::var("HOST").unwrap_or_default(),
-            );
             let mut saw_target_declarations = false;
             let gc_struct_ids = declared_gc.gc_struct_ids();
             let field0_parents = declared_gc.field0_parent_ids().clone();
@@ -454,6 +455,7 @@ fn build_semantic_program_via_active_frontend(
             for (ord, p) in paths.iter().enumerate() {
                 let mut llbc = majit_charon_reader::Llbc::load(p)
                     .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
+                attach_own_layout_sidecar(&mut llbc, p);
                 llbc.register_rewritten_origportal_fns(rewritten_origportals.iter().cloned());
                 llbc.set_exception_carrier(static_addrs.error_carrier.carrier_path);
                 front::mir::mark_foreign_scope_owners(&llbc, &scope_owning_identities);
@@ -654,6 +656,36 @@ fn symbolic_fnaddr_targets_from(
             }
         })
         .collect()
+}
+
+/// Pair `<crate>.ullbc` with `<crate>.{TARGET}.layouts.ullbc`. Each
+/// artefact reads only its own sidecar; Deduplicated layout ids stay on
+/// the sidecar's tables. Sidecar files in `paths` are loaded as
+/// declaration manifests and are not paired with a nested sidecar.
+#[cfg(feature = "mir-frontend")]
+fn attach_own_layout_sidecar(llbc: &mut majit_charon_reader::Llbc, path: &str) {
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let host = std::env::var("HOST").unwrap_or_default();
+    if !layout::is_cross_target(&target, &host) {
+        return;
+    }
+    if path.ends_with(".layouts.ullbc") {
+        return;
+    }
+    let Some(stem) = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+    else {
+        return;
+    };
+    let sidecar_name = layout::layout_sidecar_filename(stem, &target);
+    let sidecar_path = std::path::Path::new(path).with_file_name(&sidecar_name);
+    if !sidecar_path.is_file() {
+        return;
+    }
+    let sidecar = majit_charon_reader::Llbc::load(&sidecar_path)
+        .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {}: {e}", sidecar_path.display()));
+    llbc.attach_layout_sidecar(sidecar);
 }
 
 #[cfg(feature = "mir-frontend")]

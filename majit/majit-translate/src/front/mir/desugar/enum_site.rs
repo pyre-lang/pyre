@@ -793,14 +793,17 @@ impl<'a> Lowering<'a> {
         &self,
         dest_ty: &TyRef,
         result_var: &Variable,
-    ) -> Option<crate::front::slice_first::SliceFirstSite> {
-        let (option_owner, some_owner, payload_ty) =
-            self.resolve_option_consumer_owners(dest_ty)?;
+    ) -> Result<Option<crate::front::slice_first::SliceFirstSite>, LowerError> {
+        let Some((option_owner, some_owner, payload_ty)) =
+            self.resolve_option_consumer_owners(dest_ty)
+        else {
+            return Ok(None);
+        };
         let niche = self.tyref_is_niche_option_ptr(dest_ty);
         let payload_narrow_root = niche
             .then(|| self.option_niche_payload_class_root(dest_ty))
             .flatten();
-        Some(crate::front::slice_first::SliceFirstSite {
+        Ok(Some(crate::front::slice_first::SliceFirstSite {
             result_var: result_var.clone(),
             access: crate::front::slice_first::SliceAccess::First,
             option_owner,
@@ -812,9 +815,9 @@ impl<'a> Lowering<'a> {
             array_type_id: None,
             object_array_type_id: None,
             string_byte_view: false,
-            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
-            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
-        })
+            some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
+            none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
+        }))
     }
 
     /// Whether the receiver of a recognized slice call is an `as_bytes()` view
@@ -909,7 +912,7 @@ impl<'a> Lowering<'a> {
         result_var: &Variable,
         item_ty: ValueType,
         array_type_id: Option<String>,
-    ) -> Option<crate::front::slice_get::SliceGetSite> {
+    ) -> Result<Option<crate::front::slice_get::SliceGetSite>, LowerError> {
         let Some((option_owner, some_owner, _reference_payload_ty)) =
             self.resolve_option_consumer_owners(dest_ty)
         else {
@@ -918,7 +921,7 @@ impl<'a> Lowering<'a> {
                 "dest-not-a-resolvable-option",
                 &self.graph.name,
             );
-            return None;
+            return Ok(None);
         };
         crate::decline::observe_accept(
             crate::decline::gate::SLICE_GET_SITE,
@@ -929,7 +932,7 @@ impl<'a> Lowering<'a> {
         let payload_narrow_root = niche
             .then(|| self.option_niche_payload_class_root(dest_ty))
             .flatten();
-        Some(crate::front::slice_get::SliceGetSite {
+        Ok(Some(crate::front::slice_get::SliceGetSite {
             result_var: result_var.clone(),
             option_owner,
             some_owner,
@@ -941,9 +944,9 @@ impl<'a> Lowering<'a> {
             payload_narrow_root,
             payload_is_element_addr: false,
             element_byte_size: 0,
-            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
-            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
-        })
+            some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
+            none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
+        }))
     }
 
     /// Resolve a recognized carrier `Result<T, PyError>` combinator
@@ -1014,46 +1017,63 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         result_var: &Variable,
         closure_arg: Variable,
-    ) -> Option<crate::front::checked_arith::CheckedArithOkOrElseSite> {
-        if !crate::front::result_exc::tyref_is_option(recv_ty?, self.llbc)
+    ) -> Result<Option<crate::front::checked_arith::CheckedArithOkOrElseSite>, LowerError> {
+        let Some(recv_ty) = recv_ty else {
+            return Ok(None);
+        };
+        if !crate::front::result_exc::tyref_is_option(recv_ty, self.llbc)
             || !crate::front::result_exc::tyref_is_result(dest_ty, self.llbc)
         {
-            return None;
+            return Ok(None);
         }
-        let env_def_id = self.tyref_ref_adt_def_id(env_ty?)?;
-        let call_once_owner = closure_env_call_once_owner(self.llbc.type_by_id(env_def_id)?);
+        let Some(env_ty) = env_ty else {
+            return Ok(None);
+        };
+        let Some(env_def_id) = self.tyref_ref_adt_def_id(env_ty) else {
+            return Ok(None);
+        };
+        let Some(env_decl) = self.llbc.type_by_id(env_def_id) else {
+            return Ok(None);
+        };
+        let call_once_owner = closure_env_call_once_owner(env_decl);
         let result_suffix = crate::front::result_exc::tyref_result_instantiation_suffix(
             dest_ty,
             self.llbc,
             self.tombstoned_leaves,
         )
         .unwrap_or_default();
-        let ok_ty = self.tyref_adt_type_arg(dest_ty, 0)?;
-        let err_ty = self.tyref_adt_type_arg(dest_ty, 1)?;
-        Some(crate::front::checked_arith::CheckedArithOkOrElseSite {
-            result_var: result_var.clone(),
-            closure_arg,
-            call_once_owner,
-            result_suffix,
-            ok_payload_ty: tyref_enum_payload_value_type(
-                &ok_ty,
-                self.llbc,
-                self.tombstoned_leaves,
-                self.gc_struct_ids,
-                &self.raw_alloc_flavor_structs,
-                self.struct_fields,
-            ),
-            err_payload_ty: tyref_enum_payload_value_type(
-                &err_ty,
-                self.llbc,
-                self.tombstoned_leaves,
-                self.gc_struct_ids,
-                &self.raw_alloc_flavor_structs,
-                self.struct_fields,
-            ),
-            ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok"),
-            err_vsid: self.stamp_variant_vsid(dest_ty, "Err"),
-        })
+        let Some(ok_ty) = self.tyref_adt_type_arg(dest_ty, 0) else {
+            return Ok(None);
+        };
+        let Some(err_ty) = self.tyref_adt_type_arg(dest_ty, 1) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            crate::front::checked_arith::CheckedArithOkOrElseSite {
+                result_var: result_var.clone(),
+                closure_arg,
+                call_once_owner,
+                result_suffix,
+                ok_payload_ty: tyref_enum_payload_value_type(
+                    &ok_ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                ),
+                err_payload_ty: tyref_enum_payload_value_type(
+                    &err_ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                ),
+                ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok")?,
+                err_vsid: self.stamp_variant_vsid(dest_ty, "Err")?,
+            },
+        ))
     }
 
     /// Resolve an unsigned `checked_{add,sub,mul}` call whose result is an
@@ -1070,12 +1090,15 @@ impl<'a> Lowering<'a> {
         result_var: &Variable,
         payload_hint: Option<&TyRef>,
         bits: u32,
-    ) -> Option<crate::front::checked_arith_uint::CheckedArithUintSite> {
+    ) -> Result<Option<crate::front::checked_arith_uint::CheckedArithUintSite>, LowerError> {
         if !crate::front::result_exc::tyref_is_option(dest_ty, self.llbc) {
-            return None;
+            return Ok(None);
         }
-        let (mut option_owner, mut some_owner, payload_ty) =
-            self.resolve_option_dest_owners(dest_ty)?;
+        let Some((mut option_owner, mut some_owner, payload_ty)) =
+            self.resolve_option_dest_owners(dest_ty)
+        else {
+            return Ok(None);
+        };
         // The dest place is often a bare `Option` type_id. The payload
         // type (FunDecl output, or a `usize` operand of `checked_add`)
         // still names the instantiation the `Some` constructor and the
@@ -1086,15 +1109,17 @@ impl<'a> Lowering<'a> {
             &mut option_owner,
             &mut some_owner,
         );
-        Some(crate::front::checked_arith_uint::CheckedArithUintSite {
-            opt: result_var.clone(),
-            option_owner,
-            some_owner,
-            payload_ty,
-            bits,
-            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
-            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
-        })
+        Ok(Some(
+            crate::front::checked_arith_uint::CheckedArithUintSite {
+                opt: result_var.clone(),
+                option_owner,
+                some_owner,
+                payload_ty,
+                bits,
+                some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
+                none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
+            },
+        ))
     }
 
     /// Resolve a `Result::ok()` call whose result is an `Option<Layout>` into a
@@ -1114,28 +1139,41 @@ impl<'a> Lowering<'a> {
         &self,
         dest_ty: &TyRef,
         result_var: &Variable,
-    ) -> Option<crate::front::from_size_align::FromSizeAlignSite> {
+    ) -> Result<Option<crate::front::from_size_align::FromSizeAlignSite>, LowerError> {
         if !crate::front::result_exc::tyref_is_option(dest_ty, self.llbc) {
-            return None;
+            return Ok(None);
         }
-        let (option_owner, some_owner, payload_ty) = self.resolve_option_dest_owners(dest_ty)?;
+        let Some((option_owner, some_owner, payload_ty)) = self.resolve_option_dest_owners(dest_ty)
+        else {
+            return Ok(None);
+        };
         // The `Some` payload must be the opaque `core::alloc::layout::Layout`
         // ADT — this gates recording to the `from_size_align(..).ok()` shape.
-        let payload_ty_ref = self.tyref_adt_type_arg(dest_ty, 0)?;
-        let layout_def_id = self.tyref_adt_def_id(&payload_ty_ref)?;
-        let layout_owner = self.llbc.type_by_id(layout_def_id)?.item_meta.name_path();
+        let Some(payload_ty_ref) = self.tyref_adt_type_arg(dest_ty, 0) else {
+            return Ok(None);
+        };
+        let Some(layout_def_id) = self.tyref_adt_def_id(&payload_ty_ref) else {
+            return Ok(None);
+        };
+        let Some(layout_owner) = self
+            .llbc
+            .type_by_id(layout_def_id)
+            .map(|td| td.item_meta.name_path())
+        else {
+            return Ok(None);
+        };
         if !crate::front::from_size_align::is_layout_adt_owner(&layout_owner) {
-            return None;
+            return Ok(None);
         }
-        Some(crate::front::from_size_align::FromSizeAlignSite {
+        Ok(Some(crate::front::from_size_align::FromSizeAlignSite {
             ok_result: result_var.clone(),
             option_owner,
             some_owner,
             payload_ty,
             layout_owner,
-            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
-            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
-        })
+            some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
+            none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
+        }))
     }
 
     /// Resolve a `Result::expect(res, msg)` call whose result is a by-value
@@ -1175,31 +1213,45 @@ impl<'a> Lowering<'a> {
         &self,
         dest_ty: &TyRef,
         result_var: &Variable,
-    ) -> Option<crate::front::from_size_align::FromSizeAlignCallSite> {
+    ) -> Result<Option<crate::front::from_size_align::FromSizeAlignCallSite>, LowerError> {
         let dest = self.peel_to_option_or_result(dest_ty);
         let dest_ty = dest.as_ref().unwrap_or(dest_ty);
         if !crate::front::result_exc::tyref_is_result(dest_ty, self.llbc) {
-            return None;
+            return Ok(None);
         }
-        let ok_ty = crate::front::result_exc::tyref_result_ok(dest_ty, self.llbc)?;
-        let layout_def_id = self
+        let Some(ok_ty) = crate::front::result_exc::tyref_result_ok(dest_ty, self.llbc) else {
+            return Ok(None);
+        };
+        let Some(layout_def_id) = self
             .tyref_adt_def_id(&ok_ty)
-            .or_else(|| self.tyref_ref_adt_def_id(&ok_ty))?;
-        let layout_owner = self.llbc.type_by_id(layout_def_id)?.item_meta.name_path();
+            .or_else(|| self.tyref_ref_adt_def_id(&ok_ty))
+        else {
+            return Ok(None);
+        };
+        let Some(layout_owner) = self
+            .llbc
+            .type_by_id(layout_def_id)
+            .map(|td| td.item_meta.name_path())
+        else {
+            return Ok(None);
+        };
         if !crate::front::from_size_align::is_layout_adt_owner(&layout_owner) {
-            return None;
+            return Ok(None);
         }
-        let (result_owner, ok_owner, _err_owner, payload_ty, _, _) =
-            self.resolve_result_owners(dest_ty)?;
-        Some(crate::front::from_size_align::FromSizeAlignCallSite {
+        let Some((result_owner, ok_owner, _err_owner, payload_ty, _, _)) =
+            self.resolve_result_owners(dest_ty)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::front::from_size_align::FromSizeAlignCallSite {
             result_var: result_var.clone(),
             result_owner,
             ok_owner,
             layout_owner,
             payload_ty,
-            ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok"),
-            err_vsid: self.stamp_variant_vsid(dest_ty, "Err"),
-        })
+            ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok")?,
+            err_vsid: self.stamp_variant_vsid(dest_ty, "Err")?,
+        }))
     }
 
     /// Resolve a `Layout::size` / `Layout::align` call whose receiver peels
@@ -1320,16 +1372,21 @@ impl<'a> Lowering<'a> {
         &self,
         recv_ty: Option<&TyRef>,
         result_var: &Variable,
-    ) -> Option<ResultTrySite> {
-        let recv_ty = self.peel_to_option_or_result(recv_ty?)?;
+    ) -> Result<Option<ResultTrySite>, LowerError> {
+        let Some(recv_ty) = recv_ty.and_then(|ty| self.peel_to_option_or_result(ty)) else {
+            return Ok(None);
+        };
         if !crate::front::result_exc::tyref_is_result(&recv_ty, self.llbc)
             || self.result_try_excluded(&recv_ty)
         {
-            return None;
+            return Ok(None);
         }
-        let (result_owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
-            self.resolve_result_owners(&recv_ty)?;
-        Some(ResultTrySite {
+        let Some((result_owner, ok_owner, err_owner, ok_ty, err_ty, err_class)) =
+            self.resolve_result_owners(&recv_ty)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ResultTrySite {
             branch_result_var: result_var.clone(),
             result_owner,
             ok_owner,
@@ -1344,9 +1401,9 @@ impl<'a> Lowering<'a> {
             recv_err_ast: crate::front::result_exc::tyref_result_err(&recv_ty, self.llbc)
                 .map(|ty| tyref_to_ast_string(&ty, self.llbc))
                 .unwrap_or_default(),
-            ok_vsid: self.stamp_variant_vsid(&recv_ty, "Ok"),
-            err_vsid: self.stamp_variant_vsid(&recv_ty, "Err"),
-        })
+            ok_vsid: self.stamp_variant_vsid(&recv_ty, "Ok")?,
+            err_vsid: self.stamp_variant_vsid(&recv_ty, "Err")?,
+        }))
     }
 
     /// `Result::branch` whose operand and `ControlFlow` result share a
@@ -1359,22 +1416,26 @@ impl<'a> Lowering<'a> {
         op_kind: OpKind,
         recv_ty: Option<&TyRef>,
         dest_ty: &TyRef,
-    ) -> OpKind {
+    ) -> Result<OpKind, LowerError> {
         let Some(recv_ty) = recv_ty else {
-            return op_kind;
+            return Ok(op_kind);
         };
         if !crate::front::result_exc::tyref_is_result(recv_ty, self.llbc)
             || self.result_try_excluded(recv_ty)
         {
-            return op_kind;
+            return Ok(op_kind);
         }
-        let Some(result_layout) = self.layout_of_tyref(recv_ty) else {
-            return op_kind;
+        let Some(result_layout) = self.layout_of_tyref(recv_ty)? else {
+            return Ok(op_kind);
         };
-        let Some(flow_layout) = self.layout_of_tyref(dest_ty) else {
-            return op_kind;
+        let Some(flow_layout) = self.layout_of_tyref(dest_ty)? else {
+            return Ok(op_kind);
         };
-        rewrite_result_branch_for_layouts(op_kind, Some(&result_layout), Some(&flow_layout))
+        Ok(rewrite_result_branch_for_layouts(
+            op_kind,
+            Some(&result_layout),
+            Some(&flow_layout),
+        ))
     }
 
     /// Record each `Result::branch` variant payload from the Result and
@@ -1385,42 +1446,42 @@ impl<'a> Lowering<'a> {
         kind: OpKind,
         recv_ty: Option<&TyRef>,
         dest_ty: &TyRef,
-    ) -> OpKind {
+    ) -> Result<OpKind, LowerError> {
         let OpKind::Call {
             target,
             args,
             result_ty,
         } = kind
         else {
-            return kind;
+            return Ok(kind);
         };
         let CallTarget::Method { name, .. } = &target else {
-            return OpKind::Call {
+            return Ok(OpKind::Call {
                 target,
                 args,
                 result_ty,
-            };
+            });
         };
         if name != "branch" {
-            return OpKind::Call {
+            return Ok(OpKind::Call {
                 target,
                 args,
                 result_ty,
-            };
+            });
         }
         let Some(recv_ty) = recv_ty else {
-            return OpKind::Call {
+            return Ok(OpKind::Call {
                 target,
                 args,
                 result_ty,
-            };
+            });
         };
         if !crate::front::result_exc::tyref_is_result(recv_ty, self.llbc) {
-            return OpKind::Call {
+            return Ok(OpKind::Call {
                 target,
                 args,
                 result_ty,
-            };
+            });
         }
         // `Result<T, E>::branch` returns
         // `ControlFlow<Result<Infallible, E>, T>`. `Break`'s payload is
@@ -1469,23 +1530,23 @@ impl<'a> Lowering<'a> {
                 &self.raw_alloc_flavor_structs,
                 self.struct_fields,
             ),
-            continue_vsid: self.stamp_variant_vsid(dest_ty, "Continue"),
-            break_vsid: self.stamp_variant_vsid(dest_ty, "Break"),
-            ok_vsid: self.stamp_variant_vsid(recv_ty, "Ok"),
-            err_vsid: self.stamp_variant_vsid(recv_ty, "Err"),
+            continue_vsid: self.stamp_variant_vsid(dest_ty, "Continue")?,
+            break_vsid: self.stamp_variant_vsid(dest_ty, "Break")?,
+            ok_vsid: self.stamp_variant_vsid(recv_ty, "Ok")?,
+            err_vsid: self.stamp_variant_vsid(recv_ty, "Err")?,
         };
-        OpKind::Call {
+        Ok(OpKind::Call {
             target: target.with_branch_payloads(payloads),
             args,
             result_ty,
-        }
+        })
     }
 
     pub(in crate::front::mir) fn stamp_variant_vsid(
         &self,
         ty: &TyRef,
         variant: &str,
-    ) -> Option<majit_ir::descr::StructId> {
+    ) -> Result<Option<majit_ir::descr::StructId>, LowerError> {
         stamp_enum_variant_instance_layout(
             self.llbc,
             ty,
@@ -1500,35 +1561,44 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn layout_of_tyref(
         &self,
         ty: &TyRef,
-    ) -> Option<majit_charon_reader::ullbc::TypeLayout> {
-        let def_id = self
+    ) -> Result<Option<majit_charon_reader::ullbc::TypeLayout>, LowerError> {
+        let Some(def_id) = self
             .tyref_adt_def_id(ty)
-            .or_else(|| self.tyref_ref_adt_def_id(ty))?;
+            .or_else(|| self.tyref_ref_adt_def_id(ty))
+        else {
+            return Ok(None);
+        };
         let target = std::env::var("TARGET").unwrap_or_default();
-        self.llbc
-            .type_by_id(def_id)?
-            .layout_for_target(self.llbc, &target)
+        let Some(td) = self.llbc.type_by_id(def_id) else {
+            return Ok(None);
+        };
+        Ok(td.layout_for_target(self.llbc, &target)?)
     }
 
     pub(in crate::front::mir) fn resolve_result_return_owners(
         &self,
         output_ty: &TyRef,
-    ) -> Option<ResultTryReturnOwners> {
-        let output_ty = self.peel_to_option_or_result(output_ty)?;
+    ) -> Result<Option<ResultTryReturnOwners>, LowerError> {
+        let Some(output_ty) = self.peel_to_option_or_result(output_ty) else {
+            return Ok(None);
+        };
         if !crate::front::result_exc::tyref_is_result(&output_ty, self.llbc) {
-            return None;
+            return Ok(None);
         }
-        let (result_owner, _ok_owner, err_owner, _ok_ty, err_ty, _err_class) =
-            self.resolve_result_owners(&output_ty)?;
-        Some(ResultTryReturnOwners {
+        let Some((result_owner, _ok_owner, err_owner, _ok_ty, err_ty, _err_class)) =
+            self.resolve_result_owners(&output_ty)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ResultTryReturnOwners {
             result_owner,
             err_owner,
             err_ty,
             err_ast: crate::front::result_exc::tyref_result_err(&output_ty, self.llbc)
                 .map(|ty| tyref_to_ast_string(&ty, self.llbc))
                 .unwrap_or_default(),
-            err_vsid: self.stamp_variant_vsid(&output_ty, "Err"),
-        })
+            err_vsid: self.stamp_variant_vsid(&output_ty, "Err")?,
+        }))
     }
 
     pub(in crate::front::mir) fn resolve_result_owners(
@@ -1592,306 +1662,328 @@ impl<'a> Lowering<'a> {
         fn_item_decl: Option<&FunDecl>,
         dest_ty: &TyRef,
         result_var: &Variable,
-    ) -> Option<DiscCombinatorSite> {
-        let recv_ty = self.peel_to_option_or_result(recv_ty?)?;
-        let is_option = crate::front::result_exc::tyref_is_option(&recv_ty, self.llbc);
-        let is_result = crate::front::result_exc::tyref_is_result(&recv_ty, self.llbc);
-        match kind {
-            DiscCombinator::OptionFilter
-            | DiscCombinator::OptionOkOr
-            | DiscCombinator::OptionOkOrElse
-                if !is_option =>
-            {
-                return None;
-            }
-            DiscCombinator::ResultMap
-            | DiscCombinator::ResultAndThen
-            | DiscCombinator::ResultUnwrapOrElse
-            | DiscCombinator::ResultOrElse
-            | DiscCombinator::ResultOk
-            | DiscCombinator::ResultErr
-            | DiscCombinator::ResultIsOk
-            | DiscCombinator::ResultIsErr
-                if !is_result =>
-            {
-                return None;
-            }
-            _ => {}
-        }
-        let carrier_recv = is_result
-            && crate::front::result_exc::tyref_is_result_of_carrier(
-                &recv_ty,
-                self.llbc,
-                self.static_addrs.error_carrier,
-            );
-        if carrier_recv
-            && matches!(
-                kind,
-                DiscCombinator::ResultUnwrapOrElse
+    ) -> Result<Option<DiscCombinatorSite>, LowerError> {
+        let Some((mut site, recv_ty, is_option, ctor)) =
+            (|| -> Option<(DiscCombinatorSite, TyRef, bool, Option<(&FunDecl, TyRef)>)> {
+                let recv_ty = self.peel_to_option_or_result(recv_ty?)?;
+                let is_option = crate::front::result_exc::tyref_is_option(&recv_ty, self.llbc);
+                let is_result = crate::front::result_exc::tyref_is_result(&recv_ty, self.llbc);
+                match kind {
+                    DiscCombinator::OptionFilter
+                    | DiscCombinator::OptionOkOr
+                    | DiscCombinator::OptionOkOrElse
+                        if !is_option =>
+                    {
+                        return None;
+                    }
+                    DiscCombinator::ResultMap
+                    | DiscCombinator::ResultAndThen
+                    | DiscCombinator::ResultUnwrapOrElse
                     | DiscCombinator::ResultOrElse
                     | DiscCombinator::ResultOk
                     | DiscCombinator::ResultErr
-            )
-        {
-            // Carrier Results whose combinator would rebuild a Result shell
-            // are `result_exc`'s domain.  `map`/`and_then` still lower, as an
-            // if/else on the receiver built before `result_exc` runs.
-            return None;
-        }
-
-        let mut site = DiscCombinatorSite {
-            kind,
-            result_var: result_var.clone(),
-            call_args: call_args.to_vec(),
-            recv_owner: String::new(),
-            recv_tag0_owner: String::new(),
-            recv_tag1_owner: String::new(),
-            payload0_ty: ValueType::Ref(None),
-            payload1_ty: ValueType::Ref(None),
-            payload0_class: None,
-            payload1_class: None,
-            payload0_is_raw_u8: false,
-            payload1_is_raw_u8: false,
-            result_owner: String::new(),
-            result_tag0_owner: String::new(),
-            result_tag1_owner: String::new(),
-            result_payload0_ty: ValueType::Ref(None),
-            result_payload1_ty: ValueType::Ref(None),
-            result_payload0_class: None,
-            result_payload1_class: None,
-            call_once_owner: String::new(),
-            fn_item_segments: None,
-            fn_item_ctor: None,
-            args_tuple_suffix: String::new(),
-            call_result_ty: ValueType::Ref(None),
-            call_result_class: None,
-            carrier_recv,
-            recv_niche: false,
-            scalar_niche: false,
-            result_niche: false,
-            result_scalar_niche: false,
-            niche_null_cast: None,
-            int_null: None,
-            recv_tag0_vsid: None,
-            recv_tag1_vsid: None,
-            result_tag0_vsid: None,
-            result_tag1_vsid: None,
-            result_none_vsid: None,
-        };
-
-        if is_option {
-            let (option_owner, some_owner, mut payload_ty) =
-                self.resolve_option_consumer_owners(&recv_ty)?;
-            site.recv_owner = option_owner;
-            site.recv_tag1_owner = some_owner;
-            site.payload1_class = self.option_payload_instance_class_root(&recv_ty);
-            site.recv_niche = self.tyref_is_niche_option_ptr(&recv_ty);
-            let scalar_kind = if site.recv_niche {
-                None
-            } else {
-                option_nonzero_word_kind(&recv_ty, self.llbc)
-            };
-            site.scalar_niche = scalar_kind.is_some();
-            if let Some(kind) = scalar_kind {
-                payload_ty = kind;
-            }
-            site.payload1_ty = payload_ty;
-            site.payload1_is_raw_u8 =
-                crate::front::result_exc::tyref_option_payload(&recv_ty, self.llbc)
-                    .is_some_and(|ty| tyref_is_raw_u8_ptr(&ty, self.llbc));
-            site.niche_null_cast = self.option_niche_null_cast(&recv_ty);
-            site.int_null = self.option_niche_int_null(&recv_ty);
-        } else {
-            let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
-                self.resolve_result_owners(&recv_ty)?;
-            site.recv_owner = owner;
-            site.recv_tag0_owner = ok_owner;
-            site.recv_tag1_owner = err_owner;
-            site.payload0_ty = ok_ty;
-            site.payload1_ty = err_ty;
-            site.payload0_is_raw_u8 =
-                crate::front::result_exc::tyref_result_ok(&recv_ty, self.llbc)
-                    .is_some_and(|ty| tyref_is_raw_u8_ptr(&ty, self.llbc));
-            site.payload1_is_raw_u8 =
-                crate::front::result_exc::tyref_result_err(&recv_ty, self.llbc)
-                    .is_some_and(|ty| tyref_is_raw_u8_ptr(&ty, self.llbc));
-            site.payload0_class = crate::front::result_exc::tyref_result_ok(&recv_ty, self.llbc)
-                .and_then(|ty| {
-                    enum_payload_instance_class_root(&ty, self.llbc, self.tombstoned_leaves)
-                });
-            site.payload1_class = err_class;
-        }
-
-        // Prefer a closure ADT (`call_once(env, (x,))`); a function item has no
-        // ADT def id and is called directly, or built when it is a constructor.
-        let mut fn_item = None;
-        if kind.needs_closure() {
-            match env_ty.and_then(|ty| self.tyref_ref_adt_def_id(ty)) {
-                Some(env_def_id) => {
-                    site.call_once_owner =
-                        closure_env_call_once_owner(self.llbc.type_by_id(env_def_id)?);
-                }
-                None => {
-                    let fd = fn_item_decl?;
-                    let segments = fundecl_fn_item_segments(self.llbc, fd);
-                    if segments.is_empty() {
+                    | DiscCombinator::ResultIsOk
+                    | DiscCombinator::ResultIsErr
+                        if !is_result =>
+                    {
                         return None;
                     }
-                    site.fn_item_segments = Some(segments);
-                    fn_item = Some(fd);
+                    _ => {}
                 }
-            }
-        }
-
-        match kind {
-            DiscCombinator::OptionFilter => {
-                let (option_owner, some_owner, payload_ty) =
-                    self.resolve_option_consumer_owners(dest_ty)?;
-                site.result_owner = option_owner;
-                site.result_tag1_owner = some_owner;
-                site.result_payload1_ty = payload_ty;
-                site.result_payload1_class = self.option_payload_instance_class_root(dest_ty);
-                site.result_niche = self.tyref_is_niche_option_ptr(dest_ty);
-                site.result_scalar_niche =
-                    !site.result_niche && tyref_option_nonzero_scalar(dest_ty, self.llbc);
-                if let Some(cast) = self.option_niche_null_cast(dest_ty) {
-                    site.niche_null_cast = Some(cast);
-                }
-                site.call_result_ty = ValueType::Bool;
-                site.args_tuple_suffix = option_payload_tuple_suffix(&recv_ty, self.llbc);
-            }
-            DiscCombinator::OptionOkOr | DiscCombinator::OptionOkOrElse => {
-                let dest = self.peel_to_option_or_result(dest_ty)?;
-                let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
-                    self.resolve_result_owners(&dest)?;
-                site.result_owner = owner;
-                site.result_tag0_owner = ok_owner;
-                site.result_tag1_owner = err_owner;
-                site.result_payload0_ty = ok_ty;
-                site.result_payload1_ty = err_ty.clone();
-                site.result_payload0_class = site.payload1_class.clone();
-                if kind == DiscCombinator::OptionOkOrElse {
-                    // `F: FnOnce() -> E`.  The None arm calls `f` and wraps
-                    // `E` as `Err`.
-                    site.result_payload1_class = err_class.clone();
-                    site.call_result_ty = err_ty;
-                    site.call_result_class = err_class;
-                } else {
-                    site.result_payload1_class = env_ty
-                        .and_then(|ty| {
-                            self.tyref_peel_ref_to_pointee(ty)
-                                .or_else(|| Some(clone_tyref(ty)))
-                        })
-                        .and_then(|ty| {
-                            enum_payload_instance_class_root(&ty, self.llbc, self.tombstoned_leaves)
-                        });
-                }
-            }
-            DiscCombinator::ResultMap | DiscCombinator::ResultAndThen => {
-                let dest = self.peel_to_option_or_result(dest_ty)?;
-                if !crate::front::result_exc::tyref_is_result(&dest, self.llbc) {
+                let carrier_recv = is_result
+                    && crate::front::result_exc::tyref_is_result_of_carrier(
+                        &recv_ty,
+                        self.llbc,
+                        self.static_addrs.error_carrier,
+                    );
+                if carrier_recv
+                    && matches!(
+                        kind,
+                        DiscCombinator::ResultUnwrapOrElse
+                            | DiscCombinator::ResultOrElse
+                            | DiscCombinator::ResultOk
+                            | DiscCombinator::ResultErr
+                    )
+                {
+                    // Carrier Results whose combinator would rebuild a Result shell
+                    // are `result_exc`'s domain.  `map`/`and_then` still lower, as an
+                    // if/else on the receiver built before `result_exc` runs.
                     return None;
                 }
-                let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
-                    self.resolve_result_owners(&dest)?;
-                site.result_owner = owner;
-                site.result_tag0_owner = ok_owner;
-                site.result_tag1_owner = err_owner;
-                site.result_payload0_ty = ok_ty.clone();
-                site.result_payload1_ty = err_ty;
-                site.result_payload1_class = err_class;
-                if kind == DiscCombinator::ResultMap {
-                    site.call_result_ty = ok_ty;
-                    site.call_result_class = crate::front::result_exc::tyref_result_ok(
-                        &dest, self.llbc,
+
+                let mut site = DiscCombinatorSite {
+                    kind,
+                    result_var: result_var.clone(),
+                    call_args: call_args.to_vec(),
+                    recv_owner: String::new(),
+                    recv_tag0_owner: String::new(),
+                    recv_tag1_owner: String::new(),
+                    payload0_ty: ValueType::Ref(None),
+                    payload1_ty: ValueType::Ref(None),
+                    payload0_class: None,
+                    payload1_class: None,
+                    payload0_is_raw_u8: false,
+                    payload1_is_raw_u8: false,
+                    result_owner: String::new(),
+                    result_tag0_owner: String::new(),
+                    result_tag1_owner: String::new(),
+                    result_payload0_ty: ValueType::Ref(None),
+                    result_payload1_ty: ValueType::Ref(None),
+                    result_payload0_class: None,
+                    result_payload1_class: None,
+                    call_once_owner: String::new(),
+                    fn_item_segments: None,
+                    fn_item_ctor: None,
+                    args_tuple_suffix: String::new(),
+                    call_result_ty: ValueType::Ref(None),
+                    call_result_class: None,
+                    carrier_recv,
+                    recv_niche: false,
+                    scalar_niche: false,
+                    result_niche: false,
+                    result_scalar_niche: false,
+                    niche_null_cast: None,
+                    int_null: None,
+                    recv_tag0_vsid: None,
+                    recv_tag1_vsid: None,
+                    result_tag0_vsid: None,
+                    result_tag1_vsid: None,
+                    result_none_vsid: None,
+                };
+
+                if is_option {
+                    let (option_owner, some_owner, mut payload_ty) =
+                        self.resolve_option_consumer_owners(&recv_ty)?;
+                    site.recv_owner = option_owner;
+                    site.recv_tag1_owner = some_owner;
+                    site.payload1_class = self.option_payload_instance_class_root(&recv_ty);
+                    site.recv_niche = self.tyref_is_niche_option_ptr(&recv_ty);
+                    let scalar_kind = if site.recv_niche {
+                        None
+                    } else {
+                        option_nonzero_word_kind(&recv_ty, self.llbc)
+                    };
+                    site.scalar_niche = scalar_kind.is_some();
+                    if let Some(kind) = scalar_kind {
+                        payload_ty = kind;
+                    }
+                    site.payload1_ty = payload_ty;
+                    site.payload1_is_raw_u8 =
+                        crate::front::result_exc::tyref_option_payload(&recv_ty, self.llbc)
+                            .is_some_and(|ty| tyref_is_raw_u8_ptr(&ty, self.llbc));
+                    site.niche_null_cast = self.option_niche_null_cast(&recv_ty);
+                    site.int_null = self.option_niche_int_null(&recv_ty);
+                } else {
+                    let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
+                        self.resolve_result_owners(&recv_ty)?;
+                    site.recv_owner = owner;
+                    site.recv_tag0_owner = ok_owner;
+                    site.recv_tag1_owner = err_owner;
+                    site.payload0_ty = ok_ty;
+                    site.payload1_ty = err_ty;
+                    site.payload0_is_raw_u8 =
+                        crate::front::result_exc::tyref_result_ok(&recv_ty, self.llbc)
+                            .is_some_and(|ty| tyref_is_raw_u8_ptr(&ty, self.llbc));
+                    site.payload1_is_raw_u8 =
+                        crate::front::result_exc::tyref_result_err(&recv_ty, self.llbc)
+                            .is_some_and(|ty| tyref_is_raw_u8_ptr(&ty, self.llbc));
+                    site.payload0_class = crate::front::result_exc::tyref_result_ok(
+                        &recv_ty, self.llbc,
                     )
                     .and_then(|ty| {
                         enum_payload_instance_class_root(&ty, self.llbc, self.tombstoned_leaves)
                     });
-                    site.result_payload0_class = site.call_result_class.clone();
-                    site.args_tuple_suffix =
-                        crate::front::result_exc::tyref_result_ok(&recv_ty, self.llbc)
-                            .map(|ty| payload_tuple_suffix(&ty, self.llbc))
-                            .unwrap_or_default();
+                    site.payload1_class = err_class;
+                }
+
+                // Prefer a closure ADT (`call_once(env, (x,))`); a function item has no
+                // ADT def id and is called directly, or built when it is a constructor.
+                let mut fn_item = None;
+                if kind.needs_closure() {
+                    match env_ty.and_then(|ty| self.tyref_ref_adt_def_id(ty)) {
+                        Some(env_def_id) => {
+                            site.call_once_owner =
+                                closure_env_call_once_owner(self.llbc.type_by_id(env_def_id)?);
+                        }
+                        None => {
+                            let fd = fn_item_decl?;
+                            let segments = fundecl_fn_item_segments(self.llbc, fd);
+                            if segments.is_empty() {
+                                return None;
+                            }
+                            site.fn_item_segments = Some(segments);
+                            fn_item = Some(fd);
+                        }
+                    }
+                }
+
+                match kind {
+                    DiscCombinator::OptionFilter => {
+                        let (option_owner, some_owner, payload_ty) =
+                            self.resolve_option_consumer_owners(dest_ty)?;
+                        site.result_owner = option_owner;
+                        site.result_tag1_owner = some_owner;
+                        site.result_payload1_ty = payload_ty;
+                        site.result_payload1_class =
+                            self.option_payload_instance_class_root(dest_ty);
+                        site.result_niche = self.tyref_is_niche_option_ptr(dest_ty);
+                        site.result_scalar_niche =
+                            !site.result_niche && tyref_option_nonzero_scalar(dest_ty, self.llbc);
+                        if let Some(cast) = self.option_niche_null_cast(dest_ty) {
+                            site.niche_null_cast = Some(cast);
+                        }
+                        site.call_result_ty = ValueType::Bool;
+                        site.args_tuple_suffix = option_payload_tuple_suffix(&recv_ty, self.llbc);
+                    }
+                    DiscCombinator::OptionOkOr | DiscCombinator::OptionOkOrElse => {
+                        let dest = self.peel_to_option_or_result(dest_ty)?;
+                        let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
+                            self.resolve_result_owners(&dest)?;
+                        site.result_owner = owner;
+                        site.result_tag0_owner = ok_owner;
+                        site.result_tag1_owner = err_owner;
+                        site.result_payload0_ty = ok_ty;
+                        site.result_payload1_ty = err_ty.clone();
+                        site.result_payload0_class = site.payload1_class.clone();
+                        if kind == DiscCombinator::OptionOkOrElse {
+                            // `F: FnOnce() -> E`.  The None arm calls `f` and wraps
+                            // `E` as `Err`.
+                            site.result_payload1_class = err_class.clone();
+                            site.call_result_ty = err_ty;
+                            site.call_result_class = err_class;
+                        } else {
+                            site.result_payload1_class = env_ty
+                                .and_then(|ty| {
+                                    self.tyref_peel_ref_to_pointee(ty)
+                                        .or_else(|| Some(clone_tyref(ty)))
+                                })
+                                .and_then(|ty| {
+                                    enum_payload_instance_class_root(
+                                        &ty,
+                                        self.llbc,
+                                        self.tombstoned_leaves,
+                                    )
+                                });
+                        }
+                    }
+                    DiscCombinator::ResultMap | DiscCombinator::ResultAndThen => {
+                        let dest = self.peel_to_option_or_result(dest_ty)?;
+                        if !crate::front::result_exc::tyref_is_result(&dest, self.llbc) {
+                            return None;
+                        }
+                        let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
+                            self.resolve_result_owners(&dest)?;
+                        site.result_owner = owner;
+                        site.result_tag0_owner = ok_owner;
+                        site.result_tag1_owner = err_owner;
+                        site.result_payload0_ty = ok_ty.clone();
+                        site.result_payload1_ty = err_ty;
+                        site.result_payload1_class = err_class;
+                        if kind == DiscCombinator::ResultMap {
+                            site.call_result_ty = ok_ty;
+                            site.call_result_class =
+                                crate::front::result_exc::tyref_result_ok(&dest, self.llbc)
+                                    .and_then(|ty| {
+                                        enum_payload_instance_class_root(
+                                            &ty,
+                                            self.llbc,
+                                            self.tombstoned_leaves,
+                                        )
+                                    });
+                            site.result_payload0_class = site.call_result_class.clone();
+                            site.args_tuple_suffix =
+                                crate::front::result_exc::tyref_result_ok(&recv_ty, self.llbc)
+                                    .map(|ty| payload_tuple_suffix(&ty, self.llbc))
+                                    .unwrap_or_default();
+                        } else {
+                            site.call_result_ty = self.value_type_of(&dest);
+                            site.args_tuple_suffix =
+                                crate::front::result_exc::tyref_result_ok(&recv_ty, self.llbc)
+                                    .map(|ty| payload_tuple_suffix(&ty, self.llbc))
+                                    .unwrap_or_default();
+                        }
+                    }
+                    DiscCombinator::ResultUnwrapOrElse => {
+                        site.call_result_ty = self.value_type_of(dest_ty);
+                        site.args_tuple_suffix =
+                            crate::front::result_exc::tyref_result_err(&recv_ty, self.llbc)
+                                .map(|ty| payload_tuple_suffix(&ty, self.llbc))
+                                .unwrap_or_default();
+                    }
+                    DiscCombinator::ResultOrElse => {
+                        let dest = self.peel_to_option_or_result(dest_ty)?;
+                        let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
+                            self.resolve_result_owners(&dest)?;
+                        site.result_owner = owner;
+                        site.result_tag0_owner = ok_owner;
+                        site.result_tag1_owner = err_owner;
+                        site.result_payload0_ty = ok_ty;
+                        site.result_payload1_ty = err_ty;
+                        site.result_payload0_class = site.payload0_class.clone();
+                        site.result_payload1_class = err_class;
+                        site.call_result_ty = self.value_type_of(&dest);
+                        site.args_tuple_suffix =
+                            crate::front::result_exc::tyref_result_err(&recv_ty, self.llbc)
+                                .map(|ty| payload_tuple_suffix(&ty, self.llbc))
+                                .unwrap_or_default();
+                    }
+                    DiscCombinator::ResultOk | DiscCombinator::ResultErr => {
+                        let dest = self.peel_to_option_or_result(dest_ty)?;
+                        if !crate::front::result_exc::tyref_is_option(&dest, self.llbc) {
+                            return None;
+                        }
+                        let (option_owner, some_owner, payload_ty) =
+                            self.resolve_option_consumer_owners(&dest)?;
+                        site.result_owner = option_owner;
+                        site.result_tag1_owner = some_owner;
+                        site.result_payload1_ty = payload_ty;
+                        site.result_payload1_class = self.option_payload_instance_class_root(&dest);
+                    }
+                    DiscCombinator::ResultIsOk | DiscCombinator::ResultIsErr => {}
+                }
+                let ctor = if let Some(fd) = fn_item
+                    && fd.is_adt_constructor()
+                {
+                    // The type the constructor builds: the callable's result.
+                    let built = match kind {
+                        DiscCombinator::ResultMap => crate::front::result_exc::tyref_result_ok(
+                            &self.peel_to_option_or_result(dest_ty)?,
+                            self.llbc,
+                        )?,
+                        DiscCombinator::ResultAndThen | DiscCombinator::ResultOrElse => {
+                            self.peel_to_option_or_result(dest_ty)?
+                        }
+                        DiscCombinator::ResultUnwrapOrElse => dest_ty.clone(),
+                        _ => return None,
+                    };
+                    Some((fd, built))
                 } else {
-                    site.call_result_ty = self.value_type_of(&dest);
-                    site.args_tuple_suffix =
-                        crate::front::result_exc::tyref_result_ok(&recv_ty, self.llbc)
-                            .map(|ty| payload_tuple_suffix(&ty, self.llbc))
-                            .unwrap_or_default();
-                }
-            }
-            DiscCombinator::ResultUnwrapOrElse => {
-                site.call_result_ty = self.value_type_of(dest_ty);
-                site.args_tuple_suffix =
-                    crate::front::result_exc::tyref_result_err(&recv_ty, self.llbc)
-                        .map(|ty| payload_tuple_suffix(&ty, self.llbc))
-                        .unwrap_or_default();
-            }
-            DiscCombinator::ResultOrElse => {
-                let dest = self.peel_to_option_or_result(dest_ty)?;
-                let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
-                    self.resolve_result_owners(&dest)?;
-                site.result_owner = owner;
-                site.result_tag0_owner = ok_owner;
-                site.result_tag1_owner = err_owner;
-                site.result_payload0_ty = ok_ty;
-                site.result_payload1_ty = err_ty;
-                site.result_payload0_class = site.payload0_class.clone();
-                site.result_payload1_class = err_class;
-                site.call_result_ty = self.value_type_of(&dest);
-                site.args_tuple_suffix =
-                    crate::front::result_exc::tyref_result_err(&recv_ty, self.llbc)
-                        .map(|ty| payload_tuple_suffix(&ty, self.llbc))
-                        .unwrap_or_default();
-            }
-            DiscCombinator::ResultOk | DiscCombinator::ResultErr => {
-                let dest = self.peel_to_option_or_result(dest_ty)?;
-                if !crate::front::result_exc::tyref_is_option(&dest, self.llbc) {
-                    return None;
-                }
-                let (option_owner, some_owner, payload_ty) =
-                    self.resolve_option_consumer_owners(&dest)?;
-                site.result_owner = option_owner;
-                site.result_tag1_owner = some_owner;
-                site.result_payload1_ty = payload_ty;
-                site.result_payload1_class = self.option_payload_instance_class_root(&dest);
-            }
-            DiscCombinator::ResultIsOk | DiscCombinator::ResultIsErr => {}
-        }
-        if let Some(fd) = fn_item
-            && fd.is_adt_constructor()
-        {
-            // The type the constructor builds: the callable's result.
-            let built = match kind {
-                DiscCombinator::ResultMap => crate::front::result_exc::tyref_result_ok(
-                    &self.peel_to_option_or_result(dest_ty)?,
-                    self.llbc,
-                )?,
-                DiscCombinator::ResultAndThen | DiscCombinator::ResultOrElse => {
-                    self.peel_to_option_or_result(dest_ty)?
-                }
-                DiscCombinator::ResultUnwrapOrElse => dest_ty.clone(),
-                _ => return None,
-            };
-            site.fn_item_ctor = Some(self.constructor_fn_item_shape(fd, &built)?);
+                    None
+                };
+                Some((site, recv_ty, is_option, ctor))
+            })()
+        else {
+            return Ok(None);
+        };
+        if let Some((fd, built)) = ctor {
+            site.fn_item_ctor = self.constructor_fn_item_shape(fd, &built)?;
         }
         if is_option {
-            site.recv_tag1_vsid = self.stamp_variant_vsid(&recv_ty, "Some");
+            site.recv_tag1_vsid = self.stamp_variant_vsid(&recv_ty, "Some")?;
         } else {
-            site.recv_tag0_vsid = self.stamp_variant_vsid(&recv_ty, "Ok");
-            site.recv_tag1_vsid = self.stamp_variant_vsid(&recv_ty, "Err");
+            site.recv_tag0_vsid = self.stamp_variant_vsid(&recv_ty, "Ok")?;
+            site.recv_tag1_vsid = self.stamp_variant_vsid(&recv_ty, "Err")?;
         }
         if let Some(dest) = self.peel_to_option_or_result(dest_ty) {
             if crate::front::result_exc::tyref_is_option(&dest, self.llbc) {
-                site.result_tag1_vsid = self.stamp_variant_vsid(&dest, "Some");
-                site.result_none_vsid = self.stamp_variant_vsid(&dest, "None");
+                site.result_tag1_vsid = self.stamp_variant_vsid(&dest, "Some")?;
+                site.result_none_vsid = self.stamp_variant_vsid(&dest, "None")?;
             } else if crate::front::result_exc::tyref_is_result(&dest, self.llbc) {
-                site.result_tag0_vsid = self.stamp_variant_vsid(&dest, "Ok");
-                site.result_tag1_vsid = self.stamp_variant_vsid(&dest, "Err");
+                site.result_tag0_vsid = self.stamp_variant_vsid(&dest, "Ok")?;
+                site.result_tag1_vsid = self.stamp_variant_vsid(&dest, "Err")?;
             }
         }
-        Some(site)
+        Ok(Some(site))
     }
 
     /// Resolve `Option::ok_or_else(opt, closure) -> Result<T, E>` for the
@@ -1907,8 +1999,10 @@ impl<'a> Lowering<'a> {
         env_ty: Option<&TyRef>,
         dest_ty: &TyRef,
         result_var: &Variable,
-    ) -> Option<crate::front::result_exc::OptionOkOrElseTrySite> {
-        let recv_ty = recv_ty?;
+    ) -> Result<Option<crate::front::result_exc::OptionOkOrElseTrySite>, LowerError> {
+        let Some(recv_ty) = recv_ty else {
+            return Ok(None);
+        };
         if !crate::front::result_exc::tyref_is_option(recv_ty, self.llbc)
             || !crate::front::result_exc::tyref_is_result_of_carrier(
                 dest_ty,
@@ -1916,21 +2010,32 @@ impl<'a> Lowering<'a> {
                 self.static_addrs.error_carrier,
             )
         {
-            return None;
+            return Ok(None);
         }
-        let (option_owner, some_owner, mut payload_ty) =
-            self.resolve_option_consumer_owners(recv_ty)?;
+        let Some((option_owner, some_owner, mut payload_ty)) =
+            self.resolve_option_consumer_owners(recv_ty)
+        else {
+            return Ok(None);
+        };
         let scalar_kind = option_nonzero_word_kind(recv_ty, self.llbc);
         let scalar_niche = scalar_kind.is_some();
         if let Some(kind) = scalar_kind {
             payload_ty = kind;
         }
-        let env_def_id = self.tyref_ref_adt_def_id(env_ty?)?;
-        let call_once_owner = closure_env_call_once_owner(self.llbc.type_by_id(env_def_id)?);
+        let Some(env_ty) = env_ty else {
+            return Ok(None);
+        };
+        let Some(env_def_id) = self.tyref_ref_adt_def_id(env_ty) else {
+            return Ok(None);
+        };
+        let Some(env_decl) = self.llbc.type_by_id(env_def_id) else {
+            return Ok(None);
+        };
+        let call_once_owner = closure_env_call_once_owner(env_decl);
         let error_ty = crate::front::result_exc::tyref_result_err(dest_ty, self.llbc)
             .map(|ty| self.value_type_of(&ty))
             .unwrap_or(ValueType::Ref(None));
-        Some(crate::front::result_exc::OptionOkOrElseTrySite {
+        Ok(Some(crate::front::result_exc::OptionOkOrElseTrySite {
             result_var: result_var.clone(),
             option_owner,
             some_owner,
@@ -1943,10 +2048,10 @@ impl<'a> Lowering<'a> {
             scalar_niche,
             niche_int_null: self.option_niche_int_null(recv_ty),
             niche_null_cast: self.option_niche_null_cast(recv_ty),
-            some_vsid: self.stamp_variant_vsid(recv_ty, "Some"),
-            ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok"),
-            err_vsid: self.stamp_variant_vsid(dest_ty, "Err"),
-        })
+            some_vsid: self.stamp_variant_vsid(recv_ty, "Some")?,
+            ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok")?,
+            err_vsid: self.stamp_variant_vsid(dest_ty, "Err")?,
+        }))
     }
 
     /// Resolve a dest-is-carrier `map_err` into the owners and payload
@@ -1958,111 +2063,120 @@ impl<'a> Lowering<'a> {
         fn_item: Option<&[String]>,
         dest_ty: &TyRef,
         result_var: &Variable,
-    ) -> Option<crate::front::result_map_err::ResultMapErrSite> {
-        let recv_ty = recv_ty?;
-        let recv_ok = crate::front::result_exc::tyref_result_ok(recv_ty, self.llbc)?;
-        let recv_err = crate::front::result_exc::tyref_result_err(recv_ty, self.llbc)?;
-        let dest_ok = crate::front::result_exc::tyref_result_ok(dest_ty, self.llbc)?;
-        let dest_err = crate::front::result_exc::tyref_result_err(dest_ty, self.llbc)?;
+    ) -> Result<Option<crate::front::result_map_err::ResultMapErrSite>, LowerError> {
+        let Some(recv_ty) = recv_ty else {
+            return Ok(None);
+        };
+        let Some(mut site) = (|| -> Option<crate::front::result_map_err::ResultMapErrSite> {
+            let recv_ok = crate::front::result_exc::tyref_result_ok(recv_ty, self.llbc)?;
+            let recv_err = crate::front::result_exc::tyref_result_err(recv_ty, self.llbc)?;
+            let dest_ok = crate::front::result_exc::tyref_result_ok(dest_ty, self.llbc)?;
+            let dest_err = crate::front::result_exc::tyref_result_err(dest_ty, self.llbc)?;
 
-        let recv_decl = self.llbc.type_by_id(self.tyref_adt_def_id(recv_ty)?)?;
-        let dest_decl = self.llbc.type_by_id(self.tyref_adt_def_id(dest_ty)?)?;
-        let receiver_owner = format!(
-            "{}{}",
-            recv_decl.item_meta.name_path_str(),
-            tyref_enum_instantiation_suffix(recv_ty, self.llbc, self.tombstoned_leaves)
-        );
-        let result_owner = format!(
-            "{}{}",
-            dest_decl.item_meta.name_path_str(),
-            tyref_enum_instantiation_suffix(dest_ty, self.llbc, self.tombstoned_leaves)
-        );
-        let receiver_ok_owner = Self::tagged_pair_payload_owner(recv_decl, &receiver_owner, 0)?;
-        let receiver_err_owner = Self::tagged_pair_payload_owner(recv_decl, &receiver_owner, 1)?;
-        let result_err_owner = Self::tagged_pair_payload_owner(dest_decl, &result_owner, 1)?;
-        // `map_err(named_fn)` passes a function item, which has no closure
-        // ADT. `map_err(|e| …)` passes the closure env.
-        let (call_once_owner, fn_item_segments, closure_env_is_trivially_dropless) =
-            if let Some(env_ty) = env_ty {
-                let env_decl = self.llbc.type_by_id(self.tyref_ref_adt_def_id(env_ty)?)?;
-                (
-                    closure_env_call_once_owner(env_decl),
-                    None,
-                    self.type_decl_is_trivially_dropless(env_decl, 0),
-                )
-            } else {
-                let segments = fn_item?.to_vec();
-                (String::new(), Some(segments), true)
-            };
+            let recv_decl = self.llbc.type_by_id(self.tyref_adt_def_id(recv_ty)?)?;
+            let dest_decl = self.llbc.type_by_id(self.tyref_adt_def_id(dest_ty)?)?;
+            let receiver_owner = format!(
+                "{}{}",
+                recv_decl.item_meta.name_path_str(),
+                tyref_enum_instantiation_suffix(recv_ty, self.llbc, self.tombstoned_leaves)
+            );
+            let result_owner = format!(
+                "{}{}",
+                dest_decl.item_meta.name_path_str(),
+                tyref_enum_instantiation_suffix(dest_ty, self.llbc, self.tombstoned_leaves)
+            );
+            let receiver_ok_owner = Self::tagged_pair_payload_owner(recv_decl, &receiver_owner, 0)?;
+            let receiver_err_owner =
+                Self::tagged_pair_payload_owner(recv_decl, &receiver_owner, 1)?;
+            let result_err_owner = Self::tagged_pair_payload_owner(dest_decl, &result_owner, 1)?;
+            // `map_err(named_fn)` passes a function item, which has no closure
+            // ADT. `map_err(|e| …)` passes the closure env.
+            let (call_once_owner, fn_item_segments, closure_env_is_trivially_dropless) =
+                if let Some(env_ty) = env_ty {
+                    let env_decl = self.llbc.type_by_id(self.tyref_ref_adt_def_id(env_ty)?)?;
+                    (
+                        closure_env_call_once_owner(env_decl),
+                        None,
+                        self.type_decl_is_trivially_dropless(env_decl, 0),
+                    )
+                } else {
+                    let segments = fn_item?.to_vec();
+                    (String::new(), Some(segments), true)
+                };
 
-        // Carrier Ok forwards T; dest Ok is not rebuilt. Still register
-        // that instantiation STRUCT (`getinstancerepr` on first meeting).
-        let _ = self.stamp_variant_vsid(dest_ty, "Ok");
-        Some(crate::front::result_map_err::ResultMapErrSite {
-            result_var: result_var.clone(),
-            receiver_owner,
-            receiver_ok_owner,
-            receiver_err_owner,
-            result_owner,
-            result_err_owner,
-            call_once_owner,
-            ok_ty: if crate::front::result_exc::tyref_result_ok_is_unit(recv_ty, self.llbc)
-                || is_unit_type(&recv_ok, self.llbc)
-                || tyref_is_void_zst(&recv_ok, self.llbc)
-            {
-                // `()` is `lltype.Void`. `tyref_to_value_type` and
-                // `result_exc` `unit_ok` / `widen_unit_return_to_void`
-                // keep unit Ok as Void (`exceptiontransform.py`).
-                // `tyref_result_ok_is_unit` reads the Ok slot as `"()"`.
-                ValueType::Void
-            } else {
-                tyref_enum_payload_value_type(
-                    &recv_ok,
+            Some(crate::front::result_map_err::ResultMapErrSite {
+                result_var: result_var.clone(),
+                receiver_owner,
+                receiver_ok_owner,
+                receiver_err_owner,
+                result_owner,
+                result_err_owner,
+                call_once_owner,
+                ok_ty: if crate::front::result_exc::tyref_result_ok_is_unit(recv_ty, self.llbc)
+                    || is_unit_type(&recv_ok, self.llbc)
+                    || tyref_is_void_zst(&recv_ok, self.llbc)
+                {
+                    // `()` is `lltype.Void`. `tyref_to_value_type` and
+                    // `result_exc` `unit_ok` / `widen_unit_return_to_void`
+                    // keep unit Ok as Void (`exceptiontransform.py`).
+                    // `tyref_result_ok_is_unit` reads the Ok slot as `"()"`.
+                    ValueType::Void
+                } else {
+                    tyref_enum_payload_value_type(
+                        &recv_ok,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                },
+                ok_class_root: enum_payload_instance_class_root(
+                    &dest_ok,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                ),
+                err_ty: tyref_enum_payload_value_type(
+                    &recv_err,
                     self.llbc,
                     self.tombstoned_leaves,
                     self.gc_struct_ids,
                     &self.raw_alloc_flavor_structs,
                     self.struct_fields,
-                )
-            },
-            ok_class_root: enum_payload_instance_class_root(
-                &dest_ok,
-                self.llbc,
-                self.tombstoned_leaves,
-            ),
-            err_ty: tyref_enum_payload_value_type(
-                &recv_err,
-                self.llbc,
-                self.tombstoned_leaves,
-                self.gc_struct_ids,
-                &self.raw_alloc_flavor_structs,
-                self.struct_fields,
-            ),
-            err_class_root: enum_payload_instance_class_root(
-                &recv_err,
-                self.llbc,
-                self.tombstoned_leaves,
-            ),
-            mapped_err_ty: tyref_enum_payload_value_type(
-                &dest_err,
-                self.llbc,
-                self.tombstoned_leaves,
-                self.gc_struct_ids,
-                &self.raw_alloc_flavor_structs,
-                self.struct_fields,
-            ),
-            mapped_err_class_root: enum_payload_instance_class_root(
-                &dest_err,
-                self.llbc,
-                self.tombstoned_leaves,
-            ),
-            args_tuple_suffix: payload_tuple_suffix(&recv_err, self.llbc),
-            fn_item_segments,
-            closure_env_is_trivially_dropless,
-            receiver_ok_vsid: self.stamp_variant_vsid(recv_ty, "Ok"),
-            receiver_err_vsid: self.stamp_variant_vsid(recv_ty, "Err"),
-            result_err_vsid: self.stamp_variant_vsid(dest_ty, "Err"),
-        })
+                ),
+                err_class_root: enum_payload_instance_class_root(
+                    &recv_err,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                ),
+                mapped_err_ty: tyref_enum_payload_value_type(
+                    &dest_err,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                ),
+                mapped_err_class_root: enum_payload_instance_class_root(
+                    &dest_err,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                ),
+                args_tuple_suffix: payload_tuple_suffix(&recv_err, self.llbc),
+                fn_item_segments,
+                closure_env_is_trivially_dropless,
+                receiver_ok_vsid: None,
+                receiver_err_vsid: None,
+                result_err_vsid: None,
+            })
+        })() else {
+            return Ok(None);
+        };
+        let _ = self.stamp_variant_vsid(dest_ty, "Ok")?;
+        site.receiver_ok_vsid = self.stamp_variant_vsid(recv_ty, "Ok")?;
+        site.receiver_err_vsid = self.stamp_variant_vsid(recv_ty, "Err")?;
+        site.result_err_vsid = self.stamp_variant_vsid(dest_ty, "Err")?;
+        Ok(Some(site))
     }
 
     /// Conservative `needs_drop::<ClosureEnv>() == false` projection for the
@@ -3936,29 +4050,32 @@ impl<'a> Lowering<'a> {
         &self,
         option_ty: &TyRef,
         dest_local: Option<usize>,
-    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::InteriorPtr> {
+    ) -> Result<Option<crate::translator::rtyper::lltypesystem::lltype::InteriorPtr>, LowerError>
+    {
         if !tyref_option_remaining_pointer_slot(option_ty, self.llbc)
             && !tyref_option_tuple_unique_remaining_pointer(option_ty, self.llbc)
             && !tyref_option_tuple_unique_mut_ref(option_ty, self.llbc)
             && !tyref_option_mut_ref(option_ty, self.llbc)
         {
-            return None;
+            return Ok(None);
         }
-        let local = dest_local?;
+        let Some(local) = dest_local else {
+            return Ok(None);
+        };
         let mut found = None;
         for leftover in leftover_field_places_of_local(self.body, self.llbc, local) {
-            let Some(interior) = self.array_leftover_interior_ptr(&leftover) else {
+            let Some(interior) = self.array_leftover_interior_ptr(&leftover)? else {
                 continue;
             };
             if let Some(prev) = &found {
                 if prev != &interior {
-                    return None;
+                    return Ok(None);
                 }
             } else {
                 found = Some(interior);
             }
         }
-        found
+        Ok(found)
     }
 
     /// InteriorPtr TYPE of an array leftover Field place
@@ -3966,29 +4083,38 @@ impl<'a> Lowering<'a> {
     fn array_leftover_interior_ptr(
         &self,
         place: &Place,
-    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::InteriorPtr> {
+    ) -> Result<Option<crate::translator::rtyper::lltypesystem::lltype::InteriorPtr>, LowerError>
+    {
         use crate::translator::rtyper::lltypesystem::lltype::{
             InteriorOffset, InteriorPtr, LowLevelType,
         };
         let PlaceKind::Projection(inner, elem) = &place.kind else {
-            return None;
+            return Ok(None);
         };
-        let payload = elem.field_payload()?;
-        let (owner_root, _, _, _, _) = self.resolve_adt_field(&inner.ty, payload)?;
+        let Some(payload) = elem.field_payload() else {
+            return Ok(None);
+        };
+        let Some((owner_root, _, _, _, _)) = self.resolve_adt_field(&inner.ty, payload)? else {
+            return Ok(None);
+        };
         if spelling_path_is_declared_gc(self.gc_struct_ids, &owner_root) {
-            return None;
+            return Ok(None);
         }
-        let reg = self.struct_fields?;
-        let gcarray = gcarray_of_bound_struct_item(reg, &owner_root)?;
+        let Some(reg) = self.struct_fields else {
+            return Ok(None);
+        };
+        let Some(gcarray) = gcarray_of_bound_struct_item(reg, &owner_root) else {
+            return Ok(None);
+        };
         let of = match &gcarray.OF {
             LowLevelType::Struct(_) => gcarray.OF.clone(),
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(InteriorPtr {
+        Ok(Some(InteriorPtr {
             PARENTTYPE: Box::new(LowLevelType::Array(Box::new(gcarray))),
             TO: Box::new(of),
             offsets: vec![InteriorOffset::Index(0)],
-        })
+        }))
     }
 
     /// `FromResidual::from_residual` of remaining-pointer `Option<&mut V>`
@@ -4012,12 +4138,12 @@ impl<'a> Lowering<'a> {
             return Ok(false);
         }
         if self
-            .remaining_pointer_option_none_interior_ptr(&call.dest.ty, Some(dest_local))
+            .remaining_pointer_option_none_interior_ptr(&call.dest.ty, Some(dest_local))?
             .is_none()
         {
             return Ok(false);
         }
-        let nullc = self.push_niche_null_ptr(mir_bb, &call.dest.ty, Some(dest_local));
+        let nullc = self.push_niche_null_ptr(mir_bb, &call.dest.ty, Some(dest_local))?;
         self.local_var[dest_local] = Some(LocalValue::One(nullc));
         let bb_id = self.emit_bb(mir_bb);
         let target_bb = self.block_id[target];
@@ -4047,7 +4173,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         option_ty: &TyRef,
         dest_local: Option<usize>,
-    ) -> Variable {
+    ) -> Result<Variable, LowerError> {
         let bb_id = self.emit_bb(mir_bb);
         // Overlay raw-struct payload (`*mut SomeRawStruct`): the Some
         // arm is `cast_int_to_ptr(PTR, addr)` from
@@ -4060,7 +4186,7 @@ impl<'a> Lowering<'a> {
                 crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
             )
         {
-            return emit_typed_nullptr(&mut self.graph, bb_id, ptr);
+            return Ok(emit_typed_nullptr(&mut self.graph, bb_id, ptr));
         }
         // Remaining-pointer `Option<&mut V>` / `Option<&T>` whose Some
         // is an array leftover (`entries[i].value`): None is
@@ -4070,11 +4196,11 @@ impl<'a> Lowering<'a> {
         // `history.py` `getkind` rejects `InteriorPtr`. Instance leftover
         // (`&mut owner.value`) keeps classdef-less `null_mut`.
         if let Some(interior) =
-            self.remaining_pointer_option_none_interior_ptr(option_ty, dest_local)
+            self.remaining_pointer_option_none_interior_ptr(option_ty, dest_local)?
         {
             use crate::translator::rtyper::rmodel::{InteriorPtrRepr, Repr};
             let ll = InteriorPtrRepr::new(interior).lowleveltype().clone();
-            return emit_typed_nullptr(&mut self.graph, bb_id, ll);
+            return Ok(emit_typed_nullptr(&mut self.graph, bb_id, ll));
         }
         // `Option<*mut c_void>` / `*mut c_void` is `rffi.VOIDP`
         // (`rffi.py` `VOIDP`). None is `cast_int_to_ptr(VOIDP, 0)`
@@ -4086,7 +4212,7 @@ impl<'a> Lowering<'a> {
             || crate::front::result_exc::tyref_option_payload(option_ty, self.llbc)
                 .is_some_and(|payload| tyref_is_raw_c_void_ptr(&payload, self.llbc))
         {
-            return emit_voidp_nullptr(&mut self.graph, bb_id);
+            return Ok(emit_voidp_nullptr(&mut self.graph, bb_id));
         }
         // Int-banked niche (`Option<fn>` / raw Address): `rnone.py`
         // `rtype_is_None` compares against a null of the operand's own
@@ -4096,15 +4222,16 @@ impl<'a> Lowering<'a> {
         // raw-address niche uses `null_raw` of the pointee (`lltype.nullptr`)
         // or `llmemory.NULL` when the payload has no named type.
         if let Some(int_null) = self.option_niche_int_null(option_ty) {
-            return int_null.push(&mut self.graph, bb_id);
+            return Ok(int_null.push(&mut self.graph, bb_id));
         }
         // `null()` / `null_mut()` of `*u8` is `lltype.nullptr(CCHARP.TO)`
         // (`rffi.py` `CCHARP`), a typed null Ptr constant.
         if tyref_is_raw_u8_ptr(option_ty, self.llbc) {
-            return emit_ccharp_nullptr(&mut self.graph, bb_id);
+            return Ok(emit_ccharp_nullptr(&mut self.graph, bb_id));
         }
-        self.graph
-            .push_niche_null(bb_id, self.option_niche_null_cast(option_ty).as_ref())
+        Ok(self
+            .graph
+            .push_niche_null(bb_id, self.option_niche_null_cast(option_ty).as_ref()))
     }
 }
 

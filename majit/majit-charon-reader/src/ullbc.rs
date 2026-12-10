@@ -1414,57 +1414,35 @@ impl TypeDecl {
             .as_deref()
     }
 
-    /// Project the per-target layout, selecting the entry whose target
-    /// triple equals `target`, or the sole entry when exactly one is
-    /// present (single-target extraction). Returns `None` when layout is
-    /// absent, unparseable, or no entry matches — callers fall back to
-    /// the heuristic layout provider.
+    /// Project the per-target layout.
     ///
-    /// `size` / `align` whose `chosen` value is a `Deduplicated` constant
-    /// are resolved through `llbc`'s const table.
-    pub fn layout_for_target(&self, llbc: &crate::Llbc, target: &str) -> Option<TypeLayout> {
-        let mut layout = select_target_layout(self.layout_entries()?, target)?.clone();
-        if layout.size.is_none() {
-            layout.size = self
-                .layout_exprs()
-                .and_then(|v| layout_measure(llbc, v, target, "size"));
-        }
-        if layout.align.is_none() {
-            layout.align = self
-                .layout_exprs()
-                .and_then(|v| layout_measure(llbc, v, target, "align"));
-        }
-        if layout
-            .variant_layouts
-            .iter()
-            .any(|variant| variant.field_offsets.contains(&UNRESOLVED_OFFSET))
-            && let Some(rows) = self
-                .layout_exprs()
-                .and_then(|v| resolved_field_offset_rows(llbc, v, target))
-            && rows.len() == layout.variant_layouts.len()
-        {
-            for (variant, row) in layout.variant_layouts.iter_mut().zip(rows) {
-                variant.field_offsets = row;
-            }
-        }
-        if layout
-            .variant_layouts
-            .iter()
-            .any(|variant| variant.field_offsets.contains(&UNRESOLVED_OFFSET))
-        {
-            return None;
-        }
-        Some(layout)
+    /// One class ([`Self::layout_class_for_target`]) decides the numbers:
+    /// TargetResolved → `Ok(Some)`;
+    /// UnresolvedEverywhere → `Ok(None)`, the native missing-layout path;
+    /// PresentUnresolvedOnTarget → panic naming `crate::type`;
+    /// AbsentOnTarget → `Err(LayoutUseError::AbsentOnTarget)`.
+    /// Harvest enumeration maps that `Err` to no layout itself.
+    /// Native (`target` empty or equal to `HOST`) is TargetResolved or
+    /// UnresolvedEverywhere only and never returns `Err`.
+    pub fn layout_for_target(
+        &self,
+        llbc: &crate::Llbc,
+        target: &str,
+    ) -> Result<Option<TypeLayout>, LayoutUseError> {
+        finish_layout_use(
+            llbc,
+            self,
+            target,
+            classify_projected(self, llbc, target, project_type_layout),
+        )
     }
 
     /// Whether Charon recorded a layout row whose key equals `target`.
     ///
     /// An empty `target` is the sole-extraction case (`TARGET` unset) and
-    /// matches. A non-empty `target` matches only an explicit key: the
-    /// sole-entry fallback in [`Self::layout_for_target`] still feeds the
-    /// codewriter for types with no field rows (`alloc::layout::Layout`),
-    /// but `llmemory.offsetof` of an instantiated STRUCT must not be a
-    /// foreign triple's offsets (`lltype.Signed` is WORD).
+    /// matches. A non-empty `target` matches only an explicit key on this
+    /// TypeDecl's JSON (the paired sidecar is consulted by
+    /// [`Self::layout_for_target`], not here).
     pub fn has_layout_entry_for(&self, target: &str) -> bool {
         let Some(raw) = self.layout.as_ref() else {
             return target.is_empty();
@@ -1475,24 +1453,25 @@ impl TypeDecl {
     /// Byte size and alignment, even when a field offset is still a
     /// deduplicated expression. `size_of` / `align_of` only need these two
     /// words; [`Self::layout_for_target`] refuses the whole layout when an
-    /// offset did not resolve.
+    /// offset did not resolve. Same four-class lookup as
+    /// [`Self::layout_for_target`].
     pub fn size_align_for_target(
         &self,
         llbc: &crate::Llbc,
         target: &str,
-    ) -> Option<(Option<u64>, Option<u64>)> {
-        let mut layout = select_target_layout(self.layout_entries()?, target)?.clone();
-        if layout.size.is_none() {
-            layout.size = self
-                .layout_exprs()
-                .and_then(|v| layout_measure(llbc, v, target, "size"));
-        }
-        if layout.align.is_none() {
-            layout.align = self
-                .layout_exprs()
-                .and_then(|v| layout_measure(llbc, v, target, "align"));
-        }
-        (layout.size.is_some() || layout.align.is_some()).then_some((layout.size, layout.align))
+    ) -> Result<Option<(Option<u64>, Option<u64>)>, LayoutUseError> {
+        finish_layout_use(
+            llbc,
+            self,
+            target,
+            classify_projected(self, llbc, target, project_size_align),
+        )
+    }
+
+    /// Four-class layout lookup for `target` against this artefact's own
+    /// sidecar. No numbers, no mode flag, no host fallback.
+    pub fn layout_class_for_target(&self, llbc: &crate::Llbc, target: &str) -> LayoutClass {
+        classify_projected(self, llbc, target, project_type_layout).0
     }
 
     /// Whether every emitted target layout records `#[repr(transparent)]`.
@@ -1533,13 +1512,242 @@ fn parse_layout_json<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
     T::deserialize(&mut de).ok()
 }
 
-/// The entry keyed `target`, else the only entry.
-fn select_target_layout<'a>(entries: &'a [TargetLayout], target: &str) -> Option<&'a TypeLayout> {
-    entries
+/// Build-script / cargo `HOST` triple. Native prepass has `TARGET == HOST`;
+/// a cross prepass (wasm32 guest) has a distinct `TARGET`.
+fn layout_request_host() -> String {
+    std::env::var("HOST").unwrap_or_default()
+}
+
+fn is_native_layout_request(target: &str, host: &str) -> bool {
+    target.is_empty() || target == host
+}
+
+/// The entry keyed `target`, else the sole entry when `target` is empty or
+/// equals `host`. A cross target with no matching key is missing.
+fn select_by_target_key<'a, T>(
+    entries: &'a [T],
+    target: &str,
+    host: &str,
+    key_of: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    if entries.is_empty() {
+        return None;
+    }
+    if let Some(entry) = entries.iter().find(|entry| key_of(entry) == target) {
+        return Some(entry);
+    }
+    (is_native_layout_request(target, host) && entries.len() == 1).then_some(&entries[0])
+}
+
+fn select_target_layout<'a>(
+    entries: &'a [TargetLayout],
+    target: &str,
+    host: &str,
+) -> Option<&'a TypeLayout> {
+    select_by_target_key(entries, target, host, |entry| entry.key.as_str())
+        .map(|entry| &entry.value)
+}
+
+/// Four-class layout lookup for a requested target versus this artefact's
+/// own sidecar. Callers map the class; the predicate has no mode flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutClass {
+    TargetResolved,
+    UnresolvedEverywhere,
+    PresentUnresolvedOnTarget,
+    AbsentOnTarget,
+}
+
+/// A use of a type that has no TypeDecl on the requested target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutUseError {
+    AbsentOnTarget { type_name: String, target: String },
+}
+
+impl std::fmt::Display for LayoutUseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LayoutUseError::AbsentOnTarget { type_name, .. } => {
+                write!(f, "absent on target: {type_name}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LayoutUseError {}
+
+enum EntryStatus<T> {
+    Resolved(T),
+    Unresolved,
+    Missing,
+}
+
+fn qualified_type_name(llbc: &crate::Llbc, td: &TypeDecl) -> String {
+    format!("{}::{}", llbc.crate_name(), td.item_meta.name_path_str())
+}
+
+fn finish_layout_use<T>(
+    llbc: &crate::Llbc,
+    td: &TypeDecl,
+    target: &str,
+    (class, value): (LayoutClass, Option<T>),
+) -> Result<Option<T>, LayoutUseError> {
+    match class {
+        LayoutClass::TargetResolved => Ok(value),
+        LayoutClass::UnresolvedEverywhere => Ok(None),
+        LayoutClass::PresentUnresolvedOnTarget => panic!(
+            "present-unresolved on target for {}",
+            qualified_type_name(llbc, td)
+        ),
+        LayoutClass::AbsentOnTarget => Err(LayoutUseError::AbsentOnTarget {
+            type_name: qualified_type_name(llbc, td),
+            target: target.to_string(),
+        }),
+    }
+}
+
+fn name_path_in_sidecar(llbc: &crate::Llbc, td: &TypeDecl) -> bool {
+    llbc.layout_sidecar().is_some_and(|side| {
+        side.type_decls_named(td.item_meta.name_path_str())
+            .next()
+            .is_some()
+    })
+}
+
+fn selected_layout_with_size_align(
+    td: &TypeDecl,
+    llbc: &crate::Llbc,
+    target: &str,
+    host: &str,
+) -> Option<TypeLayout> {
+    let entries = td.layout_entries()?;
+    let layout = select_target_layout(entries, target, host)?;
+    let mut layout = layout.clone();
+    if layout.size.is_none() {
+        layout.size = td
+            .layout_exprs()
+            .and_then(|v| layout_measure(llbc, v, target, "size"));
+    }
+    if layout.align.is_none() {
+        layout.align = td
+            .layout_exprs()
+            .and_then(|v| layout_measure(llbc, v, target, "align"));
+    }
+    Some(layout)
+}
+
+fn project_type_layout(
+    td: &TypeDecl,
+    llbc: &crate::Llbc,
+    target: &str,
+    host: &str,
+) -> EntryStatus<TypeLayout> {
+    let Some(mut layout) = selected_layout_with_size_align(td, llbc, target, host) else {
+        return EntryStatus::Missing;
+    };
+    if layout
+        .variant_layouts
         .iter()
-        .find(|e| e.key == target)
-        .or_else(|| (entries.len() == 1).then(|| &entries[0]))
-        .map(|e| &e.value)
+        .any(|variant| variant.field_offsets.contains(&UNRESOLVED_OFFSET))
+        && let Some(rows) = td
+            .layout_exprs()
+            .and_then(|v| resolved_field_offset_rows(llbc, v, target))
+        && rows.len() == layout.variant_layouts.len()
+    {
+        for (variant, row) in layout.variant_layouts.iter_mut().zip(rows) {
+            variant.field_offsets = row;
+        }
+    }
+    if layout
+        .variant_layouts
+        .iter()
+        .any(|variant| variant.field_offsets.contains(&UNRESOLVED_OFFSET))
+    {
+        EntryStatus::Unresolved
+    } else {
+        EntryStatus::Resolved(layout)
+    }
+}
+
+fn project_size_align(
+    td: &TypeDecl,
+    llbc: &crate::Llbc,
+    target: &str,
+    host: &str,
+) -> EntryStatus<(Option<u64>, Option<u64>)> {
+    let Some(layout) = selected_layout_with_size_align(td, llbc, target, host) else {
+        return EntryStatus::Missing;
+    };
+    if layout.size.is_some() || layout.align.is_some() {
+        EntryStatus::Resolved((layout.size, layout.align))
+    } else {
+        EntryStatus::Unresolved
+    }
+}
+
+fn classify_projected<T>(
+    td: &TypeDecl,
+    llbc: &crate::Llbc,
+    target: &str,
+    project: impl Fn(&TypeDecl, &crate::Llbc, &str, &str) -> EntryStatus<T>,
+) -> (LayoutClass, Option<T>) {
+    let host = layout_request_host();
+    let native = is_native_layout_request(target, &host);
+    let mut value = match project(td, llbc, target, &host) {
+        EntryStatus::Resolved(value) => Some(value),
+        _ => None,
+    };
+    if value.is_none() && !native {
+        if let Some(side_td) = llbc.sidecar_type_decl(td) {
+            let side = llbc
+                .layout_sidecar()
+                .expect("sidecar TypeDecl implies sidecar");
+            if let EntryStatus::Resolved(side_value) = project(side_td, side, target, &host) {
+                value = Some(side_value);
+            }
+        }
+    }
+    if let Some(value) = value {
+        return (LayoutClass::TargetResolved, Some(value));
+    }
+    if native {
+        return (LayoutClass::UnresolvedEverywhere, None);
+    }
+    if !host_layout_resolved(td, llbc, target, &host, &project) {
+        return (LayoutClass::UnresolvedEverywhere, None);
+    }
+    let present = td.has_layout_entry_for(target) || name_path_in_sidecar(llbc, td);
+    if present {
+        (LayoutClass::PresentUnresolvedOnTarget, None)
+    } else {
+        (LayoutClass::AbsentOnTarget, None)
+    }
+}
+
+/// Whether a resolved layout exists for the host side of a cross request.
+/// `HOST` names that key when set; with `HOST` unset, any resolved entry
+/// whose key is not `target` is host evidence (unit tests, sole-extraction
+/// fixtures).
+fn host_layout_resolved<T>(
+    td: &TypeDecl,
+    llbc: &crate::Llbc,
+    target: &str,
+    host: &str,
+    project: &impl Fn(&TypeDecl, &crate::Llbc, &str, &str) -> EntryStatus<T>,
+) -> bool {
+    if !host.is_empty() {
+        return matches!(project(td, llbc, host, host), EntryStatus::Resolved(_));
+    }
+    let Some(entries) = td.layout_entries() else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        entry.key != target
+            && matches!(
+                project(td, llbc, &entry.key, &entry.key),
+                EntryStatus::Resolved(_)
+            )
+    })
 }
 
 /// Whether `raw` layout JSON names `target`. Empty `target` is the
@@ -1613,10 +1821,8 @@ fn resolved_field_offset_rows(
     entries: &[TargetLayoutExprs],
     target: &str,
 ) -> Option<Vec<Vec<u64>>> {
-    let entry = entries
-        .iter()
-        .find(|e| e.key == target)
-        .or_else(|| (entries.len() == 1).then(|| &entries[0]))?;
+    let host = layout_request_host();
+    let entry = select_by_target_key(entries, target, &host, |e| e.key.as_str())?;
     let mut rows = Vec::with_capacity(entry.value.variant_layouts.len());
     for variant in &entry.value.variant_layouts {
         let Some(offsets) = variant.field_offsets.as_ref().and_then(Value::as_array) else {
@@ -1638,10 +1844,8 @@ fn layout_measure(
     target: &str,
     field: &str,
 ) -> Option<u64> {
-    let entry = entries
-        .iter()
-        .find(|e| e.key == target)
-        .or_else(|| (entries.len() == 1).then(|| &entries[0]))?;
+    let host = layout_request_host();
+    let entry = select_by_target_key(entries, target, &host, |e| e.key.as_str())?;
     let v = match field {
         "size" => entry.value.size.as_ref()?,
         "align" => entry.value.align.as_ref()?,
@@ -5240,36 +5444,429 @@ mod tests {
         assert_eq!(no_discriminator.discriminant_int_type(), None);
     }
 
-    /// Target selection: exact-match wins; a sole entry is chosen even
-    /// when the requested target differs; an empty/no-match list is `None`.
+    /// Target selection: exact-match wins; empty target or a request equal
+    /// to `host` may take the sole entry; a cross target with no matching
+    /// key is missing.
     #[test]
     fn target_layout_selection() {
+        let host = "x86_64-unknown-linux-gnu";
+        let wasm = "wasm32-unknown-unknown";
+        let sole = r#"[{"key": "x86_64-unknown-linux-gnu",
+            "value": {"variant_layouts": [{"field_offsets": [0]}]}}]"#;
+        let host_only: Vec<TargetLayout> = serde_json::from_str(sole).unwrap();
+        assert_eq!(
+            select_target_layout(&host_only, host, host).and_then(|l| l.struct_field_offset(0)),
+            Some(0)
+        );
+        assert_eq!(
+            select_target_layout(&host_only, "", host).and_then(|l| l.struct_field_offset(0)),
+            Some(0)
+        );
+        assert!(select_target_layout(&host_only, wasm, host).is_none());
+
         let two = r#"[
             {"key": "x86_64-unknown-linux-gnu",
              "value": {"variant_layouts": [{"field_offsets": [0]}]}},
-            {"key": "aarch64-apple-darwin",
+            {"key": "wasm32-unknown-unknown",
              "value": {"size": 16, "variant_layouts": [{"field_offsets": [8]}]}}
         ]"#;
         let entries: Vec<TargetLayout> = serde_json::from_str(two).unwrap();
-        // exact match selects the aarch64 entry (offset 8), not the first
         assert_eq!(
-            select_target_layout(&entries, "aarch64-apple-darwin")
-                .and_then(|l| l.struct_field_offset(0)),
+            select_target_layout(&entries, wasm, host).and_then(|l| l.struct_field_offset(0)),
             Some(8)
         );
 
-        let sole = r#"[{"key": "x86_64-unknown-linux-gnu",
-            "value": {"variant_layouts": [{"field_offsets": [0]}]}}]"#;
-        let entries: Vec<TargetLayout> = serde_json::from_str(sole).unwrap();
-        // sole entry chosen despite a non-matching requested target
+        assert!(select_target_layout(&[], wasm, host).is_none());
+        // Requested target equals the sole entry's key, even when that key
+        // is not `host`.
         assert_eq!(
-            select_target_layout(&entries, "aarch64-apple-darwin")
-                .and_then(|l| l.struct_field_offset(0)),
+            select_target_layout(&host_only, host, wasm).and_then(|l| l.struct_field_offset(0)),
             Some(0)
         );
+    }
 
-        // empty list → None
-        assert!(select_target_layout(&[], "aarch64-apple-darwin").is_none());
+    fn layout_decl_json(crate_name: &str, ident: &str, layout: &str) -> String {
+        format!(
+            r#"{{"charon_version":"t","has_errors":false,
+            "translated":{{"crate_name":"{crate_name}","fun_decls":[],"type_decls":[{{
+                "def_id":0,
+                "item_meta":{{"name":[{{"Ident":["{ident}",0]}}],
+                    "span":{{"data":{{"file_id":0,"beg":{{"line":1,"col":0}},"end":{{"line":1,"col":1}}}}}},
+                    "source_text":null,
+                    "attr_info":{{"attributes":[],"inline":null,"rename":null,"public":true}},
+                    "is_local":true}},
+                "kind":{{"Struct":[]}},
+                "layout":{layout}
+            }}]}}}}"#
+        )
+    }
+
+    fn host_only_layout_decl() -> crate::Llbc {
+        let host = layout_request_host();
+        let key = if host.is_empty() {
+            "aarch64-apple-darwin"
+        } else {
+            host.as_str()
+        };
+        let doc = layout_decl_json(
+            "pyre_jit",
+            "CompilerDs",
+            &format!(
+                r#"[{{"key":"{key}","value":{{"size":16,"variant_layouts":[{{"field_offsets":[0,8]}}]}}}}]"#
+            ),
+        );
+        crate::Llbc::from_slice(doc.as_bytes()).expect("fixture parses")
+    }
+
+    #[test]
+    fn layout_for_target_host_only_asked_host_or_empty() {
+        let llbc = host_only_layout_decl();
+        let td = llbc.type_by_id(0).expect("decl");
+        let host = layout_request_host();
+        assert_eq!(
+            td.layout_for_target(&llbc, &host)
+                .unwrap()
+                .and_then(|l| l.struct_field_offset(1)),
+            Some(8)
+        );
+        assert!(td.layout_for_target(&llbc, "").unwrap().is_some());
+    }
+
+    #[test]
+    fn layout_class_host_only_asked_wasm32_is_absent_on_target() {
+        let llbc = host_only_layout_decl();
+        let td = llbc.type_by_id(0).expect("decl");
+        assert_eq!(
+            td.layout_class_for_target(&llbc, "wasm32-unknown-unknown"),
+            LayoutClass::AbsentOnTarget
+        );
+    }
+
+    #[test]
+    fn layout_for_target_absent_on_target_is_error() {
+        let llbc = host_only_layout_decl();
+        let td = llbc.type_by_id(0).expect("decl");
+        let err = td
+            .layout_for_target(&llbc, "wasm32-unknown-unknown")
+            .expect_err("AbsentOnTarget is Err");
+        assert!(matches!(
+            &err,
+            LayoutUseError::AbsentOnTarget { type_name, target }
+                if type_name == "pyre_jit::CompilerDs" && target == "wasm32-unknown-unknown"
+        ));
+        assert_eq!(err.to_string(), "absent on target: pyre_jit::CompilerDs");
+    }
+
+    #[test]
+    fn layout_for_target_host_and_wasm32_asked_wasm32() {
+        let host = layout_request_host();
+        let key = if host.is_empty() {
+            "aarch64-apple-darwin".to_string()
+        } else {
+            host
+        };
+        let wasm = "wasm32-unknown-unknown";
+        let doc = layout_decl_json(
+            "c",
+            "S",
+            &format!(
+                r#"[{{"key":"{key}","value":{{"size":16,"variant_layouts":[{{"field_offsets":[0]}}]}}}},{{"key":"{wasm}","value":{{"size":8,"variant_layouts":[{{"field_offsets":[4]}}]}}}}]"#
+            ),
+        );
+        let llbc = crate::Llbc::from_slice(doc.as_bytes()).expect("fixture parses");
+        let td = llbc.type_by_id(0).expect("decl");
+        assert_eq!(
+            td.layout_for_target(&llbc, wasm)
+                .unwrap()
+                .and_then(|l| l.struct_field_offset(0)),
+            Some(4)
+        );
+        assert_eq!(
+            td.layout_for_target(&llbc, wasm)
+                .unwrap()
+                .and_then(|l| l.size),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn layout_class_host_resolved_wasm32_unresolved_is_present_unresolved() {
+        let host = layout_request_host();
+        let key = if host.is_empty() {
+            "aarch64-apple-darwin".to_string()
+        } else {
+            host
+        };
+        let wasm = "wasm32-unknown-unknown";
+        let doc = layout_decl_json(
+            "pyre_jit",
+            "CompilerDs",
+            &format!(
+                r#"[{{"key":"{key}","value":{{"size":16,"variant_layouts":[{{"field_offsets":[0,8]}}]}}}},{{"key":"{wasm}","value":{{"variant_layouts":[{{"field_offsets":[{{"Deduplicated":1}}]}}]}}}}]"#
+            ),
+        );
+        let llbc = crate::Llbc::from_slice(doc.as_bytes()).expect("fixture parses");
+        let td = llbc.type_by_id(0).expect("decl");
+        assert_eq!(
+            td.layout_class_for_target(&llbc, wasm),
+            LayoutClass::PresentUnresolvedOnTarget
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "present-unresolved on target for pyre_jit::CompilerDs")]
+    fn layout_for_target_present_unresolved_on_target_is_error() {
+        let host = layout_request_host();
+        let key = if host.is_empty() {
+            "aarch64-apple-darwin".to_string()
+        } else {
+            host
+        };
+        let wasm = "wasm32-unknown-unknown";
+        let doc = layout_decl_json(
+            "pyre_jit",
+            "CompilerDs",
+            &format!(
+                r#"[{{"key":"{key}","value":{{"size":16,"variant_layouts":[{{"field_offsets":[0,8]}}]}}}},{{"key":"{wasm}","value":{{"variant_layouts":[{{"field_offsets":[{{"Deduplicated":1}}]}}]}}}}]"#
+            ),
+        );
+        let llbc = crate::Llbc::from_slice(doc.as_bytes()).expect("fixture parses");
+        let td = llbc.type_by_id(0).expect("decl");
+        let _ = td.layout_for_target(&llbc, wasm);
+    }
+
+    #[test]
+    fn layout_class_four_outcomes_on_synthetic_entries() {
+        let host = layout_request_host();
+        let key = if host.is_empty() {
+            "aarch64-apple-darwin".to_string()
+        } else {
+            host
+        };
+        let wasm = "wasm32-unknown-unknown";
+        let both = layout_decl_json(
+            "c",
+            "S",
+            &format!(
+                r#"[{{"key":"{key}","value":{{"size":16,"variant_layouts":[{{"field_offsets":[0]}}]}}}},{{"key":"{wasm}","value":{{"size":8,"variant_layouts":[{{"field_offsets":[4]}}]}}}}]"#
+            ),
+        );
+        let both = crate::Llbc::from_slice(both.as_bytes()).expect("fixture parses");
+        let td = both.type_by_id(0).expect("decl");
+        assert_eq!(
+            td.layout_class_for_target(&both, wasm),
+            LayoutClass::TargetResolved
+        );
+        assert_eq!(
+            td.layout_class_for_target(&both, &key),
+            LayoutClass::TargetResolved
+        );
+
+        let generic = layout_decl_json(
+            "c",
+            "Generic",
+            &format!(
+                r#"[{{"key":"{key}","value":{{"variant_layouts":[{{"field_offsets":[{{"Deduplicated":1}}]}}]}}}}]"#
+            ),
+        );
+        let generic = crate::Llbc::from_slice(generic.as_bytes()).expect("fixture parses");
+        let td = generic.type_by_id(0).expect("decl");
+        assert_eq!(
+            td.layout_class_for_target(&generic, wasm),
+            LayoutClass::UnresolvedEverywhere
+        );
+        assert_eq!(
+            td.layout_class_for_target(&generic, &key),
+            LayoutClass::UnresolvedEverywhere
+        );
+        assert_eq!(
+            td.layout_class_for_target(&generic, ""),
+            LayoutClass::UnresolvedEverywhere
+        );
+
+        let host_only = host_only_layout_decl();
+        let td = host_only.type_by_id(0).expect("decl");
+        assert_eq!(
+            td.layout_class_for_target(&host_only, wasm),
+            LayoutClass::AbsentOnTarget
+        );
+        assert_eq!(
+            td.layout_class_for_target(&host_only, &key),
+            LayoutClass::TargetResolved
+        );
+        assert_eq!(
+            td.layout_class_for_target(&host_only, ""),
+            LayoutClass::TargetResolved
+        );
+    }
+
+    #[test]
+    fn layout_for_target_host_unresolved_is_none_for_wasm32_and_host() {
+        let host = layout_request_host();
+        let key = if host.is_empty() {
+            "aarch64-apple-darwin".to_string()
+        } else {
+            host
+        };
+        let wasm = "wasm32-unknown-unknown";
+        let doc = layout_decl_json(
+            "c",
+            "Generic",
+            &format!(
+                r#"[{{"key":"{key}","value":{{"variant_layouts":[{{"field_offsets":[{{"Deduplicated":1}}]}}]}}}}]"#
+            ),
+        );
+        let llbc = crate::Llbc::from_slice(doc.as_bytes()).expect("fixture parses");
+        let td = llbc.type_by_id(0).expect("decl");
+        assert!(td.layout_for_target(&llbc, wasm).unwrap().is_none());
+        assert!(td.layout_for_target(&llbc, &key).unwrap().is_none());
+        assert!(td.layout_for_target(&llbc, "").unwrap().is_none());
+    }
+
+    /// Sidecar size is a `Deduplicated` layout-scalar id. Resolving it
+    /// against the sidecar's own table, then answering the host TypeDecl's
+    /// wasm32 lookup from that sidecar TypeDecl, is how a cross prepass
+    /// reads wasm32 size without consulting the host table.
+    #[test]
+    fn sidecar_deduplicated_size_resolves_against_sidecar_tables() {
+        let usize_ty = r#"{"Scalar":{"Integer":{"Unsigned":"Usize"}}}"#;
+        let lit = |n: u32| format!(r#"[{{"Integer":{{"Unsigned":["Usize","{n}"]}}}},{usize_ty}]"#);
+        let wasm = "wasm32-unknown-unknown";
+        let sidecar = format!(
+            r#"{{"charon_version":"t","has_errors":false,
+            "translated":{{"crate_name":"pyre_jit","fun_decls":[],"type_decls":[{{
+                "def_id":0,
+                "item_meta":{{"name":[{{"Ident":["CompilerDs",0]}}],
+                    "span":{{"data":{{"file_id":0,"beg":{{"line":1,"col":0}},"end":{{"line":1,"col":1}}}}}},
+                    "source_text":null,
+                    "attr_info":{{"attributes":[],"inline":null,"rename":null,"public":true}},
+                    "is_local":true}},
+                "kind":{{"Struct":[]}},
+                "layout":[{{"key":"{wasm}","value":{{
+                    "size":{{"chosen":{{"Deduplicated":7}}}},
+                    "align":4,
+                    "variant_layouts":[{{"field_offsets":[0,12,24,36,40]}}]}}}}]
+            }}]}},
+            "pad":[{{"Value":[7,{{"Constant":{{"Value":[1,{forty_four}]}}}}]}}]}}"#,
+            forty_four = lit(44),
+        );
+        let sidecar_llbc = crate::Llbc::from_slice(sidecar.as_bytes()).expect("sidecar parses");
+        let mut host = host_only_layout_decl();
+        host.attach_layout_sidecar(sidecar_llbc);
+        let td = host.type_by_id(0).expect("host decl");
+        assert_eq!(
+            td.layout_for_target(&host, wasm)
+                .unwrap()
+                .and_then(|layout| layout.size),
+            Some(44)
+        );
+        assert_eq!(
+            td.layout_for_target(&host, wasm)
+                .unwrap()
+                .and_then(|layout| layout.struct_field_offset(4)),
+            Some(40)
+        );
+    }
+
+    /// Host and sidecar number TypeDecls independently. A unique
+    /// `name_path` still pairs them.
+    #[test]
+    fn sidecar_pairs_unique_name_path_across_def_ids() {
+        let wasm = "wasm32-unknown-unknown";
+        let sidecar = format!(
+            r#"{{"charon_version":"t","has_errors":false,
+            "translated":{{"crate_name":"pyre_jit","fun_decls":[],"type_decls":[
+            {{"def_id":0,"item_meta":{{"name":[{{"Ident":["Pad",0]}}],
+                "span":{{"data":{{"file_id":0,"beg":{{"line":1,"col":0}},"end":{{"line":1,"col":1}}}}}},
+                "source_text":null,"attr_info":{{"attributes":[],"inline":null,"rename":null,"public":true}},
+                "is_local":true}},"kind":{{"Struct":[]}}}},
+            {{"def_id":9,"item_meta":{{"name":[{{"Ident":["CompilerDs",0]}}],
+                "span":{{"data":{{"file_id":0,"beg":{{"line":1,"col":0}},"end":{{"line":1,"col":1}}}}}},
+                "source_text":null,"attr_info":{{"attributes":[],"inline":null,"rename":null,"public":true}},
+                "is_local":true}},"kind":{{"Struct":[]}},
+                "layout":[{{"key":"{wasm}","value":{{"size":24,"align":4,
+                    "variant_layouts":[{{"field_offsets":[0,8]}}]}}}}]}}
+            ]}}}}"#
+        );
+        let sidecar_llbc = crate::Llbc::from_slice(sidecar.as_bytes()).expect("sidecar parses");
+        let mut host = host_only_layout_decl();
+        host.attach_layout_sidecar(sidecar_llbc);
+        let td = host.type_by_id(0).expect("host decl");
+        assert_eq!(
+            td.layout_for_target(&host, wasm)
+                .unwrap()
+                .and_then(|layout| layout.size),
+            Some(24)
+        );
+        assert_eq!(
+            td.layout_class_for_target(&host, wasm),
+            LayoutClass::TargetResolved
+        );
+    }
+
+    /// Two instantiations share a template `name_path`. Pairing uses the
+    /// rewritten Adt `name_path`, not host `def_id`.
+    #[test]
+    fn sidecar_pairs_instantiations_by_rewritten_adt_name() {
+        let wasm = "wasm32-unknown-unknown";
+        let span =
+            r#""span":{"data":{"file_id":0,"beg":{"line":1,"col":0},"end":{"line":1,"col":1}}}"#;
+        let attr = r#""attr_info":{"attributes":[],"inline":null,"rename":null,"public":true}"#;
+        let ident = |name: &str| format!(r#"{{"Ident":["{name}",0]}}"#);
+        let adt = |id: u64| {
+            format!(
+                r#"{{"Adt":{{"id":{id},"builtin":null,"generics":{{"regions":[],"types":[],"const_generics":[],"trait_refs":[]}}}}}}"#
+            )
+        };
+        let option_name = |adt_json: &str| {
+            format!(
+                r#"[{},{},{},{{"Instantiated":{{"params":{{}},"kind":"Other","skip_binder":{{"types":[{adt_json}]}}}}}}]"#,
+                ident("core"),
+                ident("option"),
+                ident("Option"),
+            )
+        };
+        let sidecar = format!(
+            r#"{{"charon_version":"t","has_errors":false,
+            "translated":{{"crate_name":"c","fun_decls":[],"type_decls":[
+            {{"def_id":0,"item_meta":{{"name":[{i32}],{span},"source_text":null,{attr},"is_local":true}},
+                "kind":{{"Struct":[]}}}},
+            {{"def_id":1,"item_meta":{{"name":[{i64}],{span},"source_text":null,{attr},"is_local":true}},
+                "kind":{{"Struct":[]}}}},
+            {{"def_id":2,"item_meta":{{"name":{opt_i32},{span},"source_text":null,{attr},"is_local":true}},
+                "kind":{{"Enum":[]}},
+                "layout":[{{"key":"{wasm}","value":{{"size":8,"align":4,"variant_layouts":[{{"field_offsets":[0]}}]}}}}]}},
+            {{"def_id":3,"item_meta":{{"name":{opt_i64},{span},"source_text":null,{attr},"is_local":true}},
+                "kind":{{"Enum":[]}},
+                "layout":[{{"key":"{wasm}","value":{{"size":16,"align":8,"variant_layouts":[{{"field_offsets":[0]}}]}}}}]}}
+            ]}}}}"#,
+            i32 = ident("i32"),
+            i64 = ident("i64"),
+            opt_i32 = option_name(&adt(0)),
+            opt_i64 = option_name(&adt(1)),
+        );
+        let sidecar_llbc = crate::Llbc::from_slice(sidecar.as_bytes()).expect("sidecar parses");
+        let host_doc = format!(
+            r#"{{"charon_version":"t","has_errors":false,
+            "translated":{{"crate_name":"c","fun_decls":[],"type_decls":[
+            {{"def_id":0,"item_meta":{{"name":{opt_i64},{span},"source_text":null,{attr},"is_local":true}},
+                "kind":{{"Enum":[]}},
+                "layout":[{{"key":"aarch64-apple-darwin","value":{{"size":16,"align":8,"variant_layouts":[{{"field_offsets":[0]}}]}}}}]}},
+            {{"def_id":1,"item_meta":{{"name":[{i64}],{span},"source_text":null,{attr},"is_local":true}},
+                "kind":{{"Struct":[]}}}}
+            ]}}}}"#,
+            i64 = ident("i64"),
+            opt_i64 = option_name(&adt(1)),
+        );
+        let mut host = crate::Llbc::from_slice(host_doc.as_bytes()).expect("host parses");
+        host.attach_layout_sidecar(sidecar_llbc);
+        let td = host.type_by_id(0).expect("host Option");
+        assert_eq!(
+            td.layout_for_target(&host, wasm)
+                .unwrap()
+                .and_then(|layout| layout.size),
+            Some(16)
+        );
     }
 
     /// A host-only layout row is not a wasm32 offsetof. Instantiated

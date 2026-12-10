@@ -24961,6 +24961,7 @@ fn emit_generic_entry_ctor_fn_item(llbc: &Llbc, key_ty: serde_json::Value) -> Fu
             .expect("AdtConstructor FunDecl is in the fixture");
         let shape = lowering
             .constructor_fn_item_shape(fd, &dest_ty)
+            .expect("constructor_fn_item_shape Result")
             .expect("constructor_fn_item_shape of generic Entry");
         let mut graph = FunctionGraph::new("ctor_entry_fn_item");
         let block = graph.startblock;
@@ -27373,6 +27374,139 @@ pub(in crate::front::mir) fn llbc_with_types_traits_globals(
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
+}
+
+fn host_only_enum_llbc() -> Llbc {
+    let host = std::env::var("HOST").unwrap_or_else(|_| "aarch64-apple-darwin".to_string());
+    let span = interior_span();
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let enum_ty = adt_node(0);
+    let td = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [{"Ident": ["HostOnlyEnum", 0]}],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "kind": {"Enum": [
+            {
+                "name": "A",
+                "fields": [{"name": "x", "ty": u64_ty, "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "B",
+                "fields": [{"name": "y", "ty": u64_ty, "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]},
+        "layout": [{
+            "key": host,
+            "value": {
+                "size": 16,
+                "align": 8,
+                "discriminator": {"Branch": {"offset": 0, "int_ty": {"Signed": "I64"}}},
+                "variant_layouts": [
+                    {"field_offsets": [8]},
+                    {"field_offsets": [8]}
+                ]
+            }
+        }]
+    });
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [{"Ident": ["read_tag", 0]}],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [enum_ty.clone()],
+            "output": isize_ty.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [
+                        interior_local(0, None, &isize_ty),
+                        interior_local(1, Some("e"), &enum_ty),
+                        interior_local(2, Some("disc"), &isize_ty)
+                    ]
+                },
+                "body": [
+                    interior_bb(
+                        vec![interior_assign(
+                            interior_place(0, &isize_ty),
+                            serde_json::json!({"Discriminant": interior_place(1, &enum_ty)})
+                        )],
+                        interior_return(),
+                    ),
+                    interior_bb(vec![], interior_unwind()),
+                ]
+            }
+        }
+    });
+    llbc_with_types("pyre_jit", vec![td], vec![fun])
+}
+
+#[test]
+fn harvest_absent_on_target_is_none() {
+    let llbc = host_only_enum_llbc();
+    let td = llbc.type_by_id(0).expect("enum");
+    let wasm = "wasm32-unknown-unknown";
+    assert_eq!(
+        td.layout_class_for_target(&llbc, wasm),
+        majit_charon_reader::LayoutClass::AbsentOnTarget
+    );
+    assert!(super::harvest_layout_for_target(td, &llbc, wasm).is_none());
+    let host = std::env::var("HOST").unwrap_or_else(|_| "aarch64-apple-darwin".to_string());
+    assert!(super::harvest_layout_for_target(td, &llbc, &host).is_some());
+    assert!(super::harvest_layout_for_target(td, &llbc, "").is_some());
+}
+
+#[test]
+fn absent_on_target_in_lowered_graph_is_lower_error() {
+    if std::env::var("TARGET").as_deref() != Ok("wasm32-unknown-unknown") {
+        // Isolate `TARGET` in a subprocess so parallel unit tests in this
+        // binary never observe a foreign cross-target triple.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "front::mir::tests::absent_on_target_in_lowered_graph_is_lower_error",
+                "--nocapture",
+            ])
+            .env("TARGET", "wasm32-unknown-unknown")
+            .output()
+            .expect("run isolated absent_on_target test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated absent_on_target test failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let llbc = host_only_enum_llbc();
+    let err = super::lower_function(&llbc, "read_tag").expect_err("graph must fail");
+    match &err {
+        super::LowerError::AbsentOnTarget(name) => {
+            assert_eq!(name, "pyre_jit::HostOnlyEnum");
+        }
+        other => panic!("expected LowerError::AbsentOnTarget, got {other:?}"),
+    }
+    let msg = err.to_string();
+    assert!(
+        msg.contains("absent on target: pyre_jit::HostOnlyEnum"),
+        "LowerError must name the absent type, got {msg}"
+    );
 }
 
 pub(in crate::front::mir) fn unit_fn_ptr() -> serde_json::Value {
@@ -32582,9 +32716,10 @@ fn lower_option_fn_retyped(
                 decl.get("def_id").and_then(serde_json::Value::as_u64) == Some(option_def_id)
             })
             .expect("Option decl");
-        // One layout entry so `select_target_layout` accepts it regardless
-        // of `TARGET`. Size 0 is the empty `None` variant Charon may
-        // record on the generic Option decl.
+        // One layout entry keyed `""` so empty `TARGET` matches and a
+        // native `TARGET == HOST` request still takes the sole entry.
+        // Size 0 is the empty `None` variant Charon may record on the
+        // generic Option decl.
         decl["layout"] = serde_json::json!([{
             "key": "",
             "value": {
@@ -41973,7 +42108,11 @@ fn sized_gate_rejects_unsized_wtf8_accepts_sized_wstruct() {
     let size_of = |suffix: &str| -> Option<Option<u64>> {
         llbc.iter_type_decls()
             .find(|td| td.item_meta.name_path_str().ends_with(suffix))
-            .map(|td| td.layout_for_target(llbc, &target).and_then(|l| l.size))
+            .map(|td| {
+                td.layout_for_target(llbc, &target)
+                    .ok()
+                    .and_then(|l| l.and_then(|l| l.size))
+            })
     };
 
     // Wtf8: a DST newtype → layout size is `None` → the gate rejects it.
@@ -77429,7 +77568,7 @@ fn live_arcinner_misd_offsetof_and_subst() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let decl152 = llbc.type_by_id(152).expect("MISD");
     assert_eq!(
-        decl152.size_align_for_target(llbc, &target),
+        decl152.size_align_for_target(llbc, &target).unwrap(),
         Some((Some(1352), Some(8)))
     );
     let inner = llbc.type_by_id(776).expect("ArcInner");

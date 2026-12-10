@@ -460,13 +460,15 @@ SPECS: dict[str, CrateSpec] = {
         # that build script and so brings the host copy of the interpreter
         # back.
         cargo_args=["--no-default-features", "--features", "{features}"],
-        # No layout sidecar. The 588 layout-carrying types declared
-        # only here — `jit::{flow,codewriter,flatten,regalloc}`,
-        # `majit_*`, and closure environments — are the compiler's own
-        # data structures rather than the object model traced bytecode
-        # reads. Every runtime type reached through a descr comes from
-        # pyre-object or pyre-interpreter, both of which do get sidecars.
-        layout_targets=(),
+        # The prepass lowers pyre-jit bodies for the target
+        # (`GraphBodyProvider::declare_crate` from
+        # `register_configured_jitdrivers`), and those bodies read
+        # pyre-jit's own type layouts (the enum host tag of
+        # `pyre_jit::eval::LoopResult`). A layout sidecar is required so
+        # those lookups do not take the extraction-host numbers.
+        # Host `{features}` is `dynasm`; that backend does not compile
+        # for wasm32 (`CrateSpec.layout_cargo_args`).
+        layout_cargo_args=["--no-default-features"],
     ),
 }
 

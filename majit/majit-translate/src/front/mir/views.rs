@@ -3475,16 +3475,17 @@ impl<'a> Lowering<'a> {
         &self,
         inner: &Place,
         elem: &ProjectionElem,
-    ) -> String {
+    ) -> Result<String, LowerError> {
         let ProjectionElem::Tagged(v) = elem else {
-            return "field".to_string();
+            return Ok("field".to_string());
         };
         let Some(payload) = v.as_object().and_then(|m| m.get("Field")) else {
-            return "field".to_string();
+            return Ok("field".to_string());
         };
-        self.resolve_adt_field(&inner.ty, payload)
-            .map(|(_, name, _, _, _)| name)
-            .unwrap_or_else(|| "field".to_string())
+        Ok(match self.resolve_adt_field(&inner.ty, payload)? {
+            Some((_, name, _, _, _)) => name,
+            None => "field".to_string(),
+        })
     }
 
     /// Whether a call is one [`Self::lower_pair_call`] lowers: it defines a
