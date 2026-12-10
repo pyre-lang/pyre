@@ -705,9 +705,12 @@ jobs:
       # the preinstalled toolchains CI never uses (~20+ GB) so the whole
       # workspace's tests build and run instead of excluding crates.
       run: |
-        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-          /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/local/share/boost
-        sudo docker image prune --all --force || true
+        for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+          /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/local/share/boost; do
+          sudo rm -rf "$dir" &
+        done
+        (sudo docker image prune --all --force || true) &
+        wait
         df -h /
     - name: Build test binaries (dynasm)
       shell: bash
@@ -824,8 +827,12 @@ jobs:
       # beside `-p pyre-jit-trace` was what kept the build script off its
       # placeholder path. Measured locally, 139s and 281s for those two
       # forms against 3s for this one, with 0 crates compiled.
+      # Match `Build test binaries (dynasm)`'s `--exclude majit-backend-wasm`
+      # too: omitting it re-unifies workspace features and recompiles the
+      # workspace (~4.1 min on ubuntu-24.04) just to run one 0.2s test.
       run: |
         cargo test --all --no-default-features --features dynasm,cpyext,pyre-module,prepass-module \
+          --exclude majit-backend-wasm \
           --test llbc_fingerprint_format_test -- --ignored
 
     - name: Only frame construction accesses PyFrame virtualizable fields without a pointer (Linux only)
@@ -854,6 +861,7 @@ jobs:
       shell: bash
       run: |
         cargo test --all --no-default-features --features dynasm,cpyext,pyre-module,prepass-module \
+          --exclude majit-backend-wasm \
           --test vable_projection_census -- --ignored --exact \
           framebox_new_is_the_only_non_deref_pyframe_vable_projection
 
