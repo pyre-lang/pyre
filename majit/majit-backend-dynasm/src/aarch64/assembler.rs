@@ -258,6 +258,84 @@ fn deadframe_slot_for_loc(loc: &Loc) -> Option<u16> {
     }
 }
 
+/// `aarch64/assembler.py gen_footer_shadowstack` on a bare builder.
+fn gen_footer_shadowstack_raw(mc: &mut Assembler) {
+    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
+    crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 16, rst);
+    dynasm!(mc ; .arch aarch64
+        ; ldr x17, [x16]            // x17 = *rst = top
+        ; sub x17, x17, 16          // top -= 2*WORD
+        ; str x17, [x16]            // *rst = top
+    );
+}
+
+/// `aarch64/assembler.py _call_footer` / `gen_func_epilog` +
+/// `gen_footer_shadowstack` on a bare builder, shared by
+/// `build_propagate_exception_path`, `build_failure_recoveries`, and
+/// `AssemblerARM64::_call_footer`.
+fn emit_call_footer_raw(mc: &mut Assembler) {
+    gen_footer_shadowstack_raw(mc);
+    dynasm!(mc ; .arch aarch64
+        ; mov x0, x29
+        ; ldp x19, x20, [sp, #16]   // restore callee-saved regs
+        ; ldp x29, x30, [sp], CALL_FRAME_SIZE as i32
+        ; ret
+    );
+}
+
+/// `aarch64/assembler.py _build_failure_recovery(exc, withfloats)` — one of
+/// the four once-per-CPU failure recovery stubs (`failure_recovery_code[exc +
+/// 2 * withfloats]`).
+///
+/// Entry: `generate_quick_failure` already stored `jf_descr` and `jf_gcmap`
+/// using only `x16` (`ip0`), leaving every managed GPR and VFP register live.
+/// Saves all managed GPRs and, only when `withfloats`, the VFP registers into
+/// the jitframe. On `exc`, stages `pos_exc_value` into `jf_guard_exc` and
+/// clears both exception globals. Then emits `_call_footer` to unwind and
+/// return the jitframe in `x0`.
+fn emit_failure_recovery(mc: &mut Assembler, exc: bool, withfloats: bool) {
+    push_all_regs_to_jitframe_raw(mc, &[], withfloats, false);
+    if exc {
+        // assembler.py `_build_failure_recovery(exc=True)`
+        let exc_value_addr = crate::jit_exc_value_addr() as i64;
+        let exc_type_addr = crate::jit_exc_type_addr() as i64;
+        crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 5, exc_value_addr);
+        dynasm!(mc ; .arch aarch64
+            ; ldr x4, [x5]
+            ; str xzr, [x5]
+        );
+        crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 5, exc_type_addr);
+        dynasm!(mc ; .arch aarch64
+            ; str xzr, [x5]
+            ; str x4, [x29, JF_GUARD_EXC_OFS as u32]
+        );
+    }
+    emit_call_footer_raw(mc);
+}
+
+/// `setup_once`'s four `_build_failure_recovery` entries:
+/// `(exc, withfloats)` = `(false, false)`, `(true, false)`,
+/// `(false, true)`, `(true, true)`.
+pub(crate) fn build_failure_recoveries(
+    arena: &Arc<AsmMemoryManager>,
+) -> (Vec<codebuf::ArenaExecutableBuffer>, [usize; 4]) {
+    let mut buffers = Vec::with_capacity(4);
+    let mut addrs = [0usize; 4];
+    for (index, (exc, withfloats)) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut mc = Assembler::new(0);
+        emit_failure_recovery(&mut mc, exc, withfloats);
+        let buffer = codebuf::finalize_executable(mc, arena).expect("failure_recovery: finalize");
+        let ptr = codebuf::buffer_ptr(&buffer) as usize;
+        assert!(ptr != 0, "failure_recovery_code[{index}] entry is null");
+        addrs[index] = ptr;
+        buffers.push(buffer);
+    }
+    (buffers, addrs)
+}
+
 /// `aarch64/assembler.py _build_propagate_exception_path` — build the
 /// per-CPU exception exit once, outside every loop/bridge buffer.
 pub(crate) fn build_propagate_exception_path(
@@ -280,19 +358,7 @@ pub(crate) fn build_propagate_exception_path(
     crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 0, propagate_descr);
     dynasm!(mc ; .arch aarch64 ; str x0, [x29, JF_DESCR_OFS as u32]);
 
-    // `_call_footer`: pop the shadow-stack entry, return the current
-    // jitframe and unwind the compiled entry's call frame.
-    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, rst);
-    dynasm!(mc ; .arch aarch64
-        ; ldr x17, [x16]
-        ; sub x17, x17, 16
-        ; str x17, [x16]
-        ; mov x0, x29
-        ; ldp x19, x20, [sp, #16]
-        ; ldp x29, x30, [sp], CALL_FRAME_SIZE as i32
-        ; ret
-    );
+    emit_call_footer_raw(&mut mc);
 
     let buffer =
         codebuf::finalize_executable(mc, arena).expect("propagate_exception_path: finalize");
@@ -448,18 +514,44 @@ fn push_all_regs_to_jitframe_raw(
     } else {
         all_gen_regs()
     };
-    for (i, reg) in regs.iter().enumerate() {
-        if ignored_regs.contains(reg) {
-            continue;
+    if ignored_regs.is_empty() && regs.len().is_multiple_of(2) {
+        for i in (0..regs.len()).step_by(2) {
+            let ofs = (base_ofs + i as u32 * WORD as u32) as i32;
+            debug_assert!(ofs <= 504 && ofs % 8 == 0);
+            dynasm!(mc ; .arch aarch64
+                ; stp X(regs[i].value), X(regs[i + 1].value), [x29, ofs]
+            );
         }
-        let ofs = base_ofs + i as u32 * WORD as u32;
-        dynasm!(mc ; .arch aarch64 ; str X(reg.value), [x29, ofs]);
+    } else {
+        for (i, reg) in regs.iter().enumerate() {
+            if ignored_regs.contains(reg) {
+                continue;
+            }
+            let ofs = base_ofs + i as u32 * WORD as u32;
+            dynasm!(mc ; .arch aarch64 ; str X(reg.value), [x29, ofs]);
+        }
     }
     if withfloats {
         let float_base = base_ofs + all_gen_regs().len() as u32 * WORD as u32;
-        for reg in all_float_regs() {
-            let ofs = float_base + reg.value as u32 * WORD as u32;
-            dynasm!(mc ; .arch aarch64 ; str D(reg.value), [x29, ofs]);
+        let fregs = all_float_regs();
+        if fregs.len().is_multiple_of(2)
+            && fregs
+                .iter()
+                .enumerate()
+                .all(|(idx, reg)| reg.value as usize == idx)
+        {
+            for i in (0..fregs.len()).step_by(2) {
+                let ofs = (float_base + i as u32 * WORD as u32) as i32;
+                debug_assert!(ofs <= 504 && ofs % 8 == 0);
+                dynasm!(mc ; .arch aarch64
+                    ; stp D(fregs[i].value), D(fregs[i + 1].value), [x29, ofs]
+                );
+            }
+        } else {
+            for reg in fregs {
+                let ofs = float_base + reg.value as u32 * WORD as u32;
+                dynasm!(mc ; .arch aarch64 ; str D(reg.value), [x29, ofs]);
+            }
         }
     }
 }
@@ -477,18 +569,44 @@ fn pop_all_regs_from_jitframe_raw(
     } else {
         all_gen_regs()
     };
-    for (i, reg) in regs.iter().enumerate() {
-        if ignored_regs.contains(reg) {
-            continue;
+    if ignored_regs.is_empty() && regs.len().is_multiple_of(2) {
+        for i in (0..regs.len()).step_by(2) {
+            let ofs = (base_ofs + i as u32 * WORD as u32) as i32;
+            debug_assert!(ofs <= 504 && ofs % 8 == 0);
+            dynasm!(mc ; .arch aarch64
+                ; ldp X(regs[i].value), X(regs[i + 1].value), [x29, ofs]
+            );
         }
-        let ofs = base_ofs + i as u32 * WORD as u32;
-        dynasm!(mc ; .arch aarch64 ; ldr X(reg.value), [x29, ofs]);
+    } else {
+        for (i, reg) in regs.iter().enumerate() {
+            if ignored_regs.contains(reg) {
+                continue;
+            }
+            let ofs = base_ofs + i as u32 * WORD as u32;
+            dynasm!(mc ; .arch aarch64 ; ldr X(reg.value), [x29, ofs]);
+        }
     }
     if withfloats {
         let float_base = base_ofs + all_gen_regs().len() as u32 * WORD as u32;
-        for reg in all_float_regs() {
-            let ofs = float_base + reg.value as u32 * WORD as u32;
-            dynasm!(mc ; .arch aarch64 ; ldr D(reg.value), [x29, ofs]);
+        let fregs = all_float_regs();
+        if fregs.len().is_multiple_of(2)
+            && fregs
+                .iter()
+                .enumerate()
+                .all(|(idx, reg)| reg.value as usize == idx)
+        {
+            for i in (0..fregs.len()).step_by(2) {
+                let ofs = (float_base + i as u32 * WORD as u32) as i32;
+                debug_assert!(ofs <= 504 && ofs % 8 == 0);
+                dynasm!(mc ; .arch aarch64
+                    ; ldp D(fregs[i].value), D(fregs[i + 1].value), [x29, ofs]
+                );
+            }
+        } else {
+            for reg in fregs {
+                let ofs = float_base + reg.value as u32 * WORD as u32;
+                dynasm!(mc ; .arch aarch64 ; ldr D(reg.value), [x29, ofs]);
+            }
         }
     }
 }
@@ -784,13 +902,13 @@ const MAX_BYTES_PER_OP: usize = 1024;
 
 /// Ceiling assumed for one guard's failure-recovery stub, which
 /// [`AssemblerARM64::write_pending_failure_recoveries`] emits after the body a
-/// guard's `b.cond` has to reach across.  The stub is bounded by its fixed
-/// part: a `bl`, the optional exception block, the descriptor `mov`+`str`,
-/// the gcmap push and the call footer.
+/// guard's `b.cond` has to reach across. Each stub stores `jf_descr`,
+/// `jf_gcmap`, and branches to one of the four per-CPU `failure_recovery_code`
+/// stubs (<= 60 bytes; 128 bytes leaves a >2x margin).
 /// The exact span is still checked in [`AssemblerARM64::check_guard_reach`]
 /// once every stub is written, so this only has to be right often enough to
 /// keep large traces off the two-instruction form.
-const MAX_BYTES_PER_GUARD_STUB: usize = 512;
+const MAX_BYTES_PER_GUARD_STUB: usize = 128;
 
 fn invert_cc(cc: u8) -> u8 {
     match cc {
@@ -995,6 +1113,10 @@ pub struct AssemblerARM64<'a> {
     wb_slowpath: [usize; 5],
     /// `AssemblerARM64._frame_realloc_slowpath`.
     frame_realloc_slowpath: usize,
+    /// `AssemblerARM64.failure_recovery_code`: the four once-per-CPU
+    /// `_build_failure_recovery(exc, withfloats)` stubs indexed by
+    /// `exc + 2 * withfloats`.
+    failure_recovery_code: [usize; 4],
     /// `assembler.py` `datablockwrapper`. Float constants live here
     /// (`VFPRegisterManager.convert_to_imm` → `ConstFloatLoc`), not in
     /// the instruction stream.
@@ -1132,6 +1254,7 @@ impl<'a> AssemblerARM64<'a> {
         malloc_slowpath_fixed: usize,
         wb_slowpath: [usize; 5],
         frame_realloc_slowpath: usize,
+        failure_recovery_code: [usize; 4],
         inputargs: &'a [InputArgRc],
         operations: &'a [OpRc],
     ) -> Self {
@@ -1184,6 +1307,7 @@ impl<'a> AssemblerARM64<'a> {
             malloc_slowpath_fixed,
             wb_slowpath,
             frame_realloc_slowpath,
+            failure_recovery_code,
             datablockwrapper,
             lifetime_scratch: LifetimeScratch::default(),
         }
@@ -1907,13 +2031,7 @@ impl<'a> AssemblerARM64<'a> {
 
     /// Emit the function epilogue: return jf_ptr in RAX/X0.
     fn _call_footer(&mut self) {
-        self.gen_footer_shadowstack();
-        dynasm!(self.mc ; .arch aarch64
-            ; mov x0, x29
-            ; ldp x19, x20, [sp, #16]   // restore callee-saved regs
-            ; ldp x29, x30, [sp], CALL_FRAME_SIZE as i32
-            ; ret
-        );
+        emit_call_footer_raw(&mut self.mc);
     }
 
     /// aarch64/assembler.py `gen_shadowstack_header` parity:
@@ -1946,25 +2064,6 @@ impl<'a> AssemblerARM64<'a> {
             ; str x29, [x8, 8]          // [x8 + WORD] = fp (jf_ptr)
             ; add x8, x8, 16            // x8 += 2*WORD
             ; str x8, [x17]             // *rst = x8
-        );
-    }
-
-    /// aarch64/assembler.py `gen_footer_shadowstack` parity:
-    ///
-    /// ```python
-    ///   rst = gcrootmap.get_root_stack_top_addr()
-    ///   mc.gen_load_int(r.ip0.value, rst)
-    ///   self.load_reg(mc, r.ip1, r.ip0)  # ip1 = *rst = top
-    ///   mc.SUB_ri(r.ip1.value, r.ip1.value, 2 * WORD)
-    ///   self.store_reg(mc, r.ip1, r.ip0) # *rst = ip1
-    /// ```
-    fn gen_footer_shadowstack(&mut self) {
-        let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-        self.emit_mov_imm64(16, rst);
-        dynasm!(self.mc ; .arch aarch64
-            ; ldr x17, [x16]            // x17 = *rst = top
-            ; sub x17, x17, 16          // top -= 2*WORD
-            ; str x17, [x16]            // *rst = top
         );
     }
 
@@ -5205,11 +5304,11 @@ impl<'a> AssemblerARM64<'a> {
         )))
     }
 
-    fn generate_quick_failure(
-        &mut self,
-        guard_token: GuardToken,
-        save_regs_label: DynamicLabel,
-    ) -> RecoveryStub {
+    /// `aarch64/assembler.py generate_quick_failure`: store `jf_descr` and
+    /// `jf_gcmap` via scratch `x16` (`ip0`, preserving all managed registers),
+    /// then tail-branch to the per-CPU `failure_recovery_code[exc + 2 *
+    /// withfloats]` stub built by `build_failure_recoveries`.
+    fn generate_quick_failure(&mut self, guard_token: GuardToken) -> RecoveryStub {
         let stub_start = self.mc.offset();
 
         let fail_label = guard_token.fail_label;
@@ -5221,7 +5320,6 @@ impl<'a> AssemblerARM64<'a> {
         }
         dynasm!(self.mc ; .arch aarch64 ; =>fail_label);
 
-        dynasm!(self.mc ; .arch aarch64 ; bl =>save_regs_label);
         if crate::trace_call_diag_id() == Some(self.trace_id) {
             let site = majit_ir::descr_identity(&guard_token.fail_descr);
             self.emit_push_all_volatile_regs();
@@ -5235,35 +5333,30 @@ impl<'a> AssemblerARM64<'a> {
             self.emit_pop_all_volatile_regs();
         }
 
-        // llsupport/assembler.py store_info_on_descr — must_save_exception
-        // guards run the exc=True failure-recovery variant: stage pos_exc_value
-        // into jf_guard_exc and clear both globals so grab_exc_value reads the
-        // value off the deadframe (assembler.py:316-329 _build_failure_recovery).
-        // x16/x17 are scratch (ip0/ip1); all managed regs were saved by the
-        // bl above, so clobbering them here is safe.
-        if guard_token.must_save_exception {
-            let exc_value_addr = crate::jit_exc_value_addr() as i64;
-            let exc_type_addr = crate::jit_exc_type_addr() as i64;
-            self.emit_mov_imm64(16, exc_value_addr);
-            dynasm!(self.mc ; .arch aarch64
-                ; ldr x17, [x16]                            // x17 = *pos_exc_value
-                ; str x17, [x29, JF_GUARD_EXC_OFS as u32]   // jf_guard_exc = excval
-                ; str xzr, [x16]                            // *pos_exc_value = 0
-            );
-            self.emit_mov_imm64(16, exc_type_addr);
-            dynasm!(self.mc ; .arch aarch64
-                ; str xzr, [x16]                            // *pos_exception = 0
-            );
-        }
-
+        // Store jf_descr and jf_gcmap using ip0 (x16) so all managed GPRs
+        // (x0..x13, x19, x20) remain intact for `_build_failure_recovery`.
         let descr_ptr = guard_token.fail_cell_ptr as i64;
-        self.emit_mov_imm64(0, descr_ptr);
+        self.emit_mov_imm64(16, descr_ptr);
         dynasm!(self.mc ; .arch aarch64
-            ; str x0, [x29, JF_DESCR_OFS as u32]
+            ; str x16, [x29, JF_DESCR_OFS as u32]
         );
         self.push_gcmap(guard_token.gcmap);
 
-        self._call_footer();
+        let index = Self::failure_recovery_index(&guard_token);
+        let target = self.failure_recovery_code[index];
+        assert!(
+            target != 0,
+            "failure_recovery_code[{index}] was not built (_build_failure_recovery)"
+        );
+        self.emit_mov_imm64(16, target as i64);
+        dynasm!(self.mc ; .arch aarch64 ; br x16);
+
+        // `write_redirect_branch` overwrites up to 5 words (20 bytes) when
+        // patching an out-of-range bridge redirect; pad short stubs if needed.
+        while self.mc.offset().0 - stub_start.0 < 20 {
+            dynasm!(self.mc ; .arch aarch64 ; nop);
+        }
+
         RecoveryStub {
             fail_descr: guard_token.fail_descr,
             pos_recovery_stub: stub_start.0,
@@ -5271,27 +5364,19 @@ impl<'a> AssemblerARM64<'a> {
         }
     }
 
+    /// `llsupport/assembler.py store_info_on_descr`: `exc + 2 * withfloats`.
+    /// `withfloats` is set when any failarg has type `Float`.
+    fn failure_recovery_index(guard_token: &GuardToken) -> usize {
+        let withfloats = guard_token
+            .fail_descr
+            .as_fail_descr()
+            .is_some_and(|fd| fd.fail_arg_types().contains(&Type::Float));
+        usize::from(guard_token.must_save_exception) + 2 * usize::from(withfloats)
+    }
+
     /// assembler.py:1005 write_pending_failure_recoveries.
     /// Returns recovery stub offsets for post-finalize address fixup.
     fn write_pending_failure_recoveries(&mut self) -> Vec<RecoveryStub> {
-        // Emit a shared _push_all_regs_to_frame routine once, then let each
-        // generate_quick_failure() stub call it.
-        let save_regs_label = self.mc.new_dynamic_label();
-        dynasm!(self.mc ; .arch aarch64 ; =>save_regs_label);
-        let gprs = all_gen_regs();
-        for &reg in gprs.iter() {
-            let save_slot = core_reg_position(reg).expect("managed aarch64 GPR");
-            let ofs = Self::slot_offset(save_slot) as u32;
-            dynasm!(self.mc ; .arch aarch64 ; str X(reg.value), [x29, ofs]);
-        }
-        let fprs = all_float_regs();
-        for &reg in fprs.iter() {
-            let save_slot = float_reg_position(reg).expect("managed aarch64 VFP");
-            let ofs = Self::slot_offset(save_slot) as u32;
-            dynasm!(self.mc ; .arch aarch64 ; str D(reg.value), [x29, ofs]);
-        }
-        dynasm!(self.mc ; .arch aarch64 ; ret);
-
         if crate::majit_log_enabled() {
             eprintln!(
                 "[dynasm] write_pending_failure_recoveries: {} tokens",
@@ -5301,7 +5386,7 @@ impl<'a> AssemblerARM64<'a> {
         let mut stub_offsets = Vec::with_capacity(self.pending_guard_tokens.len());
         for guard_token in std::mem::take(&mut self.pending_guard_tokens) {
             let fail_label = guard_token.fail_label;
-            let entry = self.generate_quick_failure(guard_token, save_regs_label);
+            let entry = self.generate_quick_failure(guard_token);
             // The stub is bound here, so this is the first point at which the
             // displacement each `b.cond` to that label has to encode is known.
             if let Some(&branch) = self.short_guard_branch_offsets.get(&fail_label)
@@ -7804,6 +7889,43 @@ mod tests {
     use crate::regalloc::rebind_trace_arg_boxes;
     use crate::runner::DynasmBackend;
     use dynasmrt::{DynasmApi, dynasm};
+
+    #[test]
+    fn failure_recovery_stubs_skip_vfp_when_withfloats_is_false() {
+        let arena = majit_backend::AsmMemoryManager::new(Arc::new(
+            majit_backend::AsmMemoryManagerStats::default(),
+        ));
+        let (buffers, addrs) = super::build_failure_recoveries(&arena);
+        assert_eq!(buffers.len(), 4);
+        assert!(addrs.iter().all(|&a| a != 0));
+        // Index = exc + 2 * withfloats:
+        // [0] = (false, false), [1] = (true, false), [2] = (false, true), [3] = (true, true).
+        // 8 VFP regs saved as 4 `stp dN, dM` instructions = 16 bytes.
+        assert_eq!(buffers[2].len() - buffers[0].len(), 16);
+        assert_eq!(buffers[3].len() - buffers[1].len(), 16);
+        assert!(buffers[1].len() > buffers[0].len());
+        assert!(buffers[3].len() > buffers[2].len());
+    }
+
+    #[test]
+    fn push_and_pop_all_regs_use_stp_ldp_pairs() {
+        let mut mc_push = super::Assembler::new(0);
+        super::push_all_regs_to_jitframe_raw(&mut mc_push, &[], true, false);
+        let push_buf = mc_push.finalize().unwrap();
+        // 16 GPRs -> 8 stp + 8 FPRs -> 4 stp = 12 instructions = 48 bytes.
+        assert_eq!(push_buf.len(), 12 * 4);
+
+        let mut mc_push_int = super::Assembler::new(0);
+        super::push_all_regs_to_jitframe_raw(&mut mc_push_int, &[], false, false);
+        let push_int_buf = mc_push_int.finalize().unwrap();
+        // 16 GPRs -> 8 stp = 32 bytes.
+        assert_eq!(push_int_buf.len(), 8 * 4);
+
+        let mut mc_pop = super::Assembler::new(0);
+        super::pop_all_regs_from_jitframe_raw(&mut mc_pop, &[], true, false);
+        let pop_buf = mc_pop.finalize().unwrap();
+        assert_eq!(pop_buf.len(), 12 * 4);
+    }
 
     /// Encode a 32-bit aarch64 instruction with the same dynasm path the
     /// prologue uses, so a search through the compiled buffer matches the

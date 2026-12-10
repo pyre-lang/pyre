@@ -23,6 +23,10 @@ pub(crate) struct Aarch64CpuExt {
     /// `_check_frame_depth` calls this address.
     frame_realloc_slowpath: Option<usize>,
     _frame_realloc_slowpath_buffer: Option<ArenaExecutableBuffer>,
+    /// `AssemblerARM64.failure_recovery_code`: four `_build_failure_recovery`
+    /// entries indexed by `exc + 2 * withfloats`.
+    failure_recovery_code: [usize; 4],
+    _failure_recovery_buffers: Vec<ArenaExecutableBuffer>,
 }
 
 impl Aarch64CpuExt {
@@ -37,7 +41,25 @@ impl Aarch64CpuExt {
             _wb_slowpath_buffers: Vec::new(),
             frame_realloc_slowpath: None,
             _frame_realloc_slowpath_buffer: None,
+            failure_recovery_code: [0; 4],
+            _failure_recovery_buffers: Vec::new(),
         }
+    }
+
+    /// `aarch64/assembler.py setup_once` `_build_failure_recovery`: build
+    /// the four `(exc, withfloats)` stubs once per CPU.
+    pub(crate) fn ensure_failure_recovery(&mut self) -> [usize; 4] {
+        if self.failure_recovery_code[0] != 0 {
+            return self.failure_recovery_code;
+        }
+        let (buffers, addrs) = super::assembler::build_failure_recoveries(&self.asm_memory_manager);
+        debug_assert!(
+            addrs.iter().all(|&a| a != 0),
+            "build_failure_recoveries returned a null entry"
+        );
+        self._failure_recovery_buffers = buffers;
+        self.failure_recovery_code = addrs;
+        addrs
     }
 
     /// `build_frame_realloc_slowpath`, memoised once per CPU.

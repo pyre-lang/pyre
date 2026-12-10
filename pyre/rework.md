@@ -393,21 +393,21 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   `attr_instance_shadows_class` (**265×**), `attr_store_cache` (**130×**),
   `calls_closures` (**109×**). 102 `pub extern "C" fn bh_*` helpers remain in
   `pyre/` (83 of them in `pyre-jit/src/call_jit.rs`).
-- **P7 — `dynasm` AArch64 & x86_64 codegen deficits. [v]**
-  - *AArch64 (`majit-backend-dynasm/src/aarch64/`):* (a) no `RegisterHints`
-    pre-pass (loses caller-save blocking across C calls such as `pow` in
-    `nbody`, causing needless spills/reloads); (b) `save_regs_label`
-    unconditionally saves **all FPRs** even on integer-only guards (`fannkuch`
-    5,868 exits, `fib_recursive` 3,593 exits) using un-paired `str` instead of
-    `stp`; (c) every guard stub duplicates `_call_footer` / `push_gcmap` /
-    `mov_imm64` inline instead of jumping to 4 shared `failure_recovery_code`
-    stubs (inflating code size and exceeding `b.cond` ±1 MiB range); (d) no
-    `flush_loop` loop-header alignment; (e) a 3–6-insn `emit_guard_no_exception_check`
-    and repeated `ldr [sp, #SAVED_THREADLOCAL_OFS]` per nursery alloc.
-  - *x86_64 (`majit-backend-dynasm/src/x86/`):* (a) `genop_call_malloc_nursery`
-    emits `load_threadlocal_base_to_scratch` **twice** on the fast path;
-    (b) self-recursive `CALL_ASSEMBLER` emits memory-indirect `call rax`
-    instead of direct `call rel32`.
+- **P7 — `dynasm` AArch64 remaining codegen deficits. [v]**
+  *Closed:* AArch64 `build_failure_recoveries` (`failure_recovery_code[4]`
+  skipping VFP saves on integer-only guards + sharing `_call_footer` /
+  exception staging across stubs), `stp`/`ldp` paired saves/restores in
+  `push_all_regs_to_jitframe_raw` / `pop_all_regs_from_jitframe_raw`, and
+  x86_64 fast-path duplicate `load_threadlocal_base_to_scratch` removal
+  (`genop_call_malloc_nursery`, `malloc_cond_varsize_frame`,
+  `malloc_cond_varsize`) + direct `call =>entry_label` for self-recursive
+  `CALL_ASSEMBLER`.
+  *Remaining on AArch64 (`majit-backend-dynasm/src/aarch64/`):* (a) no
+  `RegisterHints` pre-pass (upstream `rpython/jit/backend/aarch64/` is also
+  missing `reghint.py`, losing caller-save blocking across C calls such as
+  `pow` in `nbody`); (b) no `flush_loop` loop-header alignment; (c) 3–6-insn
+  `emit_guard_no_exception_check` and repeated `ldr [sp, #SAVED_THREADLOCAL_OFS]`
+  per nursery alloc.
 - **P8 — Per-entry & per-guard-exit host marshalling overhead. [v]**
   `execute_assembler` (`pyre-jit/src/eval.rs`) constructs `PyreJitState` and
   runs `try_gc_owns_object` ×2 + `try_gc_write_barrier` ×2 on every compiled
@@ -485,12 +485,11 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   oldgen-nonmoving concession, move F23 (`objlock`) back to the aspect layer,
   and deliver F20 (process-global shared JIT + JIT enabled under `PYRE_GIL=0`).
 - **Performance fast-wins (parallel to structural chains):**
-  1. *Quick wins:* P7 (AArch64
-     `failure_recovery_code[4]` + `stp` + `RegisterHints` + `flush_loop`; x86
-     duplicate threadlocal load + direct `call rel32`), P5 (inline
-     `GCFLAG_TRACK_YOUNG_PTRS` before `try_gc_owns_object`/hook; inline
-     `malloc_fast_bump`), P4 (`FrameBox::new_placed` double zero-write,
-     `OwnerRootGuard` TLS/retain cleanup, per-thread `POLL_TICKER`), F30 (`wasm_float_tol`).
+  1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`),
+     P5 (inline `GCFLAG_TRACK_YOUNG_PTRS` before `try_gc_owns_object`/hook;
+     inline `malloc_fast_bump`), P4 (`FrameBox::new_placed` double zero-write,
+     `OwnerRootGuard` TLS/retain cleanup, per-thread `POLL_TICKER`), F30
+     (`wasm_float_tol`).
   2. *Medium-term:* P1 (`w_int_gc_alloc`/`w_float_gc_alloc` lowering), P2
      (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census), P8 (zero-copy `handle_fail` for `PyFrame` portals),
      P6 (top 100×–1420× OOP/descriptor/slice/closure cliffs).

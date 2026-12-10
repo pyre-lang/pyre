@@ -7598,11 +7598,23 @@ impl<'a> Assembler386<'a> {
             );
             rx86::mov_rs(&mut self.mc, arg1, THREADLOCAL_OFS as i32);
             let pushed_gcmap = self.push_pending_call_gcmap();
-            let addr_ptr = self.self_entry_addr_ptr as i64;
-            let eax = crate::regloc::EAX;
-            self.mc.MOV(eax, imm(addr_ptr));
-            self.mc.MOV(eax, Operand::M(eax.value, 0));
-            self.emit_abi_call_rax_aligned();
+            if let Some(entry_label) = self.self_entry_label {
+                let adjust = Self::abi_reserved_call_area_size(0, 0);
+                if adjust != 0 {
+                    rx86::sub_ri(&mut self.mc, rx86::ESP, adjust);
+                }
+                dynasm!(self.mc ; .arch x64 ; call =>entry_label);
+                self.mc.forget_scratch_register();
+                if adjust != 0 {
+                    rx86::add_ri(&mut self.mc, rx86::ESP, adjust);
+                }
+            } else {
+                let addr_ptr = self.self_entry_addr_ptr as i64;
+                let eax = crate::regloc::EAX;
+                self.mc.MOV(eax, imm(addr_ptr));
+                self.mc.MOV(eax, Operand::M(eax.value, 0));
+                self.emit_abi_call_rax_aligned();
+            }
             // Callee's _call_footer popped caller's rbp (= pre-GC
             // address). Reload from shadow stack so subsequent
             // frame-relative ops hit the moved jitframe.
@@ -7914,7 +7926,8 @@ impl<'a> Assembler386<'a> {
                 synthesize: None,
             },
         );
-        self.load_threadlocal_base_to_scratch();
+        // `begin_slow_path(Some(CC_A), ..)` emits only `ja =>slow_label`, so
+        // scratch r11 still holds the thread-local base loaded above.
         self.mc.MOV(Self::nursery_free_mem(), Operand::R(rx86::EDX));
         rx86::lea_rm(
             &mut self.mc,
@@ -7980,7 +7993,8 @@ impl<'a> Assembler386<'a> {
                 synthesize: None,
             },
         );
-        self.load_threadlocal_base_to_scratch();
+        // `begin_slow_path(Some(CC_A), ..)` emits only `ja =>slow_label`, so
+        // scratch r11 still holds the thread-local base loaded above.
         self.mc.MOV(Self::nursery_free_mem(), Operand::R(rx86::EDX));
         // `gen_initialize_tid_keep_flags` stores only the type-id half.
         // Clear the whole header word on this fast path so a recycled
@@ -8086,9 +8100,12 @@ impl<'a> Assembler386<'a> {
         self.mc.CMP(Operand::R(rx86::EDX), Self::nursery_top_mem());
         dynasm!(self.mc ; .arch x64 ; =>nursery_ja);
         let mut sp = self.begin_slow_path(Some(CC_A), slow_kind());
-        self.mc.MOV(Operand::M(rx86::ECX, 0), imm(type_id));
-        self.load_threadlocal_base_to_scratch();
+        // Fallthrough arrives only from the `CMP` above (a jump from `nursery_ja`
+        // keeps `CC_A` set and always takes `ja =>slow_label`), so scratch r11
+        // still holds the thread-local base. Write `nursery_free` before `type_id`
+        // so a wide `type_id` cannot clobber r11 first.
         self.mc.MOV(Self::nursery_free_mem(), Operand::R(rx86::EDX));
+        self.mc.MOV(Operand::M(rx86::ECX, 0), imm(type_id));
         rx86::lea_rm(
             &mut self.mc,
             result_reg,
