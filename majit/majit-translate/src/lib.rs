@@ -3441,14 +3441,16 @@ fn analyze_pipeline_from_module_paths(
                 crate::front::semantic::FieldRow::named("items", "&()"),
             ]
         });
-    // `Ptr._interior_ptr_type_with_index` (`lltype.py`) synthesises
+    // `Ptr._interior_ptr_type_with_index` builds
     // `GcStruct("Interior", ("ptr", Ptr(ARRAY)), ("index", Signed),
-    // hints={'interior_ptr_type': True})`. `rtype_interior_getitem_malloc`
-    // (`rptr.py` `pairtype(PtrRepr, IntegerRepr).rtype_getitem`) mallocs
-    // that object. It is not a Charon TypeDecl, so the same `struct_fields`
-    // seed as `"list"` is required or `new(descr)` of owner `"Interior"`
-    // panics in `bh_size_spec_from_callcontrol`. `ptr` is a GCREF word
-    // (`&()` classifies as `(Pointer, Ref, word)`); `index` is Signed.
+    // hints={'interior_ptr_type': True})`. `rtype_getitem`
+    // (`rptr.py` `pairtype(PtrRepr, IntegerRepr)`) mallocs that object.
+    // It is not a Charon TypeDecl. This seed is the byte shape when the
+    // op carries no concrete STRUCT (`bh_size_spec_from_callcontrol`).
+    // `interior_struct_id` / `StructId::instantiate` is the descr key
+    // when the result lltype is present (`descr.py` `get_size_descr`).
+    // `ptr` is a GCREF word (`&()` classifies as `(Pointer, Ref, word)`);
+    // `index` is Signed.
     program
         .struct_fields
         .fields

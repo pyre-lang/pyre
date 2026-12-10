@@ -3671,3 +3671,21 @@ fn deque_mutation_marker_uses_pypy_lock_identity_fields() {
         );
     }
 }
+
+#[test]
+fn class_root_vec_string_ignores_return_arrow() {
+    assert!(!super::class_root_is_rust_heap_vec_string("Vec<fn() -> T>"));
+    assert!(!super::class_root_is_rust_heap_vec_string(
+        "Vec<fn() -> path::String>"
+    ));
+    assert!(super::class_root_is_rust_heap_vec_string("Vec<String>"));
+    assert!(super::class_root_is_rust_heap_vec_string(
+        "Vec<alloc::string::String>"
+    ));
+    assert!(super::class_root_is_rust_heap_vec_string(
+        "alloc::vec::Vec<alloc::string::String>"
+    ));
+    assert!(!super::class_root_is_rust_heap_vec_string(
+        "Vec<(String, u8)>"
+    ));
+}

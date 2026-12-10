@@ -29993,6 +29993,211 @@ fn map_or_niche_fn_option_body_tests_against_null_fn() {
     );
 }
 
+/// `Option<fn>::is_some` into a cell-local bool. `FlowContext.not_` /
+/// `BlockRecorder.guessbool` forks on `is_(opt, null_fn)`; the false
+/// exit stores `Const(true)` and the true exit stores `Const(false)`
+/// with the same cell store a non-forking predicate uses.
+#[test]
+fn fn_niche_option_is_some_cell_local_forks_on_is() {
+    use crate::model::{ExitCase, ExitSwitch};
+
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let fn_ty = unit_fn_ptr();
+    let opt_ty = option_adt_node(0, fn_ty);
+    let bool_ptr = interior_raw_mut(bool_ty.clone());
+    let flag = interior_place(2, &bool_ty);
+    let flag_raw = interior_place(3, &bool_ptr);
+    let opt = interior_place(1, &opt_ty);
+    let caller = interior_caller(
+        "is_some_cell",
+        1,
+        vec![opt_ty.clone()],
+        bool_ty.clone(),
+        vec![
+            interior_local(0, None, &bool_ty),
+            interior_local(1, Some("opt"), &opt_ty),
+            interior_local(2, Some("flag"), &bool_ty),
+            interior_local(3, Some("flag_raw"), &bool_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    flag_raw,
+                    serde_json::json!({
+                        "RawPtr": {
+                            "place": flag.clone(),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_call(
+                    1,
+                    vec![serde_json::json!({"Move": opt})],
+                    flag.clone(),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &bool_ty),
+                    serde_json::json!({"Use": [{"Read": flag}, "No"]}),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let is_some = interior_opaque(
+        1,
+        &["core", "option", "<Impl>", "is_some"],
+        vec![opt_ty],
+        bool_ty,
+    );
+    let llbc = llbc_with_types("fixture", vec![option_enum(0)], vec![caller, is_some]);
+    let graph = lower_interior(&llbc, "is_some_cell");
+    let ops = graph_ops(&graph);
+    let cell_ptr = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::RawMalloc { owner, .. } if owner == super::RAW_SCALAR_CELL_OWNER => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("flag must be a Char-varsize cell; ops={ops:?}"));
+    let head = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "is_"))
+        })
+        .unwrap_or_else(|| panic!("is_some must emit is_; ops={ops:?}"));
+    let v_is = head
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::BinOp { op: name, rhs, .. } if name == "is_" => {
+                let null_fn = head.operations.iter().any(|prod| {
+                    prod.result.as_ref() == Some(rhs)
+                        && matches!(
+                            &prod.kind,
+                            OpKind::Call { target, .. }
+                                if target.to_string().ends_with("null_fn")
+                        )
+                });
+                assert!(null_fn, "is_ rhs must be null_fn; ops={ops:?}");
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect("is_ result");
+    assert!(
+        !head.operations.iter().any(|op| {
+            matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq")
+                || matches!(&op.kind, OpKind::ConstBool(_))
+                || matches!(&op.kind, OpKind::RawStore { .. })
+        }),
+        "the is_ block must not compute eq(is_, false); graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exitswitch,
+        Some(ExitSwitch::Value(v_is.clone())),
+        "guessbool exitswitch is the is_; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exits.len(),
+        2,
+        "guessbool has two exits; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exits[0].exitcase,
+        Some(ExitCase::Bool(false)),
+        "false exit is first; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exits[1].exitcase,
+        Some(ExitCase::Bool(true)),
+        "true exit is second; graph={}",
+        graph.dump()
+    );
+    let mut join = None;
+    for (exit_is_none, stored) in [(false, true), (true, false)] {
+        let link = head
+            .exits
+            .iter()
+            .find(|link| link.exitcase == Some(ExitCase::Bool(exit_is_none)))
+            .unwrap_or_else(|| panic!("missing Bool({exit_is_none}) exit"));
+        let egg = &graph.blocks[link.target.0];
+        let constant = egg
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::ConstBool(value) if *value == stored => op.result.clone(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Bool({exit_is_none}) egg missing ConstBool({stored})"));
+        let store_base = egg.operations.iter().find_map(|op| match &op.kind {
+            OpKind::RawStore {
+                value,
+                base,
+                item_ty: ValueType::Bool,
+                ..
+            } if value == &constant => Some(base.clone()),
+            _ => None,
+        });
+        let store_base = store_base.unwrap_or_else(|| {
+            panic!("Bool({exit_is_none}) egg must RawStore ConstBool({stored}) into the cell")
+        });
+        let input_at = egg
+            .inputargs
+            .iter()
+            .position(|var| var == &store_base)
+            .unwrap_or_else(|| panic!("RawStore base must be an egg inputarg"));
+        let fed = link
+            .args
+            .get(input_at)
+            .and_then(LinkArg::as_variable)
+            .unwrap_or_else(|| panic!("egg link arg {input_at} is not a variable"));
+        assert_eq!(
+            fed,
+            &cell_ptr,
+            "cell store base is the malloc pointer; graph={}",
+            graph.dump()
+        );
+        assert_eq!(egg.exits.len(), 1, "egg gotos the call target");
+        assert!(egg.exits[0].exitcase.is_none(), "egg goto has no exitcase");
+        match join {
+            None => join = Some(egg.exits[0].target),
+            Some(prev) => assert_eq!(prev, egg.exits[0].target, "both eggs join the same target"),
+        }
+    }
+    let join = join.expect("eggs goto a target");
+    assert!(
+        graph.blocks[join.0]
+            .operations
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::RawLoad { .. })),
+        "the call target reads the cell; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            matches!(&op.kind, OpKind::BinOp { op, lhs, .. } if op == "eq" && lhs == &v_is)
+        }),
+        "is_some must not residualize eq(is_, false); graph={}",
+        graph.dump()
+    );
+}
+
 /// `opt.map_or(default, f)` on `Option<&RawEnum>`: a raw-enum borrow is
 /// an int-bank Address, so the niche null shares that bank and `is_`
 /// operands agree (`rnone.py` `rtype_is_None`).
@@ -83655,6 +83860,869 @@ fn gcarray_item_by_value_key_store_recasts_pointer_leaf() {
     );
 }
 
+/// Shared `&(*item).pair` is the interior word
+/// (`InteriorPtrRepr.rtype_getattr` returns `hop.inputarg(self, 0)`,
+/// `lltype.py` `_interior_ptr._expose`). The borrow emits no leaf read.
+/// `(*r).hash` is one `getinteriorfield` named `pair.hash` on that word,
+/// after `setinteriorfield` of the same item. `&mut (*item).pair` is
+/// that word (`jtransform.py` `rewrite_op_direct_ptradd` is raw-only).
+#[test]
+fn gcarray_item_shared_borrow_of_inlined_struct_is_interior_word() {
+    fn read_names(ops: &[SpaceOperation]) -> Vec<String> {
+        ops.iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InteriorFieldRead { field, .. } => Some(field.name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn has_pair_new(ops: &[SpaceOperation]) -> bool {
+        ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::New { owner, .. } if owner == "PairKey" || owner.ends_with("::PairKey")
+            )
+        })
+    }
+
+    let (types, item_ptr, item, pair, pair_mut) = container_borrow_item_types();
+    let i64_ty = interior_i64();
+    let pair_shared = interior_shared(pair.clone());
+    let caller = interior_caller(
+        "shared_borrow_observes_item_write",
+        2,
+        vec![item_ptr.clone(), i64_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("r"), &pair_shared),
+            interior_local(4, Some("b"), &pair_mut),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(3, &pair_shared),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                            "kind": "Shared",
+                            "ptr_metadata": null
+                        }
+                    }),
+                ),
+                interior_assign(
+                    interior_place(4, &pair_mut),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                ),
+                interior_assign(
+                    interior_field(4, &pair_mut, &pair, &i64_ty, 0),
+                    interior_use(interior_place(2, &i64_ty)),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_field(3, &pair_shared, &pair, &i64_ty, 0)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[2]);
+    let graph = lower_interior(&llbc, "shared_borrow_observes_item_write");
+    let ops: Vec<&SpaceOperation> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .collect();
+    let write_at = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "pair.hash"
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "item write is setinteriorfield pair.hash; graph={}",
+                graph.dump()
+            )
+        });
+    assert!(
+        ops.iter()
+            .take(write_at)
+            .all(|op| { !matches!(&op.kind, OpKind::InteriorFieldRead { .. }) }),
+        "shared borrow emits no leaf read; graph={}",
+        graph.dump()
+    );
+    let read_at = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldRead { field, .. } if field.name == "pair.hash"
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "(*r).hash is getinteriorfield pair.hash; graph={}",
+                graph.dump()
+            )
+        });
+    assert!(
+        read_at > write_at,
+        "the read follows the item write; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::InteriorFieldRead { field, .. } if field.name == "pair.hash"
+                )
+            })
+            .count(),
+        1,
+        "one getinteriorfield of pair.hash; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldRead { field, .. } if field.name == "pair.obj"
+            )
+        }),
+        "the borrow does not copy the other leaf; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::New { owner, .. } if owner == "Pair" || owner.ends_with("::Pair")
+            )
+        }),
+        "a local shared borrow does not rebuild the struct; graph={}",
+        graph.dump()
+    );
+    let OpKind::InteriorFieldRead { base, index, .. } = &ops[read_at].kind else {
+        unreachable!("matched InteriorFieldRead");
+    };
+    let ptr_read = op_producer(&graph, base)
+        .unwrap_or_else(|| panic!("read base has a producer; graph={}", graph.dump()));
+    let OpKind::FieldRead {
+        base: word,
+        field: ptr_field,
+        ..
+    } = ptr_read
+    else {
+        panic!(
+            "read base is FieldRead ptr; got {ptr_read:?}\ngraph={}",
+            graph.dump()
+        );
+    };
+    assert_eq!(
+        ptr_field.name,
+        "ptr",
+        "interior ptr field; graph={}",
+        graph.dump()
+    );
+    let index_read = op_producer(&graph, index)
+        .unwrap_or_else(|| panic!("read index has a producer; graph={}", graph.dump()));
+    let OpKind::FieldRead {
+        base: index_word,
+        field: index_field,
+        ..
+    } = index_read
+    else {
+        panic!(
+            "read index is FieldRead index; got {index_read:?}\ngraph={}",
+            graph.dump()
+        );
+    };
+    assert_eq!(index_field.name, "index");
+    assert_eq!(
+        word,
+        index_word,
+        "ptr and index come from the same interior word; graph={}",
+        graph.dump()
+    );
+    let parent = &graph.block(graph.startblock).inputargs[0];
+    let operand = same_as_operand(&graph, word)
+        .unwrap_or_else(|| panic!("borrow word is same_as; graph={}", graph.dump()));
+    assert!(
+        variable_is_original_parent(&graph, operand, parent),
+        "the read uses the item, not a copied struct; graph={}",
+        graph.dump()
+    );
+    assert_borrowed_word_targets_field(&graph, word, &["pair"]);
+
+    let mutable = gcarray_item_ops("borrow_pair_key_mut");
+    assert!(
+        !has_pair_new(&mutable),
+        "mutable borrow does not copy the key; ops={mutable:?}"
+    );
+    let mut_names = read_names(&mutable);
+    assert!(
+        !mut_names
+            .iter()
+            .any(|name| name == "hash" || name == "obj" || name.contains('.')),
+        "mutable borrow does not read the key leaves; reads={mut_names:?} ops={mutable:?}"
+    );
+    assert!(
+        !mutable.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| {
+                leaf == "cast_ptr_to_int" || leaf == "cast_int_to_ptr" || leaf == "direct_ptradd"
+            })
+        )),
+        "mutable borrow of a nested item field is the interior word; ops={mutable:?}"
+    );
+}
+
+/// Loop header first reached by `&(*item).pair`, then a back edge
+/// carrying `&(*item).other`. The header body already unpacked that
+/// interior word. Unequal representations are
+/// `InteriorPtrRepr.convert_from_to` (`NotImplemented`), so
+/// [`Lowering::lower_framestate`] fails and the lowering falls back to
+/// the monotonic path. Its loop-header phi for the borrow does not
+/// carry `SomeInteriorPtr` (`llannotation.py` `SomeInteriorPtr`);
+/// without the error the header would keep the `pair` word.
+#[test]
+fn gcarray_item_shared_borrow_loop_header_backedge_falls_back() {
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let pair = interior_adt(0);
+    let item = interior_adt(1);
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Pair"],
+            &[("hash", i64_ty.clone()), ("obj", i64_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Item"],
+            &[("pair", pair.clone()), ("other", pair.clone())],
+            32,
+            &[0, 16],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Wrap"],
+            &[
+                ("length", interior_usize()),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let item_ptr = interior_raw_mut(item.clone());
+    let pair_shared = interior_shared(pair.clone());
+    let caller = interior_caller(
+        "shared_borrow_loop_header_backedge",
+        2,
+        vec![item_ptr.clone(), bool_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("item"), &item_ptr),
+            interior_local(2, Some("cond"), &bool_ty),
+            interior_local(3, Some("r"), &pair_shared),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &pair_shared),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                            "kind": "Shared",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_goto(1),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_field(3, &pair_shared, &pair, &i64_ty, 0)),
+                )],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 2, 3),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &pair_shared),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &pair, 1),
+                            "kind": "Shared",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_goto(1),
+            ),
+            interior_bb(vec![], interior_goto(4)),
+            interior_trailing_return(),
+        ],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[2]);
+    fn reaches(
+        graph: &FunctionGraph,
+        from: crate::model::BlockId,
+        target: crate::model::BlockId,
+    ) -> bool {
+        let mut seen = vec![from];
+        let mut stack = vec![from];
+        while let Some(id) = stack.pop() {
+            for link in &graph.block(id).exits {
+                if link.target == target {
+                    return true;
+                }
+                if !seen.contains(&link.target) {
+                    seen.push(link.target);
+                    stack.push(link.target);
+                }
+            }
+        }
+        false
+    }
+
+    // A header has both an entry predecessor (not reachable from the
+    // block) and a back-edge predecessor. The latch's only predecessor
+    // is the header, which the latch reaches, so the latch is not a header.
+    fn loop_header_with_entry(graph: &FunctionGraph) -> crate::model::BlockId {
+        let mut found = None;
+        for block in &graph.blocks {
+            if block.dead {
+                continue;
+            }
+            let mut saw_back = false;
+            let mut saw_entry = false;
+            for pred in graph.predecessors(block.id) {
+                if reaches(graph, block.id, pred) {
+                    saw_back = true;
+                } else {
+                    saw_entry = true;
+                }
+            }
+            if saw_back && saw_entry {
+                assert!(found.is_none(), "one loop header; graph={}", graph.dump());
+                found = Some(block.id);
+            }
+        }
+        found.unwrap_or_else(|| panic!("loop header with an entry edge; graph={}", graph.dump()))
+    }
+
+    // Local 3 is the shared `&K`. Its predecessor link args are the
+    // field words (`interior_annotation_has_field`). The phi is the
+    // header inputarg at that index.
+    fn field_interior_phi_slot(graph: &FunctionGraph, header: crate::model::BlockId) -> usize {
+        let n = graph.block(header).inputargs.len();
+        let mut slots = Vec::new();
+        for idx in 0..n {
+            let carries_field = graph.predecessors(header).iter().any(|pred| {
+                graph.block(*pred).exits.iter().any(|link| {
+                    link.target == header
+                        && link
+                            .args
+                            .get(idx)
+                            .and_then(LinkArg::as_variable)
+                            .is_some_and(super::operation::interior_annotation_has_field)
+                })
+            });
+            if carries_field {
+                slots.push(idx);
+            }
+        }
+        assert_eq!(
+            slots.len(),
+            1,
+            "one header inputarg fed by a field interior; graph={}",
+            graph.dump()
+        );
+        slots[0]
+    }
+
+    let graph = lower_interior(&llbc, "shared_borrow_loop_header_backedge");
+    let header = loop_header_with_entry(&graph);
+    let slot = field_interior_phi_slot(&graph, header);
+    let phi = &graph.block(header).inputargs[slot];
+    assert!(
+        super::operation::annotated_interior(phi).is_none(),
+        "loop-header inputarg for local 3 carries no SomeInteriorPtr; graph={}",
+        graph.dump()
+    );
+}
+
+/// Passing the shared borrow to a look-inside `fn f(k: &K)` specializes
+/// the callee on `SomeInteriorPtr` and passes the word unchanged
+/// (`LowLevelAnnotatorPolicy.lowlevelspecialize`). The callee reads
+/// `getinteriorfield`. The borrow itself stays the interior word.
+#[test]
+fn gcarray_item_shared_borrow_passed_to_callee_specializes_callee() {
+    let (types, item_ptr, item, pair, pair_mut) = container_borrow_item_types();
+    let i64_ty = interior_i64();
+    let pair_shared = interior_shared(pair.clone());
+    let callee = interior_fun(
+        1,
+        "take_pair",
+        1,
+        vec![pair_shared.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("k"), &pair_shared),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_field(1, &pair_shared, &pair, &i64_ty, 0)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let caller = interior_fun(
+        0,
+        "pass_shared_pair_borrow",
+        2,
+        vec![item_ptr.clone(), i64_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("r"), &pair_shared),
+            interior_local(4, Some("b"), &pair_mut),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &pair_shared),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                                "kind": "Shared",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(4, &pair_mut),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                                "kind": "Mut",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    ),
+                    interior_assign(
+                        interior_field(4, &pair_mut, &pair, &i64_ty, 0),
+                        interior_use(interior_place(2, &i64_ty)),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(3, &pair_shared))],
+                    interior_place(0, &i64_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller, callee], &[2]);
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "pass_shared_pair_borrow")
+        .unwrap_or_else(|err| panic!("lower pass_shared_pair_borrow: {err}"));
+    let ops: Vec<&SpaceOperation> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .collect();
+    let write_at = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "pair.hash"
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "item write is setinteriorfield pair.hash; graph={}",
+                graph.dump()
+            )
+        });
+    assert!(
+        ops.iter()
+            .take(write_at)
+            .all(|op| { !matches!(&op.kind, OpKind::InteriorFieldRead { .. }) }),
+        "the borrow itself does not copy; graph={}",
+        graph.dump()
+    );
+    let call_at = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().is_some_and(|leaf| leaf.starts_with("take_pair"))
+            )
+        })
+        .unwrap_or_else(|| panic!("call to take_pair; graph={}", graph.dump()));
+    assert!(
+        ops.iter().all(|op| {
+            !matches!(
+                &op.kind,
+                OpKind::InteriorFieldRead { field, .. }
+                    if field.name == "pair.hash" || field.name == "pair.obj"
+            )
+        }),
+        "the caller does not copy the struct at the call; graph={}",
+        graph.dump()
+    );
+    let OpKind::Call { args, .. } = &ops[call_at].kind else {
+        unreachable!("matched take_pair");
+    };
+    let arg = args
+        .first()
+        .and_then(LinkArg::as_variable)
+        .unwrap_or_else(|| panic!("take_pair argument; graph={}", graph.dump()));
+    let produced = op_producer(&graph, arg)
+        .unwrap_or_else(|| panic!("call argument has a producer; graph={}", graph.dump()));
+    assert!(
+        matches!(produced, OpKind::UnaryOp { op, .. } if op == "same_as"),
+        "the call passes the interior word; got {produced:?}\ngraph={}",
+        graph.dump()
+    );
+    assert!(
+        !matches!(produced, OpKind::New { .. }),
+        "no struct copy at the call; graph={}",
+        graph.dump()
+    );
+    assert_borrowed_word_targets_field(&graph, arg, &["pair"]);
+    let callees = cache.graphs_for_fn(1);
+    assert_eq!(
+        callees.len(),
+        1,
+        "one specialized take_pair; {:?}",
+        callees.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()
+    );
+    let callee_graph = callees[0];
+    let param = callee_graph
+        .block(callee_graph.startblock)
+        .inputargs
+        .first()
+        .unwrap_or_else(|| panic!("take_pair parameter; graph={}", callee_graph.dump()));
+    assert!(
+        super::operation::annotated_interior(param).is_some(),
+        "callee parameter carries SomeInteriorPtr; graph={}",
+        callee_graph.dump()
+    );
+    assert_borrowed_word_targets_field(callee_graph, param, &["pair"]);
+    assert_interior_field_op_on_word(callee_graph, param, "pair.hash", false);
+}
+
+/// Residual `fixture::take_pair` has no body for
+/// `LowLevelAnnotatorPolicy.lowlevelspecialize`. `typeOf` of an interior
+/// pointer is rejected, so passing the shared item word is
+/// `LowerError::Unsupported`.
+#[test]
+fn gcarray_item_shared_borrow_passed_to_residual_callee_is_not_a_copy() {
+    let (types, item_ptr, item, pair, pair_mut) = container_borrow_item_types();
+    let i64_ty = interior_i64();
+    let pair_shared = interior_shared(pair.clone());
+    let unit = interior_unit_ty();
+    let callee = interior_opaque(
+        1,
+        &["fixture", "take_pair"],
+        vec![pair_shared.clone()],
+        unit.clone(),
+    );
+    let caller = interior_fun(
+        0,
+        "pass_shared_pair_borrow",
+        2,
+        vec![item_ptr.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("r"), &pair_shared),
+            interior_local(4, Some("b"), &pair_mut),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &pair_shared),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                                "kind": "Shared",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(4, &pair_mut),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                                "kind": "Mut",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    ),
+                    interior_assign(
+                        interior_field(4, &pair_mut, &pair, &i64_ty, 0),
+                        interior_use(interior_place(2, &i64_ty)),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(3, &pair_shared))],
+                    interior_place(0, &unit),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller, callee], &[2]);
+    let err = match super::lower_function(&llbc, "pass_shared_pair_borrow") {
+        Err(err) => err,
+        Ok(_) => panic!("residual shared-interior call lowered"),
+    };
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(msg.contains("fixture::take_pair"), "callee name; got {msg}");
+            assert!(msg.contains("arg 0"), "arg index; got {msg}");
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// A field store through the callee's shared parameter is
+/// `setinteriorfield` on the passed word (`InteriorPtrRepr.rtype_setattr`).
+/// That word is the one `bind_extended_interior_word` bound for the
+/// caller, so the write hits the original item.
+#[test]
+fn gcarray_item_shared_borrow_cell_write_hits_original_item() {
+    let (types, item_ptr, item, pair, _pair_mut) = container_borrow_item_types();
+    let i64_ty = interior_i64();
+    let pair_shared = interior_shared(pair.clone());
+    let unit = interior_unit_ty();
+    let callee = interior_fun(
+        1,
+        "set_pair_hash",
+        2,
+        vec![pair_shared.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("k"), &pair_shared),
+            interior_local(2, Some("v"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_field(1, &pair_shared, &pair, &i64_ty, 0),
+                    interior_use(interior_place(2, &i64_ty)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let caller = interior_fun(
+        0,
+        "write_shared_pair_through_callee",
+        2,
+        vec![item_ptr.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("r"), &pair_shared),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &pair_shared),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                            "kind": "Shared",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &pair_shared)),
+                        interior_copy(interior_place(2, &i64_ty)),
+                    ],
+                    interior_place(0, &unit),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller, callee], &[2]);
+    let (graph, cache) =
+        super::lower_function_with_binding_cache(&llbc, "write_shared_pair_through_callee")
+            .unwrap_or_else(|err| panic!("lower write_shared_pair_through_callee: {err}"));
+    let call = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().is_some_and(|leaf| leaf.starts_with("set_pair_hash"))
+            )
+        })
+        .unwrap_or_else(|| panic!("call to set_pair_hash; graph={}", graph.dump()));
+    let OpKind::Call { args, .. } = &call.kind else {
+        unreachable!("matched set_pair_hash");
+    };
+    let arg = args
+        .first()
+        .and_then(LinkArg::as_variable)
+        .unwrap_or_else(|| panic!("set_pair_hash argument; graph={}", graph.dump()));
+    let produced = op_producer(&graph, arg)
+        .unwrap_or_else(|| panic!("call argument has a producer; graph={}", graph.dump()));
+    assert!(
+        matches!(produced, OpKind::UnaryOp { op, .. } if op == "same_as"),
+        "the call passes the interior word; got {produced:?}\ngraph={}",
+        graph.dump()
+    );
+    assert_borrowed_word_targets_field(&graph, arg, &["pair"]);
+    let callees = cache.graphs_for_fn(1);
+    assert_eq!(
+        callees.len(),
+        1,
+        "one specialized set_pair_hash; {:?}",
+        callees.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()
+    );
+    let callee_graph = callees[0];
+    let param = callee_graph
+        .block(callee_graph.startblock)
+        .inputargs
+        .first()
+        .unwrap_or_else(|| panic!("set_pair_hash parameter; graph={}", callee_graph.dump()));
+    assert!(
+        super::operation::annotated_interior(param).is_some(),
+        "callee parameter carries SomeInteriorPtr; graph={}",
+        callee_graph.dump()
+    );
+    assert_borrowed_word_targets_field(callee_graph, param, &["pair"]);
+    assert_interior_field_op_on_word(callee_graph, param, "pair.hash", true);
+    let copied_struct = callee_graph.blocks.iter().flat_map(|block| &block.operations).any(|op| {
+        matches!(&op.kind, OpKind::New { owner, .. } if owner == "Pair" || owner.ends_with("::Pair"))
+    });
+    assert!(
+        !copied_struct,
+        "the write is not a store into a copied Pair; graph={}",
+        callee_graph.dump()
+    );
+}
+
+/// `getinteriorfield` / `setinteriorfield` of `field` whose array pointer
+/// is `getfield` `ptr` of `word`.
+fn assert_interior_field_op_on_word(
+    graph: &FunctionGraph,
+    word: &Variable,
+    field: &str,
+    write: bool,
+) {
+    let op = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find(|op| match &op.kind {
+            OpKind::InteriorFieldRead { field: got, .. } if !write => got.name == field,
+            OpKind::InteriorFieldWrite { field: got, .. } if write => got.name == field,
+            _ => false,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "interior {} of {field} on the passed word; graph={}",
+                if write { "write" } else { "read" },
+                graph.dump()
+            )
+        });
+    let base = match &op.kind {
+        OpKind::InteriorFieldRead { base, .. } | OpKind::InteriorFieldWrite { base, .. } => base,
+        _ => unreachable!("matched interior field op"),
+    };
+    let produced = op_producer(graph, base)
+        .unwrap_or_else(|| panic!("interior base has a producer; graph={}", graph.dump()));
+    let OpKind::FieldRead {
+        base: unpacked,
+        field: ptr_field,
+        ..
+    } = produced
+    else {
+        panic!(
+            "interior base is FieldRead ptr; got {produced:?}\ngraph={}",
+            graph.dump()
+        );
+    };
+    assert_eq!(
+        ptr_field.name,
+        "ptr",
+        "interior ptr field; graph={}",
+        graph.dump()
+    );
+    assert!(
+        unpacked == word,
+        "interior op unpacks the passed word; graph={}",
+        graph.dump()
+    );
+}
+
 /// Integer `GcArray` item with one container field. `Wrap` is the
 /// declared-GC `{usize, [Item; 0]}` wrapper; `Item` is the inlined struct.
 fn container_borrow_item_types() -> (
@@ -84862,6 +85930,168 @@ fn gcarray_item_pointer_returned_from_helper_is_getinteriorfield() {
     );
 }
 
+fn item_ptr_producer_llbc(caller: serde_json::Value) -> Llbc {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let item = interior_adt(0);
+    let item_decl = interior_struct(
+        0,
+        &["fixture", "Item"],
+        &[("value", i64_ty)],
+        8,
+        &[0],
+        false,
+    );
+    let wrapper = interior_struct(
+        1,
+        &["fixture", "ItemArray"],
+        &[("length", usize_ty), ("items", interior_array_zero(item))],
+        16,
+        &[0, 8],
+        false,
+    );
+    llbc_with_declared_gc("fixture", vec![item_decl, wrapper], vec![caller], &[1])
+}
+
+fn item_ptr_producer_body(
+    name: &str,
+    arg_count: u64,
+    inputs: Vec<serde_json::Value>,
+    output: serde_json::Value,
+    extra_locals: Vec<serde_json::Value>,
+    rvalue: serde_json::Value,
+) -> serde_json::Value {
+    let mut locals = vec![interior_local(0, None, &output)];
+    locals.extend(extra_locals);
+    interior_caller(
+        name,
+        arg_count,
+        inputs,
+        output.clone(),
+        locals,
+        vec![interior_bb(
+            vec![interior_assign(interior_place(0, &output), rvalue)],
+            interior_return(),
+        )],
+    )
+}
+
+fn assert_item_ptr_producer_rejected(name: &str, llbc: &Llbc, shape: &str) {
+    let err = crate::test_support::lower_function(llbc, name)
+        .expect_err("item pointer producer must be Unsupported");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains("must come from its GcArray"), "{msg}");
+            assert!(msg.contains("Item"), "{msg}");
+            assert!(msg.contains(shape), "{msg}");
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// `&raw mut` of a by-value item is not `direct_arrayitems`.
+/// `_ptr._expose` keeps that address an ordinary pointer.
+#[test]
+fn item_ptr_standalone_local_address_is_rejected() {
+    let item = interior_adt(0);
+    let item_ptr = interior_raw_mut(item.clone());
+    let name = "item_ptr_standalone_local_address_is_rejected";
+    let caller = item_ptr_producer_body(
+        name,
+        0,
+        vec![],
+        item_ptr.clone(),
+        vec![interior_local(1, Some("item"), &item)],
+        serde_json::json!({
+            "RawPtr": {
+                "place": interior_place(1, &item),
+                "kind": "Mut",
+                "ptr_metadata": null
+            }
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    assert_item_ptr_producer_rejected(name, &llbc, "RawPtr");
+}
+
+/// `usize as *mut Item` is not an item pointer from the `GcArray`.
+#[test]
+fn item_ptr_usize_cast_is_rejected() {
+    let item_ptr = interior_raw_mut(interior_adt(0));
+    let usize_ty = interior_usize();
+    let name = "item_ptr_usize_cast_is_rejected";
+    let caller = item_ptr_producer_body(
+        name,
+        1,
+        vec![usize_ty.clone()],
+        item_ptr.clone(),
+        vec![interior_local(1, Some("bits"), &usize_ty)],
+        serde_json::json!({
+            "UnaryOp": [
+                {"Cast": {"RawPtr": [usize_ty.clone(), item_ptr.clone()]}},
+                {"Move": interior_place(1, &usize_ty)}
+            ]
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    assert_item_ptr_producer_rejected(name, &llbc, "UnaryOp");
+}
+
+/// `*mut u8 as *mut Item` is a different pointee, not the items field.
+#[test]
+fn item_ptr_other_pointee_cast_is_rejected() {
+    let item_ptr = interior_raw_mut(interior_adt(0));
+    let byte_ptr = interior_raw_mut(interior_u8());
+    let name = "item_ptr_other_pointee_cast_is_rejected";
+    let caller = item_ptr_producer_body(
+        name,
+        1,
+        vec![byte_ptr.clone()],
+        item_ptr.clone(),
+        vec![interior_local(1, Some("bytes"), &byte_ptr)],
+        serde_json::json!({
+            "Cast": [
+                "PtrToPtr",
+                {"Move": interior_place(1, &byte_ptr)},
+                item_ptr.clone()
+            ]
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    assert_item_ptr_producer_rejected(name, &llbc, "Cast");
+}
+
+/// `*mut Item as *const Item` forwards the same item pointer.
+#[test]
+fn item_ptr_mut_to_const_cast_lowers() {
+    let item = interior_adt(0);
+    let item_mut = interior_raw_mut(item.clone());
+    let item_const = interior_raw_const(item);
+    let name = "item_ptr_mut_to_const_cast_lowers";
+    let caller = item_ptr_producer_body(
+        name,
+        1,
+        vec![item_mut.clone()],
+        item_const.clone(),
+        vec![interior_local(1, Some("ptr"), &item_mut)],
+        serde_json::json!({
+            "Cast": [
+                "PtrToPtr",
+                {"Move": interior_place(1, &item_mut)},
+                item_const
+            ]
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    let graph = lower_interior(&llbc, name);
+    assert!(
+        graph.name.contains(name),
+        "same-pointee cast must lower; name={}",
+        graph.name
+    );
+}
+
 fn mut_container_ref_assign(
     dest: u64,
     dest_ty: &serde_json::Value,
@@ -85190,6 +86420,178 @@ fn gcarray_mut_nested_field_write_is_setinteriorfield() {
             OpKind::InteriorFieldWrite { field, .. } if field.name == "sub.inner.n"
         )),
         "nested expose is not setinteriorfield sub.inner.n; ops={ops:?}"
+    );
+}
+
+/// `&(*item).a.b`: `a` is an inlined raw struct (`ContainerType`).
+/// `b` is a declared `GcType`, so that field is `GCREF`, not a container.
+///
+/// `InteriorPtrRepr.rtype_getattr` emits `getinteriorfield` for a
+/// non-container. `_interior_ptr._expose` appends an offset only for a
+/// `ContainerType`. The address of `.b` is not an interior word whose
+/// field offsets end at `a`. The generic path copies `Mid`
+/// (`getinteriorfield` of `a.pad`, `a.b.n`, `a.b.tag`) and takes
+/// `direct_fieldptr` of `b` on that copy (`FieldRead` `taken_by_address`).
+#[test]
+fn nested_noncontainer_field_borrow_is_not_prefix_interior_word() {
+    fn place_on(
+        base: serde_json::Value,
+        field_idx: u64,
+        ty: &serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "kind": {"Projection": [base, {"Field": [null, field_idx]}]},
+            "ty": ty
+        })
+    }
+
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let obj = interior_adt(0);
+    let mid = interior_adt(1);
+    let item = interior_adt(2);
+    let item_ptr = interior_raw_mut(item.clone());
+    let obj_shared = interior_shared(obj.clone());
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Obj"],
+            &[("n", i64_ty.clone()), ("tag", i64_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Mid"],
+            &[("pad", i64_ty), ("b", obj.clone())],
+            24,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Item"],
+            &[("a", mid.clone())],
+            24,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            3,
+            &["fixture", "Wrap"],
+            &[
+                ("length", usize_ty.clone()),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let borrowed = place_on(
+        place_on(interior_deref(1, &item_ptr, &item), 0, &mid),
+        1,
+        &obj,
+    );
+    let caller = interior_caller(
+        "borrow_nested_noncontainer",
+        1,
+        vec![item_ptr.clone()],
+        obj_shared.clone(),
+        vec![
+            interior_local(0, None, &obj_shared),
+            interior_local(1, Some("item"), &item_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &obj_shared),
+                interior_shared_ref_rvalue(borrowed),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[0, 3]);
+    let graph = lower_interior(&llbc, "borrow_nested_noncontainer");
+    let returned = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .exits
+                .iter()
+                .find_map(|link| (link.target == graph.returnblock).then(|| link.args.first()))
+        })
+        .flatten()
+        .and_then(LinkArg::as_variable)
+        .unwrap_or_else(|| panic!("borrow result is returned; graph={}", graph.dump()));
+    let mut address = returned;
+    let mut prefix_of_a = false;
+    for _ in 0..8 {
+        if super::operation::interior_field_offset_names(address)
+            .is_some_and(|names| names.last().map(String::as_str) == Some("a"))
+        {
+            prefix_of_a = true;
+            break;
+        }
+        match op_producer(&graph, address) {
+            Some(OpKind::UnaryOp { op, operand, .. }) if op == "same_as" => address = operand,
+            _ => break,
+        }
+    }
+    assert!(
+        !prefix_of_a,
+        "interior word of a is the address of .b; graph={}",
+        graph.dump()
+    );
+    let produced = op_producer(&graph, returned)
+        .unwrap_or_else(|| panic!("address of .b has a producer; graph={}", graph.dump()));
+    let OpKind::FieldRead { base, field, .. } = produced else {
+        panic!(
+            "address of .b is FieldRead of the copied Mid; got {produced:?}\ngraph={}",
+            graph.dump()
+        );
+    };
+    assert_eq!(
+        field.name,
+        "b",
+        "direct_fieldptr names b; graph={}",
+        graph.dump()
+    );
+    assert!(
+        field.taken_by_address,
+        "direct_fieldptr marks taken_by_address; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        field.owner_root.as_deref(),
+        Some("Mid"),
+        "b is a field of the copied Mid; graph={}",
+        graph.dump()
+    );
+    let alloc = op_producer(&graph, base)
+        .unwrap_or_else(|| panic!("FieldRead base has a producer; graph={}", graph.dump()));
+    let OpKind::New { owner, .. } = alloc else {
+        panic!("copied Mid is New; got {alloc:?}\ngraph={}", graph.dump());
+    };
+    assert_eq!(
+        owner,
+        "fixture::Mid",
+        "the copy is Mid; graph={}",
+        graph.dump()
+    );
+    let reads: Vec<&str> = graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::InteriorFieldRead { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        ["a.pad", "a.b.n", "a.b.tag"],
+        "getinteriorfield copies the Mid leaves; graph={}",
+        graph.dump()
     );
 }
 

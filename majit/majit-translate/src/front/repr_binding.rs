@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 use indexmap::IndexMap;
 
 use crate::model::{CallTarget, FunctionGraph, GraphReturnBinding};
+use crate::translator::rtyper::lltypesystem::lltype::{InteriorOffset, InteriorPtr};
 
 /// Compact `InteriorPtrRepr` dict key (`interior_ptr_repr_dict_key` /
 /// `pairtype(InteriorPtrRepr, InteriorPtrRepr).convert_from_to`).
@@ -88,6 +89,15 @@ pub(crate) enum ParamBinding {
     One,
     ScalarAddress(ScalarAddressKind),
     FieldInterior(FieldInteriorDictKey),
+    /// Shared borrow of an inlined container field
+    /// (`InteriorPtrRepr.rtype_getattr` of a `ContainerType`).
+    ///
+    /// The key is `SomeInteriorPtr.ll_ptrtype` (`InteriorPtr`:
+    /// `PARENTTYPE`, `TO`, offsets). `LowLevelAnnotatorPolicy.lowlevelspecialize`
+    /// specializes on `annotation_to_lltype` of that annotation and passes
+    /// the word unchanged. Offsets stay in the key so two paths that share
+    /// `TO` do not share a graph.
+    SharedItemInterior(InteriorPtr),
 }
 
 /// Specializer key of a look-inside instantiation (`specialize_argtype`
@@ -134,6 +144,7 @@ impl BindingKey {
 /// Rewrite startblock Input ops to the bound Reprs (`callparse.getrinputs`).
 /// FieldInterior formals are `parentptrtype` (`InteriorPtrRepr.lowleveltype`).
 /// ScalarAddress formals are the address word (`PtrRepr.lowleveltype`).
+/// SharedItemInterior formals are the `same_as` word (`Ref(None)`).
 /// MIR parameter `i` is not startblock index `i`: a slice/fat parameter
 /// expands to Data+Length (`InputParam` / `pygraph_initial_block`).
 pub(crate) fn apply_binding_key_to_graph_inputs(graph: &mut FunctionGraph, key: &BindingKey) {
@@ -172,6 +183,12 @@ pub(crate) fn apply_binding_key_to_graph_inputs(graph: &mut FunctionGraph, key: 
                 let (word_ty, word_cr) = scalar_address_word_type(ty.clone(), cr.clone());
                 *ty = word_ty;
                 *cr = word_cr;
+            }
+            // `same_as` word (`bind_extended_interior_word`): `Ref(None)`,
+            // no class root. The annotation is stamped on the Variable.
+            ParamBinding::SharedItemInterior(_) => {
+                *ty = crate::model::ValueType::Ref(None);
+                *cr = None;
             }
             ParamBinding::One => {}
         }
@@ -252,9 +269,39 @@ pub(crate) fn binding_leaf_postfix(key: &BindingKey) -> String {
                     sanitize_leaf_token(&dict_key.field_ty)
                 ));
             }
+            ParamBinding::SharedItemInterior(ll) => {
+                postfix.push_str(&format!(
+                    "__p{i}_sii_{}_{}_{}",
+                    sanitize_leaf_token(&ll.PARENTTYPE.short_name()),
+                    sanitize_leaf_token(&ll.TO.short_name()),
+                    interior_offset_token(&ll.offsets)
+                ));
+            }
         }
     }
     postfix
+}
+
+/// `InteriorPtr.offsets` in a graph-name postfix. `Index` is `iN`,
+/// `Field` is `f_<name>`. Order is the annotation's order.
+fn interior_offset_token(offsets: &[InteriorOffset]) -> String {
+    let mut token = String::new();
+    for offset in offsets {
+        if !token.is_empty() {
+            token.push('_');
+        }
+        match offset {
+            InteriorOffset::Index(n) => {
+                token.push('i');
+                token.push_str(&n.to_string());
+            }
+            InteriorOffset::Field(name) => {
+                token.push_str("f_");
+                token.push_str(&sanitize_leaf_token(name));
+            }
+        }
+    }
+    token
 }
 
 fn sanitize_leaf_token(s: &str) -> String {

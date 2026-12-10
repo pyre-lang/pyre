@@ -12,6 +12,7 @@ use super::desugar::std_call::{
     atomic_classes_equal, dyn_index_locals_inner_first, join_atomic_class, parse_borrow_place,
     split_deref_local_projections,
 };
+use super::operation::clear_impossible_annotation;
 use super::*;
 
 /// Per-local captured parent and dynamic-index slots for an atomic
@@ -2892,9 +2893,57 @@ impl<'a> Lowering<'a> {
                         *slot = Some(LocalValue::FieldInterior(var, repr));
                     }
                 }
+                ParamBinding::SharedItemInterior(ll) => {
+                    let Some(var) = self
+                        .local_var
+                        .get(local)
+                        .and_then(Option::as_ref)
+                        .and_then(|v| v.one().ok())
+                    else {
+                        continue;
+                    };
+                    self.seed_shared_item_interior_input(&var, &ll);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Formal is the caller's interior word (`bindinputargs`).
+    ///
+    /// `LowLevelAnnotatorPolicy.lowlevelspecialize` passes that word
+    /// unchanged. The annotation is the same `SomeInteriorPtr`
+    /// `bind_extended_interior_word` stamps, so a field use is
+    /// `getinteriorfield` (`InteriorPtrRepr.rtype_getattr`).
+    /// `concretetype` is `InteriorPtrRepr.lowleveltype`
+    /// (`InteriorPtr::repr_lowleveltype`). The local stays
+    /// [`LocalValue::One`]: the annotation rides the Variable.
+    fn seed_shared_item_interior_input(
+        &mut self,
+        var: &Variable,
+        ll: &crate::translator::rtyper::lltypesystem::lltype::InteriorPtr,
+    ) {
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::llannotation::SomeInteriorPtr;
+
+        if let Some(ct) = ll.repr_lowleveltype() {
+            var.set_concretetype(Some(ct));
+        }
+        *var.annotation.borrow_mut() = Some(std::rc::Rc::new(SomeValue::InteriorPtr(
+            SomeInteriorPtr::new(ll.clone()),
+        )));
+        for op in &mut self.graph.block_mut(self.graph.startblock).operations {
+            if op.result.as_ref() != Some(var) {
+                continue;
+            }
+            if let OpKind::Input {
+                ty, class_root: cr, ..
+            } = &mut op.kind
+            {
+                *ty = crate::model::ValueType::Ref(None);
+                *cr = None;
+            }
+        }
     }
 
     fn rewrite_field_interior_input(&mut self, var: &Variable, key: &FieldInteriorDictKey) {
@@ -3031,6 +3080,17 @@ impl<'a> Lowering<'a> {
                 Ok(ParamBinding::FieldInterior(repr.dict_key.clone()))
             }
             Some(LocalValue::ScalarAddress(_, kind)) => Ok(ParamBinding::ScalarAddress(*kind)),
+            Some(
+                LocalValue::One(var) | LocalValue::Impossible(var) | LocalValue::ItemAddr(var),
+            ) => {
+                if super::operation::interior_annotation_has_field(var)
+                    && let Some(interior) = super::operation::annotated_interior(var)
+                {
+                    Ok(ParamBinding::SharedItemInterior(interior.ll_ptrtype))
+                } else {
+                    Ok(ParamBinding::One)
+                }
+            }
             _ => Ok(ParamBinding::One),
         }
     }
@@ -3076,7 +3136,7 @@ impl<'a> Lowering<'a> {
                     crate::front::repr_binding::stamp_scalar_address_word(&word);
                     *slot = word.into();
                 }
-                ParamBinding::FieldInterior(_) => {
+                ParamBinding::FieldInterior(_) | ParamBinding::SharedItemInterior(_) => {
                     *slot = self.defined_local(mir_bb, local)?.into();
                 }
             }
@@ -3777,6 +3837,9 @@ impl<'a> Lowering<'a> {
         let rpo = self.model_rpo();
         let returnblock = self.graph.returnblock;
         let exceptblock = self.graph.exceptblock;
+        // Set once a header's body has been lowered. Forward edges stamp
+        // before that; a back edge must not invent a path the body missed.
+        let mut header_lowered = vec![false; n];
 
         // BlockId → MIR bb inverse.  returnblock / exceptblock (and any
         // non-MIR block) map to `usize::MAX` — they are merge sinks the
@@ -3913,6 +3976,7 @@ impl<'a> Lowering<'a> {
             // Return / except sinks stay out (`block_to_mir` leaves them
             // as `usize::MAX`).
             let mir_succs = self.framestate_mir_successors(bb_id, &block_to_mir);
+            header_lowered[bb] = true;
             for tmir in mir_succs {
                 let trow = self.block_id.row(tmir);
                 // A loop-header successor keeps its pre-seeded Variables
@@ -3923,11 +3987,23 @@ impl<'a> Lowering<'a> {
                 // The Repr still unions (`FrameState.union` of the
                 // annotation): equal interiors keep the interior,
                 // interior vs non-interior is convert_from_to.
+                // Shared `&K` of a by-value struct folds
+                // `SomeInteriorPtr` onto that seed before the body
+                // (`fold_loop_header_shared_interior`). A back edge
+                // whose annotation is not that word is
+                // `InteriorPtrRepr.convert_from_to` (`NotImplemented`).
                 if loop_headers.get(tmir).copied().unwrap_or(false) {
                     if let Some(header) = entry_state[trow].as_mut() {
                         header
                             .merge_reprs_from(&packed_ex)
                             .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let seed = header.unpack();
+                        let incoming = packed_ex.unpack();
+                        let allow_new_stamp = !header_lowered.get(tmir).copied().unwrap_or(true);
+                        self.fold_loop_header_shared_interior(&seed, &incoming, allow_new_stamp)
+                            .map_err(|slot| {
+                                self.loop_header_backedge_convert_from_to_error(tmir, slot)
+                            })?;
                     }
                     continue;
                 }
@@ -3975,6 +4051,23 @@ impl<'a> Lowering<'a> {
                     }
                 };
                 entry_state[trow] = Some(merged);
+            }
+        }
+
+        // `SomeImpossibleValue` was only the "seen a non-interior `&K`"
+        // mark on loop-header seeds. The body has already been lowered.
+        for (h, &is_header) in loop_headers.iter().enumerate().take(n) {
+            if !is_header || h == 0 {
+                continue;
+            }
+            let Some(packed) = entry_state.get(self.block_id.row(h)) else {
+                continue;
+            };
+            let Some(packed) = packed.as_ref() else {
+                continue;
+            };
+            for (_, var) in &packed.entries {
+                clear_impossible_annotation(var);
             }
         }
 
@@ -4036,6 +4129,13 @@ impl<'a> Lowering<'a> {
                                 self.graph.name,
                             ))
                         })?;
+                // Disagreeing shared `&K` whose target is not an interior
+                // word: copy the interior predecessor here, not at the
+                // borrow (`materialize_disagreeing_shared_phi`). A target
+                // that already carries the field interior is
+                // `InteriorPtrRepr.convert_from_to`.
+                let outputargs =
+                    self.materialize_disagreeing_shared_phi(bb, &tgt_state, outputargs)?;
                 // Self-validation: every output arg is an exit-state cell
                 // of `bb`, hence must be defined in `bb_id` (as an
                 // inputarg or op result).  If the threading would emit a
@@ -4716,6 +4816,26 @@ impl<'a> Lowering<'a> {
         ))
     }
 
+    /// Back edge into a loop header whose body already lowered a field
+    /// interior. `InteriorPtrRepr.convert_from_to` returns the original
+    /// value only for equal representations and `NotImplemented`
+    /// otherwise. The message names the graph, the header block, and
+    /// the local. The monotonic path does not apply that check to
+    /// `SomeInteriorPtr` on a shared `&K`
+    /// (`loop_header_interior_convert_is_final`).
+    pub(in crate::front::mir) fn loop_header_backedge_convert_from_to_error(
+        &self,
+        mir_bb: usize,
+        dest: usize,
+    ) -> LowerError {
+        match self.interior_convert_from_to_error(mir_bb, dest) {
+            LowerError::Unsupported(msg) => {
+                LowerError::Unsupported(format!("{}: {msg}", self.graph.name))
+            }
+            other => other,
+        }
+    }
+
     /// Whole-local operand whose current binding is field-only
     /// `InteriorPtrRepr`. A Deref of that local is getattr, not this.
     pub(in crate::front::mir) fn operand_is_whole_field_interior(&self, op: &Operand) -> bool {
@@ -4954,6 +5074,11 @@ impl<'a> Lowering<'a> {
         dest: Place,
         rvalue: Rvalue,
     ) -> Result<(), LowerError> {
+        self.require_gcarray_item_ptr_producer(
+            mir_bb,
+            &dest.ty,
+            GcArrayItemPtrProducer::Rvalue(&rvalue),
+        )?;
         // The destination place's post-projection type is the rvalue's
         // result type (for both a `Local` slot and a `place.field`
         // write).  `build_rvalue` reads it to pick a cast's result bank.

@@ -138,14 +138,19 @@ impl<'a> Lowering<'a> {
         // Destination must be a plain `Local(i)` — projection-typed
         // destinations are not produced for monomorphized calls in any
         // body we extract today; fail-loud if Charon surfaces one.
-        let dest_local = match call.dest.kind {
-            PlaceKind::Local(i) => i as usize,
+        let dest_local = match &call.dest.kind {
+            PlaceKind::Local(i) => *i as usize,
             _ => {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: Call with projection-destination not supported"
                 )));
             }
         };
+        self.require_gcarray_item_ptr_producer(
+            mir_bb,
+            &call.dest.ty,
+            GcArrayItemPtrProducer::Call(&call),
+        )?;
         self.clear_atomic_slots(dest_local);
         // `FromResidual::from_residual` of remaining-pointer
         // `Option<&mut V>` is `None` (`option.rs` `from_residual`).
@@ -1056,7 +1061,26 @@ impl<'a> Lowering<'a> {
                 args.push(self.defined_local(mir_bb, local)?);
                 continue;
             }
-            args.push(self.resolve_operand(mir_bb, op)?);
+            let var = self.resolve_operand(mir_bb, op)?;
+            if let Some(ty) = call_arg_tys.get(index).and_then(|ty| ty.as_ref())
+                && self.shared_interior_borrow_is_value_copy(&var, ty)
+            {
+                // Look-inside already passed `defined_local`
+                // (`LowLevelAnnotatorPolicy.lowlevelspecialize`).
+                // A residual function has no body to specialize.
+                // `typeOf` rejects a bare interior pointer, and
+                // `ann_cast_ptr_to_adr` rejects `SomeInteriorPtr`.
+                let callee = match &call.func {
+                    CallFunc::Regular(reg) => regular_call_name_path(reg, self.llbc)
+                        .unwrap_or_else(|| "<regular>".to_string()),
+                    _ => "<non-regular>".to_string(),
+                };
+                return Err(LowerError::Unsupported(format!(
+                    "graph {} cannot pass a shared interior word to residual callee {callee} arg {index}",
+                    self.graph.name
+                )));
+            }
+            args.push(var);
         }
         // A pair-slice Index argument forks the emit cursor
         // (`fork_in_bounds`); later ops and the close belong on that tail.

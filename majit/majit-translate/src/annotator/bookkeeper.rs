@@ -1542,6 +1542,7 @@ fn owner_type_args(owner: &str) -> Vec<&str> {
     for (i, &b) in rest.as_bytes().iter().enumerate() {
         match b {
             b'<' => depth += 1,
+            b'>' if crate::front::typestr::is_thin_arrow_gt(rest.as_bytes(), i) => {}
             b'>' => {
                 depth -= 1;
                 if depth == 0 {
@@ -2132,10 +2133,12 @@ fn angle_wrapper_inner(spelling: &str, leaves: &[&str]) -> Option<String> {
 }
 
 fn top_level_comma(spelling: &str) -> bool {
+    let bytes = spelling.as_bytes();
     let mut depth = 0i32;
-    for ch in spelling.chars() {
+    for (i, ch) in spelling.char_indices() {
         match ch {
             '<' => depth += 1,
+            '>' if crate::front::typestr::is_thin_arrow_gt(bytes, i) => {}
             '>' => depth -= 1,
             ',' if depth == 0 => return true,
             _ => {}
@@ -10886,6 +10889,9 @@ fn split_paren_group(input: &str) -> Option<(&str, &str)> {
         match b {
             b'<' | b'(' | b'[' => depth += 1,
             b'>' | b')' | b']' => {
+                if crate::front::typestr::is_thin_arrow_gt(bytes, i) {
+                    continue;
+                }
                 depth -= 1;
                 if depth == 0 && b == b')' {
                     return Some((&input[1..i], &input[i + 1..]));
@@ -11157,7 +11163,7 @@ fn adt_generic_args<'a>(spelling: &'a str, leaf: &str) -> Option<Vec<&'a str>> {
         match b {
             b'<' | b'(' | b'[' => depth += 1,
             b'>' | b')' | b']' => {
-                if is_thin_arrow_gt(bytes, i) {
+                if crate::front::typestr::is_thin_arrow_gt(bytes, i) {
                     continue;
                 }
                 depth -= 1;
@@ -11174,11 +11180,6 @@ fn adt_generic_args<'a>(spelling: &'a str, leaf: &str) -> Option<Vec<&'a str>> {
         return None;
     }
     Some(split_generic_args(&after[..end]))
-}
-
-/// `>` of a `->` token in a fn-pointer spelling, not a generic closer.
-fn is_thin_arrow_gt(bytes: &[u8], i: usize) -> bool {
-    bytes.get(i) == Some(&b'>') && i > 0 && bytes[i - 1] == b'-'
 }
 
 /// Inner of a one-arg transparent slot wrapper, including a qualified
@@ -11297,7 +11298,7 @@ fn split_generic_args(input: &str) -> Vec<&str> {
         match b {
             b'<' | b'(' | b'[' => depth += 1,
             b'>' | b')' | b']' => {
-                if is_thin_arrow_gt(bytes, i) {
+                if crate::front::typestr::is_thin_arrow_gt(bytes, i) {
                     continue;
                 }
                 depth -= 1;
@@ -27240,6 +27241,28 @@ mod tests {
         assert_eq!(
             super::owner_type_args("Raw<Option<f64>>"),
             vec!["Option<f64>"]
+        );
+    }
+
+    #[test]
+    fn owner_type_args_keep_return_arrow() {
+        assert_eq!(
+            super::owner_type_args("Option<fn() -> foo::Bar>"),
+            vec!["fn() -> foo::Bar"]
+        );
+    }
+
+    #[test]
+    fn top_level_comma_ignores_return_arrow() {
+        assert!(!super::top_level_comma("Foo<fn() -> Bar, Baz>"));
+        assert!(super::top_level_comma("fn() -> Foo, Bar"));
+    }
+
+    #[test]
+    fn split_paren_group_keeps_nested_return_arrow() {
+        assert_eq!(
+            super::split_paren_group("(fn() -> u8) -> i32"),
+            Some(("fn() -> u8", " -> i32"))
         );
     }
 

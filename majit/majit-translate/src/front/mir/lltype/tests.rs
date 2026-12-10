@@ -33371,3 +33371,19 @@ fn refcount_header_rc_uses_declared_header_name() {
         "a header name cannot be guessed when the handle declaration is absent"
     );
 }
+
+#[test]
+fn spelling_type_args_keep_return_arrow() {
+    assert_eq!(
+        super::spelling_type_args("Foo<fn() -> u8>"),
+        vec!["fn() -> u8"]
+    );
+}
+
+#[test]
+fn cow_class_root_payload_keeps_return_arrow() {
+    assert_eq!(
+        super::cow_class_root_payload("Cow<'a, Foo<fn() -> u8, i32>>"),
+        Some("Foo<fn() -> u8, i32>")
+    );
+}

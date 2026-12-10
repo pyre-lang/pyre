@@ -2318,6 +2318,8 @@ impl AssemblerEncode for Assembler {
                 ty,
                 pure,
             } => {
+                let mut owned_field = None;
+                let field = field_noted_for_interior(field, base, callcontrol, &mut owned_field);
                 let (reg, kc) = self.lookup_reg_with_kind_var(base, regallocs);
                 assert!(
                     kc == 'r' || kc == 'i',
@@ -2399,14 +2401,13 @@ impl AssemblerEncode for Assembler {
             // GC struct without a vtable lowers to `new(descr)`.
             OpKind::New { owner, owner_id } => {
                 let opname = "new";
-                let spec = bh_size_spec_for(
-                    callcontrol.expect("new assembly requires a CallControl"),
-                    owner,
-                    *owner_id,
-                )
-                .unwrap_or_else(|| {
-                    panic!("{opname}: no struct layout registered for owner {owner:?}")
-                });
+                let cc = callcontrol.expect("new assembly requires a CallControl");
+                let result = op.result.as_ref().expect("new must produce a result");
+                let noted = cc.note_interior_var(result);
+                let spec =
+                    bh_size_spec_for(cc, owner, (*owner_id).or(noted)).unwrap_or_else(|| {
+                        panic!("{opname}: no struct layout registered for owner {owner:?}")
+                    });
                 let descr_idx = self.emit_ready_descr(crate::jitcode::BhDescr::Size {
                     size: spec.size,
                     type_id: spec.type_id,
@@ -2418,7 +2419,6 @@ impl AssemblerEncode for Assembler {
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
                 argcodes.push('d');
-                let result = op.result.as_ref().expect("new must produce a result");
                 let (reg, kind) = self.lookup_reg_with_kind_var(result, regallocs);
                 assert_eq!(kind, 'r', "new result must use the ref register bank");
                 state.code.push(reg);
@@ -2865,6 +2865,8 @@ impl AssemblerEncode for Assembler {
                         self.current_graph_name,
                     );
                 }
+                let mut owned_field = None;
+                let field = field_noted_for_interior(field, base, callcontrol, &mut owned_field);
                 let descr_idx = self.emit_ready_descr(fielddescrof(field, ty, callcontrol, is_gc));
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
@@ -7494,6 +7496,27 @@ fn raw_host_field_offset(
             .get(variant as usize)?
             .get(index as usize)? as usize,
     )
+}
+
+/// Stamp `owner_id` from the base concretetype when the op has none.
+/// `note_interior_var` registers that STRUCT on this `CallControl`
+/// (`descr.py` `get_field_descr` reads `STRUCT`).
+fn field_noted_for_interior<'a>(
+    field: &'a crate::model::FieldDescriptor,
+    base: &crate::flowspace::model::Variable,
+    callcontrol: Option<&CallControl>,
+    owned: &'a mut Option<crate::model::FieldDescriptor>,
+) -> &'a crate::model::FieldDescriptor {
+    let Some(cc) = callcontrol else {
+        return field;
+    };
+    let noted = cc.note_interior_var(base);
+    if field.owner_id.is_none() && noted.is_some() {
+        *owned = Some(field.clone().with_owner_id(noted));
+        owned.as_ref().unwrap()
+    } else {
+        field
+    }
 }
 
 pub(crate) fn fielddescrof(

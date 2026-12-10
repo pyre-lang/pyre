@@ -781,6 +781,7 @@ pub(crate) fn split_qualified_path(path: &str) -> Vec<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'<' => depth += 1,
+            b'>' if crate::front::typestr::is_thin_arrow_gt(bytes, i) => {}
             b'>' => depth = depth.saturating_sub(1),
             b':' if depth == 0 && bytes.get(i + 1) == Some(&b':') => {
                 if start < i {
@@ -13675,6 +13676,14 @@ mod tests {
                 "option",
                 "Option<Result<*mut pyobject::PyObject,error::PyError>>",
             ]
+        );
+    }
+
+    #[test]
+    fn qualified_path_split_keeps_return_arrow_inside_generic_arguments() {
+        assert_eq!(
+            split_qualified_path("Option<fn() -> foo::Bar>"),
+            vec!["Option<fn() -> foo::Bar>"]
         );
     }
 

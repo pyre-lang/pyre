@@ -1033,15 +1033,9 @@ fn transduce_op(
                     op.args[1]
                 );
                 let owner = malloc_struct_owner(&op.args[0]);
+                let owner_id = malloc_interior_owner_id(&op.args[0]);
                 let result = expect_var(&op.result);
-                out.push_op_with_result_var(
-                    block,
-                    OpKind::New {
-                        owner,
-                        owner_id: None,
-                    },
-                    result,
-                );
+                out.push_op_with_result_var(block, OpKind::New { owner, owner_id }, result);
             }
         }
         // `jtransform.py rewrite_op_gc_identityhash = _do_builtin_call`.
@@ -2390,9 +2384,14 @@ fn field_descriptor_of(
         .map(|s| field_name_for_struct(s, ll_field_name))
         .unwrap_or_else(|| ll_field_name.to_string());
     let owner_root = owner_root_of(base);
-    let owner_id = owner_root
-        .as_deref()
-        .and_then(majit_ir::descr::struct_id_for_name);
+    let owner_id = owner
+        .as_ref()
+        .and_then(crate::codewriter::call::interior_struct_id)
+        .or_else(|| {
+            owner_root
+                .as_deref()
+                .and_then(majit_ir::descr::struct_id_for_name)
+        });
     crate::model::FieldDescriptor::new(field_name, owner_root)
         .with_owner_typeptr_hint(owner_typeptr_hint_of(base))
         .with_owner_id(owner_id)
@@ -2429,9 +2428,14 @@ fn field_descriptor_of_hlvalue(
                 .map(|s| field_name_for_struct(s, ll_field_name))
                 .unwrap_or_else(|| ll_field_name.to_string());
             let owner_root = owner.as_ref().map(struct_owner_spelling);
-            let owner_id = owner_root
-                .as_deref()
-                .and_then(majit_ir::descr::struct_id_for_name);
+            let owner_id = owner
+                .as_ref()
+                .and_then(crate::codewriter::call::interior_struct_id)
+                .or_else(|| {
+                    owner_root
+                        .as_deref()
+                        .and_then(majit_ir::descr::struct_id_for_name)
+                });
             crate::model::FieldDescriptor::new(field_name, owner_root)
                 .with_owner_typeptr_hint(
                     owner
@@ -2483,7 +2487,8 @@ fn interior_field_descriptor(array: &Array, field_name: &str) -> crate::model::F
     };
     let name = field_name_for_struct(s, field_name);
     let owner_root = struct_owner_spelling(s);
-    let owner_id = majit_ir::descr::struct_id_for_name(&owner_root);
+    let owner_id = crate::codewriter::call::interior_struct_id(s)
+        .or_else(|| majit_ir::descr::struct_id_for_name(&owner_root));
     crate::model::FieldDescriptor::new(name, Some(owner_root)).with_owner_id(owner_id)
 }
 
@@ -3146,6 +3151,21 @@ fn value_type_from_lltype(lltype: &LowLevelType) -> ValueType {
         ConcreteType::Void => ValueType::Void,
         ConcreteType::Unknown => ValueType::Int,
     }
+}
+
+/// `StructId::instantiate` of a `Ptr._interior_ptr_type_with_index` malloc
+/// TYPE (`descr.py` `get_size_descr`). Any other STRUCT stays `None` and
+/// resolves through `struct_id_for_name`.
+fn malloc_interior_owner_id(hlv: &Hlvalue) -> Option<majit_ir::descr::StructId> {
+    let Hlvalue::Constant(c) = hlv else {
+        return None;
+    };
+    let ConstValue::LowLevelType(lltype) = &c.value else {
+        return None;
+    };
+    owner_struct_of_lltype(lltype)
+        .as_ref()
+        .and_then(crate::codewriter::call::interior_struct_id)
 }
 
 /// The struct leaf named by a `malloc` type operand — a Void `LowLevelType`

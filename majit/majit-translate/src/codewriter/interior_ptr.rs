@@ -26,6 +26,30 @@ use crate::translator::rtyper::lltypesystem::lltype::{
 };
 use crate::translator::rtyper::rmodel::ptr_from_container_lowleveltype;
 
+fn interior_word_field(name: &str, owner_id: Option<majit_ir::descr::StructId>) -> FieldDescriptor {
+    FieldDescriptor::new(name, Some("Interior".into())).with_owner_id(owner_id)
+}
+
+fn interior_owner_id(var: &Variable) -> Option<majit_ir::descr::StructId> {
+    crate::codewriter::call::interior_struct_id_of_var(var).or_else(|| {
+        interior_struct_parent(var)
+            .as_ref()
+            .and_then(crate::codewriter::call::interior_struct_id_from_container)
+    })
+}
+
+/// `interior_owner_id`, or the `SomeInteriorPtr.PARENTTYPE` when the
+/// variable has no concretetype yet (`InteriorPtrRepr`).
+fn interior_noted_owner(
+    var: &Variable,
+    value_to_var: &LegacyToTyped,
+) -> Option<majit_ir::descr::StructId> {
+    interior_owner_id(var).or_else(|| {
+        let ip = interior_ptr_annotation(value_to_var, var)?;
+        crate::codewriter::call::interior_struct_id_from_container(&ip.ll_ptrtype.PARENTTYPE)
+    })
+}
+
 fn interior_ptr_annotation(map: &LegacyToTyped, var: &Variable) -> Option<SomeInteriorPtr> {
     for src in map.get(var).into_iter().chain(std::iter::once(var)) {
         let cell = src.annotation.borrow();
@@ -203,8 +227,96 @@ fn interior_ptr_field(name: &str) -> bool {
     name == "ptr" || name == "index"
 }
 
-fn is_interior_wrapper_field(field: &FieldDescriptor) -> bool {
-    field.owner_root.as_deref() == Some("Interior") && interior_ptr_field(&field.name)
+fn interior_base_struct(base: &Variable) -> Option<Struct> {
+    match base.concretetype()? {
+        LowLevelType::Ptr(ptr) => match ptr.TO {
+            PtrTarget::Struct(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `emit_item_interior` / `unpack_item_interior` write the wrapper
+/// `ptr` and `index` words before `setconcretetype` has the parent
+/// ARRAY (`Ptr._interior_ptr_type_with_index`). This pass runs after
+/// that concretetype is published. `note_interior_var` reads the same
+/// STRUCT. `descr.py` `get_field_descr` keys the descr by STRUCT, so
+/// an unkeyed descriptor cannot be resolved when both this STRUCT and
+/// the item STRUCT have the name. The item is `ARRAY.OF` of a GcArray
+/// parent (`gcarray_of_struct` on the `ptr` field). The producer must
+/// stamp `owner_id`. A descriptor that already has `owner_id` names
+/// its STRUCT and stays an element field when that STRUCT is
+/// `ARRAY.OF` (`InteriorPtrRepr.rtype_getattr` /
+/// `getinteriorfieldargs`). A parent that is not a GcArray of Struct
+/// has no such item field, so the word is stamped.
+fn stamp_known_interior_wrapper_words(graph: &mut FunctionGraph) {
+    let block_ids: Vec<_> = graph.iter_blocks().map(|b| b.id).collect();
+    for id in block_ids {
+        let n = graph.block(id).operations.len();
+        for index in 0..n {
+            let (base, name, owner_id) = match &graph.block(id).operations[index].kind {
+                OpKind::FieldRead { base, field, .. } | OpKind::FieldWrite { base, field, .. } => {
+                    (base.clone(), field.name.clone(), field.owner_id)
+                }
+                _ => continue,
+            };
+            if owner_id.is_some() || !interior_ptr_field(&name) {
+                continue;
+            }
+            let Some(s) = interior_base_struct(&base) else {
+                continue;
+            };
+            if !matches!(
+                s._hints.get("interior_ptr_type"),
+                Some(ConstValue::Bool(true))
+            ) {
+                continue;
+            }
+            // `Ptr._interior_ptr_type_with_index` stores the parent
+            // pointer in `ptr`. `gcarray_of_struct` is the ARRAY.OF
+            // walk `rewrite_op_setinteriorfield` already uses.
+            if let Some(ptr_ty) = s.getattr_field_type("ptr")
+                && let Some(item) = gcarray_of_struct(&ptr_ty)
+                && item._names.contains(&name)
+            {
+                panic!(
+                    "graph {}: unstamped field {} is also a field of item struct {}; the producer must stamp owner_id",
+                    graph.name, name, item._name
+                );
+            }
+            let Some(owner_id) = crate::codewriter::call::interior_struct_id(&s) else {
+                continue;
+            };
+            match &mut graph.block_mut(id).operations[index].kind {
+                OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => {
+                    field.owner_id = Some(owner_id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `getfield` of this interior GcStruct's own `ptr` or `index`
+/// (`InteriorPtrRepr.getinteriorfieldargs` walks `INTERIOR_TYPE._names`).
+/// `rtype_getattr` still emits `getinteriorfield` for an `ARRAY.OF`
+/// field of the same name. `descr.py` `get_field_descr` keys the
+/// wrapper word by this STRUCT (`owner_id`).
+fn is_interior_wrapper_field(base: &Variable, field: &FieldDescriptor) -> bool {
+    if !interior_ptr_field(&field.name) {
+        return false;
+    }
+    let Some(s) = interior_base_struct(base) else {
+        return false;
+    };
+    if !matches!(
+        s._hints.get("interior_ptr_type"),
+        Some(ConstValue::Bool(true))
+    ) {
+        return false;
+    }
+    field.owner_id.is_some() && field.owner_id == crate::codewriter::call::interior_struct_id(&s)
 }
 
 /// `rptr.py` `pairtype(PtrRepr, IntegerRepr).rtype_getitem`
@@ -268,6 +380,7 @@ fn interior_getitem_malloc_ops(
 ) -> Vec<SpaceOperation> {
     let parent = ptr_from_container_lowleveltype(&ip.ll_ptrtype);
     let interior_struct = parent._interior_ptr_type_with_index(item_ty);
+    let owner_id = crate::codewriter::call::interior_struct_id(&interior_struct);
     result.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
         TO: PtrTarget::Struct(interior_struct),
     }))));
@@ -281,14 +394,14 @@ fn interior_getitem_malloc_ops(
         result: Some(result.clone()),
         kind: OpKind::New {
             owner: "Interior".into(),
-            owner_id: None,
+            owner_id,
         },
     });
     ops.push(SpaceOperation {
         result: None,
         kind: OpKind::FieldWrite {
             base: result.clone(),
-            field: FieldDescriptor::new("ptr", Some("Interior".into())),
+            field: interior_word_field("ptr", owner_id),
             value: LinkArg::Value(array),
             ty: ValueType::Ref(None),
         },
@@ -297,7 +410,7 @@ fn interior_getitem_malloc_ops(
         result: None,
         kind: OpKind::FieldWrite {
             base: result,
-            field: FieldDescriptor::new("index", Some("Interior".into())),
+            field: interior_word_field("index", owner_id),
             value: LinkArg::Value(index),
             ty: ValueType::Int,
         },
@@ -484,6 +597,7 @@ fn rewrite_one_store(
         let array_type_id = array_type_id_from_parent(&ip.ll_ptrtype.PARENTTYPE);
         // `Ptr._interior_ptr_type_with_index` is the `{ptr, index}` GcStruct;
         // `InteriorPtrRepr.getinteriorfieldargs` unpacks those fields.
+        let owner_id = interior_noted_owner(ptr, value_to_var);
         let v_ptr = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         let v_index = graph.alloc_value_var_with_type(ConcreteType::Signed);
         return Ok(vec![
@@ -491,7 +605,7 @@ fn rewrite_one_store(
                 result: Some(v_ptr.clone()),
                 kind: OpKind::FieldRead {
                     base: ptr.clone(),
-                    field: FieldDescriptor::new("ptr", Some("Interior".into())),
+                    field: interior_word_field("ptr", owner_id),
                     ty: ValueType::Ref(None),
                     pure: false,
                 },
@@ -500,7 +614,7 @@ fn rewrite_one_store(
                 result: Some(v_index.clone()),
                 kind: OpKind::FieldRead {
                     base: ptr.clone(),
-                    field: FieldDescriptor::new("index", Some("Interior".into())),
+                    field: interior_word_field("index", owner_id),
                     ty: ValueType::Int,
                     pure: false,
                 },
@@ -551,6 +665,7 @@ fn rewrite_one_load(
                 Ok(name) => name,
                 Err(msg) => panic!("rewrite_op_getinteriorfield: graph {} {msg}", graph.name),
             };
+        let owner_id = interior_noted_owner(ptr, value_to_var);
         let v_ptr = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         let v_index = graph.alloc_value_var_with_type(ConcreteType::Signed);
         return Ok(vec![
@@ -558,7 +673,7 @@ fn rewrite_one_load(
                 result: Some(v_ptr.clone()),
                 kind: OpKind::FieldRead {
                     base: ptr.clone(),
-                    field: FieldDescriptor::new("ptr", Some("Interior".into())),
+                    field: interior_word_field("ptr", owner_id),
                     ty: ValueType::Ref(None),
                     pure: false,
                 },
@@ -567,7 +682,7 @@ fn rewrite_one_load(
                 result: Some(v_index.clone()),
                 kind: OpKind::FieldRead {
                     base: ptr.clone(),
-                    field: FieldDescriptor::new("index", Some("Interior".into())),
+                    field: interior_word_field("index", owner_id),
                     ty: ValueType::Int,
                     pure: false,
                 },
@@ -643,7 +758,7 @@ fn rewrite_one_field_read(
     interiors: &HashSet<Variable>,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
 ) -> Option<Vec<SpaceOperation>> {
-    if is_interior_wrapper_field(field)
+    if is_interior_wrapper_field(base, field)
         || (!interiors.contains(base) && !concretetype_is_interior_struct(base))
     {
         return None;
@@ -658,6 +773,7 @@ fn rewrite_one_field_read(
         field,
         struct_is_repr_transparent,
     );
+    let owner_id = interior_owner_id(base);
     let v_ptr = graph.alloc_value_var_with_type(ConcreteType::GcRef);
     let v_index = graph.alloc_value_var_with_type(ConcreteType::Signed);
     Some(vec![
@@ -665,7 +781,7 @@ fn rewrite_one_field_read(
             result: Some(v_ptr.clone()),
             kind: OpKind::FieldRead {
                 base: base.clone(),
-                field: FieldDescriptor::new("ptr", Some("Interior".into())),
+                field: interior_word_field("ptr", owner_id),
                 ty: ValueType::Ref(None),
                 pure: false,
             },
@@ -674,7 +790,7 @@ fn rewrite_one_field_read(
             result: Some(v_index.clone()),
             kind: OpKind::FieldRead {
                 base: base.clone(),
-                field: FieldDescriptor::new("index", Some("Interior".into())),
+                field: interior_word_field("index", owner_id),
                 ty: ValueType::Int,
                 pure: false,
             },
@@ -704,7 +820,7 @@ fn rewrite_one_field_write(
     interiors: &HashSet<Variable>,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
 ) -> Option<Vec<SpaceOperation>> {
-    if is_interior_wrapper_field(field)
+    if is_interior_wrapper_field(base, field)
         || (!interiors.contains(base) && !concretetype_is_interior_struct(base))
     {
         return None;
@@ -716,6 +832,7 @@ fn rewrite_one_field_write(
         field,
         struct_is_repr_transparent,
     );
+    let owner_id = interior_owner_id(base);
     let v_ptr = graph.alloc_value_var_with_type(ConcreteType::GcRef);
     let v_index = graph.alloc_value_var_with_type(ConcreteType::Signed);
     Some(vec![
@@ -723,7 +840,7 @@ fn rewrite_one_field_write(
             result: Some(v_ptr.clone()),
             kind: OpKind::FieldRead {
                 base: base.clone(),
-                field: FieldDescriptor::new("ptr", Some("Interior".into())),
+                field: interior_word_field("ptr", owner_id),
                 ty: ValueType::Ref(None),
                 pure: false,
             },
@@ -732,7 +849,7 @@ fn rewrite_one_field_write(
             result: Some(v_index.clone()),
             kind: OpKind::FieldRead {
                 base: base.clone(),
-                field: FieldDescriptor::new("index", Some("Interior".into())),
+                field: interior_word_field("index", owner_id),
                 ty: ValueType::Int,
                 pure: false,
             },
@@ -761,6 +878,7 @@ fn rewrite_block_stores(
     value_to_var: &LegacyToTyped,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
 ) {
+    stamp_known_interior_wrapper_words(graph);
     let interiors = interior_malloc_results(graph);
     let block_ids: Vec<_> = graph.iter_blocks().map(|b| b.id).collect();
     for id in block_ids {
@@ -837,13 +955,10 @@ fn rewrite_block_stores(
 fn concretetype_is_interior_struct(var: &Variable) -> bool {
     match var.concretetype() {
         Some(LowLevelType::Ptr(ptr)) => match &ptr.TO {
-            PtrTarget::Struct(struct_t) => {
-                struct_t._name == "Interior"
-                    && matches!(
-                        struct_t._hints.get("interior_ptr_type"),
-                        Some(ConstValue::Bool(true))
-                    )
-            }
+            PtrTarget::Struct(struct_t) => matches!(
+                struct_t._hints.get("interior_ptr_type"),
+                Some(ConstValue::Bool(true))
+            ),
             _ => false,
         },
         _ => false,
@@ -856,11 +971,7 @@ fn producer_is_interior_object(graph: &FunctionGraph, var: &Variable) -> bool {
             continue;
         }
         return match &op.kind {
-            OpKind::New { owner, .. }
-                if owner == "Interior" && concretetype_is_interior_struct(var) =>
-            {
-                true
-            }
+            OpKind::New { .. } if concretetype_is_interior_struct(var) => true,
             OpKind::UnaryOp {
                 op: name, operand, ..
             } if name == "same_as" => producer_is_interior_object(graph, operand),
@@ -1024,9 +1135,7 @@ fn interior_malloc_results(graph: &FunctionGraph) -> HashSet<Variable> {
     graph
         .iter_block_ops()
         .filter_map(|(_, op)| match (&op.kind, op.result.as_ref()) {
-            (OpKind::New { owner, .. }, Some(result))
-                if owner == "Interior" && concretetype_is_interior_struct(result) =>
-            {
+            (OpKind::New { .. }, Some(result)) if concretetype_is_interior_struct(result) => {
                 Some(result.clone())
             }
             _ => None,
@@ -1757,7 +1866,7 @@ mod tests {
                 entry,
                 OpKind::FieldWrite {
                     base: interior.clone(),
-                    field: FieldDescriptor::new(name, Some("Interior".into())),
+                    field: super::interior_word_field(name, super::interior_owner_id(&interior)),
                     value: LinkArg::Value(value),
                     ty,
                 },
@@ -1843,7 +1952,7 @@ mod tests {
                 entry,
                 OpKind::FieldWrite {
                     base: interior.clone(),
-                    field: FieldDescriptor::new(name, Some("Interior".into())),
+                    field: super::interior_word_field(name, super::interior_owner_id(&interior)),
                     value: LinkArg::Value(stored),
                     ty,
                 },
@@ -1927,7 +2036,7 @@ mod tests {
                 entry,
                 OpKind::FieldWrite {
                     base: interior.clone(),
-                    field: FieldDescriptor::new(name, Some("Interior".into())),
+                    field: super::interior_word_field(name, super::interior_owner_id(&interior)),
                     value: LinkArg::Value(stored),
                     ty,
                 },
@@ -2199,7 +2308,8 @@ mod tests {
                 entry,
                 OpKind::FieldRead {
                     base: interior,
-                    field: FieldDescriptor::new("index", Some("Entry".into())),
+                    field: FieldDescriptor::new("index", Some("Entry".into()))
+                        .with_owner_id(Some(majit_ir::descr::StructId::from_canonical("Entry"))),
                     ty: ValueType::Int,
                     pure: false,
                 },
@@ -2231,6 +2341,208 @@ mod tests {
                 .map(|(_, op)| format!("{:?}", op.kind))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A stamped `getfield` of the wrapper word stays `getfield`.
+    /// `getinteriorfieldargs` reads `INTERIOR_TYPE._names`; rewriting it
+    /// to `getinteriorfield` would look the word up on `ARRAY.OF`.
+    #[test]
+    fn stamped_wrapper_ptr_on_hinted_interior_stays_field_read() {
+        let mut graph = FunctionGraph::new("unstamped_interior_ptr");
+        let entry = graph.startblock;
+        let array = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "entries".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, array);
+        let interior = graph
+            .push_op_var(
+                entry,
+                OpKind::New {
+                    owner: "Interior".into(),
+                    owner_id: None,
+                },
+                true,
+            )
+            .unwrap();
+        stamp_interior_concretetype(&interior);
+        let owner_id = super::interior_owner_id(&interior);
+        let ptr = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: interior,
+                    field: super::interior_word_field("ptr", owner_id),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(ptr));
+        // Stop before `cleanup_virtual_interior_mallocs`: that pass folds
+        // a kept wrapper `getfield` away, which hides the decision.
+        rewrite_block_stores(&mut graph, &HashMap::new(), &|_| false);
+        let ops: Vec<_> = graph
+            .iter_block_ops()
+            .map(|(_, op)| format!("{:?}", op.kind))
+            .collect();
+        assert!(
+            graph.iter_block_ops().any(|(_, op)| matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. }
+                    if field.name == "ptr" && field.owner_root.as_deref() == Some("Interior")
+            )),
+            "wrapper ptr stays a FieldRead; ops={ops:?}"
+        );
+        assert!(
+            graph.iter_block_ops().all(|(_, op)| !matches!(
+                &op.kind,
+                OpKind::InteriorFieldRead { field, .. } if field.name == "ptr"
+            )),
+            "wrapper ptr is not getinteriorfield; ops={ops:?}"
+        );
+    }
+
+    /// Item STRUCT fields are not `ptr` or `index`. An unstamped
+    /// wrapper word is stamped with `interior_struct_id` of the hinted
+    /// STRUCT (`descr.py` `get_field_descr` keys the descr by it) and
+    /// stays `getfield`.
+    #[test]
+    fn unstamped_wrapper_words_on_hinted_interior_are_stamped() {
+        let mut graph = FunctionGraph::new("unstamped_interior_words");
+        let entry = graph.startblock;
+        let array = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "entries".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, array);
+        let interior = graph
+            .push_op_var(
+                entry,
+                OpKind::New {
+                    owner: "Interior".into(),
+                    owner_id: None,
+                },
+                true,
+            )
+            .unwrap();
+        stamp_interior_concretetype(&interior);
+        let hinted = match interior.concretetype() {
+            Some(LowLevelType::Ptr(ptr)) => match ptr.TO {
+                PtrTarget::Struct(s) => s,
+                _ => panic!("interior STRUCT"),
+            },
+            _ => panic!("interior STRUCT"),
+        };
+        let owner =
+            crate::codewriter::call::interior_struct_id(&hinted).expect("interior_struct_id");
+        let read = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
+            graph
+                .push_op_var(
+                    entry,
+                    OpKind::FieldRead {
+                        base: interior.clone(),
+                        field: super::interior_word_field(name, None),
+                        ty,
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap()
+        };
+        let ptr = read(&mut graph, "ptr", ValueType::Ref(None));
+        let _index = read(&mut graph, "index", ValueType::Int);
+        graph.set_return(entry, Some(ptr));
+        // Stop before `cleanup_virtual_interior_mallocs`: that pass folds
+        // a kept wrapper `getfield` away, which hides the decision.
+        rewrite_block_stores(&mut graph, &HashMap::new(), &|_| false);
+        let reads: Vec<_> = graph
+            .iter_block_ops()
+            .filter_map(|(_, op)| match &op.kind {
+                OpKind::FieldRead { field, .. } => Some((field.name.clone(), field.owner_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reads,
+            vec![
+                ("ptr".to_string(), Some(owner)),
+                ("index".to_string(), Some(owner)),
+            ],
+            "unstamped wrapper words stay FieldRead and take the interior STRUCT id"
+        );
+    }
+
+    /// `ARRAY.OF` names `index` as well as the wrapper word.
+    /// `descr.py` `get_field_descr` keys the descr by STRUCT, so an
+    /// unstamped descriptor cannot choose one; the producer must stamp
+    /// `owner_id`.
+    #[test]
+    #[should_panic(
+        expected = "graph ambiguous_index_word: unstamped field index is also a field of item struct Entry; the producer must stamp owner_id"
+    )]
+    fn unstamped_index_word_is_ambiguous_when_item_struct_has_index() {
+        use crate::model::FieldDescriptor;
+
+        let mut graph = FunctionGraph::new("ambiguous_index_word");
+        let entry = graph.startblock;
+        let interior = graph
+            .push_op_var(
+                entry,
+                OpKind::New {
+                    owner: "Interior".into(),
+                    owner_id: None,
+                },
+                true,
+            )
+            .unwrap();
+        let parent = gcarray_of_entry(vec![("index".into(), LowLevelType::Signed)]);
+        let item_ty = match &parent {
+            LowLevelType::Array(arr) => arr.OF.clone(),
+            _ => panic!("container parent"),
+        };
+        let ip = SomeInteriorPtr::new(InteriorPtr {
+            PARENTTYPE: Box::new(parent),
+            TO: Box::new(item_ty.clone()),
+            offsets: vec![InteriorOffset::Index(0)],
+        });
+        let parent_ptr =
+            crate::translator::rtyper::rmodel::ptr_from_container_lowleveltype(&ip.ll_ptrtype);
+        let interior_struct = parent_ptr._interior_ptr_type_with_index(&item_ty);
+        interior.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(interior_struct),
+        }))));
+        let read = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: interior,
+                    field: FieldDescriptor::new("index", Some("Entry".into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(read));
+        rewrite_block_stores(&mut graph, &HashMap::new(), &|_| false);
     }
 
     #[test]

@@ -10494,6 +10494,7 @@ pub(in crate::front::mir) fn path_segments_respecting_angles(path: &str) -> Vec<
     while i < bytes.len() {
         match bytes[i] {
             b'<' => depth += 1,
+            b'>' if crate::front::typestr::is_thin_arrow_gt(bytes, i) => {}
             b'>' if depth > 0 => depth -= 1,
             b':' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' => {
                 out.push(path[start..i].to_string());

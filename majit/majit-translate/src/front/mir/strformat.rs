@@ -996,9 +996,14 @@ pub(in crate::front::mir) fn value_type_is_rust_heap_string(ty: &crate::model::V
 ///
 /// The last `Vec<` must be an ident (`Vec`, or a path ending in `::Vec`),
 /// and no `<` may precede it, so `Option<Vec<String>>` and
-/// `Vec<Vec<String>>` are not this header. The first type argument's leaf
-/// is `String`. A borrow or raw pointer in that argument is not by-value.
-/// `rpy_list_of_str` does not match: that word is already the list.
+/// `Vec<Vec<String>>` are not this header. The first type argument is a
+/// plain type path: every `::`-separated segment is non-empty and made
+/// only of identifier characters (`[A-Za-z0-9_]`), and the last segment
+/// is `String`. A function pointer, tuple, generic, borrow, raw pointer,
+/// `dyn` type, or array is not a by-value `String` element.
+/// `BaseListRepr.get_itemarray_lowleveltype` reads `ITEM` from
+/// `self.item_repr.lowleveltype`. `rpy_list_of_str` does not match: that
+/// word is already the list.
 fn class_root_is_rust_heap_vec_string(root: &str) -> bool {
     let Some(vec_at) = root.rfind("Vec<") else {
         return false;
@@ -1012,9 +1017,11 @@ fn class_root_is_rust_heap_vec_string(root: &str) -> bool {
     let after = &root[vec_at + "Vec<".len()..];
     let mut depth = 0i32;
     let mut end = None;
+    let bytes = after.as_bytes();
     for (index, ch) in after.char_indices() {
         match ch {
             '<' => depth += 1,
+            '>' if crate::front::typestr::is_thin_arrow_gt(bytes, index) => {}
             '>' if depth == 0 => {
                 end = Some(index);
                 break;
@@ -1031,10 +1038,18 @@ fn class_root_is_rust_heap_vec_string(root: &str) -> bool {
         return false;
     };
     let arg = after[..end].trim();
-    if arg.contains('&') || arg.contains('*') {
-        return false;
+    let mut last_is_string = false;
+    for segment in arg.split("::") {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return false;
+        }
+        last_is_string = segment == "String";
     }
-    arg.rsplit("::").next().unwrap_or(arg).trim() == "String"
+    last_is_string
 }
 
 fn value_type_is_rust_heap_vec_string(ty: &crate::model::ValueType) -> bool {

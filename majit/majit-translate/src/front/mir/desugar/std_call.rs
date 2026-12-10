@@ -545,6 +545,168 @@ pub(in crate::front::mir) struct ItemInteriorWords {
     pub array: Option<crate::translator::rtyper::lltypesystem::lltype::Array>,
 }
 
+/// Where an item-pointer destination was produced. The check is the
+/// type and the MIR shape; this only names which producer the caller has.
+pub(in crate::front::mir) enum GcArrayItemPtrProducer<'a> {
+    Rvalue(&'a Rvalue),
+    Call(&'a CallPayload),
+}
+
+/// Integer text of a `ConstantExpr` `Integer` payload (`Signed` /
+/// `Unsigned`: `[width, text]`).
+fn integer_payload_is_zero(int: &serde_json::Value) -> bool {
+    let Some(pair) = int.get("Signed").or_else(|| int.get("Unsigned")) else {
+        return false;
+    };
+    pair.as_array()
+        .and_then(|parts| parts.get(1))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|text| matches!(text, "0" | "-0" | "+0"))
+}
+
+/// `[T; 0]` whose element is a non-pointer ADT. Same shape
+/// `gcarray_item_wrappers` keys (`lltype.py` `GcArray`).
+fn array_zero_item_def_id(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let (item, len) = tyref_raw_array_parts(ty, llbc)?;
+    if len != 0 {
+        return None;
+    }
+    let item = strip_ty_indirections(item, llbc)?;
+    let item = type_node_peel_aliases(item, llbc).unwrap_or(item);
+    if one_level_pointer_pointee(item, llbc).is_some() {
+        return None;
+    }
+    adt_node_def_id(item)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZeroWalk {
+    None,
+    Zero,
+    NonZero,
+}
+
+fn merge_zero_walk(left: ZeroWalk, right: ZeroWalk) -> ZeroWalk {
+    match (left, right) {
+        (ZeroWalk::NonZero, _) | (_, ZeroWalk::NonZero) => ZeroWalk::NonZero,
+        (ZeroWalk::Zero, _) | (_, ZeroWalk::Zero) => ZeroWalk::Zero,
+        (ZeroWalk::None, ZeroWalk::None) => ZeroWalk::None,
+    }
+}
+
+/// Integers nested in a pointer-constant payload. A `Ref` payload is
+/// not null. `{"Value": ...}` / `{"Deduplicated": id}` resolve through
+/// `const_expr_kind`; a bare array is walked element-wise so a later
+/// non-zero is not hidden behind the first element.
+fn walk_pointer_const_integers(llbc: &Llbc, value: &serde_json::Value, depth: u32) -> ZeroWalk {
+    if depth > 12 || value.is_null() {
+        return ZeroWalk::None;
+    }
+    if value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("Value") || obj.contains_key("Deduplicated"))
+        && let Some(kind) = llbc.const_expr_kind(value)
+        && &kind != value
+    {
+        return walk_pointer_const_integers(llbc, &kind, depth + 1);
+    }
+    if let Some(items) = value.as_array() {
+        return items.iter().fold(ZeroWalk::None, |acc, item| {
+            merge_zero_walk(acc, walk_pointer_const_integers(llbc, item, depth + 1))
+        });
+    }
+    let Some(obj) = value.as_object() else {
+        return ZeroWalk::None;
+    };
+    if obj.contains_key("Ref") {
+        return ZeroWalk::NonZero;
+    }
+    if let Some(int) = obj.get("Integer") {
+        return if integer_payload_is_zero(int) {
+            ZeroWalk::Zero
+        } else {
+            ZeroWalk::NonZero
+        };
+    }
+    obj.values().fold(ZeroWalk::None, |acc, item| {
+        merge_zero_walk(acc, walk_pointer_const_integers(llbc, item, depth + 1))
+    })
+}
+
+/// `ConstantExprKind::Ptr` payload that is null, empty, or only zero
+/// integers. A non-zero address is not null (`PtrRepr.convert_const`
+/// keeps the pointer; this only recognises the null spelling).
+fn ptr_payload_is_null(llbc: &Llbc, payload: &serde_json::Value) -> bool {
+    if payload.is_null() {
+        return true;
+    }
+    if let Some(items) = payload.as_array()
+        && (items.is_empty() || items.iter().all(serde_json::Value::is_null))
+    {
+        return true;
+    }
+    walk_pointer_const_integers(llbc, payload, 0) == ZeroWalk::Zero
+}
+
+/// Null pointer constant: integer 0, a `RawPtr` cast of one, or a `Ptr`
+/// payload of zeros. `Ref` constants are not null.
+fn const_kind_is_null_pointer(llbc: &Llbc, kind: &serde_json::Value, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Some(obj) = kind.as_object() else {
+        return false;
+    };
+    if obj.contains_key("Ref") {
+        return false;
+    }
+    if let Some(int) = obj.get("Integer") {
+        return integer_payload_is_zero(int);
+    }
+    if let Some(cast) = obj.get("Cast").and_then(serde_json::Value::as_array) {
+        let (Some(inner), Some(cast_kind)) = (cast.first(), cast.get(1)) else {
+            return false;
+        };
+        if !cast_kind_is_raw_ptr(cast_kind) {
+            return false;
+        }
+        if let Some(inner_kind) = llbc.const_expr_kind(inner) {
+            return const_kind_is_null_pointer(llbc, &inner_kind, depth + 1);
+        }
+        return const_kind_is_null_pointer(llbc, inner, depth + 1);
+    }
+    obj.get("Ptr")
+        .is_some_and(|payload| ptr_payload_is_null(llbc, payload))
+}
+
+fn const_expr_is_null_pointer(llbc: &Llbc, expr: &serde_json::Value) -> bool {
+    let Some(kind) = llbc.const_expr_kind(expr) else {
+        return const_kind_is_null_pointer(llbc, expr, 0);
+    };
+    const_kind_is_null_pointer(llbc, &kind, 0)
+}
+
+fn rvalue_item_ptr_label(rvalue: &Rvalue) -> &'static str {
+    match rvalue {
+        Rvalue::Use(Operand::Copy(_), _) => "Use(Copy)",
+        Rvalue::Use(Operand::Move(_), _) => "Use(Move)",
+        Rvalue::Use(Operand::Const(_), _) => "Use(Const)",
+        Rvalue::BinaryOp(_, _, _) => "BinaryOp",
+        Rvalue::UnaryOp(op, _) if unary_op_is_cast(op) => "UnaryOp(Cast)",
+        Rvalue::UnaryOp(_, _) => "UnaryOp",
+        Rvalue::Ref { .. } => "Ref",
+        Rvalue::Aggregate(_, _) => "Aggregate",
+        Rvalue::Discriminant(_) => "Discriminant",
+        Rvalue::Cast(_, _, _) => "Cast",
+        Rvalue::Len(_) => "Len",
+        Rvalue::Repeat { .. } => "Repeat",
+        Rvalue::ShallowInitBox(_, _) => "ShallowInitBox",
+        Rvalue::RawPtr { .. } => "RawPtr",
+        Rvalue::NullaryOp(_, _) => "NullaryOp",
+        Rvalue::Unknown => "Unknown",
+    }
+}
+
 impl<'a> Lowering<'a> {
     /// `w_obj._utf8` — narrow the `PyObjectRef` receiver to
     /// `W_UnicodeObject` and read its `value` field, the rstr `STR`
@@ -1282,6 +1444,275 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// `lltype.py` `_ptr._expose` builds an `_interior_ptr`
+    /// (`rptr.py` `InteriorPtrRepr`) only when the exposed value's parent
+    /// is the GC container (`direct_arrayitems`). A `Ptr` to a standalone
+    /// or raw-malloc'd object stays an ordinary pointer. A destination
+    /// [`Self::ty_is_item_pointer`] accepts may therefore be produced only
+    /// by a shape whose parent is that `GcArray`, or by a forward of an
+    /// existing item pointer: the items-field address (`emit_item_interior`),
+    /// `interior_alias_item_ptr`, `emit_resolved_adt_field_read`,
+    /// `try_lower_struct_field_ptr_add`, `emit_interior_getitem`,
+    /// `ptr::add` / `ptr::sub` of an item pointer, a copy or move, a call
+    /// whose return type is that pointer, a same-pointee `*mut` / `*const`
+    /// cast, `core::ptr::null` / `null_mut`, or a join of those. Anything
+    /// else is a lowering error, so an ordinary address is not read as the
+    /// interior word.
+    pub(in crate::front::mir) fn require_gcarray_item_ptr_producer(
+        &self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        producer: GcArrayItemPtrProducer<'_>,
+    ) -> Result<(), LowerError> {
+        if !self.ty_is_item_pointer(dest_ty) {
+            return Ok(());
+        }
+        let accepted = match &producer {
+            GcArrayItemPtrProducer::Rvalue(rvalue) => {
+                self.rvalue_item_ptr_accepted(mir_bb, dest_ty, rvalue)?
+            }
+            GcArrayItemPtrProducer::Call(call) => {
+                self.call_item_ptr_accepted(mir_bb, dest_ty, call)?
+            }
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(self.item_ptr_producer_error(dest_ty, &producer))
+        }
+    }
+
+    fn item_ptr_producer_error(
+        &self,
+        dest_ty: &TyRef,
+        producer: &GcArrayItemPtrProducer<'_>,
+    ) -> LowerError {
+        let identity = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)
+            .unwrap_or_else(|| tyref_to_ast_string(dest_ty, self.llbc));
+        let shape = match producer {
+            GcArrayItemPtrProducer::Rvalue(rvalue) => {
+                format!("rvalue {}", rvalue_item_ptr_label(rvalue))
+            }
+            GcArrayItemPtrProducer::Call(call) => {
+                format!("callee {}", self.call_item_ptr_label(call))
+            }
+        };
+        LowerError::Unsupported(format!(
+            "{}: item pointer {identity} must come from its GcArray; {shape}",
+            self.graph.name
+        ))
+    }
+
+    fn call_item_ptr_label(&self, call: &CallPayload) -> String {
+        match &call.func {
+            CallFunc::Regular(reg) => {
+                regular_call_name_path(reg, self.llbc).unwrap_or_else(|| "<unresolved>".to_string())
+            }
+            CallFunc::Dynamic(_, _) => "<dynamic>".to_string(),
+            CallFunc::Unknown => "<unknown>".to_string(),
+        }
+    }
+
+    fn item_pointee_def_id(&self, ty: &TyRef) -> Option<u64> {
+        if !self.ty_is_item_pointer(ty) {
+            return None;
+        }
+        let node = type_node_peel_aliases(tyref_node(ty, self.llbc)?, self.llbc)?;
+        let pointee = one_level_pointer_pointee(node, self.llbc)?;
+        let pointee = strip_ty_indirections(pointee, self.llbc)?;
+        let pointee = type_node_peel_aliases(pointee, self.llbc).unwrap_or(pointee);
+        adt_node_def_id(pointee)
+    }
+
+    fn same_item_pointee(&self, src: &TyRef, dest: &TyRef) -> bool {
+        match (
+            self.item_pointee_def_id(src),
+            self.item_pointee_def_id(dest),
+        ) {
+            (Some(src_id), Some(dest_id)) => src_id == dest_id,
+            _ => false,
+        }
+    }
+
+    fn operand_same_item_pointee(&self, operand: &Operand, dest_ty: &TyRef) -> bool {
+        if let Some(ty) = operand_tyref(operand) {
+            return self.same_item_pointee(ty, dest_ty);
+        }
+        const_operand_tyref(operand, self.llbc)
+            .is_some_and(|ty| self.same_item_pointee(&ty, dest_ty))
+    }
+
+    fn operand_is_null_pointer(&self, operand: &Operand) -> bool {
+        let Operand::Const(value) = operand else {
+            return false;
+        };
+        const_expr_is_null_pointer(self.llbc, value)
+    }
+
+    /// `Deref` of an item pointer, or a local that already is one.
+    /// A by-value item local is not an item pointer.
+    fn place_forwards_item_pointer(&self, place: &Place) -> bool {
+        match &place.kind {
+            PlaceKind::Local(_) => self.ty_is_item_pointer(&place.ty),
+            PlaceKind::Projection(inner, elem) => {
+                let through_item = matches!(elem, ProjectionElem::Atom(name) if name == "Deref")
+                    && self.ty_is_item_pointer(&inner.ty);
+                through_item || self.place_forwards_item_pointer(inner)
+            }
+            PlaceKind::Global { .. } | PlaceKind::Unknown => false,
+        }
+    }
+
+    /// Field 1 of a `{integer, [T; 0]}` wrapper (`gcarray_item_wrappers`).
+    /// A bare `[T; 0]` local is not that field.
+    fn place_is_wrapper_items_field(&self, place: &Place, dest_ty: &TyRef) -> bool {
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return false;
+        };
+        let Some(payload) = elem.field_payload() else {
+            return false;
+        };
+        let Some((variant, index)) = indexed_field_parts(payload) else {
+            return false;
+        };
+        if variant.is_some() || index != 1 {
+            return false;
+        }
+        let Some(dest_item) = self.item_pointee_def_id(dest_ty) else {
+            return false;
+        };
+        if array_zero_item_def_id(&place.ty, self.llbc) != Some(dest_item) {
+            return false;
+        }
+        let Some(def_id) = tyref_node(&inner.ty, self.llbc)
+            .and_then(|node| type_node_peel_aliases(node, self.llbc))
+            .and_then(adt_node_def_id)
+        else {
+            return false;
+        };
+        let Some(fields) = self
+            .llbc
+            .type_by_id(def_id)
+            .and_then(|td| type_decl_struct_fields(td, self.llbc))
+        else {
+            return false;
+        };
+        fields.len() == 2
+            && tyref_is_integer_scalar(&fields[0].ty, self.llbc)
+            && array_zero_item_def_id(&fields[1].ty, self.llbc) == Some(dest_item)
+    }
+
+    fn lowered_emit_bb(&self, mir_bb: usize) -> Option<crate::model::BlockId> {
+        self.emit_block
+            .is_lowered(mir_bb)
+            .then(|| self.emit_bb(mir_bb))
+    }
+
+    /// Copy or move of the items field, or of a local this block already
+    /// bound with `taken_array_field_address` (`direct_arrayitems`).
+    fn operand_from_items_field(
+        &self,
+        mir_bb: usize,
+        operand: &Operand,
+        dest_ty: &TyRef,
+    ) -> Result<bool, LowerError> {
+        let (Operand::Copy(place) | Operand::Move(place)) = operand else {
+            return Ok(false);
+        };
+        if self.place_is_wrapper_items_field(place, dest_ty) {
+            return Ok(true);
+        }
+        let PlaceKind::Local(local) = &place.kind else {
+            return Ok(false);
+        };
+        let Some(var) = self.bound_local_var(*local as usize) else {
+            return Ok(false);
+        };
+        let Some(bb_id) = self.lowered_emit_bb(mir_bb) else {
+            return Ok(false);
+        };
+        Ok(self
+            .taken_array_field_address(bb_id, &var, Some(dest_ty))?
+            .is_some())
+    }
+
+    fn cast_operand_item_ptr_accepted(
+        &self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        operand: &Operand,
+    ) -> Result<bool, LowerError> {
+        if self.operand_same_item_pointee(operand, dest_ty) || self.operand_is_null_pointer(operand)
+        {
+            return Ok(true);
+        }
+        self.operand_from_items_field(mir_bb, operand, dest_ty)
+    }
+
+    fn rvalue_item_ptr_accepted(
+        &self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        rvalue: &Rvalue,
+    ) -> Result<bool, LowerError> {
+        match rvalue {
+            Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) => {
+                Ok(self.ty_is_item_pointer(&place.ty))
+            }
+            Rvalue::Use(Operand::Const(value), _) => {
+                Ok(const_expr_is_null_pointer(self.llbc, value))
+            }
+            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => Ok(self
+                .place_forwards_item_pointer(place)
+                || self.place_is_wrapper_items_field(place, dest_ty)),
+            Rvalue::UnaryOp(op, operand) if unary_op_is_cast(op) => {
+                self.cast_operand_item_ptr_accepted(mir_bb, dest_ty, operand)
+            }
+            Rvalue::Cast(_, operand, _) => {
+                self.cast_operand_item_ptr_accepted(mir_bb, dest_ty, operand)
+            }
+            Rvalue::BinaryOp(_, _, _)
+            | Rvalue::UnaryOp(_, _)
+            | Rvalue::Aggregate(_, _)
+            | Rvalue::Discriminant(_)
+            | Rvalue::Len(_)
+            | Rvalue::Repeat { .. }
+            | Rvalue::ShallowInitBox(_, _)
+            | Rvalue::NullaryOp(_, _)
+            | Rvalue::Unknown => Ok(false),
+        }
+    }
+
+    fn call_item_ptr_accepted(
+        &self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        call: &CallPayload,
+    ) -> Result<bool, LowerError> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return Ok(true);
+        };
+        if regular_call_name_path(reg, self.llbc)
+            .is_some_and(|path| is_core_ptr_null_fun_path(&path))
+        {
+            return Ok(true);
+        }
+        if self.ptr_call_is_offset(reg) {
+            let same = call
+                .args
+                .first()
+                .is_some_and(|arg| self.operand_same_item_pointee(arg, dest_ty));
+            return Ok(same);
+        }
+        if self.is_ptr_identity_cast(reg) {
+            let Some(arg) = call.args.first() else {
+                return Ok(false);
+            };
+            return self.cast_operand_item_ptr_accepted(mir_bb, dest_ty, arg);
+        }
+        Ok(true)
+    }
+
     /// By-value non-empty `GcArray` item (`lltype.py` `Struct` in
     /// `GcArray`). The scan is the `{integer, [T; 0]}` wrapper; the
     /// registry is `struct_root_template_is_gcarray_item`. Either one is
@@ -1382,11 +1813,15 @@ impl<'a> Lowering<'a> {
             },
             _ => None,
         };
+        // Unknown parent: no concretetype, so this stays unset.
+        // `StructId::instantiate` keys the descr on the parent pointer
+        // (`descr.py` `get_size_descr` / `get_field_descr`).
+        let owner_id = crate::codewriter::call::interior_struct_id_of_var(&res);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::New {
                 owner: "Interior".to_string(),
-                owner_id: None,
+                owner_id,
             },
         });
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -1394,6 +1829,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::FieldWrite {
                 base: res.clone(),
                 field: FieldDescriptor::new("ptr", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 value: LinkArg::Value(array_ptr),
                 ty: ValueType::Ref(None),
@@ -1404,6 +1840,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::FieldWrite {
                 base: res.clone(),
                 field: FieldDescriptor::new("index", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 value: LinkArg::Value(index),
                 ty: ValueType::Int,
@@ -1456,11 +1893,20 @@ impl<'a> Lowering<'a> {
         if let Some(ptr) = ptr_ll {
             array_ptr.set_concretetype(Some(ptr));
         }
+        let owner_id =
+            crate::codewriter::call::interior_struct_id_of_var(&interior).or_else(|| {
+                annotated_interior(&interior).and_then(|ann| {
+                    crate::codewriter::call::interior_struct_id_from_container(
+                        ann.ll_ptrtype.PARENTTYPE.as_ref(),
+                    )
+                })
+            });
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(array_ptr.clone()),
             kind: OpKind::FieldRead {
                 base: interior.clone(),
                 field: FieldDescriptor::new("ptr", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 ty: ValueType::Ref(None),
                 pure: false,
@@ -1474,6 +1920,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::FieldRead {
                 base: interior,
                 field: FieldDescriptor::new("index", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 ty: ValueType::Int,
                 pure: false,

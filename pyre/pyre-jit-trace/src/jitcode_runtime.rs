@@ -3723,13 +3723,13 @@ fn switch_resume_arm_targets(code: &[u8], op: &DecodedOp) -> Option<Vec<usize>> 
 
 /// Instruction starts the blackhole can dispatch from `pc` on: the
 /// fallthrough of every instruction that does not end its block, plus every
-/// `L` label operand (`blackhole.py` `bhimpl_goto*` return the label or the
-/// next position). `catch_exception` `L` is followed like any other label.
-/// A `switch` follows every listed SwitchDescr arm (`bhimpl_switch`) and
-/// the fallthrough (`KeyError`). `None` when a reached instruction cannot
-/// be decoded or a `switch` descr cannot be resolved, so the caller reads
-/// the whole body.
-
+/// `L` label operand (`bhimpl_goto*` returns the label or the next
+/// position). A `catch_exception` that `run()` reaches follows its `L` like
+/// any other label. After `raise` / `reraise`, `handle_exception_in_frame`
+/// queues that landing `L` target directly. A `switch` follows every listed
+/// SwitchDescr arm (`bhimpl_switch`) and the fallthrough (`KeyError`).
+/// `None` when a reached instruction cannot be decoded or a `switch` descr
+/// cannot be resolved, so the caller reads the whole body.
 pub fn reachable_starts_from(code: &[u8], pc: usize) -> Option<Vec<usize>> {
     reachable_starts_from_catch(code, pc, |_, _| true, |_| None)
 }
@@ -3760,7 +3760,9 @@ pub(crate) fn switch_arm_targets(
 /// takes the `L` target. `follow_catch(catch_pc, &seen)` is asked after the
 /// `run()` successors from `pc` have been recorded, and again each time a
 /// newly followed handler reaches another catch. Existing callers pass
-/// `|_, _| true` so every `L` is still followed.
+/// `|_, _| true` so every visited catch's `L` is still followed. A `raise` /
+/// `reraise` queues the landing handler on its own: `handle_exception_in_frame`
+/// sets `position` to the `L` target, and that edge is taken unconditionally.
 pub fn reachable_starts_from_catch(
     code: &[u8],
     pc: usize,
@@ -3782,9 +3784,7 @@ pub fn reachable_starts_from_catch(
                 while let Some(c) = chars.next() {
                     match c {
                         'L' => {
-                            let _ = *code
-                                .get(cursor + majit_jitcode::jitcode::LABEL_OPERAND_SIZE - 1)?;
-                            let target = majit_jitcode::jitcode::read_label_at(code, cursor);
+                            let target = label_operand_at(code, cursor)?;
                             cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE;
                             if op.opname == "catch_exception" {
                                 catch_handlers.push((pc, target));
@@ -3825,13 +3825,15 @@ pub fn reachable_starts_from_catch(
             );
             if !ends_block {
                 work.push(op.next_pc);
-            } else if matches!(op.opname, "raise" | "reraise")
-                && let Some(catch_pc) = landing_catch_pc(code, op.next_pc)
-            {
-                // `blackhole.py handle_exception_in_frame` skips one live
-                // before reading the landing catch, even though raise ends
-                // the normal execution block.
-                work.push(catch_pc);
+            } else if matches!(op.opname, "raise" | "reraise") {
+                // `handle_exception_in_frame` skips one `live` and, when the
+                // landing opcode is `op_catch_exception`, sets `position` to
+                // the `L` target. `run()` never dispatches that catch, so the
+                // handler is queued directly and `follow_catch` stays out of
+                // this edge.
+                if let Some(handler) = landing_catch_handler_pc(code, op.next_pc)? {
+                    work.push(handler);
+                }
             }
         }
         let mut added = false;
@@ -3906,15 +3908,43 @@ pub(crate) fn catch_predecessor_is_reachable(
     false
 }
 
+/// `handle_exception_in_frame` skips one `live` before reading the landing
+/// opcode.
+fn position_after_one_live(code: &[u8], pc: usize) -> usize {
+    match decode_op_at(code, pc) {
+        Some(op) if op.opname == "live" => op.next_pc,
+        _ => pc,
+    }
+}
+
+/// Three-byte `L` operand at `cursor`. `None` when the target is short,
+/// the same bounds check the `'L'` arm of [`reachable_starts_from_catch`]
+/// uses before [`majit_jitcode::jitcode::read_label_at`].
+fn label_operand_at(code: &[u8], cursor: usize) -> Option<usize> {
+    let _ = *code.get(cursor + majit_jitcode::jitcode::LABEL_OPERAND_SIZE - 1)?;
+    Some(majit_jitcode::jitcode::read_label_at(code, cursor))
+}
+
+/// Handler pc `handle_exception_in_frame` assigns from `resume_pc`.
+///
+/// `Some(None)` when the landing opcode is not `catch_exception`. `None`
+/// when that catch's `L` operand is short, so the scan fails closed the
+/// way a reached instruction that cannot be decoded does.
+fn landing_catch_handler_pc(code: &[u8], resume_pc: usize) -> Option<Option<usize>> {
+    let landing = position_after_one_live(code, resume_pc);
+    let Some(insn) = code.get(landing).copied().and_then(insn_for_opcode_byte) else {
+        return Some(None);
+    };
+    if insn.opname != "catch_exception" {
+        return Some(None);
+    }
+    Some(Some(label_operand_at(code, landing + 1)?))
+}
+
 /// Pc of the `catch_exception` `handle_exception_in_frame` would read after
 /// skipping one `live` from `resume_pc`.
 pub(crate) fn landing_catch_pc(code: &[u8], resume_pc: usize) -> Option<usize> {
-    let mut landing = resume_pc;
-    if let Some(op) = decode_op_at(code, landing) {
-        if op.opname == "live" {
-            landing = op.next_pc;
-        }
-    }
+    let landing = position_after_one_live(code, resume_pc);
     let op = decode_op_at(code, landing)?;
     (op.opname == "catch_exception").then_some(landing)
 }
@@ -6677,9 +6707,91 @@ mod tests {
     fn reachable_starts_from_follows_every_catch_label() {
         let code = catch_scan_fixture();
         assert_eq!(reachable_starts_from(&code, 11), Some(vec![11, 14, 18, 22]),);
-        // A raising switch arm reaches its landing handler despite ending
-        // the normal block. The handler must not disappear from admission.
-        assert_eq!(reachable_starts_from(&code, 0), Some(vec![0, 5, 9, 22]));
+        // `handle_exception_in_frame` sets `position` to the catch's `L`
+        // target. The catch instruction and the continuation after it are
+        // not starts.
+        assert_eq!(reachable_starts_from(&code, 0), Some(vec![0, 22]));
+    }
+
+    #[test]
+    fn reachable_starts_from_raise_skips_undecodable_catch_continuation() {
+        let byte = |key: &str| {
+            *insns_opname_to_byte()
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} must be in insns table"))
+        };
+        // 0: raise/r / 2: live / 5: catch L=10 / 9: undecodable
+        // continuation / 10: void_return handler.
+        let handler = 10;
+        let continuation = 9;
+        let code = vec![
+            byte("raise/r"),
+            0,
+            byte("live/"),
+            0,
+            0,
+            byte("catch_exception/L"),
+            handler as u8,
+            0,
+            0,
+            0xFF,
+            byte("void_return/"),
+        ];
+        assert!(
+            decode_op_at(&code, continuation).is_none(),
+            "the catch continuation must be undecodable so visiting it fails the scan"
+        );
+        assert_eq!(reachable_starts_from(&code, 0), Some(vec![0, handler]));
+    }
+
+    #[test]
+    fn reachable_starts_from_reraise_jumps_to_handler() {
+        let byte = |key: &str| {
+            *insns_opname_to_byte()
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} must be in insns table"))
+        };
+        assert!(
+            insns_opname_to_byte().contains_key("reraise/"),
+            "reraise/ must be the opcode key"
+        );
+        // 0: reraise/ / 1: live / 4: catch L=9 / 8: undecodable
+        // continuation / 9: void_return handler.
+        let handler = 9;
+        let code = vec![
+            byte("reraise/"),
+            byte("live/"),
+            0,
+            0,
+            byte("catch_exception/L"),
+            handler as u8,
+            0,
+            0,
+            0xFF,
+            byte("void_return/"),
+        ];
+        assert!(decode_op_at(&code, 8).is_none());
+        assert_eq!(reachable_starts_from(&code, 0), Some(vec![0, handler]));
+    }
+
+    #[test]
+    fn reachable_starts_from_raise_short_catch_label_is_none() {
+        let byte = |key: &str| {
+            *insns_opname_to_byte()
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} must be in insns table"))
+        };
+        // raise/r, one live, then catch_exception/L with a one-byte label.
+        let code = vec![
+            byte("raise/r"),
+            0,
+            byte("live/"),
+            0,
+            0,
+            byte("catch_exception/L"),
+            0,
+        ];
+        assert_eq!(reachable_starts_from(&code, 0), None);
     }
 
     #[test]

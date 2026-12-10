@@ -2425,10 +2425,7 @@ impl<'a> Lowering<'a> {
                     result_ty: ValueType::Int,
                 },
             });
-            if is_some && self.is_cell_local(dest_local) {
-                let value = emit_eq_false(&mut self.graph, bb_id, v_is);
-                self.close_niche_option_predicate_goto(mir_bb, bb_id, dest_local, target, value)?;
-            } else if is_some {
+            if is_some {
                 // `cmp_is_not` / `not_` / `guessbool`: the `is_` is the
                 // exitswitch. The True exit (word is None) carries
                 // `Const(false)`; the False exit carries `Const(true)`.
@@ -2582,9 +2579,15 @@ impl<'a> Lowering<'a> {
     /// `set_branch` cannot express a per-link constant and always wraps
     /// `bool()`, so the links are [`Link::new_mixed`].
     ///
-    /// When `dest_local` is not one word of the target's inputargs, two
-    /// intermediate blocks each `ConstBool` the dest and `set_goto` the
-    /// target — the graph `guessbool` produces before `join_blocks`.
+    /// A cell-local `dest_local` keeps the pointer in `local_var`. Each
+    /// exit stores its constant with [`Self::emit_cell_store`] — the
+    /// store [`Self::close_niche_option_predicate_goto`] uses — in its
+    /// own block, then gotos the target.
+    ///
+    /// When a non-cell `dest_local` is not one word of the target's
+    /// inputargs, two intermediate blocks each `ConstBool` the dest and
+    /// `set_goto` the target — the graph `guessbool` produces before
+    /// `join_blocks`.
     fn close_fn_niche_is_some_fork(
         &mut self,
         mir_bb: usize,
@@ -2593,6 +2596,9 @@ impl<'a> Lowering<'a> {
         target: usize,
         v_is: Variable,
     ) -> Result<(), LowerError> {
+        if self.is_cell_local(dest_local) {
+            return self.close_fn_niche_is_some_cell_eggs(mir_bb, bb_id, dest_local, target, v_is);
+        }
         let inputs = self.target_input_locals(target)?;
         let slot = inputs.iter().position(|local| *local == dest_local);
         let view = self.string_byte_view_locals.contains(&dest_local)
@@ -2746,6 +2752,98 @@ impl<'a> Lowering<'a> {
         });
         let args = remap_diamond_goto_args(link_vars, placeholder, &produced, carried, inputs);
         self.graph.set_goto(egg, target_bb, args);
+    }
+
+    /// Cell-local `is_some`. `BlockRecorder.guessbool` (inside
+    /// `FlowContext.not_` / `cmp_is_not`) forks on `v_is`; each exit
+    /// continues with a constant. The constant is stored with
+    /// [`Self::emit_cell_store`]. The cell pointer stays in `local_var`
+    /// and is an egg inputarg, so the store's base is defined in the
+    /// egg. Each egg then gotos `target`. The eggs are recorded on
+    /// `exception_cascade_blocks` so `framestate_mir_successors` reaches
+    /// `target` (`close_fn_niche_is_some_eggs`).
+    fn close_fn_niche_is_some_cell_eggs(
+        &mut self,
+        mir_bb: usize,
+        bb_id: crate::model::BlockId,
+        dest_local: usize,
+        target: usize,
+        v_is: Variable,
+    ) -> Result<(), LowerError> {
+        let ptr = self.defined_local(mir_bb, dest_local)?;
+        let link_vars = self.edge_args(mir_bb, target)?;
+        let target_bb = self.block_id[target];
+        let carried = diamond_arm_sources(&link_vars, std::slice::from_ref(&ptr));
+        let (false_egg, false_inputs) = self.graph.create_block_with_arg_vars(carried.len());
+        let (true_egg, true_inputs) = self.graph.create_block_with_arg_vars(carried.len());
+        let eggs = [
+            (false_egg, false_inputs, true),
+            (true_egg, true_inputs, false),
+        ];
+        for (egg, inputs, is_some_value) in eggs {
+            let ptr_in_egg = crate::front::option_variant::map_source(&carried, &inputs, &ptr)
+                .expect("is_some cell pointer carried into the egg");
+            self.emit_fn_niche_is_some_cell_store(
+                mir_bb,
+                dest_local,
+                egg,
+                ptr_in_egg,
+                is_some_value,
+            )?;
+            let args = link_vars
+                .iter()
+                .map(|var| {
+                    crate::front::option_variant::map_source(&carried, &inputs, var)
+                        .expect("is_some cell edge arg carried")
+                })
+                .collect();
+            self.graph.set_goto(egg, target_bb, args);
+        }
+        let false_link = crate::model::Link::from_variables(
+            &self.graph,
+            carried.clone(),
+            false_egg,
+            Some(crate::model::ExitCase::Bool(false)),
+        )
+        .with_llexitcase_from_exitcase();
+        let true_link = crate::model::Link::from_variables(
+            &self.graph,
+            carried,
+            true_egg,
+            Some(crate::model::ExitCase::Bool(true)),
+        )
+        .with_llexitcase_from_exitcase();
+        self.graph.set_control_flow_metadata(
+            bb_id,
+            Some(crate::model::ExitSwitch::Value(v_is)),
+            vec![false_link, true_link],
+        );
+        self.exception_cascade_blocks.push(false_egg);
+        self.exception_cascade_blocks.push(true_egg);
+        Ok(())
+    }
+
+    /// Point [`Self::emit_cell_store`] at `egg`. `emit_cell_store` writes
+    /// `emit_bb(mir_bb)` and reads the cell pointer from `local_var`, so
+    /// both are swapped to the egg's input copy for the store and then
+    /// restored. Same cursor move as `store_enum_variant`.
+    fn emit_fn_niche_is_some_cell_store(
+        &mut self,
+        mir_bb: usize,
+        dest_local: usize,
+        egg: crate::model::BlockId,
+        ptr_in_egg: Variable,
+        is_some_value: bool,
+    ) -> Result<(), LowerError> {
+        let saved_block = self.emit_bb(mir_bb);
+        let saved_local = self.local_var[dest_local].clone();
+        self.emit_block.set(mir_bb, egg);
+        self.local_var[dest_local] = Some(LocalValue::One(ptr_in_egg));
+        let produced = push_block_op(&mut self.graph, egg, OpKind::ConstBool(is_some_value));
+        let stored = self.emit_cell_store(mir_bb, dest_local, produced);
+        self.emit_block.set(mir_bb, saved_block);
+        self.local_var[dest_local] = saved_local;
+        stored
     }
 
     /// `true` when `ty` is represented as a one-word nullable `Option` in

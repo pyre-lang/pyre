@@ -5,6 +5,11 @@
 //! carries); they parse no `syn` tree.  Their only consumers live in
 //! `codewriter::call`.
 
+/// `>` of a `->` token in a fn-pointer spelling, not a generic closer.
+pub(crate) fn is_thin_arrow_gt(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i) == Some(&b'>') && i > 0 && bytes[i - 1] == b'-'
+}
+
 /// Detect the canonical `Result<T, …>` wrapper and project the inner
 /// `T`.  Returns `None` for non-`Result` shapes, for `Result<(), …>`
 /// (no transparent type to project), and for malformed inputs.
@@ -34,10 +39,12 @@ pub fn transparent_result_ok_type(type_str: &str) -> Option<&str> {
 ///
 /// Used by [`transparent_result_ok_type`].
 pub fn first_top_level_generic_arg(args: &str) -> Option<&str> {
+    let bytes = args.as_bytes();
     let mut depth = 0usize;
     for (idx, ch) in args.char_indices() {
         match ch {
             '<' | '(' | '[' => depth += 1,
+            '>' if is_thin_arrow_gt(bytes, idx) => {}
             '>' | ')' | ']' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => return Some(&args[..idx]),
             _ => {}
@@ -95,10 +102,12 @@ pub fn peel_pointer_prefix(ty: &str) -> Option<&str> {
 
 /// Index of `sep` at bracket depth 0. Nested `[]` / `<>` / `()` do not split.
 pub fn depth0_sep(spelling: &str, sep: char) -> Option<usize> {
+    let bytes = spelling.as_bytes();
     let mut depth = 0usize;
     for (idx, ch) in spelling.char_indices() {
         match ch {
             '<' | '(' | '[' => depth += 1,
+            '>' if is_thin_arrow_gt(bytes, idx) => {}
             '>' | ')' | ']' => depth = depth.saturating_sub(1),
             c if c == sep && depth == 0 => return Some(idx),
             _ => {}
@@ -263,9 +272,9 @@ pub fn gckind_from_array_type_id(array_type_id: Option<&str>) -> crate::model::A
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_array_type_id, depth0_sep, fat_box_scalar_array_id, gckind_from_array_type_id,
-        nolength_from_array_type_id, peel_pointer_prefix, type_arg_contains_unsubstituted_typevar,
-        type_arg_is_unsubstituted_typevar,
+        canonical_array_type_id, depth0_sep, fat_box_scalar_array_id, first_top_level_generic_arg,
+        gckind_from_array_type_id, nolength_from_array_type_id, peel_pointer_prefix,
+        type_arg_contains_unsubstituted_typevar, type_arg_is_unsubstituted_typevar,
     };
     use crate::model::ArrayGcKind;
 
@@ -428,5 +437,24 @@ mod tests {
         );
         assert_eq!(depth0_sep("a;b<c;d>;e", ';'), Some(1));
         assert_eq!(depth0_sep("[u8; 4];2", ';'), Some(7));
+    }
+
+    #[test]
+    fn generic_args_first_keeps_return_arrow() {
+        assert_eq!(
+            first_top_level_generic_arg("fn() -> u8, E"),
+            Some("fn() -> u8")
+        );
+        assert_eq!(
+            first_top_level_generic_arg("Foo<fn() -> Bar, Baz>, Q"),
+            Some("Foo<fn() -> Bar, Baz>")
+        );
+    }
+
+    #[test]
+    fn depth0_sep_ignores_return_arrow() {
+        assert_eq!(depth0_sep("Foo<fn() -> Bar, Baz>", ','), None);
+        let spelling = "fn() -> Foo, Bar";
+        assert_eq!(depth0_sep(spelling, ','), spelling.find(','));
     }
 }

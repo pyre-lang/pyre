@@ -1305,3 +1305,11 @@ fn collapsed_rawptr_formals_recover_tags_from_trampoline() {
         vec![false, true, true, false]
     );
 }
+
+#[test]
+fn path_segments_split_keeps_return_arrow() {
+    assert_eq!(
+        super::path_segments_respecting_angles("Foo::<fn() -> bar::Baz>"),
+        vec!["Foo".to_string(), "<fn() -> bar::Baz>".to_string()]
+    );
+}

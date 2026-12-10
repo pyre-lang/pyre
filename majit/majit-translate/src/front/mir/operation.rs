@@ -594,6 +594,38 @@ pub(in crate::front::mir) fn copy_agreed_interior_annotation(
     }
 }
 
+/// `SomeImpossibleValue` (`annotator/model.py`): this shared `&K` was
+/// reached by a non-interior predecessor, so a later edge must not stamp
+/// `SomeInteriorPtr` onto a phi the body will read as `Ptr`.
+fn stamp_impossible_annotation(var: &Variable) {
+    *var.annotation.borrow_mut() = Some(std::rc::Rc::new(
+        crate::annotator::model::SomeValue::Impossible,
+    ));
+}
+
+/// Drop a temporary `SomeImpossibleValue`. The annotator never sees it.
+pub(in crate::front::mir) fn clear_impossible_annotation(var: &Variable) {
+    let clear = matches!(
+        var.annotation.borrow().as_deref(),
+        Some(crate::annotator::model::SomeValue::Impossible)
+    );
+    if clear {
+        *var.annotation.borrow_mut() = None;
+    }
+}
+
+fn interior_annotations_equal(a: &Variable, b: &Variable) -> bool {
+    let aa = a.annotation.borrow().clone();
+    let bb = b.annotation.borrow().clone();
+    matches!(
+        (aa.as_deref(), bb.as_deref()),
+        (
+            Some(crate::annotator::model::SomeValue::InteriorPtr(_)),
+            Some(crate::annotator::model::SomeValue::InteriorPtr(_))
+        )
+    ) && aa == bb
+}
+
 impl<'a> Lowering<'a> {
     /// `ptr::add` of a named struct pointee.
     ///
@@ -2707,15 +2739,16 @@ impl<'a> Lowering<'a> {
     /// `(*item).field` whose container is a `GcArray` ITEM and whose
     /// value is an inlined `lltype.Struct`.
     ///
-    /// This is the only decision for the leaf copy. The copy arm in
-    /// [`Self::resolve_place_as`] and a shared [`Rvalue::Ref`] both call
-    /// it. `heaptracker.py` `all_interiorfielddescrs` raises
-    /// `UnsupportedFieldExc` for `array(struct(struct))`, so the value
-    /// is the leaves ([`Self::emit_inlined_struct_value_read`],
-    /// `rordereddict.py` `DICTENTRY`). Every other container is a field
-    /// read. An exclusive borrow and `Rvalue::RawPtr` do not call it:
-    /// `&mut` / `&raw` stay the address
-    /// ([`Self::lower_inline_substruct_address`]).
+    /// This is the decision for the leaf copy of a VALUE read
+    /// ([`Self::resolve_place_as`]). `heaptracker.py`
+    /// `all_interiorfielddescrs` raises `UnsupportedFieldExc` for
+    /// `array(struct(struct))`, so the value is the leaves
+    /// ([`Self::emit_inlined_struct_value_read`], `rordereddict.py`
+    /// `DICTENTRY`). A shared or exclusive borrow of that field is the
+    /// interior word ([`Self::lower_inline_substruct_address`],
+    /// `InteriorPtrRepr.rtype_getattr`). The shared word is copied only
+    /// where it escapes ([`Self::materialize_shared_interior_borrow`]).
+    /// A shared borrow whose word could not be bound still copies here.
     fn place_is_gcarray_item_inlined_struct(&self, place: &Place) -> bool {
         let PlaceKind::Projection(inner, elem) = &place.kind else {
             return false;
@@ -2866,6 +2899,16 @@ impl<'a> Lowering<'a> {
         // has no hasher field).
         if tyref_is_void_zst(dest_ty, self.llbc) {
             return Ok(());
+        }
+        // Storing the interior word into a field whose type is `&K`.
+        // `unionof` of `SomePtr` and `SomeInteriorPtr` raises `UnionError`
+        // (`llannotation.py` `SomeInteriorPtr`, `annotator/model.py`
+        // `unionof`) and specializes the callee. The copy is that
+        // adaptation, at this store.
+        if let LinkArg::Value(var) = &value
+            && let Some(copied) = self.materialize_shared_interior_borrow(mir_bb, var, dest_ty)?
+        {
+            value = LinkArg::Value(copied);
         }
         // `IntegerRepr` has no field (`rint.py`): a store into the pointee's
         // only field is a store of the whole word — the same op a named
@@ -5200,6 +5243,11 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         dest_local: Option<usize>,
     ) -> Result<(Option<OpKind>, Variable), LowerError> {
+        self.require_gcarray_item_ptr_producer(
+            mir_bb,
+            dest_ty,
+            GcArrayItemPtrProducer::Rvalue(&rvalue),
+        )?;
         match rvalue {
             Rvalue::Use(operand, _) => {
                 let v = self.resolve_operand(mir_bb, operand)?;
@@ -6377,35 +6425,22 @@ impl<'a> Lowering<'a> {
                 if let Some(v) = self.try_emit_interior_ptr_expose(mir_bb, &place)? {
                     return Ok((None, v));
                 }
-                // A shared borrow of an inlined struct field of a `GcArray`
-                // ITEM is the value, not a sub-struct pointer.
-                // `ll_dict_lookup` reads `entries[index - VALID_OFFSET].key`
-                // as a value (`rordereddict.py`). The decision is
-                // [`Self::place_is_gcarray_item_inlined_struct`]. An exclusive
-                // borrow stays the address. A recorded `ptr::add` still
-                // declines ([`Self::place_is_interior_struct_field`]):
+                // A shared or exclusive borrow of an inlined struct field of
+                // a `GcArray` ITEM is the interior word
+                // (`InteriorPtrRepr.rtype_getattr` returns
+                // `hop.inputarg(self, 0)`, `lltype.py` `_interior_ptr._expose`).
+                // `ll_dict_lookup` reads the key as a value (`rordereddict.py`);
+                // that copy is the value use and each escape, not this borrow.
+                // A word with no Field offset (unknown ARRAY) still copies
+                // the leaves here. A recorded `ptr::add` still declines
+                // ([`Self::place_is_interior_struct_field`]):
                 // `getinteriorfield`, not `int_add` of the Interior object.
-                // Offset-zero key would otherwise alias `{ptr, index}` as
-                // the field.
                 let shared_struct = borrow_kind_is_shared(&kind)
                     && self.place_is_gcarray_item_inlined_struct(&place);
-                // A shared `&K` assigned to the return local copies the
-                // leaves at the Return (`emit_inlined_struct_value_read`).
-                // The borrow is the interior word
-                // (`InteriorPtrRepr.rtype_getattr`). Any other shared
-                // borrow still copies here. Exclusive binds that word.
-                let defer_shared_return = shared_struct
-                    && dest_local == Some(0)
-                    && self.output_is_shared_by_value_struct()
-                    && !self.place_is_interior_struct_field(&place);
-                if (defer_shared_return || !shared_struct)
-                    && !self.place_is_interior_struct_field(&place)
+                if !self.place_is_interior_struct_field(&place)
                     && let Some(address) = self.lower_inline_substruct_address(mir_bb, &place)?
                 {
-                    if defer_shared_return && interior_annotation_has_field(&address) {
-                        return Ok((None, address));
-                    }
-                    if !shared_struct {
+                    if !shared_struct || interior_annotation_has_field(&address) {
                         return Ok((None, address));
                     }
                 }
@@ -7251,7 +7286,17 @@ impl<'a> Lowering<'a> {
                                 pair_lens.push(Some(len));
                                 continue;
                             }
-                            arg_vars.push(self.resolve_operand(mir_bb, op)?);
+                            let op_ty = operand_tyref(&op).map(clone_tyref);
+                            let mut var = self.resolve_operand(mir_bb, op)?;
+                            // Field of an aggregate. Same `UnionError`
+                            // adaptation as [`Self::emit_projection_write`].
+                            if let Some(ty) = op_ty.as_ref()
+                                && let Some(copied) =
+                                    self.materialize_shared_interior_borrow(mir_bb, &var, ty)?
+                            {
+                                var = copied;
+                            }
+                            arg_vars.push(var);
                             pair_lens.push(None);
                         }
                         if pair_lens.iter().any(Option::is_some)
@@ -10983,15 +11028,9 @@ impl<'a> Lowering<'a> {
         self.interior_field_alias.contains_key(&(local as usize))
     }
 
-    /// Function output is a shared reference of a by-value struct.
-    ///
-    /// `tyref_peel_ref_to_pointee` peels both shared and exclusive refs.
-    /// This stops at one `Ref` and requires `BorrowKind::Shared`.
-    fn output_is_shared_by_value_struct(&self) -> bool {
-        let Some(local) = self.body.locals.locals.first() else {
-            return false;
-        };
-        let Some(pointee) = self.shared_ref_pointee(&local.ty) else {
+    /// `ty` is one shared `Ref` of a by-value struct.
+    fn is_shared_by_value_struct_ty(&self, ty: &TyRef) -> bool {
+        let Some(pointee) = self.shared_ref_pointee(ty) else {
             return false;
         };
         tyref_by_value_struct_decl(
@@ -11034,24 +11073,37 @@ impl<'a> Lowering<'a> {
         None
     }
 
-    /// Leaf copy of a shared `&K` whose borrow bound an interior word.
+    /// Shared `&K` of a by-value struct bound to a field-annotated
+    /// interior word. That is the operand `materialize_shared_interior_borrow`
+    /// copies. A look-inside call does not: `lowlevelspecialize` passes
+    /// the word.
+    pub(in crate::front::mir) fn shared_interior_borrow_is_value_copy(
+        &self,
+        var: &Variable,
+        shared_ty: &TyRef,
+    ) -> bool {
+        interior_annotation_has_field(var) && self.is_shared_by_value_struct_ty(shared_ty)
+    }
+
+    /// Leaf copy of a shared `&K` whose binding is a field-annotated
+    /// interior word (`emit_inlined_struct_value_read`).
     ///
-    /// The copy is `emit_inlined_struct_value_read` at the Return.
-    /// `Ok(None)` leaves the bound return word in place.
-    pub(in crate::front::mir) fn materialize_returned_shared_borrow(
+    /// `Ok(None)` when `var` has no Field offset or `shared_ty` is not a
+    /// shared reference of a by-value struct. An escape copies here:
+    /// `unionof` of `SomePtr` and `SomeInteriorPtr` raises `UnionError`
+    /// (`llannotation.py` `SomeInteriorPtr`, `annotator/model.py`
+    /// `unionof`) and specializes the callee. A by-value `*r` is the
+    /// value read (`heaptracker.py` `all_interiorfielddescrs`).
+    pub(in crate::front::mir) fn materialize_shared_interior_borrow(
         &mut self,
         mir_bb: usize,
+        var: &Variable,
+        shared_ty: &TyRef,
     ) -> Result<Option<Variable>, LowerError> {
-        let Some(var) = self.bound_local_var(0) else {
-            return Ok(None);
-        };
-        if !interior_annotation_has_field(&var) {
+        if !interior_annotation_has_field(var) {
             return Ok(None);
         }
-        let Some(ty) = self.mir_local_ty(0) else {
-            return Ok(None);
-        };
-        let Some(pointee) = self.shared_ref_pointee(&ty) else {
+        let Some(pointee) = self.shared_ref_pointee(shared_ty) else {
             return Ok(None);
         };
         let Some(nested) = tyref_by_value_struct_decl(
@@ -11071,10 +11123,10 @@ impl<'a> Lowering<'a> {
         // is peeled between that word and the struct being copied.
         let container_field =
             FieldDescriptor::new("", Some(owner.to_string())).with_base_is_deref(true);
-        let container_path = interior_field_offset_names(&var).unwrap_or_default();
+        let container_path = interior_field_offset_names(var).unwrap_or_default();
         let copied = self.emit_inlined_struct_value_read(
             mir_bb,
-            &var,
+            var,
             nested,
             &pointee,
             &pointee,
@@ -11083,6 +11135,141 @@ impl<'a> Lowering<'a> {
             &container_path,
         )?;
         Ok(Some(copied))
+    }
+
+    /// Leaf copy of a shared `&K` returned from this function.
+    ///
+    /// The borrow bound the interior word (`InteriorPtrRepr.rtype_getattr`).
+    /// Returning it is an escape: `unionof` of `SomePtr` and
+    /// `SomeInteriorPtr` raises `UnionError` (`llannotation.py`
+    /// `SomeInteriorPtr`, `annotator/model.py` `unionof`) and specializes
+    /// the callee. The copy is that adaptation, at the Return.
+    /// `Ok(None)` leaves the bound return word in place.
+    pub(in crate::front::mir) fn materialize_returned_shared_borrow(
+        &mut self,
+        mir_bb: usize,
+    ) -> Result<Option<Variable>, LowerError> {
+        let Some(var) = self.bound_local_var(0) else {
+            return Ok(None);
+        };
+        let Some(ty) = self.mir_local_ty(0) else {
+            return Ok(None);
+        };
+        self.materialize_shared_interior_borrow(mir_bb, &var, &ty)
+    }
+
+    /// Loop-header seed for a shared `&K` of a by-value struct.
+    ///
+    /// Forward edges reach the header before its body. Equal
+    /// `SomeInteriorPtr` values stay on the seed (`unionof` of equal
+    /// annotations, `InteriorPtrRepr.rtype_getattr`). A non-interior
+    /// predecessor stamps `SomeImpossibleValue` (`annotator/model.py`)
+    /// so a later edge cannot put a path on a phi the body reads as
+    /// `Ptr`. That bottom is cleared before the annotator
+    /// ([`clear_impossible_annotation`]). A back edge into a header
+    /// whose body already unpacked a field interior, carrying a value
+    /// whose annotation is not that word, is
+    /// `InteriorPtrRepr.convert_from_to`: equal representations return
+    /// the original value, and unequal representations return
+    /// `NotImplemented`. `Err(slot)` is that local.
+    pub(in crate::front::mir) fn fold_loop_header_shared_interior(
+        &self,
+        seed: &crate::model::FrameState,
+        incoming: &crate::model::FrameState,
+        allow_new_stamp: bool,
+    ) -> Result<(), usize> {
+        let n = seed.entries.len().min(incoming.entries.len());
+        for slot in 0..n {
+            let (Some(dst), Some(src)) = (&seed.entries[slot], &incoming.entries[slot]) else {
+                continue;
+            };
+            let Some(ty) = self.mir_local_ty(slot) else {
+                continue;
+            };
+            if !self.is_shared_by_value_struct_ty(&ty) {
+                continue;
+            }
+            let seed_impossible = matches!(
+                dst.annotation.borrow().as_deref(),
+                Some(crate::annotator::model::SomeValue::Impossible)
+            );
+            if seed_impossible {
+                continue;
+            }
+            let seed_has = interior_annotation_has_field(dst);
+            let src_has = interior_annotation_has_field(src);
+            if seed_has {
+                if src_has && interior_annotations_equal(dst, src) {
+                    continue;
+                }
+                if allow_new_stamp {
+                    stamp_impossible_annotation(dst);
+                    continue;
+                }
+                return Err(slot);
+            }
+            if !allow_new_stamp {
+                continue;
+            }
+            if src_has {
+                copy_interior_annotation(src, dst);
+            } else {
+                stamp_impossible_annotation(dst);
+            }
+        }
+        Ok(())
+    }
+
+    /// Phi link where one predecessor's shared `&K` is an interior word
+    /// and the phi is not that same word.
+    ///
+    /// `unionof` of `SomePtr` and `SomeInteriorPtr` raises `UnionError`
+    /// (`llannotation.py` `SomeInteriorPtr`, `annotator/model.py`
+    /// `unionof`) and specializes the callee. The copy is that
+    /// adaptation, on the disagreeing edge, and only when the target
+    /// does not already carry a field interior. A target that does is
+    /// `InteriorPtrRepr.convert_from_to`: unequal representations return
+    /// `NotImplemented`, and this boundary does not substitute a copied
+    /// aggregate or a plain pointer. Agreeing words stay the interior
+    /// pointer (`copy_agreed_interior_annotation`).
+    pub(in crate::front::mir) fn materialize_disagreeing_shared_phi(
+        &mut self,
+        mir_bb: usize,
+        target: &crate::model::FrameState,
+        mut args: Vec<LinkArg>,
+    ) -> Result<Vec<LinkArg>, LowerError> {
+        let plan: Vec<(usize, usize, Variable)> = {
+            let target_locals = target.locals_w_view(&self.graph);
+            let mut arg_i = 0usize;
+            let mut out = Vec::new();
+            for (slot, w_target) in target_locals.iter().enumerate() {
+                let Some(crate::flowspace::model::Hlvalue::Variable(tgt_var)) = w_target else {
+                    continue;
+                };
+                let idx = arg_i;
+                arg_i += 1;
+                out.push((idx, slot, tgt_var.clone()));
+            }
+            out
+        };
+        for (idx, slot, tgt_var) in plan {
+            let Some(LinkArg::Value(src_var)) = args.get(idx).cloned() else {
+                continue;
+            };
+            if interior_annotations_equal(&src_var, &tgt_var) {
+                continue;
+            }
+            if interior_annotation_has_field(&tgt_var) {
+                continue;
+            }
+            let Some(ty) = self.mir_local_ty(slot) else {
+                continue;
+            };
+            if let Some(copied) = self.materialize_shared_interior_borrow(mir_bb, &src_var, &ty)? {
+                args[idx] = LinkArg::Value(copied);
+            }
+        }
+        Ok(args)
     }
 
     /// ARRAY carried by an interior word's concretetype.
@@ -11268,65 +11455,66 @@ impl<'a> Lowering<'a> {
     }
 
     /// `&(*item).nested` / `&mut (*sub).inner` is the item word.
+    /// `&(*item).a.b` is that word only while each field extends it.
     ///
-    /// `InteriorPtrRepr.rtype_getattr` of a `ContainerType` returns that
-    /// word at every nesting depth. `rewrite_op_direct_ptradd` is
-    /// raw-only, so a missing layout offset does not decline. A scalar
-    /// field is not a container address and stays on `getinteriorfield`.
+    /// `InteriorPtrRepr.rtype_getattr` of a `ContainerType` returns the
+    /// word whose offsets already include the new field
+    /// (`_interior_ptr._expose` appends one offset). A field that is not
+    /// a `ContainerType` is `getinteriorfield`, not a shorter offset list
+    /// used as the address of the longer path. The first field keeps the
+    /// word reached so far when the extend fails (unknown ARRAY, or the
+    /// field is not a container). A later field that fails the extend
+    /// declines, and the generic path emits the access.
     fn interior_container_borrow_word(
         &mut self,
         mir_bb: usize,
         place: &Place,
     ) -> Result<Option<Variable>, LowerError> {
-        let PlaceKind::Projection(inner, elem) = &place.kind else {
-            return Ok(None);
-        };
-        let Some(payload) = elem.field_payload() else {
-            return Ok(None);
-        };
         if !self.inline_substruct_field_is_address(&place.ty) {
             return Ok(None);
         }
-        let PlaceKind::Projection(ptr_place, ProjectionElem::Atom(name)) = &inner.kind else {
+        let Some((local, ptr_ty, names)) = self.container_deref_fields(place)? else {
             return Ok(None);
         };
-        if name != "Deref" {
+        if names.is_empty() {
             return Ok(None);
         }
-        let PlaceKind::Local(local) = ptr_place.kind else {
-            return Ok(None);
-        };
-        let local = local as usize;
-        let field_name = match self.resolve_adt_field(&inner.ty, payload)? {
-            Some((_, name, _, _, _)) => name,
-            None => field_label_from_payload(payload),
-        };
         // Nested `&mut (*sub).inner` extends the borrow already bound
         // to this local. The captured word is not re-resolved.
-        if let Some(var) = self.bound_local_var(local)
+        let mut word = if let Some(var) = self.bound_local_var(local)
             && annotated_interior(&var).is_some()
         {
-            let item_ty = clone_tyref(&ptr_place.ty);
+            var
+        } else if self.ty_is_item_pointer(&ptr_ty) {
+            self.resolve_place(
+                mir_bb,
+                Place {
+                    kind: PlaceKind::Local(local as u64),
+                    ty: ptr_ty.clone(),
+                },
+            )?
+        } else {
+            return Ok(None);
+        };
+        for (field_index, field_name) in names.iter().enumerate() {
             if let Some(extended) =
-                self.bind_extended_interior_word(mir_bb, var.clone(), &field_name, &item_ty)
+                self.bind_extended_interior_word(mir_bb, word.clone(), field_name, &ptr_ty)
             {
-                return Ok(Some(extended));
+                word = extended;
+            } else if field_index == 0 {
+                // Unknown ARRAY, or a target that is not a container:
+                // the word reached so far is still the address
+                // (`InteriorPtrRepr.rtype_getattr` of a container).
+                return Ok(Some(word));
+            } else {
+                // A later non-container is not this prefix.
+                // `InteriorPtrRepr.rtype_getattr` emits `getinteriorfield`.
+                // `_interior_ptr._expose` appends the offset only for a
+                // `ContainerType`.
+                return Ok(None);
             }
-            return Ok(Some(var));
         }
-        if self.ty_is_item_pointer(&ptr_place.ty) {
-            let parent = self.resolve_place(mir_bb, clone_place(ptr_place))?;
-            let item_ty = clone_tyref(&ptr_place.ty);
-            if let Some(extended) =
-                self.bind_extended_interior_word(mir_bb, parent.clone(), &field_name, &item_ty)
-            {
-                return Ok(Some(extended));
-            }
-            // Unknown ARRAY: the item word is still the address
-            // (`InteriorPtrRepr.rtype_getattr` of a container).
-            return Ok(Some(parent));
-        }
-        Ok(None)
+        Ok(Some(word))
     }
 
     /// Lower `&(*p).f` / `&raw (*p).f` for an inline struct field as
@@ -13211,7 +13399,8 @@ impl<'a> Lowering<'a> {
     /// field. The copy runs only when the container is a `GcArray` ITEM
     /// ([`Self::place_is_gcarray_item_inlined_struct`]): `heaptracker.py`
     /// `all_interiorfielddescrs` refuses `array(struct(struct))`. A value
-    /// use and a shared `Rvalue::Ref` of that item field both pass it.
+    /// use passes it. A shared borrow passes it only when that field's
+    /// interior word was not bound (`InteriorPtrRepr.rtype_getattr`).
     /// An exclusive borrow and `Rvalue::RawPtr` pass `false`: `&mut` /
     /// `&raw` stay the address (`PtrRepr.rtype_getattr` `getsubstruct`,
     /// [`Self::lower_inline_substruct_address`]). Copying an exclusive
@@ -13575,8 +13764,9 @@ impl<'a> Lowering<'a> {
                     // `all_interiorfielddescrs` refuses
                     // `array(struct(struct))`), not one `getfield` of
                     // `key`. [`Self::place_is_gcarray_item_inlined_struct`]
-                    // is that decision; a shared borrow passes
-                    // `copy_inlined_struct` only when it is true. A
+                    // is that decision. A shared borrow passes
+                    // `copy_inlined_struct` only when the interior word
+                    // was not bound (`InteriorPtrRepr.rtype_getattr`). A
                     // further `.hash` does not take this arm: its field
                     // is the leaf. A `ptr::add` interior alias bound the
                     // dest to the unindexed pointer
@@ -14468,6 +14658,19 @@ impl<'a> Lowering<'a> {
                     }
                     if let Some(value) = self.scalar_address_value_at_use(mir_bb, local)? {
                         return Ok(value);
+                    }
+                    // `*r` of a shared `&K` bound to an interior word is the
+                    // leaf copy (`heaptracker.py` `all_interiorfielddescrs`
+                    // refuses `array(struct(struct))`). The borrow itself
+                    // stays the word (`InteriorPtrRepr.rtype_getattr`).
+                    // Exclusive `*b` is that word: `shared_ref_pointee`
+                    // answers only for the shared shape.
+                    if let Some(var) = self.bound_local_var(local)
+                        && let Some(ty) = self.mir_local_ty(local)
+                        && let Some(copied) =
+                            self.materialize_shared_interior_borrow(mir_bb, &var, &ty)?
+                    {
+                        return Ok(copied);
                     }
                     // Field-only interiors getattr above
                     // (`InteriorPtrRepr.rtype_getattr`). A recorded Field

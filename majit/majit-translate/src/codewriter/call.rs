@@ -6318,6 +6318,7 @@ fn type_string_generic_args(type_str: &str) -> Vec<&str> {
     for (i, b) in type_str.bytes().enumerate().skip(open) {
         match b {
             b'<' => depth += 1,
+            b'>' if crate::front::typestr::is_thin_arrow_gt(type_str.as_bytes(), i) => {}
             b'>' => {
                 depth -= 1;
                 if depth == 0 {
@@ -7799,38 +7800,64 @@ impl CallControl {
             .is_some_and(crate::codewriter::heaptracker::is_immutable_struct)
     }
 
-    /// `lltype.py` `Ptr._interior_ptr_type_with_index`:
-    /// `GcStruct("Interior", ('ptr', parentptr), ('index', Signed))`.
-    ///
-    /// One layout for that GcStruct. The array a particular pointer
-    /// addresses is the `ptr` field's concretetype, not a second
-    /// struct (`rptr.py` `InteriorPtrRepr`). A registered struct whose
-    /// canonical name is `Interior`, or a harvested field row that
-    /// `lookup_fields` suffix-matches, is that struct — this does not
-    /// overlay it.
-    fn synthesize_interior_ptr_layout(
+    /// Register the layout of one `Ptr._interior_ptr_type_with_index`
+    /// GcStruct. `StructId::instantiate` is the descr-cache key
+    /// (`descr.py` `get_size_descr` / `get_field_descr` cache on the
+    /// STRUCT). Field offsets come from that STRUCT's `_flds`.
+    pub(crate) fn note_interior_struct(
         &self,
-        sid: majit_ir::descr::StructId,
-        name: &str,
-    ) -> Option<std::rc::Rc<StructLayout>> {
+        s: &crate::translator::rtyper::lltypesystem::lltype::Struct,
+    ) -> Option<majit_ir::descr::StructId> {
+        let sid = interior_struct_id(s)?;
+        let existing = self.struct_layouts.borrow().get(&sid).cloned();
+        if let Some(layout) = existing {
+            if layout.ll_struct.borrow().is_none() {
+                *layout.ll_struct.borrow_mut() = Some(s.clone());
+                self.clear_fielddescrof_memo();
+            }
+            return Some(sid);
+        }
+        let Some(layout) = self.interior_struct_layout(s) else {
+            return Some(sid);
+        };
+        let mut table = self.struct_layouts.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(entry) = table.entry(sid) {
+            entry.insert(std::rc::Rc::new(layout));
+            drop(table);
+            self.clear_fielddescrof_memo();
+        }
+        Some(sid)
+    }
+
+    /// Note the Interior STRUCT carried by `var`'s concretetype, when
+    /// that type has the `interior_ptr_type` hint.
+    pub(crate) fn note_interior_var(
+        &self,
+        var: &crate::flowspace::model::Variable,
+    ) -> Option<majit_ir::descr::StructId> {
+        let s = interior_struct_of_var(var)?;
+        self.note_interior_struct(&s)
+    }
+
+    /// Byte layout of one interior GcStruct. `ptr` is a GC word and
+    /// `index` is `lltype.Signed` (`Ptr._interior_ptr_type_with_index`,
+    /// `rptr.py` `InteriorPtrRepr`). Spellings come from `_flds`.
+    fn interior_struct_layout(
+        &self,
+        s: &crate::translator::rtyper::lltypesystem::lltype::Struct,
+    ) -> Option<StructLayout> {
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-        if majit_ir::descr::canonical_struct_name(name) != "Interior" {
-            return None;
+        let mut pairs = Vec::with_capacity(s._names.len());
+        for name in &s._names {
+            let ty = s.getattr_field_type(name)?;
+            let spelling = lltype_item_spelling(&ty)?;
+            pairs.push((name.clone(), spelling));
         }
-        if majit_ir::descr::struct_id_for_name(name).is_some() {
-            return None;
-        }
-        if self.struct_field_entries(name).is_some() {
-            return None;
-        }
-        if sid != majit_ir::descr::StructId::from_canonical(name) {
+        if pairs.is_empty() {
             return None;
         }
         let mut layout = StructLayout::from_type_strings(
-            &[
-                ("ptr".to_string(), "GCREF".to_string()),
-                ("index".to_string(), "i64".to_string()),
-            ],
+            &pairs,
             &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
@@ -7840,15 +7867,15 @@ impl CallControl {
         );
         let word = crate::layout::target_word_size();
         let signed = crate::layout::target_signed_size();
-        let index_offset = array_items_base(word, signed);
-        layout.fields[1].offset = index_offset;
-        layout.fields[1].size = signed;
-        layout.align = word.max(signed);
-        layout.size = array_items_base(index_offset + signed, layout.align);
+        if let Some(index) = layout.fields.iter_mut().find(|field| field.name == "index") {
+            let index_offset = array_items_base(word, signed);
+            index.offset = index_offset;
+            index.size = signed;
+            layout.align = word.max(signed);
+            layout.size = array_items_base(index_offset + signed, layout.align);
+        }
         layout.gckind = GcKind::Gc;
-        // This is a fallback, not a registered host layout. An explicit
-        // registration must remain authoritative even after a lookup.
-        let layout = std::rc::Rc::new(layout);
+        *layout.ll_struct.borrow_mut() = Some(s.clone());
         Some(layout)
     }
 
@@ -7868,9 +7895,6 @@ impl CallControl {
     ) -> Option<std::rc::Rc<StructLayout>> {
         if let Some(layout) = self.struct_layouts.borrow().get(&sid) {
             return Some(layout.clone());
-        }
-        if let Some(layout) = self.synthesize_interior_ptr_layout(sid, name) {
-            return Some(layout);
         }
         let mut_ref = name.starts_with("MutRef<");
         let ll_tuple = ll_tuple_shape_rows(name);
@@ -7942,16 +7966,30 @@ impl CallControl {
     /// pointer); a struct aligns to its widest field, which its total size
     /// does not report. An unregistered struct falls back to the length word,
     /// the alignment every length-prefixed block already satisfies.
+    ///
+    /// An inline `[T; N]` aligns as `T` (`type_align`). `get_type_flag`
+    /// reports the whole span, and `scalar_align` of that span is not the
+    /// element `symbolic.get_array_token` rounds the length word up to.
     fn element_align(&self, elem: Option<&str>, item_size: usize) -> usize {
         let word = crate::layout::target_word_size();
         let scalar_align = |size: usize| size.clamp(1, 8).next_power_of_two();
-        match elem.filter(|name| self.is_known_struct(name)) {
-            Some(name) => self
+        if let Some(name) = elem.filter(|name| self.is_known_struct(name)) {
+            return self
                 .struct_layout_for(name)
                 .and_then(|layout| layout.fields.iter().map(|f| scalar_align(f.size)).max())
-                .unwrap_or(word),
-            None => scalar_align(item_size),
+                .unwrap_or(word);
         }
+        if let Some(name) = elem
+            && crate::front::mir::shaped_array_parts(name).is_some()
+        {
+            let align = type_align(name, &self.raw_alloc_flavor_structs);
+            // `[T; 0]` reports 0 so it does not widen a struct. The length
+            // word is already placed; rounding by 0 panics.
+            if align > 0 {
+                return align;
+            }
+        }
+        scalar_align(item_size)
     }
 
     /// Byte offset of the first item of a `GcTypedArray` — the flat
@@ -8777,54 +8815,52 @@ impl CallControl {
     ///      analyzer-only path; runtime convergence skipped for
     ///      this `(STRUCT, fieldname)` pair (logged absence of a
     ///      runtime `build_object_descr_group` publish).
-    /// `fielddescrof` of `GcStruct("Interior")` (`lltype.py`
-    /// `Ptr._interior_ptr_type_with_index`). The struct is not a harvested
-    /// `FieldRow`. `ptr` is index 0 at offset 0; `index` is index 1 at one
-    /// word (`rptr.py` `InteriorPtrRepr`). `heaptracker.get_fielddescr_index_in`
-    /// is not asked: it numbers harvested fields only.
+    /// `fielddescrof` of one `Ptr._interior_ptr_type_with_index` GcStruct.
+    /// `descr.py` `get_field_descr` reads `STRUCT._flds` for that object,
+    /// whether or not a harvested `FieldRow` list exists. `ptr` / `index`
+    /// offsets are the layout noted for this STRUCT (`InteriorPtrRepr`).
     fn interior_ptr_fielddescrof(
         &self,
         owner_root: &str,
+        owner_id: Option<majit_ir::descr::StructId>,
         field_name: &str,
     ) -> Option<(
         majit_ir::descr::DescrRef,
         majit_ir::effectinfo::DescrSetMember,
     )> {
         use majit_ir::descr::LLType;
-        let canonical = majit_ir::descr::canonical_struct_name(owner_root);
-        if canonical != "Interior" {
+        let sid = owner_id?;
+        let layout = self.struct_layout_for_id(sid)?;
+        let s = layout.ll_struct.borrow().clone()?;
+        if !interior_ptr_type_hint(&s) {
             return None;
         }
-        if majit_ir::descr::struct_id_for_name(owner_root).is_some()
-            || majit_ir::descr::struct_id_for_name(&canonical).is_some()
-        {
+        if s.getattr_field_type(field_name).is_none() {
             return None;
         }
-        if self.struct_field_entries(owner_root).is_some()
-            || self.struct_field_entries(&canonical).is_some()
-        {
-            return None;
-        }
-        let sid = majit_ir::descr::StructId::from_canonical(&canonical);
-        if self.struct_layouts.borrow().contains_key(&sid) {
-            // Let the ordinary descriptor path read explicit host offsets.
-            return None;
-        }
-        let layout = self.synthesize_interior_ptr_layout(sid, &canonical)?;
-        let (index_in_parent, field) = layout
+        let (index_in_parent, offset, field_size, flag, ir_type) = layout
             .fields
             .iter()
             .enumerate()
-            .find(|(_, field)| field.name == field_name)?;
-        let (offset, field_size, flag, ir_type) =
-            (field.offset, field.size, field.flag, field.field_type);
-        let (struct_size, struct_size_path) = compute_struct_size_with_path(self, &canonical);
+            .find(|(_, field)| field.name == field_name)
+            .map(|(index, field)| {
+                (
+                    index,
+                    field.offset,
+                    field.size,
+                    field.flag,
+                    field.field_type,
+                )
+            })?;
+        let struct_size = layout.size;
+        let struct_size_path = majit_ir::descr::StructSizePath::Layout;
+        majit_ir::descr::record_compute_struct_size_path(struct_size_path);
         let struct_key = LLType::Struct(sid.as_u64());
         let member = majit_ir::effectinfo::DescrSetMember::Field {
             struct_id: sid.as_u64(),
             field_name: field_name.to_string(),
         };
-        let _parent = self.get_size_descr(&canonical, None, &struct_key, struct_size);
+        let _parent = self.get_size_descr(&s._name, Some(sid), &struct_key, struct_size);
         let descr = majit_ir::descr::gc_cache().lock().get_field_descr(
             struct_key,
             field_name,
@@ -8841,7 +8877,7 @@ impl CallControl {
             false,
             false,
         );
-        trace_field_ei_descr_mint("interior_ptr", owner_root, false, None, struct_size_path);
+        trace_field_ei_descr_mint("interior_ptr", owner_root, true, None, struct_size_path);
         let spec = majit_ir::effectinfo::DescrMintSpec::Field {
             struct_size,
             offset,
@@ -8965,7 +9001,7 @@ impl CallControl {
         majit_ir::effectinfo::DescrSetMember,
     )> {
         use majit_ir::descr::{LLType, path_hash};
-        if let Some(hit) = self.interior_ptr_fielddescrof(owner_root, field_name) {
+        if let Some(hit) = self.interior_ptr_fielddescrof(owner_root, owner_id, field_name) {
             return Some(hit);
         }
         // `rclass.InstanceRepr._get_field` walks `rbase` after `cast_pointer`,
@@ -9414,9 +9450,18 @@ impl CallControl {
             let at = self
                 .layout_field_offset(sid, owner, fname)
                 .unwrap_or_else(|| {
-                    // `symbolic.get_field_token`: padding belongs before
-                    // this field, not to the preceding field's width.
-                    array_items_base(offset, self.element_align(Some(fty), field_size))
+                    // `symbolic.get_field_token`: `ofs = cstruct offsetof`.
+                    // Padding belongs before this field. `[T; N]` aligns as
+                    // `T` (`type_align`); the span `get_type_flag` stored in
+                    // `field_size` is not that alignment. A known struct
+                    // keeps the alignment `element_align` reads off its fields.
+                    let align = if self.is_known_struct(fty) {
+                        self.element_align(Some(fty), field_size)
+                    } else {
+                        let align = type_align(fty, &self.raw_alloc_flavor_structs);
+                        if align == 0 { 1 } else { align }
+                    };
+                    array_items_base(offset, align)
                 });
             if self.is_known_struct(fty) {
                 if let Some(rest) = path
@@ -17147,6 +17192,11 @@ impl CallControl {
         'blocks: for block in graph.iterblocks() {
             for op in &block.operations {
                 // graphanalyze.py `analyze(op, seen, graphinfo)`.
+                if let OpKind::New { .. } = &op.kind
+                    && let Some(result) = op.result.as_ref()
+                {
+                    let _ = self.note_interior_var(result);
+                }
                 let effects = match &op.kind {
                     // The analyzer runs before
                     // `jtransform.rewrite_op_jit_force_quasi_immutable`.
@@ -17223,11 +17273,28 @@ impl CallControl {
 
     /// `ReadWriteAnalyzer.analyze_simple_operation` (writeanalyze.py),
     /// with the write half of `WriteAnalyzer.analyze_simple_operation`.
+    fn field_with_interior_id<'a>(
+        &self,
+        base: &crate::flowspace::model::Variable,
+        field: &'a FieldDescriptor,
+    ) -> std::borrow::Cow<'a, FieldDescriptor> {
+        if field.owner_id.is_some() {
+            return std::borrow::Cow::Borrowed(field);
+        }
+        match self.note_interior_var(base) {
+            Some(id) => std::borrow::Cow::Owned(field.clone().with_owner_id(Some(id))),
+            None => std::borrow::Cow::Borrowed(field),
+        }
+    }
+
     fn readwrite_simple_operation(
         &self,
         kind: &OpKind,
         graphinfo: &ReadWriteGraphInfo,
     ) -> ReadWriteEffects {
+        if let OpKind::FieldRead { base, .. } | OpKind::FieldWrite { base, .. } = kind {
+            let _ = self.note_interior_var(base);
+        }
         // A write into an object this graph allocated is not an effect.
         if let OpKind::FieldWrite { base, .. }
         | OpKind::ArrayWrite { base, .. }
@@ -17238,10 +17305,14 @@ impl CallControl {
         }
         match kind {
             // `getfield` / `setfield`.
-            OpKind::FieldRead { field, .. } => {
-                self.readwrite_struct_result(RwTag::ReadStruct, field)
-            }
-            OpKind::FieldWrite { field, .. } => self.readwrite_struct_result(RwTag::Struct, field),
+            OpKind::FieldRead { base, field, .. } => self.readwrite_struct_result(
+                RwTag::ReadStruct,
+                self.field_with_interior_id(base, field).as_ref(),
+            ),
+            OpKind::FieldWrite { base, field, .. } => self.readwrite_struct_result(
+                RwTag::Struct,
+                self.field_with_interior_id(base, field).as_ref(),
+            ),
             // `getarrayitem` / `setarrayitem`.
             OpKind::ArrayRead {
                 base,
@@ -20671,6 +20742,260 @@ pub(crate) fn ll_tuple_owner_spelling(
     Some(format!("tuple{}<{}>", items.len(), spellings.join(",")))
 }
 
+fn interior_ptr_type_hint(s: &crate::translator::rtyper::lltypesystem::lltype::Struct) -> bool {
+    matches!(
+        s._hints.get("interior_ptr_type"),
+        Some(ConstValue::Bool(true))
+    )
+}
+
+fn gckind_spelling(kind: crate::translator::rtyper::lltypesystem::lltype::GcKind) -> &'static str {
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+    match kind {
+        GcKind::Gc => "gc",
+        GcKind::Raw => "raw",
+        GcKind::Prebuilt => "prebuilt",
+    }
+}
+
+/// Spelling of the parent pointer stored in an interior STRUCT's `ptr`
+/// field. `StructId::instantiate` hashes this spelling, the same way
+/// `concrete_adt_struct_id` keeps one token per concrete lltype.
+fn spell_ptr_target(
+    to: &crate::translator::rtyper::lltypesystem::lltype::PtrTarget,
+    depth: u8,
+) -> Option<String> {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    if depth > 8 {
+        return None;
+    }
+    match to {
+        PtrTarget::Array(arr) => spell_array_identity(arr, depth + 1),
+        PtrTarget::FixedSizeArray(arr) => spell_fixed_array_identity(arr, depth + 1),
+        PtrTarget::Struct(s) => spell_struct_identity(s, depth + 1),
+        PtrTarget::Opaque(opaque) => Some(format!(
+            "Opaque<{}:{}>",
+            gckind_spelling(opaque._gckind),
+            opaque.tag
+        )),
+        PtrTarget::Func(func) => spell_func_identity(func, depth + 1),
+        PtrTarget::ForwardReference(fwd) => match fwd.resolved() {
+            Some(LowLevelType::ForwardReference(_)) | None => None,
+            Some(other) => spell_lltype_identity(&other, depth + 1),
+        },
+    }
+}
+
+fn spell_array_identity(
+    arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
+    depth: u8,
+) -> Option<String> {
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+    if depth > 8 {
+        return None;
+    }
+    let of = array_of_lltype_identity(&arr.OF);
+    if array_of_needs_structural_spelling(&of) {
+        let inner = spell_lltype_identity(&of, depth + 1)?;
+        let kind = match arr._gckind {
+            GcKind::Gc => "GcArray",
+            GcKind::Raw => "Vec",
+            GcKind::Prebuilt => "PrebuiltArray",
+        };
+        return Some(format!("{kind}<{inner}>"));
+    }
+    try_array_type_id_of_lltype(arr)
+}
+
+fn array_of_needs_structural_spelling(
+    of: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    match of {
+        LowLevelType::Array(_)
+        | LowLevelType::FixedSizeArray(_)
+        | LowLevelType::Opaque(_)
+        | LowLevelType::Func(_)
+        | LowLevelType::ForwardReference(_)
+        | LowLevelType::InteriorPtr(_) => true,
+        LowLevelType::Struct(s) => interior_ptr_type_hint(s),
+        _ => false,
+    }
+}
+
+fn spell_fixed_array_identity(
+    arr: &crate::translator::rtyper::lltypesystem::lltype::FixedSizeArray,
+    depth: u8,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let of = spell_lltype_identity(&array_of_lltype_identity(&arr.OF), depth + 1)?;
+    Some(format!(
+        "FixedSizeArray<{of};{};{}>",
+        arr.length,
+        gckind_spelling(arr._gckind)
+    ))
+}
+
+fn spell_struct_identity(
+    s: &crate::translator::rtyper::lltypesystem::lltype::Struct,
+    depth: u8,
+) -> Option<String> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    if depth > 8 {
+        return None;
+    }
+    if interior_ptr_type_hint(s) {
+        let ptr_ty = s.getattr_field_type("ptr")?;
+        let LowLevelType::Ptr(ptr) = &ptr_ty else {
+            return None;
+        };
+        let parent = spell_ptr_target(&ptr.TO, depth + 1)?;
+        return Some(format!("<{parent}>"));
+    }
+    if let Some(spelling) = ll_tuple_owner_spelling(s) {
+        return Some(spelling);
+    }
+    Some(s._name.clone())
+}
+
+fn spell_func_identity(
+    func: &crate::translator::rtyper::lltypesystem::lltype::FuncType,
+    depth: u8,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let mut args = Vec::with_capacity(func.args.len());
+    for arg in &func.args {
+        args.push(spell_lltype_identity(arg, depth + 1)?);
+    }
+    let result = spell_lltype_identity(&func.result, depth + 1)?;
+    Some(format!("Func<({})->{}>", args.join(","), result))
+}
+
+fn spell_interior_offsets(
+    offsets: &[crate::translator::rtyper::lltypesystem::lltype::InteriorOffset],
+) -> String {
+    use crate::translator::rtyper::lltypesystem::lltype::InteriorOffset;
+    let mut parts = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        match offset {
+            InteriorOffset::Field(name) => parts.push(format!("F{name}")),
+            InteriorOffset::Index(index) => parts.push(format!("I{index}")),
+        }
+    }
+    parts.join(".")
+}
+
+fn spell_lltype_identity(
+    ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    depth: u8,
+) -> Option<String> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    if depth > 8 {
+        return None;
+    }
+    match ty {
+        LowLevelType::Ptr(ptr) => {
+            let inner = spell_ptr_target(&ptr.TO, depth + 1)?;
+            Some(format!("Ptr<{inner}>"))
+        }
+        LowLevelType::Array(arr) => spell_array_identity(arr, depth + 1),
+        LowLevelType::FixedSizeArray(arr) => spell_fixed_array_identity(arr, depth + 1),
+        LowLevelType::Struct(s) => spell_struct_identity(s, depth + 1),
+        LowLevelType::Opaque(opaque) => Some(format!(
+            "Opaque<{}:{}>",
+            gckind_spelling(opaque._gckind),
+            opaque.tag
+        )),
+        LowLevelType::Func(func) => spell_func_identity(func, depth + 1),
+        LowLevelType::ForwardReference(fwd) => match fwd.resolved() {
+            Some(LowLevelType::ForwardReference(_)) | None => None,
+            Some(other) => spell_lltype_identity(&other, depth + 1),
+        },
+        LowLevelType::InteriorPtr(ip) => {
+            let parent = spell_lltype_identity(&ip.PARENTTYPE, depth + 1)?;
+            let to = spell_lltype_identity(&ip.TO, depth + 1)?;
+            Some(format!(
+                "InteriorPtr<{parent},{to},{}>",
+                spell_interior_offsets(&ip.offsets)
+            ))
+        }
+        other => try_array_item_spelling(other),
+    }
+}
+
+/// `Ptr._interior_ptr_type_with_index` builds one GcStruct per parent
+/// pointer. `StructId::instantiate` is the port's token for that STRUCT
+/// (`descr.py` caches `get_size_descr` and `get_field_descr` on the
+/// object). The GcStruct display name stays the constructor name.
+pub(crate) fn interior_struct_id(
+    s: &crate::translator::rtyper::lltypesystem::lltype::Struct,
+) -> Option<majit_ir::descr::StructId> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    if !interior_ptr_type_hint(s) {
+        return None;
+    }
+    let ptr_ty = s.getattr_field_type("ptr")?;
+    let LowLevelType::Ptr(ptr) = ptr_ty else {
+        return None;
+    };
+    let parent = spell_ptr_target(&ptr.TO, 0)?;
+    Some(majit_ir::descr::StructId::from_canonical("Interior").instantiate(&format!("<{parent}>")))
+}
+
+fn interior_struct_of_var(
+    var: &crate::flowspace::model::Variable,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    match var.concretetype()? {
+        LowLevelType::Ptr(ptr) => match ptr.TO {
+            PtrTarget::Struct(s) => Some(s),
+            _ => None,
+        },
+        LowLevelType::Struct(s) => Some(*s),
+        _ => None,
+    }
+}
+
+pub(crate) fn interior_struct_id_of_var(
+    var: &crate::flowspace::model::Variable,
+) -> Option<majit_ir::descr::StructId> {
+    interior_struct_id(&interior_struct_of_var(var)?)
+}
+
+/// Identity of the interior GcStruct whose `ptr` field is `parent`
+/// (`Array`, `Ptr`, or `FixedSizeArray`). The item type is `ARRAY.OF`;
+/// it does not change the parent-pointer key.
+pub(crate) fn interior_struct_id_from_container(
+    parent: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+) -> Option<majit_ir::descr::StructId> {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, PtrTarget};
+    let ptr = match parent {
+        LowLevelType::Ptr(ptr) => ptr.as_ref().clone(),
+        LowLevelType::Array(arr) => Ptr {
+            TO: PtrTarget::Array(arr.as_ref().clone()),
+        },
+        LowLevelType::FixedSizeArray(arr) => Ptr {
+            TO: PtrTarget::FixedSizeArray(arr.as_ref().clone()),
+        },
+        _ => return None,
+    };
+    if ptr._gckind() != GcKind::Gc {
+        return None;
+    }
+    let item = match &ptr.TO {
+        PtrTarget::Array(arr) => arr.OF.clone(),
+        PtrTarget::FixedSizeArray(arr) => arr.OF.clone(),
+        PtrTarget::Struct(_) | PtrTarget::Opaque(_) | PtrTarget::Func(_) => LowLevelType::Void,
+        PtrTarget::ForwardReference(_) => return None,
+    };
+    let interior = ptr._interior_ptr_type_with_index(&item);
+    interior_struct_id(&interior)
+}
+
 /// Parse `tuple{n}<s0,s1,…>` into `("item{i}", s_i)` rows. Split on
 /// top-level commas only, the same splitter [`crate::front::mir::positional_shape_metadata`]
 /// / [`crate::front::mir::positional_shape_rows`] use. Arity must equal
@@ -20992,6 +21317,16 @@ pub(crate) fn effect_malloc_owner(hlv: &crate::flowspace::model::Hlvalue) -> Str
         Hlvalue::Variable(_) => {
             panic!("malloc first operand is a Variable")
         }
+    }
+}
+
+fn effect_malloc_interior_id(
+    hlv: &crate::flowspace::model::Hlvalue,
+) -> Option<majit_ir::descr::StructId> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    match effect_malloc_type(hlv) {
+        LowLevelType::Struct(s) => interior_struct_id(&s),
+        _ => None,
     }
 }
 
@@ -21349,7 +21684,7 @@ fn effect_transduce_op(
             } else {
                 OpKind::New {
                     owner,
-                    owner_id: None,
+                    owner_id: effect_malloc_interior_id(&op.args[0]),
                 }
             };
             out.push_op_with_result_var(block, kind, result);
@@ -21395,12 +21730,13 @@ fn effect_transduce_op(
             let base = effect_expect_var(&op.args[0]);
             let field_name = effect_field_name(&op.args[1]);
             let owner_root = effect_owner_root(&base);
+            let owner_id = interior_struct_id_of_var(&base);
             let result = effect_expect_var(&op.result);
             out.push_op_with_result_var(
                 block,
                 OpKind::FieldRead {
                     base,
-                    field: FieldDescriptor::new(field_name, owner_root),
+                    field: FieldDescriptor::new(field_name, owner_root).with_owner_id(owner_id),
                     ty: effect_value_type_of(&result),
                     pure: false,
                 },
@@ -21411,6 +21747,7 @@ fn effect_transduce_op(
             let base = effect_expect_var(&op.args[0]);
             let field_name = effect_field_name(&op.args[1]);
             let owner_root = effect_owner_root(&base);
+            let owner_id = interior_struct_id_of_var(&base);
             let value = effect_linkarg(&op.args[2]);
             let ty = effect_field_lltype(&base, &field_name)
                 .and_then(|lltype| effect_value_type_from_lltype(&lltype))
@@ -21422,7 +21759,7 @@ fn effect_transduce_op(
                 block,
                 OpKind::FieldWrite {
                     base,
-                    field: FieldDescriptor::new(field_name, owner_root),
+                    field: FieldDescriptor::new(field_name, owner_root).with_owner_id(owner_id),
                     value,
                     ty,
                 },
@@ -24222,6 +24559,88 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&dt, &du));
         let dt2 = cc.arraydescrof_array(&t);
         assert!(std::sync::Arc::ptr_eq(&dt, &dt2));
+    }
+
+    /// `descr.py` `get_size_descr` / `get_field_descr` cache on the STRUCT.
+    /// `Ptr._interior_ptr_type_with_index` builds one GcStruct per parent
+    /// pointer, so two item structs do not share a size descr or a `ptr`
+    /// field descr, and one parent twice does.
+    #[test]
+    fn interior_descrs_follow_parent_array_struct() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        use majit_ir::descr::LLType;
+        let cc = CallControl::new();
+        fn interior_of(name: &str) -> Struct {
+            // `Array.__init__` rejects a non-raw container as `OF`. A raw
+            // named Struct is a legal GcArray item, and the parent pointer
+            // still differs by that struct's name.
+            let item = LowLevelType::Struct(Box::new(Struct::new(
+                name,
+                vec![("x".into(), LowLevelType::Signed)],
+            )));
+            let parent = Ptr {
+                TO: PtrTarget::Array(Array::gc(item.clone())),
+            };
+            parent._interior_ptr_type_with_index(&item)
+        }
+        let a = interior_of("A");
+        let a_again = interior_of("A");
+        let b = interior_of("B");
+        let id_a = cc.note_interior_struct(&a).expect("interior A");
+        let id_a2 = cc.note_interior_struct(&a_again).expect("interior A again");
+        let id_b = cc.note_interior_struct(&b).expect("interior B");
+        assert_eq!(id_a, id_a2);
+        assert_ne!(id_a, id_b);
+        let size_of = |sid: majit_ir::descr::StructId| {
+            let layout = cc.struct_layout_for_id(sid).expect("layout");
+            cc.get_size_descr(
+                "Interior",
+                Some(sid),
+                &LLType::Struct(sid.as_u64()),
+                layout.size,
+            )
+        };
+        let size_a = size_of(id_a);
+        let size_a2 = size_of(id_a2);
+        let size_b = size_of(id_b);
+        assert!(std::sync::Arc::ptr_eq(&size_a, &size_a2));
+        assert!(!std::sync::Arc::ptr_eq(&size_a, &size_b));
+        let ptr_a = cc
+            .fielddescrof(0, "Interior", Some(id_a), "ptr")
+            .expect("ptr A");
+        let ptr_a2 = cc
+            .fielddescrof(0, "Interior", Some(id_a2), "ptr")
+            .expect("ptr A again");
+        let ptr_b = cc
+            .fielddescrof(0, "Interior", Some(id_b), "ptr")
+            .expect("ptr B");
+        assert!(std::sync::Arc::ptr_eq(&ptr_a, &ptr_a2));
+        assert!(!std::sync::Arc::ptr_eq(&ptr_a, &ptr_b));
+    }
+
+    /// A noted interior layout has no harvested `struct_fields` row.
+    /// `get_field_descr` still resolves `ptr` and `index` from `_flds`.
+    #[test]
+    fn interior_field_descrs_resolve_when_layout_is_registered() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        let cc = CallControl::new();
+        let item = LowLevelType::Struct(Box::new(Struct::new(
+            "A",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let parent = Ptr {
+            TO: PtrTarget::Array(Array::gc(item.clone())),
+        };
+        let interior = parent._interior_ptr_type_with_index(&item);
+        let sid = cc.note_interior_struct(&interior).expect("noted");
+        assert!(cc.struct_field_entries("Interior").is_none());
+        assert!(cc.struct_layouts.borrow().contains_key(&sid));
+        assert!(cc.fielddescrof(0, "Interior", Some(sid), "ptr").is_some());
+        assert!(cc.fielddescrof(0, "Interior", Some(sid), "index").is_some());
     }
 
     /// Collisions A–C get distinct `array_index` / `interiorfield_index`;
@@ -29460,6 +29879,17 @@ mod tests {
         assert_eq!(cc.array_items_base(4, Some("f64"), 8), 8);
         assert_eq!(cc.array_items_base(4, Some("&PyObject"), 4), 4);
         assert_eq!(cc.array_items_base(4, Some("u8"), 1), 4);
+    }
+
+    /// An inline `[T; N]` element aligns as `T`. The span `get_type_flag`
+    /// reports (3, 12, 16) is not that alignment: rounding a byte header up
+    /// to the span would place `[u8; 3]` at 4 and `[u32; 3]` at 8.
+    #[test]
+    fn array_items_base_aligns_an_inline_array_as_its_element() {
+        let cc = CallControl::new();
+        assert_eq!(cc.array_items_base(1, Some("[u8; 3]"), 3), 1);
+        assert_eq!(cc.array_items_base(1, Some("[u32; 3]"), 12), 4);
+        assert_eq!(cc.array_items_base(1, Some("[u64; 2]"), 16), 8);
     }
 
     /// The two runtime blocks disagree on where items start. `TypedItemsBlock`
@@ -38760,6 +39190,108 @@ mod tests {
         }
     }
 
+    /// `{ tag: u8, bytes: [u8; 3], value: u8 }` with no exact layout.
+    /// `symbolic.get_field_token` places `bytes` at 1 and `value` at 4.
+    /// The span of `[u8; 3]` is 3; rounding that span up would put `bytes`
+    /// at 4 and `value` at 7.
+    #[test]
+    fn nested_struct_leaf_places_inline_byte_array_at_element_align() {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "InlineByteArray".to_string(),
+            vec![
+                ("tag".to_string(), "u8".to_string()),
+                ("bytes".to_string(), "[u8; 3]".to_string()),
+                ("value".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        let (_, _, bytes_size, bytes_at) = cc
+            .nested_struct_leaf("InlineByteArray", "bytes")
+            .expect("bytes");
+        assert_eq!(bytes_at, 1);
+        assert_eq!(bytes_size, 3);
+        let (_, _, value_size, value_at) = cc
+            .nested_struct_leaf("InlineByteArray", "value")
+            .expect("value");
+        assert_eq!(value_at, 4);
+        assert_eq!(value_size, 1);
+    }
+
+    /// `{ tag: u8, words: [u32; 3], next: u8 }`. `[u32; 3]` aligns to 4, so
+    /// `words` starts at 4 and the following field at 16. The span 12 would
+    /// round to 8 and land `next` at 20.
+    #[test]
+    fn nested_struct_leaf_places_inline_u32_array_on_a_four_byte_boundary() {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "InlineU32Array".to_string(),
+            vec![
+                ("tag".to_string(), "u8".to_string()),
+                ("words".to_string(), "[u32; 3]".to_string()),
+                ("next".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        let (_, _, words_size, words_at) = cc
+            .nested_struct_leaf("InlineU32Array", "words")
+            .expect("words");
+        assert_eq!(words_at, 4);
+        assert_eq!(words_size, 12);
+        let (_, _, _, next_at) = cc
+            .nested_struct_leaf("InlineU32Array", "next")
+            .expect("next");
+        assert_eq!(next_at, 16);
+    }
+
+    /// A known struct field keeps the alignment `element_align` reads off
+    /// its fields (widest scalar), not `type_align` of the struct's name.
+    /// `AlignedInner { x: u32 }` therefore starts at 4 after a leading `u8`,
+    /// and the byte after it sits at 8.
+    #[test]
+    fn nested_struct_leaf_keeps_known_struct_field_alignment() {
+        let inner = "inline_array_align::AlignedInner";
+        let outer = "inline_array_align::AlignedOuter";
+        let layout = StructLayout::from_type_strings(
+            &[("x".into(), "u32".into())],
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(layout.fields[0].size, 4);
+        assert_eq!(layout.size, 4);
+
+        let mut cc = CallControl::new();
+        let sid = majit_ir::descr::struct_id_for_name(inner)
+            .unwrap_or_else(|| majit_ir::descr::StructId::from_canonical(inner));
+        cc.set_struct_layout(sid, layout);
+        cc.set_known_struct_names(std::collections::HashSet::from([inner.to_string()]));
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            inner.to_string(),
+            vec![("x".to_string(), "u32".to_string())],
+        );
+        fields.fields.insert(
+            outer.to_string(),
+            vec![
+                ("tag".to_string(), "u8".to_string()),
+                ("nested".to_string(), inner.to_string()),
+                ("tail".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+
+        let (_, _, _, nested_x) = cc.nested_struct_leaf(outer, "nested.x").expect("nested.x");
+        assert_eq!(nested_x, 4);
+        let (_, _, _, tail) = cc.nested_struct_leaf(outer, "tail").expect("tail");
+        assert_eq!(tail, 8);
+    }
+
     /// A GC pointer leaf of a non-first inlined struct is
     /// `getfield_gc_r` / `setfield_gc_r` on the outer object at the
     /// summed offset (`heaptracker.py all_fielddescrs`;
@@ -43181,5 +43713,13 @@ mod tests {
             assert_eq!(field_descr.offset(), part);
             assert_eq!(field_descr.index_in_parent(), index);
         }
+    }
+
+    #[test]
+    fn type_string_generic_args_keep_return_arrow() {
+        assert_eq!(
+            type_string_generic_args("Foo<fn() -> u8>"),
+            vec!["fn() -> u8"]
+        );
     }
 }

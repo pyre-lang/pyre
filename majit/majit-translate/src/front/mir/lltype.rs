@@ -7763,9 +7763,11 @@ fn cow_class_root_payload(root: &str) -> Option<&str> {
     let inner = cow_class_root_generic_inner(root)?;
     let mut depth = 0i32;
     let mut comma = None;
+    let bytes = inner.as_bytes();
     for (i, c) in inner.char_indices() {
         match c {
             '<' | '(' | '[' => depth += 1,
+            '>' if crate::front::typestr::is_thin_arrow_gt(bytes, i) => {}
             '>' | ')' | ']' => depth -= 1,
             ',' if depth == 0 => comma = Some(i),
             _ => {}
@@ -20449,6 +20451,7 @@ fn spelling_type_args(spelling: &str) -> Vec<&str> {
     for (i, &b) in rest.as_bytes().iter().enumerate() {
         match b {
             b'<' => depth += 1,
+            b'>' if crate::front::typestr::is_thin_arrow_gt(rest.as_bytes(), i) => {}
             b'>' => {
                 depth -= 1;
                 if depth == 0 {

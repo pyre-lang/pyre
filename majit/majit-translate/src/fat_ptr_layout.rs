@@ -162,6 +162,56 @@ fn is_dyn_pointee(inner: &str) -> bool {
     inner == "dyn" || inner.starts_with("dyn ") || inner.starts_with("(dyn ")
 }
 
+/// `(char, depth)` over a type spelling. `depth` is the nesting `step`
+/// reports before `char` (`1` opens, `-1` closes).
+///
+/// The `>` of a `->` return arrow is not yielded and does not change
+/// depth. It is not a closing `<`; counting it drops the surrounding
+/// brackets one level early (`[fn() -> u8; N]`, `fn(A) -> B<C, D>`).
+fn bracket_depth<F>(s: &str, step: F) -> BracketDepth<'_, F>
+where
+    F: Fn(char) -> i32,
+{
+    BracketDepth {
+        chars: s.chars(),
+        depth: 0,
+        prev_dash: false,
+        step,
+    }
+}
+
+struct BracketDepth<'a, F> {
+    chars: std::str::Chars<'a>,
+    depth: usize,
+    prev_dash: bool,
+    step: F,
+}
+
+impl<F> Iterator for BracketDepth<'_, F>
+where
+    F: Fn(char) -> i32,
+{
+    type Item = (char, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let ch = self.chars.next()?;
+            if self.prev_dash && ch == '>' {
+                self.prev_dash = false;
+                continue;
+            }
+            self.prev_dash = ch == '-';
+            let depth = self.depth;
+            match (self.step)(ch) {
+                1 => self.depth += 1,
+                -1 => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+            return Some((ch, depth));
+        }
+    }
+}
+
 fn is_unsized_pointee(inner: &str) -> bool {
     let inner = inner.trim();
     if inner == "str" || inner.ends_with("::str") || is_dyn_pointee(inner) {
@@ -172,31 +222,27 @@ fn is_unsized_pointee(inner: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(']'))
         // A semicolon inside the element (`[[u16; 4]]`) does not
         // make the outer pointee sized. Only `[T; N]` is sized.
+        // `()`, `[]`, and `<>` can each wrap that element.
         .is_some_and(|body| {
-            let mut depth = 0usize;
-            for ch in body.chars() {
-                match ch {
-                    '[' | '(' | '<' => depth += 1,
-                    ']' | ')' | '>' => depth = depth.saturating_sub(1),
-                    ';' if depth == 0 => return false,
-                    _ => {}
-                }
-            }
-            true
+            !bracket_depth(body, |ch| match ch {
+                '[' | '(' | '<' => 1,
+                ']' | ')' | '>' => -1,
+                _ => 0,
+            })
+            .any(|(ch, depth)| ch == ';' && depth == 0)
         })
 }
 
+/// `,` outside nested `<>`. The body is one already-stripped argument
+/// list, so only a nested argument list hides a comma. `()` and `[]`
+/// are not that nesting (`(A, B)` and `fn(A, B)` still split).
 fn top_level_comma(s: &str) -> bool {
-    let mut depth = 0i32;
-    for ch in s.chars() {
-        match ch {
-            '<' => depth += 1,
-            '>' => depth -= 1,
-            ',' if depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
+    bracket_depth(s, |ch| match ch {
+        '<' => 1,
+        '>' => -1,
+        _ => 0,
+    })
+    .any(|(ch, depth)| ch == ',' && depth == 0)
 }
 
 fn component_indices() -> (usize, usize) {
@@ -307,5 +353,22 @@ mod tests {
         assert_eq!(wide.word_index(true), 1, "metadata word is item 1");
         assert_eq!(wasm.word_index(false), 0);
         assert_eq!(wasm.word_index(true), 1);
+    }
+
+    #[test]
+    fn return_arrow_does_not_close_bracket_depth() {
+        assert!(super::spelling_is_fat_ptr("*const [[fn() -> u8; 4]]"));
+        assert!(super::spelling_is_fat_ptr("&[[fn() -> u8; 4]]"));
+        assert!(!super::spelling_is_fat_ptr("*const [fn() -> u8; 4]"));
+        assert!(super::spelling_is_fat_ptr("&[fn(u8) -> Option<u8>]"));
+        assert_eq!(
+            super::pointer_pointee("Box<fn(A) -> B>"),
+            Some("fn(A) -> B")
+        );
+        assert_eq!(
+            super::pointer_pointee("Box<fn(A) -> B<C, D>>"),
+            Some("fn(A) -> B<C, D>")
+        );
+        assert_eq!(super::pointer_pointee("Box<fn(A) -> B<C>, D>"), None);
     }
 }
