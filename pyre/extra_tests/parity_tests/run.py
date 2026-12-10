@@ -75,6 +75,7 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
@@ -510,6 +511,81 @@ def _runners(
     return runners
 
 
+def _run_script(
+    script: Path,
+    runners: list[Runner],
+    pypy: str | None,
+    store: Path | None,
+    no_oracle_cache: bool,
+) -> tuple[str, list[str], list[Failure]]:
+    name = script.name
+    pinned = _script_env(script)
+    row: list[str] = [f"  {name:<36s}"]
+    reasons: list[str] = []
+    failures: list[Failure] = []
+    for runner in runners:
+        merged = {**(runner.env or {}), **pinned}
+        env = merged or None
+        if runner.name == "cpython":
+            ok, reason, err, cached = _run_cpython(
+                runner.cmd, script, env, store, no_oracle_cache,
+            )
+        else:
+            ok, reason, err = _run(runner.cmd, script, env)
+            cached = False
+        tag = " (cached)" if cached else ""
+        row.append(f"{runner.name}={'OK' if ok else 'FAIL'}{tag}")
+        if not ok:
+            failures.append(Failure(name, runner.name, reason, err))
+            reasons.append(f"      {runner.name}: {reason}")
+    for settings, why in _regresses_under(script):
+        spelled = " ".join(f"{key}={value}" for key, value in settings.items())
+        for runner in runners:
+            if not runner.pyre:
+                continue
+            ok = _run(
+                runner.cmd,
+                script,
+                {**(runner.env or {}), **pinned, **settings},
+            )[0]
+            if not ok:
+                row.append(f"{runner.name}:regresses=xfail")
+                continue
+            # The default-ON run above is green either way, so this is the
+            # only place the switch it depends on is measured at all.
+            row.append(f"{runner.name}:regresses=XPASS")
+            stale = (
+                f"passed with {spelled} set, which its header says it "
+                f"regresses under: {why!r} — either the switch stopped "
+                f"changing the answer or the script stopped reaching the "
+                f"shape, and the passing run above no longer covers it"
+            )
+            failures.append(Failure(name, f"{runner.name} {spelled}", stale, ""))
+            reasons.append(f"      {runner.name} [{spelled}]: {stale}")
+    if pypy is not None:
+        declared = _pypy_divergence(script)
+        ok, reason, err = _run([pypy], script, pinned or None)
+        if declared is None:
+            row.append(f"pypy={'OK' if ok else 'FAIL'}")
+            if not ok:
+                failures.append(Failure(name, "pypy", reason, err))
+                reasons.append(f"      pypy: {reason}")
+        elif ok:
+            # The directive named a divergence that is no longer there, so
+            # what it now does is exempt this script from the lane for a
+            # reason that has stopped being true.
+            row.append("pypy=XPASS")
+            stale = (
+                f"passed, but its header declares a divergence: {declared!r} "
+                f"— drop the `{PYPY_DIVERGES_PREFIX}` line"
+            )
+            failures.append(Failure(name, "pypy", stale, ""))
+            reasons.append(f"      pypy: {stale}")
+        else:
+            row.append("pypy=xfail")
+    return " ".join(row), reasons, failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dynasm-only", action="store_true")
@@ -519,6 +595,13 @@ def main() -> int:
         "--no-oracle-cache",
         action="store_true",
         help="do not read cached CPython reference results (still write them)",
+    )
+    parser.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=os.cpu_count() or 1,
+        help="parallel worker threads (default: CPU count)",
     )
     args = parser.parse_args()
 
@@ -539,86 +622,42 @@ def main() -> int:
         return 1
 
     store, cache_line = oracle_cache.resolve_store()
+    jobs = max(1, args.jobs)
     print(f"runners: {[runner.name for runner in runners]}")
     print(cache_line)
     if pypy is None:
         print(f"pypy cross-check: off — {pypy_off}")
     else:
         print(f"pypy cross-check: {pypy}")
-    print(f"scripts: {len(scripts)}")
+    print(f"scripts: {len(scripts)} (jobs={jobs})")
     for script in skipped:
         print(f"skipped ({sys.platform} not in its platforms): {script.name}")
     print()
 
-    failures: list[Failure] = []
-    for script in scripts:
-        name = script.name
-        pinned = _script_env(script)
-        row: list[str] = [f"  {name:<36s}"]
-        reasons: list[str] = []
+    if store is not None:
+        # Warm the one-time CPython sys.version probe before spawning workers.
         for runner in runners:
-            merged = {**(runner.env or {}), **pinned}
-            env = merged or None
             if runner.name == "cpython":
-                ok, reason, err, cached = _run_cpython(
-                    runner.cmd, script, env, store, args.no_oracle_cache,
-                )
-            else:
-                ok, reason, err = _run(runner.cmd, script, env)
-                cached = False
-            tag = " (cached)" if cached else ""
-            row.append(f"{runner.name}={'OK' if ok else 'FAIL'}{tag}")
-            if not ok:
-                failures.append(Failure(name, runner.name, reason, err))
-                reasons.append(f"      {runner.name}: {reason}")
-        for settings, why in _regresses_under(script):
-            spelled = " ".join(f"{key}={value}" for key, value in settings.items())
-            for runner in runners:
-                if not runner.pyre:
-                    continue
-                ok = _run(
-                    runner.cmd,
-                    script,
-                    {**(runner.env or {}), **pinned, **settings},
-                )[0]
-                if not ok:
-                    row.append(f"{runner.name}:regresses=xfail")
-                    continue
-                # The default-ON run above is green either way, so this is the
-                # only place the switch it depends on is measured at all.
-                row.append(f"{runner.name}:regresses=XPASS")
-                stale = (
-                    f"passed with {spelled} set, which its header says it "
-                    f"regresses under: {why!r} — either the switch stopped "
-                    f"changing the answer or the script stopped reaching the "
-                    f"shape, and the passing run above no longer covers it"
-                )
-                failures.append(Failure(name, f"{runner.name} {spelled}", stale, ""))
-                reasons.append(f"      {runner.name} [{spelled}]: {stale}")
-        if pypy is not None:
-            declared = _pypy_divergence(script)
-            ok, reason, err = _run([pypy], script, pinned or None)
-            if declared is None:
-                row.append(f"pypy={'OK' if ok else 'FAIL'}")
-                if not ok:
-                    failures.append(Failure(name, "pypy", reason, err))
-                    reasons.append(f"      pypy: {reason}")
-            elif ok:
-                # The directive named a divergence that is no longer there, so
-                # what it now does is exempt this script from the lane for a
-                # reason that has stopped being true.
-                row.append("pypy=XPASS")
-                stale = (
-                    f"passed, but its header declares a divergence: {declared!r} "
-                    f"— drop the `{PYPY_DIVERGES_PREFIX}` line"
-                )
-                failures.append(Failure(name, "pypy", stale, ""))
-                reasons.append(f"      pypy: {stale}")
-            else:
-                row.append("pypy=xfail")
-        print(" ".join(row))
-        for line in reasons:
-            print(line)
+                oracle_cache.python_version(runner.cmd[0])
+
+    def _exec(script: Path) -> tuple[str, list[str], list[Failure]]:
+        return _run_script(script, runners, pypy, store, args.no_oracle_cache)
+
+    failures: list[Failure] = []
+    if jobs == 1:
+        results = (_exec(script) for script in scripts)
+        for row_line, reasons, script_failures in results:
+            failures.extend(script_failures)
+            print(row_line)
+            for line in reasons:
+                print(line)
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for row_line, reasons, script_failures in pool.map(_exec, scripts):
+                failures.extend(script_failures)
+                print(row_line)
+                for line in reasons:
+                    print(line)
 
     print()
     oracle_cache.maybe_prune(store)

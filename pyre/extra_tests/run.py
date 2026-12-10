@@ -31,6 +31,7 @@ import argparse
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -117,6 +118,22 @@ def _runners(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
     return runners
 
 
+def _run_script(
+    script: Path,
+    runners: list[tuple[str, list[str]]],
+    timeout: int,
+) -> tuple[str, list[str], list[tuple[str, bool, str, str]]]:
+    name = script.name
+    row = [f"  {name:<38s}"]
+    outcomes: list[tuple[str, bool, str, str]] = []
+    for backend, cmd in runners:
+        ok, detail, captured = _run(cmd, script, timeout)
+        mark = "OK" if ok else "FAIL"
+        row.append(f"{backend}={mark}")
+        outcomes.append((backend, ok, detail, captured))
+    return name, row, outcomes
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dynasm-only", action="store_true")
@@ -129,6 +146,8 @@ def main() -> int:
                              "(the set CI blocks on)")
     parser.add_argument("--timeout", type=int, default=30,
                         help="per-script timeout in seconds (default 30)")
+    parser.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 1,
+                        help="parallel worker threads (default: CPU count)")
     parser.add_argument("--list", action="store_true",
                         help="list scripts that would run, then exit")
     parser.add_argument("--verbose", "-v", action="store_true",
@@ -149,8 +168,9 @@ def main() -> int:
         print("no runners enabled", file=sys.stderr)
         return 1
 
+    jobs = max(1, args.jobs)
     print(f"runners: {[name for name, _ in runners]}")
-    print(f"scripts: {len(scripts)}")
+    print(f"scripts: {len(scripts)} (jobs={jobs})")
     if args.gated_only:
         print("filter:  gate=1 only")
     if args.filter:
@@ -160,19 +180,29 @@ def main() -> int:
     fails_per_runner: dict[str, list[tuple[str, str, str]]] = {n: [] for n, _ in runners}
     passes_per_runner: dict[str, int] = {n: 0 for n, _ in runners}
 
-    for script in scripts:
-        name = script.name
-        row = [f"  {name:<38s}"]
-        for backend, cmd in runners:
-            ok, detail, captured = _run(cmd, script, args.timeout)
-            mark = "OK" if ok else "FAIL"
-            row.append(f"{backend}={mark}")
+    def _exec(script: Path) -> tuple[str, list[str], list[tuple[str, bool, str, str]]]:
+        return _run_script(script, runners, args.timeout)
+
+    def _record(
+        name: str,
+        row: list[str],
+        outcomes: list[tuple[str, bool, str, str]],
+    ) -> None:
+        for backend, ok, detail, captured in outcomes:
             if ok:
                 passes_per_runner[backend] += 1
             else:
                 fails_per_runner[backend].append((name, detail, captured))
         if args.verbose or any(part.endswith("=FAIL") for part in row[1:]):
             print(" ".join(row))
+
+    if jobs == 1:
+        for script in scripts:
+            _record(*_exec(script))
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for result in pool.map(_exec, scripts):
+                _record(*result)
 
     print()
     print("Summary:")
