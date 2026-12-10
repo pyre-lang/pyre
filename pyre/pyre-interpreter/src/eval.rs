@@ -4036,12 +4036,15 @@ impl PyFrame {
     /// lives in `gc_roots::shadow_stack_copy_range_into_vec`
     /// (`framework.py pop_roots`), so this helper stays loop-free the way an
     /// upstream opcode body is.
-    fn call_module_helper(
+    /// Value-level helper shared by `PyFrame::call_module_helper` and the JIT
+    /// residuals (`bh_build_template_fn`, `bh_call_intrinsic_1_fn`,
+    /// `bh_call_intrinsic_2_fn`) so the interpreter and JIT share one path.
+    pub fn call_module_helper_value(
         &mut self,
         module_name: &str,
         helper: &str,
         args: &[PyObjectRef],
-    ) -> Result<(), PyError> {
+    ) -> Result<PyObjectRef, PyError> {
         let _helper_roots = pyre_object::gc_roots::push_roots();
         let args_base = pyre_object::gc_roots::pin_roots(args);
         let anchor = FrameAnchor::new(self);
@@ -4056,12 +4059,311 @@ impl PyFrame {
         // import_module / getattr_str / the helper call all collect;
         // framework.py gct_direct_call / shadowstack.py pop_roots rewrite
         // the frame before call_callable (pyopcode.py CALL_INTRINSIC_1).
-        let result = call_callable(
+        call_callable(
             unsafe { &mut *anchor.live() },
             pyre_object::gc_roots::shadow_stack_get(func_slot),
             &live,
-        )?;
+        )
+    }
+
+    fn call_module_helper(
+        &mut self,
+        module_name: &str,
+        helper: &str,
+        args: &[PyObjectRef],
+    ) -> Result<(), PyError> {
+        let anchor = FrameAnchor::new(self);
+        let result = self.call_module_helper_value(module_name, helper, args)?;
         Self::push_anchored(&anchor, result)
+    }
+
+    /// Value-level `BUILD_INTERPOLATION` body shared by
+    /// `PyFrame::build_interpolation_op` and `bh_build_interpolation_fn`.
+    pub fn build_interpolation_values(
+        &mut self,
+        value: PyObjectRef,
+        expression: PyObjectRef,
+        format_spec: PyObjectRef,
+        conversion: u32,
+        has_format_spec: bool,
+    ) -> Result<PyObjectRef, PyError> {
+        let _interp_roots = pyre_object::gc_roots::push_roots();
+        let triple = pyre_object::gc_roots::pin_roots(&[format_spec, expression, value]);
+        let format_slot = triple;
+        let expression_slot = triple + 1;
+        let value_slot = triple + 2;
+        let anchor = FrameAnchor::new(self);
+        if !has_format_spec {
+            pyre_object::gc_roots::shadow_stack_set(format_slot, pyre_object::w_str_new(""));
+        }
+        let conversion_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(conversion as i64));
+        let module = unsafe { &mut *anchor.live() }.import_module("_template")?;
+        let func = getattr_str(module, "_build_interpolation")?;
+        call_callable(
+            unsafe { &mut *anchor.live() },
+            func,
+            &[
+                pyre_object::gc_roots::shadow_stack_get(value_slot),
+                pyre_object::gc_roots::shadow_stack_get(expression_slot),
+                pyre_object::gc_roots::shadow_stack_get(conversion_slot),
+                pyre_object::gc_roots::shadow_stack_get(format_slot),
+            ],
+        )
+    }
+
+    /// Value-level `IMPORT_STAR` body shared by `PyFrame::import_star` and
+    /// `PyFrame::call_intrinsic_1_value`.
+    pub fn import_star_value(&mut self, module: PyObjectRef) -> Result<(), PyError> {
+        // `getdictscope` runs fast2locals and the merge lands each name
+        // through `setitem`, so the popped module and the mapping are
+        // livevars of this frame across both, and the frame itself crosses
+        // the merge.
+        let roots = pyre_object::gc_roots::push_roots();
+        let module_slot = roots.base();
+        let _ = roots.pin_root(module);
+        let anchor = FrameAnchor::new(self);
+        let locals_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(unsafe { &mut *anchor.live() }.getdictscope()?);
+        crate::importing::import_all_from_w(roots.get(module_slot), roots.get(locals_slot))?;
+        unsafe { &mut *anchor.live() }.setdictscope(roots.get(locals_slot), false)?;
+        Ok(())
+    }
+
+    /// Value-level `CALL_INTRINSIC_1` body shared by `bh_call_intrinsic_1_fn`
+    /// with the same helper implementations `OpcodeStepExecutor::call_intrinsic_1`
+    /// dispatches to.
+    pub fn call_intrinsic_1_value(
+        &mut self,
+        func: crate::bytecode::IntrinsicFunction1,
+        arg: PyObjectRef,
+    ) -> Result<PyObjectRef, PyError> {
+        use crate::bytecode::IntrinsicFunction1;
+        match func {
+            IntrinsicFunction1::UnaryPositive => self.unary_positive(arg),
+            IntrinsicFunction1::ListToTuple => self.list_to_tuple(arg),
+            IntrinsicFunction1::ImportStar => {
+                self.import_star_value(arg)?;
+                Ok(pyre_object::w_none())
+            }
+            IntrinsicFunction1::Print => {
+                self.print_expr(arg)?;
+                Ok(pyre_object::w_none())
+            }
+            IntrinsicFunction1::StopIterationError => Ok(arg),
+            IntrinsicFunction1::AsyncGenWrap => self.async_gen_wrap(arg),
+            IntrinsicFunction1::TypeVar => {
+                self.call_module_helper_value("_typing", "_intrinsic_typevar", &[arg])
+            }
+            IntrinsicFunction1::ParamSpec => {
+                self.call_module_helper_value("_typing", "_intrinsic_paramspec", &[arg])
+            }
+            IntrinsicFunction1::TypeVarTuple => {
+                self.call_module_helper_value("_typing", "_intrinsic_typevartuple", &[arg])
+            }
+            IntrinsicFunction1::SubscriptGeneric => {
+                self.call_module_helper_value("_typing", "_intrinsic_subscript_generic", &[arg])
+            }
+            IntrinsicFunction1::TypeAlias => {
+                self.call_module_helper_value("_typing", "_intrinsic_typealias", &[arg])
+            }
+            _ => Err(crate::pyopcode::call_intrinsic_1_err_not_implemented(func)),
+        }
+    }
+
+    /// Value-level `CALL_INTRINSIC_2` body shared by `bh_call_intrinsic_2_fn`
+    /// with the same helper implementations `OpcodeStepExecutor::call_intrinsic_2`
+    /// dispatches to.
+    pub fn call_intrinsic_2_value(
+        &mut self,
+        func: crate::bytecode::IntrinsicFunction2,
+        arg1: PyObjectRef,
+        arg2: PyObjectRef,
+    ) -> Result<PyObjectRef, PyError> {
+        use crate::bytecode::IntrinsicFunction2;
+        match func {
+            IntrinsicFunction2::PrepReraiseStar => self.prep_reraise_star(arg1, arg2),
+            IntrinsicFunction2::SetFunctionTypeParams => {
+                let roots = pyre_object::gc_roots::push_roots();
+                let fn_slot = roots.base();
+                let _ = roots.pin_root(arg1);
+                self.set_function_typeparams(roots.get(fn_slot), arg2)?;
+                Ok(roots.get(fn_slot))
+            }
+            IntrinsicFunction2::TypeVarWithBound => self.call_module_helper_value(
+                "_typing",
+                "_intrinsic_typevar_with_bound",
+                &[arg1, arg2],
+            ),
+            IntrinsicFunction2::TypeVarWithConstraint => self.call_module_helper_value(
+                "_typing",
+                "_intrinsic_typevar_with_constraints",
+                &[arg1, arg2],
+            ),
+            IntrinsicFunction2::SetTypeparamDefault => self.call_module_helper_value(
+                "_typing",
+                "_intrinsic_set_typeparam_default",
+                &[arg1, arg2],
+            ),
+            _ => Err(crate::pyopcode::call_intrinsic_2_err_not_implemented(func)),
+        }
+    }
+
+    /// Value-level `CHECK_EG_MATCH` body shared by `PyFrame::check_eg_match`
+    /// and `bh_check_eg_match_fn`. Returns `(new_tos1, matching)` so the
+    /// caller updates the operand stack without mutating the virtualizable
+    /// stack inside a residual.
+    pub fn check_eg_match_values(
+        &mut self,
+        exc: PyObjectRef,
+        match_type: PyObjectRef,
+        last_instr: i64,
+    ) -> Result<(PyObjectRef, PyObjectRef), PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let exc_slot = roots.base();
+        let _ = roots.pin_root(exc);
+        let type_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(match_type);
+        let anchor = FrameAnchor::new(self);
+        validate_check_eg_match_class(roots.get(type_slot))?;
+        let exc_value = roots.get(exc_slot);
+        let (matching, rest, wrapped_naked) = if unsafe { pyre_object::is_none(exc_value) } {
+            (pyre_object::w_none(), pyre_object::w_none(), false)
+        } else {
+            crate::builtins::exception_group_match(exc_value, roots.get(type_slot))?
+        };
+        let result_base = pyre_object::gc_roots::pin_roots(&[matching, rest]);
+        let matching = || pyre_object::gc_roots::shadow_stack_get(result_base);
+        let rest = || pyre_object::gc_roots::shadow_stack_get(result_base + 1);
+        let is_unmatched = unsafe { pyre_object::is_none(matching()) };
+        if !is_unmatched {
+            set_current_exception(matching());
+        }
+        if wrapped_naked {
+            // The wrapper this opcode just built has an empty traceback, and the
+            // exception inside it keeps its own chain, so nothing else ever names
+            // this frame on the group.  A group re-raised out of the `except*`
+            // clause reports only the frames it passes through afterwards without
+            // the entry made here.  Both values are pinned on the shadow stack,
+            // so the node allocation cannot collect them.
+            let frame = unsafe { &mut *anchor.live() };
+            let recorded = unsafe {
+                crate::pytraceback::record_application_traceback(
+                    matching(),
+                    frame as *mut PyFrame,
+                    last_instr,
+                )
+            };
+            if !recorded {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            // `record_application_traceback` publishes a propagating error in
+            // `IN_FLIGHT_EXCEPTION`. This wrapper is no longer propagating:
+            // CHECK_EG_MATCH transfers it to the value stack and `sys_exc_value`,
+            // exactly as `push_exc_info` does for an ordinary caught exception.
+            set_in_flight_exception(pyre_object::PY_NULL);
+        }
+        let new_tos1 = if is_unmatched {
+            roots.get(exc_slot)
+        } else {
+            rest()
+        };
+        Ok((new_tos1, matching()))
+    }
+
+    /// Value-level `LOAD_FROM_DICT_OR_DEREF` body shared by
+    /// `PyFrame::load_from_dict_or_deref` and `bh_load_from_dict_or_deref_fn`.
+    /// When `has_slot_override` is true (passed by the JIT from a
+    /// virtualizable `getarrayitem_vable_r` read), the deref fallback reads
+    /// the pinned `slot_override` rather than `self.locals_w`.
+    pub fn load_from_dict_or_deref_value(
+        &mut self,
+        mapping: PyObjectRef,
+        has_slot_override: bool,
+        slot_override: PyObjectRef,
+        idx: usize,
+        name: &str,
+    ) -> Result<PyObjectRef, PyError> {
+        // A localsplus name has no `co_names_w` slot to realize into, so nothing
+        // bounds how often this runs; interning keeps one immortal string per
+        // name.  The mapping and any vable slot override cross that allocation.
+        // FrameAnchor before intern_str_value: the intern allocates, and
+        // shadowstack.py pop_roots rewrites `self`.
+        let roots = pyre_object::gc_roots::push_roots();
+        let mapping_slot = roots.base();
+        let _ = roots.pin_root(mapping);
+        let override_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(slot_override);
+        let anchor = FrameAnchor::new(self);
+        let key = pyre_object::unicodeobject::intern_str_value(name);
+        match crate::baseobjspace::getitem(roots.get(mapping_slot), key) {
+            Ok(value) => {
+                // The mapping is the raw type namespace (`__classdictcell__`).
+                // An `ObjectMutableCell` parked by `setdictvalue` must not
+                // surface as the bound.
+                let value = unsafe { pyre_object::celldict::unwrap_cell(value) };
+                return Ok(value);
+            }
+            Err(err) if matches!(err.kind, PyErrorKind::KeyError) => {}
+            Err(err) => return Err(err),
+        }
+        // `getitem` may have run a `__getitem__`; everything below reads the
+        // frame's own code object, globals and cells.
+        let self_ = unsafe { &mut *anchor.live() };
+        // CPython 3.14 addresses the outer `__class__` freevar in the
+        // class-cell collision. The pinned compiler encodes the implicit
+        // method cell instead; if no outer cell exists, it emits this opcode
+        // where CPython uses LOAD_NAME, so preserve globals/builtins fallback.
+        let deref_idx = if crate::pyframe::class_scope_class_deref_is_name(self_.code(), idx) {
+            match crate::pyframe::class_scope_outer_class_freevar(self_.code()) {
+                Some(free_idx) => free_idx,
+                None => {
+                    // This deref name has no `co_names` index, so do the
+                    // uncached LOAD_NAME fallback directly rather than
+                    // corrupting an unrelated per-code LOAD_GLOBAL cache slot.
+                    let w_globals = self_.get_w_globals();
+                    if !w_globals.is_null()
+                        && let Some(value) = unsafe {
+                            pyre_object::dictmultiobject::w_dict_getitem_str(w_globals, name)
+                        }
+                    {
+                        return Ok(value);
+                    }
+                    // `self.get_builtin()`, not the `builtin` field — see
+                    // `load_global_value`.
+                    let w_builtin = self_.get_builtin();
+                    if !w_builtin.is_null() && unsafe { pyre_object::is_module(w_builtin) } {
+                        let w_dict = unsafe { pyre_object::w_module_get_w_dict(w_builtin) };
+                        if !w_dict.is_null()
+                            && let Some(value) = crate::baseobjspace::finditem_str(w_dict, name)?
+                        {
+                            return Ok(value);
+                        }
+                    }
+                    return Err(PyError::oefmt_name_error_text(
+                        format!("name '{name}' is not defined"),
+                        name,
+                    ));
+                }
+            }
+        } else {
+            idx
+        };
+        let self_ = unsafe { &mut *anchor.live() };
+        let slot = if has_slot_override {
+            roots.get(override_slot)
+        } else {
+            locals_w!(self_)[deref_idx]
+        };
+        let value = if !slot.is_null() && unsafe { pyre_object::is_cell(slot) } {
+            unsafe { pyre_object::w_cell_get(slot) }
+        } else {
+            slot
+        };
+        if value == PY_NULL {
+            return Err(crate::pyframe::deref_unbound_error(self_.code(), deref_idx));
+        }
+        Ok(value)
     }
 }
 
@@ -5275,28 +5577,13 @@ impl OpcodeStepExecutor for PyFrame {
             value = self.pop();
             format = pyre_object::PY_NULL;
         }
-        let _interp_roots = pyre_object::gc_roots::push_roots();
-        let triple = pyre_object::gc_roots::pin_roots(&[format, expression, value]);
-        let format_slot = triple;
-        let expression_slot = triple + 1;
-        let value_slot = triple + 2;
         let anchor = FrameAnchor::new(self);
-        if !has_format_spec {
-            pyre_object::gc_roots::shadow_stack_set(format_slot, pyre_object::w_str_new(""));
-        }
-        let conversion_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(conversion as i64));
-        let module = unsafe { &mut *anchor.live() }.import_module("_template")?;
-        let func = getattr_str(module, "_build_interpolation")?;
-        let result = call_callable(
-            unsafe { &mut *anchor.live() },
-            func,
-            &[
-                pyre_object::gc_roots::shadow_stack_get(value_slot),
-                pyre_object::gc_roots::shadow_stack_get(expression_slot),
-                pyre_object::gc_roots::shadow_stack_get(conversion_slot),
-                pyre_object::gc_roots::shadow_stack_get(format_slot),
-            ],
+        let result = self.build_interpolation_values(
+            value,
+            expression,
+            format,
+            conversion,
+            has_format_spec,
         )?;
         Self::push_anchored(&anchor, result)
     }
@@ -5664,58 +5951,14 @@ impl OpcodeStepExecutor for PyFrame {
         // `pyopcode.py CHECK_EG_MATCH`: pop the type, peek the exception so it
         // stays on the value stack for the whole match, then either push None
         // or `settopvalue(rest)` + push the match.
-        // The exception stays on the value stack, but the popped type is a
-        // livevar of this frame across the validation, which runs
-        // `__subclasscheck__`.
-        let type_roots = pyre_object::gc_roots::push_roots();
-        let type_slot = type_roots.base();
-        let _ = type_roots.pin_root(self.pop());
+        let match_type = self.pop();
+        let exc = self.peek();
+        let last_instr = self.last_instr as i64;
         let anchor = FrameAnchor::new(self);
-        validate_check_eg_match_class(type_roots.get(type_slot))?;
-        let exc_value = unsafe { &mut *anchor.live() }.peek();
-        let (matching, rest, wrapped_naked) = if unsafe { pyre_object::is_none(exc_value) } {
-            (pyre_object::w_none(), pyre_object::w_none(), false)
-        } else {
-            crate::builtins::exception_group_match(exc_value, type_roots.get(type_slot))?
-        };
-        let _roots = pyre_object::gc_roots::push_roots();
-        let result_base = pyre_object::gc_roots::pin_roots(&[matching, rest]);
-        let matching = || pyre_object::gc_roots::shadow_stack_get(result_base);
-        let rest = || pyre_object::gc_roots::shadow_stack_get(result_base + 1);
+        let (new_tos1, matching) = self.check_eg_match_values(exc, match_type, last_instr)?;
         let frame = unsafe { &mut *anchor.live() };
-        if unsafe { pyre_object::is_none(matching()) } {
-            frame.push(matching());
-        } else {
-            frame.settopvalue(rest(), 0);
-            frame.push(matching());
-            set_current_exception(matching());
-        }
-        if wrapped_naked {
-            // The wrapper this opcode just built has an empty traceback, and the
-            // exception inside it keeps its own chain, so nothing else ever names
-            // this frame on the group.  A group re-raised out of the `except*`
-            // clause reports only the frames it passes through afterwards without
-            // the entry made here.  Both values are on the value stack already,
-            // so the node allocation cannot collect them.
-            let frame = unsafe { &mut *anchor.live() };
-            let recorded = unsafe {
-                crate::pytraceback::record_application_traceback(
-                    matching(),
-                    frame as *mut PyFrame,
-                    frame.last_instr as i64,
-                )
-            };
-            if !recorded {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            // `record_application_traceback` publishes a propagating error in
-            // `IN_FLIGHT_EXCEPTION`. This wrapper is no longer propagating:
-            // CHECK_EG_MATCH has transferred it to the value stack and
-            // `sys_exc_value`, exactly as `push_exc_info` does for an ordinary
-            // caught exception. Leaving the side channel set makes the
-            // temporary group a permanent collector root after POP_EXCEPT.
-            set_in_flight_exception(pyre_object::PY_NULL);
-        }
+        frame.settopvalue(new_tos1, 0);
+        frame.push(matching);
         Ok(())
     }
 
@@ -5831,80 +6074,9 @@ impl OpcodeStepExecutor for PyFrame {
     // scope.  Pop the namespace mapping (TOS), try `mapping[name]`, then fall
     // back to the cell / free variable at `idx`.
     fn load_from_dict_or_deref(&mut self, idx: usize, name: &str) -> Result<(), PyError> {
-        // A localsplus name has no `co_names_w` slot to realize into, so nothing
-        // bounds how often this runs; interning is what keeps an immortal
-        // string per execution from being an immortal string per execution.
-        // The popped mapping crosses that allocation.
-        // FrameAnchor before intern_str_value: the intern allocates, and
-        // shadowstack.py pop_roots rewrites `self`.
-        let roots = pyre_object::gc_roots::push_roots();
-        let mapping_slot = roots.base();
-        let _ = roots.pin_root(self.pop());
+        let mapping = self.pop();
         let anchor = FrameAnchor::new(self);
-        let key = pyre_object::unicodeobject::intern_str_value(name);
-        match crate::baseobjspace::getitem(roots.get(mapping_slot), key) {
-            Ok(value) => {
-                // The mapping is the raw type namespace (`__classdictcell__`).
-                // An `ObjectMutableCell` parked by `setdictvalue` must not
-                // surface as the bound.
-                let value = unsafe { pyre_object::celldict::unwrap_cell(value) };
-                return Self::push_anchored(&anchor, value);
-            }
-            Err(err) if matches!(err.kind, PyErrorKind::KeyError) => {}
-            Err(err) => return Err(err),
-        }
-        // `getitem` may have run a `__getitem__`; everything below reads the
-        // frame's own code object, globals and cells.
-        let self_ = unsafe { &mut *anchor.live() };
-        // CPython 3.14 addresses the outer `__class__` freevar in the
-        // class-cell collision. The pinned compiler encodes the implicit
-        // method cell instead; if no outer cell exists, it emits this opcode
-        // where CPython uses LOAD_NAME, so preserve globals/builtins fallback.
-        let deref_idx = if crate::pyframe::class_scope_class_deref_is_name(self_.code(), idx) {
-            match crate::pyframe::class_scope_outer_class_freevar(self_.code()) {
-                Some(free_idx) => free_idx,
-                None => {
-                    // This deref name has no `co_names` index, so do the
-                    // uncached LOAD_NAME fallback directly rather than
-                    // corrupting an unrelated per-code LOAD_GLOBAL cache slot.
-                    let w_globals = self_.get_w_globals();
-                    if !w_globals.is_null()
-                        && let Some(value) = unsafe {
-                            pyre_object::dictmultiobject::w_dict_getitem_str(w_globals, name)
-                        }
-                    {
-                        return Self::push_anchored(&anchor, value);
-                    }
-                    // `self.get_builtin()`, not the `builtin` field — see
-                    // `load_global_value`.
-                    let w_builtin = self_.get_builtin();
-                    if !w_builtin.is_null() && unsafe { pyre_object::is_module(w_builtin) } {
-                        let w_dict = unsafe { pyre_object::w_module_get_w_dict(w_builtin) };
-                        if !w_dict.is_null()
-                            && let Some(value) = crate::baseobjspace::finditem_str(w_dict, name)?
-                        {
-                            return Self::push_anchored(&anchor, value);
-                        }
-                    }
-                    return Err(PyError::oefmt_name_error_text(
-                        format!("name '{name}' is not defined"),
-                        name,
-                    ));
-                }
-            }
-        } else {
-            idx
-        };
-        let self_ = unsafe { &mut *anchor.live() };
-        let slot = locals_w!(self_)[deref_idx];
-        let value = if !slot.is_null() && unsafe { pyre_object::is_cell(slot) } {
-            unsafe { pyre_object::w_cell_get(slot) }
-        } else {
-            slot
-        };
-        if value == PY_NULL {
-            return Err(crate::pyframe::deref_unbound_error(self_.code(), deref_idx));
-        }
+        let value = self.load_from_dict_or_deref_value(mapping, false, PY_NULL, idx, name)?;
         Self::push_anchored(&anchor, value)
     }
 
@@ -6153,19 +6325,8 @@ impl OpcodeStepExecutor for PyFrame {
     // `*mut DictStorage` fast path; `setdictscope` runs locals2fast to
     // write the merged mapping back into the frame's fast locals.
     fn import_star(&mut self) -> Result<(), PyError> {
-        // `getdictscope` runs fast2locals and the merge lands each name
-        // through `setitem`, so the popped module and the mapping are
-        // livevars of this frame across both, and the frame itself crosses
-        // the merge.
-        let roots = pyre_object::gc_roots::push_roots();
-        let module_slot = roots.base();
-        let _ = roots.pin_root(self.pop());
-        let anchor = FrameAnchor::new(self);
-        let locals_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(unsafe { &mut *anchor.live() }.getdictscope()?);
-        crate::importing::import_all_from_w(roots.get(module_slot), roots.get(locals_slot))?;
-        unsafe { &mut *anchor.live() }.setdictscope(roots.get(locals_slot), false)?;
-        Ok(())
+        let module = self.pop();
+        self.import_star_value(module)
     }
 
     // ── load_build_class ──

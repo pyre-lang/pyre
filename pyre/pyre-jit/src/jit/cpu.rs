@@ -769,6 +769,50 @@ pub struct Cpu {
     /// Clear the exception-propagation carrier after `PUSH_EXC_INFO` has
     /// transferred ownership to `CURRENT_EXCEPTION`.
     pub clear_in_flight_exception_fn: extern "C" fn(),
+    /// `SETUP_ANNOTATIONS` residual — `(frame: Ref) → Void`.
+    pub setup_annotations_fn: extern "C" fn(*mut pyre_interpreter::PyFrame),
+    /// `LOAD_FROM_DICT_OR_DEREF` residual — `(idx, has_slot, mapping, slot, frame) → Ref`.
+    pub load_from_dict_or_deref_fn: extern "C" fn(
+        i64,
+        i64,
+        pyre_object::PyObjectRef,
+        pyre_object::PyObjectRef,
+        *mut pyre_interpreter::PyFrame,
+    ) -> pyre_object::PyObjectRef,
+    /// `BUILD_TEMPLATE` residual — `(strings, interpolations, frame) → Ref`.
+    pub build_template_fn: extern "C" fn(
+        pyre_object::PyObjectRef,
+        pyre_object::PyObjectRef,
+        *mut pyre_interpreter::PyFrame,
+    ) -> pyre_object::PyObjectRef,
+    /// `BUILD_INTERPOLATION` residual — `(oparg_val, value, expression, format_spec, frame) → Ref`.
+    pub build_interpolation_fn: extern "C" fn(
+        i64,
+        pyre_object::PyObjectRef,
+        pyre_object::PyObjectRef,
+        pyre_object::PyObjectRef,
+        *mut pyre_interpreter::PyFrame,
+    ) -> pyre_object::PyObjectRef,
+    /// `CALL_INTRINSIC_1` residual — `(func_id, arg, frame) → Ref`.
+    pub call_intrinsic_1_fn: extern "C" fn(
+        i64,
+        pyre_object::PyObjectRef,
+        *mut pyre_interpreter::PyFrame,
+    ) -> pyre_object::PyObjectRef,
+    /// `CALL_INTRINSIC_2` residual — `(func_id, arg1, arg2, frame) → Ref`.
+    pub call_intrinsic_2_fn: extern "C" fn(
+        i64,
+        pyre_object::PyObjectRef,
+        pyre_object::PyObjectRef,
+        *mut pyre_interpreter::PyFrame,
+    ) -> pyre_object::PyObjectRef,
+    /// `CHECK_EG_MATCH` residual — `(last_instr, exc, match_type, frame) → 2-tuple (new_tos1, matching)`.
+    pub check_eg_match_fn: extern "C" fn(
+        i64,
+        pyre_object::PyObjectRef,
+        pyre_object::PyObjectRef,
+        *mut pyre_interpreter::PyFrame,
+    ) -> pyre_object::PyObjectRef,
     /// `rpython/jit/backend/llgraph/runner.py:LLGraphCPU.rtyper` —
     /// upstream `flatten_graph` reaches `cpu.rtyper.exceptiondata.
     /// get_standard_ll_exc_instance_by_class(OverflowError)` at
@@ -1044,6 +1088,16 @@ impl Cpu {
                 2,
                 crate::call_jit::bh_bytecode_trace_jitted_slow
             ),
+            setup_annotations_fn: cpu_word!(1, crate::call_jit::bh_setup_annotations_fn),
+            load_from_dict_or_deref_fn: cpu_word!(
+                5,
+                crate::call_jit::bh_load_from_dict_or_deref_fn
+            ),
+            build_template_fn: cpu_word!(3, crate::call_jit::bh_build_template_fn),
+            build_interpolation_fn: cpu_word!(5, crate::call_jit::bh_build_interpolation_fn),
+            call_intrinsic_1_fn: cpu_word!(3, crate::call_jit::bh_call_intrinsic_1_fn),
+            call_intrinsic_2_fn: cpu_word!(4, crate::call_jit::bh_call_intrinsic_2_fn),
+            check_eg_match_fn: cpu_word!(4, crate::call_jit::bh_check_eg_match_fn),
             rtyper,
             lowering_ctx: parking_lot::RwLock::new(None),
         }

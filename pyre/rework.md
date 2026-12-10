@@ -15,15 +15,14 @@ and norms N1–N7. Re-measured 2026-08-08 on `ec-wiring`. Design re-audit
 The verdict has not changed shape: **the skeleton is right, the JIT spine and
 hot-path execution overhead are where the violations live.** The layer map of
 charter §1 is real in the tree and none of the anti-roadmap (§3.5) items have
-been rebuilt. Open work comprises structural parity findings **F3–F15, F17–F30**
-(F16 closed) and performance parity impediments **P1–P10**: the translator
+been rebuilt. Open work comprises structural parity findings **F3, F5–F15, F17–F30**
+(F4, F16 closed) and performance parity impediments **P1–P10**: the translator
 spine (F5) is the deepest structural dependency, the rooting discipline (F17)
 gates F18 and F3's exit test, and P1–P10 capture the concrete hot-path barriers
 standing between pyre and PyPy-class performance.
 
 | group | findings | waits on |
 |---|---|---|
-| opcode coverage | F4 | — |
 | GC roots and allocation | F3, F17, F18, F19 | F17 (LLBC analysis is the rooting authority) |
 | translator spine | F5, F6, F7, F8, F9, F24 | F5 |
 | interpreter ↔ JIT contract | F10, F11, F25, F26, F27 | charter §3.7 |
@@ -35,23 +34,6 @@ standing between pyre and PyPy-class performance.
 ---
 
 ## Open findings
-
-### F4 — eight unported opcodes (`pyre-jit/src/jit/codewriter.rs`)
-
-**Re-measured 2026-12-07:** **21** live `emit_abort_permanent!` call sites
-(match is exhaustive, no catch-all). `YieldValue`, `ReturnGenerator`,
-`LoadFastCheck`, and `LoadLocals` are lowered; `GetYieldFromIter` merged into
-`GetIter { mode }` (CPython 3.15).
-
-| class | sites | opcodes |
-|---|---|---|
-| **genuine trace boundaries** | 7 (8 opcodes) | `GetIter { mode }` (`yield_from != 0`), `EndSend`, `GetAiter`, `GetAwaitable`, `Send`, `GetAnext`, `EndAsyncFor`, `CleanupThrow` |
-| **narrow conditional shapes** | 3 | `Call` (`nargs > 14`), `CallKw` (`nargs > 13`), `DeleteDeref` (class-scope) |
-| **unported / partial opcodes** | 8 | `CheckEgMatch`, `BuildInterpolation`, `BuildTemplate`, `CallIntrinsic1` (lowers `UnaryPositive`/`ListToTuple`/`StopIterationError`), `CallIntrinsic2` (0 variants), `LoadSpecial` (lowers `Enter`/`Exit`; aborts only async `AEnter`/`AExit`), `LoadFromDictOrDeref` (`eval.rs` already implements `load_from_dict_or_deref`), `SetupAnnotations` |
-| **not emittable by this compiler** | 3 (116 variants) | 89 adaptive specializations, 21 `Instrumented*`, 6 internal (incl. `TraceRecord`) |
-
-**Violates:** A1, §3.1. **Exit:** port the 8 unported/partial opcodes (7 if
-async `LoadSpecial` counts as a trace boundary).
 
 ### F3 — GC roots walked by embedder registries, not GC discipline
 
@@ -473,8 +455,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
 
 ## Sequencing
 
-- **F4 & F3 (parallel-safe, disjoint files):** port F4's 8 opcodes in
-  `pyre-jit/src/jit/codewriter.rs`; absorb F3's class-(b) root walkers in
+- **F3 (parallel-safe, disjoint files):** absorb F3's class-(b) root walkers in
   `eval.rs` / `shadow_stack.rs` (exit test waits on F17→F18).
 - **Spine chain (F5 first):** widen Spine B in production from `ll_*` helpers
   onto Match'd general graphs (`#2646` test byte-diff instrument already
@@ -509,6 +490,7 @@ Close every item via N4/N5/N7, **then delete its section here.**
 - *Runtime `metadata.pc_map` / duplicate Python-PC resume coordinates:* deleted (the compile-time exit-recovery `pc_map` in `codewriter.rs` remains, see Smaller open items); `SnapshotFrame.pc` is JitCode byte offset everywhere. `recorder.rs::SnapshotFrame` has no `py_pc` field (Python PC is derived); `resume.rs::SnapshotFrame` still carries one, because the resume decoder holds no jitcode metadata to derive it from.
 - *Three trace-time executors:* `is_full_body_walk`, `PYRE_FULL_BODY_WALK`, and the `OpcodeHandler`-on-`MIFrame` twin are deleted.
 - *Undocumented env gates:* `pyre/pyrex/tests/gate_triage_complete.rs` enforces bi-directional parity across `pyre/gate-triage.md` (107 `PYRE_*`) and `majit/gate-triage.md` (92 `MAJIT_*`; 199 total).
+- *F4 — eight unported opcodes (`codewriter.rs`):* closed. All 8 (`CheckEgMatch`, `BuildInterpolation`, `BuildTemplate`, remaining `CallIntrinsic1`, all `CallIntrinsic2`, async `LoadSpecial`, `LoadFromDictOrDeref`, `SetupAnnotations`) now lower to shared interpreter value-level helpers; the 13 remaining `emit_abort_permanent!` sites are only genuine async/generator trace boundaries (7), narrow conditional shapes (3), and compiler-unemittable opcodes (3).
 - *F16 — const identity slabs:* `WIDE_CHUNKS` deleted (replaced by refcounted deallocating `const_cell.rs`); `NEXT_SMALL_INT_ID` falls back to arena `ConstRc` without panicking.
 - *Dense→sparse `pc_map` migration (#209):* refuted. Guard liveness needs carry-forward semantics a sparse map cannot supply; key resume/liveness by jitcode PC (the `blackhole.py` model).
 - *Relaxing the `reconstruct_inline_recipe` register-section `color == semantic` gate:* never done; the gate was deleted. The 2026-07-10 census (4264 recipe reconstructions: 4257 vable-array, 7 int/float-bank declines, 0 register-section) describes that tree, not this one. The rule stands: an inert relaxation of a decline nothing exercises is not landed in the resume zone.
@@ -520,10 +502,6 @@ Close every item via N4/N5/N7, **then delete its section here.**
 
 ## What falsifies this
 
-- The F4 census is built and the unlisted set is empty: the catch-all held only
-  opcodes this compiler cannot emit, and the match is exhaustive without it. What
-  remains of F4 is the eight unported opcodes, so if a corpus run shows one of
-  those eight never fires either, F4 closes on the spot.
 - If F3's class-(b) absorption measurably regresses minor-collection pause
   (prebuilt scanning cost), the registry survives *for that class only*,
   documented as the deliberate adaptation it currently is not.

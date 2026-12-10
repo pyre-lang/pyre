@@ -10736,6 +10736,177 @@ pub fn cranelift_resumedata_deopt(
     true
 }
 
+/// SETUP_ANNOTATIONS residual (`pyopcode.py SETUP_ANNOTATIONS`).
+/// Delegates directly to `OpcodeStepExecutor::setup_annotations` on the live
+/// frame, which never touches the virtualizable value stack.
+pub extern "C" fn bh_setup_annotations_fn(frame_ptr: *mut PyFrame) {
+    assert!(
+        !frame_ptr.is_null(),
+        "bh_setup_annotations_fn requires a non-null PyFrame"
+    );
+    let res = unsafe {
+        <PyFrame as pyre_interpreter::OpcodeStepExecutor>::setup_annotations(&mut *frame_ptr)
+    };
+    if let Err(err) = res {
+        publish_residual_call_error(err);
+    }
+}
+
+/// LOAD_FROM_DICT_OR_DEREF residual. Delegates to
+/// `PyFrame::load_from_dict_or_deref_value`, passing the virtualizable cell/
+/// freevar slot read by `getarrayitem_vable_r` when `has_slot != 0`.
+pub extern "C" fn bh_load_from_dict_or_deref_fn(
+    idx: i64,
+    has_slot: i64,
+    mapping: PyObjectRef,
+    slot: PyObjectRef,
+    frame_ptr: *mut PyFrame,
+) -> PyObjectRef {
+    assert!(
+        !frame_ptr.is_null(),
+        "bh_load_from_dict_or_deref_fn requires a non-null PyFrame"
+    );
+    let idx_usize = idx as usize;
+    let frame = unsafe { &mut *frame_ptr };
+    let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(frame.getcode_w()) };
+    let name = unsafe { pyre_interpreter::pyframe::deref_name_and_kind(&*code_ptr, idx_usize).0 };
+    let has_slot_override = has_slot != 0;
+    match frame.load_from_dict_or_deref_value(mapping, has_slot_override, slot, idx_usize, name) {
+        Ok(val) => val,
+        Err(err) => {
+            publish_residual_call_error(err);
+            PY_NULL
+        }
+    }
+}
+
+/// BUILD_TEMPLATE residual (PEP 750). Delegates to
+/// `PyFrame::call_module_helper_value("_template", "_build_template", ...)`.
+pub extern "C" fn bh_build_template_fn(
+    strings: PyObjectRef,
+    interpolations: PyObjectRef,
+    frame_ptr: *mut PyFrame,
+) -> PyObjectRef {
+    assert!(
+        !frame_ptr.is_null(),
+        "bh_build_template_fn requires a non-null PyFrame"
+    );
+    let frame = unsafe { &mut *frame_ptr };
+    match frame.call_module_helper_value("_template", "_build_template", &[strings, interpolations])
+    {
+        Ok(val) => val,
+        Err(err) => {
+            publish_residual_call_error(err);
+            PY_NULL
+        }
+    }
+}
+
+/// BUILD_INTERPOLATION residual (PEP 750). Decodes `(has_format_spec,
+/// conversion)` from `oparg_val` and delegates to
+/// `PyFrame::build_interpolation_values`.
+pub extern "C" fn bh_build_interpolation_fn(
+    oparg_val: i64,
+    value: PyObjectRef,
+    expression: PyObjectRef,
+    format_spec: PyObjectRef,
+    frame_ptr: *mut PyFrame,
+) -> PyObjectRef {
+    assert!(
+        !frame_ptr.is_null(),
+        "bh_build_interpolation_fn requires a non-null PyFrame"
+    );
+    let raw = oparg_val as u32;
+    let has_format_spec = (raw & 1) != 0;
+    let conversion = raw >> 2;
+    let frame = unsafe { &mut *frame_ptr };
+    match frame.build_interpolation_values(
+        value,
+        expression,
+        format_spec,
+        conversion,
+        has_format_spec,
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            publish_residual_call_error(err);
+            PY_NULL
+        }
+    }
+}
+
+/// CALL_INTRINSIC_1 residual for variants without a dedicated fast op
+/// (`ImportStar`, `Print`, `AsyncGenWrap`, PEP 695 typing intrinsics).
+pub extern "C" fn bh_call_intrinsic_1_fn(
+    func_id: i64,
+    arg: PyObjectRef,
+    frame_ptr: *mut PyFrame,
+) -> PyObjectRef {
+    assert!(
+        !frame_ptr.is_null(),
+        "bh_call_intrinsic_1_fn requires a non-null PyFrame"
+    );
+    let func = pyre_interpreter::bytecode::IntrinsicFunction1::try_from(func_id as u8)
+        .unwrap_or(pyre_interpreter::bytecode::IntrinsicFunction1::Invalid);
+    let frame = unsafe { &mut *frame_ptr };
+    match frame.call_intrinsic_1_value(func, arg) {
+        Ok(val) => val,
+        Err(err) => {
+            publish_residual_call_error(err);
+            PY_NULL
+        }
+    }
+}
+
+/// CALL_INTRINSIC_2 residual (`PrepReraiseStar`, `SetFunctionTypeParams`,
+/// PEP 695 two-operand typing intrinsics).
+pub extern "C" fn bh_call_intrinsic_2_fn(
+    func_id: i64,
+    arg1: PyObjectRef,
+    arg2: PyObjectRef,
+    frame_ptr: *mut PyFrame,
+) -> PyObjectRef {
+    assert!(
+        !frame_ptr.is_null(),
+        "bh_call_intrinsic_2_fn requires a non-null PyFrame"
+    );
+    let func = pyre_interpreter::bytecode::IntrinsicFunction2::try_from(func_id as u8)
+        .unwrap_or(pyre_interpreter::bytecode::IntrinsicFunction2::Invalid);
+    let frame = unsafe { &mut *frame_ptr };
+    match frame.call_intrinsic_2_value(func, arg1, arg2) {
+        Ok(val) => val,
+        Err(err) => {
+            publish_residual_call_error(err);
+            PY_NULL
+        }
+    }
+}
+
+/// CHECK_EG_MATCH residual (PEP 654). Delegates to
+/// `PyFrame::check_eg_match_values` and returns a 2-tuple `(new_tos1, matching)`
+/// that the codewriter unpacks onto the stack with `unpack_item_fn`.
+pub extern "C" fn bh_check_eg_match_fn(
+    last_instr: i64,
+    exc: PyObjectRef,
+    match_type: PyObjectRef,
+    frame_ptr: *mut PyFrame,
+) -> PyObjectRef {
+    assert!(
+        !frame_ptr.is_null(),
+        "bh_check_eg_match_fn requires a non-null PyFrame"
+    );
+    let frame = unsafe { &mut *frame_ptr };
+    match frame.check_eg_match_values(exc, match_type, last_instr) {
+        Ok((new_tos1, matching)) => {
+            pyre_interpreter::runtime_ops::build_tuple_from_refs(&[new_tos1, matching])
+        }
+        Err(err) => {
+            publish_residual_call_error(err);
+            PY_NULL
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests_bh_normalize_raise {
     use super::*;

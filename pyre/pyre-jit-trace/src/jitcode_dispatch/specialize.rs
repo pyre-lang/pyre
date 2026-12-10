@@ -3587,9 +3587,9 @@ pub(crate) fn try_walker_specialize_load_special_method<Sym: WalkSym>(
     if ctx.fbw_mode.inline_subwalk && !walker_inline_guard_resumes_in_callee(ctx) {
         return Ok(None);
     }
-    // The codewriter emits the raw `SpecialMethod` oparg; `async with` reaches
-    // `emit_abort_permanent` there and never records this residual, so the two
-    // synchronous discriminants are the whole domain.
+    // The codewriter emits the raw `SpecialMethod` oparg; the fast-path fold
+    // handles synchronous `Enter`/`Exit`, while `AEnter`/`AExit` fall through
+    // to the `bh_load_special_fn` residual.
     let name = match u8::try_from(method_kind)
         .ok()
         .and_then(|kind| pyre_interpreter::bytecode::SpecialMethod::try_from(kind).ok())

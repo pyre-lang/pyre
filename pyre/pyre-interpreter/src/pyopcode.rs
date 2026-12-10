@@ -2272,14 +2272,14 @@ pub fn make_function_flag_arg(
 /// `oefmt` is likewise not looked inside.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-fn call_intrinsic_1_err_not_implemented(func: IntrinsicFunction1) -> crate::PyError {
+pub(crate) fn call_intrinsic_1_err_not_implemented(func: IntrinsicFunction1) -> crate::PyError {
     crate::PyError::type_error(format!("intrinsic function {func:?} not implemented"))
 }
 
 /// Residual TypeError for an unimplemented `CALL_INTRINSIC_2` variant.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-fn call_intrinsic_2_err_not_implemented(func: IntrinsicFunction2) -> crate::PyError {
+pub(crate) fn call_intrinsic_2_err_not_implemented(func: IntrinsicFunction2) -> crate::PyError {
     crate::PyError::type_error(format!("intrinsic function {func:?} not implemented"))
 }
 

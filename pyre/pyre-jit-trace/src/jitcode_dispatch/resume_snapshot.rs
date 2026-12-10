@@ -3224,6 +3224,7 @@ fn caller_non_call_operand_count(
         | pyre_interpreter::Instruction::LoadDeref { .. }
         | pyre_interpreter::Instruction::LoadConst { .. }
         | pyre_interpreter::Instruction::LoadFastBorrowLoadFastBorrow { .. }
+        | pyre_interpreter::Instruction::SetupAnnotations
         | pyre_interpreter::Instruction::JumpBackward { .. }
         | pyre_interpreter::Instruction::JumpBackwardNoInterrupt { .. } => 0,
         // `[value]`. `opcode_make_function` pops the code object;
@@ -3239,11 +3240,22 @@ fn caller_non_call_operand_count(
         | pyre_interpreter::Instruction::StoreGlobal { .. }
         | pyre_interpreter::Instruction::StoreFast { .. }
         | pyre_interpreter::Instruction::GetLen
-        | pyre_interpreter::Instruction::ImportFrom { .. } => 1,
+        | pyre_interpreter::Instruction::ImportFrom { .. }
+        | pyre_interpreter::Instruction::LoadSpecial { .. }
+        | pyre_interpreter::Instruction::LoadFromDictOrGlobals { .. }
+        | pyre_interpreter::Instruction::LoadFromDictOrDeref { .. } => 1,
         // `[a, b]`. `call_intrinsic_2` pops two (`prep_reraise_star`);
         // `set_function_typeparams` pops the type params and peeks the
-        // function, so entry depth still holds both.
-        pyre_interpreter::Instruction::CallIntrinsic2 { .. } => 2,
+        // function, so entry depth still holds both. `check_eg_match` consumes
+        // `[exc, match_type]`; `build_template` consumes `[strings, interpolations]`.
+        pyre_interpreter::Instruction::CallIntrinsic2 { .. }
+        | pyre_interpreter::Instruction::CheckEgMatch
+        | pyre_interpreter::Instruction::BuildTemplate => 2,
+        // `[value, expression]` or `[value, expression, format_spec]` when
+        // `(oparg & 1) != 0`.
+        pyre_interpreter::Instruction::BuildInterpolation { format } => {
+            if (format.get(op_arg) & 1) != 0 { 3 } else { 2 }
+        }
         // `[obj, key]`. `delete_subscript` pops index then obj.
         // `import_name` pops fromlist then level.
         pyre_interpreter::Instruction::DeleteSubscr

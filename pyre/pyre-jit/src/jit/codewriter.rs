@@ -6190,6 +6190,13 @@ struct FnPtrIndices {
     clear_in_flight_exception_fn: HelperHandle,
     bytecode_trace_jitted_slow_fn: HelperHandle,
     eval_lazy_import_name_fn: HelperHandle,
+    setup_annotations_fn: HelperHandle,
+    load_from_dict_or_deref_fn: HelperHandle,
+    build_template_fn: HelperHandle,
+    build_interpolation_fn: HelperHandle,
+    call_intrinsic_1_fn: HelperHandle,
+    call_intrinsic_2_fn: HelperHandle,
+    check_eg_match_fn: HelperHandle,
 }
 
 /// Register every blackhole helper fn pointer with the assembler in
@@ -6964,6 +6971,47 @@ fn register_helper_fn_pointers(
         cpu.eval_lazy_import_name_fn as *const (),
         CallFlavor::MayForce,
     );
+    // Remaining opcode residuals (`SETUP_ANNOTATIONS`,
+    // `LOAD_FROM_DICT_OR_DEREF`, `BUILD_TEMPLATE`, `BUILD_INTERPOLATION`,
+    // `CALL_INTRINSIC_1`, `CALL_INTRINSIC_2`, `CHECK_EG_MATCH`): every one can
+    // run user Python (custom mappings, `_template`/`_typing` helpers,
+    // `sys.displayhook`, `__subclasscheck__`/`split`/`derive`) → `MayForce`.
+    // Appended last so every pre-existing helper index remains stable.
+    let setup_annotations_fn = bind(
+        assembler,
+        cpu.setup_annotations_fn as *const (),
+        CallFlavor::MayForce,
+    );
+    let load_from_dict_or_deref_fn = bind(
+        assembler,
+        cpu.load_from_dict_or_deref_fn as *const (),
+        CallFlavor::MayForce,
+    );
+    let build_template_fn = bind(
+        assembler,
+        cpu.build_template_fn as *const (),
+        CallFlavor::MayForce,
+    );
+    let build_interpolation_fn = bind(
+        assembler,
+        cpu.build_interpolation_fn as *const (),
+        CallFlavor::MayForce,
+    );
+    let call_intrinsic_1_fn = bind(
+        assembler,
+        cpu.call_intrinsic_1_fn as *const (),
+        CallFlavor::MayForce,
+    );
+    let call_intrinsic_2_fn = bind(
+        assembler,
+        cpu.call_intrinsic_2_fn as *const (),
+        CallFlavor::MayForce,
+    );
+    let check_eg_match_fn = bind(
+        assembler,
+        cpu.check_eg_match_fn as *const (),
+        CallFlavor::MayForce,
+    );
     FnPtrIndices {
         call_fn,
         load_global_fn,
@@ -7075,6 +7123,13 @@ fn register_helper_fn_pointers(
         clear_in_flight_exception_fn,
         bytecode_trace_jitted_slow_fn,
         eval_lazy_import_name_fn,
+        setup_annotations_fn,
+        load_from_dict_or_deref_fn,
+        build_template_fn,
+        build_interpolation_fn,
+        call_intrinsic_1_fn,
+        call_intrinsic_2_fn,
+        check_eg_match_fn,
     }
 }
 
@@ -9412,6 +9467,41 @@ impl CodeWriter {
                 HelperHandle {
                     idx: eval_lazy_import_name_fn_idx,
                     flavor: _eval_lazy_import_name_fn_flavor,
+                },
+            setup_annotations_fn:
+                HelperHandle {
+                    idx: setup_annotations_fn_idx,
+                    flavor: _setup_annotations_fn_flavor,
+                },
+            load_from_dict_or_deref_fn:
+                HelperHandle {
+                    idx: load_from_dict_or_deref_fn_idx,
+                    flavor: _load_from_dict_or_deref_fn_flavor,
+                },
+            build_template_fn:
+                HelperHandle {
+                    idx: build_template_fn_idx,
+                    flavor: _build_template_fn_flavor,
+                },
+            build_interpolation_fn:
+                HelperHandle {
+                    idx: build_interpolation_fn_idx,
+                    flavor: _build_interpolation_fn_flavor,
+                },
+            call_intrinsic_1_fn:
+                HelperHandle {
+                    idx: call_intrinsic_1_fn_idx,
+                    flavor: _call_intrinsic_1_fn_flavor,
+                },
+            call_intrinsic_2_fn:
+                HelperHandle {
+                    idx: call_intrinsic_2_fn_idx,
+                    flavor: _call_intrinsic_2_fn_flavor,
+                },
+            check_eg_match_fn:
+                HelperHandle {
+                    idx: check_eg_match_fn_idx,
+                    flavor: _check_eg_match_fn_flavor,
                 },
         } = register_helper_fn_pointers(&mut assembler, self.cpu());
         let operation_error_preamble_fns = resolve_operation_error_preamble_fns(&mut assembler)?;
@@ -13310,20 +13400,72 @@ impl CodeWriter {
                             emit_pushvalue_ref!(current_depth, current_depth, result_value, py_pc);
                         }
 
-                        // CHECK_EG_MATCH replaces the exception and match type
-                        // with the unmatched and matched portions. Exception-group
-                        // handling remains an interpreter boundary, but the graph
-                        // walk still needs the post-opcode stack shape for later
-                        // blocks reached through exception-table control flow.
+                        // CHECK_EG_MATCH (PEP 654): pops match_type (TOS) and
+                        // exc (TOS1), delegates to `bh_check_eg_match_fn` which
+                        // returns a 2-tuple `(new_tos1, matching)`, then unpacks
+                        // both slots back onto the operand stack via
+                        // `unpack_item_fn` (same split pattern as `UnpackEx`).
                         Instruction::CheckEgMatch => {
-                            for _ in 0..2 {
-                                pop_and_decr_depth(&mut current_state, &mut current_depth);
+                            let _match_type_reg = emit_popvalue_ref!(current_depth, py_pc);
+                            let match_type_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            let _exc_reg = emit_popvalue_ref!(current_depth, py_pc);
+                            let exc_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            emit_after_pops_live!(py_pc);
+                            let last_instr = dispatch_last_instr_pc(code, py_pc) as i64;
+                            let pair_var = residual_call!(
+                                check_eg_match_fn_idx,
+                                CallFlavor::MayForce,
+                                vec![super::flow::Constant::signed(last_instr).into()],
+                                vec![exc_value, match_type_value, frame_var.into()],
+                                vec![],
+                                vec![Kind::Int, Kind::Ref, Kind::Ref, Kind::Ref],
+                                ResKind::Ref,
+                                py_pc as i64,
+                            );
+                            let pair_value = pair_var
+                                .map(super::flow::FlowValue::from)
+                                .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                            if let Some(catch_label) = catch_for_pc[py_pc] {
+                                emit_catch_exception!(catch_label, true);
+                                exception_edge_handled = true;
+
+                                current_state.stack.push(pair_value.clone());
+                                let mut next_state = current_state.clone();
+                                next_state.next_offset = py_pc;
+                                next_state.blocklist = frame_blocks_for_offset(code, py_pc);
+                                let next_block = SpamBlockRef::new(
+                                    graph.new_block(Vec::new()),
+                                    Some(next_state.clone()),
+                                );
+                                all_walker_blocks.push(next_block.clone());
+                                next_block.block().borrow_mut().inputargs =
+                                    next_state.getvariables();
+                                append_exit(
+                                    &current_block.block(),
+                                    output_link(&current_state, &next_state, next_block.block()),
+                                );
+                                restore_canraise_exit_order(&current_block.block());
+                                current_block = next_block;
+                                current_state = next_state;
+                                current_state.stack.pop();
                             }
-                            for _ in 0..2 {
-                                push_fresh_ref(&mut current_state, &mut graph);
-                                current_depth += 1;
+                            for k in 0..2 {
+                                let item_var = residual_call!(
+                                    unpack_item_fn_idx,
+                                    CallFlavor::Plain,
+                                    majit_ir::RuntimeHelperKind::UnpackItem,
+                                    vec![super::flow::Constant::signed(k as i64).into()],
+                                    vec![pair_value.clone()],
+                                    vec![],
+                                    vec![Kind::Int, Kind::Ref],
+                                    ResKind::Ref,
+                                    py_pc as i64,
+                                );
+                                let item_value = item_var
+                                    .map(super::flow::FlowValue::from)
+                                    .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                                push_and_bump!(item_value, py_pc);
                             }
-                            emit_abort_permanent!(py_pc);
                         }
 
                         Instruction::PopExcept => {
@@ -15975,79 +16117,82 @@ impl CodeWriter {
                             }
                         }
 
-                        // BuildInterpolation: conditionally pops format_spec when (oparg & 1) != 0,
-                        // then pops 2 (value, expression_str) via build_tuple, pushes 1.
+                        // BuildInterpolation (PEP 750): conditionally pops format_spec
+                        // when `(oparg & 1) != 0`, then pops expression and value, and
+                        // delegates to `bh_build_interpolation_fn`.
                         // No spec: pops 2, pushes 1. Net: -1.
                         // With spec: pops 3, pushes 1. Net: -2.
-                        // pyopcode.rs `build_interpolation_op`.
                         Instruction::BuildInterpolation { format } => {
-                            let has_format_spec = (u32::from(format.get(op_arg)) & 1) != 0;
-                            if has_format_spec {
-                                pop_and_decr_depth(&mut current_state, &mut current_depth);
-                            }
-                            for _ in 0..2 {
-                                pop_and_decr_depth(&mut current_state, &mut current_depth);
-                            }
-                            push_fresh_ref(&mut current_state, &mut graph);
-                            current_depth += 1;
-                            // Portable in principle (PEP 750 t-strings build an
-                            // Interpolation object — an ordinary call), but no
-                            // residual is written yet: t-strings appear in
-                            // formatting code, not in hot loop bodies.
-                            emit_abort_permanent!(py_pc);
+                            let oparg_val = format.get(op_arg);
+                            let has_format_spec = (oparg_val & 1) != 0;
+                            let format_spec_value = if has_format_spec {
+                                let _ = emit_popvalue_ref!(current_depth, py_pc);
+                                pop_ref_or_fresh(&mut current_state, &mut graph)
+                            } else {
+                                null_stack_sentinel()
+                            };
+                            let _ = emit_popvalue_ref!(current_depth, py_pc);
+                            let expr_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            let _ = emit_popvalue_ref!(current_depth, py_pc);
+                            let val_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            emit_after_pops_live!(py_pc);
+                            let result_var = residual_call!(
+                                build_interpolation_fn_idx,
+                                CallFlavor::MayForce,
+                                vec![super::flow::Constant::signed(oparg_val as i64).into()],
+                                vec![val_value, expr_value, format_spec_value, frame_var.into()],
+                                vec![],
+                                vec![Kind::Int, Kind::Ref, Kind::Ref, Kind::Ref, Kind::Ref],
+                                ResKind::Ref,
+                                py_pc as i64,
+                            );
+                            let result_value = result_var
+                                .map(super::flow::FlowValue::from)
+                                .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                            push_and_bump!(result_value, py_pc);
                         }
 
-                        // BuildTemplate: pops 2, pushes 1. Net: -1.
+                        // BuildTemplate (PEP 750): pops interpolations (TOS), then
+                        // strings (TOS1), delegates to `bh_build_template_fn`,
+                        // pushes 1. Net: -1.
                         Instruction::BuildTemplate => {
-                            for _ in 0..2 {
-                                pop_and_decr_depth(&mut current_state, &mut current_depth);
-                            }
-                            push_fresh_ref(&mut current_state, &mut graph);
-                            current_depth += 1;
-                            // Portable in principle, unported for the same
-                            // reason as BUILD_INTERPOLATION above.
-                            emit_abort_permanent!(py_pc);
+                            let _ = emit_popvalue_ref!(current_depth, py_pc);
+                            let interpolations_value =
+                                pop_ref_or_fresh(&mut current_state, &mut graph);
+                            let _ = emit_popvalue_ref!(current_depth, py_pc);
+                            let strings_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            emit_after_pops_live!(py_pc);
+                            let result_var = residual_call!(
+                                build_template_fn_idx,
+                                CallFlavor::MayForce,
+                                vec![],
+                                vec![strings_value, interpolations_value, frame_var.into()],
+                                vec![],
+                                vec![Kind::Ref, Kind::Ref, Kind::Ref],
+                                ResKind::Ref,
+                                py_pc as i64,
+                            );
+                            let result_value = result_var
+                                .map(super::flow::FlowValue::from)
+                                .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                            push_and_bump!(result_value, py_pc);
                         }
 
                         // CallIntrinsic1: pops 1, pushes 1 (result may differ). Net: 0.
-                        // UnaryPositive (`+value`, pyopcode.rs `unary_positive`
-                        // → space.pos)
-                        // is lowered to the object-space `pos(value)` op, the
-                        // single-Ref FORMAT_SIMPLE shape (mirrors UNARY_INVERT);
-                        // the other intrinsics remain unported → abort_permanent.
+                        // UnaryPositive (`+value`) and ListToTuple lower through their
+                        // dedicated single-Ref object-space ops; StopIterationError is a
+                        // no-op; the remaining variants (`ImportStar`, `Print`,
+                        // `AsyncGenWrap`, PEP 695 typing intrinsics) delegate to
+                        // `bh_call_intrinsic_1_fn`.
                         Instruction::CallIntrinsic1 { func } => {
                             use pyre_interpreter::bytecode::IntrinsicFunction1;
-                            // UnaryPositive→`pos`, ListToTuple→`list_to_tuple`
-                            // are the two CALL_INTRINSIC_1 variants with a
-                            // residual; both are single-Ref→Ref.  The remaining
-                            // variants (import-star, async-gen-wrap, the PEP 695
-                            // type-param helpers) are def-time or error-path
-                            // only, so no residual has been written for them.
-                            //
-                            // `StopIterationError` is a no-op: `pyopcode.rs`
-                            // leaves the value on the stack unchanged, because
-                            // the PEP 479 conversion happens in the generator
-                            // machinery (`leak_generator_iteration`) rather
-                            // than at this opcode.  An opcode the interpreter
-                            // executes as a no-op has nothing to residualize
-                            // and nothing to bail for, so leave TOS alone and
-                            // let the trace carry on — the same treatment
-                            // `ExitInitCheck` gets.
-                            //
-                            // It is load-bearing for generators specifically:
-                            // the PEP 479 epilogue carries this opcode in 648
-                            // of the 649 generator/coroutine code objects in
-                            // `lib-python/3`, and a generator body always sits
-                            // inside an exception-table range, which widens the
-                            // loop-body prescan to the whole code object.  A
-                            // marker here therefore declined essentially every
-                            // generator frame, loop and epilogue alike.
-                            let opname = match func.get(op_arg) {
+                            let intrinsic = func.get(op_arg);
+                            let opname = match intrinsic {
                                 IntrinsicFunction1::UnaryPositive => Some("pos"),
                                 IntrinsicFunction1::ListToTuple => Some("list_to_tuple"),
                                 _ => None,
                             };
-                            if matches!(func.get(op_arg), IntrinsicFunction1::StopIterationError) {
+                            if matches!(intrinsic, IntrinsicFunction1::StopIterationError) {
                                 // TOS stays as it is — no pop, no fresh push.
                             } else if let Some(opname) = opname {
                                 let _val_reg = emit_popvalue_ref!(current_depth, py_pc);
@@ -16063,36 +16208,53 @@ impl CodeWriter {
                                 );
                                 push_and_bump!(result_value.into(), py_pc);
                             } else {
-                                let _ = current_state.stack.pop();
-                                push_fresh_ref(&mut current_state, &mut graph);
-                                emit_abort_permanent!(py_pc);
+                                let _val_reg = emit_popvalue_ref!(current_depth, py_pc);
+                                let val_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                                emit_after_pops_live!(py_pc);
+                                let result_var = residual_call!(
+                                    call_intrinsic_1_fn_idx,
+                                    CallFlavor::MayForce,
+                                    vec![
+                                        super::flow::Constant::signed(intrinsic as u8 as i64)
+                                            .into(),
+                                    ],
+                                    vec![val_value, frame_var.into()],
+                                    vec![],
+                                    vec![Kind::Int, Kind::Ref, Kind::Ref],
+                                    ResKind::Ref,
+                                    py_pc as i64,
+                                );
+                                let result_value = result_var
+                                    .map(super::flow::FlowValue::from)
+                                    .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                                push_and_bump!(result_value, py_pc);
                             }
                         }
 
-                        // CallIntrinsic2: variant-dependent stack effect.
-                        // SetFunctionTypeParams: pops type_params (TOS), leaves func. Net: -1.
-                        // Other variants: general pop 2, push 1. Net: -1.
-                        // pyopcode.rs `call_intrinsic_2`.
-                        //
-                        // Every variant is a PEP 695 / def-time intrinsic that
-                        // imports `_typing` and calls a Python helper, never a hot
-                        // loop body, so none carries a residual.
+                        // CallIntrinsic2: pops arg2 (TOS), pops arg1 (TOS1), delegates to
+                        // `bh_call_intrinsic_2_fn`, pushes 1. Net: -1 across every variant
+                        // (`SetFunctionTypeParams` mutates arg1 in place and returns it).
                         Instruction::CallIntrinsic2 { func } => {
-                            use pyre_interpreter::bytecode::IntrinsicFunction2;
-                            match func.get(op_arg) {
-                                IntrinsicFunction2::SetFunctionTypeParams => {
-                                    let _ = current_state.stack.pop(); // type_params only
-                                    current_depth = current_depth.saturating_sub(1);
-                                }
-                                _ => {
-                                    for _ in 0..2 {
-                                        pop_and_decr_depth(&mut current_state, &mut current_depth);
-                                    }
-                                    push_fresh_ref(&mut current_state, &mut graph);
-                                    current_depth += 1;
-                                }
-                            }
-                            emit_abort_permanent!(py_pc);
+                            let intrinsic = func.get(op_arg);
+                            let _ = emit_popvalue_ref!(current_depth, py_pc);
+                            let arg2_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            let _ = emit_popvalue_ref!(current_depth, py_pc);
+                            let arg1_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            emit_after_pops_live!(py_pc);
+                            let result_var = residual_call!(
+                                call_intrinsic_2_fn_idx,
+                                CallFlavor::MayForce,
+                                vec![super::flow::Constant::signed(intrinsic as u8 as i64).into()],
+                                vec![arg1_value, arg2_value, frame_var.into()],
+                                vec![],
+                                vec![Kind::Int, Kind::Ref, Kind::Ref, Kind::Ref],
+                                ResKind::Ref,
+                                py_pc as i64,
+                            );
+                            let result_value = result_var
+                                .map(super::flow::FlowValue::from)
+                                .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                            push_and_bump!(result_value, py_pc);
                         }
 
                         // GetLen: peeks obj (does NOT pop), pushes len. Net: +1.
@@ -16115,54 +16277,41 @@ impl CodeWriter {
                         }
 
                         // LoadSpecial: pops 1 (obj), pushes 2 (callable, self_or_null). Net: +1.
-                        // pyopcode.rs delegates to load_method for a fixed special-method name.
-                        //
-                        // Enter/Exit lower through the LOAD_ATTR method-form pipeline with the
-                        // bytecode's special-method discriminant instead of a co_names index.
-                        // AEnter/AExit remain a genuine async boundary (`async with` is not in
-                        // the RPython subset, and the downstream await/send path is unported).
-                        Instruction::LoadSpecial { method } => match method.get(op_arg) {
-                            SpecialMethod::Enter | SpecialMethod::Exit => {
-                                let method_kind_const: super::flow::FlowValue =
-                                    super::flow::Constant::signed(u32::from(op_arg) as i64).into();
-                                let _ = emit_popvalue_ref!(current_depth, py_pc);
-                                let obj_value = pop_ref_or_fresh(&mut current_state, &mut graph);
-                                emit_after_pops_live!(py_pc);
-                                let result_value = emit_frontend_load_special(
-                                    &mut graph,
-                                    &current_block.block(),
-                                    obj_value,
-                                    method_kind_const,
-                                    py_pc as i64,
-                                );
-                                current_state.stack.push(result_value.into());
-                                emit_pushvalue_ref!(
-                                    current_depth,
-                                    stack_base + current_depth,
-                                    result_value.into(),
-                                    py_pc
-                                );
-                                // `load_special` resolves the method through the
-                                // descriptor's `__get__`, so the pair's second half
-                                // is the NULL the interpreter's `load_special`
-                                // pushes, not a receiver — a compile-time constant,
-                                // the same one `PushNull` emits.
-                                current_state.stack.push(null_stack_sentinel());
-                                emit_pushvalue_ref_const!(
-                                    current_depth,
-                                    pyre_object::PY_NULL as i64,
-                                    py_pc
-                                );
-                            }
-                            SpecialMethod::AEnter | SpecialMethod::AExit => {
-                                pop_and_decr_depth(&mut current_state, &mut current_depth);
-                                push_fresh_ref(&mut current_state, &mut graph);
-                                current_depth += 1;
-                                push_fresh_ref(&mut current_state, &mut graph);
-                                current_depth += 1;
-                                emit_abort_permanent!(py_pc);
-                            }
-                        },
+                        // pyopcode.rs delegates to `load_special` for all four
+                        // `SpecialMethod` variants (`Enter`, `Exit`, `AEnter`, `AExit`);
+                        // `bh_load_special_fn` resolves all four via `load_special_resolve`.
+                        Instruction::LoadSpecial { .. } => {
+                            let method_kind_const: super::flow::FlowValue =
+                                super::flow::Constant::signed(u32::from(op_arg) as i64).into();
+                            let _ = emit_popvalue_ref!(current_depth, py_pc);
+                            let obj_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            emit_after_pops_live!(py_pc);
+                            let result_value = emit_frontend_load_special(
+                                &mut graph,
+                                &current_block.block(),
+                                obj_value,
+                                method_kind_const,
+                                py_pc as i64,
+                            );
+                            current_state.stack.push(result_value.into());
+                            emit_pushvalue_ref!(
+                                current_depth,
+                                stack_base + current_depth,
+                                result_value.into(),
+                                py_pc
+                            );
+                            // `load_special` resolves the method through the
+                            // descriptor's `__get__`, so the pair's second half
+                            // is the NULL the interpreter's `load_special`
+                            // pushes, not a receiver — a compile-time constant,
+                            // the same one `PushNull` emits.
+                            current_state.stack.push(null_stack_sentinel());
+                            emit_pushvalue_ref_const!(
+                                current_depth,
+                                pyre_object::PY_NULL as i64,
+                                py_pc
+                            );
+                        }
 
                         // LoadFromDictOrGlobals: pops 1 (dict), pushes 1 (result). Net: 0.
                         // Replace shadow value. `eval.rs`'s
@@ -16205,20 +16354,59 @@ impl CodeWriter {
                             push_and_bump!(result_value.into(), py_pc);
                         }
 
-                        // LoadFromDictOrDeref: structural adaptation — CPython pops dict,
-                        // pushes result (net 0). Pyre's trait default raises before stack
-                        // mutation (pyopcode.rs `load_from_dict_or_deref`), so this
-                        // models the intended CPython
-                        // shape, not current pyre runtime behavior.
-                        Instruction::LoadFromDictOrDeref { .. } => {
-                            let _ = current_state.stack.pop();
-                            push_fresh_ref(&mut current_state, &mut graph);
-                            // No residual is possible while the interpreter
-                            // itself raises here: the trait default
-                            // (`load_from_dict_or_deref`) never implements the
-                            // opcode, so
-                            // there is no value-level function to call.
-                            emit_abort_permanent!(py_pc);
+                        // LoadFromDictOrDeref(i): pops mapping, tries `mapping[name]`
+                        // then falls back to the cell/freevar slot (or globals/builtins
+                        // for the class-scope `__class__` collision). Net: 0.
+                        Instruction::LoadFromDictOrDeref { i } => {
+                            let idx = i.get(op_arg).as_usize();
+                            let _dict_reg = emit_popvalue_ref!(current_depth, py_pc);
+                            let dict_value = pop_ref_or_fresh(&mut current_state, &mut graph);
+                            emit_after_pops_live!(py_pc);
+                            let fallback_slot_idx =
+                                if pyre_interpreter::pyframe::class_scope_class_deref_is_name(
+                                    code, idx,
+                                ) {
+                                    pyre_interpreter::pyframe::class_scope_outer_class_freevar(code)
+                                } else {
+                                    Some(idx)
+                                };
+                            let (has_slot, slot_value) = match fallback_slot_idx {
+                                Some(slot_idx) => {
+                                    let slot_idx_const: super::flow::FlowValue =
+                                        super::flow::Constant::signed(slot_idx as i64).into();
+                                    let val =
+                                        super::flow::FlowValue::from(emit_graph_op_with_result(
+                                            &mut graph,
+                                            &current_block.block(),
+                                            "getarrayitem_vable_r",
+                                            vable_getarrayitem_ref_graph_args(
+                                                frame_var.into(),
+                                                slot_idx_const.into(),
+                                            ),
+                                            Kind::Ref,
+                                            py_pc as i64,
+                                        ));
+                                    (1i64, val)
+                                }
+                                None => (0i64, null_stack_sentinel()),
+                            };
+                            let result_var = residual_call!(
+                                load_from_dict_or_deref_fn_idx,
+                                CallFlavor::MayForce,
+                                vec![
+                                    super::flow::Constant::signed(idx as i64).into(),
+                                    super::flow::Constant::signed(has_slot).into(),
+                                ],
+                                vec![dict_value, slot_value, frame_var.into()],
+                                vec![],
+                                vec![Kind::Int, Kind::Int, Kind::Ref, Kind::Ref, Kind::Ref],
+                                ResKind::Ref,
+                                py_pc as i64,
+                            );
+                            let result_value = result_var
+                                .map(super::flow::FlowValue::from)
+                                .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                            push_and_bump!(result_value, py_pc);
                         }
 
                         // LOAD_DEREF: pushes the dereferenced cell value (+1).
@@ -16740,9 +16928,19 @@ impl CodeWriter {
                             }
                         }
 
-                        // Instructions that don't touch the operand stack (locals/cells only).
+                        // SETUP_ANNOTATIONS: ensures `__annotations__` exists in the
+                        // frame's locals mapping without touching the operand stack. Net: 0.
                         Instruction::SetupAnnotations => {
-                            emit_abort_permanent!(py_pc);
+                            residual_call!(
+                                setup_annotations_fn_idx,
+                                CallFlavor::MayForce,
+                                vec![],
+                                vec![frame_var.into()],
+                                vec![],
+                                vec![Kind::Ref],
+                                ResKind::Void,
+                                py_pc as i64,
+                            );
                         }
 
                         // ExitInitCheck: no-op in pyre. Net: 0.
@@ -25875,5 +26073,140 @@ def f(x):
         );
         assert!(mainjitcode.is_populated());
         assert_eq!(mainjitcode.jitcode.jitdriver_sd(), Some(0));
+    }
+
+    #[test]
+    fn f4_lowered_opcodes_compile_without_abort_permanent() {
+        // Helper to recursively collect a CodeObject and all nested CodeObjects
+        // from its constants table.
+        fn collect_codes(code: &CodeObject, out: &mut Vec<CodeObject>) {
+            out.push(code.clone());
+            for c in code.constants.iter() {
+                if let pyre_interpreter::bytecode::ConstantData::Code { code: nested } = c {
+                    collect_codes(nested, out);
+                }
+            }
+        }
+
+        fn compile_jitcode(code: &CodeObject) -> Arc<PyJitCode> {
+            let w_code = pyre_interpreter::box_code_constant(code).unwrap();
+            let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(w_code) };
+            let writer = CodeWriter::new();
+            writer.setup_jitdriver(crate::jit::call::JitDriverStaticData {
+                portal_graph: code_ptr,
+                mainjitcode: None,
+            });
+            writer.make_jitcodes();
+            writer
+                .callcontrol()
+                .find_compiled_jitcode_arc(code_ptr)
+                .expect("code object must produce a PyJitCode")
+        }
+
+        let cases = [
+            // CHECK_EG_MATCH + CALL_INTRINSIC_2(PrepReraiseStar)
+            (
+                "except_star",
+                "def f(x):\n    out = 0\n    try:\n        raise ExceptionGroup('g', [ValueError(x)])\n    except* ValueError as eg:\n        out = len(eg.exceptions)\n    return out\n",
+            ),
+            // BUILD_INTERPOLATION (plain + conversion/format_spec) + BUILD_TEMPLATE
+            ("tstring", "def f(x):\n    return t'a={x} b={x!r:>4}'\n"),
+            // CALL_INTRINSIC_1 (TypeVar / TypeAlias) + CALL_INTRINSIC_2 (SetFunctionTypeParams /
+            // TypeVarWithBound) + LOAD_FROM_DICT_OR_DEREF + SETUP_ANNOTATIONS
+            (
+                "pep695_and_annotations",
+                "def make(outer):\n    type Alias = list[int]\n    def g[T: int](v: T) -> T:\n        return v\n    class C[U]:\n        a: U = outer\n        b = a\n    return Alias, g, C\n",
+            ),
+            // SETUP_ANNOTATIONS (PEP 563 future-annotations class body)
+            (
+                "setup_annotations",
+                "from __future__ import annotations\nclass A:\n    x: int = 1\n",
+            ),
+            // CALL_INTRINSIC_1(ImportStar)
+            ("import_star", "from sys import *\n"),
+        ];
+
+        let mut saw_check_eg_match = false;
+        let mut saw_build_template = false;
+        let mut saw_build_interp = false;
+        let mut saw_intrinsic_1 = false;
+        let mut saw_intrinsic_2 = false;
+        let mut saw_load_from_dict_or_deref = false;
+        let mut saw_setup_annotations = false;
+
+        for (label, src) in cases {
+            let root = pyre_interpreter::compile_exec(src).expect("source must compile");
+            let mut all = Vec::new();
+            collect_codes(&root, &mut all);
+            for code in &all {
+                let mut arg_state = pyre_interpreter::OpArgState::default();
+                for unit in code.instructions.iter().copied() {
+                    let (ins, op_arg) = arg_state.get(unit);
+                    match ins {
+                        Instruction::CheckEgMatch => saw_check_eg_match = true,
+                        Instruction::BuildTemplate => saw_build_template = true,
+                        Instruction::BuildInterpolation { .. } => saw_build_interp = true,
+                        Instruction::CallIntrinsic1 { func }
+                            if !matches!(
+                                func.get(op_arg),
+                                pyre_interpreter::bytecode::IntrinsicFunction1::UnaryPositive
+                                    | pyre_interpreter::bytecode::IntrinsicFunction1::ListToTuple
+                                    | pyre_interpreter::bytecode::IntrinsicFunction1::StopIterationError
+                            ) =>
+                        {
+                            saw_intrinsic_1 = true;
+                        }
+                        Instruction::CallIntrinsic2 { .. } => saw_intrinsic_2 = true,
+                        Instruction::LoadFromDictOrDeref { .. } => {
+                            saw_load_from_dict_or_deref = true;
+                        }
+                        Instruction::SetupAnnotations => saw_setup_annotations = true,
+                        _ => {}
+                    }
+                }
+                let pyjit = compile_jitcode(code);
+                assert!(
+                    !pyjit.has_abort_opcode(),
+                    "case {label} ({}) must compile without abort_permanent",
+                    code.obj_name
+                );
+            }
+        }
+
+        assert!(saw_check_eg_match, "test must cover CheckEgMatch");
+        assert!(saw_build_template, "test must cover BuildTemplate");
+        assert!(saw_build_interp, "test must cover BuildInterpolation");
+        assert!(saw_intrinsic_1, "test must cover non-fast CallIntrinsic1");
+        assert!(saw_intrinsic_2, "test must cover CallIntrinsic2");
+        assert!(
+            saw_load_from_dict_or_deref,
+            "test must cover LoadFromDictOrDeref"
+        );
+        assert!(saw_setup_annotations, "test must cover SetupAnnotations");
+
+        // Verify LoadSpecial(AEnter | AExit) lowers to `load_special_fn`
+        // (even though the surrounding `async with` still carries async
+        // `GetAwaitable`/`Send` trace-boundary aborts).
+        let async_code = first_nested_function_code(
+            "async def f(cm):\n    async with cm as v:\n        return v\n",
+        );
+        let pyjit = compile_jitcode(&async_code);
+        let ops: Vec<_> =
+            pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
+        let load_special_ptr = crate::call_jit::bh_load_special_fn as *const () as i64;
+        let num_regs_i = pyjit.jitcode.num_regs_i();
+        let load_special_calls = ops
+            .iter()
+            .filter(|op| op.opname == "residual_call_ir_r")
+            .filter(|op| {
+                let fn_reg = pyjit.jitcode.code[op.pc + 1] as usize;
+                resolve_int_operand(fn_reg, num_regs_i, &pyjit.jitcode.constants_i, &[])
+                    == Some(load_special_ptr)
+            })
+            .count();
+        assert!(
+            load_special_calls >= 2,
+            "async with must lower both AEnter and AExit LoadSpecial to bh_load_special_fn, got {load_special_calls}"
+        );
     }
 }

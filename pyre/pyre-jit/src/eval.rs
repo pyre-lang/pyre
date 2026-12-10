@@ -14517,25 +14517,9 @@ fn unsupported_jit_shape_uncached(
     let mut arg_state = pyre_interpreter::OpArgState::default();
     let mut has_for_iter = false;
     for unit in code.instructions.iter().copied() {
-        let (instruction, op_arg) = arg_state.get(unit);
-        match instruction {
-            pyre_interpreter::Instruction::ForIter { .. } => has_for_iter = true,
-            pyre_interpreter::Instruction::CheckEgMatch => {
-                return (
-                    UnsupportedJitShape::CurrentFrameOnly,
-                    "FrameShape::CurrentFrameOnly/CheckEgMatch",
-                );
-            }
-            pyre_interpreter::Instruction::CallIntrinsic2 { func }
-                if func.get(op_arg)
-                    == pyre_interpreter::bytecode::IntrinsicFunction2::PrepReraiseStar =>
-            {
-                return (
-                    UnsupportedJitShape::CurrentFrameOnly,
-                    "FrameShape::CurrentFrameOnly/PrepReraiseStar",
-                );
-            }
-            _ => {}
+        let (instruction, _op_arg) = arg_state.get(unit);
+        if matches!(instruction, pyre_interpreter::Instruction::ForIter { .. }) {
+            has_for_iter = true;
         }
     }
     if has_for_iter {
