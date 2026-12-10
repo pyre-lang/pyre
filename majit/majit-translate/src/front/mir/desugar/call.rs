@@ -689,20 +689,6 @@ impl<'a> Lowering<'a> {
             .iter()
             .map(|op| operand_tyref(op).map(clone_tyref))
             .collect();
-        // Callee formals, captured before `call.func` moves into the
-        // call-shape match. Trait / function-pointer calls have no
-        // `FunDecl` inputs; the place type is the fallback ABI.
-        let call_formals: Vec<TyRef> = match &call.func {
-            CallFunc::Regular(RegularCall {
-                kind: CallKind::Fun(FunId::Regular { id }),
-                ..
-            }) => self
-                .llbc
-                .fn_by_id(*id)
-                .map(|fd| fd.signature.inputs.clone())
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
         // First argument's MIR-declared type, captured before the
         // operands are consumed — `reflexive_into_alias` compares it
         // against the destination type.
@@ -716,6 +702,25 @@ impl<'a> Lowering<'a> {
         // (`find_all_graphs`). A declared return with no reference or
         // pointer is `One` by type and skips callee lowering.
         let look_inside_fds = self.look_inside_call_fun_decls(&call.func, first_arg_ty.as_ref());
+        // Callee formals, captured before `call.func` moves into the
+        // call-shape match. A resolved trait call has the selected impl's
+        // FunDecl here; an unresolved multi-target or function-pointer call
+        // has no single formal list and keeps the place-type ABI.
+        let call_formals: Vec<TyRef> = if look_inside_fds.len() == 1 {
+            look_inside_fds[0].signature.inputs.clone()
+        } else {
+            match &call.func {
+                CallFunc::Regular(RegularCall {
+                    kind: CallKind::Fun(FunId::Regular { id }),
+                    ..
+                }) => self
+                    .llbc
+                    .fn_by_id(*id)
+                    .map(|fd| fd.signature.inputs.clone())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        };
         // `FunctionDesc.cachedgraph` specialize key: a Trait call's type
         // args live on the impl (`trait_impl_method`), not the empty
         // Call.generics the fixture (and Charon) often leaves behind.
@@ -1039,6 +1044,37 @@ impl<'a> Lowering<'a> {
         // A pair-slice Index argument forks the emit cursor
         // (`fork_in_bounds`); later ops and the close belong on that tail.
         bb_id = self.emit_bb(mir_bb);
+        // Rust inserts an implicit `Deref<Target = str>` when a rust-heap
+        // `String` actual is passed to an `&str` formal. In the RPython
+        // value model that is the same conversion explicit `as_str` /
+        // `deref` uses: `Repr.rtype_str` copies the `{cap, ptr, len}` header
+        // into StringRepr. This is the call-boundary counterpart of
+        // `HighLevelOp.convertvar`: decide from the declared formal and
+        // whether the SSA value already has StringRepr, without a callee-name
+        // or source-container special case.
+        for (index, formal) in call_formals.iter().enumerate() {
+            let formal_is_str =
+                tyref_strips_to_str(formal, self.llbc) || tyref_is_string_value(formal, self.llbc);
+            if formal_is_str
+                && let Some(actual) = args.get(index)
+                && self.var_is_str_repr(actual)
+                && !self.var_producer_has_str_value_type(actual)
+            {
+                let result = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+                stamp_as_rstr_str(&result);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(result.clone()),
+                    kind: OpKind::UnaryOp {
+                        op: "str".to_string(),
+                        operand: actual.clone(),
+                        result_ty: ValueType::Str,
+                    },
+                });
+                args[index] = result;
+            }
+        }
         let resolved_call_args = args.clone();
         let gc_mut_ref_sig = self.gc_mut_ref_signature(&call.func, &call_arg_tys);
         // Captured before `call.func` moves into the call-shape match.

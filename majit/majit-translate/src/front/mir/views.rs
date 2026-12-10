@@ -755,6 +755,14 @@ impl<'a> Lowering<'a> {
         {
             return true;
         }
+        self.var_producer_has_str_value_type(var)
+    }
+
+    /// Whether the SSA producer publishes `SomeString`, independently of a
+    /// low-level StringRepr stamp. Call-argument conversion uses this form:
+    /// a rust-heap header may already carry its destination concretetype but
+    /// still needs the annotation-level `Repr.rtype_str` operation.
+    pub(in crate::front::mir) fn var_producer_has_str_value_type(&self, var: &Variable) -> bool {
         let Some((block_id, idx)) = resolve_to_producer_op(&self.graph, var) else {
             return false;
         };
@@ -1912,6 +1920,20 @@ impl<'a> Lowering<'a> {
                 let root = root.clone();
                 return self.cast_ref_word(mir_bb, value, &root);
             }
+            // A string item is stored in a reference-word slice as GCREF and
+            // recast to StringRepr at the external list boundary
+            // (`rlist.py` `AbstractBaseListRepr.recast`).
+            (ValueType::Ref(None), ValueType::Str) => {
+                let bb_id = self.emit_bb(mir_bb);
+                let cast = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(cast.clone()),
+                    kind: crate::model::cast_instance_call_result("str", value, ValueType::Str),
+                });
+                return cast;
+            }
             (ValueType::Ref(Some(from_root)), ValueType::Ref(Some(to_root)))
                 if from_root != to_root =>
             {
@@ -1946,6 +1968,9 @@ impl<'a> Lowering<'a> {
         item_ty: ValueType,
         ty: &TyRef,
     ) -> ValueType {
+        if tyref_raw_ptr_pointee_is_string_value(ty, self.llbc) {
+            return ValueType::Str;
+        }
         match item_ty {
             ValueType::Ref(None) => ValueType::Ref(
                 registered_gc_ptr_class_root_with(

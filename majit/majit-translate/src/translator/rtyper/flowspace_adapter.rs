@@ -11998,6 +11998,11 @@ mod tests {
             for block in &graph.blocks {
                 for op in &block.operations {
                     if op.result.as_ref() == Some(arg) {
+                        if let OpKind::UnaryOp { op, operand, .. } = &op.kind
+                            && op == "str"
+                        {
+                            return format!("str({})", walk(graph, operand, depth + 1));
+                        }
                         return describe_op_kind(&op.kind);
                     }
                 }
@@ -12055,9 +12060,12 @@ mod tests {
                     continue;
                 };
                 let desc = describe_strlen_arg_producer(graph, arg);
-                let is_utf8_read = desc == "FunctionPath w_str_get_wtf8 ty=Str";
-                let is_instance_input =
-                    desc.starts_with("Input ") && desc.contains("class_root=Some");
+                let is_utf8_read = matches!(
+                    desc.as_str(),
+                    "FunctionPath w_str_get_wtf8 ty=Str"
+                        | "str(FunctionPath w_str_get_wtf8 ty=Str)"
+                );
+                let is_instance_input = desc.contains("Input ") && desc.contains("class_root=Some");
                 sites.push((desc, is_utf8_read, is_instance_input));
             }
         }
@@ -12074,8 +12082,8 @@ mod tests {
     ///
     /// `w_str_cut`'s `piece: &Wtf8` is already a one-word STR
     /// (`rtype_len` / `ll_strlen`). That parameter stays a STR view at
-    /// its definition, so `piece.len()` plants `__strlen` on the STR
-    /// Input rather than converting to a window first.
+    /// its definition; an implicit string-formal conversion may restamp it
+    /// through `Repr.rtype_str`, but must not turn it into an Instance.
     #[test]
     fn strlen_arg_at_real_w_str_get_wtf8_sites_is_the_utf8_field() {
         let path = concat!(
@@ -12108,12 +12116,14 @@ mod tests {
         let not_str_owner: Vec<_> = all_sites
             .iter()
             .filter(|(_, desc, is_utf8_read, _)| {
-                !*is_utf8_read && desc.as_str() != "Input ty=Str class_root=None"
+                !*is_utf8_read
+                    && desc.as_str() != "Input ty=Str class_root=None"
+                    && desc.as_str() != "str(Input ty=Str class_root=None)"
             })
             .collect();
         assert!(
             not_str_owner.is_empty(),
-            "__strlen argument is neither a w_str_get_wtf8 call nor a STR Input at: {not_str_owner:?}"
+            "__strlen argument is not a StringRepr producer at: {not_str_owner:?}"
         );
         for name in ["w_str_cut", "str_byte_window"] {
             assert!(

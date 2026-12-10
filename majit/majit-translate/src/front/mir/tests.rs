@@ -3110,6 +3110,20 @@ pub(in crate::front::mir) fn lower_object_fn(name_path: &str) -> crate::model::F
     })
 }
 
+/// Lower one interpreter function by its full declaration path.
+fn lower_interpreter_fn(name_path: &str) -> crate::model::FunctionGraph {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    crate::test_support::with_shared_lowering(llbc, |context| {
+        let fd = llbc
+            .iter_local_fns()
+            .find(|fd| fd.item_meta.name_path_str() == name_path)
+            .unwrap_or_else(|| panic!("{name_path} in interpreter LLBC"));
+        super::lower_fun_decl(context, fd)
+            .unwrap_or_else(|err| panic!("lower {name_path}: {err:?}"))
+    })
+}
+
 pub(in crate::front::mir) fn calls_leaf(graph: &crate::model::FunctionGraph, leaf: &str) -> bool {
     use crate::model::{CallTarget, OpKind};
     graph
@@ -82947,6 +82961,102 @@ fn bytes_getitem_erases_items_block_list_before_str_view() {
         })),
         "getitem recasts the GCREF word onto str; ops={ops:?}"
     );
+}
+
+/// `boxed_from_bytes` / `boxed_from_ascii` index a host slice whose element
+/// is a pointer to the rstr value. The pointer-word storage is internal; the
+/// projected item remains `SomeString`, as in
+/// `rlist.py` `AbstractBaseListRepr.recast`.
+#[test]
+fn raw_string_pointer_slice_index_preserves_string_item() {
+    for name in [
+        "pyre_object::listobject::boxed_from_bytes",
+        "pyre_object::listobject::boxed_from_ascii",
+    ] {
+        let graph = lower_object_fn(name);
+        let ops = graph_ops(&graph);
+        assert!(
+            ops.iter().any(|op| {
+                crate::model::cast_instance_root(&op.kind) == Some("str")
+                    && matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            result_ty: ValueType::Str,
+                            args,
+                            ..
+                        } if args.first().and_then(LinkArg::as_variable).is_some_and(|item| {
+                            ops.iter().any(|producer| {
+                                producer.result.as_ref() == Some(item)
+                                    && matches!(
+                                        &producer.kind,
+                                        OpKind::Call {
+                                            target: CallTarget::FunctionPath { segments, .. },
+                                            result_ty: ValueType::Ref(None),
+                                            ..
+                                        } if segments.last().is_some_and(|s| s == "ll_slice_getitem_fast_r")
+                                    )
+                            })
+                        })
+                    )
+            }),
+            "{name} must recast its reference-word item to SomeString; ops={ops:?}"
+        );
+    }
+}
+
+/// A rust-heap `String` actual passed to an `&str` formal must run
+/// `Repr.rtype_str`, leaving StringRepr at the mapping boundary.
+#[test]
+fn rust_string_actual_to_str_formal_recasts_to_stringrepr() {
+    for name in [
+        "pyre_interpreter::pyframe::<Impl>::locals2fast",
+        "pyre_interpreter::pyframe::<Impl>::fast2locals",
+        "pyre_interpreter::pyframe::<Impl>::frame_locals_proxy_snapshot",
+    ] {
+        let graph = lower_interpreter_fn(name);
+        let ops = graph_ops(&graph);
+        let calls: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|leaf| {
+                    matches!(
+                        leaf.as_str(),
+                        "finditem_str_object" | "setitem_str_object" | "delitem_str_object"
+                    )
+                }) =>
+                {
+                    Some(args)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!calls.is_empty(), "{name} must call a string-key helper");
+        for args in calls {
+            let name_arg = args
+                .get(1)
+                .and_then(LinkArg::as_variable)
+                .unwrap_or_else(|| panic!("{name}: mapping helper has a name arg"));
+            assert!(
+                ops.iter().any(|producer| {
+                    producer.result.as_ref() == Some(name_arg)
+                        && matches!(
+                            &producer.kind,
+                            OpKind::UnaryOp {
+                                op,
+                                result_ty: ValueType::Str,
+                                ..
+                            } if op == "str"
+                        )
+                }),
+                "{name} must pass the call-boundary StringRepr recast; graph={}",
+                graph.dump()
+            );
+        }
+    }
 }
 
 /// Negative: an object-item array keeps `[PyObject]` and does not dest-Str

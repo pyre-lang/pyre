@@ -6544,6 +6544,15 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, 
         Some(&[]),
         LowLevelType::Void,
     ),
+    // `lloperation.py` `LL_OPERATIONS` keeps the `gc_thread_*` operations
+    // opaque to annotation.  This poll likewise enters runtime-mutable
+    // collector synchronization state and therefore has no translated graph.
+    (
+        &["majit_gc", "gc_sync", "safepoint_poll"],
+        &[],
+        Some(&[]),
+        LowLevelType::Void,
+    ),
     (
         &["majit_ir", "eval_breaker_word", "load"],
         &[],
@@ -28230,6 +28239,7 @@ mod tests {
         for segments in [
             ["majit_ir", "eval_breaker_word", "set_gc_interp"].as_slice(),
             ["majit_ir", "eval_breaker_word", "load"].as_slice(),
+            ["majit_gc", "gc_sync", "safepoint_poll"].as_slice(),
             ["majit_gc", "shadow_stack", "slot_from_cached"].as_slice(),
             ["majit_gc", "shadow_stack", "cache_root_stack_slot"].as_slice(),
             ["majit_gc", "shadow_stack", "shadow_stack_slot"].as_slice(),
