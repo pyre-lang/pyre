@@ -229,6 +229,8 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::hash_w_strict
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::index_c_int_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::index_int_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::index_int_w_preserve_negative
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::instance_dict_does_not_shadow
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::instance_dict_does_not_shadow_wtf8
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::instance_getattr_hook_or_err
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::instance_getattr_hook_or_err_wtf8
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::int_w
@@ -243,6 +245,7 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::len_slot
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::len_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::length_hint
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::list_descr_delitem
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::load_method_fast_path
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::load_special_resolve
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::lookup_special
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::module_getattr_fallback
@@ -266,6 +269,7 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::set
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setattr_str
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_bytearray
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_bytearray_slice
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_instance
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_list
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_slot
@@ -470,7 +474,9 @@ two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::load_special__AccessD
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::load_super_attr_with__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::map_add__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::match_keys__AccessDirect_None
+two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::pin
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::print_expr__AccessDirect_None
+two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::raise_varargs::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::raise_varargs__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::reraise::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::reraise__AccessDirect_None
@@ -494,7 +500,11 @@ two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unary_positive__Acces
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unpack_ex__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unpack_sequence__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::with_except_start__AccessDirect_None
+two-phase-annotate-skipped	pyre_interpreter::eval::attach_raise_cause
+two-phase-annotate-skipped	pyre_interpreter::eval::attach_raise_cause::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::eval::eval_frame_plain_with_resume
+two-phase-annotate-skipped	pyre_interpreter::eval::handle_operation_error_attach_tb
+two-phase-annotate-skipped	pyre_interpreter::eval::handle_operation_error_attach_tb__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::instantiate_raised_class
 two-phase-annotate-skipped	pyre_interpreter::eval::load_super_attr_value_w__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::normalize_raise_cause
@@ -508,7 +518,10 @@ two-phase-annotate-skipped	pyre_interpreter::eval::with_except_start_values
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_c_call_return_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_trace__AccessDirect_None
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_only_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_only_trace__AccessDirect_None
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_trace_after_exception
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_trace_after_exception__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::c_call_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::c_exception_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::c_return_trace
@@ -519,6 +532,7 @@ two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::leave
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::leaveframe_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::repr_active_leave_at
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::return_trace
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::run_trace_func
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::run_trace_func__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::take_pending_loop_exit
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::app_profile_call
@@ -1821,6 +1835,7 @@ two-phase-rtype-skipped	pyre_interpreter::call::fill_user_function_args
 two-phase-rtype-skipped	pyre_interpreter::error::<Impl>::clean_strerror
 two-phase-rtype-skipped	pyre_interpreter::eval::<Impl>::delete_fast__AccessDirect_None
 two-phase-rtype-skipped	pyre_interpreter::eval::<Impl>::load_local_checked_value__AccessDirect_None
+two-phase-rtype-skipped	pyre_interpreter::executioncontext::<Impl>::leaveframe_trace::<Impl>::call_once
 two-phase-rtype-skipped	pyre_interpreter::executioncontext::<Impl>::setllprofile
 two-phase-rtype-skipped	pyre_interpreter::gateway::builtin_code_fn_eq
 two-phase-rtype-skipped	pyre_interpreter::pyframe::deref_name_and_kind

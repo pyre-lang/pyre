@@ -8568,8 +8568,8 @@ impl<'a> Lowering<'a> {
         let option_owner = tagged_owners.as_ref().map(|(o, _, _)| o.clone());
         let some_owner = tagged_owners.as_ref().map(|(_, s, _)| s.clone());
         let payload_ty = tagged_owners.as_ref().map(|(_, _, t)| t.clone());
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some")?;
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None")?;
         let option_owner_some = option_owner.clone();
         let payload = payload.clone();
         self.close_call_diamond(
@@ -9116,8 +9116,8 @@ impl<'a> Lowering<'a> {
         };
         let int_null = self.option_niche_int_null(dest_ty);
         let null_cast = self.option_niche_null_cast(dest_ty);
-        let none_vsid = self.stamp_variant_vsid(&receiver_ty, "None");
-        let some_vsid = self.stamp_variant_vsid(&receiver_ty, "Some");
+        let none_vsid = self.stamp_variant_vsid(&receiver_ty, "None")?;
+        let some_vsid = self.stamp_variant_vsid(&receiver_ty, "Some")?;
         let bb_id = self.emit_bb(mir_bb);
         let disc = emit_enum_disc_read(
             &mut self.graph,

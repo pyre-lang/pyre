@@ -16352,9 +16352,19 @@ fn remint_call_as_payload(
 ) -> Variable {
     // `Variable.copy` keeps a CCHARP stamp on `r`; overlay then publishes
     // the payload kind without dropping a matching lltype
-    // (`set_concretetype_of_inline`).
+    // (`set_concretetype_of_inline`). A `ValueType::Str` payload is
+    // `rstr.STR` (`STRPTR`), not generic `OBJECTPTR`, so downstream phis
+    // (`install_payload_phis` `copy_concretetype`) and `jtransform`
+    // (`operand_is_rstr_str`) preserve StringRepr even on annotate-skipped
+    // graphs.
     let payload = r.copy();
-    FunctionGraph::set_concretetype_of_inline(&payload, concrete_type_of_value(&payload_ty));
+    if matches!(payload_ty, ValueType::Str) {
+        payload.set_concretetype(Some(
+            crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone(),
+        ));
+    } else {
+        FunctionGraph::set_concretetype_of_inline(&payload, concrete_type_of_value(&payload_ty));
+    }
     let Some(op) = graph.blocks[block]
         .operations
         .iter_mut()

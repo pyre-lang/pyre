@@ -15472,7 +15472,9 @@ impl<'a> Lowering<'a> {
                     index: 0,
                     transparent: false,
                 }),
-                n => Err(format!("Option<Vec> aggregate has {n} operands")),
+                n => Err(LowerError::Unsupported(format!(
+                    "Option<Vec> aggregate has {n} operands"
+                ))),
             };
         }
         // A `repr(transparent)` aggregate is its one sized field.

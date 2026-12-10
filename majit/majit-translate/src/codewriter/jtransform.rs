@@ -22122,7 +22122,46 @@ fn operand_is_rstr_str_visited(
     }
     visited.push(var.id());
     let Some((bid, idx)) = crate::front::mir::resolve_to_producer_op(graph, var) else {
-        return false;
+        // A block `inputarg` (e.g. a `ValueType::Str` value carried across a
+        // branch or a `Result<&str, PyError>` normal-exit edge) has no
+        // producer op in its own block. Check every non-self incoming link
+        // argument at that inputarg slot (`rstr.py AbstractStringRepr.ll_str`).
+        let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
+            block
+                .inputargs
+                .iter()
+                .position(|a| a.id() == var.id())
+                .map(|pos| (block.id, pos))
+        }) else {
+            return false;
+        };
+        let mut saw_edge = false;
+        for block in &graph.blocks {
+            for link in &block.exits {
+                if link.target != owner {
+                    continue;
+                }
+                let Some(arg) = link.args.get(pos) else {
+                    return false;
+                };
+                match arg {
+                    crate::model::LinkArg::Value(v) if v.id() == var.id() => {}
+                    crate::model::LinkArg::Value(v) => {
+                        saw_edge = true;
+                        if !operand_is_rstr_str_visited(graph, v, visited) {
+                            return false;
+                        }
+                    }
+                    crate::model::LinkArg::Const(c)
+                        if matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_)) =>
+                    {
+                        saw_edge = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        return saw_edge;
     };
     let Some(block) = graph.blocks.iter().find(|b| b.id == bid) else {
         return false;
@@ -50549,6 +50588,58 @@ mod tests {
                 assert_eq!(opname, "copystrcontent");
             }
             other => panic!("expected copystrcontent, got {other:?}"),
+        }
+    }
+
+    /// A `ValueType::Str` value carried across a branch into a block
+    /// `inputarg` (as in `execute_load_attr` after `getname_u(name_idx)?` +
+    /// `if attr.is_method()`) still classifies as `rstr.STR` even when its
+    /// `concretetype` is `OBJECTPTR`, so `UnaryOp { op: "str" }` rewrites to
+    /// `Identity` rather than `abort_unwired_ref_result` (`BC_ABORT` + NULL).
+    #[test]
+    fn unary_str_of_block_inputarg_from_str_call_is_identity() {
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("execute_load_attr_str_phi");
+        let call_res = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["getname_u"]),
+                    args: vec![],
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        call_res.set_concretetype(Some(OBJECTPTR.clone()));
+        let phi = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        phi.set_concretetype(Some(OBJECTPTR.clone()));
+        let join = graph.create_block();
+        graph.block_mut(join).inputargs.push(phi.clone());
+        let str_res = graph
+            .push_op_var(
+                join,
+                OpKind::UnaryOp {
+                    op: "str".into(),
+                    operand: phi.clone(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_goto(graph.startblock, join, vec![call_res]);
+        graph.set_return(join, Some(str_res.clone()));
+
+        assert!(
+            operand_is_rstr_str(&graph, &phi),
+            "block inputarg fed by Call(ValueType::Str) is rstr STR"
+        );
+        let op = graph.block(join).operations[0].clone();
+        match transformer.rewrite_operation(&op, "execute_load_attr_str_phi", &mut graph) {
+            RewriteResult::Identity(v) => assert_eq!(v.id(), phi.id()),
+            _ => panic!("expected Identity(phi) for UnaryOp str over ValueType::Str phi"),
         }
     }
 

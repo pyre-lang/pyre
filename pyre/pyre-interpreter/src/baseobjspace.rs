@@ -8103,12 +8103,18 @@ pub fn getattr_str_impl(
             // (unittest._WritelnDecorator, pathlib, etc.).
             // `_PyObject_LookupAttr` (`suppress`): the hook still runs; the
             // absent result is `Ok(null)` so the AttributeError is not built.
-            // `try_instance_getattr_hook` can collect; reload `w_type` from
+            // `invoke_instance_getattr_hook` can collect; reload `w_type` from
             // its slot (`shadowstack.py` `expand_pop_roots`).
-            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             let w_type = pyre_object::gc_roots::shadow_stack_get(w_type_slot);
-            if let Some(result) = unsafe { try_instance_getattr_hook(w_type, obj, name) } {
-                return result;
+            if let Some(getattr_fn) = unsafe { lookup_in_type_where(w_type, "__getattr__") } {
+                return unsafe {
+                    invoke_instance_getattr_hook(
+                        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                        getattr_fn,
+                        name,
+                    )
+                };
             }
             if suppress {
                 return Ok(pyre_object::PY_NULL);
@@ -9430,33 +9436,32 @@ unsafe fn module_getattr_fallback(
     instance_getattr_hook_or_err(w_type, obj, name, err)
 }
 
-/// Call `__getattr__` when the type defines it. `None` means there is no
-/// hook, so the caller emits the terminal miss — `Ok(null)` when `suppress`,
-/// otherwise AttributeError. Used before constructing that error so
-/// `_PyObject_LookupAttr` does not build one to throw away.
+/// Invoke a resolved `__getattr__` descriptor on an instance.
+/// `descroperation.py` `_handle_getattribute` looks up `__getattr__` at the
+/// miss site (`lookup_in_type_where`) and calls `space.get_and_call_function`
+/// when present. Splitting the lookup from the invocation keeps the lookup
+/// elidable and gives the residual call a plain `PyResult` ABI instead of
+/// `Option<PyResult>`.
 /// Residual: `get` / `property_no_accessor` / `py_repr_wtf8` are unlowered.
 #[majit_macros::dont_look_inside]
-unsafe fn try_instance_getattr_hook(
+unsafe fn invoke_instance_getattr_hook(
     w_type: PyObjectRef,
     obj: PyObjectRef,
+    getattr_fn: PyObjectRef,
     name: &str,
-) -> Option<PyResult> {
+) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let live = pyre_object::gc_roots::pin_roots(&[w_type, obj]);
-    let getattr_fn =
-        lookup_in_type_where(pyre_object::gc_roots::shadow_stack_get(live), "__getattr__")?;
-    let hook_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(getattr_fn);
+    let live = pyre_object::gc_roots::pin_roots(&[w_type, obj, getattr_fn]);
     let name_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
     // objspace.py `space.get_and_call_function(w_descr, w_obj, w_name)` —
     // bind `__getattr__` through `__get__`.
-    Some(get_and_call_function(
-        pyre_object::gc_roots::shadow_stack_get(hook_slot),
+    get_and_call_function(
+        pyre_object::gc_roots::shadow_stack_get(live + 2),
         pyre_object::gc_roots::shadow_stack_get(live + 1),
         pyre_object::gc_roots::shadow_stack_get(live),
         &[pyre_object::gc_roots::shadow_stack_get(name_slot)],
-    ))
+    )
 }
 
 /// Metaclass `__getattr__` walk used on a type-receiver terminal miss,
@@ -11146,9 +11151,14 @@ pub(crate) fn object_getattr_miss(
         // before `attribute_error_with_context` runs.
         if call_getattr
             && let Some(w_type) = w_type
-            && let Some(result) = try_instance_getattr_hook(w_type.as_ptr(), obj, name)
+            && let Some(getattr_fn) = lookup_in_type_where(w_type.as_ptr(), "__getattr__")
         {
-            return result;
+            return invoke_instance_getattr_hook(
+                w_type.as_ptr(),
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                getattr_fn,
+                name,
+            );
         }
         if suppress {
             return Ok(pyre_object::PY_NULL);

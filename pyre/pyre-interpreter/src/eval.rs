@@ -2389,7 +2389,7 @@ pub fn handle_operation_error_attach_tb(
 #[majit_macros::dont_look_inside]
 pub fn handle_operation_error_unwind(
     frame: &mut PyFrame,
-    err: &mut PyError,
+    mut err: PyError,
     next_instr: &mut usize,
 ) -> bool {
     // Everything below allocates before it touches the frame again:
@@ -2574,7 +2574,16 @@ pub fn handle_exception_with_context(
             }
         }
     }
-    handle_operation_error_unwind(unsafe { &mut *frame_anchor.live() }, err, next_instr)
+    let _err_roots = pyre_object::gc_roots::push_roots();
+    let err_slot = err.pin(&_err_roots);
+    err.reload(&_err_roots, err_slot);
+    let handled = handle_operation_error_unwind(
+        unsafe { &mut *frame_anchor.live() },
+        err.clone(),
+        next_instr,
+    );
+    err.reload(&_err_roots, err_slot);
+    handled
 }
 
 enum FrameResume {

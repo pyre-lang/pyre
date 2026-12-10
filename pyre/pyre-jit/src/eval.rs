@@ -16108,7 +16108,7 @@ macro_rules! portal_handle_operation_error {
             attach_ok
                 && pyre_interpreter::eval::handle_operation_error_unwind(
                     unsafe { &mut *$f },
-                    &mut $err,
+                    $err.clone(),
                     &mut $next_instr,
                 )
         }

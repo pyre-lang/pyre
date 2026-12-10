@@ -963,6 +963,38 @@ override_enum_arg!(
     ResumedFrameOnly
 );
 
+/// Residual ABI for `eval::handle_bytecode_record_context`.
+/// `dont_look_inside` (`pyopcode.py PyFrame.handle_bytecode`) residual-calls
+/// it from `eval_loop_jit`. The lowered caller passes the `PyError` GC
+/// handle word directly (`address.rs` `unwrap_residual_gc_mut_ref`), not a
+/// stack-slot pointer; `ContextSource` is a fieldless enum word and the
+/// result is `bool` widened to `i64` (`descr.py CallDescr.create_call_stub`).
+extern "C" fn eval_handle_bytecode_record_context_word(err: i64, context_source: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::eval_handle_bytecode_record_context_word");
+    let mut err_h = crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef);
+    crate::eval::handle_bytecode_record_context(&mut err_h, context_source_arg(context_source))
+        as i64
+}
+
+/// Residual ABI for `eval::handle_operation_error_unwind`.
+/// `dont_look_inside` (`pyopcode.py PyFrame.handle_operation_error`)
+/// residual-calls it from `eval_loop_jit`. `err` arrives as the `PyError`
+/// carrier word (`eval_handle_operation_error_attach_tb_word`), `next_instr`
+/// as the raw-spilled out-parameter slot, and the result is `bool` widened
+/// to `i64` (`descr.py CallDescr.create_call_stub`).
+extern "C" fn eval_handle_operation_error_unwind_word(
+    frame: i64,
+    err: i64,
+    next_instr: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::eval_handle_operation_error_unwind_word");
+    crate::eval::handle_operation_error_unwind(
+        unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) },
+        crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef),
+        unsafe { &mut *(next_instr as usize as *mut usize) },
+    ) as i64
+}
+
 /// Residual ABI for `eval::handle_exception_with_context`.
 /// `dont_look_inside` (`pyopcode.py handle_operation_error`) residual-calls
 /// it from `handle_exception`. `ContextSource` is a fieldless enum (one
@@ -4850,6 +4882,18 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::eval::set_in_flight_exception",
         "pyre_interpreter::set_in_flight_exception",
         crate::eval::set_in_flight_exception,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_bytecode_record_context",
+        "pyre_interpreter::handle_bytecode_record_context",
+        eval_handle_bytecode_record_context_word,
+    );
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_operation_error_unwind",
+        "pyre_interpreter::handle_operation_error_unwind",
+        eval_handle_operation_error_unwind_word,
     );
     // `handle_exception_with_context` is `dont_look_inside`; without a
     // host address the residual from `handle_exception` stays a

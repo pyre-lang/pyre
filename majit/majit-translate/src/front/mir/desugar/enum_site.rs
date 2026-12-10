@@ -1870,8 +1870,7 @@ impl<'a> Lowering<'a> {
                         site.result_owner = option_owner;
                         site.result_tag1_owner = some_owner;
                         site.result_payload1_ty = payload_ty.clone();
-                        site.result_payload1_class =
-                            self.option_payload_instance_class_root(&dest);
+                        site.result_payload1_class = self.option_payload_instance_class_root(&dest);
                         site.result_niche = self.tyref_is_niche_option_ptr(&dest);
                         site.result_option_of_rust_vec =
                             tyref_option_of_rust_vec_item_kind(&dest, self.llbc).is_some();
