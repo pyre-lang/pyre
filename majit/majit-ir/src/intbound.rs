@@ -1564,6 +1564,42 @@ impl IntBoundRc {
         unsafe { self.ptr.as_ref().value.borrow_mut() }
     }
 
+    /// Borrow the inner `IntBound` directly from a raw [`Self::into_raw`]
+    /// pointer without bumping or decrementing the reference count.
+    ///
+    /// # Safety
+    /// `inner` must be a live pointer previously returned by [`Self::into_raw`]
+    /// whose owner (e.g. a `_forwarded` slot) keeps it alive for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn borrow_raw<'a>(inner: *const ()) -> std::cell::Ref<'a, IntBound> {
+        let ptr = inner.cast::<IntBoundInner>();
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            // SAFETY: caller guarantees `inner` points to a live `IntBoundInner`.
+            unsafe { (*ptr).strong.get() != RELEASED_STRONG },
+            "use of a released IntBound"
+        );
+        // SAFETY: caller guarantees `inner` stays alive for `'a`.
+        unsafe { (*ptr).value.borrow() }
+    }
+
+    /// Mutable counterpart of [`Self::borrow_raw`].
+    ///
+    /// # Safety
+    /// Same as [`Self::borrow_raw`].
+    #[inline(always)]
+    pub(crate) unsafe fn borrow_mut_raw<'a>(inner: *const ()) -> std::cell::RefMut<'a, IntBound> {
+        let ptr = inner.cast::<IntBoundInner>();
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            // SAFETY: caller guarantees `inner` points to a live `IntBoundInner`.
+            unsafe { (*ptr).strong.get() != RELEASED_STRONG },
+            "use of a released IntBound"
+        );
+        // SAFETY: caller guarantees `inner` stays alive for `'a`.
+        unsafe { (*ptr).value.borrow_mut() }
+    }
+
     #[inline(always)]
     pub(crate) fn debug_assert_live(&self) {
         #[cfg(debug_assertions)]

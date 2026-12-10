@@ -2184,12 +2184,12 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
                 _ => true,
             };
         }
-        match box_.ptr_info().as_deref() {
+        box_.with_ptr_info(|info| match info {
             Some(crate::optimizeopt::info::PtrInfo::Constant(gcref)) => {
                 !OptContext::ref_addr_is_stack_resident(gcref.0)
             }
             _ => false,
-        }
+        })
     }
 
     fn get_const(&self, box_: &Operand) -> (i64, majit_ir::Type) {
@@ -2197,14 +2197,14 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
         if let Some(value) = box_.const_value() {
             return const_value_as_word(value);
         }
-        match box_.ptr_info().as_deref() {
+        box_.with_ptr_info(|info| match info {
             Some(crate::optimizeopt::info::PtrInfo::Constant(gcref)) => {
                 (gcref.0 as i64, majit_ir::Type::Ref)
             }
             // resume.py getconst is only called after is_const. Keep the
             // existing unrecognized-box contract instead of panicking.
             _ => (0, majit_ir::Type::Int),
-        }
+        })
     }
 
     fn get_type(&self, opref: OpRef) -> majit_ir::Type {
@@ -2225,178 +2225,144 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
     fn is_virtual_ref(&self, box_: &Operand) -> bool {
         // resume.py _number_boxes reads getptrinfo on its resolved box.
         debug_assert!(box_.same_box(&box_.get_box_replacement(false)));
-        box_.ptr_info().is_some_and(|info| info.is_virtual())
+        box_.with_ptr_info(|info| info.is_some_and(|p| p.is_virtual()))
     }
 
     fn is_virtual_raw(&self, box_: &Operand) -> bool {
         debug_assert!(box_.same_box(&box_.get_box_replacement(false)));
-        box_.ptr_info().is_some_and(|info| {
+        box_.with_ptr_info(|info| {
             matches!(
-                &*info,
-                crate::optimizeopt::info::PtrInfo::VirtualRawBuffer(_)
-                    | crate::optimizeopt::info::PtrInfo::VirtualRawSlice(_)
+                info,
+                Some(
+                    crate::optimizeopt::info::PtrInfo::VirtualRawBuffer(_)
+                        | crate::optimizeopt::info::PtrInfo::VirtualRawSlice(_)
+                )
             )
         })
     }
 
     fn has_known_class(&self, box_: &Operand) -> bool {
-        // bridgeopt.py:79-80, and the comment at line 72: the class is
+        // bridgeopt.py `serialize_optimizer_knowledge`: the class is
         // known only after the guard. A constant ref's class is the
         // object. An instance class with `last_guard_pos == -1` was not
         // established by a guard in this trace, so the bridge must not
         // read one failure's runtime class and treat it as known.
-        let Some(info) = box_.ptr_info() else {
-            return false;
-        };
-        if info.get_known_class(self.ctx.cpu.as_ref()).is_none() {
-            return false;
-        }
-        if box_.const_value().is_some() || matches!(&*info, PtrInfo::Constant(_)) {
-            return true;
-        }
-        info.get_last_guard_pos().is_some()
+        box_.with_ptr_info(|opt| {
+            let Some(info) = opt else {
+                return false;
+            };
+            if info.get_known_class(self.ctx.cpu.as_ref()).is_none() {
+                return false;
+            }
+            if box_.const_value().is_some() || matches!(info, PtrInfo::Constant(_)) {
+                return true;
+            }
+            info.get_last_guard_pos().is_some()
+        })
     }
 
     fn get_virtual_fields(&self, box_: &Operand) -> Option<majit_ir::VirtualFieldsInfo> {
-        let resolved = box_.get_box_replacement(false);
-        let info = resolved.ptr_info()?;
-        let fielddescrs = info.all_fielddescrs_from_descr();
-        match &*info {
-            PtrInfo::Virtual(vi) => Some(majit_ir::VirtualFieldsInfo {
-                descr: Some(vi.descr.clone()),
-                known_class: vi.known_class,
-                // info.py `_visitor_walk_recursive` registers `_fields` in
-                // `descr.get_all_fielddescrs()` order. Storage keys by
-                // `parent_list_slot` (identity in the field's parent list),
-                // which is not always the enumerate index of this list.
-                field_boxes: virtual_field_oprefs_for_descrs(
-                    &vi.fields,
-                    &fielddescrs,
-                    Some(&vi.descr),
-                ),
-            }),
-            PtrInfo::VirtualStruct(vi) => Some(majit_ir::VirtualFieldsInfo {
-                descr: Some(vi.descr.clone()),
-                known_class: None,
-                field_boxes: virtual_field_oprefs_for_descrs(
-                    &vi.fields,
-                    &fielddescrs,
-                    Some(&vi.descr),
-                ),
-            }),
-            PtrInfo::VirtualArray(vi) => Some(majit_ir::VirtualFieldsInfo {
-                descr: Some(vi.descr.clone()),
-                known_class: None,
-                field_boxes: vi
-                    .items
-                    .iter()
-                    .map(|vref| vref.get_box_replacement(false))
-                    .collect(),
-            }),
-            PtrInfo::VirtualArrayStruct(vi) => {
-                // Same list `visit_varraystruct` snapshots: ArrayDescr
-                // `get_all_fielddescrs` is `all_interiorfielddescrs`
-                // (`info.py ArrayStructInfo.visitor_dispatch_virtual_type`).
-                let fielddescrs = varraystruct_visitor_fielddescrs(&vi.descr, &vi.fielddescrs);
-                Some(majit_ir::VirtualFieldsInfo {
+        box_.resolve_with_forwarded(false).with_ptr_info(|opt| {
+            let info = opt?;
+            let fielddescrs = info.all_fielddescrs_from_descr();
+            match info {
+                PtrInfo::Virtual(vi) => Some(majit_ir::VirtualFieldsInfo {
+                    descr: Some(vi.descr.clone()),
+                    known_class: vi.known_class,
+                    // info.py `_visitor_walk_recursive` registers `_fields` in
+                    // `descr.get_all_fielddescrs()` order. Storage keys by
+                    // `parent_list_slot` (identity in the field's parent list),
+                    // which is not always the enumerate index of this list.
+                    field_boxes: virtual_field_oprefs_for_descrs(
+                        &vi.fields,
+                        &fielddescrs,
+                        Some(&vi.descr),
+                    ),
+                }),
+                PtrInfo::VirtualStruct(vi) => Some(majit_ir::VirtualFieldsInfo {
+                    descr: Some(vi.descr.clone()),
+                    known_class: None,
+                    field_boxes: virtual_field_oprefs_for_descrs(
+                        &vi.fields,
+                        &fielddescrs,
+                        Some(&vi.descr),
+                    ),
+                }),
+                PtrInfo::VirtualArray(vi) => Some(majit_ir::VirtualFieldsInfo {
                     descr: Some(vi.descr.clone()),
                     known_class: None,
                     field_boxes: vi
-                        .element_fields
+                        .items
                         .iter()
-                        .flat_map(|ef| virtual_field_oprefs_for_descrs(ef, fielddescrs, None))
+                        .map(|vref| vref.get_box_replacement(false))
                         .collect(),
-                })
-            }
-            PtrInfo::VirtualRawBuffer(vi) => Some(majit_ir::VirtualFieldsInfo {
-                descr: None,
-                known_class: None,
-                field_boxes: vi
-                    .buffer
-                    .values()
-                    .iter()
-                    .map(|vref| vref.get_box_replacement(false))
-                    .collect(),
-            }),
-            // `info.py` `RawSlicePtrInfo._visitor_walk_recursive`:
-            //
-            // ```python
-            // def _visitor_walk_recursive(self, op, visitor):
-            //     source_op = get_box_replacement(op.getarg(0))
-            //     visitor.register_virtual_fields(op, [source_op])
-            //     if self.parent.is_virtual():
-            //         self.parent.visitor_walk_recursive(source_op, visitor)
-            // ```
-            //
-            // The consumer (the virtual worklist in
-            // `ResumeDataVirtualAdder.finish`) drives the recursion off
-            // `get_virtual_fields`
-            // — registering the parent box here lets the worklist enqueue
-            // the parent and re-enter `get_virtual_fields` on it, which
-            // matches RPython's `parent.visitor_walk_recursive(source_op,
-            // visitor)` follow-up.  Only fires while the slice is still
-            // virtual (`slice.parent` non-NONE); after `force_box_impl`
-            // materializes the slice the gate in `is_virtual` flips False
-            // and the caller drops the entry.
-            PtrInfo::VirtualRawSlice(vi) if !vi.parent.is_none() => {
-                Some(majit_ir::VirtualFieldsInfo {
+                }),
+                PtrInfo::VirtualArrayStruct(vi) => {
+                    // Same list `visit_varraystruct` snapshots: ArrayDescr
+                    // `get_all_fielddescrs` is `all_interiorfielddescrs`
+                    // (`info.py ArrayStructInfo.visitor_dispatch_virtual_type`).
+                    let fielddescrs = varraystruct_visitor_fielddescrs(&vi.descr, &vi.fielddescrs);
+                    Some(majit_ir::VirtualFieldsInfo {
+                        descr: Some(vi.descr.clone()),
+                        known_class: None,
+                        field_boxes: vi
+                            .element_fields
+                            .iter()
+                            .flat_map(|ef| virtual_field_oprefs_for_descrs(ef, fielddescrs, None))
+                            .collect(),
+                    })
+                }
+                PtrInfo::VirtualRawBuffer(vi) => Some(majit_ir::VirtualFieldsInfo {
                     descr: None,
                     known_class: None,
-                    field_boxes: vec![vi.parent.get_box_replacement(false)],
-                })
-            }
-            // vstring.py VStringPlainInfo._visitor_walk_recursive:
-            //   `visitor.register_virtual_fields(instbox, self._chars)`
-            //
-            // vstring.py VStringSliceInfo._visitor_walk_recursive:
-            //   `visitor.register_virtual_fields(instbox, [self.s, self.start, self.lgtop])`
-            //   (then recurses into the parent string if it is itself virtual).
-            //
-            // vstring.py VStringConcatInfo._visitor_walk_recursive:
-            //   `visitor.register_virtual_fields(instbox, [self.vleft, self.vright])`
-            //
-            // Only virtual StrPtrInfo variants register fields; a non-virtual
-            // `VStringVariant::Ptr` skips this arm (falls through to None).
-            PtrInfo::Str(sinfo) if sinfo.is_virtual() => {
-                use crate::optimizeopt::info::VStringVariant;
-                let field_boxes: Vec<Operand> = match &sinfo.variant {
-                    // vstring.py _visitor_walk_recursive: self._chars. `None` slots represent
-                    // unfilled positions — the resume encoder later tags those
-                    // with UNINITIALIZED (matching how RPython treats missing
-                    // char boxes, since STRSETITEM may not have run for every
-                    // index yet at guard time).
-                    VStringVariant::Plain(p) => p
-                        ._chars
+                    field_boxes: vi
+                        .buffer
+                        .values()
                         .iter()
-                        .map(|slot| {
-                            slot.as_ref()
-                                .map(|r| r.get_box_replacement(false))
-                                .unwrap_or(Operand::None)
-                        })
+                        .map(|vref| vref.get_box_replacement(false))
                         .collect(),
-                    // vstring.py _visitor_walk_recursive: [self.s, self.start, self.lgtop].
-                    VStringVariant::Slice(s) => vec![
-                        s.s.get_box_replacement(false),
-                        s.start.get_box_replacement(false),
-                        s.lgtop.get_box_replacement(false),
-                    ],
-                    // vstring.py _visitor_walk_recursive: [self.vleft, self.vright].
-                    VStringVariant::Concat(c) => vec![
-                        c.vleft.get_box_replacement(false),
-                        c.vright.get_box_replacement(false),
-                    ],
-                    // Non-virtual `VStringVariant::Ptr` would not reach
-                    // here because of the `is_virtual()` guard above.
-                    VStringVariant::Ptr => Vec::new(),
-                };
-                Some(majit_ir::VirtualFieldsInfo {
-                    descr: None,
-                    known_class: None,
-                    field_boxes,
-                })
+                }),
+                // `info.py` `RawSlicePtrInfo._visitor_walk_recursive`
+                PtrInfo::VirtualRawSlice(vi) if !vi.parent.is_none() => {
+                    Some(majit_ir::VirtualFieldsInfo {
+                        descr: None,
+                        known_class: None,
+                        field_boxes: vec![vi.parent.get_box_replacement(false)],
+                    })
+                }
+                // vstring.py `VString*Info._visitor_walk_recursive`
+                PtrInfo::Str(sinfo) if sinfo.is_virtual() => {
+                    use crate::optimizeopt::info::VStringVariant;
+                    let field_boxes: Vec<Operand> = match &sinfo.variant {
+                        VStringVariant::Plain(p) => p
+                            ._chars
+                            .iter()
+                            .map(|slot| {
+                                slot.as_ref()
+                                    .map(|r| r.get_box_replacement(false))
+                                    .unwrap_or(Operand::None)
+                            })
+                            .collect(),
+                        VStringVariant::Slice(s) => vec![
+                            s.s.get_box_replacement(false),
+                            s.start.get_box_replacement(false),
+                            s.lgtop.get_box_replacement(false),
+                        ],
+                        VStringVariant::Concat(c) => vec![
+                            c.vleft.get_box_replacement(false),
+                            c.vright.get_box_replacement(false),
+                        ],
+                        VStringVariant::Ptr => Vec::new(),
+                    };
+                    Some(majit_ir::VirtualFieldsInfo {
+                        descr: None,
+                        known_class: None,
+                        field_boxes,
+                    })
+                }
+                _ => None,
             }
-            _ => None,
-        }
+        })
     }
 
     fn make_virtual_info(
@@ -2404,56 +2370,40 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
         box_: &Operand,
         fieldnums: Vec<i16>,
     ) -> Option<std::rc::Rc<majit_ir::RdVirtualInfo>> {
-        let resolved = box_.get_box_replacement(false);
-        let info = resolved.ptr_info()?;
-        // resume.py `ResumeDataVirtualAdder.make_virtual_info`:
-        //
-        //     vinfo = info._cached_vinfo
-        //     if vinfo is not None and vinfo.equals(fieldnums):
-        //         return vinfo
-        //     vinfo = info.visitor_dispatch_virtual_type(self)
-        //     vinfo.set_content(fieldnums)
-        //     info._cached_vinfo = vinfo
-        //     return vinfo
-        //
-        // The cache stores an `Rc<RdVirtualInfo>` so that cache hits return
-        // the same shared handle (matching RPython's Python object identity
-        // on cache hit in ResumeDataVirtualAdder.make_virtual_info). Downstream storage in
-        // `storage.rd_virtuals` keeps the shared handle so two guards that
-        // reference the same virtual with the same fieldnums end up pointing
-        // at the same `RdVirtualInfo` object.
-        if let Some(cache) = info.cached_vinfo()
-            && let Some(vinfo) = cache.borrow().as_ref()
-            && vinfo.equals(&fieldnums)
-        {
-            return Some(std::rc::Rc::clone(vinfo));
-        }
-        let mut builder = RdVirtualInfoBuilder;
-        let mut vinfo = info.visitor_dispatch_virtual_type(&mut builder)??;
-        // resume.py: vinfo.set_content(fieldnums)
-        vinfo.set_content(fieldnums);
-        let shared = std::rc::Rc::new(vinfo);
-        // ResumeDataVirtualAdder.make_virtual_info stores the shared handle
-        // so a later equals-hit returns the SAME object.
-        if let Some(cache) = info.cached_vinfo() {
-            *cache.borrow_mut() = Some(std::rc::Rc::clone(&shared));
-        }
-        Some(shared)
+        box_.resolve_with_forwarded(false).with_ptr_info(|opt| {
+            let info = opt?;
+            // resume.py `ResumeDataVirtualAdder.make_virtual_info`
+            if let Some(cache) = info.cached_vinfo()
+                && let Some(vinfo) = cache.borrow().as_ref()
+                && vinfo.equals(&fieldnums)
+            {
+                return Some(std::rc::Rc::clone(vinfo));
+            }
+            let mut builder = RdVirtualInfoBuilder;
+            let mut vinfo = info.visitor_dispatch_virtual_type(&mut builder)??;
+            vinfo.set_content(fieldnums);
+            let shared = std::rc::Rc::new(vinfo);
+            if let Some(cache) = info.cached_vinfo() {
+                *cache.borrow_mut() = Some(std::rc::Rc::clone(&shared));
+            }
+            Some(shared)
+        })
     }
 
     fn virtual_info_would_be_reused(&self, box_: &Operand, fieldnums: &[i16]) -> bool {
         // resume.py reads the same info._cached_vinfo written above.
-        let resolved = box_.get_box_replacement(false);
-        let Some(info) = resolved.ptr_info() else {
-            return false;
-        };
-        let Some(cache) = info.cached_vinfo() else {
-            return false;
-        };
-        cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|vinfo| vinfo.equals(fieldnums))
+        box_.resolve_with_forwarded(false).with_ptr_info(|opt| {
+            let Some(info) = opt else {
+                return false;
+            };
+            let Some(cache) = info.cached_vinfo() else {
+                return false;
+            };
+            cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|vinfo| vinfo.equals(fieldnums))
+        })
     }
 }
 
@@ -4887,10 +4837,19 @@ impl OptContext {
     }
 
     /// `optimizer.py` `preamble_op = self.optunroll.potential_extra_ops.pop(op)`.
+    #[inline]
+    pub fn potential_extra_ops_is_empty(&self) -> bool {
+        self.potential_extra_ops.is_empty()
+    }
+
+    #[inline]
     pub fn take_potential_extra_op(
         &mut self,
         result: &Operand,
     ) -> Option<crate::optimizeopt::info::PreambleOp> {
+        if self.potential_extra_ops.is_empty() {
+            return None;
+        }
         self.potential_extra_ops.swap_remove(result)
     }
 
@@ -5235,12 +5194,10 @@ impl OptContext {
             Some(o) if o.opcode.is_guard() => (self.new_operations.len() - 1) as i32,
             _ => return,
         };
-        // info.py:117: self.last_guard_pos = pos
-        // `_forwarded` PtrInfo lives on the terminal of the chain.
-        let resolved = op.get_box_replacement(false);
-        if let Some(mut info) = resolved.ptr_info_mut() {
-            info.set_last_guard_pos(pos);
-        }
+        // info.py `PtrInfo.mark_last_guard`: `_forwarded` PtrInfo lives on the
+        // terminal of the chain.
+        op.resolve_with_forwarded(false)
+            .with_ptr_info_mut(|info| info.set_last_guard_pos(pos));
     }
 
     /// info.py `get_last_guard(optimizer)` parity (line-by-line port).
@@ -5262,12 +5219,13 @@ impl OptContext {
             return None;
         }
         // info.py: read last_guard_pos from terminal PtrInfo.
-        let resolved = op.get_box_replacement(false);
-        let pos = resolved.ptr_info().and_then(|p| p.get_last_guard_pos())?;
+        let pos = op
+            .resolve_with_forwarded(false)
+            .with_ptr_info(|p| p.and_then(|p| p.get_last_guard_pos()))?;
         let op = self.new_operations.get(pos).map(|rc| rc.as_ref())?;
         debug_assert!(
             op.opcode.is_guard(),
-            "info.py:118 last_guard_pos must denote a guard"
+            "info.py get_last_guard: last_guard_pos must denote a guard"
         );
         Some(op)
     }
@@ -5350,32 +5308,44 @@ impl OptContext {
         imported.is_constant().then_some(imported)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn resolve_imported_inputarg_slow(
+        &self,
+        arg: &Operand,
+        resolved: majit_ir::operand::ResolvedOperand,
+    ) -> majit_ir::operand::ResolvedOperand {
+        if let Some(imported) = self.imported_inputarg_operand(arg) {
+            return majit_ir::operand::ResolvedOperand::from_const(imported);
+        }
+        resolved
+    }
+
+    /// Single-pass `get_box_replacement(false)` returning both the terminal
+    /// [`Operand`] and its packed `_forwarded` word, with the phase-2
+    /// preamble-constant rejoin for self-resolved recorder `InputArg`s.
+    #[inline(always)]
+    pub(crate) fn resolve_operand_with_fwd(
+        &self,
+        arg: &Operand,
+    ) -> majit_ir::operand::ResolvedOperand {
+        debug_assert!(
+            arg.is_none() || arg.is_constant() || arg.is_resop() || arg.is_inputarg(),
+            "resolve_operand_with_fwd: unbound {arg:?}; mint at allocation"
+        );
+        let resolved = arg.resolve_with_forwarded(false);
+        if self.inputarg_base != 0 && arg.is_inputarg() && resolved.operand.is_same_box(arg) {
+            return self.resolve_imported_inputarg_slow(arg, resolved);
+        }
+        resolved
+    }
+
     /// `resoperation.py AbstractValue.get_box_replacement(op)`: walk the
     /// operand's own `_forwarded` chain. A self-resolved InputArg in the
     /// peeled body keeps the constant rejoin of `imported_inputarg_operand`.
+    #[inline]
     pub fn resolve_operand_operand(&self, arg: &Operand) -> Operand {
-        if arg.is_constant() {
-            return arg.clone();
-        }
-        if !arg.is_resop() && !arg.is_inputarg() {
-            // Const already returned. Operand::None / a position-only view
-            // is a bind-at-alloc gap (`ResOperation(...)` / `InputArg()` at alloc).
-            debug_assert!(
-                arg.is_none() || arg.is_constant(),
-                "resolve_operand_operand: unbound {arg:?}; mint at allocation"
-            );
-            return arg.clone();
-        }
-        // `resoperation.py AbstractValue.get_box_replacement` is the walk
-        // alone. A self-resolved recorder InputArg of the peeled body still
-        // takes the preamble-constant rejoin: `import_state` forwards the
-        // phase 2 host, not the box the body operations hold.
-        if arg.with_box_replacement(|resolved| resolved.same_box(arg)) {
-            self.imported_inputarg_operand(arg)
-                .unwrap_or_else(|| arg.clone())
-        } else {
-            arg.get_box_replacement(false)
-        }
+        self.resolve_operand_with_fwd(arg).operand
     }
 
     /// Borrowing form of [`resolve_operand_operand`] for read-only queries.
@@ -5383,28 +5353,17 @@ impl OptContext {
     /// imported-inputarg / positional fallback is the same as the owned
     /// resolver. Do not hold the callback argument across `setarg`, `emit`,
     /// or a re-entrant pass call.
+    #[inline]
     pub fn with_resolved_operand<R>(&self, arg: &Operand, f: impl FnOnce(&Operand) -> R) -> R {
-        if arg.is_constant() {
-            return f(arg);
-        }
-        if !arg.is_resop() && !arg.is_inputarg() {
-            let owned = self.resolve_operand_operand(arg);
-            return f(&owned);
-        }
-        let use_imported = arg.with_box_replacement(|resolved| resolved.same_box(arg));
-        if use_imported {
-            if let Some(imported) = self.imported_inputarg_operand(arg) {
-                return f(&imported);
-            }
-            return f(arg);
-        }
-        arg.with_box_replacement(f)
+        let resolved = self.resolve_operand_operand(arg);
+        f(&resolved)
     }
 
     /// `Option`-returning sibling of
     /// [`resolve_operand_operand`](Self::resolve_operand_operand): `None`
     /// for the NONE sentinel or an unbound operand, so callers can supply
     /// their own fallback.
+    #[inline]
     pub fn resolve_operand_operand_opt(&self, arg: &Operand) -> Option<Operand> {
         if arg.is_constant() || arg.is_resop() || arg.is_inputarg() {
             return Some(self.resolve_operand_operand(arg));
@@ -5422,11 +5381,12 @@ impl OptContext {
     /// while resume numbering carries constants as TAGCONST. Returns `None`
     /// for a const / NONE / unresolved operand. Lets a fail-arg consumer
     /// resolve `op.arg(i)` directly off the `Operand`.
+    #[inline]
     pub fn get_box_replacement_not_const_operand(&self, op: &Operand) -> Option<Operand> {
         if op.is_constant() || op.is_none() {
             return None;
         }
-        if op.bound_op().is_some() || op.bound_inputarg().is_some() {
+        if op.is_resop() || op.is_inputarg() {
             Some(op.get_box_replacement(true))
         } else {
             debug_assert!(
@@ -5443,6 +5403,7 @@ impl OptContext {
     ///     opinfo = getptrinfo(op)
     ///     return opinfo is not None and opinfo.is_virtual()
     /// ```
+    #[inline]
     pub fn is_virtual(&self, op: &Operand) -> bool {
         self.with_ptrinfo(op, |info| info.is_some_and(|p| p.is_virtual()))
     }
@@ -5450,38 +5411,33 @@ impl OptContext {
     /// `info.py PtrInfo.is_nonnull` (base False) + subclass
     /// overrides — true when the box at `op` carries a non-null
     /// `PtrInfo` in its `_forwarded` Info slot. Chain walks via
-    /// `Operand::get_box_replacement` then reads `ptr_info()`.
+    /// `Operand::resolve_with_forwarded` then borrows `PtrInfo` without cloning.
+    #[inline]
     pub fn is_nonnull(&self, op: &Operand) -> bool {
-        op.with_box_replacement(|b| b.ptr_info().is_some_and(|p| p.is_nonnull()))
+        op.resolve_with_forwarded(false)
+            .with_ptr_info(|p| p.is_some_and(|p| p.is_nonnull()))
     }
 
     /// `optimizer.py getintbound(op)` read variant — returns an
     /// owned `IntBound` snapshot from the chain terminal's `_forwarded`
-    /// slot, plus the ConstInt arm:
-    ///
-    /// ```python
-    /// op = get_box_replacement(op)
-    /// if isinstance(op, ConstInt):
-    ///     return IntBound.from_constant(op.getint())
-    /// fw = op.get_forwarded()
-    /// if isinstance(fw, IntBound): return fw
-    /// return None     # upstream returns IntBound.unbounded(); the
-    ///                 # peek variant signals "no specific bound" instead.
-    /// ```
+    /// slot, plus the ConstInt arm.
     ///
     /// The full lazy-install path (missing-info → `IntBound.unbounded()`)
     /// lives in [`Self::getintbound_handle`]; this snapshot is the side-
     /// effect-free reader used by gates and read-only intersect comparisons.
+    #[inline]
     pub fn peek_intbound_box(
         &self,
         op: &Operand,
     ) -> Option<crate::optimizeopt::intutils::IntBound> {
-        op.with_box_replacement(|resolved| {
-            if let Some(Value::Int(v)) = resolved.const_value() {
+        let terminal = op.resolve_with_forwarded(false);
+        if terminal.operand.is_constant() {
+            if let Some(Value::Int(v)) = terminal.operand.const_value() {
                 return Some(crate::optimizeopt::intutils::IntBound::from_constant(v));
             }
-            resolved.int_bound().map(|ib| ib.clone())
-        })
+            return None;
+        }
+        terminal.with_int_bound(|ib| ib.cloned())
     }
 
     /// `info.py op.get_forwarded()` + `isinstance(fw, PtrInfo)` —
@@ -5490,26 +5446,25 @@ impl OptContext {
     /// the result is independent of subsequent mutations.  For RPython
     /// object identity (`same_info`, in-place mutation propagation),
     /// use [`Operand::ptr_info_handle`], which returns the live `Rc`.
+    #[inline]
     pub fn peek_ptr_info(&self, op: &Operand) -> Option<crate::optimizeopt::info::PtrInfo> {
-        op.get_box_replacement(false).ptr_info().map(|p| p.clone())
+        op.resolve_with_forwarded(false)
+            .with_ptr_info(|p| p.cloned())
     }
 
     /// info.py: getptrinfo(op) — mutable variant. Walks the chain on `op`
     /// and runs the closure against the terminal operand's `_forwarded`
-    /// PtrInfo via `ptr_info_mut()`. The forwarding slot is the authoritative
-    /// storage; no separate mirror step is needed.
+    /// PtrInfo without cloning its `Rc`.
     ///
     /// Closure semantics: returns `Some(f(info))` when a `PtrInfo` exists
     /// at the terminal box, `None` otherwise (no closure invocation).
+    #[inline]
     pub fn with_ptr_info_mut<R>(
         &self,
         op: &Operand,
         f: impl FnOnce(&mut PtrInfo) -> R,
     ) -> Option<R> {
-        let resolved = op.get_box_replacement(false);
-        let mut pi = resolved.ptr_info_mut()?;
-        let result = f(&mut pi);
-        Some(result)
+        op.resolve_with_forwarded(false).with_ptr_info_mut(f)
     }
 
     /// Closure-style wrapper around [`Self::ensure_ptr_info_arg0`].
@@ -5528,15 +5483,18 @@ impl OptContext {
 
     /// `info.py PtrInfo.get_last_guard_pos` operand-direct reader.
     /// Walks chain to terminal and reads its `_forwarded` PtrInfo slot.
+    #[inline]
     pub fn last_guard_pos(&self, op: &Operand) -> Option<usize> {
         if self.new_operations_drained {
             return None;
         }
-        op.with_box_replacement(|b| b.ptr_info().and_then(|p| p.get_last_guard_pos()))
+        op.resolve_with_forwarded(false)
+            .with_ptr_info(|p| p.and_then(|p| p.get_last_guard_pos()))
     }
 
     /// `info.py getptrinfo(op) is not None` parity — true when
     /// the box carries any `PtrInfo` after `getptrinfo`.
+    #[inline]
     pub fn has_ptr_info(&self, op: &Operand) -> bool {
         // Mirror `getptrinfo(op).is_some()` so the gate behaves
         // identically. info.py dispatches by `op.type`: only
@@ -5560,53 +5518,30 @@ impl OptContext {
     /// variant + this helper exist because pyre routes virtualizable
     /// field tracking through the optimizer's `_forwarded` PtrInfo slot.
     /// Returns true when the chain-terminal carries `PtrInfo::Virtualizable`.
+    #[inline]
     pub fn is_virtualizable(&self, op: &Operand) -> bool {
         use crate::optimizeopt::info::PtrInfo;
-        op.with_box_replacement(|b| {
-            b.ptr_info()
-                .is_some_and(|p| matches!(*p, PtrInfo::Virtualizable(_)))
-        })
+        op.resolve_with_forwarded(false)
+            .with_ptr_info(|p| p.is_some_and(|p| matches!(*p, PtrInfo::Virtualizable(_))))
     }
 
     /// resoperation.py: op.get_forwarded() is not None — check if OpRef
     /// has any forwarding entry (Op, Info, IntBound, Const).
-    ///
-    /// `Const.get_forwarded()` returns `None` in RPython
-    /// (`resoperation.py`); short-circuit on the const-namespace
-    /// `OpRef` so the caller doesn't index a raw-keyed store with a
-    /// CONST_BIT `raw()` — which would either miss (large-index) or
-    /// alias an unrelated slot.
+    #[inline]
     pub fn has_forwarding(&self, op: &Operand) -> bool {
-        // `resoperation.py Const.get_forwarded()` returns None;
-        // Const boxes carry no `_forwarded` slot upstream.
         if op.is_constant() {
             return false;
         }
-        // `resoperation.py _forwarded = None` — slot is None until
-        // `set_forwarded` writes. `op.get_forwarded() is not None`.
-        !matches!(op.get_forwarded(), majit_ir::forwarding::Forwarded::None)
+        op.has_forwarded()
     }
 
-    /// True only when opref has a non-const forwarding redirect.
-    ///
-    /// `make_equal_to(_, non_const)` writes either `Forwarded::Op(_)` or
-    /// `Forwarded::InputArg(_)`; the const branches go through
-    /// `Forwarded::Const`. Splitting on the variant excludes the
-    /// const-target shape so this returns true only for the AbstractValue
-    /// redirect case used by `import_state`.
-    ///
-    /// `Const.get_forwarded()` returns `None` upstream
-    /// (`resoperation.py`); short-circuit on the const-namespace
-    /// `OpRef` so the caller doesn't index a raw-keyed store with a
-    /// CONST_BIT `raw()`.
+    /// True only when opref has a non-const forwarding redirect (`Op` / `InputArg`).
+    #[inline]
     pub fn has_op_forwarding(&self, op: &Operand) -> bool {
         if op.is_constant() {
             return false;
         }
-        matches!(
-            &op.get_forwarded(),
-            majit_ir::forwarding::Forwarded::Op(_) | majit_ir::forwarding::Forwarded::InputArg(_)
-        )
+        op.has_op_forwarded()
     }
 
     /// Bulk-seed entry for the recorder / backend constant import. NOT a
@@ -5675,42 +5610,39 @@ impl OptContext {
             "getintbound_handle: expected 'i'-typed operand, got {:?}",
             op.type_()
         );
-        self.with_resolved_operand(op, |resolved| {
-            let (tp, const_val) = resolved.with_view(|v| (v.type_(), v.const_value()));
-            // optimizer.py Optimization.getintbound: the same `'i'` assert
-            // on the replacement before the lazy `set_forwarded` install.
-            assert!(
-                matches!(tp, majit_ir::Type::Int | majit_ir::Type::Void),
-                "getintbound_handle: expected 'i'-typed replacement, got {tp:?}"
+        let terminal = self.resolve_operand_with_fwd(op);
+        let resolved = terminal.operand;
+        let (tp, const_val) = resolved.with_view(|v| (v.type_(), v.const_value()));
+        // optimizer.py Optimization.getintbound: the same `'i'` assert
+        // on the replacement before the lazy `set_forwarded` install.
+        assert!(
+            matches!(tp, majit_ir::Type::Int | majit_ir::Type::Void),
+            "getintbound_handle: expected 'i'-typed replacement, got {tp:?}"
+        );
+        if let Some(Value::Int(v)) = const_val {
+            return IntBoundHandle::const_in(
+                crate::optimizeopt::intutils::IntBound::from_constant(v),
+                &self.arena,
             );
-            if let Some(Value::Int(v)) = const_val {
-                return IntBoundHandle::const_in(
-                    crate::optimizeopt::intutils::IntBound::from_constant(v),
-                    &self.arena,
-                );
-            }
-            match &resolved.get_forwarded() {
-                majit_ir::forwarding::Forwarded::Info(OpInfo::IntBound(rc)) => {
-                    return IntBoundHandle::live(rc.clone());
-                }
-                majit_ir::forwarding::Forwarded::None => {}
-                _ => {
-                    return IntBoundHandle::const_in(
-                        crate::optimizeopt::intutils::IntBound::unbounded(),
-                        &self.arena,
-                    );
-                }
-            }
-            // optimizer.py Optimizer.getintbound lazy install — the new cell is the live
-            // identity that downstream `intersect`/`make_*` mutations
-            // propagate through.
-            let intbound = crate::optimizeopt::intutils::IntBound::unbounded();
-            resolved.set_forwarded_info(OpInfo::int_bound_in(intbound, &self.arena));
-            let rc = resolved
-                .int_bound_handle()
-                .expect("just installed OpInfo::IntBound");
-            IntBoundHandle::live(rc)
-        })
+        }
+        if let Some(rc) = terminal.int_bound_handle() {
+            return IntBoundHandle::live(rc);
+        }
+        if !terminal.is_fwd_none() {
+            return IntBoundHandle::const_in(
+                crate::optimizeopt::intutils::IntBound::unbounded(),
+                &self.arena,
+            );
+        }
+        // optimizer.py Optimizer.getintbound lazy install — the new cell is the live
+        // identity that downstream `intersect`/`make_*` mutations
+        // propagate through.
+        let rc = majit_ir::intbound::IntBoundRc::new_in(
+            &self.arena,
+            crate::optimizeopt::intutils::IntBound::unbounded(),
+        );
+        resolved.set_forwarded_info(OpInfo::IntBound(rc.clone()));
+        IntBoundHandle::live(rc)
     }
 
     /// optimizer.py: setintbound(op, bound) line-by-line port.
@@ -5730,65 +5662,41 @@ impl OptContext {
     /// ```
     pub fn setintbound(&self, op: &Operand, bound: &crate::optimizeopt::intutils::IntBound) {
         use crate::optimizeopt::info::OpInfo;
-        // optimizer.py:116: assert op.type == 'i' — structural assert,
-        // matches RPython's release-build invariant. Type::Void boxes are
-        // untyped placeholders when the recorder has not yet typed the
-        // position; accept them as the equivalent of "the trace typing
-        // hasn't reached this box yet".
         assert!(
             matches!(op.type_(), majit_ir::Type::Int | majit_ir::Type::Void),
             "setintbound: expected 'i'-typed operand, got {:?}",
             op.type_()
         );
         // optimizer.py: op = get_box_replacement(op)
-        let op = op.get_box_replacement(false);
-        // optimizer.py:118-119: if op.is_constant(): return
-        if op.is_constant() {
+        let terminal = op.resolve_with_forwarded(false);
+        // optimizer.py: if op.is_constant(): return
+        if terminal.operand.is_constant() {
             return;
         }
-        // optimizer.py:120-122: cur = op.get_forwarded()
-        //                       if cur is not None and isinstance(cur, IntBound):
-        //                           cur.intersect(bound)
-        if let Some(mut cur) = op.int_bound_mut() {
-            let _ = cur.intersect(bound);
+        // optimizer.py: cur = op.get_forwarded()
+        // if cur is not None and isinstance(cur, IntBound): cur.intersect(bound)
+        if terminal
+            .with_int_bound_mut(|cur| {
+                let _ = cur.intersect(bound);
+            })
+            .is_some()
+        {
             return;
         }
-        // optimizer.py:123-125: else (cur is None): op.set_forwarded(bound)
-        // When cur is a non-None non-IntBound (e.g. RawBufferPtrInfo on a
-        // raw-pointer Int), upstream's outer `if cur is not None` already
-        // consumed control; the else branch only runs when cur is None.
-        use majit_ir::forwarding::Forwarded as BoxFwd;
-        if matches!(op.get_forwarded(), BoxFwd::None) {
-            op.set_forwarded_info(OpInfo::int_bound_in(bound.clone(), &self.arena));
+        // optimizer.py: else (cur is None): op.set_forwarded(bound)
+        if terminal.is_fwd_none() {
+            terminal
+                .operand
+                .set_forwarded_info(OpInfo::int_bound_in(bound.clone(), &self.arena));
         }
     }
 
     /// In-place mutation helper for the IntBound stored on `box._forwarded`.
-    ///
-    /// RPython pattern equivalence: where RPython writes
-    /// `self.getintbound(box).<method>(...)` and the method mutates the
-    /// `IntBound` returned from `box.get_forwarded()` directly, the Rust
-    /// borrow checker forces us to materialize the bound, mutate it, and
-    /// store it back. This helper performs that read-modify-write atomically
-    /// and threads through any return value from the closure (e.g. the
-    /// `Result<bool, InvalidLoop>` flag from `intersect`/`make_*`).
-    ///
-    /// For Constant boxes the bound is "fixed" — RPython's `getintbound`
-    /// returns `IntBound.from_constant(...)` and any `intersect` is a
-    /// no-op (the constant value is already in range or InvalidLoop). This
-    /// helper mirrors that by running the closure on a temporary that is
-    /// discarded after — the constant cannot be widened.
-    ///
-    /// For non-IntBound forwarded info (RawBufferPtrInfo etc.), RPython's
-    /// `getintbound` falls through to "return IntBound.unbounded()" without
-    /// overwriting forwarding. We mirror by running the closure on a
-    /// temporary unbounded that is discarded.
     pub fn with_intbound_mut<F, R>(&self, op: &Operand, f: F) -> R
     where
         F: FnOnce(&mut crate::optimizeopt::intutils::IntBound) -> R,
     {
         use crate::optimizeopt::info::OpInfo;
-        use majit_ir::forwarding::Forwarded;
         // optimizer.py Optimization.getintbound: `assert op.type == 'i'`
         // before `get_box_replacement`.
         assert!(
@@ -5796,50 +5704,40 @@ impl OptContext {
             "with_intbound_mut: expected 'i'-typed operand, got {:?}",
             op.type_()
         );
-        self.with_resolved_operand(op, |resolved| {
-            let (tp, const_val, is_const) =
-                resolved.with_view(|v| (v.type_(), v.const_value(), v.is_constant()));
-            // optimizer.py Optimization.getintbound: the same `'i'` assert
-            // on the replacement before the lazy `set_forwarded` install.
-            assert!(
-                matches!(tp, majit_ir::Type::Int | majit_ir::Type::Void),
-                "with_intbound_mut: expected 'i'-typed replacement, got {tp:?}"
-            );
-            // optimizer.py Optimizer.getintbound: ConstInt → IntBound.from_constant(...).
-            // RPython's getintbound returns a fresh bound; intersect on it is
-            // a no-op (already at the constant value), and the bound is
-            // discarded after the closure — the Const box stays canonical.
-            if let Some(Value::Int(v)) = const_val {
-                let mut tmp = crate::optimizeopt::intutils::IntBound::from_constant(v);
-                return f(&mut tmp);
-            }
-            if is_const {
-                // Non-Int constant (Float / Ref) — getintbound's "assert op.type
-                // == 'i'" would fail upstream; unbounded is the raw-pointer
-                // Int / Void-placeholder fallback.
-                let mut tmp = crate::optimizeopt::intutils::IntBound::unbounded();
-                return f(&mut tmp);
-            }
-            // optimizer.py Optimizer.getintbound: branch on forwarded slot.
-            let needs_init = matches!(resolved.get_forwarded(), Forwarded::None);
-            if needs_init {
-                // optimizer.py Optimizer.getintbound first-access: materialize unbounded,
-                // mutate via closure, install on `_forwarded`.
-                let mut new_bound = crate::optimizeopt::intutils::IntBound::unbounded();
-                let result = f(&mut new_bound);
-                resolved.set_forwarded_info(OpInfo::int_bound_in(new_bound, &self.arena));
-                return result;
-            }
-            if let Some(mut bound) = resolved.int_bound_mut() {
-                // optimizer.py Optimizer.getintbound: existing IntBound — mutate in place.
-                return f(&mut bound);
-            }
-            // optimizer.py Optimizer.getintbound rare case: forwarded is AbstractInfo other
-            // than IntBound (RawBufferPtrInfo, FloatConst, etc.) — return a
-            // temporary unbounded that gets discarded after the closure.
+        let terminal = self.resolve_operand_with_fwd(op);
+        let resolved = terminal.operand;
+        let (tp, const_val, is_const) =
+            resolved.with_view(|v| (v.type_(), v.const_value(), v.is_constant()));
+        assert!(
+            matches!(tp, majit_ir::Type::Int | majit_ir::Type::Void),
+            "with_intbound_mut: expected 'i'-typed replacement, got {tp:?}"
+        );
+        if let Some(Value::Int(v)) = const_val {
+            let mut tmp = crate::optimizeopt::intutils::IntBound::from_constant(v);
+            return f(&mut tmp);
+        }
+        if is_const {
             let mut tmp = crate::optimizeopt::intutils::IntBound::unbounded();
-            f(&mut tmp)
-        })
+            return f(&mut tmp);
+        }
+        if terminal.is_fwd_none() {
+            // optimizer.py Optimizer.getintbound first-access: materialize unbounded,
+            // mutate via closure, install on `_forwarded`.
+            let mut new_bound = crate::optimizeopt::intutils::IntBound::unbounded();
+            let result = f(&mut new_bound);
+            resolved.set_forwarded_info(OpInfo::int_bound_in(new_bound, &self.arena));
+            return result;
+        }
+        if terminal.is_fwd_int_bound() {
+            return terminal
+                .with_int_bound_mut(f)
+                .expect("is_fwd_int_bound guarantees FW_INFO_BOUND");
+        }
+        // optimizer.py Optimizer.getintbound rare case: forwarded is AbstractInfo other
+        // than IntBound (RawBufferPtrInfo, FloatConst, etc.) — return a
+        // temporary unbounded that gets discarded after the closure.
+        let mut tmp = crate::optimizeopt::intutils::IntBound::unbounded();
+        f(&mut tmp)
     }
 
     /// `Operand` form of [`OptContext::make_constant_box`]. optimizer.py make_constant
@@ -5865,17 +5763,24 @@ impl OptContext {
             return;
         }
         // optimizer.py: box = get_box_replacement(box)
-        let op = op.get_box_replacement(false);
+        let terminal = op.resolve_with_forwarded(false);
+        let op = terminal.operand;
         // optimizer.py make_constant: IntBound safety check
-        if let Value::Int(intval) = value
-            && let Some(mut bound) = op.int_bound_mut()
-        {
-            if !bound.contains(intval) {
-                drop(bound);
+        if let Value::Int(intval) = value {
+            let out_of_range = terminal
+                .with_int_bound_mut(|bound| {
+                    if !bound.contains(intval) {
+                        true
+                    } else {
+                        let _ = bound.make_eq_const(intval);
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if out_of_range {
                 self.signal_invalid_loop("constant int is outside the range allowed for that box");
                 return;
             }
-            let _ = bound.make_eq_const(intval);
         }
         // optimizer.py make_constant: if box.is_constant(): return
         if op.is_constant() || op.const_value().is_some() {
@@ -6068,12 +5973,12 @@ impl OptContext {
                 return Some((raw, tp));
             }
             // info.py: ConstPtrInfo — GcRef constant stored in PtrInfo.
-            if let Some(crate::optimizeopt::info::PtrInfo::Constant(gcref)) =
-                resolved.ptr_info().as_deref()
-            {
-                return Some((gcref.0 as i64, majit_ir::Type::Ref));
-            }
-            None
+            resolved.with_ptr_info(|info| match info {
+                Some(crate::optimizeopt::info::PtrInfo::Constant(gcref)) => {
+                    Some((gcref.0 as i64, majit_ir::Type::Ref))
+                }
+                _ => None,
+            })
         })
     }
 
@@ -6421,10 +6326,8 @@ impl OptContext {
         }
         // optimizer.py force_box reads the live info. Only the recursive
         // materialization path needs an owned snapshot across &mut self.
-        let virtual_info = resolved_box
-            .ptr_info()
-            .filter(|info| info.is_virtual())
-            .map(|info| info.clone());
+        let virtual_info =
+            resolved_box.with_ptr_info(|opt| opt.filter(|info| info.is_virtual()).cloned());
         if let Some(mut info) = virtual_info {
             let forced = info.force_box(&resolved_box, self);
             return self.resolve_operand_operand(&forced);
@@ -7051,23 +6954,22 @@ impl OptContext {
     ///             return ConstInt(info.get_constant_int())
     ///     return None
     /// ```
+    #[inline]
     pub fn get_constant_box(&self, op: &Operand) -> Option<Value> {
         // optimizer.py: box = get_box_replacement(box)
-        self.with_resolved_operand(op, |resolved| {
-            let (tp, const_val) = resolved.with_view(|v| (v.type_(), v.const_value()));
-            // optimizer.py:381-382: isinstance(box, Const) → return box
-            if let Some(v) = const_val {
-                return Some(v);
-            }
-            // optimizer.py:383-386: box.type == 'i' + IntBound + is_constant
-            if tp == majit_ir::Type::Int
-                && let Some(b) = resolved.int_bound()
-                && b.is_constant()
-            {
-                return Some(Value::Int(b.get_constant_int()));
-            }
-            None
-        })
+        let terminal = self.resolve_operand_with_fwd(op);
+        // optimizer.py `get_constant_box`: isinstance(box, Const) → return box
+        if let Some(v) = terminal.operand.const_value() {
+            return Some(v);
+        }
+        // optimizer.py `get_constant_box`: box.type == 'i' + IntBound + is_constant
+        if terminal.is_fwd_int_bound() && terminal.operand.type_() == majit_ir::Type::Int {
+            return terminal.with_int_bound(|opt| {
+                opt.filter(|b| b.is_constant())
+                    .map(|b| Value::Int(b.get_constant_int()))
+            });
+        }
+        None
     }
 
     pub fn get_constant_int_box(&self, op: &Operand) -> Option<i64> {
@@ -7602,106 +7504,98 @@ impl OptContext {
     /// Callers that need an owned snapshot can call `.snapshot()`;
     /// callers that need identity/value parity (`same_info`, in-place
     /// mutation) use `.same_info()` / `.borrow()` / `.borrow_mut()`.
-    pub fn getrawptrinfo_handle(&self, op: &Operand) -> Option<PtrInfoHandle> {
-        use crate::optimizeopt::info::OpInfo;
+    #[cold]
+    #[inline(never)]
+    fn panic_non_raw_ptr_forwarded(&self, terminal: &Operand) -> ! {
         use majit_ir::forwarding::Forwarded;
-        self.with_resolved_operand(op, |terminal| {
-            let (tp, const_val) = terminal.with_view(|v| (v.type_(), v.const_value()));
-            // info.py getrawptrinfo — `assert op.type == 'i'`.
-            debug_assert_eq!(
-                tp,
-                majit_ir::Type::Int,
-                "getrawptrinfo_handle: expected 'i'-typed operand"
-            );
-            // info.py — `if isinstance(op, ConstInt): return ConstPtrInfo(op)`.
-            if let Some(Value::Int(bits)) = const_val {
-                return Some(PtrInfoHandle::Const(PtrInfo::Constant(majit_ir::GcRef(
-                    bits as usize,
-                ))));
-            }
-            // info.py getrawptrinfo line-by-line dispatch on the forwarded slot:
-            //     fw = op.get_forwarded()
-            //     if isinstance(fw, IntBound): return None
-            //     if fw is not None:
-            //         assert isinstance(fw, AbstractRawPtrInfo)
-            //         return fw
-            //     return None
-            match &terminal.get_forwarded() {
-                Forwarded::None => None,
-                Forwarded::Info(OpInfo::IntBound(_)) => None,
-                Forwarded::Info(OpInfo::Ptr(rc)) => {
-                    Some(PtrInfoHandle::Live(std::rc::Rc::clone(rc)))
-                }
-                // info.py `assert isinstance(fw, AbstractRawPtrInfo)` —
-                // a non-Ptr, non-IntBound forwarded on an `'i'`-typed terminal
-                // is a structural invariant violation upstream would crash on.
-                Forwarded::Info(other) => panic!(
-                    "getrawptrinfo: forwarded must be IntBound or AbstractRawPtrInfo \
-                 (info.py:876), got {:?}",
-                    std::mem::discriminant(other),
-                ),
-                // Terminal of `get_box_replacement(false)` can only be `None`
-                // or `Info(_)` per the chain walker (forwarding.rs); a
-                // `Forwarded::Const` terminal is materialized inline by the
-                // walker into a fresh operand whose own slot is None.
-                Forwarded::Const(_)
-                | Forwarded::SmallConst(_)
-                | Forwarded::Op(_)
-                | Forwarded::InputArg(_) => {
-                    unreachable!(
-                        "getrawptrinfo: chain terminal must not carry Forwarded::Const \
+        match terminal.get_forwarded() {
+            Forwarded::Info(other) => panic!(
+                "getrawptrinfo: forwarded must be IntBound or AbstractRawPtrInfo \
+                 (info.py getrawptrinfo), got {:?}",
+                std::mem::discriminant(&other),
+            ),
+            _ => unreachable!(
+                "getrawptrinfo: chain terminal must not carry Forwarded::Const \
                  (forwarding.rs get_box_replacement walker invariant)",
-                    )
-                }
-            }
-        })
+            ),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn panic_non_ptr_forwarded(&self, terminal: &Operand) -> ! {
+        use majit_ir::forwarding::Forwarded;
+        match terminal.get_forwarded() {
+            Forwarded::Info(other) => panic!(
+                "getptrinfo: forwarded must be PtrInfo (info.py getptrinfo), got {:?}",
+                std::mem::discriminant(&other),
+            ),
+            _ => unreachable!(
+                "getptrinfo: chain terminal must not carry Forwarded::Const \
+                 (forwarding.rs get_box_replacement walker invariant)",
+            ),
+        }
+    }
+
+    pub fn getrawptrinfo_handle(&self, op: &Operand) -> Option<PtrInfoHandle> {
+        let terminal = self.resolve_operand_with_fwd(op);
+        let (tp, const_val) = terminal.operand.with_view(|v| (v.type_(), v.const_value()));
+        // info.py getrawptrinfo — `assert op.type == 'i'`.
+        debug_assert_eq!(
+            tp,
+            majit_ir::Type::Int,
+            "getrawptrinfo_handle: expected 'i'-typed operand"
+        );
+        // info.py — `if isinstance(op, ConstInt): return ConstPtrInfo(op)`.
+        if let Some(Value::Int(bits)) = const_val {
+            return Some(PtrInfoHandle::Const(PtrInfo::Constant(majit_ir::GcRef(
+                bits as usize,
+            ))));
+        }
+        if terminal.is_fwd_none() || terminal.is_fwd_int_bound() {
+            return None;
+        }
+        if let Some(rc) = terminal.ptr_info_handle() {
+            return Some(PtrInfoHandle::Live(rc));
+        }
+        self.panic_non_raw_ptr_forwarded(&terminal.operand)
     }
 
     /// info.py `getrawptrinfo(op)` as a callback over a borrowed `PtrInfo`.
     /// Synthesizes `ConstPtrInfo` on the stack for `ConstInt`; live infos
-    /// are the `PtrInfoBorrow` projection. Identity-sensitive and mutating
-    /// callers keep [`Self::getrawptrinfo_handle`].
+    /// borrow directly without cloning the `Rc`. Identity-sensitive and
+    /// mutating callers keep [`Self::getrawptrinfo_handle`].
+    #[inline]
     pub fn with_raw_ptrinfo<R>(&self, op: &Operand, f: impl FnOnce(Option<&PtrInfo>) -> R) -> R {
-        use crate::optimizeopt::info::OpInfo;
-        use majit_ir::forwarding::Forwarded;
-        self.with_resolved_operand(op, |terminal| {
-            let (tp, const_val) = terminal.with_view(|v| (v.type_(), v.const_value()));
-            debug_assert_eq!(
-                tp,
-                majit_ir::Type::Int,
-                "getrawptrinfo: expected 'i'-typed operand"
-            );
-            if let Some(Value::Int(bits)) = const_val {
+        let terminal = self.resolve_operand_with_fwd(op);
+        debug_assert_eq!(
+            terminal.operand.type_(),
+            majit_ir::Type::Int,
+            "getrawptrinfo: expected 'i'-typed operand"
+        );
+        if terminal.operand.is_constant() {
+            if let Some(Value::Int(bits)) = terminal.operand.const_value() {
                 let constant = PtrInfo::Constant(majit_ir::GcRef(bits as usize));
                 return f(Some(&constant));
             }
-            match terminal.ptr_info() {
-                Some(info) => f(Some(&info)),
-                None => match terminal.get_forwarded() {
-                    Forwarded::None => f(None),
-                    Forwarded::Info(OpInfo::IntBound(_)) => f(None),
-                    Forwarded::Info(other) => panic!(
-                        "getrawptrinfo: forwarded must be IntBound or AbstractRawPtrInfo \
-                         (info.py getrawptrinfo), got {:?}",
-                        std::mem::discriminant(&other),
-                    ),
-                    _ => unreachable!(
-                        "getrawptrinfo: chain terminal must not carry Forwarded::Const \
-                         (forwarding.rs get_box_replacement walker invariant)",
-                    ),
-                },
-            }
-        })
+            return f(None);
+        }
+        if terminal.is_fwd_none() || terminal.is_fwd_int_bound() {
+            return f(None);
+        }
+        if terminal.is_fwd_ptr_info() {
+            return terminal.with_ptr_info(f);
+        }
+        self.panic_non_raw_ptr_forwarded(&terminal.operand)
     }
 
     /// info.py `getptrinfo(op)` as a callback over a borrowed `PtrInfo`.
-    /// The `PtrInfoBorrow` guard cannot escape the callback. Constant
-    /// `PtrInfo` is a fresh per-call stack object. Callers that retain
-    /// identity (`same_info`) or mutate through `borrow_mut` keep
+    /// Borrows live infos directly without cloning `Rc<RefCell<PtrInfo>>`.
+    /// Constant `PtrInfo` is a fresh per-call stack object. Callers that
+    /// retain identity (`same_info`) or mutate through `borrow_mut` keep
     /// [`Self::getptrinfo_handle`].
+    #[inline]
     pub fn with_ptrinfo<R>(&self, op: &Operand, f: impl FnOnce(Option<&PtrInfo>) -> R) -> R {
-        use majit_ir::forwarding::Forwarded;
-
         match op.type_() {
             majit_ir::Type::Int => {
                 return self.with_raw_ptrinfo(op, f);
@@ -7711,54 +7605,24 @@ impl OptContext {
             majit_ir::Type::Void => panic!("getptrinfo: Void box"),
         }
 
-        self.with_resolved_operand(op, |terminal| {
-            if let Some(Value::Ref(gcref)) = terminal.const_value() {
+        let terminal = self.resolve_operand_with_fwd(op);
+        if terminal.operand.is_constant() {
+            if let Some(Value::Ref(gcref)) = terminal.operand.const_value() {
                 let constant = PtrInfo::Constant(gcref);
                 return f(Some(&constant));
             }
-            match terminal.ptr_info() {
-                Some(info) => f(Some(&info)),
-                None => {
-                    // Preserve getptrinfo_handle's assertion that a Ref terminal
-                    // cannot carry a non-Ptr Info. `get_forwarded` is only on this
-                    // exceptional branch, not every successful read.
-                    match terminal.get_forwarded() {
-                        Forwarded::None => f(None),
-                        Forwarded::Info(other) => panic!(
-                            "getptrinfo: forwarded must be PtrInfo, got {:?}",
-                            std::mem::discriminant(&other),
-                        ),
-                        _ => unreachable!("resolved terminal has a forwarding target"),
-                    }
-                }
-            }
-        })
+            return f(None);
+        }
+        if terminal.is_fwd_none() {
+            return f(None);
+        }
+        if terminal.is_fwd_ptr_info() {
+            return terminal.with_ptr_info(f);
+        }
+        self.panic_non_ptr_forwarded(&terminal.operand)
     }
 
     /// info.py `getptrinfo(op)` parity (line-by-line port).
-    ///
-    /// ```python
-    /// def getptrinfo(op):
-    ///     if op.type == 'i':
-    ///         return getrawptrinfo(op)
-    ///     elif op.type == 'f':
-    ///         return None
-    ///     assert op.type == 'r'
-    ///     op = get_box_replacement(op)
-    ///     assert op.type == 'r'
-    ///     if isinstance(op, ConstPtr):
-    ///         return ConstPtrInfo(op)
-    ///     fw = op.get_forwarded()
-    ///     if fw is not None:
-    ///         assert isinstance(fw, PtrInfo)
-    ///         return fw
-    ///     return None
-    /// ```
-    /// The Int arm delegates to `getrawptrinfo` per `info.py`.
-    /// The Float arm short-circuits to `None`. The Void arm panics —
-    /// `info.py assert op.type == 'r'` rejects Void boxes outright;
-    /// no synthetic Void filler box exists that would smuggle a
-    /// type-erased pointer through this helper.
     pub fn getptrinfo(&self, op: &Operand) -> Option<PtrInfo> {
         self.with_ptrinfo(op, |info| info.cloned())
     }
@@ -7767,8 +7631,6 @@ impl OptContext {
     /// shape that preserves RPython `_forwarded` object identity.
     /// See `getrawptrinfo_handle` for the variant semantics.
     pub fn getptrinfo_handle(&self, op: &Operand) -> Option<PtrInfoHandle> {
-        use crate::optimizeopt::info::OpInfo;
-        use majit_ir::forwarding::Forwarded;
         // info.py getptrinfo: branch on the incoming box, then
         // `op = get_box_replacement(op)` only on the Ref arm.
         match op.type_() {
@@ -7781,43 +7643,24 @@ impl OptContext {
                  carry no PtrInfo upstream",
             ),
         }
-        self.with_resolved_operand(op, |terminal| {
-            let (tp, const_val) = terminal.with_view(|v| (v.type_(), v.const_value()));
-            debug_assert_eq!(
-                tp,
-                majit_ir::Type::Ref,
-                "getptrinfo_handle: chain-walked replacement lost Ref type (got {tp:?})",
-            );
-            // info.py: if isinstance(op, ConstPtr): return ConstPtrInfo(op)
-            if let Some(Value::Ref(gcref)) = const_val {
-                return Some(PtrInfoHandle::Const(PtrInfo::Constant(gcref)));
-            }
-            match &terminal.get_forwarded() {
-                Forwarded::None => None,
-                Forwarded::Info(OpInfo::Ptr(rc)) => {
-                    Some(PtrInfoHandle::Live(std::rc::Rc::clone(rc)))
-                }
-                // info.py `assert isinstance(fw, PtrInfo)` — a Ref-typed
-                // terminal must not forward to IntBound / FloatConst / Unknown.
-                Forwarded::Info(other) => panic!(
-                    "getptrinfo: forwarded must be PtrInfo (info.py:892), got {:?}",
-                    std::mem::discriminant(other),
-                ),
-                // Terminal of `get_box_replacement(false)` can only be `None`
-                // or `Info(_)` per the chain walker (forwarding.rs); a
-                // `Forwarded::Const` terminal is materialized inline by the
-                // walker into a fresh operand whose own slot is None.
-                Forwarded::Const(_)
-                | Forwarded::SmallConst(_)
-                | Forwarded::Op(_)
-                | Forwarded::InputArg(_) => {
-                    unreachable!(
-                        "getptrinfo: chain terminal must not carry Forwarded::Const \
-                 (forwarding.rs get_box_replacement walker invariant)",
-                    )
-                }
-            }
-        })
+        let terminal = self.resolve_operand_with_fwd(op);
+        let (tp, const_val) = terminal.operand.with_view(|v| (v.type_(), v.const_value()));
+        debug_assert_eq!(
+            tp,
+            majit_ir::Type::Ref,
+            "getptrinfo_handle: chain-walked replacement lost Ref type (got {tp:?})",
+        );
+        // info.py: if isinstance(op, ConstPtr): return ConstPtrInfo(op)
+        if let Some(Value::Ref(gcref)) = const_val {
+            return Some(PtrInfoHandle::Const(PtrInfo::Constant(gcref)));
+        }
+        if terminal.is_fwd_none() {
+            return None;
+        }
+        if let Some(rc) = terminal.ptr_info_handle() {
+            return Some(PtrInfoHandle::Live(rc));
+        }
+        self.panic_non_ptr_forwarded(&terminal.operand)
     }
 
     /// optimizer.py `Optimizer.getinfo`.
@@ -8309,120 +8152,50 @@ impl OptContext {
     /// the method take `&self`).
     pub fn getnullness(&self, op: &Operand) -> i8 {
         use crate::optimizeopt::info::OpInfo;
-        use majit_ir::forwarding::Forwarded;
-        // optimizer.py: if op.type == 'r' or self.is_raw_ptr(op):
-        //
-        // `Box.type` is intrinsic in upstream — never Void. Untyped
-        // placeholders hop into the terminal Box (which carries the proper
-        // type via the inline `Const` operand for Const targets). Read after
-        // chain walk so a phantom forwarded to a typed Const still routes
-        // via the type arm.
-        self.with_resolved_operand(op, |resolved| {
-            let (tp, const_val) = resolved.with_view(|v| (v.type_(), v.const_value()));
-            if matches!(tp, majit_ir::Type::Ref) || self.is_raw_ptr(resolved) {
-                // optimizer.py Optimizer.getnullness with info.py `getptrinfo` inlined.
-                //
-                // info.py: `r`-typed: walk the chain, synthesize
-                // `ConstPtrInfo` for `ConstPtr`, else return the forwarded slot.
-                // For `Type::Int` raw-pointer entries (this branch when
-                // `is_raw_ptr(op)` returned true), the forwarded slot is a
-                // `VirtualRaw{Buffer,Slice}` and `ptr_info()` reads it directly.
-                let ptrinfo: Option<PtrInfo> = if let Some(Value::Ref(gcref)) = const_val {
-                    // info.py: isinstance(op, ConstPtr): ConstPtrInfo(op)
-                    Some(PtrInfo::Constant(gcref))
-                } else {
-                    // info.py getptrinfo: fw = op.get_forwarded(); return fw or None
-                    resolved.ptr_info().map(|r| r.clone())
-                };
-                // optimizer.py: if ptrinfo is None: INFO_UNKNOWN; else ptrinfo.getnullness()
-                return match ptrinfo {
-                    None => INFO_UNKNOWN,
-                    Some(info) => info.getnullness(),
-                };
+        let terminal = self.resolve_operand_with_fwd(op);
+        let resolved = terminal.operand;
+        let (tp, const_val) = resolved.with_view(|v| (v.type_(), v.const_value()));
+        let is_raw = terminal.is_fwd_ptr_info()
+            && terminal.with_ptr_info(|p| {
+                matches!(
+                    p,
+                    Some(PtrInfo::VirtualRawBuffer(_) | PtrInfo::VirtualRawSlice(_))
+                )
+            });
+        if matches!(tp, majit_ir::Type::Ref) || is_raw {
+            if let Some(Value::Ref(gcref)) = const_val {
+                return PtrInfo::Constant(gcref).getnullness();
             }
-            // optimizer.py: elif op.type == 'i': return getintbound(op).getnullness()
-            //
-            // Void placeholders route through the Int arm — the inlined
-            // `getintbound` side effect (line 110-113) installs
-            // `IntBound.unbounded()` so subsequent reads agree.
-            if matches!(tp, majit_ir::Type::Int | majit_ir::Type::Void) {
-                // optimizer.py `getintbound` inlined operand-direct.
-                // optimizer.py: op = get_box_replacement(op) — already
-                // walked above.
-                // optimizer.py: if isinstance(op, ConstInt): from_constant
-                if let Some(Value::Int(v)) = const_val {
-                    return crate::optimizeopt::intutils::IntBound::from_constant(v).getnullness();
-                }
-                // optimizer.py Optimizer.getintbound: fw = op.get_forwarded(); branch on type.
-                {
-                    let fw = resolved.get_forwarded();
-                    match &fw {
-                        Forwarded::Info(OpInfo::IntBound(rc)) => return rc.borrow().getnullness(),
-                        // optimizer.py Optimizer.getintbound: rare case (fw is RawBufferPtrInfo).
-                        // optimizer.py Optimizer.getintbound reads anything that is not an
-                        // IntBound through the same "return unbounded" path.
-                        Forwarded::Info(_) => {
-                            return crate::optimizeopt::intutils::IntBound::unbounded()
-                                .getnullness();
-                        }
-                        // `resolved` came out of `get_box_replacement(false)`,
-                        // which walks `Op` / `InputArg` steps to exhaustion and
-                        // materializes a `Const` target, so none of the three can
-                        // still be the slot here. That holds because the slot owns
-                        // its target (`forwarding.rs Forwarded::Op`); while it held
-                        // a `Weak`, a dropped target ended the walk one hop early
-                        // and this arm fired.
-                        Forwarded::Const(_)
-                        | Forwarded::SmallConst(_)
-                        | Forwarded::Op(_)
-                        | Forwarded::InputArg(_) => {
-                            unreachable!("chain walker terminal")
-                        }
-                        Forwarded::None => {}
-                    }
-                }
-                // optimizer.py Optimizer.getintbound: intbound = unbounded; op.set_forwarded(intbound); return intbound
+            return terminal.with_ptr_info(|opt| match opt {
+                None => INFO_UNKNOWN,
+                Some(info) => info.getnullness(),
+            });
+        }
+        // optimizer.py: elif op.type == 'i': return getintbound(op).getnullness()
+        if matches!(tp, majit_ir::Type::Int | majit_ir::Type::Void) {
+            if let Some(Value::Int(v)) = const_val {
+                return crate::optimizeopt::intutils::IntBound::from_constant(v).getnullness();
+            }
+            if terminal.is_fwd_int_bound() {
+                return terminal
+                    .with_int_bound(|opt| opt.map_or(INFO_UNKNOWN, |b| b.getnullness()));
+            }
+            if terminal.is_fwd_none() {
                 let intbound = crate::optimizeopt::intutils::IntBound::unbounded();
                 resolved.set_forwarded_info(OpInfo::int_bound_in(intbound.clone(), &self.arena));
                 return intbound.getnullness();
             }
-            // optimizer.py Optimizer.getnullness: assert False — Float / Void never reaches here in upstream.
-            INFO_UNKNOWN
-        })
+            return crate::optimizeopt::intutils::IntBound::unbounded().getnullness();
+        }
+        INFO_UNKNOWN
     }
 
     /// optimizer.py `is_raw_ptr(op)` parity (line-by-line port).
-    ///
-    /// ```python
-    /// def is_raw_ptr(self, op):
-    ///     fw = get_box_replacement(op).get_forwarded()
-    ///     if isinstance(fw, info.AbstractRawPtrInfo):
-    ///         return True
-    ///     return False
-    /// ```
-    ///
-    /// `AbstractRawPtrInfo` is the upstream base for `RawBufferPtrInfo`,
-    /// `RawStructPtrInfo`, `RawSlicePtrInfo` (info.py). Of these:
-    ///
-    /// - `RawBufferPtrInfo` ↔ majit `PtrInfo::VirtualRawBuffer` (created
-    ///   by `OptVirtualize` from `RAW_MALLOC_VARSIZE_CHAR`).
-    /// - `RawSlicePtrInfo` ↔ majit `PtrInfo::VirtualRawSlice` (created
-    ///   by `OptVirtualize::optimize_int_add` slice creator,
-    ///   virtualize.py make_virtual_raw_slice).
-    /// - `RawStructPtrInfo` is defined at info.py but never
-    ///   instantiated anywhere in upstream (`grep -rn "RawStructPtrInfo("
-    ///   rpython/jit/` returns only the class definition). It is dead
-    ///   reservation code, so the absence of a majit variant is not a
-    ///   parity gap.
-    ///
-    /// `ConstPtrInfo` is NOT a subclass of `AbstractRawPtrInfo` in
-    /// upstream, so a constant raw-pointer `ConstInt` is `False` here
-    /// (matches `isinstance(fw, AbstractRawPtrInfo)` returning `False`
-    /// for `ConstPtrInfo`).
+    #[inline]
     pub fn is_raw_ptr(&self, op: &Operand) -> bool {
-        self.with_resolved_operand(op, |resolved| {
+        self.resolve_operand_with_fwd(op).with_ptr_info(|p| {
             matches!(
-                resolved.ptr_info().as_deref(),
+                p,
                 Some(PtrInfo::VirtualRawBuffer(_) | PtrInfo::VirtualRawSlice(_))
             )
         })
@@ -8433,15 +8206,12 @@ impl OptContext {
     /// chain (`AbstractValue.get_box_replacement`).
     fn ensure_ptr_info_preserve_forwarding(&mut self, box_: &Operand, info: PtrInfo) {
         use crate::optimizeopt::info::OpInfo;
-        let terminal = box_.get_box_replacement(false);
-        if terminal.is_constant() {
+        let terminal = box_.resolve_with_forwarded(false);
+        if terminal.operand.is_constant() {
             return;
         }
-        if matches!(
-            terminal.get_forwarded(),
-            majit_ir::forwarding::Forwarded::None
-        ) {
-            terminal.set_forwarded_info(OpInfo::ptr(info));
+        if terminal.is_fwd_none() {
+            terminal.operand.set_forwarded_info(OpInfo::ptr(info));
         }
     }
 
@@ -8485,6 +8255,28 @@ impl OptContext {
     /// The trace was constant-folding through a null base pointer, which
     /// is an impossible execution path; the driver aborts the trace at its
     /// next barrier so the JIT can retry with a different shape.
+    /// Extract the `GcRef` when `op` resolves to a constant pointer (`ConstPtr`
+    /// or `ConstInt` raw pointer) or a forwarded `PtrInfo::Constant`, decoding
+    /// `ConstCell` at most once (avoids `with_ptrinfo`'s double decode).
+    #[inline]
+    fn resolve_const_gcref(&self, op: &Operand) -> Option<majit_ir::GcRef> {
+        let terminal = self.resolve_operand_with_fwd(op);
+        if terminal.operand.is_constant() {
+            return match terminal.operand.const_value() {
+                Some(Value::Ref(g)) => Some(g),
+                Some(Value::Int(bits)) => Some(majit_ir::GcRef(bits as usize)),
+                _ => None,
+            };
+        }
+        if terminal.is_fwd_ptr_info() {
+            return terminal.with_ptr_info(|opt| match opt {
+                Some(PtrInfo::Constant(g)) => Some(*g),
+                _ => None,
+            });
+        }
+        None
+    }
+
     /// Does NOT create an entry on miss. The caller already holds the
     /// (canonical) struct box, so `getptrinfo` chain-walks it directly
     /// (`info.py` `op = get_box_replacement(op)`). Returns `None` when
@@ -8494,10 +8286,7 @@ impl OptContext {
         &mut self,
         op: &Operand,
     ) -> Option<&mut crate::optimizeopt::info::PtrInfo> {
-        let gcref = self.with_ptrinfo(op, |info| match info {
-            Some(PtrInfo::Constant(g)) => Some(*g),
-            _ => None,
-        })?;
+        let gcref = self.resolve_const_gcref(op)?;
         if gcref.is_null() {
             return None;
         }
@@ -8513,67 +8302,29 @@ impl OptContext {
         parent_descr: Option<DescrRef>,
     ) -> Option<&mut crate::optimizeopt::info::PtrInfo> {
         use crate::optimizeopt::info::PtrInfo;
-        // info.py:719: ref = self._const.getref_base()
-        let gcref = self.with_ptrinfo(op, |info| match info {
-            Some(PtrInfo::Constant(g)) => Some(*g),
-            _ => None,
-        })?;
-        // info.py:720-721: if not ref: raise InvalidLoop. Recorded as a
-        // deferred signal (checked by the driver) and `None` returned so
-        // callers take their existing "no info" path until the barrier aborts.
+        let gcref = self.resolve_const_gcref(op)?;
         if gcref.is_null() {
             self.signal_invalid_loop("ConstPtrInfo._get_info: null constant base pointer");
             return None;
         }
         let addr = gcref.0;
-        // info.py:722-725: info = optheap.const_infos.get(ref, None)
-        //                  if info is None: info = StructPtrInfo(descr)
-        //                  optheap.const_infos[ref] = info
-        Some(self.const_infos.entry(addr).or_insert_with(|| {
-            // info.py: StructPtrInfo(descr)
-            match parent_descr {
-                Some(d) => PtrInfo::struct_ptr(d),
-                None => PtrInfo::instance(None, None),
-            }
-        }))
+        Some(
+            self.const_infos
+                .entry(addr)
+                .or_insert_with(|| match parent_descr {
+                    Some(d) => PtrInfo::struct_ptr(d),
+                    None => PtrInfo::instance(None, None),
+                }),
+        )
     }
 
-    /// info.py `ConstPtrInfo._get_array_info(descr, optheap)`
-    /// parity:
-    ///
-    /// ```python
-    /// def _get_array_info(self, descr, optheap):
-    ///     ref = self._const.getref_base()
-    ///     if not ref:
-    ///         raise InvalidLoop   # null protection
-    ///     info = optheap.const_infos.get(ref, None)
-    ///     if info is None:
-    ///         info = ArrayPtrInfo(descr)
-    ///         optheap.const_infos[ref] = info
-    ///     return info
-    /// ```
-    ///
-    /// Companion to `get_const_info_mut_box` for the array path. Both share
-    /// the same `const_infos` slot keyed by `gcref` — the invariant is
-    /// that a given constant ref is used as either a struct base or an
-    /// array base, never both. The Vacant entry inserts an
-    /// `ArrayPtrInfo` (descr + `nonnegative` lenbound) so subsequent
-    /// `setitem`/`getitem` calls land on the right variant.
-    /// Box-native form of `_get_array_info` (`ConstPtrInfo._get_array_info`):
-    /// the caller holds the (canonical) array box, so `getptrinfo`
-    /// chain-walks it directly. Creates an `ArrayPtrInfo(descr)` with a
-    /// `nonnegative` lenbound on miss; raises `InvalidLoop` on a null
-    /// constant base.
+    /// info.py `ConstPtrInfo._get_array_info(descr, optheap)` parity.
     pub fn get_const_info_array_mut_box(
         &mut self,
         op: &Operand,
         descr: DescrRef,
     ) -> Option<&mut crate::optimizeopt::info::PtrInfo> {
-        // info.py:729: ref = self._const.getref_base()
-        let gcref = self.with_ptrinfo(op, |info| match info {
-            Some(PtrInfo::Constant(g)) => Some(*g),
-            _ => None,
-        })?;
+        let gcref = self.resolve_const_gcref(op)?;
         // info.py:730-731: if not ref: raise InvalidLoop. Deferred signal +
         // `None` return; the driver aborts at the next barrier.
         if gcref.is_null() {
@@ -8649,40 +8400,15 @@ impl OptContext {
         let parent_descr =
             unsafe { op.with_field_descr(|fd| fd.get_parent_descr().cloned()) }.flatten();
         self.with_ensured_ptr_info_arg0(op, |mut handle| {
-            if let Some(mut pi) = handle.as_mut() {
+            handle.with_mut(|pi| {
                 if is_header_word && pi.is_virtual() {
                     return;
                 }
-                // A header word names class identity, not a slot in a parent's
-                // field list, so it contributes no layout to the receiver's
-                // info either.  `ensure_ptr_info_arg0` already refuses to build
-                // one from it -- its `is_w_class` arm returns the descr-less
-                // `InstancePtrInfo()` that `GUARD_CLASS` builds -- and
-                // `init_fields` is the one call that can put a descr back.  What
-                // it would put back is the header word's `get_parent_descr()`:
-                // the two-word `PyObject` shell, whose `vtable()` is 0 and whose
-                // `is_object()` is therefore false.  An `InstancePtrInfo` is
-                // only ever constructed from a parent that answers `is_object()`
-                // (`optimizer.py ensure_ptr_info_arg0`), and
-                // `InstancePtrInfo.make_guards` reads `self.descr.get_vtable()`
-                // on the strength of that, so stamping a vtable-less shell there
-                // publishes `GUARD_SUBCLASS[op, ConstInt(0)]` into the short
-                // preamble -- a classptr the backend has no
-                // `subclassrange_min/max` for.  RPython never reaches this:
-                // `heaptracker.py` drops `typeptr` from the field list before
-                // any descr is built, so `AbstractStructPtrInfo.setfield`'s
-                // `init_fields(descr.get_parent_descr(), ...)` is only ever
-                // handed an ordinary field's object parent -- the same invariant
-                // `serialize_optheap` states for the bridge export when it skips
-                // a cached field whose parent is not `is_object()`.  The value
-                // is still cached: `heap::OptHeap::field_slot_index` answers a
-                // header word out of a band of its own, and the association list
-                // `setfield` writes needs no `_fields` sizing to hold it.
                 if !is_header_word && let Some(parent) = parent_descr.clone() {
                     pi.init_fields(parent, field_idx as usize);
                 }
                 pi.setfield(field_idx, value);
-            }
+            });
         });
     }
 
@@ -8707,50 +8433,24 @@ impl OptContext {
         // info.py: ArrayPtrInfo.setitem: mutate `_items` in the PtrInfo object
         // stored in the operand's `_forwarded` slot.
         self.with_ensured_ptr_info_arg0(op, |mut handle| {
-            if let Some(mut pi) = handle.as_mut() {
-                pi.setitem(index, value);
-            }
+            handle.with_mut(|pi| pi.setitem(index, value));
         });
     }
 
     /// optimizer.py: make_nonnull(op) line-by-line port.
-    ///
-    /// ```python
-    /// def make_nonnull(self, op):
-    ///     op = self.get_box_replacement(op)
-    ///     if op.is_constant():
-    ///         return
-    ///     if op.type == 'i':
-    ///         # raw pointers
-    ///         return
-    ///     opinfo = op.get_forwarded()
-    ///     if opinfo is not None:
-    ///         assert opinfo.is_nonnull()
-    ///         return
-    ///     op.set_forwarded(info.NonNullPtrInfo())
-    /// ```
     pub fn make_nonnull(&self, op: &Operand) {
         use crate::optimizeopt::info::OpInfo;
-        // optimizer.py: op = self.get_box_replacement(op)
-        let op = op.get_box_replacement(false);
-        // optimizer.py:442-443: if op.is_constant(): return
+        let terminal = op.resolve_with_forwarded(false);
+        let op = terminal.operand;
         if op.is_constant() {
             return;
         }
-        // optimizer.py:444-445: if op.type == 'i': return  (raw pointers)
         if matches!(op.type_(), majit_ir::Type::Int) {
             return;
         }
-        // optimizer.py:446-449: opinfo = op.get_forwarded()
-        //                       if opinfo is not None: ... return
-        // After `get_box_replacement` walks the chain, the terminal box's
-        // forwarded slot is either `Forwarded::None` or `Forwarded::Info(_)`
-        // (Box variants are consumed during walk). The skip condition maps
-        // directly to "Info present".
-        if matches!(op.get_forwarded(), majit_ir::forwarding::Forwarded::Info(_)) {
+        if !terminal.is_fwd_none() {
             return;
         }
-        // optimizer.py:451: op.set_forwarded(info.NonNullPtrInfo())
         op.set_forwarded_info(OpInfo::ptr(PtrInfo::NonNull { last_guard_pos: -1 }));
     }
 
@@ -8805,73 +8505,28 @@ impl OptContext {
     /// matching PyPy's `structinfo.setfield(...)` /
     /// `arrayinfo.getlenbound(...)` patterns.
     pub fn ensure_ptr_info_arg0(&mut self, op: &Op) -> EnsuredPtrInfo {
-        // optimizer.py: arg0 = self.get_box_replacement(op.getarg(0))
-        let arg0_box = op.arg_ref(0).get_box_replacement(false);
-        let arg0 = arg0_box.to_opref();
-        // optimizer.py:465-466: if arg0.is_constant(): return info.ConstPtrInfo(arg0)
-        //
-        // PyPy's `info.ConstPtrInfo(arg0)` wraps the constant box itself,
-        // which can be either a `ConstPtr` (Ref) or a `ConstInt` (raw
-        // pointer). PyPy doesn't reject either at this point — downstream
-        // code calls `_const.getref_base()` and raises `InvalidLoop` only
-        // when the ref is null. The Rust port matches that permissive
-        // contract: extract whatever GcRef we can (Ref → the gcref, raw
-        // pointer Int → cast, anything else → null sentinel) and let the
-        // downstream user decide whether to act on it.
-        let arg0_const = arg0_box.const_value();
-        if arg0.is_constant() || arg0_const.is_some() {
-            let gcref = match arg0_const {
+        // optimizer.py `ensure_ptr_info_arg0`: arg0 = self.get_box_replacement(op.getarg(0))
+        let resolved = op.arg_ref(0).resolve_with_forwarded(false);
+        let arg0_box = resolved.operand;
+        if arg0_box.is_constant() {
+            let gcref = match arg0_box.const_value() {
                 Some(Value::Ref(g)) => g,
                 Some(Value::Int(bits)) => majit_ir::GcRef(bits as usize),
-                // Float / Void / no-constant fall back to a null sentinel —
-                // PyPy's getref_base would return null and InvalidLoop guard
-                // the dereference at the actual use site.
                 _ => majit_ir::GcRef(0),
             };
-            // info.py `ConstPtrInfo.getstrlen1(mode)`: clone the
-            // resolver Arc into the EnsuredPtrInfo so subsequent
-            // `getlenbound(Some(mode))` calls can ask the runtime for an
-            // exact constant string length without re-borrowing self.
             let resolver = self.string_length_resolver.clone();
             return EnsuredPtrInfo::Constant {
                 gcref,
                 string_length_resolver: resolver,
             };
         }
-        // optimizer.py:467-474:
-        //     opinfo = arg0.get_forwarded()
-        //     if isinstance(opinfo, info.AbstractVirtualPtrInfo):
-        //         return opinfo
-        //     elif opinfo is not None:
-        //         last_guard_pos = opinfo.get_last_guard_pos()
-        //     else:
-        //         last_guard_pos = -1
-        //     assert opinfo is None or opinfo.__class__ is info.NonNullPtrInfo
-        //
-        // The PyPy class hierarchy that drives the AbstractVirtualPtrInfo
-        // early-return:
-        //
-        //     PtrInfo
-        //       NonNullPtrInfo                       ← only this falls through
-        //         AbstractVirtualPtrInfo
-        //           AbstractStructPtrInfo
-        //             InstancePtrInfo                ← Instance / Virtual
-        //             StructPtrInfo                  ← Struct / VirtualStruct
-        //           AbstractRawPtrInfo
-        //             RawBufferPtrInfo               ← VirtualRawBuffer
-        //             RawSlicePtrInfo                ← VirtualRawSlice
-        //           ArrayPtrInfo                     ← Array / VirtualArray
-        //             ArrayStructInfo                ← VirtualArrayStruct
-        //         vstring.StrPtrInfo                 ← Str
-        //       ConstPtrInfo                         ← Constant (handled before)
-        //
-        // optimizer.py `ensure_ptr_info_arg0` reads the forwarded info itself,
-        // not a copy of its cached fields/items. End the immutable borrow
-        // before returning the owner or installing the upgraded info.
-        if matches!(
-            arg0_box.ptr_info().as_deref(),
-            Some(
-                PtrInfo::Instance(_)
+        // optimizer.py `ensure_ptr_info_arg0`: single zero-clone peek classifies
+        // AbstractVirtualPtrInfo early-return vs NonNullPtrInfo last_guard_pos.
+        let mut already_ensured = false;
+        let last_guard_pos = if resolved.is_fwd_ptr_info() {
+            resolved.with_ptr_info(|opt| match opt {
+                Some(
+                    PtrInfo::Instance(_)
                     | PtrInfo::Virtual(_)
                     | PtrInfo::Struct(_)
                     | PtrInfo::VirtualStruct(_)
@@ -8881,28 +8536,27 @@ impl OptContext {
                     | PtrInfo::VirtualRawBuffer(_)
                     | PtrInfo::VirtualRawSlice(_)
                     | PtrInfo::Virtualizable(_)
-                    | PtrInfo::Str(_)
-            )
-        ) {
-            // optimizer.py:469: return opinfo. The matches! above required
-            // arg0_box to carry a virtual/known PtrInfo, so the terminal
-            // operand is already resolved — reuse it instead of re-minting.
-            return EnsuredPtrInfo::Forwarded(arg0_box);
-        }
-        let last_guard_pos = if let Some(opinfo) = arg0_box.ptr_info() {
-            // optimizer.py:474:
-            //     assert opinfo is None or opinfo.__class__ is info.NonNullPtrInfo
-            debug_assert!(
-                matches!(&*opinfo, PtrInfo::NonNull { .. }),
-                "ensure_ptr_info_arg0: existing non-virtual PtrInfo must be NonNullPtrInfo before upgrade, got {:?}",
-                opinfo
-            );
-            // optimizer.py:471: last_guard_pos = opinfo.get_last_guard_pos()
-            opinfo.last_guard_pos().unwrap_or(-1)
+                    | PtrInfo::Str(_),
+                ) => {
+                    already_ensured = true;
+                    -1
+                }
+                Some(opinfo) => {
+                    debug_assert!(
+                        matches!(opinfo, PtrInfo::NonNull { .. }),
+                        "ensure_ptr_info_arg0: existing non-virtual PtrInfo must be NonNullPtrInfo before upgrade, got {:?}",
+                        opinfo
+                    );
+                    opinfo.last_guard_pos().unwrap_or(-1)
+                }
+                None => -1,
+            })
         } else {
-            // optimizer.py:472-473: else: last_guard_pos = -1
             -1
         };
+        if already_ensured {
+            return EnsuredPtrInfo::Forwarded(arg0_box);
+        }
         // optimizer.py:475-495: dispatch on opcode to construct the right
         // PtrInfo class. The Rust port reuses PtrInfo factory constructors
         // (`PtrInfo::array`, `PtrInfo::instance`, `PtrInfo::struct_ptr`,
@@ -9049,15 +8703,12 @@ impl OptContext {
     /// ```
     pub fn make_nonnull_str(&self, op: &Operand, mode: u8) {
         use crate::optimizeopt::info::OpInfo;
-        // optimizer.py: op = self.get_box_replacement(op)
-        let op = op.get_box_replacement(false);
-        // optimizer.py:457: if op.is_constant(): return
+        let resolved = op.resolve_with_forwarded(false);
+        let op = resolved.operand;
         if op.is_constant() {
             return;
         }
-        // optimizer.py:459-460: opinfo = op.get_forwarded();
-        //                       if isinstance(opinfo, vstring.StrPtrInfo): return
-        if matches!(op.ptr_info().as_deref(), Some(PtrInfo::Str(_))) {
+        if resolved.with_ptr_info(|p| matches!(p, Some(PtrInfo::Str(_)))) {
             return;
         }
         // optimizer.py:462: op.set_forwarded(vstring.StrPtrInfo(mode))

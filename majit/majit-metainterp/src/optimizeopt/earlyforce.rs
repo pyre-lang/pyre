@@ -51,41 +51,30 @@ impl OptEarlyForce {
         ctx: &mut OptContext,
     ) -> OptimizationResult {
         if Self::should_force_args(op) {
-            for i in 0..op.num_args() {
-                let arg_opnd = ctx.resolve_operand_operand_opt(&op.arg(i));
-                // optimizer.py: force_box pops the arg's
-                // potential_extra_op and hands it to the short-preamble
-                // producer BEFORE (and independent of) the virtual check, so a
-                // non-virtual short-box arg is added to the preamble too.
-                // `take_potential_extra_op` is a no-op when not unrolling or
-                // when no extra op is queued for this arg.
-                let arg_key = arg_opnd.clone().unwrap_or_else(|| op.arg(i).clone());
-                if let Some(tracked) = ctx.take_potential_extra_op(&arg_key) {
-                    // shortpreamble.py:434: the resolved Box is handed
-                    // to the builder; fall back to the operand itself.
-                    let arg_b = arg_opnd
-                        .as_ref()
-                        .cloned()
-                        .unwrap_or_else(|| op.arg(i).clone());
+            let has_extra_ops = !ctx.potential_extra_ops_is_empty();
+            for arg in op.args_slice() {
+                if arg.is_none() || (!has_extra_ops && arg.is_constant()) {
+                    continue;
+                }
+                let mut resolved = ctx.resolve_operand_with_fwd(arg);
+                // optimizer.py `force_box` pops the arg's potential_extra_op
+                // and hands it to the short-preamble producer BEFORE (and
+                // independent of) the virtual check.
+                if has_extra_ops
+                    && let Some(tracked) = ctx.take_potential_extra_op(&resolved.operand)
+                {
+                    let arg_b = resolved.operand;
                     if let Some(builder) = ctx.active_short_preamble_producer_mut() {
                         builder.add_preamble_op_from_pop(&tracked, arg_b);
                     } else if let Some(builder) = ctx.imported_short_preamble_builder.as_mut() {
                         builder.add_preamble_op_from_pop(&tracked, arg_b);
                     }
+                    resolved = arg_b.resolve_with_forwarded(false);
                 }
-                // optimizer.py:363-366: if the arg carries a virtual PtrInfo,
-                // force it into the trace. `is_virtual` / `take_ptr_info`
-                // chain-walk the operand themselves (get_box_replacement), so
-                // the raw arg drives them directly — no box round-trip.
-                let arg_is_virtual = ctx.is_virtual(&op.arg(i));
-                if arg_is_virtual {
-                    // A virtual resolves to a bound alloc op, so the native
-                    // resolver yields its terminal operand directly (no box
-                    // round-trip); force_box reads the operand's own opref and
-                    // drives every make_equal_to / set_ptr_info receiver off it.
-                    let arg_op = ctx
-                        .resolve_operand_operand_opt(&op.arg(i))
-                        .expect("arg_is_virtual implies a resolved box");
+                // optimizer.py `force_box`: if the arg carries a virtual
+                // PtrInfo, force it into the trace.
+                if resolved.is_fwd_ptr_info() && ctx.is_virtual(&resolved.operand) {
+                    let arg_op = resolved.operand;
                     let mut info = ctx.take_ptr_info(&arg_op).unwrap();
                     let _forced = if let Some(opt) = optimizer.as_deref_mut() {
                         crate::optimizeopt::info::force_box_impl(&mut info, &arg_op, ctx, opt)

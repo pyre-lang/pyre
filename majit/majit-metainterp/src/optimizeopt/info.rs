@@ -273,7 +273,7 @@ impl EnsuredPtrInfo {
                     Some(IntBound::from_constant(length))
                 }
             }
-            EnsuredPtrInfo::Forwarded(o) => o.ptr_info_mut().and_then(|mut p| p.getlenbound(mode)),
+            EnsuredPtrInfo::Forwarded(o) => o.with_ptr_info_mut(|p| p.getlenbound(mode)).flatten(),
         }
     }
 
@@ -290,6 +290,15 @@ impl EnsuredPtrInfo {
         match self {
             EnsuredPtrInfo::Constant { .. } => None,
             EnsuredPtrInfo::Forwarded(o) => o.ptr_info_mut(),
+        }
+    }
+
+    /// Zero-clone mutable borrow of the underlying `PtrInfo` (no `Rc::clone`).
+    #[inline]
+    pub fn with_mut<R>(&mut self, f: impl FnOnce(&mut PtrInfo) -> R) -> Option<R> {
+        match self {
+            EnsuredPtrInfo::Constant { .. } => None,
+            EnsuredPtrInfo::Forwarded(o) => o.with_ptr_info_mut(f),
         }
     }
 

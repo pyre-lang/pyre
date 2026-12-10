@@ -224,12 +224,23 @@ impl CachedField {
         }
         let descr_idx = field_idx;
         for obj in &self.cached_structs {
-            // One chain walk: an unresolved position has no PtrInfo and no
-            // const_infos slot (the box-native resolver yields None there).
-            if let Some(b_op) = ctx.resolve_operand_operand_opt(obj) {
-                ctx.with_ptr_info_mut(&b_op, |info| info.clear_field(descr_idx));
+            if obj.is_none() {
+                continue;
+            }
+            let resolved = ctx.resolve_operand_with_fwd(obj);
+            let mut const_gcref = None;
+            if resolved.is_fwd_ptr_info() {
+                resolved.with_ptr_info_mut(|info| {
+                    if let crate::optimizeopt::info::PtrInfo::Constant(g) = info {
+                        const_gcref = Some(*g);
+                    } else {
+                        info.clear_field(descr_idx);
+                    }
+                });
+            }
+            if resolved.operand.is_constant() || const_gcref.is_some() {
                 // Clear existing const_infos slot if present; do NOT create.
-                if let Some(info) = ctx.get_const_info_mut_if_exists_box(&b_op) {
+                if let Some(info) = ctx.get_const_info_mut_if_exists_box(&resolved.operand) {
                     info.clear_field(descr_idx);
                 }
             }
@@ -249,23 +260,33 @@ impl CachedField {
         field_idx: u32,
         ctx: &mut OptContext,
     ) -> Option<crate::optimizeopt::info::FieldEntry> {
-        // info.py:212-214: return self._fields[fielddescr.get_index()]
-        let hit = ctx.with_resolved_operand(struct_box, |b| {
-            b.ptr_info().and_then(|i| i.getfield(field_idx))
-        });
-        if let Some(entry) = hit {
-            return Some(entry);
+        let resolved = ctx.resolve_operand_with_fwd(struct_box);
+        // info.py `AbstractStructPtrInfo.getfield`: return self._fields[idx]
+        let mut is_const_ptr_info = false;
+        if resolved.is_fwd_ptr_info() {
+            let hit = resolved.with_ptr_info(|opt| match opt {
+                Some(crate::optimizeopt::info::PtrInfo::Constant(_)) => {
+                    is_const_ptr_info = true;
+                    None
+                }
+                Some(i) => i.getfield(field_idx),
+                None => None,
+            });
+            if let Some(entry) = hit {
+                return Some(entry);
+            }
         }
         // info.py ConstPtrInfo.getfield → _get_info(parent_descr, optheap)
-        let owned = ctx.resolve_operand_operand(struct_box);
-        let parent_descr = descr
-            .as_field_descr()
-            .and_then(|fd| fd.get_parent_descr())
-            .cloned();
-        if let Some(info) = ctx.get_const_info_mut_box(&owned, parent_descr)
-            && let Some(entry) = info.getfield(field_idx)
-        {
-            return Some(entry);
+        if resolved.operand.is_constant() || is_const_ptr_info {
+            let parent_descr = descr
+                .as_field_descr()
+                .and_then(|fd| fd.get_parent_descr())
+                .cloned();
+            if let Some(info) = ctx.get_const_info_mut_box(&resolved.operand, parent_descr)
+                && let Some(entry) = info.getfield(field_idx)
+            {
+                return Some(entry);
+            }
         }
         None
     }
@@ -319,37 +340,36 @@ impl CachedField {
     }
 
     fn _cannot_alias_via_content_resolved(b1: &Operand, b2: &Operand, ctx: &OptContext) -> bool {
-        let (Some(info1), Some(info2)) = (b1.ptr_info(), b2.ptr_info()) else {
-            return false;
-        };
-        // heap.py:211-216: all_items() may be None
-        let f1 = info1.all_items();
-        let f2 = info2.all_items();
-        if f1.is_empty() || f2.is_empty() {
-            return false;
-        }
-        // heap.py:217-225: shared field with two different constants
-        // → CANNOT_ALIAS. RPython iterates positionally; the Rust port
-        // matches by field_idx (equivalent for the same descriptor layout).
-        for (idx1, e1) in &f1 {
-            for (idx2, e2) in &f2 {
-                if idx1 != idx2 {
-                    continue;
+        b1.with_ptr_info(|opt1| {
+            let Some(info1) = opt1 else {
+                return false;
+            };
+            b2.with_ptr_info(|opt2| {
+                let Some(info2) = opt2 else {
+                    return false;
+                };
+                let f1 = info1.all_items();
+                let f2 = info2.all_items();
+                if f1.is_empty() || f2.is_empty() {
+                    return false;
                 }
-                // Only compare concrete values; Preamble entries have no
-                // known constant value. One chain walk per entry to its
-                // terminal box, then compare constants
-                // (heap.py:221-224 get_box_replacement + same_constant).
-                if let (Some(v1), Some(v2)) = (e1.as_value(), e2.as_value()) {
-                    let c1 = ctx.with_resolved_operand(&v1, |b| b.const_value());
-                    let c2 = ctx.with_resolved_operand(&v2, |b| b.const_value());
-                    if matches!((c1, c2), (Some(a), Some(b)) if a != b) {
-                        return true;
+                for (idx1, e1) in &f1 {
+                    for (idx2, e2) in &f2 {
+                        if idx1 != idx2 {
+                            continue;
+                        }
+                        if let (Some(v1), Some(v2)) = (e1.as_value(), e2.as_value()) {
+                            let c1 = ctx.resolve_operand_operand(&v1).const_value();
+                            let c2 = ctx.resolve_operand_operand(&v2).const_value();
+                            if matches!((c1, c2), (Some(a), Some(b)) if a != b) {
+                                return true;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        false
+                false
+            })
+        })
     }
 
     /// heap.py CachedField.put_field_back_to_info
@@ -398,8 +418,7 @@ impl CachedField {
                 continue;
             }
             let cached_val = match structbox_box
-                .ptr_info()
-                .and_then(|info| info.getfield(descr_idx))
+                .with_ptr_info(|opt| opt.and_then(|info| info.getfield(descr_idx)))
                 .map(|entry| entry.as_seen_operand())
                 .or_else(|| {
                     let parent_descr = descr
@@ -488,88 +507,83 @@ impl ArrayCachedItem {
         use crate::optimizeopt::info::PtrInfo;
         // heap.py ArrayCachedItem._cannot_alias_via_classes_or_lengths:
         // both must be ArrayPtrInfo with known_ne lenbounds.
-        ctx.with_resolved_operand(box1, |b1| {
-            ctx.with_resolved_operand(box2, |b2| {
-                let info1 = b1.ptr_info();
-                let info2 = b2.ptr_info();
-                match (info1.as_deref(), info2.as_deref()) {
-                    (Some(PtrInfo::Array(a1)), Some(PtrInfo::Array(a2))) => {
-                        a1.lenbound.known_ne(&a2.lenbound)
-                    }
-                    _ => false,
-                }
+        let r1 = ctx.resolve_operand_with_fwd(box1);
+        let r2 = ctx.resolve_operand_with_fwd(box2);
+        r1.with_ptr_info(|opt1| {
+            let Some(PtrInfo::Array(a1)) = opt1 else {
+                return false;
+            };
+            r2.with_ptr_info(|opt2| {
+                let Some(PtrInfo::Array(a2)) = opt2 else {
+                    return false;
+                };
+                a1.lenbound.known_ne(&a2.lenbound)
             })
         })
     }
 
     /// heap.py ArrayCachedItem._cannot_alias_via_content
     fn _cannot_alias_via_content(box1: &Operand, box2: &Operand, ctx: &mut OptContext) -> bool {
-        ctx.with_resolved_operand(box1, |b1| {
-            ctx.with_resolved_operand(box2, |b2| {
-                Self::_cannot_alias_via_content_resolved(b1, b2, ctx)
-            })
-        })
+        let b1 = ctx.resolve_operand_operand(box1);
+        let b2 = ctx.resolve_operand_operand(box2);
+        Self::_cannot_alias_via_content_resolved(&b1, &b2, ctx)
     }
 
     fn _cannot_alias_via_content_resolved(b1: &Operand, b2: &Operand, ctx: &OptContext) -> bool {
         use crate::optimizeopt::info::PtrInfo;
-        // heap.py ArrayCachedItem._cannot_alias_via_content:
-        // isinstance(opinfo, ArrayPtrInfo). info.py all_items() returns
-        // _items (the dense list, None slots included). The comparisons
-        // only read forwarding, so retain the info borrows instead of
-        // copying both arrays before reading their items.
-        let (Some(info1), Some(info2)) = (b1.ptr_info(), b2.ptr_info()) else {
-            return false;
-        };
-        let (PtrInfo::Array(a1), PtrInfo::Array(a2)) = (&*info1, &*info2) else {
-            return false;
-        };
-        let (items1, items2) = (&a1.items, &a2.items);
-        // heap.py:288-298: slot-by-slot comparison preserving index alignment.
-        // None/Preamble slots are kept at their original positions.
-        let len = items1.len().min(items2.len());
-        for i in 0..len {
-            // heap.py:289-292: value = get_box_replacement(content[index]);
-            // if value is None: continue — one chain walk per slot to its
-            // terminal box.
-            let (Some(r1), Some(r2)) = (items1[i].as_value(), items2[i].as_value()) else {
-                continue;
+        b1.with_ptr_info(|opt1| {
+            let Some(PtrInfo::Array(a1)) = opt1 else {
+                return false;
             };
-            if r1.is_none() || r2.is_none() {
-                continue;
-            }
-            // heap.py:293-294: if not value.is_constant(): continue
-            let c1 = ctx.with_resolved_operand(&r1, |b| b.const_value());
-            let c2 = ctx.with_resolved_operand(&r2, |b| b.const_value());
-            let (Some(c1), Some(c2)) = (c1, c2) else {
-                continue;
-            };
-            // heap.py: if not value1.same_constant(value2): return CANNOT_ALIAS
-            if c1 != c2 {
-                return true;
-            }
-        }
-        false
+            b2.with_ptr_info(|opt2| {
+                let Some(PtrInfo::Array(a2)) = opt2 else {
+                    return false;
+                };
+                let (items1, items2) = (&a1.items, &a2.items);
+                let len = items1.len().min(items2.len());
+                for i in 0..len {
+                    let (Some(r1), Some(r2)) = (items1[i].as_value(), items2[i].as_value()) else {
+                        continue;
+                    };
+                    if r1.is_none() || r2.is_none() {
+                        continue;
+                    }
+                    let c1 = ctx.resolve_operand_operand(&r1).const_value();
+                    let c2 = ctx.resolve_operand_operand(&r2).const_value();
+                    let (Some(c1), Some(c2)) = (c1, c2) else {
+                        continue;
+                    };
+                    if c1 != c2 {
+                        return true;
+                    }
+                }
+                false
+            })
+        })
     }
 
     /// heap.py ArrayCachedItem.invalidate(descr)
-    ///
-    /// PyPy iterates `cached_infos` and writes
-    /// `opinfo._items[self.index] = None`. The Rust port walks
-    /// `cached_structs` and routes through `box._forwarded` /
-    /// `ctx.const_infos`. The `self.parent.clear_varindex()` half is
-    /// performed by the caller (`ArrayCacheSubMap::invalidate_index`)
-    /// because Rust forbids the back-pointer.
     fn invalidate(&mut self, ctx: &mut OptContext) {
         let index = self.index as usize;
         for obj in &self.cached_structs {
-            // One chain walk: an unresolved position has no PtrInfo and no
-            // const_infos slot (the box-native resolver yields None there).
-            if let Some(b_op) = ctx.resolve_operand_operand_opt(obj) {
-                ctx.with_ptr_info_mut(&b_op, |info| info.clear_item(index));
+            if obj.is_none() {
+                continue;
+            }
+            let resolved = ctx.resolve_operand_with_fwd(obj);
+            let mut is_const_ptr_info = false;
+            if resolved.is_fwd_ptr_info() {
+                resolved.with_ptr_info_mut(|info| {
+                    if matches!(info, crate::optimizeopt::info::PtrInfo::Constant(_)) {
+                        is_const_ptr_info = true;
+                    } else {
+                        info.clear_item(index);
+                    }
+                });
+            }
+            if resolved.operand.is_constant() || is_const_ptr_info {
                 // info.py ConstPtrInfo._get_array_info — only clear
                 // an existing ArrayPtrInfo slot; do NOT create on miss.
-                if let Some(info) = ctx.get_const_info_mut_if_exists_box(&b_op) {
+                if let Some(info) = ctx.get_const_info_mut_if_exists_box(&resolved.operand) {
                     info.clear_item(index);
                 }
             }
@@ -578,11 +592,6 @@ impl ArrayCachedItem {
     }
 
     /// heap.py ArrayCachedItem._getfield(opinfo, descr, optheap)
-    ///
-    /// Takes `descr` so the constant-base path can route through
-    /// `ConstPtrInfo._get_array_info(descr, optheap)` (info.py)
-    /// which creates an `ArrayPtrInfo` on miss.
-    /// heap.py ArrayCachedItem._getfield — returns raw FieldEntry.
     fn _getfield(
         &self,
         array: &Operand,
@@ -593,17 +602,28 @@ impl ArrayCachedItem {
             return None;
         }
         let idx = self.index as usize;
-        let array_box = ctx.resolve_operand_operand(array);
-        if let Some(info) = array_box.ptr_info()
-            && let Some(entry) = info.getitem(idx)
-        {
-            return Some(entry);
+        let resolved = ctx.resolve_operand_with_fwd(array);
+        let mut is_const_ptr_info = false;
+        if resolved.is_fwd_ptr_info() {
+            let hit = resolved.with_ptr_info(|opt| match opt {
+                Some(crate::optimizeopt::info::PtrInfo::Constant(_)) => {
+                    is_const_ptr_info = true;
+                    None
+                }
+                Some(info) => info.getitem(idx),
+                None => None,
+            });
+            if let Some(entry) = hit {
+                return Some(entry);
+            }
         }
         // info.py ConstPtrInfo.getitem → _get_array_info(descr, optheap)
-        if let Some(info) = ctx.get_const_info_array_mut_box(&array_box, descr.clone())
-            && let Some(entry) = info.getitem(idx)
-        {
-            return Some(entry);
+        if resolved.operand.is_constant() || is_const_ptr_info {
+            if let Some(info) = ctx.get_const_info_array_mut_box(&resolved.operand, descr.clone())
+                && let Some(entry) = info.getitem(idx)
+            {
+                return Some(entry);
+            }
         }
         None
     }
@@ -626,8 +646,7 @@ impl ArrayCachedItem {
                 continue;
             }
             let cached_val = match arraybox_box
-                .ptr_info()
-                .and_then(|info| info.getitem(self.index as usize))
+                .with_ptr_info(|opt| opt.and_then(|info| info.getitem(self.index as usize)))
                 .map(|entry| entry.as_seen_operand())
                 .or_else(|| {
                     ctx.get_const_info_array_mut_box(&arraybox_box, descr.clone())
@@ -4049,20 +4068,31 @@ impl OptHeapState {
                 if obj.is_none() {
                     continue;
                 }
-                // heap.py:838-839: structinfo = cf.cached_infos[i]
-                //                  box2 = structinfo.getfield(descr)
-                let resolved_box = ctx.resolve_operand_operand_opt(obj);
-                let Some(entry) = resolved_box
-                    .as_ref()
-                    .and_then(Operand::ptr_info)
-                    .and_then(|info| info.getfield(*field_idx))
-                    .or_else(|| {
-                        resolved_box
-                            .as_ref()
-                            .and_then(|b| ctx.get_const_info_mut_box(b, parent.clone()))
-                            .and_then(|info| info.getfield(*field_idx))
+                // heap.py `serialize_optheap`: structinfo = cf.cached_infos[i]
+                // box2 = structinfo.getfield(descr)
+                let resolved = ctx.resolve_operand_with_fwd(obj);
+                let mut is_const_ptr_info = false;
+                let entry = if resolved.is_fwd_ptr_info() {
+                    resolved.with_ptr_info(|opt| match opt {
+                        Some(crate::optimizeopt::info::PtrInfo::Constant(_)) => {
+                            is_const_ptr_info = true;
+                            None
+                        }
+                        Some(info) => info.getfield(*field_idx),
+                        None => None,
                     })
-                else {
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    if resolved.operand.is_constant() || is_const_ptr_info {
+                        ctx.get_const_info_mut_box(&resolved.operand, parent.clone())
+                            .and_then(|info| info.getfield(*field_idx))
+                    } else {
+                        None
+                    }
+                });
+                let Some(entry) = entry else {
                     continue;
                 };
                 // heap.py serialize_optheap then does
@@ -4138,8 +4168,7 @@ impl OptHeapState {
             // with a fresh `Instance(known_class: None)` and discards the class
             // bit `make_constant_class` just decoded from the parent's rd_numb.
             let resolved_has_info = resolved
-                .ptr_info()
-                .is_some_and(|info| info.is_abstract_virtual_ptr_info());
+                .with_ptr_info(|opt| opt.is_some_and(|info| info.is_abstract_virtual_ptr_info()));
             let needs_install = resolved.const_value().is_none() && !resolved_has_info;
             if needs_install {
                 // info.py InstancePtrInfo + init_fields
@@ -4186,19 +4215,29 @@ impl OptHeapState {
                     if index >= (1 << 15) {
                         continue;
                     }
-                    let resolved_box = ctx.resolve_operand_operand_opt(obj);
-                    // heap.py:860: box2 = arrayinfo.getitem(descr, index)
-                    let Some(entry) = resolved_box
-                        .as_ref()
-                        .and_then(Operand::ptr_info)
-                        .and_then(|info| info.getitem(index as usize))
-                        .or_else(|| {
-                            resolved_box
-                                .as_ref()
-                                .and_then(|b| ctx.get_const_info_array_mut_box(b, descr.clone()))
-                                .and_then(|info| info.getitem(index as usize))
+                    let resolved = ctx.resolve_operand_with_fwd(obj);
+                    let mut is_const_ptr_info = false;
+                    let entry = if resolved.is_fwd_ptr_info() {
+                        resolved.with_ptr_info(|opt| match opt {
+                            Some(crate::optimizeopt::info::PtrInfo::Constant(_)) => {
+                                is_const_ptr_info = true;
+                                None
+                            }
+                            Some(info) => info.getitem(index as usize),
+                            None => None,
                         })
-                    else {
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if resolved.operand.is_constant() || is_const_ptr_info {
+                            ctx.get_const_info_array_mut_box(&resolved.operand, descr.clone())
+                                .and_then(|info| info.getitem(index as usize))
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(entry) = entry else {
                         continue;
                     };
                     // Same `PreambleOp` filter as the struct half:
@@ -4251,8 +4290,7 @@ impl OptHeapState {
             // (`AbstractVirtualPtrInfo`) and must be kept, along with the
             // length bound it carries.
             let resolved_has_info = resolved
-                .ptr_info()
-                .is_some_and(|info| info.is_abstract_virtual_ptr_info());
+                .with_ptr_info(|opt| opt.is_some_and(|info| info.is_abstract_virtual_ptr_info()));
             let needs_install = resolved.const_value().is_none() && !resolved_has_info;
             if needs_install {
                 ctx.set_ptr_info(

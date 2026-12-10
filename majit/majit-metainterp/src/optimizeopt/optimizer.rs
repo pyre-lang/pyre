@@ -2124,21 +2124,15 @@ impl Optimizer {
         // optimizer.py Optimizer.force_box: op = get_box_replacement(op)
         if op.is_constant() {
             ctx.arena.adopt_operand(op);
-            return op.clone();
+            return *op;
         }
-        let resolved_box = op.get_box_replacement(false);
+        let mut resolved = op.resolve_with_forwarded(false);
+        let resolved_box = resolved.operand;
         // optimizer.py Optimizer.force_box: potential_extra_ops.pop(op)
-        // then short_preamble_producer.add_preamble_op. The pool is keyed
-        // by the pure op's result Box. When that result folded to an
-        // inline Const, the Const can never be a pool key (the value is
-        // reproduced by inlining at use sites, not by a produced short
-        // box), so `op in potential_extra_ops` is always false and no
-        // short-preamble op is recorded. Skip the recording for
-        // const-resolved results — otherwise the Const reaches `used_boxes`
-        // and the carried label slot trips `OpRef::raw()` in unroll.rs.
-        if !resolved_box.is_constant() {
+        // then short_preamble_producer.add_preamble_op.
+        if !resolved_box.is_constant() && !ctx.potential_extra_ops_is_empty() {
             let tracked = ctx.take_potential_extra_op(&resolved_box).or_else(|| {
-                if resolved_box.same_box(op) {
+                if resolved_box.is_same_box(op) {
                     None
                 } else {
                     ctx.take_potential_extra_op(op)
@@ -2155,6 +2149,7 @@ impl Optimizer {
                 } else if let Some(builder) = ctx.imported_short_preamble_builder.as_mut() {
                     builder.add_preamble_op_from_pop(&preamble_op, resolved_for_pop);
                 }
+                resolved = resolved_box.resolve_with_forwarded(false);
             }
         }
         // `optimizer.py Optimizer.force_box` returns a Const unchanged after
@@ -2165,49 +2160,37 @@ impl Optimizer {
             ctx.arena.adopt_operand(&resolved_box);
             return resolved_box;
         }
+        if resolved.is_fwd_none() {
+            return resolved_box;
+        }
         // optimizer.py Optimizer.force_box: if op.type == 'i' and
         // info.is_constant(): return ConstInt(info.get_constant_int())
-        // A forced operand whose IntBound is already constant materializes as a
-        // ConstInt before the virtual-force branch. Read the bound without
-        // installing one (peek), so a plain int box keeps flowing unchanged.
-        if resolved_box.type_() == majit_ir::Type::Int
-            && let Some(bound) = ctx.peek_intbound_box(&resolved_box)
-            && bound.is_constant()
-        {
-            return majit_ir::operand::Operand::const_in(
-                majit_ir::Const::Int(bound.get_constant_int()),
-                &ctx.arena,
-            );
-        }
-        if ctx.is_virtual(&resolved_box) {
-            // Virtualizable represents an existing heap object with tracked
-            // fields — not a deferred allocation. force_box must not take
-            // its PtrInfo. RPython parity: Virtualizable is never a "true"
-            // virtual (no allocation to emit); it just tracks field state
-            // for the standard frame. Calling force_box on it would destroy
-            // the tracked state via take_ptr_info.
-            if ctx.is_virtualizable(&resolved_box) {
-                return resolved_box;
+        if resolved.is_fwd_int_bound() {
+            if resolved_box.type_() == majit_ir::Type::Int
+                && let Some(v) = resolved.with_int_bound(|opt| {
+                    opt.filter(|b| b.is_constant())
+                        .map(|b| b.get_constant_int())
+                })
+            {
+                return majit_ir::operand::Operand::const_in(majit_ir::Const::Int(v), &ctx.arena);
             }
-            // RPython: info.force_box() sets _is_virtual=False in-place.
-            // Take ownership so the Virtual PtrInfo is removed. force_box_impl
-            // emits the allocation (`info.py` `AbstractVirtualPtrInfo.force_box`)
-            // then `_force_elements`. A parked non-virtual field producer is
-            // flushed there, immediately before that field's store — not by
-            // walking the field graph before the container allocation.
-            //
-            // optimizer.py `force_box(op, optforce=None)`: `optforce = self`.
-            // `Optimizer.emit_extra` is `_emit_operation`, so the extra does
-            // not re-enter earlier passes. OptString `_optimize_NEWSTR` would
-            // otherwise Remove a small-const force NEWSTR and `getlastop()`
-            // would be a prior op. `force_at_the_end_of_preamble` passes
-            // `optforce=self.optearlyforce` and does not come through here.
-            let mut info = ctx.take_ptr_info(&resolved_box).unwrap();
-            let saved = ctx.force_direct;
-            ctx.force_direct = true;
-            let forced = super::info::force_box_impl(&mut info, &resolved_box, ctx, self);
-            ctx.force_direct = saved;
-            return ctx.resolve_operand_operand(&forced);
+            return resolved_box;
+        }
+        if resolved.is_fwd_ptr_info() {
+            let should_force = resolved.with_ptr_info(|opt| {
+                opt.is_some_and(|p| {
+                    p.is_virtual()
+                        && !matches!(*p, crate::optimizeopt::info::PtrInfo::Virtualizable(_))
+                })
+            });
+            if should_force && ctx.is_virtual(&resolved_box) {
+                let mut info = ctx.take_ptr_info(&resolved_box).unwrap();
+                let saved = ctx.force_direct;
+                ctx.force_direct = true;
+                let forced = super::info::force_box_impl(&mut info, &resolved_box, ctx, self);
+                ctx.force_direct = saved;
+                return ctx.resolve_operand_operand(&forced);
+            }
         }
         resolved_box
     }
@@ -2535,8 +2518,7 @@ impl Optimizer {
             // operand-direct read mirrors `info.py get_last_guard_pos`
             // — drops the `last_guard_pos(opref)` bridge.
             let old_guard_pos = resolved
-                .ptr_info()
-                .and_then(|p| p.get_last_guard_pos())
+                .with_ptr_info(|p| p.and_then(|p| p.get_last_guard_pos()))
                 .map(|p| p as i32)
                 .unwrap_or(-1);
             let mut new_info = PtrInfo::known_class(class_value, true);

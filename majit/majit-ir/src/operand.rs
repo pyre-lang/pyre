@@ -26,8 +26,12 @@ use crate::const_cell::{
 };
 use crate::forwarding::{
     Forwarded, ForwardingHost, IntBoundBorrow, IntBoundBorrowMut, PackedForwarded, PtrInfoBorrow,
-    PtrInfoBorrowMut, classify_packed_forwarded,
+    PtrInfoBorrowMut, borrow_int_bound_from_packed, borrow_int_bound_mut_from_packed,
+    borrow_ptr_info_from_packed, borrow_ptr_info_mut_from_packed, classify_packed_forwarded,
+    int_bound_from_packed, int_bound_rc_from_packed, packed_is_info, packed_is_int_bound,
+    packed_is_op_or_inputarg, packed_is_ptr_info, ptr_info_from_packed, ptr_info_rc_from_packed,
 };
+use crate::intbound::{IntBound, IntBoundRc};
 use crate::op_info::OpInfo;
 use crate::ptr_info::PtrInfo;
 use crate::resoperation::{OpRc, OpRef};
@@ -101,6 +105,103 @@ const OP_CONST: u64 = 2;
 const OP_SMALLINT: u64 = 3;
 const OP_NULLREF: u64 = 5;
 const OP_TEMPVAR: u64 = 6;
+
+/// Result of walking an [`Operand`]'s `_forwarded` chain once
+/// (`resoperation.py get_box_replacement`), carrying both the terminal operand
+/// and its already-loaded packed `_forwarded` word so callers can classify or
+/// borrow `PtrInfo` / `IntBound` without a second host dispatch or `Rc` clone.
+///
+/// The packed word is a non-owning snapshot of the terminal's slot at walk
+/// time; callers must not overwrite that terminal's `_forwarded` slot while a
+/// `with_*` closure is running.
+#[derive(Clone, Copy)]
+pub struct ResolvedOperand {
+    pub operand: Operand,
+    packed_fwd: u64,
+}
+
+impl ResolvedOperand {
+    /// Wrap a constant operand (which carries no `_forwarded` slot).
+    #[inline(always)]
+    pub const fn from_const(operand: Operand) -> Self {
+        Self {
+            operand,
+            packed_fwd: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_fwd_none(&self) -> bool {
+        self.packed_fwd == 0
+    }
+
+    #[inline(always)]
+    pub const fn is_fwd_ptr_info(&self) -> bool {
+        packed_is_ptr_info(self.packed_fwd)
+    }
+
+    #[inline(always)]
+    pub const fn is_fwd_int_bound(&self) -> bool {
+        packed_is_int_bound(self.packed_fwd)
+    }
+
+    /// Clone the terminal's `Rc<RefCell<PtrInfo>>` handle directly from the
+    /// already-loaded packed word (single refcount bump, no host dispatch).
+    #[inline]
+    pub fn ptr_info_handle(&self) -> Option<Rc<RefCell<PtrInfo>>> {
+        ptr_info_rc_from_packed(self.packed_fwd)
+    }
+
+    /// Clone the terminal's [`IntBoundRc`] handle directly from the
+    /// already-loaded packed word (single refcount bump, no host dispatch).
+    #[inline]
+    pub fn int_bound_handle(&self) -> Option<IntBoundRc> {
+        int_bound_rc_from_packed(self.packed_fwd)
+    }
+
+    /// Borrow the terminal's `PtrInfo` without cloning its `Rc`.
+    #[inline]
+    pub fn with_ptr_info<R>(&self, f: impl FnOnce(Option<&PtrInfo>) -> R) -> R {
+        if !packed_is_ptr_info(self.packed_fwd) {
+            return f(None);
+        }
+        // SAFETY: the terminal's `_forwarded` slot keeps the `PtrInfo` alive
+        // across `f` (caller must not rewrite that terminal's slot inside `f`).
+        let guard = unsafe { borrow_ptr_info_from_packed(self.packed_fwd) };
+        f(guard.as_deref())
+    }
+
+    /// Mutably borrow the terminal's `PtrInfo` without cloning its `Rc`.
+    #[inline]
+    pub fn with_ptr_info_mut<R>(&self, f: impl FnOnce(&mut PtrInfo) -> R) -> Option<R> {
+        // SAFETY: same as `with_ptr_info`.
+        let mut guard = unsafe { borrow_ptr_info_mut_from_packed(self.packed_fwd)? };
+        Some(f(&mut guard))
+    }
+
+    /// Borrow the terminal's `IntBound` without cloning its [`IntBoundRc`].
+    #[inline]
+    pub fn with_int_bound<R>(&self, f: impl FnOnce(Option<&IntBound>) -> R) -> R {
+        if !packed_is_int_bound(self.packed_fwd) {
+            return f(None);
+        }
+        // SAFETY: same as `with_ptr_info`.
+        let guard = unsafe { borrow_int_bound_from_packed(self.packed_fwd) };
+        f(guard.as_deref())
+    }
+
+    /// Mutably borrow the terminal's `IntBound` without cloning its [`IntBoundRc`].
+    #[inline]
+    pub fn with_int_bound_mut<R>(&self, f: impl FnOnce(&mut IntBound) -> R) -> Option<R> {
+        // SAFETY: same as `with_ptr_info`.
+        let mut guard = unsafe { borrow_int_bound_mut_from_packed(self.packed_fwd)? };
+        Some(f(&mut guard))
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ResolvedOperand>() == 16);
+};
 
 /// Decoded view. Pointer variants borrow the operand's own reference without
 /// taking a count; the view must not outlive the operand it was read from.
@@ -663,12 +764,64 @@ impl Operand {
         })
     }
 
+    /// Walk the `_forwarded` chain once and return both the terminal operand
+    /// and its packed `_forwarded` word ([`ResolvedOperand`]) so callers can
+    /// read `PtrInfo` / `IntBound` without a second host dispatch or `Rc` clone.
+    ///
+    /// Keeps the common 0-hop cases (`Op` whose slot is `None`/`Info`, or any
+    /// constant / `None`) inline with no call overhead, outlining multi-hop
+    /// chains and `InputArg`/`TempVar` walks to [`Self::resolve_with_forwarded_slow`].
+    #[inline(always)]
+    pub fn resolve_with_forwarded(&self, not_const: bool) -> ResolvedOperand {
+        let p = self.packed;
+        let tag = p & OP_TAG;
+        if tag == OP_OP {
+            if p == 0 {
+                return ResolvedOperand::from_const(*self);
+            }
+            let ptr = p as *const crate::resoperation::Op;
+            OpRc::debug_assert_live(ptr);
+            // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+            let packed_fwd = unsafe { crate::resoperation::packed_forwarded_of_op(ptr) };
+            if packed_fwd == 0 || packed_is_info(packed_fwd) {
+                return ResolvedOperand {
+                    operand: *self,
+                    packed_fwd,
+                };
+            }
+            return self.resolve_with_forwarded_slow(not_const);
+        }
+        if tag != OP_INPUTARG && tag != OP_TEMPVAR {
+            // OP_CONST, OP_SMALLINT, OP_NULLREF — constants never carry `_forwarded`.
+            return ResolvedOperand::from_const(*self);
+        }
+        self.resolve_with_forwarded_slow(not_const)
+    }
+
+    #[inline(never)]
+    fn resolve_with_forwarded_slow(&self, not_const: bool) -> ResolvedOperand {
+        let (operand_packed, packed_fwd) = self.replacement_packed_with_fwd(not_const);
+        ResolvedOperand {
+            operand: Operand {
+                packed: operand_packed,
+            },
+            packed_fwd,
+        }
+    }
+
     /// Packed word of the `_forwarded` chain terminal, not counted: `self`
     /// or a hop's `_forwarded` slot keeps it alive.
     #[inline]
     fn replacement_packed(&self, not_const: bool) -> u64 {
+        self.resolve_with_forwarded(not_const).operand.packed
+    }
+
+    /// Walk the `_forwarded` chain and return `(terminal_operand_packed,
+    /// terminal_packed_fwd)`. Constants return `(const_packed, 0)`.
+    #[inline]
+    fn replacement_packed_with_fwd(&self, not_const: bool) -> (u64, u64) {
         if !self.is_resop() && !self.is_inputarg() && !self.is_temp_var() {
-            return self.packed;
+            return (self.packed, 0);
         }
         // Packed-tag walk: `self` keeps the first producer alive, and each
         // hop is kept alive by the `_forwarded` slot that points at it.
@@ -679,36 +832,36 @@ impl Operand {
                 OpRc::debug_assert_live(ptr);
                 // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
                 unsafe { crate::resoperation::packed_forwarded_of_op(ptr) }
-            } else if cur & OP_TAG == OP_TEMPVAR {
+            } else if cur & OP_TAG == OP_INPUTARG {
+                let ptr = (cur & !OP_TAG) as *const crate::value::InputArg;
+                InputArgRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+                unsafe { crate::resoperation::packed_forwarded_of_inputarg(ptr) }
+            } else {
                 unsafe {
                     crate::tempvar::packed_forwarded_of_tempvar(
                         (cur & !OP_TAG) as *const crate::tempvar::TempVar,
                     )
                 }
-            } else {
-                let ptr = (cur & !OP_TAG) as *const crate::value::InputArg;
-                InputArgRc::debug_assert_live(ptr);
-                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
-                unsafe { crate::resoperation::packed_forwarded_of_inputarg(ptr) }
             };
             match classify_packed_forwarded(packed_fwd) {
-                PackedForwarded::None | PackedForwarded::Info => return cur,
+                PackedForwarded::None | PackedForwarded::Info => return (cur, packed_fwd),
                 PackedForwarded::Op(p) => cur = p as u64,
                 PackedForwarded::InputArg(p) => cur = (p as u64) | OP_INPUTARG,
                 // `_forwarded` contains the Const object itself in RPython;
                 // its identity is reused.
                 PackedForwarded::Const(p) => {
                     return if not_const {
-                        cur
+                        (cur, packed_fwd)
                     } else {
-                        (p as u64) | OP_CONST
+                        ((p as u64) | OP_CONST, 0)
                     };
                 }
                 PackedForwarded::SmallConst(enc) => {
                     return if not_const {
-                        cur
+                        (cur, packed_fwd)
                     } else {
-                        Operand::SmallInt(enc).packed
+                        (Operand::SmallInt(enc).packed, 0)
                     };
                 }
             }
@@ -845,33 +998,55 @@ impl Operand {
         self.with_forwarding_host("set_forwarded_info", |h| h.set_forwarded_info(info));
     }
 
+    /// Load the carried producer's packed `_forwarded` word directly without
+    /// constructing `&dyn ForwardingHost` or cloning the payload. Returns `0`
+    /// (`Forwarded::None`) for `None` / `Const`.
+    #[inline(always)]
+    fn packed_forwarded_word(&self) -> u64 {
+        if self.packed == 0 {
+            return 0;
+        }
+        match self.packed & OP_TAG {
+            OP_OP => {
+                let ptr = self.packed as *const crate::resoperation::Op;
+                OpRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+                unsafe { crate::resoperation::packed_forwarded_of_op(ptr) }
+            }
+            OP_INPUTARG => {
+                let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
+                InputArgRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+                unsafe { crate::resoperation::packed_forwarded_of_inputarg(ptr) }
+            }
+            OP_TEMPVAR => {
+                // SAFETY: `OP_TEMPVAR` packs the `TempVar` pointer; this operand holds it.
+                unsafe {
+                    crate::tempvar::packed_forwarded_of_tempvar(
+                        (self.packed & !OP_TAG) as *const crate::tempvar::TempVar,
+                    )
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// `resoperation.py op.get_forwarded() is not None` without cloning the slot.
+    #[inline]
+    pub fn has_forwarded(&self) -> bool {
+        self.packed_forwarded_word() != 0
+    }
+
+    /// True iff `_forwarded` holds an `Op` or `InputArg` redirect (no clone).
+    #[inline]
+    pub fn has_op_forwarded(&self) -> bool {
+        packed_is_op_or_inputarg(self.packed_forwarded_word())
+    }
+
     /// `regalloc.py get_lifetime` — clone the thin `Rc<Lifetime>`.
     #[inline]
     pub fn get_lifetime_info(&self) -> Option<Rc<crate::lifetime::Lifetime>> {
-        if self.packed == 0 {
-            return None;
-        }
-        let packed_fwd = if self.packed & OP_TAG == OP_OP {
-            let ptr = self.packed as *const crate::resoperation::Op;
-            OpRc::debug_assert_live(ptr);
-            // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
-            unsafe { crate::resoperation::packed_forwarded_of_op(ptr) }
-        } else if self.packed & OP_TAG == OP_TEMPVAR {
-            // SAFETY: `OP_TEMPVAR` packs the `TempVar` pointer; this operand holds it.
-            unsafe {
-                crate::tempvar::packed_forwarded_of_tempvar(
-                    (self.packed & !OP_TAG) as *const crate::tempvar::TempVar,
-                )
-            }
-        } else if self.packed & OP_TAG == OP_INPUTARG {
-            let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
-            InputArgRc::debug_assert_live(ptr);
-            // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
-            unsafe { crate::resoperation::packed_forwarded_of_inputarg(ptr) }
-        } else {
-            return None;
-        };
-        crate::forwarding::lifetime_info_from_packed(packed_fwd)
+        crate::forwarding::lifetime_info_from_packed(self.packed_forwarded_word())
     }
 
     /// `LifetimeManager.__setitem__` → `box.set_forwarded(lt)`.
@@ -896,39 +1071,88 @@ impl Operand {
     /// `optimizer.py getintbound getptrinfo` reader: the inner `PtrInfo` when
     /// `_forwarded` is `Info(OpInfo::Ptr(_))`, else `None`. Does not walk the
     /// chain (`optimizer.py getintbound getptrinfo`).
+    #[inline]
     pub fn ptr_info(&self) -> Option<PtrInfoBorrow> {
-        self.read_forwarding_host(None, |h| h.ptr_info())
+        ptr_info_from_packed(self.packed_forwarded_word())
+    }
+
+    /// Zero-clone borrow of `self`'s own `_forwarded` `PtrInfo` (no chain walk,
+    /// no `Rc::clone`). `f` must not overwrite `self`'s `_forwarded` slot.
+    #[inline]
+    pub fn with_ptr_info<R>(&self, f: impl FnOnce(Option<&PtrInfo>) -> R) -> R {
+        let w = self.packed_forwarded_word();
+        if !packed_is_ptr_info(w) {
+            return f(None);
+        }
+        // SAFETY: `self`'s slot keeps the `PtrInfo` alive across `f`.
+        let guard = unsafe { borrow_ptr_info_from_packed(w) };
+        f(guard.as_deref())
+    }
+
+    /// Zero-clone mutable borrow of `self`'s own `_forwarded` `PtrInfo`.
+    #[inline]
+    pub fn with_ptr_info_mut<R>(&self, f: impl FnOnce(&mut PtrInfo) -> R) -> Option<R> {
+        let w = self.packed_forwarded_word();
+        // SAFETY: `self`'s slot keeps the `PtrInfo` alive across `f`.
+        let mut guard = unsafe { borrow_ptr_info_mut_from_packed(w)? };
+        Some(f(&mut guard))
     }
 
     /// Live `Rc<RefCell<PtrInfo>>` handle for identity-preserving callers
     /// (`Rc::ptr_eq`-based `same_info`).
+    #[inline]
     pub fn ptr_info_handle(&self) -> Option<Rc<RefCell<PtrInfo>>> {
-        self.read_forwarding_host(None, |h| h.ptr_info_handle())
+        ptr_info_rc_from_packed(self.packed_forwarded_word())
     }
 
     /// Mutable `PtrInfo` guard for in-place mutation through the shared `Rc`.
     /// Mutable counterpart of [`Operand::ptr_info`].
+    #[inline]
     pub fn ptr_info_mut(&self) -> Option<PtrInfoBorrowMut> {
-        self.read_forwarding_host(None, |h| h.ptr_info_mut())
+        ptr_info_rc_from_packed(self.packed_forwarded_word()).map(PtrInfoBorrowMut::new)
     }
 
     /// `optimizer.py getintbound` reader: the inner `IntBound` when
     /// `_forwarded` is `Info(OpInfo::IntBound(_))`, else `None`. Mirror of
     /// `optimizer.py getintbound`.
+    #[inline]
     pub fn int_bound(&self) -> Option<IntBoundBorrow> {
-        self.read_forwarding_host(None, |h| h.int_bound())
+        int_bound_from_packed(self.packed_forwarded_word())
     }
 
-    /// Live `Rc<RefCell<IntBound>>` handle. Mirror of
+    /// Zero-clone borrow of `self`'s own `_forwarded` `IntBound` (no chain walk,
+    /// no [`IntBoundRc`] clone). `f` must not overwrite `self`'s `_forwarded` slot.
+    #[inline]
+    pub fn with_int_bound<R>(&self, f: impl FnOnce(Option<&IntBound>) -> R) -> R {
+        let w = self.packed_forwarded_word();
+        if !packed_is_int_bound(w) {
+            return f(None);
+        }
+        // SAFETY: `self`'s slot keeps the `IntBound` alive across `f`.
+        let guard = unsafe { borrow_int_bound_from_packed(w) };
+        f(guard.as_deref())
+    }
+
+    /// Zero-clone mutable borrow of `self`'s own `_forwarded` `IntBound`.
+    #[inline]
+    pub fn with_int_bound_mut<R>(&self, f: impl FnOnce(&mut IntBound) -> R) -> Option<R> {
+        let w = self.packed_forwarded_word();
+        // SAFETY: `self`'s slot keeps the `IntBound` alive across `f`.
+        let mut guard = unsafe { borrow_int_bound_mut_from_packed(w)? };
+        Some(f(&mut guard))
+    }
+
     /// Live `Rc<RefCell<IntBound>>` handle.
+    #[inline]
     pub fn int_bound_handle(&self) -> Option<crate::intbound::IntBoundRc> {
-        self.read_forwarding_host(None, |h| h.int_bound_handle())
+        int_bound_rc_from_packed(self.packed_forwarded_word())
     }
 
-    /// Mutable `IntBound` guard for in-place mutation. Mirror of
+    /// Mutable `IntBound` guard for in-place mutation.
     /// Mutable counterpart of [`Operand::int_bound`].
+    #[inline]
     pub fn int_bound_mut(&self) -> Option<IntBoundBorrowMut> {
-        self.read_forwarding_host(None, |h| h.int_bound_mut())
+        int_bound_rc_from_packed(self.packed_forwarded_word()).map(IntBoundBorrowMut::new)
     }
 
     /// True for the live-tracking producer variants (`Op` / `InputArg`),

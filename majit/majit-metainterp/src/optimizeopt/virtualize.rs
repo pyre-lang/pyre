@@ -534,60 +534,52 @@ impl OptVirtualize {
     }
 
     fn optimize_setfield_gc(&self, op: &Op, ctx: &mut OptContext) -> OptimizationResult {
-        let struct_box = ctx.resolve_operand_operand_opt(op.arg_ref(0));
+        let resolved = ctx.resolve_operand_with_fwd(op.arg_ref(0));
+        let struct_box = resolved.operand;
+        if !resolved.is_fwd_ptr_info() {
+            // Non-virtual fast path (`virtualize.py optimize_SETFIELD_GC`):
+            // no virtual PtrInfo, so only mark non-null if non-const.
+            if !struct_box.is_none() && !struct_box.is_constant() {
+                ctx.set_ptr_info(&struct_box, PtrInfo::nonnull());
+            }
+            return OptimizationResult::PassOn;
+        }
+        let (struct_is_virtual, owner) = resolved.with_ptr_info(|opt| match opt {
+            Some(info) if info.is_virtual() => {
+                let owner = match info {
+                    PtrInfo::Virtual(v) => Some(v.descr.clone()),
+                    PtrInfo::VirtualStruct(v) => Some(v.descr.clone()),
+                    _ => None,
+                };
+                (true, owner)
+            }
+            _ => (false, None),
+        });
+        if !struct_is_virtual {
+            return OptimizationResult::PassOn;
+        }
         // SAFETY: op's descr is not set or cleared while this view lives.
         let setfield_descr_arc =
             unsafe { op.descr_ref() }.expect("optimize_setfield_gc: field op without FieldDescr");
         let field_descr = setfield_descr_arc
             .as_field_descr()
             .expect("optimize_setfield_gc: field op without FieldDescr");
-        let owner = struct_box
-            .as_ref()
-            .and_then(Operand::ptr_info)
-            .and_then(|info| match &*info {
-                PtrInfo::Virtual(v) => Some(v.descr.clone()),
-                PtrInfo::VirtualStruct(v) => Some(v.descr.clone()),
-                _ => None,
-            });
-        // virtualize.py optimize_SETFIELD_GC / optimize_GETFIELD_GC_I test
-        // `opinfo is not None and opinfo.is_virtual()` before any field work.
-        let struct_is_virtual = struct_box
-            .as_ref()
-            .and_then(Operand::ptr_info)
-            .is_some_and(|info| info.is_virtual());
-        let field_idx = if struct_is_virtual {
-            parent_list_slot_in(owner.as_ref(), field_descr)
-        } else {
-            0
-        };
+        let field_idx = parent_list_slot_in(owner.as_ref(), field_descr);
         let is_typeptr = field_descr.is_typeptr();
         // Pre-extract constant value before mutable borrow of ptr_info.
         // Class pointer may be stored as Value::Int OR Value::Ref.
-        let value_as_constant: Option<usize> = if struct_is_virtual {
+        let value_as_constant: Option<usize> =
             ctx.get_constant_box(op.arg_ref(1)).and_then(|v| match v {
                 majit_ir::Value::Int(i) => Some(i as usize),
                 majit_ir::Value::Ref(gc) => Some(gc.as_usize()),
                 _ => None,
-            })
-        } else {
-            None
-        };
-
-        // RPython virtualize.py:200-202: virtual SetfieldGc always updates
-        // the field, even for imported virtual heads. Body computation must
-        // be able to update virtual fields (e.g., i.intval = i + step).
-
-        // RPython: if struct is NOT virtual, PassOn to OptHeap which stores
-        // it as a lazy_set. The virtual value is NOT forced — OptHeap delays
-        // it until guard emission (force_lazy_sets_for_guard) or JUMP.
-
+            });
         // Resolved only for a virtual struct box: the arms below that store it match the same info.
         let value_op = owner
             .as_ref()
             .map(|_| ctx.resolve_operand_operand(op.arg_ref(1)));
-        let early = struct_box
-            .as_ref()
-            .and_then(|b| ctx.with_ptr_info_mut(b, |info| {
+        let early = resolved
+            .with_ptr_info_mut(|info| {
                 if !info.is_virtual() {
                     return None;
                 }
@@ -709,19 +701,10 @@ impl OptVirtualize {
                     }
                     _ => None,
                 }
-            }))
+            })
             .flatten();
         if let Some(result) = early {
             return result;
-        }
-        // RPython: virtual value is NOT forced in optimize_SETFIELD_GC.
-        // It's forced by _emit_operation (optimizer.py) at final emit.
-        // In majit, this is handled by emit_operation or force_all_lazy_sets.
-        // virtualize.py: self.make_nonnull(op.getarg(0))
-        if !struct_box.as_ref().is_some_and(|b| ctx.has_ptr_info(b))
-            && let Some(b) = struct_box.as_ref()
-        {
-            ctx.set_ptr_info(b, PtrInfo::nonnull());
         }
         OptimizationResult::PassOn
     }
@@ -732,65 +715,57 @@ impl OptVirtualize {
         op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
-        let struct_box = ctx.resolve_operand_operand_opt(op.arg_ref(0));
+        let resolved = ctx.resolve_operand_with_fwd(op.arg_ref(0));
+        let struct_box = resolved.operand;
+        if !resolved.is_fwd_ptr_info() {
+            // Non-virtual fast path (`virtualize.py optimize_GETFIELD_GC_I`):
+            // no forwarded PtrInfo, so only mark non-null if non-const.
+            if !struct_box.is_none() && !struct_box.is_constant() {
+                ctx.set_ptr_info(&struct_box, PtrInfo::nonnull());
+            }
+            return OptimizationResult::PassOn;
+        }
         // SAFETY: op's descr is not set or cleared while this view lives.
         let field_descr_arc =
             unsafe { op.descr_ref() }.expect("optimize_getfield_gc: field op without FieldDescr");
         let field_descr = field_descr_arc
             .as_field_descr()
             .expect("optimize_getfield_gc: descr is not a FieldDescr");
-        let owner = struct_box
-            .as_ref()
-            .and_then(Operand::ptr_info)
-            .and_then(|info| match &*info {
-                PtrInfo::Virtual(v) => Some(v.descr.clone()),
-                PtrInfo::VirtualStruct(v) => Some(v.descr.clone()),
-                _ => None,
-            });
-        // virtualize.py optimize_SETFIELD_GC / optimize_GETFIELD_GC_I test
-        // `opinfo is not None and opinfo.is_virtual()` before any field work.
-        let struct_is_virtual = struct_box
-            .as_ref()
-            .and_then(Operand::ptr_info)
-            .is_some_and(|info| info.is_virtual());
+        let (struct_is_virtual, owner) = resolved.with_ptr_info(|opt| match opt {
+            Some(info) if info.is_virtual() => {
+                let owner = match info {
+                    PtrInfo::Virtual(v) => Some(v.descr.clone()),
+                    PtrInfo::VirtualStruct(v) => Some(v.descr.clone()),
+                    _ => None,
+                };
+                (true, owner)
+            }
+            _ => (false, None),
+        });
         let field_idx = if struct_is_virtual {
             parent_list_slot_in(owner.as_ref(), field_descr)
         } else {
             0
         };
         let is_typeptr = field_descr.is_typeptr();
+        if !struct_is_virtual && !(is_typeptr && field_descr.offset() == 0) {
+            return OptimizationResult::PassOn;
+        }
         let is_raw_op = matches!(
             op.opcode,
             OpCode::GetfieldRawI | OpCode::GetfieldRawR | OpCode::GetfieldRawF
         );
-        // info.py `getfield` opens with the same
-        // `init_fields(fielddescr.get_parent_descr(), fielddescr.get_index())`
-        // that `setfield` does, so upstream's read is what grows `_fields` and
-        // swaps in the more precise descr (info.py) when the index
-        // belongs to a subclass the allocation's descr does not cover. pyre
-        // keys fields by slot instead of indexing an array, so the read needed
-        // nothing to answer and the call was dropped; `vinfo.descr` then stayed
-        // at whatever the allocation set. That descr is what
-        // `field_slot_identifies` below reads, so the upgrade has to happen for
-        // the slot it checks to be the slot upstream would have used.
-        //
-        // Only for a virtual: `virtualize.py` reaches `opinfo.getfield`
-        // under `opinfo.is_virtual()`, and a non-virtual info's descr is
-        // `OptHeap`'s to move (`optimizer.py`). The header reads are
-        // excluded by the `is_typeptr` / `is_w_class` guards below -- they do
-        // not resolve through the field list at all.
-        if !is_raw_op
+        if struct_is_virtual
+            && !is_raw_op
             && !field_descr.is_header_field()
-            && let (Some(b), Some(parent_descr)) =
-                (struct_box.as_ref(), field_descr.get_parent_descr())
+            && let Some(parent_descr) = field_descr.get_parent_descr()
         {
-            ctx.with_ptr_info_mut(b, |info| {
-                if info.is_virtual() {
-                    info.init_fields(parent_descr.clone(), field_idx as usize);
-                }
+            resolved.with_ptr_info_mut(|info| {
+                info.init_fields(parent_descr.clone(), field_idx as usize);
             });
         }
 
+        let struct_box = Some(struct_box);
         if let Some(info) = struct_box.as_ref().and_then(Operand::ptr_info) {
             // info.py getfield: return _fields[fielddescr.get_index()].
             // For Virtual, ob_type (typeptr) is not in fields — fold from
@@ -1091,37 +1066,44 @@ impl OptVirtualize {
         op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
-        let array_box = ctx.resolve_operand_operand_opt(op.arg_ref(0));
-
-        if let Some(info) = array_box.as_ref().and_then(Operand::ptr_info)
-            && let PtrInfo::VirtualArray(vinfo) = &*info
-            && let Some(index) = ctx
-                .resolve_operand_operand_opt(op.arg_ref(1))
-                .and_then(|b_| ctx.get_constant_int_box(&b_))
-        {
-            // info.py: getitem returns None for
-            // negative, out-of-range, or uninitialized slots.
-            // virtualize.py:282-284: None → InvalidLoop.
-            if index < 0 || (index as usize) >= vinfo.items.len() {
-                return OptimizationResult::InvalidLoop("virtual array getitem index out of range");
+        let resolved = ctx.resolve_operand_with_fwd(op.arg_ref(0));
+        let array_box = resolved.operand;
+        if !resolved.is_fwd_ptr_info() {
+            if !array_box.is_none() && !array_box.is_constant() {
+                ctx.set_ptr_info(&array_box, PtrInfo::nonnull());
             }
-            let item = vinfo.items[index as usize].clone();
-            if item.to_opref().is_none() {
-                return OptimizationResult::InvalidLoop(
-                    "virtual array getitem from uninitialized slot",
-                );
-            }
-            drop(info);
-            let b_old = Operand::from_bound_op(op_rc);
-            let b_item = ctx.resolve_operand_operand(&item);
-            ctx.make_equal_to(&b_old, &b_item);
-            return OptimizationResult::Remove;
+            return OptimizationResult::PassOn;
         }
-        // virtualize.py:287: self.make_nonnull(op.getarg(0))
-        if !array_box.as_ref().is_some_and(|b| ctx.has_ptr_info(b))
-            && let Some(b) = array_box.as_ref()
-        {
-            ctx.set_ptr_info(b, PtrInfo::nonnull());
+        enum VirtualArrayGet {
+            PassOn,
+            Invalid(&'static str),
+            Hit(Operand),
+        }
+        let outcome = resolved.with_ptr_info(|opt| {
+            let Some(PtrInfo::VirtualArray(vinfo)) = opt else {
+                return VirtualArrayGet::PassOn;
+            };
+            let Some(index) = ctx.get_constant_int_box(op.arg_ref(1)) else {
+                return VirtualArrayGet::PassOn;
+            };
+            if index < 0 || (index as usize) >= vinfo.items.len() {
+                return VirtualArrayGet::Invalid("virtual array getitem index out of range");
+            }
+            let item = vinfo.items[index as usize];
+            if item.to_opref().is_none() {
+                return VirtualArrayGet::Invalid("virtual array getitem from uninitialized slot");
+            }
+            VirtualArrayGet::Hit(item)
+        });
+        match outcome {
+            VirtualArrayGet::Invalid(msg) => return OptimizationResult::InvalidLoop(msg),
+            VirtualArrayGet::Hit(item) => {
+                let b_old = Operand::from_bound_op(op_rc);
+                let b_item = ctx.resolve_operand_operand(&item);
+                ctx.make_equal_to(&b_old, &b_item);
+                return OptimizationResult::Remove;
+            }
+            VirtualArrayGet::PassOn => {}
         }
         OptimizationResult::PassOn
     }
@@ -1133,25 +1115,22 @@ impl OptVirtualize {
         op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
-        let array_box = ctx.resolve_operand_operand_opt(op.arg_ref(0));
-
-        let length = array_box
-            .as_ref()
-            .and_then(Operand::ptr_info)
-            .and_then(|info| match &*info {
-                PtrInfo::VirtualArray(vinfo) => Some(vinfo.items.len() as i64),
-                _ => None,
-            });
+        let resolved = ctx.resolve_operand_with_fwd(op.arg_ref(0));
+        let array_box = resolved.operand;
+        if !resolved.is_fwd_ptr_info() {
+            if !array_box.is_none() && !array_box.is_constant() {
+                ctx.set_ptr_info(&array_box, PtrInfo::nonnull());
+            }
+            return OptimizationResult::PassOn;
+        }
+        let length = resolved.with_ptr_info(|opt| match opt {
+            Some(PtrInfo::VirtualArray(vinfo)) => Some(vinfo.items.len() as i64),
+            _ => None,
+        });
         if let Some(len) = length {
             let b = Operand::from_bound_op(op_rc);
             ctx.make_constant_box(&b, Value::Int(len));
             return OptimizationResult::Remove;
-        }
-        // virtualize.py:273: self.make_nonnull(op.getarg(0))
-        if !array_box.as_ref().is_some_and(|b| ctx.has_ptr_info(b))
-            && let Some(b) = array_box.as_ref()
-        {
-            ctx.set_ptr_info(b, PtrInfo::nonnull());
         }
         OptimizationResult::PassOn
     }

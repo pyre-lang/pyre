@@ -376,16 +376,6 @@ impl OptString {
         OptString
     }
 
-    fn get_plain_info(&self, op: &Operand, ctx: &OptContext) -> Option<VStringPlainInfo> {
-        match ctx.peek_ptr_info(op) {
-            Some(PtrInfo::Str(sinfo)) => match sinfo.variant {
-                VStringVariant::Plain(info) => Some(info),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// Run `f` against the VStringPlainInfo of `op`, auto-mirroring the
     /// operand snapshot after mutation via OptContext::with_ptr_info_mut.
     /// Returns `None` if the box has no PtrInfo, is not Str, or its variant
@@ -407,25 +397,27 @@ impl OptString {
         .flatten()
     }
 
-    fn is_virtual_plain(&self, op: &Operand, ctx: &OptContext) -> bool {
+    fn is_virtual_plain(&self, op: &Operand, _ctx: &OptContext) -> bool {
         // vstring.py `_optimize_COPYSTRCONTENT`:
         // `isinstance(dst, VStringPlainInfo) and dst.is_virtual()`.
-        // After `StrPtrInfo.force_box` the same Plain info stays on the
-        // allocation with `_is_virtual = False`. `get_plain_info` is the
-        // ungated Plain reader; virtualness is the `_is_virtual` flag.
-        self.get_plain_info(op, ctx).is_some()
-            && ctx.peek_ptr_info(op).is_some_and(|info| info.is_virtual())
+        op.resolve_with_forwarded(false).with_ptr_info(|opt| {
+            matches!(
+                opt,
+                Some(PtrInfo::Str(sinfo))
+                    if sinfo.is_virtual() && matches!(sinfo.variant, VStringVariant::Plain(_))
+            )
+        })
     }
 
     fn get_concat_info(&self, op: &Operand, ctx: &OptContext) -> Option<VStringConcatInfo> {
-        let resolved_box = ctx.resolve_operand_operand_opt(op);
-        match resolved_box.as_ref().and_then(|b| ctx.peek_ptr_info(b)) {
-            Some(PtrInfo::Str(sinfo)) => match sinfo.variant {
-                VStringVariant::Concat(info) => Some(info),
+        ctx.resolve_operand_with_fwd(op)
+            .with_ptr_info(|opt| match opt {
+                Some(PtrInfo::Str(sinfo)) => match &sinfo.variant {
+                    VStringVariant::Concat(info) => Some(info.clone()),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        }
+            })
     }
 
     fn get_slice_info(&self, op: &Operand, ctx: &OptContext) -> Option<VStringSliceInfo> {
@@ -1161,20 +1153,16 @@ impl OptString {
         if !crate::optimizeopt::earlyforce::OptEarlyForce::should_force_args(op) {
             return;
         }
-        // Collect operands first to avoid borrow issues. `op.getarg(i)` is
-        // already the box (`vstring.py force_args_if_virtual`); walk it,
-        // and keep the carried operand when the resolver has no terminal.
-        let args: smallvec::SmallVec<[Operand; 4]> = op
-            .args_slice()
-            .iter()
-            .map(|a| {
-                ctx.resolve_operand_operand_opt(a)
-                    .unwrap_or_else(|| a.clone())
-            })
-            .collect();
-        for arg_op in args {
-            if self.is_virtual(&arg_op, ctx) {
-                self.force_box(opt, &arg_op, ctx);
+        // `op` is borrowed immutably and independent of `ctx`, so walk args
+        // directly without collecting a `SmallVec` and only force when the
+        // terminal carries a virtual `PtrInfo`.
+        for a in op.args_slice() {
+            if a.is_constant() || a.is_none() {
+                continue;
+            }
+            let resolved = a.resolve_with_forwarded(false);
+            if resolved.is_fwd_ptr_info() && self.is_virtual(&resolved.operand, ctx) {
+                self.force_box(opt, &resolved.operand, ctx);
             }
         }
     }

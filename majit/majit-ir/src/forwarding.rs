@@ -569,10 +569,101 @@ pub(crate) fn lifetime_info_from_packed(w: u64) -> Option<Rc<Lifetime>> {
     Some(out)
 }
 
+/// Tag predicates on a packed `_forwarded` word (no `Rc` clone).
+#[inline(always)]
+pub(crate) const fn packed_is_info(w: u64) -> bool {
+    (w & FW_TAG) >= FW_INFO_PTR
+}
+
+#[inline(always)]
+pub(crate) const fn packed_is_ptr_info(w: u64) -> bool {
+    w & FW_TAG == FW_INFO_PTR
+}
+
+#[inline(always)]
+pub(crate) const fn packed_is_int_bound(w: u64) -> bool {
+    w & FW_TAG == FW_INFO_BOUND
+}
+
+#[inline(always)]
+pub(crate) const fn packed_is_op_or_inputarg(w: u64) -> bool {
+    w != 0 && (w & FW_TAG == FW_OP || w & FW_TAG == FW_INPUTARG)
+}
+
+/// Borrow `PtrInfo` directly from a packed `_forwarded` word without cloning
+/// the `Rc` (`optimizer.py getptrinfo` / `isinstance(fw, PtrInfo)`).
+///
+/// # Safety
+/// The slot that produced `w` must keep the `FW_INFO_PTR` payload alive for
+/// `'a` (i.e. must not overwrite that `_forwarded` slot while the guard lives).
+#[inline(always)]
+pub(crate) unsafe fn borrow_ptr_info_from_packed<'a>(
+    w: u64,
+) -> Option<std::cell::Ref<'a, PtrInfo>> {
+    if w & FW_TAG != FW_INFO_PTR {
+        return None;
+    }
+    // SAFETY: `FW_INFO_PTR` payload is `Rc::into_raw` pointing directly at the
+    // `RefCell<PtrInfo>`, kept alive by the slot for `'a`.
+    let cell = unsafe { &*(fwd_ptr(w) as *const RefCell<PtrInfo>) };
+    Some(cell.borrow())
+}
+
+/// Mutable counterpart of [`borrow_ptr_info_from_packed`].
+///
+/// # Safety
+/// Same as [`borrow_ptr_info_from_packed`].
+#[inline(always)]
+pub(crate) unsafe fn borrow_ptr_info_mut_from_packed<'a>(
+    w: u64,
+) -> Option<std::cell::RefMut<'a, PtrInfo>> {
+    if w & FW_TAG != FW_INFO_PTR {
+        return None;
+    }
+    // SAFETY: `FW_INFO_PTR` payload is `Rc::into_raw` pointing directly at the
+    // `RefCell<PtrInfo>`, kept alive by the slot for `'a`.
+    let cell = unsafe { &*(fwd_ptr(w) as *const RefCell<PtrInfo>) };
+    Some(cell.borrow_mut())
+}
+
+/// Borrow `IntBound` directly from a packed `_forwarded` word without cloning
+/// the [`IntBoundRc`] (`optimizer.py getintbound`).
+///
+/// # Safety
+/// The slot that produced `w` must keep the `FW_INFO_BOUND` payload alive for
+/// `'a`.
+#[inline(always)]
+pub(crate) unsafe fn borrow_int_bound_from_packed<'a>(
+    w: u64,
+) -> Option<std::cell::Ref<'a, IntBound>> {
+    if w & FW_TAG != FW_INFO_BOUND {
+        return None;
+    }
+    // SAFETY: `FW_INFO_BOUND` payload is `IntBoundRc::into_raw`, kept alive by
+    // the slot for `'a`.
+    Some(unsafe { IntBoundRc::borrow_raw(fwd_ptr(w) as *const ()) })
+}
+
+/// Mutable counterpart of [`borrow_int_bound_from_packed`].
+///
+/// # Safety
+/// Same as [`borrow_int_bound_from_packed`].
+#[inline(always)]
+pub(crate) unsafe fn borrow_int_bound_mut_from_packed<'a>(
+    w: u64,
+) -> Option<std::cell::RefMut<'a, IntBound>> {
+    if w & FW_TAG != FW_INFO_BOUND {
+        return None;
+    }
+    // SAFETY: `FW_INFO_BOUND` payload is `IntBoundRc::into_raw`, kept alive by
+    // the slot for `'a`.
+    Some(unsafe { IntBoundRc::borrow_mut_raw(fwd_ptr(w) as *const ()) })
+}
+
 /// Peek the packed `_forwarded` tag; clone the `Rc` only on `FW_INFO_PTR`
 /// (`optimizer.py getptrinfo` / `isinstance(fw, PtrInfo)`).
 #[inline]
-fn ptr_info_rc_from_packed(w: u64) -> Option<Rc<RefCell<PtrInfo>>> {
+pub(crate) fn ptr_info_rc_from_packed(w: u64) -> Option<Rc<RefCell<PtrInfo>>> {
     if w & FW_TAG != FW_INFO_PTR {
         return None;
     }
@@ -591,7 +682,7 @@ pub(crate) fn ptr_info_from_packed(w: u64) -> Option<PtrInfoBorrow> {
 /// Peek the packed `_forwarded` tag; clone the handle only on `FW_INFO_BOUND`
 /// (`optimizer.py getintbound`).
 #[inline]
-fn int_bound_rc_from_packed(w: u64) -> Option<IntBoundRc> {
+pub(crate) fn int_bound_rc_from_packed(w: u64) -> Option<IntBoundRc> {
     if w & FW_TAG != FW_INFO_BOUND {
         return None;
     }
