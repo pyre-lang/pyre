@@ -2293,7 +2293,7 @@ pub enum MaterializedVirtual {
         size: usize,
         /// rawbuffer.py __init__ stores offsets as RPython unbounded ints.
         offsets: Vec<i64>,
-        descrs: Vec<majit_ir::ArrayDescrInfo>,
+        descrs: Vec<majit_ir::DescrRef>,
         values: Vec<MaterializedValue>,
     },
 }
@@ -6305,25 +6305,13 @@ pub trait BlackholeAllocator {
     /// float raw store dispatched from setrawbuffer_item when
     /// `descr.is_array_of_floats()`.  `offset` mirrors
     /// `RawBuffer.offsets[i]` and is signed (rawbuffer.py).
-    fn bh_raw_store_f(
-        &self,
-        buffer: i64,
-        offset: i64,
-        value: i64,
-        descr: &majit_ir::ArrayDescrInfo,
-    ) {
+    fn bh_raw_store_f(&self, buffer: i64, offset: i64, value: i64, descr: &majit_ir::DescrRef) {
         let _ = (buffer, offset, value, descr);
     }
     /// resume.py:1550 cpu.bh_raw_store_i(buffer, offset, value, descr) —
     /// integer raw store dispatched from setrawbuffer_item (default
     /// branch — descr is not an array of pointers / floats).
-    fn bh_raw_store_i(
-        &self,
-        buffer: i64,
-        offset: i64,
-        value: i64,
-        descr: &majit_ir::ArrayDescrInfo,
-    ) {
+    fn bh_raw_store_i(&self, buffer: i64, offset: i64, value: i64, descr: &majit_ir::DescrRef) {
         let _ = (buffer, offset, value, descr);
     }
     /// `resume.py:1517 cpu.bh_setfield_gc_i(struct, value, descr)` —
@@ -7194,11 +7182,14 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                     // layout instead of the tagged fieldnum, then writes
                     // through bh_raw_store_{i,f} per descr kind — same
                     // dispatch as resume.py setrawbuffer_item.
+                    let ad = descr
+                        .as_array_descr()
+                        .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
                     assert!(
-                        descr.item_type != 0,
+                        !ad.is_array_of_pointers(),
                         "raw buffer entry must not be pointer type"
                     );
-                    if descr.item_type == 2 {
+                    if ad.is_array_of_floats() {
                         let value = decoder.decode_field_source_float(source);
                         allocator.bh_raw_store_f(buffer, offsets[i], value, descr);
                     } else {
@@ -7716,14 +7707,17 @@ impl<'a> ResumeDataDirectReader<'a> {
         buffer: i64,
         fieldnum: i16,
         offset: i64,
-        descr: &majit_ir::ArrayDescrInfo,
+        descr: &majit_ir::DescrRef,
     ) {
+        let ad = descr
+            .as_array_descr()
+            .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
         // resume.py:1544 assert not descr.is_array_of_pointers()
         assert!(
-            descr.item_type != 0,
+            !ad.is_array_of_pointers(),
             "setrawbuffer_item: descr must not be array_of_pointers"
         );
-        if descr.item_type == 2 {
+        if ad.is_array_of_floats() {
             // resume.py newvalue = self.decode_float(fieldnum)
             //                    self.cpu.bh_raw_store_f(...)
             let value = self.decode_float(fieldnum);

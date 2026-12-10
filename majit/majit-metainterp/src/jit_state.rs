@@ -562,48 +562,6 @@ pub trait JitState: Sized {
         None
     }
 
-    /// resume.py rebuild_from_resumedata parity: set up bridge-specific symbolic local mapping.
-    /// Called after rebuild_from_resumedata to map frame locals to bridge
-    /// InputArg OpRefs. In RPython, MIFrame.registers are populated with
-    /// InputArg/Const boxes from rebuild; this is the Rust equivalent.
-    ///
-    /// `ctx` is the bridge's active trace context. When `resume_data` carries
-    /// `RebuiltValue::Virtual` entries, the implementation must emit
-    /// `NEW_WITH_VTABLE`/`SETFIELD_GC` ops via `ctx` to materialize each
-    /// virtual at trace start, mirroring RPython's
-    /// `ResumeDataBoxReader.consume_boxes` → `rd_virtuals[i].allocate(...)`
-    /// → `metainterp.execute_new_with_vtable` (resume.py getvirtual_ptr).
-    /// `rd_virtuals` is the parent guard's virtual descriptor table from
-    /// the source trace's exit layout (None when the parent had no virtuals).
-    ///
-    /// This default body is an intentional no-op — correct for primary
-    /// traces and single-frame bridges, which carry no inlined-callee
-    /// resume frames to reconstruct. `JitState` implementations that
-    /// support multi-frame (inlined/recursive) bridges override it to
-    /// decode the resume stream into per-callee recipes and stash a
-    /// `BridgeInlineCarrier` on `ctx` (drained by `trace_bytecode` right
-    /// before `interpret()`).
-    ///
-    /// `reader` is the one `ResumeDataBoxReader` state of this bridge entry,
-    /// built in `start_bridge_tracing` and shared by `_prepare`,
-    /// `consume_boxes` and `setup_bridge_sym`; its allocator, when it has
-    /// one, is the applying half (`execute_and_record`) for an entry no
-    /// direct reader preceded.
-    /// The array-descr factory the bridge reader mints `VRawBuffer` virtuals
-    /// with (`BridgeVirtualCache::mint_raw_array_descr`). Descr identity is
-    /// the consumer's gccache concern, so a state that virtualizes raw
-    /// buffers supplies its own keyed factory; the default mints a fresh
-    /// descr.
-    fn mint_bridge_array_descr(
-        base_size: usize,
-        item_size: usize,
-        len_offset: Option<usize>,
-        item_type: Type,
-        signed: bool,
-    ) -> majit_ir::DescrRef {
-        crate::default_bridge_array_descr(base_size, item_size, len_offset, item_type, signed)
-    }
-
     /// resume.py `AbstractResumeDataReader._prepare` (`_prepare_virtuals`
     /// then `_prepare_pendingfields`). Runs before `newframe` /
     /// `consume_boxes`, once per reader; `setup_bridge_sym` never applies
@@ -638,6 +596,34 @@ pub trait JitState: Sized {
         VrefVableBoxes::default()
     }
 
+    /// resume.py rebuild_from_resumedata parity: set up bridge-specific symbolic local mapping.
+    /// Called after rebuild_from_resumedata to map frame locals to bridge
+    /// InputArg OpRefs. In RPython, MIFrame.registers are populated with
+    /// InputArg/Const boxes from rebuild; this is the Rust equivalent.
+    ///
+    /// `ctx` is the bridge's active trace context. When `resume_data` carries
+    /// `RebuiltValue::Virtual` entries, the implementation must emit
+    /// `NEW_WITH_VTABLE`/`SETFIELD_GC` ops via `ctx` to materialize each
+    /// virtual at trace start, mirroring RPython's
+    /// `ResumeDataBoxReader.consume_boxes` → `rd_virtuals[i].allocate(...)`
+    /// → `metainterp.execute_new_with_vtable` (resume.py getvirtual_ptr).
+    /// `rd_virtuals` is the parent guard's virtual descriptor table from
+    /// the source trace's exit layout (None when the parent had no virtuals).
+    ///
+    /// This default body is an intentional no-op — correct for primary
+    /// traces and single-frame bridges, which carry no inlined-callee
+    /// resume frames to reconstruct. `JitState` implementations that
+    /// support multi-frame (inlined/recursive) bridges override it to
+    /// decode the resume stream into per-callee recipes and stash a
+    /// `BridgeInlineCarrier` on `ctx` (drained by `trace_bytecode` right
+    /// before `interpret()`).
+    ///
+    /// `reader` is the one `ResumeDataBoxReader` state of this bridge entry,
+    /// built in `start_bridge_tracing` and shared by `_prepare`,
+    /// `consume_boxes` and `setup_bridge_sym`; its allocator, when it has
+    /// one, is the applying half (`execute_and_record`) for an entry no
+    /// direct reader preceded.
+    ///
     /// pyjitpl.py `rebuild_state_after_failure` after
     /// `rebuild_from_resumedata` returned: the frontend's fill from the
     /// rebuilt frames and from `boxes`.

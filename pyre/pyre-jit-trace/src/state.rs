@@ -11946,7 +11946,9 @@ fn materialize_concrete_virtual_ptr(
             );
             // resume.py allocate_array(length, arraydescr, clear)
             // → cpu.bh_new_array_clear / bh_new_array
-            let descr = arraydescr.as_ref().expect("VArrayInfo: arraydescr is None");
+            let descr = arraydescr
+                .as_ref()
+                .expect("resume.py VArrayInfoClear.allocate: self.arraydescr is required");
             let ad = descr
                 .as_array_descr()
                 .expect("VArrayInfo: not an ArrayDescr");
@@ -11997,7 +11999,7 @@ fn materialize_concrete_virtual_ptr(
             // directly.
             let array_descr = arraydescr
                 .as_ref()
-                .expect("VArrayStructInfo: arraydescr is None");
+                .expect("resume.py VArrayStructInfo.allocate: self.arraydescr is required");
             let bh_array = bh_array_descr_from_descr(array_descr);
             // resume.py:749 clear=True → bh_new_array_clear
             let ptr = backend.bh_new_array_clear(*size as i64, &bh_array);
@@ -12295,18 +12297,20 @@ fn materialize_concrete_virtual_int(
                 if fnum == majit_ir::resumedata::UNINITIALIZED_TAG {
                     continue;
                 }
+                let ad = descrs[i]
+                    .as_array_descr()
+                    .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
                 // resume.py setrawbuffer_item assert not descr.is_array_of_pointers()
                 assert!(
-                    descrs[i].item_type != 0,
+                    !ad.is_array_of_pointers(),
                     "setrawbuffer_item: pointer arraydescr in raw buffer"
                 );
                 // resume.py setrawbuffer_item: the arraydescr drives
                 // the store width via the backend's write_{int,float}_at_mem,
                 // so the value is stored through bh_raw_store_{f,i} with the
                 // real descr — no caller-side field-size truncation.
-                let store_descr =
-                    majit_jitcode::jitcode::BhDescr::from_array_descr_info(&descrs[i]);
-                if descrs[i].item_type == 2 {
+                let store_descr = majit_jitcode::jitcode::BhDescr::from_array_descr(ad);
+                if ad.is_array_of_floats() {
                     let value = decode_tagged_concrete(
                         fnum,
                         Type::Float,
@@ -12775,16 +12779,6 @@ impl JitState for PyreJitState {
         // the trace itself: its `debugdata` guard fails, and a rebind of a
         // folded global fails `GUARD_NOT_INVALIDATED`.
         self.local_count() == meta.num_locals
-    }
-
-    fn mint_bridge_array_descr(
-        base_size: usize,
-        item_size: usize,
-        len_offset: Option<usize>,
-        item_type: Type,
-        signed: bool,
-    ) -> majit_ir::DescrRef {
-        crate::descr::make_array_descr(base_size, item_size, len_offset, item_type, signed)
     }
 
     fn prepare_bridge_resume(
@@ -17026,7 +17020,7 @@ mod tests {
             fail_arg_types: fail_types.to_vec().into(),
         };
 
-        let mut reader = BridgeVirtualCache::new(4, crate::descr::make_array_descr);
+        let mut reader = BridgeVirtualCache::new(4);
         let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
             &mut sym,
             &mut ctx,
@@ -17276,7 +17270,7 @@ mod tests {
             fail_arg_types: Vec::new().into(),
         };
 
-        let mut reader = BridgeVirtualCache::new(4, crate::descr::make_array_descr);
+        let mut reader = BridgeVirtualCache::new(4);
         let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
             &mut sym,
             &mut ctx,
@@ -17486,7 +17480,7 @@ mod tests {
             fail_arg_types: Vec::new().into(),
         };
 
-        let mut reader = BridgeVirtualCache::new(4, crate::descr::make_array_descr);
+        let mut reader = BridgeVirtualCache::new(4);
         let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
             &mut sym,
             &mut ctx,
@@ -17575,7 +17569,7 @@ mod tests {
                 unimplemented!("UnusedCpu::invalidate_loop")
             }
         }
-        let mut cache = BridgeVirtualCache::new(0, crate::descr::make_array_descr);
+        let mut cache = BridgeVirtualCache::new(0);
         let helper_recipe = super::reconstruct_inline_recipe(
             &mut ctx,
             &resume_data.frames[1],
@@ -17698,7 +17692,7 @@ mod tests {
             num_failargs: fail_values.len() as i32,
             fail_arg_types: fail_types.to_vec().into(),
         };
-        let mut reader = BridgeVirtualCache::new(4, crate::descr::make_array_descr);
+        let mut reader = BridgeVirtualCache::new(4);
         let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
             &mut sym,
             &mut ctx,
@@ -17789,7 +17783,7 @@ mod tests {
             num_failargs: fail_values.len() as i32,
             fail_arg_types: fail_types.to_vec().into(),
         };
-        let mut reader = BridgeVirtualCache::new(4, crate::descr::make_array_descr);
+        let mut reader = BridgeVirtualCache::new(4);
         let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
             &mut sym,
             &mut ctx,
@@ -17862,13 +17856,7 @@ mod tests {
         let mut ctx = TraceCtx::for_test_types(&fail_types);
         let mut sym = PyreSym::new_uninit(OpRef::input_arg_ref(0));
         let allocator = majit_metainterp::resume::NullAllocator;
-        let mut reader = BridgeVirtualCache::executing(
-            0,
-            crate::descr::make_array_descr,
-            &allocator,
-            &fail_values,
-            &fail_types,
-        );
+        let mut reader = BridgeVirtualCache::executing(0, &allocator, &fail_values, &fail_types);
         <PyreJitState as majit_metainterp::JitState>::prepare_bridge_resume(
             &mut sym,
             &mut ctx,
@@ -17985,7 +17973,7 @@ mod tests {
             Some(&virtuals),
             &fail_values,
             &fail_types,
-            &mut BridgeVirtualCache::new(4, crate::descr::make_array_descr),
+            &mut BridgeVirtualCache::new(4),
         );
         assert_eq!(ctx.bridge_virtual_op(0), Some(OpRef::const_int(12)));
         assert!(
@@ -18071,7 +18059,7 @@ mod tests {
         let mut ctx = TraceCtx::for_test_types(&fail_types);
         let mut sym = PyreSym::new_uninit(OpRef::input_arg_ref(0));
         // One reader for `_prepare` and the later fill, as `start_bridge_tracing` builds it.
-        let mut reader = BridgeVirtualCache::new(virtuals.len(), crate::descr::make_array_descr);
+        let mut reader = BridgeVirtualCache::new(virtuals.len());
         <PyreJitState as majit_metainterp::JitState>::prepare_bridge_resume(
             &mut sym,
             &mut ctx,
@@ -18196,7 +18184,6 @@ mod tests {
         let direct_object = majit_ir::GcRef(&mut field_target as *mut FieldTarget as usize);
         let mut reader = BridgeVirtualCache::recording(
             virtuals.len(),
-            crate::descr::make_array_descr,
             &[Some(direct_object)],
             &fail_values,
             &fail_types,

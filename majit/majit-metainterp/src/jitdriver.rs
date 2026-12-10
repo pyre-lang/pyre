@@ -2970,7 +2970,6 @@ impl<S: JitState> JitDriver<S> {
     /// then virtualref reconnection (`pyjitpl.py
     /// rebuild_state_after_failure` after that return).
     ///
-    /// Uses `S::mint_bridge_array_descr` like `start_bridge_tracing`.
     /// The generatorentry (jd2) path calls this because `driver_pair()`
     /// is typed for `PyreJitState`.
     pub fn resume_bridge_from_executing_reader(
@@ -2992,13 +2991,8 @@ impl<S: JitState> JitDriver<S> {
             .storage
             .as_deref()
             .map_or(0, |storage| storage.rd_virtuals().map_or(0, <[_]>::len));
-        let mut reader = crate::BridgeVirtualCache::executing(
-            virtual_count,
-            S::mint_bridge_array_descr,
-            allocator,
-            fail_values,
-            fail_types,
-        );
+        let mut reader =
+            crate::BridgeVirtualCache::executing(virtual_count, allocator, fail_values, fail_types);
         if !self
             .meta
             .apply_state_independent_bridge_resume(descr_arc, resume_data, &mut reader)
@@ -6890,14 +6884,12 @@ impl<S: JitState> JitDriver<S> {
             let mut virt_cache = match allocator {
                 Some(allocator) => crate::BridgeVirtualCache::executing(
                     virtual_count,
-                    S::mint_bridge_array_descr,
                     allocator,
                     raw_values,
                     &fail_types,
                 ),
                 None => crate::BridgeVirtualCache::recording(
                     virtual_count,
-                    S::mint_bridge_array_descr,
                     &[],
                     raw_values,
                     &fail_types,
@@ -12651,7 +12643,6 @@ impl<S: JitState> JitDriver<S> {
             let mut reader = match replay_allocator {
                 Some(allocator) => crate::BridgeVirtualCache::executing(
                     virtual_count,
-                    S::mint_bridge_array_descr,
                     allocator,
                     frontend_fail_values,
                     &retrace.fail_types,
@@ -12664,7 +12655,6 @@ impl<S: JitState> JitDriver<S> {
                         .collect();
                     crate::BridgeVirtualCache::recording(
                         virtual_count,
-                        S::mint_bridge_array_descr,
                         &all_virtuals,
                         frontend_fail_values,
                         &retrace.fail_types,

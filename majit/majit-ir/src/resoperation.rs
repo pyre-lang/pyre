@@ -747,32 +747,6 @@ pub struct FieldDescrInfo {
     pub field_size: usize,
 }
 
-/// Serializable snapshot of an ArrayDescr.
-///
-/// RPython's resume.py VRawBufferInfo carries live ArrayDescr objects,
-/// but we cannot put `Arc<dyn Descr>` in the IR serialization boundary.
-/// This captures the fields needed by `_descrs_are_compatible()` (rawbuffer.py)
-/// and `setrawbuffer_item()` dispatch (resume.py).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArrayDescrInfo {
-    /// Descriptor registry index.
-    pub index: u32,
-    /// descr.py ArrayDescr.basesize.
-    pub base_size: usize,
-    /// descr.py ArrayDescr.itemsize.
-    pub item_size: usize,
-    /// Item type: 0=ref, 1=int, 2=float.
-    pub item_type: u8,
-    /// descr.py FLAG_SIGNED.
-    pub is_signed: bool,
-    /// descr.py / descr.py — `ArrayDescr.lendescr.offset`.
-    /// `None` for the `nolength=True` shape (raw buffers); `Some(off)`
-    /// for length-prefixed `Ptr(GcArray(T))`. Carries the live offset
-    /// across the resume/materialization summary boundary so backends
-    /// can read the length word from the same place the producer wrote.
-    pub len_offset: Option<usize>,
-}
-
 /// AbstractVirtualInfo hierarchy (VirtualInfo, VStructInfo, VArrayInfo, etc.).
 #[derive(Clone, Debug)]
 pub enum RdVirtualInfo {
@@ -845,9 +819,9 @@ pub enum RdVirtualInfo {
         /// unbounded ints; with `index < 0`, `basesize + itemsize*index`
         /// is negative.
         offsets: Vec<i64>,
-        /// resume.py:697: self.descrs — per-entry ArrayDescr snapshots.
-        /// RPython carries live ArrayDescr objects; we carry serializable snapshots.
-        descrs: Vec<ArrayDescrInfo>,
+        /// resume.py:697: self.descrs — live ArrayDescr objects from
+        /// `visit_vrawbuffer`. `allocate` / `setrawbuffer_item` reuse them.
+        descrs: Vec<crate::DescrRef>,
         fieldnums: Vec<i16>,
     },
     /// resume.py: VRawSliceInfo
@@ -1044,7 +1018,17 @@ impl PartialEq for RdVirtualInfo {
                     descrs: b3,
                     fieldnums: b4,
                 },
-            ) => a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4,
+            ) => {
+                a0 == b0
+                    && a1 == b1
+                    && a2 == b2
+                    && a3.len() == b3.len()
+                    && a3
+                        .iter()
+                        .zip(b3.iter())
+                        .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+                    && a4 == b4
+            }
             (
                 Self::VRawSliceInfo {
                     offset: a1,

@@ -4127,44 +4127,6 @@ impl BhDescr {
         }
     }
 
-    /// Reconstruct BhDescr::Array from serialized ArrayDescrInfo.
-    /// Used at resume/materialization boundaries where only the summary is available.
-    pub fn from_array_descr_info(info: &majit_ir::ArrayDescrInfo) -> Self {
-        BhDescr::Array {
-            base_size: info.base_size,
-            itemsize: info.item_size,
-            // descr.py ArrayDescr.lendescr.offset — preserved by the
-            // summary; `None` is the `nolength=True` shape (raw buffers),
-            // not a `base_size`-derived heuristic.
-            len_offset: info.len_offset,
-            type_id: 0,
-            gc_type_id: 0,
-            item_type: match info.item_type {
-                0 => majit_ir::value::Type::Ref,
-                2 => majit_ir::value::Type::Float,
-                _ => majit_ir::value::Type::Int,
-            },
-            is_array_of_pointers: info.item_type == 0,
-            is_array_of_structs: false,
-            is_item_signed: info.is_signed,
-            // ArrayDescrInfo currently lacks the codewriter ei_index
-            // (`effectinfo.py add_array`); resume/materialize paths do
-            // not consult heap.rs EffectInfo bitstrings, so the sentinel
-            // is correct here.
-            ei_index: u32::MAX,
-            // Summary boundary (resume/materialize) carries no
-            // source-level ARRAY type spelling.
-            array_type_id: None,
-            interior_fields: Vec::new(),
-            // `ArrayDescrInfo` summary carries no GC-managed flag; this
-            // resume/materialize path only reconstructs GC arrays (the
-            // raw `pool_arrays` base flows through `add_ptr_array_descr`
-            // / `from_array_descr`, never the summary).
-            is_gc_managed: true,
-            load_is_acquire: false,
-        }
-    }
-
     /// Build the runtime BhDescr shape from a live ArrayDescr, preserving
     /// the same structural fields RPython stores on ArrayDescr.  This is
     /// used by resume/blackhole paths that receive a live `DescrRef` and
