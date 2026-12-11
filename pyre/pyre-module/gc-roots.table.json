@@ -3418,21 +3418,6 @@
       "col": 20
     },
     {
-      "file": "pyre/pyre-module/src/module/math/interp_math.rs",
-      "func": "pyre_module::module::math::interp_math::prod",
-      "func_key": "pyre_module::module::math::interp_math::prod",
-      "fn_ident": "prod",
-      "impl_self": null,
-      "segment": "unwrap_or_else",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "iterable"
-      ],
-      "line": 2182,
-      "col": 16
-    },
-    {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::mmap_set_name",
       "func_key": "pyre_module::module::mmap::interp_mmap::mmap_set_name",

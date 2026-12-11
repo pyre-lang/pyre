@@ -2188,12 +2188,17 @@ pub fn prod(args: &[PyObjectRef]) -> PyResult {
     let bound = |i: usize| args.get(i).copied().filter(|value| !value.is_null());
     let iterable = bound(0)
         .ok_or_else(|| pyre_interpreter::PyError::type_error("prod() takes at least 1 argument"))?;
-    let start = bound(1).unwrap_or_else(|| w_int_new(1));
+    let start = bound(1).unwrap_or(PY_NULL);
     let _roots = pyre_object::gc_roots::push_roots();
     // Three livevars, a compile-time `pin_roots` array the erase pass
     // scalar-replaces: the running product, the iterator, the current
     // factor. A collected `Vec` is a native buffer, not a jitframe slot.
     let acc_slot = pyre_object::gc_roots::pin_roots(&[start, iterable, PY_NULL]);
+    // Publish the iterable before an omitted start can reach allocation
+    // (`framework.py BaseFrameworkGCTransformer.gct_direct_call`).
+    if start.is_null() {
+        pyre_object::gc_roots::shadow_stack_set(acc_slot, w_int_new(1));
+    }
     let w_iter = pyre_interpreter::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(
         acc_slot + 1,
     ))?;
