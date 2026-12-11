@@ -16823,15 +16823,13 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     ambiguous_leaves: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> String {
-    // A `FrameAnchor` / `&FrameAnchor` field is the frame pointer
-    // (`tyref_to_ast_string` of a `RawPtr` to an ADT uses the TypeDecl
-    // leaf). `Option<FrameAnchor>` is `Option` of that pointer.
-    if frame_anchor::tyref_is_anchor(ty, llbc) || frame_anchor::tyref_is_borrow_of_anchor(ty, llbc)
+    // Erase the host anchor (and the optional tag) before naming the
+    // field layout. The JIT stores only the nullable frame pointer.
+    if frame_anchor::tyref_is_anchor(ty, llbc)
+        || frame_anchor::tyref_is_borrow_of_anchor(ty, llbc)
+        || frame_anchor::tyref_is_option_of_anchor(ty, llbc)
     {
-        return "*mut PyFrame".to_string();
-    }
-    if frame_anchor::tyref_is_option_of_anchor(ty, llbc) {
-        return "Option<*mut PyFrame>".to_string();
+        return frame_anchor::JIT_FRAME_PTR_FIELD.to_string();
     }
     // A borrow of a fieldless enum is the tag word
     // (`tyref_to_value_type` / `tyref_is_borrowed_fieldless_enum_free`).

@@ -19486,22 +19486,27 @@ pub(crate) fn get_type_flag_known(
         }
         // Zero-sized types occupy no storage (`_names_without_voids`).
         // Before the `Option<` pointer arm so `Option<!>` /
-        // `Option<Never>` / `Option<Infallible>` is Void;
-        // `Option<*const T>` keeps FLAG_POINTER (`get_type_flag`).
+        // `Option<Never>` / `Option<Infallible>` is Void; a pointer to
+        // an uninhabited type is not itself uninhabited.
         s if type_str_leaf_is_void_zst(s) => (ArrayFlag::Void, majit_ir::value::Type::Void, 0),
-        // Host `Option<*mut T>` of a thin ADT pointer is a tagged two-word
-        // enum. Unqualified `Option<` stays the one-word overlay
-        // (`FrameAnchor` is spelled `Option<*mut PyFrame>`). Qualified
-        // `core::option::Option<*mut T>` missed that arm and became a
-        // 16-byte Int store of one pointer word.
-        s if crate::front::result_exc::option_of_thin_raw_ptr_spelling(s)
-            && !s.starts_with("Option<") =>
+        // Native `Option<*mut T>` of a thin ADT pointer has a tag:
+        // a raw pointer has no null niche. The erased JIT field is a
+        // pointer, not a Rust Option. As in `descr.py get_type_flag`,
+        // the result follows the storage type, not how it was named.
+        s if crate::front::result_exc::option_of_thin_raw_ptr_spelling(s) => (
+            ArrayFlag::Struct,
+            majit_ir::value::Type::Int,
+            2 * crate::layout::target_word_size(),
+        ),
+        // Other raw-pointer Options carry layout facts from the caller
+        // (for example VOIDP or a fat payload). Leaving them to the same
+        // fallback prevents a bare `Option` from guessing a Ref field.
+        s if crate::front::result_exc::option_spelling_payload(s).is_some_and(|p| {
+            let p = p.trim();
+            p.starts_with("*mut ") || p.starts_with("*const ")
+        }) =>
         {
-            (
-                ArrayFlag::Struct,
-                majit_ir::value::Type::Int,
-                2 * crate::layout::target_word_size(),
-            )
+            return None;
         }
         // RPython: isinstance(TYPE, lltype.Ptr) and TYPE.TO._gckind == 'gc' → FLAG_POINTER
         s if s.starts_with('&')
@@ -36352,39 +36357,76 @@ mod tests {
             void,
             "PhantomData leaf rule"
         );
-        let (ptr_flag, ptr_ty, _) = get_type_flag("Option<*const Infallible>", &empty);
-        assert_eq!(ptr_flag, ArrayFlag::Pointer);
-        assert_eq!(ptr_ty, Type::Ref);
+        let tagged = (
+            ArrayFlag::Struct,
+            Type::Int,
+            2 * crate::layout::target_word_size(),
+        );
+        for spelling in [
+            "Option<*const Infallible>",
+            "core::option::Option<*const core::convert::Infallible>",
+        ] {
+            assert_eq!(get_type_flag(spelling, &empty), tagged, "{spelling}");
+        }
     }
 
-    /// Unqualified `Option<*mut T>` stays the one-word overlay. Qualified
-    /// `core::option::Option<*mut T>` is the host-tagged two-word enum.
     #[test]
-    fn get_type_flag_qualified_option_of_thin_raw_ptr_is_two_word_struct() {
+    fn native_raw_pointer_option_is_tagged_regardless_of_qualification() {
         use majit_ir::descr::ArrayFlag;
         use majit_ir::value::Type;
 
         let word = crate::layout::target_word_size();
         let empty = HashSet::new();
-        let overlay = (ArrayFlag::Pointer, Type::Ref, word);
-        assert_eq!(
-            get_type_flag_known("Option<*mut PyObject>", &empty),
-            Some(overlay)
-        );
-        assert_eq!(
-            get_type_flag_known("Option<Vec<ObjectRef>>", &empty),
-            Some(overlay)
-        );
         let tagged = (ArrayFlag::Struct, Type::Int, 2 * word);
+        for spelling in [
+            "Option<*mut PyObject>",
+            "core::option::Option<*mut PyObject>",
+            "option::Option<*mut object::PyObject>",
+            "std::option::Option<*mut PyObject>",
+            "Option<*mut PyFrame>",
+            "core::option::Option<*mut pyframe::PyFrame>",
+        ] {
+            assert_eq!(
+                get_type_flag_known(spelling, &empty),
+                Some(tagged),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_raw_pointer_options_use_the_same_recorded_layout() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let tagged = (ArrayFlag::Struct, Type::Int, 2 * word);
+        for spelling in ["Option<*mut u8>", "core::option::Option<*mut u8>"] {
+            assert_eq!(get_type_flag_known(spelling, &empty), None, "{spelling}");
+            assert_eq!(
+                get_type_flag_with_size(spelling, &empty, Some(2 * word)),
+                tagged,
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn erased_optional_frame_anchor_is_a_gc_pointer_field() {
+        use crate::front::mir::frame_anchor::field_spelling_frame_ptr;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let frame_ptr =
+            field_spelling_frame_ptr("core::option::Option<pyre_interpreter::eval::FrameAnchor>")
+                .unwrap();
         assert_eq!(
-            get_type_flag_known("core::option::Option<*mut PyObject>", &empty),
-            Some(tagged)
+            get_type_flag_known(frame_ptr, &empty),
+            Some((ArrayFlag::Pointer, Type::Ref, word))
         );
-        assert_eq!(
-            get_type_flag_known("option::Option<*mut object::PyObject>", &empty),
-            Some(tagged)
-        );
-        assert!(get_type_flag_known("core::option::Option<*mut u8>", &empty).is_none());
     }
 
     /// A one-word-item Vec field is `Ptr(Struct(raw) "RustVec")`
@@ -36410,8 +36452,7 @@ mod tests {
     }
 
     /// `Option` of a one-word-item Vec is the nullable `RustVec` header
-    /// address. Qualified `core::option::Option<Vec<…>>` misses the
-    /// `Option<` prefix the same way `core::option::Option<*mut T>` did.
+    /// address, for all spellings of the same type.
     /// `Option<Vec<ObjectRef>>` stays the one-word overlay.
     #[test]
     fn option_of_rust_vec_is_int_banked_header_address() {

@@ -7849,7 +7849,7 @@ impl Bookkeeper {
         // A FrameAnchor field is the frame pointer (`rclass.py`
         // `InstanceRepr` field reprs; `classdesc.py` `ClassDef.generalize_attr`).
         if let Some(frame_ptr) = crate::front::mir::frame_anchor::field_spelling_frame_ptr(t) {
-            return self.project_struct_field_type(&frame_ptr);
+            return self.project_struct_field_type(frame_ptr);
         }
         // A transparent scalar field is the inner word
         // (`discover_transparent_scalar_kinds`). SomePtr of the wrapper
