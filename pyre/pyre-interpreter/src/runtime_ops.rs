@@ -2057,6 +2057,29 @@ pub fn unpack_sequence_exact_tos(
     unpack_sequence_collected(seq, count, true)
 }
 
+/// Residual helper for `opcode_unpack_sequence` (`pyopcode.py UNPACK_SEQUENCE`
+/// -> `space.fixedview_unroll`): validates the exact item count and returns an
+/// array-backed `W_TupleObject` in TOS order so the caller's push loop uses no
+/// Rust `Vec` operations and reads items back without allocating.
+#[majit_macros::dont_look_inside]
+pub fn unpack_sequence_exact_tos_tuple(
+    seq: PyObjectRef,
+    count: usize,
+) -> Result<PyObjectRef, PyError> {
+    let items = unpack_sequence_collected(seq, count, true)?;
+    Ok(pyre_object::w_tuple_new_array_backed(items))
+}
+
+/// Read item `index` from an array-backed `W_TupleObject` returned by
+/// [`unpack_sequence_exact_tos_tuple`] or [`unpack_ex_slots_tuple`].
+///
+/// Mirrors `pyframe.py pushrevvalues` indexing the fixed-size `values_w` array.
+/// Array-backed tuples never box on item reads, so this cannot raise or collect.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn unpack_tuple_item(tuple: PyObjectRef, index: usize) -> PyObjectRef {
+    unsafe { w_tuple_getitem(tuple, index as i64).unwrap_or(PY_NULL) }
+}
+
 fn unpack_sequence_collected(
     mut seq: PyObjectRef,
     count: usize,
@@ -2200,6 +2223,19 @@ fn push_shadow_slots(items: &mut Vec<PyObjectRef>, base: usize, count: usize, to
             items.push(pyre_object::gc_roots::shadow_stack_get(base + index));
         }
     }
+}
+
+/// Residual helper for `PyFrame::unpack_ex` (`pyopcode.py UNPACK_EX` ->
+/// `space.fixedview`): returns the `before + 1 + after` slots in TOS order
+/// inside an array-backed `W_TupleObject` so the push loop uses no Rust `Vec`.
+#[majit_macros::dont_look_inside]
+pub fn unpack_ex_slots_tuple(
+    before: usize,
+    after: usize,
+    value: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let slots = unpack_ex_slots(before, after, value)?;
+    Ok(pyre_object::w_tuple_new_array_backed(slots))
 }
 
 /// UNPACK_EX — split `value` for `a, *b, c = value` into `before` head

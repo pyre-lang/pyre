@@ -11,7 +11,7 @@ use crate::{
     IterOpcodeHandler, LocalOpcodeHandler, NamespaceOpcodeHandler, OpcodeStepExecutor, PyError,
     PyErrorKind, PyResult, SharedOpcodeHandler, StackOpcodeHandler, StepResult, TruthOpcodeHandler,
     build_list_from_refs, build_map_from_refs, build_tuple_from_refs, decode_instruction_forward,
-    ensure_range_iter, execute_opcode_step, unpack_sequence_exact_tos,
+    ensure_range_iter, execute_opcode_step,
 };
 use crate::{locals_w, locals_w_mut};
 use pyre_object::*;
@@ -3221,12 +3221,12 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(())
     }
 
-    fn unpack_sequence(
-        &mut self,
-        seq: Self::Value,
-        count: usize,
-    ) -> Result<Vec<Self::Value>, PyError> {
-        unpack_sequence_exact_tos(seq, count)
+    fn unpack_sequence(&mut self, seq: Self::Value, count: usize) -> Result<Self::Value, PyError> {
+        crate::runtime_ops::unpack_sequence_exact_tos_tuple(seq, count)
+    }
+
+    fn unpack_tuple_item(tuple: Self::Value, index: usize) -> Self::Value {
+        crate::runtime_ops::unpack_tuple_item(tuple, index)
     }
 
     fn load_attr(&mut self, obj: Self::Value, name: &str) -> Result<Self::Value, PyError> {
@@ -6777,13 +6777,15 @@ impl OpcodeStepExecutor for PyFrame {
         let before = args.before as usize;
         let after = args.after as usize;
         let value = self.pop();
-        // `unpack_ex_slots` returns the `before + 1 + after` slots in TOS
-        // order (head items, starred list, tail items); push bottom-first so
-        // the first head item ends on top.
+        // `unpack_ex_slots_tuple` returns the `before + 1 + after` slots in TOS
+        // order (head items, starred list, tail items) inside an array-backed
+        // `W_TupleObject`; push bottom-first so the first head item ends on top.
         let anchor = FrameAnchor::new(self);
-        let slots = crate::runtime_ops::unpack_ex_slots(before, after, value)?;
-        for i in (0..slots.len()).rev() {
-            Self::push_anchored(&anchor, slots[i])?;
+        let slots = crate::runtime_ops::unpack_ex_slots_tuple(before, after, value)?;
+        let mut i = before + 1 + after;
+        while i > 0 {
+            i -= 1;
+            Self::push_anchored(&anchor, crate::runtime_ops::unpack_tuple_item(slots, i))?;
         }
         Ok(())
     }

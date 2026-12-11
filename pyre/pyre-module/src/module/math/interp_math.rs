@@ -1166,10 +1166,14 @@ pub fn atan2(args: &[PyObjectRef]) -> PyResult {
 
 pub fn hypot(args: &[PyObjectRef]) -> PyResult {
     let args = unsafe { pyre_object::w_tuple_items_copy_as_vec(args[0]) };
-    let coords: Vec<f64> = args
-        .iter()
-        .map(|&a| try_get_double(a))
-        .collect::<Result<Vec<_>, _>>()?;
+    // `try_get_double` may invoke `__float__` and collect; pin the copied
+    // argument slice and reload each slot after the previous conversion.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let args_base = _roots.pin_roots(&args);
+    let mut coords = Vec::with_capacity(args.len());
+    for index in 0..args.len() {
+        coords.push(try_get_double(_roots.get(args_base + index))?);
+    }
     Ok(floatobject::w_float_new(pymath::math::hypot(&coords)))
 }
 
@@ -1760,14 +1764,19 @@ pub fn gcd(args: &[PyObjectRef]) -> PyResult {
     {
         return Ok(w_int_new(majit_rlib::rbigint::gcd_binary(a, b)));
     }
-    // RPython's GC transform roots this running rbigint across the next
-    // argument's potentially user-defined `__index__` call. Convert the
-    // argument first so the reload of `result` happens after that
-    // collection, then `set` so the owner-root slot names the new digits
-    // — `*result =` through DerefMut leaves the slot on the previous array.
+    // RPython's GC transform roots both the remaining arguments and this
+    // running rbigint across `get_bigint` (which may call `__index__`) and
+    // `result.gcd` (which allocates digit arrays in the nursery and may
+    // trigger a minor collection, moving later `args` slots). Pin `args` the
+    // same way `lcm` does, convert the argument first so the reload of
+    // `result` happens after any collection, then `set` so the owner-root
+    // slot names the new digits — `*result =` through DerefMut leaves the
+    // slot on the previous array.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let args_base = _roots.pin_roots(&args);
     let mut result = RBigIntGcRoot::new(BigInt::zero());
-    for &arg in &args {
-        let value = RBigIntGcRoot::new(get_bigint(arg)?);
+    for index in 0..args.len() {
+        let value = RBigIntGcRoot::new(get_bigint(_roots.get(args_base + index))?);
         result.set(result.gcd(&value).map_err(map_rbigint_err)?);
     }
     Ok(bigint_to_pyint(&result))
