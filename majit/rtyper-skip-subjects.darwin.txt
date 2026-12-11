@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=807675e5393f0934 platform=darwin
+# corpus=6b610e972b0320f0 platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
@@ -73,7 +73,6 @@ two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::store_name__spec_a5b4be
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::store_subscr__spec_c9eacec43647ded4__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::unary_invert__spec_3e5e9c92f1f515dd__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::unary_negative__spec_fc5f7accab64bb62__AccessDirect_None
-two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::unpack_sequence__spec_78523a9b55404df1__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_binary_op__spec_PyFrame_df9dda82c3f02324__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_binary_slice__spec_PyFrame_3a451778c768e7f6__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_build_interpolation__spec_PyFrame_a639944fbd73aea5__AccessDirect_None
@@ -129,7 +128,6 @@ two-phase-annotate-skipped	pyopcode::execute_store_subscr__spec_PyFrame_58d6df4a
 two-phase-annotate-skipped	pyopcode::execute_unary_invert__spec_PyFrame_d105ed12ebe1a032__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_unary_negative__spec_PyFrame_6ec7a5c0e77f8542__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_unpack_ex__spec_PyFrame_b208b8c6278e03af__AccessDirect_None
-two-phase-annotate-skipped	pyopcode::execute_unpack_sequence__spec_PyFrame_6af2a34e2b20714e__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::execute_with_except_start__spec_PyFrame_ff270f117e739ed9__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::_pypy_generic_alias::create_union
 two-phase-annotate-skipped	pyre_interpreter::_pypy_generic_alias::generic_alias_class_getitem
@@ -363,7 +361,6 @@ two-phase-annotate-skipped	pyre_interpreter::call::eval_current_frame_raw
 two-phase-annotate-skipped	pyre_interpreter::call::funcrun
 two-phase-annotate-skipped	pyre_interpreter::call::funcrun_obj
 two-phase-annotate-skipped	pyre_interpreter::call::function_call_args
-two-phase-annotate-skipped	pyre_interpreter::call::parse_into_fresh_frame
 two-phase-annotate-skipped	pyre_interpreter::call::prepare_user_call
 two-phase-annotate-skipped	pyre_interpreter::call::type_descr_call_impl
 two-phase-annotate-skipped	pyre_interpreter::call::unpack_portal_runner
@@ -483,8 +480,6 @@ two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::typing_intrinsic_2__A
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unary_invert_value__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unary_negative_value__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unary_positive__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unpack_ex__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unpack_sequence__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::with_except_start__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::attach_raise_cause
 two-phase-annotate-skipped	pyre_interpreter::eval::attach_raise_cause::<Impl>::call_once
@@ -1301,11 +1296,9 @@ two-phase-annotate-skipped	pyre_interpreter::runtime_ops::build_map_from_refs
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::format_value
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::sequence_len
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::store_slice_values
-two-phase-annotate-skipped	pyre_interpreter::runtime_ops::unpack_sequence_exact_tos
 two-phase-annotate-skipped	pyre_interpreter::shared_opcode::SharedOpcodeHandler::set_function_typeparams__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::shared_opcode::opcode_build_map__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::shared_opcode::opcode_store_subscr__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::shared_opcode::opcode_unpack_sequence__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::sliceobject::eval_slice_index
 two-phase-annotate-skipped	pyre_interpreter::sliceobject::slice_unpack
 two-phase-annotate-skipped	pyre_interpreter::type_methods::__majit_wrap_dict_descr_init
