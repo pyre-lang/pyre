@@ -380,12 +380,15 @@ impl BindingCacheKey {
 }
 
 /// Caller position recorded by `RPythonAnnotator.recursivecall` (`whence`:
-/// `graph, block, index`). `Local` is this cache; `Foreign.krate` is the
-/// caller's index in the `CrossCrateLookup::with_crates` slice.
+/// `graph, block, index`). `Local` is this cache; `Foreign.crate_id` is the
+/// caller's registration id (`CrateView.id` / `CrossCrateSpec::crates` index).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NotifySite {
     Local(BindingCacheKey),
-    Foreign { krate: usize, key: BindingCacheKey },
+    Foreign {
+        crate_id: usize,
+        key: BindingCacheKey,
+    },
 }
 
 /// One `FunctionDesc._cache` entry (`cachedgraph` + `recursivecall`).
@@ -416,8 +419,8 @@ pub(crate) struct BindingGraphCache {
     /// Insertion-ordered; `pop()` is `dict.popitem()` LIFO.
     genpending: Vec<IndexMap<BindingCacheKey, ()>>,
     /// `addpendingblock` for a position owned by another crate's cache
-    /// (`reflowfromposition`). `(krate, key)` is `crates[krate]` in the
-    /// `with_crates` slice that named the site.
+    /// (`reflowfromposition`). `(crate_id, key)` is the registration id
+    /// (`CrateView.id`), not a compacted `with_crates` slice index.
     foreign_pending: Vec<(usize, BindingCacheKey)>,
 }
 
@@ -548,7 +551,7 @@ impl BindingGraphCache {
         for site in notify {
             match site {
                 NotifySite::Local(key) => self.enqueue_pending(key),
-                NotifySite::Foreign { krate, key } => self.foreign_pending.push((krate, key)),
+                NotifySite::Foreign { crate_id, key } => self.foreign_pending.push((crate_id, key)),
             }
         }
     }
@@ -948,7 +951,7 @@ mod tests {
         cache.register_notify(
             &callee,
             NotifySite::Foreign {
-                krate: 1,
+                crate_id: 1,
                 key: caller.clone(),
             },
         );
@@ -987,7 +990,7 @@ mod tests {
         cache.register_notify(
             &callee,
             NotifySite::Foreign {
-                krate: 3,
+                crate_id: 3,
                 key: shared.clone(),
             },
         );
@@ -1001,6 +1004,27 @@ mod tests {
             !cache.has_pending(),
             "foreign waiter is not a local addpendingblock"
         );
+    }
+
+    #[test]
+    fn foreign_pending_crate_id_is_registration_id() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "id");
+        let caller = key(2, "use_id");
+        cache.insert_in_progress(callee.clone(), None);
+        cache.register_notify(
+            &callee,
+            NotifySite::Foreign {
+                crate_id: 2,
+                key: caller.clone(),
+            },
+        );
+        cache.store_finished(
+            callee,
+            GraphReturnBinding::ScalarAddressRaw,
+            Some(FunctionGraph::new("id")),
+        );
+        assert_eq!(cache.take_foreign_pending(), vec![(2, caller)]);
     }
 
     #[test]

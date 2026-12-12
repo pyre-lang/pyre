@@ -103,26 +103,43 @@ impl CrossCrateSpec {
 }
 
 impl CrossCrateLookup for CrossCrateSpec {
-    // Slice order is registration order (`register` only `push`es).
-    // `GraphBodyProvider` holds every `Rc<ProvidedCrate>` for the
-    // translation, so `Weak::upgrade` does not drop a live crate and
-    // `NotifySite::Foreign.krate` stays valid until `complete_pending`.
+    // Views carry the registration id; positions in this slice are not identities.
     fn with_crates(&self, f: &mut dyn FnMut(&[CrateView<'_>])) {
-        let strong: Vec<Rc<ProvidedCrate>> = self
-            .crates
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let strong = live_registered(&self.crates.borrow());
         let views: Vec<CrateView<'_>> = strong
             .iter()
-            .map(|krate| CrateView {
+            .map(|(id, krate)| CrateView {
+                id: *id,
                 llbc: &krate.llbc,
                 spec: krate.state.spec_queue(),
                 binding_graphs: krate.state.binding_graphs(),
             })
             .collect();
         f(&views);
+    }
+}
+
+/// Live crates with their uncompacted registration ids (`CrossCrateSpec::register`).
+fn live_registered<T>(registry: &[Weak<T>]) -> Vec<(usize, Rc<T>)> {
+    registry
+        .iter()
+        .enumerate()
+        .filter_map(|(id, w)| w.upgrade().map(|rc| (id, rc)))
+        .collect()
+}
+
+/// Deliver foreign `addpendingblock`s (`reflowfromposition`) by registration id.
+fn deliver_foreign_pending<T, K>(
+    registry: &[Weak<T>],
+    outbound: impl IntoIterator<Item = (usize, K)>,
+    mut deliver: impl FnMut(Rc<T>, K),
+) {
+    for (crate_id, key) in outbound {
+        let Some(target) = registry.get(crate_id).and_then(Weak::upgrade) else {
+            // Dead crate: waiter dropped; its graphs are gone with it.
+            continue;
+        };
+        deliver(target, key);
     }
 }
 
@@ -605,15 +622,12 @@ impl ProviderTables {
                     outbound.extend(lowering.take_foreign_pending());
                 });
             }
-            for (idx, key) in outbound {
-                let Some(target) = crates.get(idx) else {
-                    continue;
-                };
+            deliver_foreign_pending(&self.cross.crates.borrow(), outbound, |target, key| {
                 target.lowering(self, |lowering| {
                     lowering.enqueue_binding_pending(key);
                 });
                 progress = true;
-            }
+            });
             let specs_left = crates
                 .iter()
                 .any(|krate| !krate.state.spec_queue().borrow().is_empty());
@@ -876,6 +890,44 @@ mod tests {
     };
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
+
+    #[test]
+    fn with_crates_ids_keep_registration_index_across_dead_weak() {
+        let first = Rc::new(0);
+        let second = Rc::new(1);
+        let third = Rc::new(2);
+        let registry = vec![
+            Rc::downgrade(&first),
+            Rc::downgrade(&second),
+            Rc::downgrade(&third),
+        ];
+        drop(first);
+        let ids: Vec<usize> = live_registered(&registry)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn deliver_foreign_pending_targets_third_crate_when_first_is_dead() {
+        let first = Rc::new(0);
+        let second = Rc::new(1);
+        let third = Rc::new(2);
+        let registry = vec![
+            Rc::downgrade(&first),
+            Rc::downgrade(&second),
+            Rc::downgrade(&third),
+        ];
+        drop(first);
+        let mut delivered = Vec::new();
+        deliver_foreign_pending(&registry, [(2usize, ())], |target, ()| {
+            delivered.push(target);
+        });
+        assert_eq!(delivered.len(), 1);
+        assert!(Rc::ptr_eq(&delivered[0], &third));
+        assert!(!Rc::ptr_eq(&delivered[0], &second));
+    }
 
     #[test]
     fn refs_and_memo_sharing_a_key_is_accepted() {

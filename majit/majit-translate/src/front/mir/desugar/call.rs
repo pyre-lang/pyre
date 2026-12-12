@@ -11506,13 +11506,13 @@ impl<'a> Lowering<'a> {
             );
             let notify = crates
                 .iter()
-                .position(|krate| std::ptr::eq(krate.llbc, self.llbc))
-                .map(|i| {
-                    if i == def_idx {
+                .find(|view| std::ptr::eq(view.llbc, self.llbc))
+                .map(|view| {
+                    if view.id == crates[def_idx].id {
                         crate::front::repr_binding::NotifySite::Local(caller.clone())
                     } else {
                         crate::front::repr_binding::NotifySite::Foreign {
-                            krate: i,
+                            crate_id: view.id,
                             key: caller.clone(),
                         }
                     }

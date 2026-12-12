@@ -96,6 +96,8 @@ impl SpecQueue {
 /// crate: its LLBC tables, and the `SpecQueue` (`FunctionDesc.cachedgraph`)
 /// that crate owns.
 pub(crate) struct CrateView<'a> {
+    /// Index in the uncompacted `CrossCrateSpec::crates` Vec (`register`).
+    pub id: usize,
     pub llbc: &'a Llbc,
     pub spec: &'a RefCell<SpecQueue>,
     /// `FunctionDesc.cachedgraph` of this artefact (`CrateLoweringState.binding_graphs`).
@@ -3599,11 +3601,13 @@ mod tests {
         let binding_graphs = RefCell::new(BindingGraphCache::new());
         let crates = [
             CrateView {
+                id: 0,
                 llbc: &from,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
             },
             CrateView {
+                id: 1,
                 llbc: &to,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
@@ -3656,11 +3660,13 @@ mod tests {
         let binding_graphs = RefCell::new(BindingGraphCache::new());
         let crates = [
             CrateView {
+                id: 0,
                 llbc: &from,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
             },
             CrateView {
+                id: 1,
                 llbc: &to,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
@@ -3773,11 +3779,13 @@ mod tests {
         let binding_graphs = RefCell::new(BindingGraphCache::new());
         let crates = [
             CrateView {
+                id: 0,
                 llbc: &from,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
             },
             CrateView {
+                id: 1,
                 llbc: &to,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
