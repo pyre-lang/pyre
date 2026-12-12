@@ -14,7 +14,7 @@
 //! The unspecialized body is left unchanged.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::front::repr_binding::{
     BindingCacheKey, BindingGraphCache, BindingKey, FieldInteriorDictKey, ParamBinding,
@@ -102,6 +102,10 @@ pub(crate) struct CrateView<'a> {
     pub spec: &'a RefCell<SpecQueue>,
     /// `FunctionDesc.cachedgraph` of this artefact (`CrateLoweringState.binding_graphs`).
     pub binding_graphs: &'a RefCell<BindingGraphCache>,
+    /// Harvested `dont_look_inside` keys of this artefact (`CrateLoweringState`).
+    /// `JitPolicy.look_inside_graph` reads `_jit_look_inside_` off the
+    /// defining funcobj; the Opaque import does not carry that marker.
+    pub dont_look_inside: &'a HashSet<String>,
 }
 
 /// The loaded artefacts of one program. `GraphBodyProvider` implements
@@ -3605,12 +3609,14 @@ mod tests {
                 llbc: &from,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
             CrateView {
                 id: 1,
                 llbc: &to,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
         ];
         let string_ty = json!({"Adt": {"id": 1, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
@@ -3664,12 +3670,14 @@ mod tests {
                 llbc: &from,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
             CrateView {
                 id: 1,
                 llbc: &to,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
         ];
         let owner_generics = json!({
@@ -3783,12 +3791,14 @@ mod tests {
                 llbc: &from,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
             CrateView {
                 id: 1,
                 llbc: &to,
                 spec: &spec,
                 binding_graphs: &binding_graphs,
+                dont_look_inside: crate::front::mir::empty_hint_set(),
             },
         ];
         let local_ty = json!({"Adt": {"id": 3, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});

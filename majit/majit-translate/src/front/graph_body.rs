@@ -113,6 +113,7 @@ impl CrossCrateLookup for CrossCrateSpec {
                 llbc: &krate.llbc,
                 spec: krate.state.spec_queue(),
                 binding_graphs: krate.state.binding_graphs(),
+                dont_look_inside: krate.state.dont_look_inside(),
             })
             .collect();
         f(&views);
@@ -1741,6 +1742,189 @@ mod tests {
         );
     }
 
+    /// Opaque import of a defining-crate `dont_look_inside` `id(&*p)`:
+    /// `find_all_graphs` / `JitPolicy.look_inside_graph` has no graph, so
+    /// `FunctionReprBase.call` keeps residual target, args and dest.
+    #[test]
+    fn cross_crate_opaque_dont_look_inside_identity_is_residual() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_id_identity_f64_dont_look_inside_llbc(), &["id"]);
+        let caller = provider.lower_named_for_test(caller_id_identity_f64_llbc(), &["use_id"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut id_calls: Vec<(
+            &str,
+            &CallTarget,
+            &[crate::model::LinkArg],
+            &ValueType,
+            Option<&crate::flowspace::model::Variable>,
+        )> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call {
+                target,
+                args,
+                result_ty,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf == "id" || leaf.starts_with("id__") {
+                id_calls.push((leaf, target, args, result_ty, op.result.as_ref()));
+            }
+        }
+        let call_leaves: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let declared: Vec<String> = provider
+            .declared_funcobjs()
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            id_calls.len(),
+            1,
+            "one Call to id; ops={call_leaves:?} declared={declared:?}"
+        );
+        let (leaf, target, args, result_ty, result) = id_calls[0];
+        assert!(
+            !leaf.contains("__p0_"),
+            "residual Call leaf has no BindingKey postfix; leaf={leaf} ops={call_leaves:?}"
+        );
+        match target {
+            CallTarget::FunctionPath {
+                segments,
+                resolved_path,
+                ..
+            } => {
+                assert!(
+                    segments.iter().all(|seg| !seg.contains("__p0_")),
+                    "Call segments have no BindingKey postfix; segments={segments:?}"
+                );
+                if let Some(path) = resolved_path {
+                    assert!(
+                        path.segments.iter().all(|seg| !seg.contains("__p0_")),
+                        "resolved_path has no BindingKey postfix; resolved={path:?}"
+                    );
+                }
+            }
+            other => panic!("id Call is a FunctionPath; target={other:?}"),
+        }
+        assert_eq!(args.len(), 1, "id takes one arg; args={args:?}");
+        let arg = args[0]
+            .as_variable()
+            .unwrap_or_else(|| panic!("id arg is a Variable; {args:?}"));
+        assert_ne!(
+            FunctionGraph::concretetype_of(arg),
+            crate::model::ConcreteType::Signed,
+            "Call arg is the residual value, not the address word; arg={arg:?}"
+        );
+        assert!(
+            declared.iter().all(|path| !path.contains("__p0_")),
+            "dest is not rewritten from a BindingKey graph return binding; result_ty={result_ty:?} result={result:?} declared={declared:?}"
+        );
+    }
+
+    /// Opaque import of a defining-crate generic `dont_look_inside`
+    /// `cast`: `enqueue_cross_crate_spec` refuses with
+    /// `unique_defining_spec_fun`, so the Call keeps the residual leaf
+    /// (`residual_generic_fun_segments` / `FunctionReprBase.call`).
+    #[test]
+    fn cross_crate_opaque_dont_look_inside_generic_is_residual() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_cast_dont_look_inside_llbc(), &["cast"]);
+        let caller = provider.lower_named_for_test(caller_cast_llbc(), &["use_i64"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut cast_calls: Vec<&str> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf == "cast" || leaf.starts_with("cast__") {
+                cast_calls.push(leaf);
+            }
+        }
+        let call_leaves: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let declared: Vec<String> = provider
+            .declared_funcobjs()
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            cast_calls.len(),
+            1,
+            "one Call to cast; ops={call_leaves:?} declared={declared:?}"
+        );
+        let leaf = cast_calls[0];
+        assert!(
+            !leaf.contains("__spec_"),
+            "residual Call leaf has no spec postfix; leaf={leaf} ops={call_leaves:?} declared={declared:?}"
+        );
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some(name) = call_leaf_name(target) else {
+                continue;
+            };
+            if name != leaf {
+                continue;
+            }
+            match target {
+                CallTarget::FunctionPath {
+                    segments,
+                    resolved_path,
+                    ..
+                } => {
+                    assert!(
+                        segments.iter().all(|seg| !seg.contains("__spec_")),
+                        "Call segments have no spec postfix; segments={segments:?}"
+                    );
+                    if let Some(path) = resolved_path {
+                        assert!(
+                            path.segments.iter().all(|seg| !seg.contains("__spec_")),
+                            "resolved_path has no spec postfix; resolved={path:?}"
+                        );
+                    }
+                }
+                other => panic!("cast Call is a FunctionPath; target={other:?}"),
+            }
+        }
+    }
+
     /// Cross-crate non-generic BindingKey `id(&*p)`: the Call names the
     /// same `FunctionDesc.cachedgraph` entry
     /// `defining_crate_return_binding` analyzed (`FunctionReprBase.call`).
@@ -1867,6 +2051,11 @@ mod tests {
         Llbc::from_slice(cast_defining_json().as_bytes()).expect("defining cast llbc")
     }
 
+    fn defining_cast_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(cast_defining_json_for_look_inside(false).as_bytes())
+            .expect("defining cast dont_look_inside llbc")
+    }
+
     fn caller_cast_llbc() -> Llbc {
         Llbc::from_slice(cast_caller_json().as_bytes()).expect("caller cast llbc")
     }
@@ -1891,6 +2080,11 @@ mod tests {
     fn defining_id_identity_f64_llbc() -> Llbc {
         Llbc::from_slice(id_identity_defining_json_for(id_f64_ty()).as_bytes())
             .expect("defining id identity f64 llbc")
+    }
+
+    fn defining_id_identity_f64_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(id_identity_defining_json_for_look_inside(id_f64_ty(), false).as_bytes())
+            .expect("defining id identity f64 dont_look_inside llbc")
     }
 
     fn caller_id_identity_f64_llbc() -> Llbc {
@@ -2067,6 +2261,13 @@ mod tests {
 
     /// `fn id(x: &T) -> &T { x }` on the defining crate.
     fn id_identity_defining_json_for(scalar_ty: serde_json::Value) -> String {
+        id_identity_defining_json_for_look_inside(scalar_ty, true)
+    }
+
+    fn id_identity_defining_json_for_look_inside(
+        scalar_ty: serde_json::Value,
+        look_inside: bool,
+    ) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let meta = |path: &[&str], local: bool| {
@@ -2081,6 +2282,17 @@ mod tests {
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
         let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
         let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let global_decls = if look_inside {
+            json!([])
+        } else {
+            json!([{
+                "def_id": 0,
+                "item_meta": meta(&["defn", "_jit_look_inside_id"], true),
+                "global_kind": "NamedConst",
+                "ty": {"Scalar": "Bool"},
+                "value": [{"Bool": false}, {"Scalar": "Bool"}]
+            }])
+        };
         let file = json!({
             "charon_version": "0.1.201",
             "has_errors": false,
@@ -2109,7 +2321,7 @@ mod tests {
                         }]
                     }}
                 }],
-                "global_decls": [],
+                "global_decls": global_decls,
                 "type_decls": [],
                 "trait_decls": [],
                 "trait_impls": [],
@@ -2217,6 +2429,10 @@ mod tests {
     }
 
     fn cast_defining_json() -> String {
+        cast_defining_json_for_look_inside(true)
+    }
+
+    fn cast_defining_json_for_look_inside(look_inside: bool) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let meta = |path: &[&str], local: bool| {
@@ -2231,6 +2447,17 @@ mod tests {
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
         let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let global_decls = if look_inside {
+            json!([])
+        } else {
+            json!([{
+                "def_id": 0,
+                "item_meta": meta(&["defn", "_jit_look_inside_cast"], true),
+                "global_kind": "NamedConst",
+                "ty": {"Scalar": "Bool"},
+                "value": [{"Bool": false}, {"Scalar": "Bool"}]
+            }])
+        };
         let file = json!({
             "charon_version": "0.1.201",
             "has_errors": false,
@@ -2265,7 +2492,7 @@ mod tests {
                         }]
                     }}
                 }],
-                "global_decls": [],
+                "global_decls": global_decls,
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["alloc", "string", "String"], false),

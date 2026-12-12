@@ -4660,6 +4660,10 @@ impl CrateLoweringState {
         &self.binding_graphs
     }
 
+    pub(crate) fn dont_look_inside(&self) -> &std::collections::HashSet<String> {
+        &self.dont_look_inside
+    }
+
     pub(crate) fn cross_crate(&self) -> Option<&dyn crate::front::clause_spec::CrossCrateLookup> {
         self.cross_crate.as_deref()
     }

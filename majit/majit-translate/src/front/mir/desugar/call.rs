@@ -11322,6 +11322,9 @@ impl<'a> Lowering<'a> {
 
     /// Opaque import whose defining crate carries the unstructured body
     /// (`unique_local_unstructured` / `FunctionDesc.cachedgraph`).
+    /// `find_all_graphs` / `JitPolicy.look_inside_graph` refuse the same
+    /// residual families `enqueue_spec` does, so BindingKey args, dest
+    /// and the Call postfix stay residual (`FunctionReprBase.call`).
     fn call_names_defining_crate_body(&self, func: &CallFunc) -> bool {
         let Some(cross) = self.cross_crate else {
             return false;
@@ -11336,13 +11339,43 @@ impl<'a> Lowering<'a> {
         let Some(fd) = self.llbc.fn_by_id(*id) else {
             return false;
         };
+        if self.spec_graph_refused(fd) {
+            return false;
+        }
         let path = fd.item_meta.name_path();
         let mut defining = false;
         cross.with_crates(&mut |crates| {
-            defining =
-                crate::front::clause_spec::unique_local_unstructured(crates, &path).is_some();
+            defining = self.unique_defining_spec_fun(crates, &path).is_ok();
         });
         defining
+    }
+
+    /// Defining-crate FunDecl `unique_local_unstructured` names when
+    /// `dont_look_inside_residual_on` does not refuse it. `find_all_graphs` /
+    /// `JitPolicy.look_inside_graph` share this with `enqueue_spec`
+    /// (`FunctionReprBase.call`).
+    fn unique_defining_spec_fun<'c>(
+        &self,
+        crates: &[crate::front::clause_spec::CrateView<'c>],
+        path: &str,
+    ) -> Result<(usize, &'c FunDecl), &'static str> {
+        let Some((def_idx, def_fd)) =
+            crate::front::clause_spec::unique_local_unstructured(crates, path)
+        else {
+            return Err("no-defining-fun");
+        };
+        // Blanket `Into` and host builtin were decided on the caller's Opaque
+        // decl (`spec_graph_refused`); `dont_look_inside` membership is the
+        // defining crate's harvest (`JitPolicy.look_inside_graph` reads it
+        // off the defining funcobj).
+        if self.dont_look_inside_residual_on(
+            crates[def_idx].llbc,
+            def_fd,
+            crates[def_idx].dont_look_inside,
+        ) {
+            return Err("spec-graph-refused");
+        }
+        Ok((def_idx, def_fd))
     }
 
     /// FunDecls this call looks inside (`find_all_graphs`). Empty is
@@ -11770,6 +11803,38 @@ impl<'a> Lowering<'a> {
         Some((spec_segments(self.llbc, fd, leaf), None))
     }
 
+    /// Residual families `enqueue_spec` refuses before
+    /// `enqueue_cross_crate_spec`. `find_all_graphs` /
+    /// `JitPolicy.look_inside_graph`: a `dont_look_inside` function has
+    /// no graph; `FunctionReprBase.call` keeps residual argument and
+    /// result Reprs.
+    fn spec_graph_refused(&self, fd: &FunDecl) -> bool {
+        // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
+        // Copying that body residualizes `["From", "from"]`; the
+        // selected From impl is the graph (`description.py`
+        // `ClassDesc.lookup`).
+        fun_decl_is_convert_into_impl(self.llbc, fd)
+            // A builtin is not a `FunctionDesc` (`BUILTIN_ANALYZERS`); it gets no specialized graph.
+            || self.callee_is_host_builtin(fd)
+            || self.dont_look_inside_residual_on(self.llbc, fd, self.dont_look_inside)
+    }
+
+    fn dont_look_inside_residual_on(
+        &self,
+        llbc: &Llbc,
+        fd: &FunDecl,
+        dont_look_inside: &std::collections::HashSet<String>,
+    ) -> bool {
+        // A free-function `dont_look_inside` helper is a residual call
+        // (`residual_generic_fun_segments` / the monomorph's funcptr).
+        // An impl method has no HELPER_FNADDRS row (`HelperFnAddrSkip::Generic`
+        // and the impl-path split), so `FunctionDesc.cachedgraph` is its
+        // specialized graph.
+        fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside)
+            && (impl_method_owner_for_fundecl(llbc, fd).is_none()
+                || fun_decl_is_translator_residual(llbc, fd))
+    }
+
     pub(in crate::front::mir) fn enqueue_spec(
         &self,
         fd: &FunDecl,
@@ -11785,26 +11850,7 @@ impl<'a> Lowering<'a> {
         if !crate::front::clause_spec::decl_is_generic(fd) && bindings.is_all_one() {
             return None;
         }
-        // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
-        // Copying that body residualizes `["From", "from"]`; the
-        // selected From impl is the graph (`description.py`
-        // `ClassDesc.lookup`).
-        if fun_decl_is_convert_into_impl(self.llbc, fd) {
-            return None;
-        }
-        // A builtin is not a `FunctionDesc` (`BUILTIN_ANALYZERS`); it gets no specialized graph.
-        if self.callee_is_host_builtin(fd) {
-            return None;
-        }
-        // A free-function `dont_look_inside` helper is a residual call
-        // (`residual_generic_fun_segments` / the monomorph's funcptr).
-        // An impl method has no HELPER_FNADDRS row (`HelperFnAddrSkip::Generic`
-        // and the impl-path split), so `FunctionDesc.cachedgraph` is its
-        // specialized graph.
-        if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
-            && (impl_method_owner_for_fundecl(self.llbc, fd).is_none()
-                || fun_decl_is_translator_residual(self.llbc, fd))
-        {
+        if self.spec_graph_refused(fd) {
             return None;
         }
         // Only a body this LLBC extracted can be copied here. An Opaque
@@ -11874,11 +11920,12 @@ impl<'a> Lowering<'a> {
         let mut result = None;
         let mut decline: Option<&'static str> = None;
         cross.with_crates(&mut |crates| {
-            let Some((def_idx, def_fd)) =
-                crate::front::clause_spec::unique_local_unstructured(crates, path)
-            else {
-                decline = Some("no-defining-fun");
-                return;
+            let (def_idx, def_fd) = match self.unique_defining_spec_fun(crates, path) {
+                Ok(found) => found,
+                Err(reason) => {
+                    decline = Some(reason);
+                    return;
+                }
             };
             let def_llbc = crates[def_idx].llbc;
             let remapped = crate::front::clause_spec::remap_generics_to_llbc(
