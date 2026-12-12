@@ -16012,6 +16012,46 @@ fn build_iterators_from_args_jitcode_is_the_descr_new_leaf() {
 }
 
 #[test]
+fn itertools_constructor_jitcodes_are_new_with_vtable() {
+    // `interp_itertools.py` `W_TeeChainedListNode.__init__` /
+    // `W_TeeIterable.__init__` / `W_GroupByIterator.__init__` have no JIT
+    // hint. `malloc_typed_managed` + `fuse_boxing_alloc` records
+    // `new_with_vtable` + setfields, matching `w_zip_allocate`.
+    // `w_tee_chained_list_node_new` is a callee of harvested
+    // `tee_iterable_next_w`. The other two live only under
+    // `groupby_next_w` / descr_new / `tee` copy, which the prepass does
+    // not take as graphs; when they are harvested they
+    // must be the same shape, not `allocate_stable`.
+    let required = ["pyre_object::interp_itertools::w_tee_chained_list_node_new"];
+    let optional = [
+        "pyre_object::interp_itertools::w_tee_iterable_new",
+        "pyre_object::interp_itertools::w_groupby_iterator_new",
+    ];
+    for name in required.iter().chain(optional.iter()) {
+        let Some(jc) = crate::jitcode_runtime::pathed_jitcode(name) else {
+            assert!(
+                optional.contains(name),
+                "{name} must be a discovered jitcode"
+            );
+            eprintln!("{name} not in the prepass callee set");
+            continue;
+        };
+        let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+            .map(|op| op.opname)
+            .collect();
+        eprintln!("{name} {} ops: {ops:?}", ops.len());
+        assert!(
+            ops.iter().any(|op| *op == "new_with_vtable"),
+            "{name} must box via new_with_vtable; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.contains("residual")),
+            "{name} must not residualise allocate_stable; ops={ops:?}"
+        );
+    }
+}
+
+#[test]
 fn build_iterators_from_args_one_item_list_is_the_newlist_leaf() {
     // `functional.py build_iterators_from_args` length-1 arm is
     // `rlist.py ll_newlist` / `jtransform.py do_fixed_newlist` of count 1,

@@ -7407,6 +7407,130 @@ static W_PERMUTATIONS_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLoc
     )
 });
 
+/// `interp_itertools.py W_GroupByIterator` fields. No `_immutable_fields_`.
+static W_GROUPBY_ITERATOR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    build_object_descr_group_with_def_path(
+        std::mem::size_of::<pyre_object::interp_itertools::W_GroupByIterator>(),
+        <pyre_object::interp_itertools::W_GroupByIterator as pyre_object::lltype::GcType>::type_id(
+        ),
+        &pyre_object::interp_itertools::GROUPBY_ITERATOR_TYPE as *const _ as usize,
+        &[
+            (
+                "groupby",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_GroupByIterator, groupby),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+            (
+                "w_tgtkey",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_GroupByIterator, w_tgtkey),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+        ],
+        "W_GroupByIterator",
+        "interp_itertools::W_GroupByIterator",
+    )
+});
+
+/// `interp_itertools.py W_TeeChainedListNode` fields. No `_immutable_fields_`.
+/// `lifeline` is `make_weakref_descr` `_lifeline_`.
+static W_TEE_DATAOBJECT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    build_object_descr_group_with_def_path(
+        std::mem::size_of::<pyre_object::interp_itertools::W_TeeChainedListNode>(),
+        <pyre_object::interp_itertools::W_TeeChainedListNode as pyre_object::lltype::GcType>::type_id(
+        ),
+        &pyre_object::interp_itertools::TEE_DATAOBJECT_TYPE as *const _ as usize,
+        &[
+            (
+                "w_next",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_TeeChainedListNode, w_next),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+            (
+                "w_obj",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_TeeChainedListNode, w_obj),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+            (
+                "running",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_TeeChainedListNode, running),
+                std::mem::size_of::<bool>(),
+                Type::Int,
+                false,
+                false,
+                false,
+            ),
+            (
+                "lifeline",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_TeeChainedListNode, lifeline),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+        ],
+        "W_TeeChainedListNode",
+        "interp_itertools::W_TeeChainedListNode",
+    )
+});
+
+/// `interp_itertools.py W_TeeIterable` fields. No `_immutable_fields_`.
+/// `lifeline` is `make_weakref_descr` `_lifeline_`.
+static W_TEE_ITERABLE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    build_object_descr_group_with_def_path(
+        std::mem::size_of::<pyre_object::interp_itertools::W_TeeIterable>(),
+        <pyre_object::interp_itertools::W_TeeIterable as pyre_object::lltype::GcType>::type_id(),
+        &pyre_object::interp_itertools::TEE_ITERABLE_TYPE as *const _ as usize,
+        &[
+            (
+                "w_iterator",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_TeeIterable, w_iterator),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+            (
+                "w_chained_list",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_TeeIterable, w_chained_list),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+            (
+                "lifeline",
+                std::mem::offset_of!(pyre_object::interp_itertools::W_TeeIterable, lifeline),
+                std::mem::size_of::<pyre_object::PyObjectRef>(),
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+        ],
+        "W_TeeIterable",
+        "interp_itertools::W_TeeIterable",
+    )
+});
+
 static W_GROUPBY_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     build_native_user_mapdict_group(
         std::mem::size_of::<pyre_object::interp_itertools::W_GroupByUser>(),
@@ -9170,6 +9294,21 @@ pub fn list_iter_size_descr() -> DescrRef {
 /// Size descriptor for `functional.py W_Zip`.
 pub fn w_zip_size_descr() -> DescrRef {
     W_ZIP_DESCR_GROUP.size_descr.clone()
+}
+
+/// Size descriptor for `interp_itertools.py W_GroupByIterator`.
+pub fn w_groupby_iterator_size_descr() -> DescrRef {
+    W_GROUPBY_ITERATOR_DESCR_GROUP.size_descr.clone()
+}
+
+/// Size descriptor for `interp_itertools.py W_TeeChainedListNode`.
+pub fn w_tee_dataobject_size_descr() -> DescrRef {
+    W_TEE_DATAOBJECT_DESCR_GROUP.size_descr.clone()
+}
+
+/// Size descriptor for `interp_itertools.py W_TeeIterable`.
+pub fn w_tee_iterable_size_descr() -> DescrRef {
+    W_TEE_ITERABLE_DESCR_GROUP.size_descr.clone()
 }
 
 /// Size descriptor for `W_SpecialisedTupleObject_ii`.
@@ -18323,6 +18462,15 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ),
     ("interp_itertools::W_PermutationsUser", || {
         LazyLock::force(&W_PERMUTATIONS_USER_DESCR_GROUP);
+    }),
+    ("interp_itertools::W_GroupByIterator", || {
+        LazyLock::force(&W_GROUPBY_ITERATOR_DESCR_GROUP);
+    }),
+    ("interp_itertools::W_TeeChainedListNode", || {
+        LazyLock::force(&W_TEE_DATAOBJECT_DESCR_GROUP);
+    }),
+    ("interp_itertools::W_TeeIterable", || {
+        LazyLock::force(&W_TEE_ITERABLE_DESCR_GROUP);
     }),
     ("interp_itertools::W_GroupByUser", || {
         LazyLock::force(&W_GROUPBY_USER_DESCR_GROUP);

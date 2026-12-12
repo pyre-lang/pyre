@@ -851,19 +851,26 @@ pub struct W_GroupByIterator {
     pub w_tgtkey: PyObjectRef,
 }
 
-#[majit_macros::dont_look_inside]
+/// `interp_itertools.py` `W_GroupByIterator.__init__`. `malloc_typed_managed`
+/// so `fuse_boxing_alloc` (`model.rs`) emits `new_with_vtable`;
+/// `allocate_stable` is residual (`jtransform.py rewrite_op_malloc`
+/// `UnsupportedMallocFlags`). Same allocate shape as `w_zip_allocate`:
+/// `try_gc_alloc` does not collect, so the parent/key live in the caller's
+/// bracket (`groupby_next_w` / `groupby_iterator_descr_new`).
+#[inline(never)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
+)]
 pub fn w_groupby_iterator_new(groupby: PyObjectRef, w_tgtkey: PyObjectRef) -> PyObjectRef {
-    let _roots = crate::gc_roots::push_roots();
-    let groupby = crate::gc_roots::pin_root(groupby);
-    let w_tgtkey = crate::gc_roots::pin_root(w_tgtkey);
-    let grouper = W_GroupByIterator::allocate_stable(W_GroupByIterator {
+    let grouper = crate::lltype::malloc_typed_managed(W_GroupByIterator {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &GROUPBY_ITERATOR_TYPE as *const PyType,
+            w_class: get_instantiate(&GROUPBY_ITERATOR_TYPE),
         },
         groupby,
         w_tgtkey,
-    });
+    }) as PyObjectRef;
     unsafe {
         (*(groupby as *mut W_GroupBy)).w_currgrouper = grouper;
         crate::gc_hook::try_gc_write_barrier(groupby as crate::gc_hook::GCREF);
@@ -894,18 +901,22 @@ pub struct W_TeeChainedListNode {
     pub running: bool,
 }
 
-#[majit_macros::dont_look_inside]
+/// `interp_itertools.py` `W_TeeChainedListNode.__init__`. `malloc_typed_managed`
+/// so `fuse_boxing_alloc` (`model.rs`) emits `new_with_vtable`;
+/// `allocate_stable` is residual (`jtransform.py rewrite_op_malloc`
+/// `UnsupportedMallocFlags`).
+#[inline(never)]
 pub fn w_tee_chained_list_node_new() -> PyObjectRef {
-    W_TeeChainedListNode::allocate_stable(W_TeeChainedListNode {
+    crate::lltype::malloc_typed_managed(W_TeeChainedListNode {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &TEE_DATAOBJECT_TYPE as *const PyType,
+            w_class: get_instantiate(&TEE_DATAOBJECT_TYPE),
         },
         w_next: std::ptr::null_mut(),
         w_obj: std::ptr::null_mut(),
         running: false,
         lifeline: PY_NULL,
-    })
+    }) as PyObjectRef
 }
 
 #[inline]
@@ -922,22 +933,25 @@ pub struct W_TeeIterable {
     pub w_chained_list: PyObjectRef,
 }
 
-#[majit_macros::dont_look_inside]
+/// `interp_itertools.py` `W_TeeIterable.__init__`. `malloc_typed_managed`
+/// so `fuse_boxing_alloc` (`model.rs`) emits `new_with_vtable`;
+/// `allocate_stable` is residual (`jtransform.py rewrite_op_malloc`
+/// `UnsupportedMallocFlags`). Same allocate shape as `w_zip_allocate`.
+#[inline(never)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
+)]
 pub fn w_tee_iterable_new(w_iterator: PyObjectRef, w_chained_list: PyObjectRef) -> PyObjectRef {
-    let _roots = crate::gc_roots::push_roots();
-    let w_iterator = crate::gc_roots::pin_root(w_iterator);
-    if !w_chained_list.is_null() {
-        let _ = crate::gc_roots::pin_root(w_chained_list);
-    }
-    W_TeeIterable::allocate_stable(W_TeeIterable {
+    crate::lltype::malloc_typed_managed(W_TeeIterable {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &TEE_ITERABLE_TYPE as *const PyType,
+            w_class: get_instantiate(&TEE_ITERABLE_TYPE),
         },
         w_iterator,
         w_chained_list,
         lifeline: PY_NULL,
-    })
+    }) as PyObjectRef
 }
 
 #[inline]
