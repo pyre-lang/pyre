@@ -1058,9 +1058,9 @@ impl FlowContext {
         Ok(())
     }
 
-    /// upstream `ctx.appcall(func, *args_w)` — record a `direct_call`
-    /// whose callee is a Constant HostObject. Callers build the host
-    /// reference through `HOST_ENV.lookup_builtin` / `module_get`.
+    /// upstream `ctx.appcall(func, *args_w)` — `op.simple_call(const(func), *args_w)`
+    /// (`flowcontext.py` `appcall`). Callers build the host reference
+    /// through `HOST_ENV.lookup_builtin` / `module_get`.
     pub(crate) fn appcall(
         &mut self,
         callee: HostObject,
@@ -1070,7 +1070,7 @@ impl FlowContext {
             callee,
         )))];
         args.extend(args_w);
-        self.record_maybe_raise_op("direct_call", args, Self::common_exception_cases())
+        self.record_maybe_raise_op("simple_call", args, Self::common_exception_cases())
     }
 
     /// Looks up a `__builtin__` entry by string name and appcalls it — convenience method.
@@ -1613,12 +1613,8 @@ impl FlowContext {
         if args.keywords.is_empty() && !matches!(args.w_stararg, Some(Hlvalue::Variable(_))) {
             let mut flat = vec![w_function.clone()];
             flat.extend(args.as_list());
-            let opname = if matches!(w_function, Hlvalue::Constant(_)) {
-                "direct_call"
-            } else {
-                "indirect_call"
-            };
-            self.record_maybe_raise_op(opname, flat, Self::common_exception_cases())
+            // `flowcontext.py` `call_function`: `op.simple_call(w_function, *args.as_list())`.
+            self.record_maybe_raise_op("simple_call", flat, Self::common_exception_cases())
         } else {
             let (shape, mut args_w) = args.flatten();
             let mut flat = vec![w_function.clone(), build_call_shape_constant(&shape)];
@@ -3222,13 +3218,12 @@ impl FlowContext {
                     args.push(w_exc_value.clone());
                     args.push(w_exc_value);
                     args.push(Hlvalue::Constant(Constant::new(ConstValue::None)));
-                    let opname = if matches!(w_exitfunc, Hlvalue::Constant(_)) {
-                        "direct_call"
-                    } else {
-                        "indirect_call"
-                    };
-                    let _ =
-                        self.record_maybe_raise_op(opname, args, Self::common_exception_cases())?;
+                    // `flowcontext.py` `WITH_CLEANUP`: `op.simple_call(w_exitfunc, ...)`.
+                    let _ = self.record_maybe_raise_op(
+                        "simple_call",
+                        args,
+                        Self::common_exception_cases(),
+                    )?;
                     // RPython WITH_CLEANUP cannot suppress exceptions; keep the
                     // 3.14 host bytecode on the re-raise path.
                     self.pushvalue(StackElem::Value(Hlvalue::Constant(Constant::new(
@@ -3890,10 +3885,10 @@ mod test {
             startblock
                 .operations
                 .iter()
-                .filter(|op| op.opname == "direct_call")
+                .filter(|op| op.opname == "simple_call")
                 .count()
                 >= 2,
-            "expected print lowering to rpython_print_* direct calls, got {:?}",
+            "expected print lowering to rpython_print_* simple_call, got {:?}",
             startblock.operations
         );
         assert_eq!(startblock.exits.len(), 1);
@@ -4008,9 +4003,7 @@ mod test {
             startblock
                 .operations
                 .iter()
-                .any(|op| op.opname == "indirect_call"
-                    || op.opname == "direct_call"
-                    || op.opname == "call_args"),
+                .any(|op| op.opname == "simple_call" || op.opname == "call_args"),
             "expected CALL_FUNCTION_EX lowering to a call op, got {:?}",
             startblock.operations
         );
@@ -4165,10 +4158,7 @@ mod test {
             "expected __enter__/__exit__ lookups in graph: {ops:?}"
         );
         assert!(
-            ops.iter()
-                .filter(|op| op.as_str() == "direct_call" || op.as_str() == "indirect_call")
-                .count()
-                >= 2,
+            ops.iter().filter(|op| op.as_str() == "simple_call").count() >= 2,
             "expected __enter__/__exit__ calls in graph: {ops:?}"
         );
     }
@@ -4195,10 +4185,7 @@ mod test {
             "expected with-special lookups in graph: {ops:?}"
         );
         assert!(
-            ops.iter()
-                .filter(|op| op.as_str() == "direct_call" || op.as_str() == "indirect_call")
-                .count()
-                >= 2,
+            ops.iter().filter(|op| op.as_str() == "simple_call").count() >= 2,
             "expected __enter__/__exit__ calls in graph: {ops:?}"
         );
     }
@@ -4336,17 +4323,17 @@ mod test {
         // 'rpython.rlib.rfile.create_file'). Rust port encodes the
         // target as BuiltinFunction::CreateFile and SPECIAL_CASES
         // dispatches through `appcall(target, args)` which records
-        // `direct_call(CreateFile, args...)`.
+        // `simple_call(CreateFile, args...)` (`flowcontext.py` `appcall`).
         let mut ctx = flow_context("def f(path):\n    return open(path)\n");
         let args = ctx.graph.startblock.borrow().inputargs.clone();
         ctx.locals_w[0] = Some(args[0].clone());
         ctx.recorder = None;
         ctx.build_flow().expect("build_flow should succeed");
-        let direct_call_targets: Vec<_> = ctx
+        let simple_call_targets: Vec<_> = ctx
             .graph
             .iterblockops()
             .into_iter()
-            .filter(|(_, op)| op.opname == "direct_call")
+            .filter(|(_, op)| op.opname == "simple_call")
             .map(|(_, op)| op.args.first().cloned())
             .collect();
         let create_file = HOST_ENV
@@ -4355,14 +4342,14 @@ mod test {
             .module_get("create_file")
             .unwrap();
         assert!(
-            direct_call_targets.iter().any(|arg| matches!(
+            simple_call_targets.iter().any(|arg| matches!(
                 arg,
                 Some(Hlvalue::Constant(Constant {
                     value: ConstValue::HostObject(obj),
                     ..
                 })) if *obj == create_file
             )),
-            "expected redirect_function(open,…) to route through CreateFile, got {direct_call_targets:?}"
+            "expected redirect_function(open,…) to route through CreateFile, got {simple_call_targets:?}"
         );
     }
 
