@@ -3423,6 +3423,14 @@ impl BlackholeInterpBuilder {
         // leftover before retiring that root so the next `run` cannot observe
         // a pushed box nobody popped.
         interp.tmpreg_r = 0;
+        // `cleanup_registers` keeps the `constants_r` copies and any tail an
+        // earlier, larger jitcode left in the bank. Upstream's pooled
+        // interpreter stays a traced GC object, so those copies are forwarded
+        // with the pool. This one stops being a root below, while the GC keeps
+        // moving the constants it copied, and a later acquisition re-registers
+        // whatever the bank still holds. Clear the whole ref bank:
+        // `setposition_ref` copies the constants again before any run.
+        interp.registers_r.fill(0);
         // Upstream returns the interpreter object to the shared builder, but
         // its active shadow-stack roots belonged to this acquisition. Pyre's
         // manual registration is thread-owned, so retire it before the Box can
@@ -7373,11 +7381,13 @@ mod tests {
         }
 
         /// `cleanup_registers` NULLs only `registers_r[0..num_regs_r())`
-        /// (`blackhole.py BlackholeInterpreter.cleanup_registers`). Constants
-        /// and the int/float banks stay; `release_interp` then drops the
-        /// caller `Box` link and the idle virtualizable.
+        /// (`blackhole.py BlackholeInterpreter.cleanup_registers`) and keeps
+        /// the int/float banks. `release_interp` then drops the caller `Box`
+        /// link and the idle virtualizable, and clears the constants an
+        /// unrooted pooled interpreter would otherwise hold past a moving
+        /// collection; the next `setposition_ref` copies them again.
         #[test]
-        fn cleanup_registers_nulls_the_live_ref_prefix_and_keeps_constants() {
+        fn release_interp_clears_the_ref_bank_and_setposition_restores_constants() {
             let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.ensure_r_regs(2);
@@ -7412,13 +7422,15 @@ mod tests {
                 .blackholeinterps
                 .as_ref()
                 .expect("release_interp pools the interp");
-            assert_eq!(pooled.registers_r[0], 0);
-            assert_eq!(pooled.registers_r[1], 0);
-            assert_eq!(pooled.registers_r[2], 0xC);
+            assert!(pooled.registers_r.iter().all(|&slot| slot == 0));
             assert_eq!(pooled.registers_i[0], 0xD);
             assert_eq!(pooled.registers_f[0], 0xE);
             assert_eq!(pooled.virtualizable_ptr, 0);
             assert!(pooled.nextblackholeinterp.is_none());
+
+            let mut reused = builder.acquire_interp();
+            reused.setposition_ref(&jitcode, 0);
+            assert_eq!(reused.registers_r[2], 0xC);
         }
 
         /// Tier 2.1: ref-typed return propagation through
