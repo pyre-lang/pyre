@@ -340,6 +340,12 @@ fn bind_own_fields_to_size(
 /// identity, matching `bh_new`/`bh_new_with_vtable` dispatch descrs.
 pub(crate) fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit_ir::DescrRef {
     let headerless = descr.is_headerless();
+    // `BhDescr::Size.type_id` is the STRUCT `cache_key` (`descr.py`
+    // `get_size_descr`). The collector tid is `init_size_descr`'s
+    // `TypeLayoutBuilder.get_type_id(S)`, recovered by
+    // `resolved_gc_tid_checked`. The truncated low word of the key is
+    // not a tid.
+    let collector_tid = descr.resolved_gc_tid_checked().unwrap_or(0);
     if let crate::blackhole::BhDescr::Size {
         size,
         type_id,
@@ -389,7 +395,7 @@ pub(crate) fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit
         let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
             u32::MAX,
             *size,
-            *type_id as u32,
+            collector_tid,
             child_key,
             *vtable as usize,
             *is_gc_managed,
@@ -426,9 +432,9 @@ pub(crate) fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit
         return sd;
     }
     let mut sd = if vtable != 0 {
-        majit_ir::descr::SimpleSizeDescr::with_vtable(u32::MAX, size, 0, vtable)
+        majit_ir::descr::SimpleSizeDescr::with_vtable(u32::MAX, size, collector_tid, vtable)
     } else {
-        majit_ir::descr::SimpleSizeDescr::new(u32::MAX, size, 0)
+        majit_ir::descr::SimpleSizeDescr::new(u32::MAX, size, collector_tid)
     };
     sd.set_headerless(headerless);
     let sd: majit_ir::DescrRef = Arc::new(sd);
@@ -1525,16 +1531,76 @@ fn report_symbolic_residual_call_target_once(func: i64, arg_classes: Option<&str
 
 /// Refuse a `BC_RECURSIVE_CALL_*` before its call has run.
 ///
-/// `pyjitpl.py do_residual_call` writes the call's result
-/// (`make_result_of_lastop`) before anything can raise `SwitchToBlackhole`,
-/// so a blackhole resumed after the opcode always finds its result register
-/// filled. A walk that refuses the call has run nothing and written nothing:
-/// converting the post-decode framestack would resume past the call and read
-/// whatever the result register held before. Refuse it the way an unbound
-/// residual target is refused, so the portal replays the source arm.
-fn refuse_unexecuted_recursive_call(ctx: &mut TraceCtx) -> TraceAction {
+/// `MIFrame.do_recursive_call` normally executes the portal runner and
+/// `make_result_of_lastop` fills the result before cancellation. When the
+/// runtime cannot execute that call, `convert_and_run_from_pyjitpl` must
+/// receive its pre-call position and registers. A committed prefix cannot
+/// be replayed, and its post-call result does not exist yet.
+fn refuse_unexecuted_recursive_call(ctx: &mut TraceCtx, frame: &mut MIFrame) -> TraceAction {
+    // `convert_and_run_from_pyjitpl` must execute an operation that never
+    // ran. A committed prefix prevents replaying the source arm, so retain
+    // this operation's pre-call position, not its decoded continuation.
+    frame.pc = frame.last_opcode_position;
+    frame.code_cursor = frame.last_opcode_position;
     ctx.symbolic_residual_abort = true;
     TraceAction::Abort
+}
+
+/// After `pyjitpl.py` `do_residual_call` / `execute_varargs` has really
+/// invoked the callee. `publish_walk_abort_handoff` replays the source
+/// arm only when no residual has committed.
+fn note_executed_walk_residual(effectinfo: &majit_ir::EffectInfo) {
+    crate::note_residual_committed_for_effect(effectinfo);
+}
+
+/// `cpu.bh_call_*` (`llmodel.py`) for a may-force residual: the same
+/// `bh_call_*_by_classes` the `BC_RESIDUAL_CALL_*` handlers in this
+/// walker use. `func` is `targetjitdriver_sd.portal_runner_adr`;
+/// `arg_classes` is `jd.portal_calldescr.arg_classes()`.
+fn residual_call_may_force_by_classes(
+    result_kind: Option<JitArgKind>,
+    func: usize,
+    arg_classes: &str,
+    raw_i: &[i64],
+    raw_r: &[i64],
+    raw_f: &[i64],
+) -> i64 {
+    unsafe {
+        match result_kind {
+            Some(JitArgKind::Int) => majit_backend::call_stub::bh_call_i_by_classes(
+                func,
+                arg_classes,
+                raw_i,
+                raw_r,
+                raw_f,
+            ),
+            Some(JitArgKind::Ref) => majit_backend::call_stub::bh_call_ref_by_classes(
+                func,
+                arg_classes,
+                raw_i,
+                raw_r,
+                raw_f,
+            ),
+            Some(JitArgKind::Float) => majit_backend::call_stub::bh_call_f_by_classes(
+                func,
+                arg_classes,
+                raw_i,
+                raw_r,
+                raw_f,
+            )
+            .to_bits() as i64,
+            None => {
+                majit_backend::call_stub::bh_call_v_by_classes(
+                    func,
+                    arg_classes,
+                    raw_i,
+                    raw_r,
+                    raw_f,
+                );
+                0
+            }
+        }
+    }
 }
 
 /// Report a residual call whose target is still a `symbolic_fnaddr_for_path`
@@ -2741,7 +2807,15 @@ where
     /// `_opimpl_getfield_vable_*` / `_opimpl_setfield_vable_*`.
     ///
     /// Session vinfo first (`jitdriver_sd.virtualizable_info`), then the
-    /// current frame's driver. Never the first registered driver.
+    /// current frame's driver. Never the first registered driver as the
+    /// primary lookup.
+    ///
+    /// The descr is `jtransform.py get_virtualizable_field_descr` —
+    /// `vinfo.static_field_descrs[index]` of the TYPE. A novable driver
+    /// still executes `getfield_vable_*` when it inlines a virtualizable
+    /// method, then `_nonstandard_virtualizable` falls back to getfield_gc.
+    /// When session and current-driver vinfo are both unset, the encoded
+    /// TYPE descr from another driver's slot still answers.
     fn vable_field_descr(
         &mut self,
         ctx: &TraceCtx,
@@ -2754,6 +2828,7 @@ where
         } else {
             self.current_jitdriver_vinfo(ctx)
                 .and_then(|info| info.static_field_descrs().get(field_idx).cloned())
+                .or_else(|| ctx.encoded_vable_static_field_descr(field_idx))
         };
         match descr {
             Some(descr) => Some((vable_opref, descr)),
@@ -2819,12 +2894,14 @@ where
                 _ => None,
             }
         } else {
-            self.current_jitdriver_vinfo(ctx).and_then(|info| {
-                Some((
-                    info.array_field_descrs().get(array_idx)?.clone(),
-                    info.array_descrs.get(array_idx)?.clone(),
-                ))
-            })
+            self.current_jitdriver_vinfo(ctx)
+                .and_then(|info| {
+                    Some((
+                        info.array_field_descrs().get(array_idx)?.clone(),
+                        info.array_descrs.get(array_idx)?.clone(),
+                    ))
+                })
+                .or_else(|| ctx.encoded_vable_array_descrs(array_idx))
         };
         match pair {
             Some((fdescr, adescr)) => Some((vable_opref, fdescr, adescr)),
@@ -3865,7 +3942,7 @@ where
             // (`assembler_call = False`, `do_residual_call`) is reachable only
             // when `inlining` is false, which is never the case here, so it is
             // intentionally unmodelled.
-            return self.exec_recursive_call_assembler(
+            return self.exec_recursive_call_assembler_inner(
                 ctx,
                 sym,
                 runtime,
@@ -3873,6 +3950,13 @@ where
                 jd_index,
                 result_dst,
                 &green_values,
+                greens_i.len(),
+                greens_r.len(),
+                greens_f.len(),
+                &reds_i,
+                &reds_r,
+                &reds_f,
+                None,
             );
         }
         // pc-aligned portal runtimes (dispatch.rs test fixtures) wire
@@ -3979,31 +4063,18 @@ where
         // (`refuse_unexecuted_recursive_call`). Routing to
         // `exec_recursive_call_assembler` would bake `portal_runner_adr == 0`
         // into `funcbox` (`compile_tmp_callback`).
-        refuse_unexecuted_recursive_call(ctx)
+        refuse_unexecuted_recursive_call(ctx, self.frames.current_mut())
     }
 
-    /// pyjitpl.py `do_recursive_call(assembler_call=True)` for a
-    /// `BC_RECURSIVE_CALL_*` opcode whose inline decision was
-    /// `CallAssembler`.  Runs the 8-step `do_residual_call` /
-    /// CALL_ASSEMBLER protocol (force caller vable → concrete call →
-    /// reload → record `CallAssembler*`), reusing the same vable helpers the
-    /// `BC_CALL_ASSEMBLER_INT` arm in this file uses, but resolving
-    /// the callee loop token by GREEN KEY via the `JitCodeRuntime` seam
-    /// (the portal is self-recursive and has no `fn_ptr_idx` slot) and
-    /// driving the concrete leg through `execute_recursive_assembler_int`
-    /// (`execute_token_raw`, JITFRAME-ABI) rather than `call_int_function`
-    /// (positional C-ABI) — a compiled state-field loop has no C-ABI entry.
-    /// Because the callee runs as its own compiled loop with its caller's
-    /// state forced to the heap, there is no shared-shadow aliasing and no
-    /// caller-frame resume coupling — the callee's guards resume in its own
-    /// blackhole.  Wires all four result kinds (`Int` / `Ref` / `Float` /
-    /// `Void`): each drives its kind-specific concrete executor
-    /// (`execute_recursive_assembler_{int,ref,float,void}`), records the
-    /// matching `CallAssembler{I,R,F,N}` descr via
-    /// `call_assembler_{int,ref,float,void}_arc_typed`, and writes the result
-    /// into the correct register bank (`Void` has no result).
+    /// pyjitpl.py `do_recursive_call(assembler_call=True)` for a merge-point
+    /// cut (`opimpl_jit_merge_point` at `portal_call_depth > 0`).
+    ///
+    /// Carries the popped callee merge point's already-read red boxes and
+    /// concrete values so split-portal drivers with `portal_runner_adr` emit a
+    /// `CALL_ASSEMBLER` over those reds instead of failing the greens-only
+    /// fresh-frame path.
     #[allow(clippy::too_many_arguments)]
-    fn exec_recursive_call_assembler(
+    fn exec_recursive_call_assembler_from_merge_point(
         &mut self,
         ctx: &mut TraceCtx,
         sym: &mut S,
@@ -4012,6 +4083,52 @@ where
         jd_index: usize,
         result_dst: Option<usize>,
         green_values: &[i64],
+        n_green_i: usize,
+        n_green_r: usize,
+        n_green_f: usize,
+        redboxes: &[(OpRef, majit_ir::Type)],
+        walk_reds: &[majit_ir::Value],
+    ) -> TraceAction {
+        self.exec_recursive_call_assembler_inner(
+            ctx,
+            sym,
+            runtime,
+            result_kind,
+            jd_index,
+            result_dst,
+            green_values,
+            n_green_i,
+            n_green_r,
+            n_green_f,
+            &[],
+            &[],
+            &[],
+            Some((redboxes, walk_reds)),
+        )
+    }
+
+    /// pyjitpl.py `do_recursive_call(assembler_call=True)` /
+    /// `direct_assembler_call`.  Opcode reds (`jtransform.py
+    /// handle_recursive_call` `make_three_lists`) take the portal-runner
+    /// residual path; greens-only opcodes keep the fresh-frame path.
+    /// Both share the 8-step `do_residual_call` protocol.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_recursive_call_assembler_inner(
+        &mut self,
+        ctx: &mut TraceCtx,
+        sym: &mut S,
+        runtime: &R,
+        result_kind: Option<JitArgKind>,
+        jd_index: usize,
+        result_dst: Option<usize>,
+        green_values: &[i64],
+        n_green_i: usize,
+        n_green_r: usize,
+        n_green_f: usize,
+        reds_i: &[usize],
+        reds_r: &[usize],
+        reds_f: &[usize],
+        pre_read_reds: Option<(&[(OpRef, majit_ir::Type)], &[majit_ir::Value])>,
     ) -> TraceAction {
         // Validate the (result_kind, result_dst) pairing: the three typed
         // kinds carry a destination register, `Void` carries none.  Any
@@ -4021,13 +4138,12 @@ where
             | (Some(JitArgKind::Ref), Some(_))
             | (Some(JitArgKind::Float), Some(_))
             | (None, None) => {}
-            _ => return refuse_unexecuted_recursive_call(ctx),
+            _ => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
         }
 
-        // The greens carry the portal green key (pyjitpl.py:3593-3599
-        // `get_assembler_token(greenargs)`), already read from the correct
-        // register bank per `JitArgKind` by the caller in green declaration
-        // order.
+        // The greens carry the portal green key (`get_assembler_token(greenargs)`),
+        // already read from the correct register bank per `JitArgKind` by the
+        // caller in green declaration order.
         // The seam returns the callee loop token (for both the recorded
         // descr's identity and the concrete entry) plus the resolved green
         // key (compile.py `rd_loop_token`).  The concrete int leg keys
@@ -4036,38 +4152,24 @@ where
         let (token_arc, _green_key) =
             match runtime.recursive_call_assembler_target(jd_index, green_values) {
                 Some(target) => target,
-                None => return refuse_unexecuted_recursive_call(ctx),
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
             };
 
-        // Build the callee's red args.  A recursive portal call runs the
-        // callee as its own compiled loop with a FRESH frame
-        // (`direct_assembler_call` in `pyjitpl.rs` passes red args positionally;
-        // tl.py `Stack(len(code))` is a fresh stack), so the reds are the
-        // freshly-allocated callee state — not the caller's live registers.
-        // Greens are baked into the callee loop's green key, not passed as
-        // call args.  `recursive_fresh_entry_reds` yields the fresh reds in
-        // `extract_live` order (scalars zeroed, then the `&state` identity
-        // Ref) together with an owner box keeping
-        // that state alive for the concrete `execute_recursive_assembler_int`
-        // run.
-        let (fresh_values, fresh_owner) = match sym.recursive_fresh_entry_reds() {
-            Some(pair) => pair,
-            None => return refuse_unexecuted_recursive_call(ctx),
+        let opcode_has_reds = !reds_i.is_empty() || !reds_r.is_empty() || !reds_f.is_empty();
+        let (portal_runner_adr, portal_calldescr) = {
+            let jd = ctx.metainterp_sd().jitdrivers_sd.get(jd_index);
+            (
+                jd.map_or(0, |jd| jd.portal_runner_adr),
+                jd.and_then(|jd| jd.portal_calldescr.clone()),
+            )
         };
-        let fresh_capacities = match sym.recursive_fresh_entry_vable_capacities() {
-            Some(capacities) => capacities,
-            None => return refuse_unexecuted_recursive_call(ctx),
-        };
-        let (alloc_fp, free_fp) = match sym.recursive_fresh_alloc_free_targets() {
-            Some(targets) => targets,
-            None => return refuse_unexecuted_recursive_call(ctx),
-        };
-        // The trace-time fresh state stands in for the residual allocator's
-        // result (byte-identical by construction — both build a fresh state,
-        // scalars zeroed, the virt array at the captured capacity).  Held
-        // alive across the concrete leg; dropped at function exit (the
-        // compiled loop's recorded `CallN` free owns runtime deallocation).
-        let _fresh_owner = fresh_owner;
+        let merge_point_has_portal_reds = pre_read_reds
+            .is_some_and(|(boxes, vals)| !boxes.is_empty() && boxes.len() == vals.len())
+            && portal_runner_adr != 0
+            && portal_calldescr.is_some();
+        let use_portal_reds = opcode_has_reds || merge_point_has_portal_reds;
+
+        // Differing values first: opcode reds vs greens-only fresh frame.
         // The compiled caller loop cannot `New` a host state through the IR,
         // so each virt-array `&state` red is recorded as a residual `CallR`
         // to the macro-generated host allocator (the host analog of
@@ -4084,75 +4186,211 @@ where
                 majit_ir::descr::OopSpecIndex::None,
             )
         };
-        let mut args = Vec::with_capacity(fresh_values.len());
-        let mut red_values = Vec::with_capacity(fresh_values.len());
-        let mut arg_types = Vec::with_capacity(fresh_values.len());
+        let mut args = Vec::new();
+        let mut red_values = Vec::new();
+        let mut arg_types = Vec::new();
         let mut alloc_results: Vec<OpRef> = Vec::new();
-        let mut capacities = fresh_capacities.into_iter();
-        let mut idx = 0;
-        while idx < fresh_values.len() {
-            match fresh_values[idx] {
-                majit_ir::Value::Int(n) => {
-                    args.push(OpRef::const_int(n));
-                    red_values.push(majit_ir::Value::Int(n));
-                    arg_types.push(majit_ir::Type::Int);
-                    idx += 1;
-                }
-                majit_ir::Value::Ref(_) => {
-                    // Allocation capacity is frame-construction metadata, not
-                    // an extra portal red (pyjitpl.py `do_recursive_call`).
-                    let cap = match capacities.next() {
-                        Some(cap) => cap,
-                        None => return refuse_unexecuted_recursive_call(ctx),
-                    };
-                    let cap_arg = OpRef::const_int(cap);
-                    let alloc_result = ctx.call_ref_typed_with_effect(
-                        alloc_fp,
-                        &[cap_arg],
-                        &[majit_ir::Type::Int],
-                        fresh_call_ei.clone(),
-                    );
-                    alloc_results.push(alloc_result);
-                    args.push(alloc_result);
-                    red_values.push(fresh_values[idx]);
-                    arg_types.push(majit_ir::Type::Ref);
-                    idx += 1;
-                }
-                _ => return refuse_unexecuted_recursive_call(ctx),
+        let mut free_fp: *const () = std::ptr::null();
+        let mut portal_raw_i = Vec::new();
+        let mut portal_raw_r = Vec::new();
+        let mut portal_raw_f = Vec::new();
+        let mut portal_arg_classes = String::new();
+        let _fresh_owner: Option<Box<dyn std::any::Any>>;
+        if use_portal_reds {
+            // `do_recursive_call`: `allboxes = greenboxes + redboxes`,
+            // `funcbox = ConstInt(portal_runner_adr)`. `direct_assembler_call`
+            // records CALL_ASSEMBLER over the red boxes. No fresh allocation.
+            if portal_runner_adr == 0 || portal_calldescr.is_none() {
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
             }
-        }
-        if capacities.next().is_some() {
-            return refuse_unexecuted_recursive_call(ctx);
+            let Some(calldescr) = portal_calldescr
+                .as_ref()
+                .and_then(|descr| descr.as_call_descr())
+            else {
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
+            };
+            portal_arg_classes = calldescr.arg_classes();
+            if n_green_i + n_green_r + n_green_f != green_values.len() {
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
+            }
+            portal_raw_i.extend_from_slice(&green_values[..n_green_i]);
+            portal_raw_r.extend_from_slice(&green_values[n_green_i..n_green_i + n_green_r]);
+            portal_raw_f.extend_from_slice(&green_values[n_green_i + n_green_r..]);
+            if let Some((red_boxes, red_vals)) = pre_read_reds
+                && merge_point_has_portal_reds
+            {
+                args.reserve(red_boxes.len());
+                for (&(op, ty), &val) in red_boxes.iter().zip(red_vals.iter()) {
+                    args.push(op);
+                    arg_types.push(ty);
+                    red_values.push(val);
+                    match (ty, val) {
+                        (majit_ir::Type::Int, majit_ir::Value::Int(v)) => portal_raw_i.push(v),
+                        (majit_ir::Type::Ref, majit_ir::Value::Ref(r)) => {
+                            portal_raw_r.push(r.0 as i64)
+                        }
+                        (majit_ir::Type::Float, majit_ir::Value::Float(f)) => {
+                            portal_raw_f.push(f.to_bits() as i64)
+                        }
+                        _ => {
+                            return refuse_unexecuted_recursive_call(
+                                ctx,
+                                self.frames.current_mut(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                args.reserve(reds_i.len() + reds_r.len() + reds_f.len());
+                for &src in reds_i {
+                    let (op, concrete) = self.read_int_reg(ctx, src);
+                    args.push(op);
+                    arg_types.push(majit_ir::Type::Int);
+                    red_values.push(majit_ir::Value::Int(concrete));
+                    portal_raw_i.push(concrete);
+                }
+                for &src in reds_r {
+                    let (op, concrete) = self.read_ref_reg(ctx, src);
+                    args.push(op);
+                    arg_types.push(majit_ir::Type::Ref);
+                    red_values.push(majit_ir::Value::Ref(majit_ir::GcRef(concrete as usize)));
+                    portal_raw_r.push(concrete);
+                }
+                for &src in reds_f {
+                    let (op, concrete) = self.read_float_reg(ctx, src);
+                    args.push(op);
+                    arg_types.push(majit_ir::Type::Float);
+                    red_values.push(majit_ir::Value::Float(f64::from_bits(concrete as u64)));
+                    portal_raw_f.push(concrete);
+                }
+            }
+            _fresh_owner = None;
+        } else {
+            // Greens-only: a recursive portal call runs the callee as its
+            // own compiled loop with a FRESH frame (`direct_assembler_call`
+            // passes red args positionally; tl.py `Stack(len(code))` is a
+            // fresh stack). `recursive_fresh_entry_reds` yields the fresh
+            // reds in `extract_live` order together with an owner box.
+            let (fresh_values, fresh_owner) = match sym.recursive_fresh_entry_reds() {
+                Some(pair) => pair,
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
+            };
+            let fresh_capacities = match sym.recursive_fresh_entry_vable_capacities() {
+                Some(capacities) => capacities,
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
+            };
+            let (alloc_fp, fresh_free_fp) = match sym.recursive_fresh_alloc_free_targets() {
+                Some(targets) => targets,
+                None => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
+            };
+            // The trace-time fresh state stands in for the residual allocator's
+            // result (byte-identical by construction — both build a fresh state,
+            // scalars zeroed, the virt array at the captured capacity).  Held
+            // alive across the concrete leg; dropped at function exit (the
+            // compiled loop's recorded `CallN` free owns runtime deallocation).
+            _fresh_owner = Some(fresh_owner);
+            free_fp = fresh_free_fp;
+            args.reserve(fresh_values.len());
+            red_values.reserve(fresh_values.len());
+            arg_types.reserve(fresh_values.len());
+            let mut capacities = fresh_capacities.into_iter();
+            let mut idx = 0;
+            while idx < fresh_values.len() {
+                match fresh_values[idx] {
+                    majit_ir::Value::Int(n) => {
+                        args.push(OpRef::const_int(n));
+                        red_values.push(majit_ir::Value::Int(n));
+                        arg_types.push(majit_ir::Type::Int);
+                        idx += 1;
+                    }
+                    majit_ir::Value::Ref(_) => {
+                        // Allocation capacity is frame-construction metadata, not
+                        // an extra portal red (`do_recursive_call`).
+                        let cap = match capacities.next() {
+                            Some(cap) => cap,
+                            None => {
+                                return refuse_unexecuted_recursive_call(
+                                    ctx,
+                                    self.frames.current_mut(),
+                                );
+                            }
+                        };
+                        let cap_arg = OpRef::const_int(cap);
+                        let alloc_result = ctx.call_ref_typed_with_effect(
+                            alloc_fp,
+                            &[cap_arg],
+                            &[majit_ir::Type::Int],
+                            fresh_call_ei.clone(),
+                        );
+                        alloc_results.push(alloc_result);
+                        args.push(alloc_result);
+                        red_values.push(fresh_values[idx]);
+                        arg_types.push(majit_ir::Type::Ref);
+                        idx += 1;
+                    }
+                    _ => return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut()),
+                }
+            }
+            if capacities.next().is_some() {
+                return refuse_unexecuted_recursive_call(ctx, self.frames.current_mut());
+            }
         }
 
         // 8-step `do_residual_call(assembler_call=True)` protocol, mirroring
-        // the `BC_CALL_ASSEMBLER_INT` arm in this file, except the
-        // concrete leg runs the callee's compiled loop through the
-        // JITFRAME-ABI `execute_recursive_assembler_int` seam (which wraps
-        // `execute_token_raw`) rather than a positional C-ABI call — a
-        // compiled state-field loop has no C-ABI entry.
+        // the `BC_CALL_ASSEMBLER_INT` arm in this file.
         self.clear_exception();
-        // pyjitpl.py:2017 — vrefs walk + vinfo stamp before the call.
+        // pyjitpl.py — vrefs walk + vinfo stamp before the call.
         ctx.vrefs_before_residual_call();
         let active_vable = self.prepare_standard_virtualizable_before_residual_call(ctx);
-        // Concrete leg + `CallAssembler{I,R,F,N}` record + result writeback,
-        // one arm per result kind.  The concrete executor decodes the FINISH
-        // output in the kind's raw packing (int as-is, ref as its `GcRef`
-        // bits, float as `f64::to_bits()`); the recorded descr is emitted by
-        // the matching `call_assembler_*_arc_typed`, and the traced result op
-        // is written into the result kind's register bank.  `Void` runs the
-        // callee for its side effects with no result to decode or write.
-        //
-        // `vrefs_after_residual_call` fires between the concrete run and the
-        // CALL_ASSEMBLER record in every arm (pyjitpl.py).
-        match result_kind {
-            Some(JitArgKind::Int) => {
-                let concrete =
+        // Concrete: opcode reds call `portal_runner_adr` through the same
+        // `bh_call_*_by_classes` the `BC_RESIDUAL_CALL_*` handlers use
+        // (`do_residual_call` / `cpu.bh_call_*`). Greens-only keeps the
+        // JITFRAME-ABI `execute_recursive_assembler_*` seam.
+        let concrete = if use_portal_reds {
+            residual_call_may_force_by_classes(
+                result_kind,
+                portal_runner_adr as usize,
+                &portal_arg_classes,
+                &portal_raw_i,
+                &portal_raw_r,
+                &portal_raw_f,
+            )
+        } else {
+            match result_kind {
+                Some(JitArgKind::Int) => {
                     match runtime.execute_recursive_assembler_int(&token_arc, &red_values) {
                         Some(value) => value,
                         None => return TraceAction::Abort,
-                    };
-                ctx.vrefs_after_residual_call();
+                    }
+                }
+                Some(JitArgKind::Ref) => {
+                    match runtime.execute_recursive_assembler_ref(&token_arc, &red_values) {
+                        Some(value) => value,
+                        None => return TraceAction::Abort,
+                    }
+                }
+                Some(JitArgKind::Float) => {
+                    match runtime.execute_recursive_assembler_float(&token_arc, &red_values) {
+                        Some(value) => value,
+                        None => return TraceAction::Abort,
+                    }
+                }
+                None => {
+                    if runtime
+                        .execute_recursive_assembler_void(&token_arc, &red_values)
+                        .is_none()
+                    {
+                        return TraceAction::Abort;
+                    }
+                    0
+                }
+            }
+        };
+        // `vrefs_after_residual_call` fires between the concrete run and the
+        // CALL_ASSEMBLER record (`do_residual_call`).
+        ctx.vrefs_after_residual_call();
+        match result_kind {
+            Some(JitArgKind::Int) => {
                 let traced = ctx.call_assembler_int_arc_typed_with_value(
                     token_arc, &args, &arg_types, concrete,
                 );
@@ -4164,12 +4402,6 @@ where
                 );
             }
             Some(JitArgKind::Ref) => {
-                let concrete =
-                    match runtime.execute_recursive_assembler_ref(&token_arc, &red_values) {
-                        Some(value) => value,
-                        None => return TraceAction::Abort,
-                    };
-                ctx.vrefs_after_residual_call();
                 let traced = ctx.call_assembler_ref_arc_typed_with_value(
                     token_arc, &args, &arg_types, concrete,
                 );
@@ -4181,12 +4413,6 @@ where
                 );
             }
             Some(JitArgKind::Float) => {
-                let concrete =
-                    match runtime.execute_recursive_assembler_float(&token_arc, &red_values) {
-                        Some(value) => value,
-                        None => return TraceAction::Abort,
-                    };
-                ctx.vrefs_after_residual_call();
                 let traced = ctx.call_assembler_float_arc_typed_with_value(
                     token_arc, &args, &arg_types, concrete,
                 );
@@ -4198,36 +4424,22 @@ where
                 );
             }
             None => {
-                if runtime
-                    .execute_recursive_assembler_void(&token_arc, &red_values)
-                    .is_none()
-                {
-                    return TraceAction::Abort;
-                }
-                ctx.vrefs_after_residual_call();
                 ctx.call_assembler_void_arc_typed(token_arc, &args, &arg_types);
             }
         }
-        // `pyjitpl.py do_residual_call` step 5: "invalidate the heapcache
+        // `do_residual_call` step 5: "invalidate the heapcache
         // based on the CALL_MAY_FORCE operation executed above in step 2",
         // `heapcache.invalidate_caches_varargs(opnum1, descr, allboxes)`.
         // `opnum1` is `CALL_MAY_FORCE_*` for the result kind, `descr` is
         // `targetjitdriver_sd.portal_calldescr` and `allboxes` is
         // `[funcbox] + greenboxes + redboxes` (`_opimpl_recursive_call`, with
-        // `funcbox = ConstInt(adr2int(targetjitdriver_sd.portal_runner_ptr))`).
+        // `funcbox = ConstInt(adr2int(targetjitdriver_sd.portal_runner_adr))`).
         let opnum1 = majit_ir::OpCode::call_may_force_for_type(match result_kind {
             Some(JitArgKind::Int) => majit_ir::Type::Int,
             Some(JitArgKind::Ref) => majit_ir::Type::Ref,
             Some(JitArgKind::Float) => majit_ir::Type::Float,
             None => majit_ir::Type::Void,
         });
-        let (portal_runner_adr, portal_calldescr) = {
-            let jd = ctx.metainterp_sd().jitdrivers_sd.get(jd_index);
-            (
-                jd.map_or(0, |jd| jd.portal_runner_adr),
-                jd.and_then(|jd| jd.portal_calldescr.clone()),
-            )
-        };
         let effectinfo = portal_calldescr
             .as_ref()
             .and_then(|descr| descr.as_call_descr())
@@ -4242,7 +4454,7 @@ where
         // Free each fresh allocation after the call: the compiled loop's
         // residual `CallN`.  Recorded after CALL_ASSEMBLER so the callee has
         // the state for the duration of its run; the trace-time owner box is
-        // dropped at function exit.
+        // dropped at function exit. Opcode-reds has no allocs.
         for alloc_result in &alloc_results {
             ctx.call_void_typed_with_effect(
                 free_fp,
@@ -4256,7 +4468,7 @@ where
         if !matches!(action, TraceAction::Continue) {
             return action;
         }
-        // pyjitpl.py:2080-2081 KEEPALIVE on the vable box.
+        // `do_residual_call` KEEPALIVE on the vable box.
         if let Some(vbox) = vable_opref {
             ctx.record_op(majit_ir::OpCode::Keepalive, &[vbox]);
         }
@@ -4393,6 +4605,32 @@ where
         );
     }
 
+    /// `pyjitpl.py` `staticdata.opcode_implementations[op]`. Static
+    /// `BC_*` bytes use [`Self::OPCODE_IMPLEMENTATIONS`]. A byte whose
+    /// static slot is still `opimpl_unknown` is the assembler's
+    /// `setdefault` key: `setup_insns` already stored an `OPIMPL_TAG_*`
+    /// in `metainterp_sd.opcode_implementations`.
+    fn resolve_opimpl(ctx: &TraceCtx, bytecode: u8) -> OpImplFn<'mi, S, R> {
+        let impl_fn = Self::OPCODE_IMPLEMENTATIONS[bytecode as usize];
+        if impl_fn as usize != (Self::opimpl_unknown as OpImplFn<'mi, S, R>) as usize {
+            return impl_fn;
+        }
+        match ctx
+            .metainterp_sd
+            .opcode_implementations
+            .get(bytecode as usize)
+            .copied()
+            .flatten()
+        {
+            Some(super::OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD) => {
+                Self::opimpl_record_quasiimmut_field_idd
+            }
+            Some(super::OPIMPL_TAG_GETFIELD_RAW_R) => Self::opimpl_getfield_raw_r,
+            Some(super::OPIMPL_TAG_CURRENT_TRACE_LENGTH) => Self::opimpl_current_trace_length,
+            _ => impl_fn,
+        }
+    }
+
     /// One instruction of [`Self::run_one_step`]'s loop: pop a finished frame,
     /// or decode and execute the instruction at the cursor.
     ///
@@ -4494,7 +4732,7 @@ where
         };
         // pyjitpl.py MIFrame.run_one_step:
         // staticdata.opcode_implementations[op](self, pc)
-        Self::OPCODE_IMPLEMENTATIONS[bytecode as usize](self, ctx, sym, runtime, bytecode)
+        Self::resolve_opimpl(ctx, bytecode)(self, ctx, sym, runtime, bytecode)
     }
 
     /// Trace the canonical `inline_call_{r,ir,irf}_*` family by entering a
@@ -4747,8 +4985,18 @@ where
         let opref = frame.ref_regs[reg].expect("jitcode ref register was uninitialized");
         (
             opref,
-            ctx.box_bits(opref)
-                .expect("jitcode concrete ref register was uninitialized"),
+            ctx.box_bits(opref).unwrap_or_else(|| {
+                let producer = ctx.recorder.materialize_ops().into_iter().find(|op| op.pos().get() == opref);
+                panic!(
+                    "jitcode concrete ref register was uninitialized: {} r{} at pc={} box={:?} producer={:?} ints={:?}",
+                    frame.jitcode.name,
+                    reg,
+                    frame.last_opcode_position,
+                    opref,
+                    producer,
+                    frame.int_regs.iter().map(|op| op.and_then(|op| ctx.box_bits(op))).collect::<Vec<_>>(),
+                )
+            }),
         )
     }
 
@@ -5570,10 +5818,18 @@ pub fn publish_walk_abort_handoff(
     action: &TraceAction,
     standalone: &mut StandaloneFrameStack,
 ) {
+    publish_walk_abort_handoff_from_frames(ctx, action, &mut standalone.frames);
+}
+
+fn publish_walk_abort_handoff_from_frames(
+    ctx: &mut TraceCtx,
+    action: &TraceAction,
+    frames: &mut MIFrameStack,
+) {
     if matches!(
         action,
         TraceAction::Abort | TraceAction::SwitchToBlackhole(_)
-    ) && !standalone.frames.is_empty()
+    ) && !frames.is_empty()
     {
         // `None` is itself a resume choice: the generated dispatch loop falls
         // through and re-runs the source arm. The trace-start reachable-set
@@ -5601,7 +5857,7 @@ pub fn publish_walk_abort_handoff(
         {
             return;
         }
-        if let Some(pc) = standalone.frames.frames[0]
+        if let Some(pc) = frames.frames[0]
             .int_regs
             .first()
             .copied()
@@ -5632,9 +5888,8 @@ pub fn publish_walk_abort_handoff(
         // `last_mp_green_pc` is `None` for a driver that declares no greens —
         // its merge point yields no concrete pc at all — so this correction
         // does not apply there and the i0 position stands, unchanged.
-        let stub_resume_pc = if standalone.frames.frames.len() > 1
-            && standalone
-                .frames
+        let stub_resume_pc = if frames.frames.len() > 1
+            && frames
                 .frames
                 .last()
                 .is_some_and(|f| f.jitcode.code.as_slice() == [crate::jitcode::insns::BC_ABORT])
@@ -5647,7 +5902,7 @@ pub fn publish_walk_abort_handoff(
             ctx.walk_final_pc = Some(pc);
         }
         if stub_resume_pc.is_none()
-            && let Some(root) = standalone.frames.frames.first()
+            && let Some(root) = frames.frames.first()
         {
             ctx.snapshot_portal_greens_from_frame(&root.int_regs, &root.ref_regs, &root.float_regs);
         }
@@ -5691,10 +5946,10 @@ pub fn publish_walk_abort_handoff(
         // set for the next abort.
         let abort_after_panic = std::mem::replace(&mut ctx.abort_after_panic, false);
         if !abort_after_panic && stub_resume_pc.is_none() {
-            if let Some(top) = standalone.frames.frames.last_mut() {
+            if let Some(top) = frames.frames.last_mut() {
                 top.pc = snap_pc_to_instruction_start(top);
             }
-            ctx.aborted_framestack = Some(std::mem::take(&mut standalone.frames));
+            ctx.aborted_framestack = Some(std::mem::take(frames));
         }
     }
 }
@@ -5868,24 +6123,56 @@ where
     S: JitCodeSym,
     R: JitCodeRuntime,
 {
+    let mut standalone = StandaloneFrameStack::new();
+    trace_jitcode_from_merge_point_in_framestack(
+        ctx,
+        &mut standalone.frames,
+        sym,
+        jitcode,
+        header_pc,
+        runtime,
+        green_args,
+        red_args,
+    )
+}
+
+/// `MetaInterp._interpret` keeps every inline frame on the metainterpreter.
+/// A residual can collect after invalidating the heap cache, so its caller's
+/// register boxes must remain reachable through that same owner.
+pub fn trace_jitcode_from_merge_point_in_framestack<S, R>(
+    ctx: &mut TraceCtx,
+    frames: &mut MIFrameStack,
+    sym: &mut S,
+    jitcode: &JitCode,
+    header_pc: usize,
+    runtime: &R,
+    green_args: &[(JitArgKind, i64)],
+    red_args: &[(JitArgKind, OpRef, i64)],
+) -> TraceAction
+where
+    S: JitCodeSym,
+    R: JitCodeRuntime,
+{
     if refuse_reachable_symbolic_residuals(jitcode) {
         return TraceAction::Abort;
     }
-    let mut standalone = StandaloneFrameStack::new();
+    while let Some(frame) = frames.pop() {
+        frames.recycle_frame(frame);
+    }
     let frame = setup_frame_from_merge_point(
         ctx,
-        &mut standalone.frames,
+        frames,
         Arc::new(jitcode.clone()),
         header_pc,
         green_args,
         red_args,
     );
-    standalone.frames.push(frame);
-    let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
+    frames.push(frame);
+    let mut machine = JitCodeMachine::<S, _>::with_framestack(frames, &[], &[]);
     machine.set_outer_program_pc(header_pc);
     let action = machine.run_to_end(ctx, sym, runtime);
     drop(machine);
-    publish_walk_abort_handoff(ctx, &action, &mut standalone);
+    publish_walk_abort_handoff_from_frames(ctx, &action, frames);
     action
 }
 
@@ -7444,8 +7731,8 @@ mod tests {
 
     /// The empty-`all_fielddescrs` twin of
     /// `type_id_less_parents_do_not_share_one_size_descr`. That branch derives the
-    /// parent from `size`/`vtable` alone (`descr.py:238 parent_descr =
-    /// get_size_descr(gccache, STRUCT, vtable)`), so under `Struct(0)` the
+    /// parent from `size`/`vtable` alone (`descr.py` `get_field_descr`:
+    /// `parent_descr = get_size_descr(gccache, STRUCT, vtable)`), so under `Struct(0)` the
     /// second resolution reads back the first one's published size slot.
     #[test]
     fn type_id_less_parents_without_a_field_list_do_not_share_one_size_descr() {
@@ -8235,6 +8522,138 @@ mod tests {
         assert_eq!(ctx.live_portal_reds, Some(vec![(root_red, Type::Int)]));
     }
 
+    /// pyjitpl.py `_opimpl_any_push` / `_opimpl_any_pop`: flatten.py
+    /// `insert_renamings` cycle-break (`int_push` / copies / `int_pop`)
+    /// for all three banks on one `MIFrame.pushed_box`. Pop clears it.
+    #[test]
+    fn opimpl_any_push_pop_cycles_int_ref_float_and_clears_pushed_box() {
+        let mut builder = JitCodeBuilder::new();
+        builder.push_i(0);
+        builder.move_i(0, 1);
+        builder.move_i(1, 2);
+        builder.pop_i(2);
+        builder.push_r(0);
+        builder.move_r(0, 1);
+        builder.move_r(1, 2);
+        builder.pop_r(2);
+        builder.push_f(0);
+        builder.move_f(0, 1);
+        builder.move_f(1, 2);
+        builder.pop_f(2);
+        let jitcode = Arc::new(builder.finish());
+
+        let i0 = OpRef::input_arg_int(0);
+        let i1 = OpRef::input_arg_int(1);
+        let i2 = OpRef::input_arg_int(2);
+        let r0 = OpRef::input_arg_ref(3);
+        let r1 = OpRef::input_arg_ref(4);
+        let r2 = OpRef::input_arg_ref(5);
+        let f0 = OpRef::input_arg_float(6);
+        let f1 = OpRef::input_arg_float(7);
+        let f2 = OpRef::input_arg_float(8);
+        let f0_bits = 1.0f64.to_bits() as i64;
+        let f1_bits = 2.0f64.to_bits() as i64;
+        let f2_bits = 3.0f64.to_bits() as i64;
+        let args = [
+            (JitArgKind::Int, i0, 10),
+            (JitArgKind::Int, i1, 20),
+            (JitArgKind::Int, i2, 30),
+            (JitArgKind::Ref, r0, 0x100),
+            (JitArgKind::Ref, r1, 0x200),
+            (JitArgKind::Ref, r2, 0x300),
+            (JitArgKind::Float, f0, f0_bits),
+            (JitArgKind::Float, f1, f1_bits),
+            (JitArgKind::Float, f2, f2_bits),
+        ];
+
+        let mut ctx = TraceCtx::for_test_types(&[
+            Type::Int,
+            Type::Int,
+            Type::Int,
+            Type::Ref,
+            Type::Ref,
+            Type::Ref,
+            Type::Float,
+            Type::Float,
+            Type::Float,
+        ]);
+        let mut standalone = StandaloneFrameStack::new();
+        let mut frame = standalone
+            .frames
+            .take_frame(jitcode, 0, None, Some(&mut ctx));
+        frame.setup_call(&args);
+        ctx.stamp_argboxes(&args);
+        standalone.frames.push(frame);
+
+        let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
+        let mut sym = DummySym;
+        let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+
+        fn step<R: JitCodeRuntime>(
+            machine: &mut JitCodeMachine<DummySym, R>,
+            ctx: &mut TraceCtx,
+            sym: &mut DummySym,
+            runtime: &R,
+        ) {
+            let action = machine.execute_one_instruction(ctx, sym, runtime);
+            assert!(
+                matches!(action, TraceAction::Continue),
+                "push/pop walk: {action:?}"
+            );
+        }
+
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        assert_eq!(
+            machine.frames.frames.last().expect("frame").pushed_box,
+            Some(i0)
+        );
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        {
+            let frame = machine.frames.frames.last().expect("frame");
+            assert_eq!(frame.pushed_box, None);
+            assert_eq!(frame.int_regs[0], Some(i1));
+            assert_eq!(frame.int_regs[1], Some(i2));
+            assert_eq!(frame.int_regs[2], Some(i0));
+            assert_eq!(ctx.box_bits(frame.int_regs[2].unwrap()), Some(10));
+        }
+
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        assert_eq!(
+            machine.frames.frames.last().expect("frame").pushed_box,
+            Some(r0)
+        );
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        {
+            let frame = machine.frames.frames.last().expect("frame");
+            assert_eq!(frame.pushed_box, None);
+            assert_eq!(frame.ref_regs[0], Some(r1));
+            assert_eq!(frame.ref_regs[1], Some(r2));
+            assert_eq!(frame.ref_regs[2], Some(r0));
+            assert_eq!(ctx.box_bits(frame.ref_regs[2].unwrap()), Some(0x100));
+        }
+
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        assert_eq!(
+            machine.frames.frames.last().expect("frame").pushed_box,
+            Some(f0)
+        );
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        step(&mut machine, &mut ctx, &mut sym, &runtime);
+        {
+            let frame = machine.frames.frames.last().expect("frame");
+            assert_eq!(frame.pushed_box, None);
+            assert_eq!(frame.float_regs[0], Some(f1));
+            assert_eq!(frame.float_regs[1], Some(f2));
+            assert_eq!(frame.float_regs[2], Some(f0));
+            assert_eq!(ctx.box_bits(frame.float_regs[2].unwrap()), Some(f0_bits));
+        }
+    }
+
     #[test]
     fn merge_point_setup_starts_at_marker_and_seeds_every_typed_bank() {
         let mut builder = JitCodeBuilder::new();
@@ -8283,6 +8702,87 @@ mod tests {
         assert_eq!(frame.int_regs[2], Some(red_i));
         assert_eq!(frame.ref_regs[1], Some(red_r));
         assert_eq!(frame.float_regs[0], Some(red_f));
+    }
+
+    #[test]
+    fn merge_point_trace_keeps_live_call_result_on_metainterp_framestack() {
+        const YOUNG: usize = 0x1000;
+        const OLD: usize = 0x2000;
+        struct MovingSym {
+            meta: *mut crate::MetaInterp<()>,
+            frame_box: OpRef,
+        }
+        impl JitCodeSym for MovingSym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                0
+            }
+            fn begin_portal_op(&mut self, _: usize) {
+                // `RefFrontendOp._resref` is reached through MIFrame.registers_r,
+                // even when no heap-cache entry retains the call result.
+                let meta = unsafe { &mut *self.meta };
+                meta.walk_active_trace_refs(|root| {
+                    if root.0 == YOUNG {
+                        root.0 = OLD;
+                    }
+                });
+                meta.settle_young_active_trace_concrete_refs(
+                    &mut |addr| (addr != YOUNG).then_some(addr),
+                    &|addr| addr == YOUNG,
+                );
+                assert_eq!(
+                    meta.compile_tracing
+                        .as_ref()
+                        .unwrap()
+                        .box_bits(self.frame_box),
+                    Some(OLD as i64)
+                );
+            }
+        }
+        let mut meta = crate::MetaInterp::<()>::new(0);
+        let mut staticdata = crate::MetaInterpStaticData::new();
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("frame", Type::Ref)]);
+        jd.index = Some(0);
+        staticdata.jitdrivers_sd.push(jd);
+        let mut ctx = TraceCtx::new(crate::recorder::Trace::new(), 0, Arc::new(staticdata));
+        let descr =
+            majit_ir::descr::make_call_descr(vec![], Type::Ref, majit_ir::EffectInfo::default());
+        let frame_box = ctx.recorder.record_op_with_descr_value(
+            OpCode::CallR,
+            &[OpRef::const_int(0x20)],
+            descr,
+            Some(Value::Ref(majit_ir::GcRef(YOUNG))),
+        );
+        meta.tracing = Some(Box::new(ctx));
+        let mut sym = MovingSym {
+            meta: &mut meta,
+            frame_box,
+        };
+        let mut builder = JitCodeBuilder::new();
+        builder.jit_merge_point(0, &[], &[], &[], &[], &[0], &[]);
+        builder.ref_return(0);
+        let jitcode = builder.finish();
+        let action = meta
+            .with_trace_ctx_and_framestack(|ctx, frames, _, _, _, _, _, _| {
+                trace_jitcode_from_merge_point_in_framestack(
+                    ctx,
+                    frames,
+                    &mut sym,
+                    &jitcode,
+                    0,
+                    &ClosureRuntime::new(|pc| pc),
+                    &[],
+                    &[(JitArgKind::Ref, frame_box, YOUNG as i64)],
+                )
+            })
+            .unwrap();
+        assert!(matches!(action, TraceAction::Finish { .. }));
+        assert_eq!(
+            meta.trace_ctx().unwrap().box_bits(frame_box),
+            Some(OLD as i64)
+        );
     }
 
     /// Test `JitCodeRuntime` that opts a synthetic portal into the
@@ -8434,6 +8934,85 @@ mod tests {
             !ctx.symbolic_residual_abort,
             "the one-shot refusal flag must be consumed by the publisher",
         );
+    }
+
+    #[test]
+    fn newframe_portal_depth_is_balanced_by_dispatch_return() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let mut builder = JitCodeBuilder::new();
+        builder.int_return(0);
+        let portal = Arc::new(builder.finish());
+        portal.set_jitdriver_sd(0);
+        let mut meta = crate::pyjitpl::MetaInterp::<()>::new(0);
+        meta.portal_call_depth = -1;
+        meta.newframe(portal, None);
+        assert_eq!(meta.portal_call_depth, 0);
+        let mut frame = meta.framestack.pop().unwrap();
+        let depth = Rc::new(Cell::new(meta.portal_call_depth));
+        let mut ctx = TraceCtx::for_test(0);
+        ctx.portal_call_depth_fn = Some(Box::new({
+            let depth = depth.clone();
+            move || depth.get()
+        }));
+        ctx.portal_call_depth_adjust_fn = Some(Box::new({
+            let depth = depth.clone();
+            move |delta| depth.set(depth.get() + delta)
+        }));
+        frame.int_regs[0] = Some(ctx.const_int(42));
+        let mut frames = crate::pyjitpl::MIFrameStack::new(frame);
+        let mut machine = JitCodeMachine::<DummySym, _>::with_framestack(&mut frames, &[], &[]);
+        let action = machine.run_to_end(
+            &mut ctx,
+            &mut DummySym,
+            &RecursivePortalWithoutJitcodeRuntime,
+        );
+        assert!(matches!(action, TraceAction::Finish { .. }));
+        assert_eq!(depth.get(), -1);
+    }
+
+    #[test]
+    fn recursive_call_refusal_after_effects_resumes_at_call() {
+        extern "C" fn prefix() {
+            RECURSIVE_CALLEE_ARG.with(|c| c.set(c.get() + 1));
+        }
+        RECURSIVE_CALLEE_ARG.with(|c| c.set(0));
+        let mut caller = JitCodeBuilder::new();
+        let prefix_fn = caller.add_fn_ptr(prefix as *const ());
+        let mut effect = residual_effect(majit_ir::descr::ExtraEffect::CannotRaise);
+        effect._write_descrs_fields = Some(vec![Arc::new(
+            majit_ir::descr::SimpleFieldDescr::new_with_name(
+                u32::MAX,
+                0,
+                std::mem::size_of::<usize>(),
+                Type::Int,
+                false,
+                majit_ir::descr::ArrayFlag::Signed,
+                "counter".to_string(),
+                "counter",
+            ),
+        )]);
+        caller.residual_call_void_canonical_via_target_with_effect_info(prefix_fn, &[], effect);
+        caller.load_const_i_value(5, 42);
+        let call_pc = caller.current_pos();
+        caller.recursive_call_int(0, 0, &[], &[(JitArgKind::Int, 5)]);
+        caller.int_return(0);
+        let caller = caller.finish();
+        let mut ctx = TraceCtx::for_test(0);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut DummySym,
+            &caller,
+            0,
+            &RecursivePortalWithoutJitcodeRuntime,
+            &[],
+        );
+        assert!(matches!(action, TraceAction::Abort));
+        assert_eq!(RECURSIVE_CALLEE_ARG.with(|c| c.get()), 1);
+        let frames = ctx.aborted_framestack.as_ref().expect("committed prefix");
+        assert_eq!(frames.frames.last().unwrap().pc, call_pc);
+        assert_eq!(frames.frames.last().unwrap().code_cursor, call_pc);
+        crate::take_residual_committed();
     }
 
     /// Production `ClosureRuntimeWithResolver` leaves `portal_jitcode` None
@@ -8931,6 +9510,95 @@ mod tests {
         );
     }
 
+    /// A `BC_RECURSIVE_CALL_REF` whose opcode carries a red, and whose
+    /// decision is CallAssembler: `direct_assembler_call` records
+    /// `CallAssemblerR` over that red box, and the concrete leg is
+    /// `do_recursive_call`'s `portal_runner_adr` residual (`cpu.bh_call_*`).
+    #[test]
+    fn recursive_call_assembler_opcode_reds_records_and_returns_result() {
+        RECURSIVE_CALLEE_ARG.with(|c| c.set(-1));
+        let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+
+        extern "C" fn portal_runner(red: i64) -> i64 {
+            RECURSIVE_CALLEE_ARG.with(|c| c.set(red));
+            red.wrapping_add(200)
+        }
+
+        let mut caller_builder = JitCodeBuilder::new();
+        caller_builder.load_const_r_value(0, 0x40);
+        caller_builder.recursive_call_ref(0, 1, &[], &[(JitArgKind::Ref, 0)]);
+        caller_builder.live(&mut asm, &[], &[1], &[]);
+        caller_builder.ref_return(1);
+        let caller = caller_builder.finish();
+
+        let mut staticdata = crate::MetaInterpStaticData::new();
+        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
+        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("frame", Type::Ref)]);
+        jd.index = Some(0);
+        jd.result_type = Type::Ref;
+        jd.portal_runner_adr = portal_runner as *const () as i64;
+        jd.build_portal_calldescr();
+        staticdata.jitdrivers_sd.push(jd);
+
+        let mut ctx = TraceCtx::new(
+            crate::recorder::Trace::new(),
+            0,
+            std::sync::Arc::new(staticdata),
+        );
+        let runtime = RecursiveAssemblerRuntime {
+            token: std::sync::Arc::new(majit_backend::JitCellToken::new(7)),
+        };
+        let mut sym = DummySym;
+        let action =
+            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+
+        let finish_args = match action {
+            TraceAction::Finish {
+                finish_args,
+                finish_arg_types,
+                exit_with_exception: false,
+                ..
+            } => {
+                assert_eq!(finish_arg_types, vec![majit_ir::Type::Ref]);
+                finish_args
+            }
+            other => {
+                panic!("expected Finish[Ref] from opcode-red CALL_ASSEMBLER, got {other:?}")
+            }
+        };
+        assert_eq!(finish_args.len(), 1);
+        assert_eq!(RECURSIVE_CALLEE_ARG.with(|c| c.get()), 0x40);
+        assert_eq!(ctx.box_bits(finish_args[0]), Some(0x40 + 200));
+
+        let recorder = ctx.into_recorder();
+        let ops = recorder.ops();
+        assert!(
+            !ops.iter()
+                .any(|o| o.opcode == OpCode::CallR || o.opcode == OpCode::CallN),
+            "opcode reds must not record a fresh-state alloc/free",
+        );
+        let call_ops: Vec<_> = ops
+            .iter()
+            .filter(|o| o.opcode == OpCode::CallAssemblerR)
+            .collect();
+        assert_eq!(
+            call_ops.len(),
+            1,
+            "recursive CALL_ASSEMBLER[Ref] must record exactly one CallAssemblerR op",
+        );
+        assert_eq!(
+            call_ops[0].num_args(),
+            1,
+            "CALL_ASSEMBLER_R args are the opcode red boxes",
+        );
+        assert_eq!(
+            finish_args[0],
+            call_ops[0].pos().get(),
+            "the recursive CALL_ASSEMBLER[Ref] result must be wired into the caller's ref return register",
+        );
+    }
+
     /// Float recursive call — a `BC_RECURSIVE_CALL_FLOAT` records a
     /// `CallAssemblerF` (+ GUARD_NOT_FORCED) and wires the float result into
     /// the caller's float return register.
@@ -9244,6 +9912,7 @@ mod tests {
     struct RecursivePortalMergePointRuntime {
         portal: std::sync::Arc<JitCode>,
         token: std::sync::Arc<majit_backend::JitCellToken>,
+        resolve_target: bool,
     }
 
     impl JitCodeRuntime for RecursivePortalMergePointRuntime {
@@ -9276,7 +9945,7 @@ mod tests {
             _jd_index: usize,
             _green_values: &[i64],
         ) -> Option<(std::sync::Arc<majit_backend::JitCellToken>, u64)> {
-            Some((self.token.clone(), 0))
+            self.resolve_target.then(|| (self.token.clone(), 0))
         }
 
         fn execute_recursive_assembler_int(
@@ -9292,6 +9961,59 @@ mod tests {
             };
             Some(arg + 100)
         }
+    }
+
+    #[test]
+    fn recursive_portal_cut_refusal_retains_entered_callee() {
+        let mut portal = JitCodeBuilder::new();
+        portal.load_const_i_value(0, 42);
+        let merge_pc = portal.current_pos();
+        portal.jit_merge_point(0, &[], &[], &[], &[0], &[], &[]);
+        portal.int_return(0);
+        let portal = Arc::new(portal.finish());
+        portal.set_jitdriver_sd(0);
+        let mut caller = JitCodeBuilder::new();
+        caller.recursive_call_int(0, 0, &[], &[]);
+        let continuation = caller.current_pos();
+        caller.int_return(0);
+        let mut sd = crate::MetaInterpStaticData::new();
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("frame", Type::Int)]);
+        jd.index = Some(0);
+        jd.result_type = Type::Int;
+        jd.no_loop_header = true;
+        sd.jitdrivers_sd.push(jd);
+        let mut ctx = TraceCtx::new(crate::recorder::Trace::new(), 0, Arc::new(sd));
+        let depth = std::rc::Rc::new(std::cell::Cell::new(0i32));
+        ctx.portal_call_depth_fn = Some(Box::new({
+            let depth = depth.clone();
+            move || depth.get()
+        }));
+        ctx.portal_call_depth_adjust_fn = Some(Box::new({
+            let depth = depth.clone();
+            move |delta| depth.set(depth.get() + delta)
+        }));
+        let mut frames = crate::pyjitpl::MIFrameStack::new(MIFrame::setup(
+            Arc::new(caller.finish()),
+            0,
+            None,
+            Some(&mut ctx),
+        ));
+        let runtime = RecursivePortalMergePointRuntime {
+            portal: portal.clone(),
+            token: Arc::new(majit_backend::JitCellToken::new(7)),
+            resolve_target: false,
+        };
+        let mut machine =
+            JitCodeMachine::<RecursiveFreshSym, _>::with_framestack(&mut frames, &[], &[]);
+        let action = machine.run_to_end(&mut ctx, &mut RecursiveFreshSym, &runtime);
+        assert!(matches!(action, TraceAction::Abort));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.frames[0].code_cursor, continuation);
+        assert!(Arc::ptr_eq(&frames.frames[1].jitcode, &portal));
+        assert_eq!(frames.frames[1].pc, merge_pc);
+        assert_eq!(frames.frames[1].code_cursor, merge_pc);
+        assert_eq!(depth.get(), 1);
+        assert_eq!(ctx.inline_frames.len(), 1);
     }
 
     #[test]
@@ -9340,6 +10062,7 @@ mod tests {
         let runtime = RecursivePortalMergePointRuntime {
             portal: portal.clone(),
             token: std::sync::Arc::new(majit_backend::JitCellToken::new(7)),
+            resolve_target: true,
         };
 
         let action =
@@ -9974,6 +10697,66 @@ mod tests {
         assert!(
             matches!(sbox_val, Some(Value::Ref(r)) if r.as_usize() != 0),
             "list header pointer must be a non-null ref, got {sbox_val:?}"
+        );
+    }
+
+    #[test]
+    fn getfield_vable_on_novable_driver_falls_back_to_getfield_gc() {
+        // pyjitpl.py `opimpl_getfield_vable_i`: the jitcode `d` operand is
+        // `vinfo.static_field_descrs[index]` of the TYPE. A novable driver
+        // (`filter_jitdriver`) has no bound vinfo; `_nonstandard_virtualizable`
+        // falls back to getfield_gc instead of aborting.
+        extern "C" fn clear_vable_noop(_vable: *mut u8) {}
+        let mut info = VirtualizableInfo::new(0);
+        info.add_field("pycode", Type::Int, 8);
+        info.set_parent_descr(majit_ir::descr::make_size_descr(64));
+        info.set_clear_vable(
+            clear_vable_noop as *const (),
+            VirtualizableInfo::make_clear_vable_descr(),
+        );
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
+        jd.virtualizable_info = Some(Arc::new(info));
+        let mut sd = crate::MetaInterpStaticData::new();
+        sd.jitdrivers_sd.push(jd);
+
+        let mut builder = JitCodeBuilder::new();
+        builder.vable_getfield_int_with_base(0, 0, 0);
+        let jitcode = builder.finish();
+
+        let mut recorder = crate::recorder::Trace::new();
+        let vable = recorder.record_input_arg(Type::Ref);
+        let mut ctx = TraceCtx::new(recorder, 0, Arc::new(sd));
+        assert!(ctx.virtualizable_info().is_none());
+
+        let mut cell: i64 = 0x11;
+        let ptr = &mut cell as *mut i64 as i64;
+        ctx.set_opref_concrete(vable, Value::Ref(majit_ir::GcRef(ptr as usize)));
+
+        let mut sym = DummySym;
+        let action = trace_jitcode_with_args(
+            &mut ctx,
+            &mut sym,
+            &jitcode,
+            0,
+            |_pc| 0,
+            &[(JitArgKind::Ref, vable, ptr)],
+        );
+        assert!(
+            matches!(action, TraceAction::Continue),
+            "novable getfield_vable must not abort, got {action:?}"
+        );
+        let recorder = ctx.into_recorder();
+        assert!(
+            recorder
+                .ops()
+                .iter()
+                .any(|op| op.opcode == OpCode::GetfieldGcI),
+            "nonstandard getfield_vable records GETFIELD_GC_I, got {:?}",
+            recorder
+                .ops()
+                .iter()
+                .map(|op| op.opcode)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -10811,6 +11594,144 @@ mod tests {
             ctx.aborted_framestack.is_none(),
             "no post-decode blackhole handoff is sound",
         );
+        assert!(
+            !ctx.symbolic_residual_abort,
+            "the one-shot refusal flag must be consumed by the publisher",
+        );
+    }
+
+    /// A side-effecting bound residual (`EF_CAN_RAISE`) then an unbound
+    /// symbolic target: replay would apply the residual twice, so the
+    /// publisher keeps the live framestack (`pyjitpl.py`
+    /// `run_blackhole_interp_to_cancel_tracing`).
+    #[test]
+    fn committed_residual_then_indirect_symbolic_refusal_publishes_the_blackhole_handoff() {
+        let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = RESIDUAL_PREFIX_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut builder = JitCodeBuilder::new();
+        let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+            "symbolic_residual_after_committed_residual",
+        ]);
+        builder.load_const_i_value(0, symbolic);
+        let concrete_idx = builder.add_fn_ptr(residual_count_prefix as *const ());
+        builder.residual_call_void_canonical_via_target_with_effect_info(
+            concrete_idx,
+            &[],
+            residual_effect(majit_ir::descr::ExtraEffect::CanRaise),
+        );
+        let symbolic_idx = builder.add_fn_ptr(symbolic as usize as *const ());
+        builder.residual_call_void_canonical_via_target_with_effect_info(
+            symbolic_idx,
+            &[],
+            residual_effect(majit_ir::descr::ExtraEffect::CannotRaise),
+        );
+        let mut jitcode = builder.finish();
+        let symbolic_pc = jitcode
+            .startpoints
+            .as_ref()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&pc| {
+                matches!(
+                    jitcode.code[pc],
+                    jitcode::insns::BC_RESIDUAL_CALL_R_V
+                        | jitcode::insns::BC_RESIDUAL_CALL_IR_V
+                        | jitcode::insns::BC_RESIDUAL_CALL_IRF_V
+                )
+            })
+            .nth(1)
+            .expect("the second residual call is the symbolic target");
+        jitcode.body_mut().code[symbolic_pc + 1] = 0;
+
+        let mut ctx = TraceCtx::for_test_types(&[Type::Int]);
+        ctx.last_mp_green_pc = Some(41);
+        let mut sym = DummySym;
+        let action = trace_jitcode_with_args(
+            &mut ctx,
+            &mut sym,
+            &jitcode,
+            41,
+            |_pc| 0,
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 41)],
+        );
+
+        assert!(matches!(action, TraceAction::Abort));
+        assert_eq!(
+            RESIDUAL_PREFIX_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1,
+            "the concrete prefix call executes before the indirect symbolic refusal",
+        );
+        assert!(
+            ctx.aborted_framestack
+                .as_ref()
+                .is_some_and(|stack| !stack.is_empty()),
+            "a committed residual then symbolic refusal must publish the live framestack",
+        );
+        assert!(
+            !ctx.symbolic_residual_abort,
+            "the one-shot refusal flag must be consumed by the publisher",
+        );
+    }
+
+    /// Decline on a symbolic target before any residual has run: replay
+    /// of the source arm is sound, so the publisher leaves the handoff
+    /// empty.
+    #[test]
+    fn indirect_symbolic_residual_without_a_prefix_replays_the_source_arm() {
+        let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut builder = JitCodeBuilder::new();
+        let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+            "symbolic_residual_with_no_prefix",
+        ]);
+        builder.load_const_i_value(0, symbolic);
+        let symbolic_idx = builder.add_fn_ptr(symbolic as usize as *const ());
+        builder.residual_call_void_canonical_via_target_with_effect_info(
+            symbolic_idx,
+            &[],
+            residual_effect(majit_ir::descr::ExtraEffect::CannotRaise),
+        );
+        let mut jitcode = builder.finish();
+        let symbolic_pc = jitcode
+            .startpoints
+            .as_ref()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&pc| {
+                matches!(
+                    jitcode.code[pc],
+                    jitcode::insns::BC_RESIDUAL_CALL_R_V
+                        | jitcode::insns::BC_RESIDUAL_CALL_IR_V
+                        | jitcode::insns::BC_RESIDUAL_CALL_IRF_V
+                )
+            })
+            .nth(0)
+            .expect("the residual call is the symbolic target");
+        jitcode.body_mut().code[symbolic_pc + 1] = 0;
+
+        let mut ctx = TraceCtx::for_test_types(&[Type::Int]);
+        ctx.last_mp_green_pc = Some(41);
+        let mut sym = DummySym;
+        let action = trace_jitcode_with_args(
+            &mut ctx,
+            &mut sym,
+            &jitcode,
+            41,
+            |_pc| 0,
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 41)],
+        );
+
+        assert!(matches!(action, TraceAction::Abort));
+        assert!(
+            ctx.aborted_framestack.is_none(),
+            "no residual has committed, so source-arm replay is sound",
+        );
+        assert_eq!(ctx.walk_final_pc, None, "no source-pc handoff is sound");
         assert!(
             !ctx.symbolic_residual_abort,
             "the one-shot refusal flag must be consumed by the publisher",
@@ -12528,6 +13449,23 @@ mod tests {
         assert_eq!(finish_arg_types, vec![majit_ir::Type::Ref]);
         assert_eq!(finish_args.len(), 1);
         assert!(exit_with_exception);
+    }
+
+    #[test]
+    fn drained_exception_unwind_aborts_without_a_recorded_box() {
+        // A residual RAISE may stamp `last_exc_value` without a box.
+        // `compile_exit_frame_with_exception` needs `last_exc_box`; the
+        // novable cancel path consumes the value (`finishframe_exception`
+        // `ExitFrameWithExceptionRef`) once the walk has drained.
+        let mut stack = MIFrameStack::empty();
+        let mut machine = portal_red_snapshot_machine(&mut stack);
+        machine.last_exception_value = 0x1000;
+        machine.last_exception_box = None;
+        let mut ctx = TraceCtx::for_test(0);
+        assert!(matches!(
+            machine.unwind_to_exception_handler(&mut ctx),
+            TraceAction::Abort
+        ));
     }
 
     #[test]

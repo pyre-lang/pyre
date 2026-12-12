@@ -138,11 +138,15 @@ impl crate::lltype::GcType for GeneratorIterator {
 }
 
 /// `generator.py` `GeneratorIterator` / `Coroutine` / `AsyncGenerator` and
-/// `PyFrame.initialize_as_generator` instantiate each class directly. Each
-/// constructor allocates its own class so the header is a constant
-/// (`fuse_boxing_alloc` → `NewWithVtable`).
+/// `PyFrame.initialize_as_generator` instantiate each class directly.
+/// Residualised (`@dont_look_inside`) until `GeneratorIterator`, `Coroutine`
+/// and `AsyncGenerator` each carry their own `SizeDescr` / `NewWithVtable`
+/// struct: `jtransform.rs rewrite_op_setfield` drops `ob_type` stores
+/// unconditionally, so looking inside a raw `try_gc_alloc_nursery_raw`
+/// constructor leaves `ob_type` uninitialized.
 macro_rules! define_generator_ctor {
     ($fn_name:ident, $TYPE:ident, $cr_origin:expr) => {
+        #[majit_macros::dont_look_inside]
         pub fn $fn_name(frame_ptr: crate::gc_hook::GCREF, pycode: PyObjectRef) -> PyObjectRef {
             let _roots = crate::gc_roots::push_roots();
             let pycode_slot = crate::gc_roots::shadow_stack_len();
@@ -155,6 +159,7 @@ macro_rules! define_generator_ctor {
             } else {
                 PY_NULL
             });
+            let w_class = get_instantiate(&$TYPE);
             let pycode = crate::gc_roots::shadow_stack_get(pycode_slot);
             let frame_ptr = if frame_owned {
                 crate::gc_roots::shadow_stack_get(frame_slot) as crate::gc_hook::GCREF
@@ -164,7 +169,7 @@ macro_rules! define_generator_ctor {
             let value = GeneratorIterator {
                 ob: PyObject {
                     ob_type: &$TYPE as *const PyType,
-                    w_class: get_instantiate(&$TYPE),
+                    w_class,
                 },
                 frame_ptr,
                 pycode,

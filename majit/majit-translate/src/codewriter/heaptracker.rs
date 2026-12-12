@@ -375,7 +375,10 @@ pub(crate) fn declaring_owner_of_dotted_leaf(
         remaining = rest;
         hops += 1;
     }
-    if hops == 0 || remaining.is_empty() || remaining.contains('.') {
+    let leaf_head = remaining
+        .rsplit_once(".__native_word_")
+        .map_or(remaining, |(head, _)| head);
+    if hops == 0 || leaf_head.is_empty() || leaf_head.contains('.') {
         return None;
     }
     Some((cursor, remaining.to_string()))
@@ -594,6 +597,16 @@ fn get_fielddescr_index_in_from(
             }
             continue;
         }
+        if gccache.native_vec_field_layout(struct_name, name).is_some() {
+            let vec = crate::vec_layout::layout_for_word(crate::layout::target_word_size());
+            for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                if format!("{name}.__native_word_{part}") == fieldname {
+                    return cur_index;
+                }
+                cur_index += 1;
+            }
+            continue;
+        }
         if name == fieldname {
             return cur_index;
         }
@@ -650,6 +663,18 @@ fn all_fielddescrs_into_from(
                 only_gc,
                 res,
             );
+        } else if gccache.native_vec_field_layout(struct_name, name).is_some() {
+            if !only_gc {
+                let vec = crate::vec_layout::layout_for_word(crate::layout::target_word_size());
+                let owner = Some(struct_name.to_string());
+                for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                    let word_name = format!("{name}.__native_word_{part}");
+                    let idx = gccache.descr_indices.field_index(&owner, &word_name);
+                    if let Some(descr) = gccache.fielddescrof(idx, struct_name, None, &word_name) {
+                        res.push(descr);
+                    }
+                }
+            }
         } else if !only_gc || flag == majit_ir::descr::ArrayFlag::Pointer {
             let owner = Some(struct_name.to_string());
             let idx = gccache.descr_indices.field_index(&owner, name);

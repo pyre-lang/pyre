@@ -155,8 +155,12 @@ pub(crate) fn apply_binding_key_to_graph_inputs(graph: &mut FunctionGraph, key: 
             continue;
         };
         let local = match param {
-            crate::model::InputParam::Whole(i) | crate::model::InputParam::Data(i) => i,
-            crate::model::InputParam::Length(_) => continue,
+            crate::model::InputParam::Whole(i)
+            | crate::model::InputParam::Data(i)
+            | crate::model::InputParam::TaggedOptionPayload(i) => i,
+            crate::model::InputParam::Length(_) | crate::model::InputParam::TaggedOptionDisc(_) => {
+                continue;
+            }
         };
         match key.of_local(local) {
             ParamBinding::FieldInterior(dict_key) => {

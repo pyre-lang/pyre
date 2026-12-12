@@ -550,6 +550,34 @@ fn tuplehash_portal_reachable_symbolic_residual_scan_is_empty() {
 }
 
 #[test]
+fn list_extend_portal_reachable_symbolic_residual_scan_is_empty() {
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    let canonical =
+        crate::jitcode_runtime::portal_jitcode_for_key(crate::extend_state::LIST_EXTEND_PORTAL_KEY)
+            .expect("the build-time table registers the list_extend portal");
+    let portal = crate::jitcode_runtime::get_runtime_jitcode_by_index(canonical.index())
+        .expect("the list_extend portal index resolves to a runtime jitcode");
+
+    let scan = portal.reachable_symbolic_residuals();
+    let fresh = majit_metainterp::jitcode::compute_reachable_symbolic_residuals(&portal);
+    assert_eq!(
+        scan, &fresh,
+        "the build-time table must name the same closure a body scan walks",
+    );
+    assert!(
+        scan.visited_jitcodes > 0,
+        "the list_extend portal itself must be visited"
+    );
+    assert_eq!(
+        scan.targets,
+        Vec::<i64>::new(),
+        "named shadow_stack_get / next / drain residuals must resolve; \
+         a leftover target:closure.call hash aborts the jd3 walk",
+    );
+}
+
+#[test]
 fn propagated_subwalk_abort_cannot_rebind_its_pc_to_a_caller_frame() {
     let mut session = WalkSession::default();
 
@@ -3318,6 +3346,8 @@ fn dependency_tracker_merges_mutual_recursion_with_closure() {
     assert!(t.enter(0));
     assert!(t.enter(1));
     assert!(!t.enter(0));
+    assert!(t.is_cyclic(0));
+    assert!(t.is_cyclic(1));
     assert_eq!(
         t.leave_with(DescentBlockerSummary {
             may_execute_effect: true,
@@ -3360,6 +3390,10 @@ fn dependency_tracker_self_call_is_cyclic() {
     let mut t = DependencyTracker::with_len(4);
     assert!(t.enter(2));
     assert!(!t.enter(2));
+    assert!(
+        t.is_cyclic(2),
+        "sparse slot cyclic bit is graphs[find(g)].cyclic"
+    );
     let s = DescentBlockerSummary {
         first_effect_pc: Some(5),
         blocker_effect_free: Some(1),
@@ -3367,6 +3401,7 @@ fn dependency_tracker_self_call_is_cyclic() {
         ..DescentBlockerSummary::default()
     };
     assert!(t.leave_with(s).is_some());
+    assert!(t.is_cyclic(2));
     let out = t.get_cached_result(2);
     assert_eq!(out.blocker_after_effect, Some(1));
 }
@@ -3386,10 +3421,87 @@ fn dependency_tracker_joins_member_reached_after_it_left() {
     let r = t
         .leave_with(DescentBlockerSummary::default())
         .expect("outermost completes");
-    let mut members = t.members[r].clone();
+    let mut members = t.members_of(r).to_vec();
     members.sort_unstable();
     assert_eq!(members, vec![0, 1, 2]);
     assert_eq!(t.find(2), t.find(0));
+}
+
+/// Two roots that both `inline_call` the same leaf: the first fill publishes
+/// the leaf, and the second fill must not decode it again.
+#[test]
+fn descent_blocker_two_roots_sharing_a_callee_scan_once() {
+    use super::inline_call::{
+        CountingDescentBodies, DependencyTracker, DescentBodies, analyze_direct_call_in,
+    };
+    let mut root = inline_call_with_descr(0);
+    root.extend(void_return());
+    let callee = void_return();
+    let bodies = CountingDescentBodies::new(
+        vec![root.clone(), root, callee],
+        vec![vec![Some(2)], vec![Some(2)], vec![]],
+    );
+    let first = analyze_direct_call_in(0, &mut DependencyTracker::with_len(3), &bodies);
+    let second = analyze_direct_call_in(1, &mut DependencyTracker::with_len(3), &bodies);
+    assert_eq!(first, second);
+    assert_eq!(bodies.scan_count(0), 1);
+    assert_eq!(bodies.scan_count(1), 1);
+    assert_eq!(bodies.scan_count(2), 1);
+    assert_eq!(DescentBodies::summary_if_computed(&bodies, 2), Some(first));
+}
+
+/// `summarize_body_blockers_from` follows `inline_call` into the callee, so a
+/// root whose chain ends at a symbolic residual (`Arguments::new` / `"new"`)
+/// reports that residual as the root's blocker.
+#[test]
+fn descent_blocker_inline_call_chain_sees_callees_symbolic_residual() {
+    use super::inline_call::{CountingDescentBodies, DependencyTracker, analyze_direct_call_in};
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+        "argument",
+        "copy_object_slice",
+    ]);
+    assert!(majit_jitcode::codewriter::call::is_symbolic_fnaddr(
+        symbolic
+    ));
+
+    let mut leaf = residual_call_with_funcbox(0);
+    leaf.extend(void_return());
+    let mut mid = inline_call_with_descr(0);
+    mid.extend(void_return());
+    let mut root = inline_call_with_descr(0);
+    root.extend(void_return());
+    let bodies = CountingDescentBodies::new(
+        vec![root, mid, leaf],
+        vec![vec![Some(1)], vec![Some(2)], vec![]],
+    )
+    .with_constants(vec![vec![], vec![], vec![symbolic]]);
+    let summary = analyze_direct_call_in(0, &mut DependencyTracker::with_len(3), &bodies);
+    assert_eq!(
+        summary.blocker_effect_free,
+        Some(symbolic),
+        "root must name the leaf's symbolic residual through two inline_call hops"
+    );
+    assert_eq!(summary.blocker_after_effect, None);
+    assert!(!summary.body_not_walked);
+}
+
+/// A trampoline that re-enters itself with entry facts answers with the
+/// fact-free summary (`analyze_direct_call`), matching `graphanalyze.py`.
+#[test]
+fn walk_with_entry_facts_self_trampoline_uses_fact_free_summary() {
+    use super::inline_call::{CountingDescentBodies, DependencyTracker, walk_with_entry_facts_in};
+    let mut trampoline = inline_call_r_r_with_r0(0, 1);
+    trampoline.extend(void_return());
+    let bodies = CountingDescentBodies::new(vec![trampoline], vec![vec![Some(0)]]);
+    let summary =
+        walk_with_entry_facts_in(0, &[(0, 2)], &mut DependencyTracker::with_len(1), &bodies);
+    assert!(!summary.body_not_walked);
+    assert!(
+        bodies.scan_count(0) <= 2,
+        "self-trampoline re-entry must answer via analyze_direct_call, scans={}",
+        bodies.scan_count(0)
+    );
+    assert!(bodies.scan_count(0) >= 1);
 }
 
 #[test]
@@ -39076,6 +39188,113 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
     assert_eq!(next_pc, code.len());
 }
 
+/// Nested non-pypyjit, non-generatorentry novable drivers (e.g. `filter`, jd5)
+/// entered via `recursive_call_inline_or_assembler` must follow
+/// `MIFrame.opimpl_jit_merge_point` (`pyjitpl.py`) and surface
+/// `SubLoopCalleeCallAssembler` rather than aborting with
+/// `JitMergePointGreenKeyUnresolved`.
+#[test]
+fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
+    crate::state::ensure_trace_test_driver();
+    let jd_index = crate::filter_state::FILTER_JD_INDEX;
+    {
+        let (driver, _) = crate::driver::driver_pair();
+        let meta = driver.meta_interp_mut();
+        let _ = meta.warm_state_for_driver(jd_index);
+        let slot_ok = meta
+            .staticdata
+            .jitdrivers_sd
+            .get(jd_index)
+            .is_some_and(|jd| {
+                jd.green_kind_counts() == (1, 2, 0) && jd.red_kind_counts() == (3, 0, 0)
+            });
+        if !slot_ok {
+            let mut descriptor = crate::filter_state::FilterJitState::filter_driver_descriptor();
+            descriptor.index = Some(jd_index);
+            if let Some(slot) = meta.jitdriver_sd_mut(jd_index) {
+                descriptor.warmstate = slot.warmstate.clone();
+                *slot = descriptor;
+            }
+            meta.finish_setup_descrs_for_jitdrivers();
+        }
+    }
+
+    let jmp_byte = *insns_opname_to_byte()
+        .get("jit_merge_point/cIRFIRF")
+        .expect("`jit_merge_point/cIRFIRF` must be in insns table");
+    let code = [
+        jmp_byte,
+        jd_index as u8,
+        0x01,
+        0x00, // green Ints: reverse=i0
+        0x02,
+        0x00,
+        0x01, // green Refs: callable_greenkey=r0, greenkey=r1
+        0x00, // green Floats
+        0x03,
+        0x01,
+        0x02,
+        0x03, // red Ints: root_base=i1, pred_slot=i2, saved=i3
+        0x00, // red Refs
+        0x00, // red Floats
+    ];
+    let mut tc = fresh_trace_ctx();
+    let _ = dummy_int_add_box(&mut tc);
+    assert!(tc.num_ops() > 0);
+    let reverse = tc.const_int(0);
+    let root_base = tc.const_int(4);
+    let pred_slot = tc.const_int(5);
+    let saved = tc.const_int(4);
+    let callable_gk = tc.const_ref(0x1_0000);
+    let iter_gk = tc.const_ref(0x2_0000);
+    let regs_i = RegisterBank::new([reverse, root_base, pred_slot, saved]);
+    let regs_r = RegisterBank::new([callable_gk, iter_gk]);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &regs_i,
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: false,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect(
+        "nested filter jit_merge_point must not abort with JitMergePointGreenKeyUnresolved",
+    );
+    assert_eq!(next_pc, code.len());
+    assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
+    assert!(
+        matches!(
+            outcome,
+            DispatchOutcome::SubLoopCalleeCallAssembler {
+                token: None,
+                target_pc: 0
+            }
+        ),
+        "expected SubLoopCalleeCallAssembler for nested novable merge point, got {outcome:?}"
+    );
+}
+
 /// Empty history at a generatorentry merge stays inert
 /// (`pyjitpl.py` `if not any_operation: return`), including a top-level walk.
 #[test]
@@ -44237,4 +44456,54 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
     fbw_locals_mirror_commit();
     fbw_exit_last_instr_commit();
     std::hint::black_box((&mut frame, result));
+}
+
+/// c86 R1: `flatten.py getcolor` of a residual funcptr Constant +
+/// `assembler.py emit_const` leave a `constants_i` slot. Blackhole
+/// starting at the residual reads `copy_constants` of that slot, so
+/// the operand must be `>= num_regs_i` rather than a working register
+/// filled by `int_copy` of `ConstFnAddr` after the previous `-live-`.
+#[test]
+fn arguments_new_residual_funcptrs_are_constant_window() {
+    use majit_jitcode::jitcode::ConstIRelocKind;
+
+    let mut found = false;
+    for jc in crate::jitcode_runtime::all_jitcodes() {
+        let Some(ConstIRelocKind::FnAddr { path, .. }) = &jc.fnaddr_reloc else {
+            continue;
+        };
+        if path != "argument::Arguments::new" {
+            continue;
+        }
+        found = true;
+        let Some(body) = jc.try_body() else {
+            panic!("argument::Arguments::new has no body");
+        };
+        let num_i = body.c_num_regs_i as usize;
+        let mut residual_count = 0usize;
+        for op in crate::jitcode_runtime::decoded_ops(&body.code) {
+            if !op.opname.starts_with("residual_call") {
+                continue;
+            }
+            residual_count += 1;
+            assert!(
+                op.argcodes.starts_with('i'),
+                "residual at pc={} argcodes {}",
+                op.pc,
+                op.argcodes
+            );
+            let funcptr = body.code[op.pc + 1] as usize;
+            assert!(
+                funcptr >= num_i,
+                "residual_call at pc={pc} funcptr i{funcptr} is a working register \
+                 (num_regs_i={num_i}); assembler.py emit_const leaves a constants_i slot",
+                pc = op.pc,
+            );
+        }
+        assert!(
+            residual_count > 0,
+            "argument::Arguments::new has no residual_call"
+        );
+    }
+    assert!(found, "argument::Arguments::new jitcode missing");
 }

@@ -1432,6 +1432,20 @@ pub unsafe fn w_dict_bytes_storage_mut<'a>(obj: PyObjectRef) -> &'a mut BytesDic
     &mut *(dict.dstorage as *mut BytesDictStorage)
 }
 
+/// Typed accessor for `IdentityDictStrategy.unerase(w_dict.dstorage)` —
+/// `identitydict.py`.
+///
+/// # Safety
+/// `obj` must point to a valid `W_DictObject` on
+/// [`crate::identitydict::IDENTITY_DICT_STRATEGY`].
+#[inline]
+pub unsafe fn w_dict_identity_storage<'a>(
+    obj: PyObjectRef,
+) -> &'a crate::identitydict::IdentityDictStorage {
+    let dict = &*(obj as *const W_DictObject);
+    &*(dict.dstorage as *const crate::identitydict::IdentityDictStorage)
+}
+
 /// GC type id assigned to `W_DictObject` at JitDriver init time.
 pub const W_DICT_GC_TYPE_ID: u32 = 29;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_DictObject`.
@@ -1550,6 +1564,20 @@ dict_storage_gc_type_id!(
     ObjectDictStorage,
     "Runtime-assigned GC type id for the `ObjectDictStorage` box."
 );
+
+/// `dictmultiobject.py create_empty_unicode_key_dict` — the empty
+/// `r_dict(unicode_eq, unicode_hash)` (`rordereddict.py ll_newdict`).
+/// `gc_alloc_young_storage_box` takes the `RDict` payload by value, which does
+/// not fit a residual argument slot, so the residual boundary is this zero-arg
+/// graph.
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub fn create_empty_unicode_key_dict() -> GCREF {
+    crate::gc_storage::gc_alloc_young_storage_box(
+        object_dict_storage_new(),
+        object_dict_storage_gc_type_id(),
+    ) as GCREF
+}
 dict_storage_gc_type_id!(
     INT_DICT_STORAGE_GC_TYPE_ID,
     INT_DICT_STORAGE_GC_TYPE_ID_CELL,
@@ -1669,7 +1697,7 @@ impl W_DictMultiObject for W_DictObject {
 /// which jitcode never contains.
 #[majit_macros::dont_look_inside]
 #[inline]
-pub(crate) fn dict_write_barrier(obj: PyObjectRef) {
+pub fn dict_write_barrier(obj: PyObjectRef) {
     // `FixedObjectArray::set_ref`: inspect TRACK_YOUNG_PTRS inline and
     // enter the barrier only while the old holder still needs to be
     // remembered. The dict body is remembered for the `dstorage` field
@@ -1737,6 +1765,21 @@ pub unsafe fn w_dict_get_strategy(
     }
     let dict = &*(obj as *const W_DictObject);
     dict.dstrategy.imp
+}
+
+/// `DictStrategyRef.kind` on `W_DictObject.dstrategy` /
+/// `W_ModuleDictObject.mstrategy` — a getfield, not a vtable
+/// `strategy_kind` call (`strategy_is`).
+///
+/// # Safety
+/// `obj` must be a valid `W_DictObject` or `W_ModuleDictObject`.
+#[inline]
+pub unsafe fn w_dict_strategy_kind(obj: PyObjectRef) -> StrategyKind {
+    if is_module_dict(obj) {
+        let strat_ptr = (*(obj as *const W_ModuleDictObject)).mstrategy;
+        return (*strat_ptr).kind;
+    }
+    (*(obj as *const W_DictObject)).dstrategy.kind
 }
 
 /// `pypy/objspace/std/dictmultiobject.py W_DictMultiObject.set_strategy`
@@ -2829,8 +2872,14 @@ pub unsafe fn w_module_dict_strategy_or_null(
 /// the comparison is only performed against the SAME dict the iterator
 /// was opened on.
 ///
+/// Residual: the id is the address of the strategy, and
+/// `jtransform.py rewrite_op_cast_ptr_to_adr` has no look-inside form for
+/// the address of a GC pointer (`bhimpl_cast_ptr_to_int` takes a tagged
+/// immediate only).
+///
 /// # Safety
 /// `obj` must point to a valid dict (W_DictObject or W_ModuleDictObject).
+#[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_strategy_id(obj: PyObjectRef) -> usize {
     if is_module_dict(obj) {
         let m = &*(obj as *const W_ModuleDictObject);

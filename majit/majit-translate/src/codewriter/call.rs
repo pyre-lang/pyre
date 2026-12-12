@@ -6096,6 +6096,14 @@ pub struct StructLayout {
 pub type StructLayoutTable =
     std::rc::Rc<std::cell::RefCell<HashMap<majit_ir::descr::StructId, std::rc::Rc<StructLayout>>>>;
 
+/// Physical header storage and the source fact behind its annotation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeVecFieldLayout {
+    pub offset: usize,
+    pub optional: bool,
+    pub declared: bool,
+}
+
 /// Single field within a `StructLayout`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructFieldLayout {
@@ -7968,6 +7976,64 @@ impl CallControl {
         self.struct_fields.field_type(owner, field_name)
     }
 
+    /// Native storage reserved for a by-value RustVec header. The source
+    /// field fact survives its pointer annotation; `heaptracker.all_fielddescrs`
+    /// and field accesses must flatten the same physical words.
+    pub(crate) fn native_vec_field_layout(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Option<NativeVecFieldLayout> {
+        if let Some((outer, inner)) = name.split_once('.') {
+            let layout = self.struct_layout_for(owner)?;
+            let field = layout.fields.iter().find(|field| field.name == outer)?;
+            if field.flag != majit_ir::descr::ArrayFlag::Struct {
+                return None;
+            }
+            let row = self
+                .struct_field_entries(owner)?
+                .iter()
+                .find(|row| row.name == outer)?;
+            let mut inner = self.native_vec_field_layout(&row.ty, inner)?;
+            inner.offset += field.offset;
+            return Some(inner);
+        }
+        let row = self
+            .struct_field_entries(owner)?
+            .iter()
+            .find(|row| row.name == name)?;
+        let word = crate::layout::target_word_size();
+        let optional = row.native_vec.or_else(|| {
+            let ty = row.ty.trim_start();
+            if ty.starts_with(['&', '*']) {
+                return None;
+            }
+            if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(ty, word).is_some() {
+                Some(true)
+            } else {
+                majit_ir::rvec::rust_vec_item_kind_for_spelling(ty, word).map(|_| false)
+            }
+        })?;
+        let layout = self.struct_layout_for(owner)?;
+        let offset = layout
+            .fields
+            .iter()
+            .find(|field| field.name == name)?
+            .offset;
+        let end = layout
+            .fields
+            .iter()
+            .filter(|field| field.offset > offset)
+            .map(|field| field.offset)
+            .min()
+            .unwrap_or(layout.size);
+        (end >= offset + 3 * word).then_some(NativeVecFieldLayout {
+            offset,
+            optional,
+            declared: row.native_vec.is_some(),
+        })
+    }
+
     /// RPython: ordered `STRUCT._names` + field types for descriptor layout
     /// reconstruction. The order is required to reproduce
     /// `symbolic.get_field_token()`.
@@ -8902,6 +8968,12 @@ impl CallControl {
         if let Some(hit) = self.interior_ptr_fielddescrof(owner_root, field_name) {
             return Some(hit);
         }
+        // `rclass.InstanceRepr._get_field` walks `rbase` after `cast_pointer`,
+        // so `cpu.fielddescrof` is keyed on the BASE STRUCT.
+        let (owner_root, owner_id) = crate::codewriter::assembler::fielddescrof_enum_base_owner(
+            self, field_name, owner_root, owner_id,
+        );
+        let owner_root = owner_root.as_str();
         let fields = self.struct_fields.fields.get(owner_root).or_else(|| {
             // `Entry<K,V>` reuses the template rows. Other `<…>` owners
             // keep their own registration; falling back there numbers a
@@ -8914,69 +8986,87 @@ impl CallControl {
         })?;
         let mut offset: usize = 0;
         let mut leaf = None;
-        for row in fields {
-            let fname = &row.name;
-            let fty = &row.ty;
-            let layout_size = self
-                .struct_layout_for(fty)
-                .map(|layout| layout.size)
-                .filter(|&s| s > 0);
-            let (flag, ir_type, field_size) =
-                get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
-            // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
-            // open with `if FIELD is lltype.Void: continue`, so a zero-sized
-            // field is in neither the descr list nor the positional census.
-            // Matching one here is the single way this walk and the walker
-            // `field_pos_in` calls can disagree about what a field is: the
-            // mint would ask for a number the census refuses to assign.
-            // `()` / `PhantomData` reach this arm as a `()`-payload enum
-            // variant's `__pos_<i>` row.
-            if ir_type == majit_ir::value::Type::Void {
-                continue;
+        if let Some((base_field, suffix)) = field_name.rsplit_once(".__native_word_")
+            && let Ok(part) = suffix.parse::<usize>()
+            && let Some(native) = self.native_vec_field_layout(owner_root, base_field)
+        {
+            let word = crate::layout::target_word_size();
+            let vec = crate::vec_layout::layout_for_word(word);
+            if [vec.cap_offset, vec.ptr_offset, vec.len_offset].contains(&part) {
+                leaf = Some((
+                    majit_ir::descr::ArrayFlag::Unsigned,
+                    majit_ir::value::Type::Int,
+                    word,
+                    native.offset + part,
+                ));
             }
-            if fname == "typeptr" {
-                // heaptracker.py:102-103: `if name == 'typeptr': continue`
-                continue;
-            }
-            // heaptracker.py:108-110: a by-value nested struct field is not
-            // itself a leaf descr — `get_fielddescr_index_in` recurses into
-            // it, so it contributes its inner leaves' bytes, never matching
-            // as this `field_name` (an inner-field access resolves on the
-            // inner struct directly).  Checked before the name match to
-            // mirror the upstream `elif isinstance(FIELD, lltype.Struct)`
-            // ordering.  A pointer-to-struct field has a `*`/`&`/`Box<…>`
-            // type string, so `is_known_struct` is false and it stays a
-            // single pointer leaf.
-            if self.is_known_struct(fty) {
-                // Dotted `outer.inner` on the GC owner names a leaf of a
-                // by-value nested struct. Geometry is the flattened
-                // offset (`heaptracker.py all_fielddescrs`). The mint
-                // tail rekeys an offset-zero first-field leaf as
-                // `(Parent, x)` (`descr.py get_field_descr`).
-                if let Some(tail) = field_name
-                    .strip_prefix(fname.as_str())
-                    .and_then(|rest| rest.strip_prefix('.'))
-                    && let Some((flag, ir_type, field_size, inner)) =
-                        self.nested_struct_leaf(fty, tail)
-                {
-                    let at = self
-                        .layout_field_offset(
-                            owner_id.or_else(|| majit_ir::descr::struct_id_for_name(owner_root)),
-                            owner_root,
-                            fname,
-                        )
-                        .unwrap_or(offset);
-                    leaf = Some((flag, ir_type, field_size, at.saturating_add(inner)));
+        }
+        if leaf.is_none() {
+            for row in fields {
+                let fname = &row.name;
+                let fty = &row.ty;
+                let layout_size = self
+                    .struct_layout_for(fty)
+                    .map(|layout| layout.size)
+                    .filter(|&s| s > 0);
+                let (flag, ir_type, field_size) =
+                    get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
+                // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
+                // open with `if FIELD is lltype.Void: continue`, so a zero-sized
+                // field is in neither the descr list nor the positional census.
+                // Matching one here is the single way this walk and the walker
+                // `field_pos_in` calls can disagree about what a field is: the
+                // mint would ask for a number the census refuses to assign.
+                // `()` / `PhantomData` reach this arm as a `()`-payload enum
+                // variant's `__pos_<i>` row.
+                if ir_type == majit_ir::value::Type::Void {
+                    continue;
+                }
+                if fname == "typeptr" {
+                    // heaptracker.py `get_fielddescr_index_in`: `if name == 'typeptr': continue`
+                    continue;
+                }
+                // heaptracker.py `get_fielddescr_index_in`: a by-value nested struct field is not
+                // itself a leaf descr — `get_fielddescr_index_in` recurses into
+                // it, so it contributes its inner leaves' bytes, never matching
+                // as this `field_name` (an inner-field access resolves on the
+                // inner struct directly).  Checked before the name match to
+                // mirror the upstream `elif isinstance(FIELD, lltype.Struct)`
+                // ordering.  A pointer-to-struct field has a `*`/`&`/`Box<…>`
+                // type string, so `is_known_struct` is false and it stays a
+                // single pointer leaf.
+                if self.is_known_struct(fty) {
+                    // Dotted `outer.inner` on the GC owner names a leaf of a
+                    // by-value nested struct. Geometry is the flattened
+                    // offset (`heaptracker.py all_fielddescrs`). The mint
+                    // tail rekeys an offset-zero first-field leaf as
+                    // `(Parent, x)` (`descr.py get_field_descr`).
+                    if let Some(tail) = field_name
+                        .strip_prefix(fname.as_str())
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        && let Some((flag, ir_type, field_size, inner)) =
+                            self.nested_struct_leaf(fty, tail)
+                    {
+                        let at = self
+                            .layout_field_offset(
+                                owner_id
+                                    .or_else(|| majit_ir::descr::struct_id_for_name(owner_root)),
+                                owner_root,
+                                fname,
+                            )
+                            .unwrap_or(offset);
+                        leaf = Some((flag, ir_type, field_size, at.saturating_add(inner)));
+                        break;
+                    }
+                    offset = offset.saturating_add(compute_struct_size(self, fty));
+                    continue;
+                }
+                if fname == field_name {
+                    leaf = Some((flag, ir_type, field_size, offset));
                     break;
                 }
-                offset = offset.saturating_add(compute_struct_size(self, fty));
-                continue;
+                offset = offset.saturating_add(field_size);
             }
-            if fname == field_name {
-                leaf = Some((flag, ir_type, field_size, offset));
-                break;
-            }
-            offset = offset.saturating_add(field_size);
         }
         let (flag, ir_type, field_size, offset) = leaf?;
         // `heaptracker.py all_fielddescrs` + `descr.py get_field_descr`:
@@ -9108,7 +9198,10 @@ impl CallControl {
                     })
             })
             .unwrap_or((flag, ir_type, field_size));
-        let rank = self.field_immutability(Some(owner_root), field_name);
+        let rank_field = field_name
+            .rsplit_once(".__native_word_")
+            .map_or(field_name, |(base, _)| base);
+        let rank = self.field_immutability(Some(owner_root), rank_field);
         // descr.py get_field_descr is_pure = STRUCT._immutable_field(fieldname) != False
         let is_immutable = rank.is_some();
         let is_quasi_immutable = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
@@ -13022,11 +13115,35 @@ impl CallControl {
         self.declared_graph_result_type(&graph)
     }
 
+    /// `rtyper.py` `getcallable` derives FUNC.RESULT from the annotated
+    /// graph's return variable. A looked-inside borrowed scalar can lower
+    /// to its value word while the native residual signature remains Ref.
+    /// Use that same variable as `flatten.py` `make_return`; an untyped or
+    /// impossible return still needs the declared callable contract.
+    pub(crate) fn inline_result_type_for_target(&self, target: &CallTarget) -> Option<Type> {
+        let (_, graph) = self.target_to_path_and_graph(target)?;
+        let result = graph.block(graph.returnblock).inputargs.first();
+        match result.map(FunctionGraph::concretetype_of) {
+            Some(crate::model::ConcreteType::Signed) => Some(Type::Int),
+            Some(crate::model::ConcreteType::GcRef) => Some(Type::Ref),
+            Some(crate::model::ConcreteType::Float) => Some(Type::Float),
+            _ => self.declared_graph_result_type(&graph),
+        }
+    }
+
     /// `call.py getcalldescr` reads `FUNC.RESULT`, including the pointee's
     /// `_gckind`. A frontend `ref` token also needs its declared class root
     /// to distinguish a raw Struct pointer from a GC reference.
+    /// Look-inside aggregate graphs leave `return_type` unstamped
+    /// (`func_result_kind` follows the CFG) while `residual_return_type`
+    /// still holds the FUNC.RESULT token; fall back the same way
+    /// [`Self::declared_result_argclass`] does so a Void-stamped dest
+    /// (`rpbc.py SingleFrozenPBCRepr`) still sees the native Ref RESULT.
     fn declared_graph_result_type(&self, graph: &FunctionGraph) -> Option<Type> {
-        let declared = graph.return_type.as_ref()?;
+        let declared = graph
+            .return_type
+            .as_ref()
+            .or(graph.residual_return_type.as_ref())?;
         self.declared_graph_result_type_of(graph, declared)
     }
 
@@ -13504,10 +13621,11 @@ fn calldescr_type_of_value_type(
             if crate::front::llbc_hints::alloc_flavor_raw_contains(
                 raw_alloc_flavor_structs,
                 name,
-            ) =>
+            ) || crate::front::mir::is_root_scope_class_root(name) =>
         {
             // `history.getkind` of a raw `Ptr` is int (`rclass.py getgcflavor`).
-            // Front stays `Ref(Some(flavor))`.
+            // Front stays `Ref(Some(flavor))`. `RootScope` is the same
+            // save_point address word (`llmemory.Address`).
             Some(Type::Int)
         }
         // `Str` / `StringBuilder` are GC pointers (`getkind` → `'ref'`).
@@ -16082,6 +16200,15 @@ impl CallControl {
         if hinted(|f| f.close_stack) {
             return true;
         }
+        if crate::model::is_unknown_indirect_call_path(spelled)
+            || crate::model::is_unknown_indirect_call_path(path)
+        {
+            // CollectAnalyzer.top_result (`graphanalyze.py` `indirect_call`
+            // with graphs=None). Other analyzers still walk `__dyn_call` as
+            // an external graphless call until it lowers to
+            // `IndirectCall(graphs=None)`.
+            return true;
+        }
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
             None => {
@@ -16172,6 +16299,11 @@ impl CallControl {
                         // a recurse / graphless `canmallocgc` mark.
                         OpKind::Call { target, .. }
                             if is_lltype_malloc_varsize_clear_target(target) =>
+                        {
+                            break 'walk true;
+                        }
+                        OpKind::Call { target, .. }
+                            if crate::model::is_unknown_indirect_call_target(target) =>
                         {
                             break 'walk true;
                         }
@@ -16497,10 +16629,12 @@ impl CallControl {
                     // call.py `getcalldescr`: RESULT != FUNC.RESULT raises.
                     // `return_type` stays `None` for ordinary aggregate fns
                     // (`front::mir` leaves the Charon `TyRef::Deduplicated`
-                    // unresolved). That absence is not `lltype.Void`; treating
-                    // it as Void panics `compare_slot_rest` (call result `Ref`,
-                    // stamp missing). Unit and scalar stamps, when present,
-                    // are checked.
+                    // unresolved). `declared_graph_result_type` then reads
+                    // `residual_return_type` (`FUNC.RESULT`). Absence of
+                    // both is not `lltype.Void`; treating that as Void
+                    // panics `compare_slot_rest` (call result `Ref`, stamp
+                    // missing). Unit, scalar, and residual stamps, when
+                    // present, are checked.
                     // `Result<T, E>` is the success type `T` (`FUNC.RESULT`).
                     if let Some(expected_result) = self.declared_graph_result_type(&graph)
                         && result_type != expected_result
@@ -16533,11 +16667,12 @@ impl CallControl {
                              kinds {arg_types:?}",
                         );
                     }
-                    // Same conditional as the Direct arm: an unstamped
-                    // `return_type` is not `FUNC.RESULT`. Ordinary aggregate
-                    // graphs and the prebuilt eval hook (`register_eval_override`,
-                    // `plain_eval_fn_addr`) stay unstamped; mapping that
-                    // absence to `Void` disagrees with the call's `Ref`.
+                    // Same conditional as the Direct arm: absence of both
+                    // `return_type` and `residual_return_type` is not
+                    // `FUNC.RESULT`. Ordinary aggregate graphs and the
+                    // prebuilt eval hook (`register_eval_override`,
+                    // `plain_eval_fn_addr`) stay unstamped on
+                    // `return_type`; the residual token is FUNC.RESULT.
                     if let Some(expected_result) = self.declared_graph_result_type(&witness_graph)
                         && result_type != expected_result
                     {
@@ -17373,6 +17508,49 @@ impl CallControl {
         tag: RwTag,
         field: &crate::model::FieldDescriptor,
     ) -> ReadWriteEffects {
+        if let Some(owner) = field.owner_root.as_deref()
+            && self.native_vec_field_layout(owner, &field.name).is_some()
+        {
+            // An inline native `Vec`/`Option<Vec>` field is lowered into three
+            // per-word scalar descriptors (`assembler.rs`
+            // `bh_all_field_specs_for_struct_into`, `jtransform.rs`
+            // `rewrite_native_vec_store` / `rewrite_native_vec_read`). Record
+            // those three word fields so `OptHeap` invalidates cached word
+            // loads across residual calls that rewrite the field (such as
+            // `Arguments::freeze_gc_arrays`).
+            let vec = crate::vec_layout::layout_for_word(crate::layout::target_word_size());
+            let mut result = ReadWriteEffects::bottom_result();
+            for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                let word_name = format!("{}.__native_word_{part}", field.name);
+                let index = self
+                    .descr_indices
+                    .field_index(&field.owner_root, &word_name);
+                result.insert(
+                    RwKey::field(tag, index, field.owner_id),
+                    RwOperand::Field {
+                        owner_root: field.owner_root.clone(),
+                        owner_id: field.owner_id,
+                        name: word_name,
+                    },
+                );
+            }
+            for (outer, dotted) in self.by_value_embedding_leaves(owner, &field.name) {
+                let owner_root = Some(outer);
+                for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                    let word_name = format!("{dotted}.__native_word_{part}");
+                    let index = self.descr_indices.field_index(&owner_root, &word_name);
+                    result.insert(
+                        RwKey::field(tag, index, None),
+                        RwOperand::Field {
+                            owner_root: owner_root.clone(),
+                            owner_id: None,
+                            name: word_name,
+                        },
+                    );
+                }
+            }
+            return result;
+        }
         let index = self
             .descr_indices
             .field_index(&field.owner_root, &field.name);
@@ -17414,6 +17592,23 @@ impl CallControl {
         // the GC owner storing that struct inline.
         leaves.extend(self.by_value_embedding_leaves(owner, &field.name));
         for (outer, dotted) in leaves {
+            if self.native_vec_field_layout(&outer, &dotted).is_some() {
+                let vec = crate::vec_layout::layout_for_word(crate::layout::target_word_size());
+                let owner_root = Some(outer);
+                for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                    let word_name = format!("{dotted}.__native_word_{part}");
+                    let index = self.descr_indices.field_index(&owner_root, &word_name);
+                    result.insert(
+                        RwKey::field(tag, index, None),
+                        RwOperand::Field {
+                            owner_root: owner_root.clone(),
+                            owner_id: None,
+                            name: word_name,
+                        },
+                    );
+                }
+                continue;
+            }
             let owner_root = Some(outer);
             let index = self.descr_indices.field_index(&owner_root, &dotted);
             result.insert(
@@ -19248,6 +19443,24 @@ pub(crate) fn get_type_flag_known(
                 crate::layout::target_word_size(),
             )
         }
+        // `RustVecRepr`: `Option` of a one-word-item Vec is the nullable
+        // header address (`None` is 0). `descr.py get_type_flag` of that
+        // raw Ptr is FLAG_UNSIGNED. Qualified
+        // `core::option::Option<Vec<…>>` misses the `Option<` prefix the
+        // same way `core::option::Option<*mut T>` did, and must not fall
+        // through to FLAG_STRUCT of the host 24-byte niche.
+        s if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+            s,
+            crate::layout::target_word_size(),
+        )
+        .is_some() =>
+        {
+            (
+                ArrayFlag::Unsigned,
+                majit_ir::value::Type::Int,
+                crate::layout::target_word_size(),
+            )
+        }
         // A `&dyn Trait` / `Box<dyn Trait>` field is two words: the data
         // pointer and the vtable (metadata) pointer. A one-word descr would
         // keep only the data word, and `ptr_metadata` would then load a
@@ -19273,9 +19486,28 @@ pub(crate) fn get_type_flag_known(
         }
         // Zero-sized types occupy no storage (`_names_without_voids`).
         // Before the `Option<` pointer arm so `Option<!>` /
-        // `Option<Never>` / `Option<Infallible>` is Void;
-        // `Option<*const T>` keeps FLAG_POINTER (`get_type_flag`).
+        // `Option<Never>` / `Option<Infallible>` is Void; a pointer to
+        // an uninhabited type is not itself uninhabited.
         s if type_str_leaf_is_void_zst(s) => (ArrayFlag::Void, majit_ir::value::Type::Void, 0),
+        // Native `Option<*mut T>` of a thin ADT pointer has a tag:
+        // a raw pointer has no null niche. The erased JIT field is a
+        // pointer, not a Rust Option. As in `descr.py get_type_flag`,
+        // the result follows the storage type, not how it was named.
+        s if crate::front::result_exc::option_of_thin_raw_ptr_spelling(s) => (
+            ArrayFlag::Struct,
+            majit_ir::value::Type::Int,
+            2 * crate::layout::target_word_size(),
+        ),
+        // Other raw-pointer Options carry layout facts from the caller
+        // (for example VOIDP or a fat payload). Leaving them to the same
+        // fallback prevents a bare `Option` from guessing a Ref field.
+        s if crate::front::result_exc::option_spelling_payload(s).is_some_and(|p| {
+            let p = p.trim();
+            p.starts_with("*mut ") || p.starts_with("*const ")
+        }) =>
+        {
+            return None;
+        }
         // RPython: isinstance(TYPE, lltype.Ptr) and TYPE.TO._gckind == 'gc' → FLAG_POINTER
         s if s.starts_with('&')
             || s.starts_with("Box<")
@@ -23282,6 +23514,76 @@ mod tests {
             .expect("len");
         assert_eq!(len.flag, ArrayFlag::Unsigned);
         assert_eq!(len.size, word);
+    }
+
+    /// Charon host offsets of `Arguments` keep `keyword_names_w` at 24
+    /// when the classified field is the one-word header address. The
+    /// sequential pack of three 8-byte words would place the bools at 24.
+    #[test]
+    fn apply_exact_layout_keeps_option_of_rust_vec_at_host_offsets() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let rows = [
+            ("arguments_w".into(), "Vec<PyObjectRef>".into()),
+            (
+                "keyword_names_w".into(),
+                "core::option::Option<alloc::vec::Vec<PyObjectRef>>".into(),
+            ),
+            (
+                "keywords_w".into(),
+                "core::option::Option<alloc::vec::Vec<PyObjectRef>>".into(),
+            ),
+            ("has_keywords".into(), "bool".into()),
+            ("has_starstar".into(), "bool".into()),
+        ];
+        let empty_known = std::collections::HashSet::new();
+        let empty_sizes = std::collections::HashMap::new();
+        let mut layout = StructLayout::from_type_strings(
+            &rows,
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        layout.apply_exact_layout(
+            &rows,
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [
+                    ("arguments_w".to_string(), 0u64),
+                    ("keyword_names_w".to_string(), 24),
+                    ("keywords_w".to_string(), 48),
+                    ("has_keywords".to_string(), 72),
+                    ("has_starstar".to_string(), 73),
+                ],
+            )),
+            Some(80),
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+        let field = |name: &str| {
+            layout
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let names = field("keyword_names_w");
+        assert_eq!(names.offset, 24);
+        assert_eq!(names.size, word);
+        assert_eq!(names.flag, ArrayFlag::Unsigned);
+        assert_eq!(names.field_type, majit_ir::value::Type::Int);
+        let keywords = field("keywords_w");
+        assert_eq!(keywords.offset, 48);
+        assert_eq!(keywords.size, word);
+        assert_eq!(keywords.flag, ArrayFlag::Unsigned);
+        let has_keywords = field("has_keywords");
+        assert_eq!(has_keywords.offset, 72);
+        assert_eq!(layout.size, 80);
     }
 
     /// `char` is `lltype.UniChar`: unsigned, int-banked, 4 bytes.
@@ -32107,6 +32409,60 @@ mod tests {
     }
 
     #[test]
+    fn inline_call_uses_annotated_return_not_residual_token() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["borrowed_scalar"]);
+        let mut callee = FunctionGraph::new("borrowed_scalar");
+        callee.residual_return_type = Some("ref".into());
+        let ret = callee
+            .push_op_var(callee.startblock, OpKind::ConstInt(42), true)
+            .unwrap();
+        callee.set_return(callee.startblock, Some(ret));
+        let returnvar = &callee.block(callee.returnblock).inputargs[0];
+        FunctionGraph::set_concretetype_of_inline(returnvar, crate::model::ConcreteType::Signed);
+        cc.register_function_graph(path.clone(), callee);
+        cc.add_candidate_graph(path);
+        let target = CallTarget::function_path(["borrowed_scalar"]);
+        assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Ref));
+        assert_eq!(cc.inline_result_type_for_target(&target), Some(Type::Int));
+        let mut caller = FunctionGraph::new("borrowed_scalar_caller");
+        let result = caller
+            .push_op_var(
+                caller.startblock,
+                OpKind::Call {
+                    target,
+                    args: vec![],
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        caller.set_return(caller.startblock, Some(result.clone()));
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        assert!(
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::InlineCall {
+                        result_kind: 'i',
+                        ..
+                    }
+                ))
+        );
+        assert_eq!(
+            FunctionGraph::concretetype_of(&result),
+            crate::model::ConcreteType::Signed
+        );
+    }
+
+    #[test]
     fn declared_result_argclass_uses_residual_func_result_when_return_type_unstamped() {
         let mut cc = CallControl::new();
         let path = CallPath::from_segments(["str_repeat"]);
@@ -32130,6 +32486,11 @@ mod tests {
         cc.register_function_graph(path.clone(), graph);
         assert_eq!(cc.declared_result_argclass(&path), Some('r'));
         assert_eq!(cc.calldescr_abi_for_path(&path), Some("ww>w".into()));
+        assert_eq!(
+            cc.declared_result_type_for_target(&CallTarget::function_path(["str_repeat"])),
+            Some(Type::Ref),
+            "unstamped return_type still publishes residual FUNC.RESULT"
+        );
 
         let none_path = CallPath::from_segments(["unstamped_no_result"]);
         cc.register_function_graph(none_path.clone(), simple_graph("unstamped_no_result"));
@@ -33543,6 +33904,65 @@ mod tests {
             "effectinfo.py:417-418 — the same allocation answers \
              `RandomEffectsAnalyzer` False, so an elidable caller stays legal"
         );
+    }
+
+    /// A graph that residualizes `Call(__dyn_call)` is CollectAnalyzer
+    /// top (`graphanalyze.py` `indirect_call` graphs=None) with no
+    /// `canmallocgc` mark, and RandomEffectsAnalyzer still answers False.
+    #[test]
+    fn a_graph_that_residualizes_unknown_indirect_collects_without_random_effects() {
+        let holder = CallPath::from_segments(["holder"]);
+        let mut graph = FunctionGraph::new("holder");
+        let start = graph.startblock;
+        graph.blocks[start.0]
+            .operations
+            .push(direct_call_op(CallTarget::function_path([
+                crate::model::UNKNOWN_INDIRECT_CALL,
+            ])));
+        graph.set_return(start, None);
+
+        let mut cc = CallControl::new();
+        cc.register_function_graph(holder.clone(), graph);
+
+        assert!(
+            cc.analyze_can_collect(&holder, &mut CallTracker::new(), &mut new_analyzed_calls()),
+            "CollectAnalyzer.top_result for unknown-target indirect_call"
+        );
+        assert!(
+            !cc.analyze_random_effects(&holder, &mut CallTracker::new(), &mut new_analyzed_calls()),
+            "RandomEffectsAnalyzer still walks `__dyn_call` as an external graphless call"
+        );
+
+        let placeholder = CallPath::from_segments([crate::model::UNKNOWN_INDIRECT_CALL]);
+        assert!(
+            cc.analyze_can_collect(
+                &placeholder,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "the placeholder path itself is CollectAnalyzer top"
+        );
+        assert!(
+            !cc.analyze_random_effects(
+                &placeholder,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "the placeholder path is not RandomEffects"
+        );
+
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["holder"])),
+            Vec::new(),
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert!(descr.extra_info.can_collect);
+        assert_ne!(descr.extra_info.extraeffect, ExtraEffect::RandomEffects);
     }
 
     /// A registered funcobj whose build produced no graph is
@@ -35937,9 +36357,121 @@ mod tests {
             void,
             "PhantomData leaf rule"
         );
-        let (ptr_flag, ptr_ty, _) = get_type_flag("Option<*const Infallible>", &empty);
-        assert_eq!(ptr_flag, ArrayFlag::Pointer);
-        assert_eq!(ptr_ty, Type::Ref);
+        let tagged = (
+            ArrayFlag::Struct,
+            Type::Int,
+            2 * crate::layout::target_word_size(),
+        );
+        for spelling in [
+            "Option<*const Infallible>",
+            "core::option::Option<*const core::convert::Infallible>",
+        ] {
+            assert_eq!(get_type_flag(spelling, &empty), tagged, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn native_raw_pointer_option_is_tagged_regardless_of_qualification() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let tagged = (ArrayFlag::Struct, Type::Int, 2 * word);
+        for spelling in [
+            "Option<*mut PyObject>",
+            "core::option::Option<*mut PyObject>",
+            "option::Option<*mut object::PyObject>",
+            "std::option::Option<*mut PyObject>",
+            "Option<*mut PyFrame>",
+            "core::option::Option<*mut pyframe::PyFrame>",
+        ] {
+            assert_eq!(
+                get_type_flag_known(spelling, &empty),
+                Some(tagged),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_raw_pointer_options_use_the_same_recorded_layout() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let tagged = (ArrayFlag::Struct, Type::Int, 2 * word);
+        for spelling in ["Option<*mut u8>", "core::option::Option<*mut u8>"] {
+            assert_eq!(get_type_flag_known(spelling, &empty), None, "{spelling}");
+            assert_eq!(
+                get_type_flag_with_size(spelling, &empty, Some(2 * word)),
+                tagged,
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn positional_overlay_projects_its_option_payload_before_layout() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        for shape in [
+            "Tuple<Option<*mut PyObject>,core::option::Option<*mut PyObject>>",
+            "Array<Option<PyObjectRef>;2>",
+        ] {
+            let (rows, _) = crate::front::mir::positional_shape_metadata(shape).unwrap();
+            let fields: Vec<_> = rows.into_iter().map(|row| (row.name, row.ty)).collect();
+            let layout = StructLayout::from_type_strings(
+                &fields,
+                &empty,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &empty,
+                &Default::default(),
+            );
+            assert_eq!(layout.fields.len(), 2);
+            for (index, field) in layout.fields.iter().enumerate() {
+                assert_eq!(
+                    (field.offset, field.flag, field.field_type, field.size),
+                    (index * word, ArrayFlag::Pointer, Type::Ref, word),
+                    "{shape}",
+                );
+            }
+        }
+        // Result::Ok and ControlFlow::Continue shells use this same
+        // projection; do not classify the original Rust declaration as
+        // a pointer merely because it spells the same payload.
+        let spelling = "core::option::Option<*mut PyObject>";
+        assert_eq!(
+            crate::front::mir::positional_field_type(spelling),
+            "*mut PyObject"
+        );
+        assert_eq!(
+            get_type_flag_known(spelling, &empty),
+            Some((ArrayFlag::Struct, Type::Int, 2 * word))
+        );
+    }
+
+    #[test]
+    fn erased_optional_frame_anchor_is_a_gc_pointer_field() {
+        use crate::front::mir::frame_anchor::field_spelling_frame_ptr;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let frame_ptr =
+            field_spelling_frame_ptr("core::option::Option<pyre_interpreter::eval::FrameAnchor>")
+                .unwrap();
+        assert_eq!(
+            get_type_flag_known(frame_ptr, &empty),
+            Some((ArrayFlag::Pointer, Type::Ref, word))
+        );
     }
 
     /// A one-word-item Vec field is `Ptr(Struct(raw) "RustVec")`
@@ -35962,6 +36494,35 @@ mod tests {
                 "{spelling}"
             );
         }
+    }
+
+    /// `Option` of a one-word-item Vec is the nullable `RustVec` header
+    /// address, for all spellings of the same type.
+    /// `Option<Vec<ObjectRef>>` stays the one-word overlay.
+    #[test]
+    fn option_of_rust_vec_is_int_banked_header_address() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let expected = (ArrayFlag::Unsigned, Type::Int, word);
+        let empty = HashSet::new();
+        for spelling in [
+            "Option<Vec<PyObjectRef>>",
+            "core::option::Option<alloc::vec::Vec<PyObjectRef>>",
+            "option::Option<Vec<PyObjectRef>>",
+        ] {
+            assert_eq!(
+                get_type_flag_known(spelling, &empty),
+                Some(expected),
+                "{spelling}"
+            );
+            assert_eq!(get_type_flag(spelling, &empty), expected, "{spelling}");
+        }
+        assert_eq!(
+            get_type_flag_known("Option<Vec<ObjectRef>>", &empty),
+            Some((ArrayFlag::Pointer, Type::Ref, word))
+        );
     }
 
     /// `StructLayout::from_type_strings` / `fielddescrof` consume the
@@ -42558,5 +43119,67 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(converted_raise("da", graph), CanRaise::No);
+    }
+
+    #[test]
+    fn native_vec_readwrite_struct_result_expands_three_word_descrs() {
+        use crate::front::semantic::FieldRow;
+        let word = crate::layout::target_word_size();
+        let owner = "fixture::EffectNativeVec";
+        let mut cc = CallControl::new();
+        let mut registry = crate::front::StructFieldRegistry::default();
+        registry.fields.insert(
+            owner.into(),
+            vec![
+                FieldRow::named("items", "Option<Vec<*mut u8>>").with_native_vec(Some(true)),
+                FieldRow::named("tail", "usize"),
+            ],
+        );
+        cc.set_struct_fields(registry);
+        let mut layout = StructLayout::from_type_strings(
+            &[
+                ("items".into(), "usize".into()),
+                ("tail".into(), "usize".into()),
+            ],
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        layout.fields[1].offset = 3 * word;
+        layout.size = 4 * word;
+        cc.set_struct_layout(majit_ir::descr::StructId::from_canonical(owner), layout);
+
+        let field = crate::model::FieldDescriptor::new("items", Some(owner.into()));
+        let rw = cc.readwrite_struct_result(RwTag::Struct, &field);
+        let ReadWriteEffects::Set(entries) = rw else {
+            panic!("expected concrete ReadWriteEffects::Set");
+        };
+        let mut names: Vec<String> = entries
+            .values()
+            .filter_map(|op| match op.as_ref() {
+                RwOperand::Field { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        let mut expected: Vec<String> = [0, word, 2 * word]
+            .into_iter()
+            .map(|part| format!("items.__native_word_{part}"))
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+
+        for (index, part) in [0, word, 2 * word].into_iter().enumerate() {
+            let name = format!("items.__native_word_{part}");
+            let (descr, _) = cc
+                .fielddescrof_concrete(0, owner, None, &name)
+                .unwrap_or_else(|| panic!("fielddescrof_concrete must resolve {name}"));
+            let field_descr = descr.as_field_descr().expect("field descr");
+            assert_eq!(field_descr.offset(), part);
+            assert_eq!(field_descr.index_in_parent(), index);
+        }
     }
 }

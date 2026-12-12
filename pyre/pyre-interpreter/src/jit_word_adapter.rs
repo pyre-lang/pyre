@@ -150,6 +150,16 @@ impl<T> JitWordRet for Option<NonNull<T>> {
     }
 }
 
+/// `RustVecRepr` represents an owned vector by the address of its native
+/// three-word header. Transfer ownership to that raw header; generated
+/// field transfers and `ll_vec_free_*` use the same native layout.
+impl<T> JitWordRet for Vec<T> {
+    type Reg = i64;
+    fn into_reg(self) -> Self::Reg {
+        Box::into_raw(Box::new(self)) as usize as i64
+    }
+}
+
 /// Rebuild a shared reference from a residual register.
 impl<'a, T: Sized> JitWordArg for &'a T {
     type Reg = i64;
@@ -215,18 +225,39 @@ impl JitWordRet for crate::PyError {
     }
 }
 
-/// The residual word is the `PyErrorObject *`, which is the handle itself
-/// (the by-value dual of `JitWordRet for PyError`).  A `&PyError` /
-/// `&mut PyError` parameter borrows a handle rebuilt from the word; reading
-/// the word as `&*(word as *const PyError)` would take the object's
-/// `ob_type` for the handle.
+/// `annmodel.SomeInstance` with `can_be_None`: the carrier is a value,
+/// and None is the null pointer (`rclass.InstanceRepr.convert_const`).
+impl JitWordRet for Option<crate::PyError> {
+    type Reg = i64;
+
+    fn into_reg(self) -> Self::Reg {
+        self.map_or(0, JitWordRet::into_reg)
+    }
+}
+
+/// The residual word is `last_exc_value`: a `PyErrorObject *` or a
+/// `W_BaseException *`. `error_carrier_edges` `land_from_exc_object`
+/// rebuilds the carrier (`exceptiontransform.py` `except OperationError
+/// as e`). Reading the word as `&*(word as *const PyError)` would take a
+/// `W`'s `ob_type` for the handle, and a bare `from_raw` on a `W` would
+/// load `PyErrorObject.fmt_valuefmt_*` off the instance layout.
+///
+/// Wrap only a live application exception. An unstamped carrier (class
+/// word not `PYERROR_TYPE`) stays `from_raw`: `from_exc_cell` would treat
+/// it as a `W` and wrap it again.
 impl JitWordArg for crate::PyError {
     type Reg = i64;
 
     unsafe fn from_reg(reg: Self::Reg) -> Self {
-        crate::PyError(unsafe {
-            ::core::ptr::NonNull::new_unchecked(reg as usize as *mut pyre_object::PyObject)
-        })
+        let obj = reg as usize as pyre_object::PyObjectRef;
+        if !obj.is_null()
+            && unsafe { pyre_object::is_exception(obj) }
+            && !crate::error::is_pyerror_object(obj)
+        {
+            unsafe { crate::error::PyError::from_exc_object(obj) }
+        } else {
+            crate::error::PyError::from_raw(obj)
+        }
     }
 }
 
@@ -256,10 +287,53 @@ where
     }
 }
 
+/// Copy a one-word-item GcArray into a local `Vec<T>`.
+///
+/// A residual `&[T]` of machine-word `T` arrives as one Ref word: the
+/// length-headed array `emit_object_vec_gcarray_value` materializes via
+/// `gcarray_from_pyobject_vec` (`ItemsBlock` / `ITEMS_BLOCK_LEN_OFFSET` /
+/// `ITEMS_BLOCK_ITEMS_OFFSET`). A sub-slice is a fresh array
+/// (`try_lower_object_vec_shared_subslice` → `rtype_getslice` /
+/// `ll_listslice_startonly`), not an interior pointer plus a separate
+/// length.
+///
+/// The callee may collect, a nursery array can move, and a native
+/// caller's slice is non-moving memory; the copy gives the callee the
+/// same contract a native caller gives.
+///
+/// A null word is empty: `gcarray_from_pyobject_vec_jit_abi` returns
+/// null for a null vec pointer, and `gcarray_len` reads that as 0.
+pub unsafe fn gcarray_copy_items<T: Copy>(word: i64) -> Vec<T> {
+    let array = word as usize as *const pyre_object::GcTypedArray;
+    let len = pyre_object::gcarray_len(array);
+    if len == 0 {
+        return Vec::new();
+    }
+    // SAFETY: `len != 0` so the word is a live `ItemsBlock` / `GcTypedArray`;
+    // items start at `ITEMS_BLOCK_ITEMS_OFFSET` and are `len` words of `T`.
+    let items = (array as *const u8)
+        .add(pyre_object::ITEMS_BLOCK_ITEMS_OFFSET)
+        .cast::<T>();
+    core::slice::from_raw_parts(items, len).to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{JitWordArg, JitWordRet};
     use core::ptr::NonNull;
+
+    #[test]
+    fn owned_vec_result_transfers_all_native_header_words() {
+        let mut original = Vec::with_capacity(7);
+        original.extend([11usize, 23, 47]);
+        let items = original.as_ptr();
+        let capacity = original.capacity();
+        let word = original.into_reg();
+        let result = unsafe { Box::from_raw(word as usize as *mut Vec<usize>) };
+        assert_eq!(result.as_ptr(), items);
+        assert_eq!(result.capacity(), capacity);
+        assert_eq!(&**result, &[11, 23, 47]);
+    }
 
     #[test]
     fn i64_round_trip() {
@@ -304,6 +378,24 @@ mod tests {
     }
 
     #[test]
+    fn optional_error_residual_returns_the_value_without_raising() {
+        assert_eq!(None::<crate::PyError>.into_reg(), 0);
+        let err = crate::PyError::type_error("optional residual value");
+        let word = err.0.as_ptr() as usize as i64;
+        let previous = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get());
+        assert_eq!(Some(err).into_reg(), word);
+        assert_eq!(
+            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
+            previous
+        );
+        crate::call::set_call_error(crate::PyError::from_raw(word as _));
+        let addr = crate::residual_word_addr!(fn 0, crate::call::take_call_error);
+        let take: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
+        assert_eq!(take(), word);
+        assert_eq!(take(), 0);
+    }
+
+    #[test]
     fn pyerror_handle_arg_is_the_word() {
         let err = crate::PyError::type_error("x");
         let word = err.0.as_ptr() as usize as i64;
@@ -312,5 +404,21 @@ mod tests {
         }
         // `err` keeps the non-null PyError object alive while its handle is rebuilt.
         assert_eq!(object_of(&mut unsafe { JitWordArg::from_reg(word) }), word);
+    }
+
+    #[test]
+    fn pyerror_from_reg_wraps_a_w_baseexception() {
+        crate::typedef::init_typeobjects();
+        let roots = pyre_object::gc_roots::push_roots();
+        let w = pyre_object::interp_exceptions::w_exception_new_empty(
+            pyre_object::interp_exceptions::ExcKind::StopIteration,
+        );
+        let slot = roots.pin_roots(&[w]);
+        let w = roots.get(slot);
+        let mut err: crate::PyError = unsafe { JitWordArg::from_reg(w as usize as i64) };
+        assert!(crate::error::is_pyerror_object(err.0.as_ptr()));
+        assert_ne!(err.0.as_ptr() as usize, w as usize);
+        let value = err.to_exc_object();
+        assert_eq!(value, w);
     }
 }

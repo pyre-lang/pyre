@@ -1,5 +1,12 @@
 # pyre-check: spec-folds=builtin_locals
 # pyre-check: trace-shape=probe_direct:present=Jump
+# pyre-check: jitstats-band=loops_compiled=1,bridges_compiled=1,guard_failures=200
+# `sorted(d)` drains a 2-key dict through `list_extend_portal`, whose
+# `(Unicode, dict_keyiterator)` green alternates `count=1` and `count=2`.
+# Depending on whether platform startup (`os` / `site`) ran an even or odd
+# count of `(Unicode, dict_keyiterator)` steps, that green hits threshold on
+# `count=2` (entry-bridge + 1 extra bridge = 9/2/405 on macOS/wasm) or
+# `count=1` (direct loop = 8/1/205 on Linux/Windows).
 # `locals()` called from a function the tracer inlines must report the CALLEE's
 # own fastlocals, not the caller's.
 #

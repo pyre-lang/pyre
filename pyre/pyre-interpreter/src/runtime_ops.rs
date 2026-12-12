@@ -2057,6 +2057,29 @@ pub fn unpack_sequence_exact_tos(
     unpack_sequence_collected(seq, count, true)
 }
 
+/// Residual helper for `opcode_unpack_sequence` (`pyopcode.py UNPACK_SEQUENCE`
+/// -> `space.fixedview_unroll`): validates the exact item count and returns an
+/// array-backed `W_TupleObject` in TOS order so the caller's push loop uses no
+/// Rust `Vec` operations and reads items back without allocating.
+#[majit_macros::dont_look_inside]
+pub fn unpack_sequence_exact_tos_tuple(
+    seq: PyObjectRef,
+    count: usize,
+) -> Result<PyObjectRef, PyError> {
+    let items = unpack_sequence_collected(seq, count, true)?;
+    Ok(pyre_object::w_tuple_new_array_backed(items))
+}
+
+/// Read item `index` from an array-backed `W_TupleObject` returned by
+/// [`unpack_sequence_exact_tos_tuple`] or [`unpack_ex_slots_tuple`].
+///
+/// Mirrors `pyframe.py pushrevvalues` indexing the fixed-size `values_w` array.
+/// Array-backed tuples never box on item reads, so this cannot raise or collect.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn unpack_tuple_item(tuple: PyObjectRef, index: usize) -> PyObjectRef {
+    unsafe { w_tuple_getitem(tuple, index as i64).unwrap_or(PY_NULL) }
+}
+
 fn unpack_sequence_collected(
     mut seq: PyObjectRef,
     count: usize,
@@ -2200,6 +2223,19 @@ fn push_shadow_slots(items: &mut Vec<PyObjectRef>, base: usize, count: usize, to
             items.push(pyre_object::gc_roots::shadow_stack_get(base + index));
         }
     }
+}
+
+/// Residual helper for `PyFrame::unpack_ex` (`pyopcode.py UNPACK_EX` ->
+/// `space.fixedview`): returns the `before + 1 + after` slots in TOS order
+/// inside an array-backed `W_TupleObject` so the push loop uses no Rust `Vec`.
+#[majit_macros::dont_look_inside]
+pub fn unpack_ex_slots_tuple(
+    before: usize,
+    after: usize,
+    value: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let slots = unpack_ex_slots(before, after, value)?;
+    Ok(pyre_object::w_tuple_new_array_backed(slots))
 }
 
 /// UNPACK_EX — split `value` for `a, *b, c = value` into `before` head
@@ -2672,6 +2708,57 @@ pub extern "C" fn bh_next(iter: i64) -> i64 {
             PY_NULL as usize as i64
         }
     }
+}
+
+/// Ref-returning bridges for the `next_w` bodies `shortcut_next` dispatches
+/// to.  Each rides the same convention as [`bh_next`]: the raised
+/// StopIteration (or any other error) is published as an ordinary exception
+/// for the trace's `GuardNoException`.
+macro_rules! bh_iterator_next_w {
+    ($($bridge:ident => $next_w:ident),* $(,)?) => {$(
+        #[majit_macros::jit_may_force]
+        pub extern "C" fn $bridge(iter: i64) -> i64 {
+            let iter = iter as usize as PyObjectRef;
+            match crate::baseobjspace::$next_w(iter) {
+                Ok(value) => value as usize as i64,
+                Err(mut err) => {
+                    let exc_obj = err.to_exc_object();
+                    if exc_obj != PY_NULL {
+                        majit_metainterp::blackhole::BH_LAST_EXC_VALUE
+                            .with(|c| c.set(exc_obj as i64));
+                    }
+                    jit_publish_exception(exc_obj);
+                    PY_NULL as usize as i64
+                }
+            }
+        }
+    )*};
+}
+bh_iterator_next_w! {
+    bh_count_next_w => count_next_w,
+    bh_repeat_next_w => repeat_next_w,
+    bh_takewhile_next_w => takewhile_next_w,
+    bh_dropwhile_next_w => dropwhile_next_w,
+    bh_filterfalse_next_w => filterfalse_next_w,
+    bh_islice_next_w => islice_next_w,
+    bh_batched_next_w => batched_next_w,
+    bh_product_next_w => product_next_w,
+    bh_groupby_next_w => groupby_next_w,
+    bh_groupby_iterator_next_w => groupby_iterator_next_w,
+    bh_tee_iterable_next_w => tee_iterable_next_w,
+    bh_compress_next_w => compress_next_w,
+    bh_starmap_next_w => starmap_next_w,
+    bh_accumulate_next_w => accumulate_next_w,
+    bh_zip_longest_next_w => zip_longest_next_w,
+    bh_filter_next_w => filter_next_w,
+    bh_map_next_w => map_next_w,
+    bh_zip_next_w => zip_next_w,
+    bh_pairwise_next_w => pairwise_next_w,
+    bh_cycle_next_w => cycle_next_w,
+    bh_chain_next_w => chain_next_w,
+    bh_combinations_descr_next => combinations_descr_next,
+    bh_combinations_with_replacement_descr_next => combinations_with_replacement_descr_next,
+    bh_permutations_descr_next => permutations_descr_next,
 }
 
 /// Residual PyPy `GET_ITER` operation.  `space.iter` may execute a user

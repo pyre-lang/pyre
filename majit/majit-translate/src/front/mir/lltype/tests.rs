@@ -22,6 +22,44 @@ use super::{
     tyref_to_attr_value_type_with, tyref_to_value_type, tyref_to_value_type_with,
     tyref_tuple_suffix, unique_unsafecell_slice_deref_field_index,
 };
+
+#[test]
+fn option_rust_vec_shared_receiver_uses_overlay_word_kind() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let decl = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path_str()
+                .ends_with("argument::Arguments")
+        })
+        .expect("Arguments");
+    let fields = crate::front::mir::type_decl_struct_fields(decl, llbc).expect("Arguments fields");
+    let ty = &fields
+        .iter()
+        .find(|f| f.name.as_deref() == Some("keyword_names_w"))
+        .expect("keyword_names_w")
+        .ty;
+    assert_eq!(
+        super::option_nonzero_word_kind(ty, llbc),
+        Some(crate::model::ValueType::Int)
+    );
+    assert_eq!(tyref_to_value_type(ty, llbc), crate::model::ValueType::Int);
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({
+            "Ref": [null, crate::front::mir::tyref_node(ty, llbc).unwrap(), "Shared"]
+        })
+        .into(),
+    );
+    assert_eq!(
+        tyref_to_value_type(&shared, llbc),
+        crate::model::ValueType::Int
+    );
+    assert_eq!(
+        super::option_nonzero_word_kind_deref_receiver(&shared, llbc),
+        Some(crate::model::ValueType::Int)
+    );
+}
 use crate::front::mir::tests::assert_graph_operands_defined;
 use crate::front::mir::tests::interior_adt;
 use crate::front::mir::tests::interior_assign;
@@ -4195,6 +4233,46 @@ fn option_of_voidpp_is_not_pointer_niche() {
     );
 }
 
+/// rustc ABI of `Option<*mut T>` is two words even when overlay SSA is
+/// the nullable pointer and Charon records a pointer-niche layout.
+#[test]
+fn host_tagged_option_of_raw_ptr_is_two_words_even_when_charon_niches() {
+    let object_decl = type_decl_struct(1, &["pyre_object", "pyobject", "PyObject"], vec![]);
+    let mut option_size8 = option_enum(0);
+    option_size8["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 8,
+            "align": 8,
+            "variant_layouts": [
+                {"field_offsets": []},
+                {"field_offsets": [0]}
+            ],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let llbc = llbc_with_types("fixture", vec![option_size8, object_decl], vec![]);
+    let option_ty = TyRef::Other(
+        option_adt_node(0, serde_json::json!({"RawPtr": [adt_node(1), "Mut"]})).into(),
+    );
+    assert!(
+        super::tyref_is_host_tagged_option_of_raw_ptr(&option_ty, &llbc),
+        "host ABI of Option<*mut PyObject> is two words"
+    );
+    assert!(
+        super::tyref_is_niche_option(&option_ty, &llbc),
+        "overlay SSA is still the nullable pointer"
+    );
+    assert!(
+        super::tyref_enum_layout_is_pointer_niche(&option_ty, &llbc),
+        "Charon size-8 layout is a pointer niche"
+    );
+    assert!(
+        !super::tyref_is_charon_tagged_option_of_raw_ptr(&option_ty, &llbc),
+        "struct fields follow Charon's one-word overlay"
+    );
+}
+
 #[test]
 fn fn_ptr_ty_keeps_gcref_result() {
     use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
@@ -4811,6 +4889,7 @@ fn shaped_tuple_param_class_root() {
             &[],
             crate::ErrorCarrierSpec::default(),
             None,
+            false,
         );
         graph
             .block(graph.startblock)
@@ -8517,6 +8596,92 @@ fn trait_assoc_pred_generics_ambiguous_or_open_stay_unresolved() {
     );
 }
 
+/// A generic impl whose `impl_trait` types are TypeVars unifies with a
+/// concrete predicate; the impl's own generics are substituted into the
+/// associated-type binding (`getuniqueclassdef`). A fully substituted
+/// impl of the same trait still wins when its args match exactly.
+#[test]
+fn trait_assoc_generic_impl_unifies_and_substitutes() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let tv0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let tv1 = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let binding = |ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": ty}
+        })
+    };
+    let row = |args: Vec<&serde_json::Value>, bound: &serde_json::Value| {
+        serde_json::json!({
+            "impl_trait": {"id": 0, "generics": {"types": args}},
+            "types": [binding(bound)],
+            "implied_trait_refs": []
+        })
+    };
+    let llbc = llbc_with_trait_impls(serde_json::json!([
+        row(vec![&tv0, &tv1], &tv0),
+        row(vec![&i64_ty, &char_ty], &bool_ty),
+        row(vec![&char_ty, &i64_ty], &i64_ty)
+    ]));
+    let assoc = serde_json::json!(0);
+    let clause = |self_ty: &serde_json::Value, arg_ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {
+                "skip_binder": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [self_ty, arg_ty],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }
+        })
+    };
+    let projection = |self_ty: &serde_json::Value, arg_ty: &serde_json::Value| {
+        serde_json::json!({
+            "TraitType": [
+                clause(self_ty, arg_ty),
+                0,
+                {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+            ]
+        })
+    };
+    assert_eq!(
+        charon_type_value_to_ast_string(&projection(&u32_ty, &u32_ty), &llbc, 0),
+        "u32"
+    );
+    assert_eq!(
+        charon_type_value_to_ast_string(&projection(&i64_ty, &char_ty), &llbc, 0),
+        "bool"
+    );
+    assert_eq!(
+        super::resolve_trait_assoc_type_value(&clause(&i64_ty, &char_ty), &assoc, &llbc),
+        Some(&bool_ty)
+    );
+    assert_eq!(
+        super::enum_instantiation_suffix_from_args(&[
+            "u32".into(),
+            charon_type_value_to_ast_string(&projection(&u32_ty, &u32_ty), &llbc, 0),
+        ])
+        .as_deref(),
+        Some("<u32,u32>")
+    );
+    let two_generic = llbc_with_trait_impls(serde_json::json!([
+        row(vec![&tv0, &tv1], &tv0),
+        row(vec![&tv0, &tv1], &bool_ty)
+    ]));
+    assert_eq!(
+        charon_type_value_to_ast_string(&projection(&u32_ty, &u32_ty), &two_generic, 0),
+        "??TraitType"
+    );
+}
+
 #[test]
 fn zero_sized_fields_are_payload_free_but_mixed_fields_are_not() {
     let span = || {
@@ -11038,6 +11203,47 @@ fn option_of_ref_to_raw_storage_keeps_ampersand() {
         charon_type_value_to_ast_string(&option_shared_ref(i64_ty), &llbc, 0),
         "i64",
         "top-level &T still strips for class-root lookup"
+    );
+}
+
+/// `&RootScope` is the save_point word (`tyref_is_borrowed_rootscope_word`).
+/// `Rvalue::Ref` is identity on that one-word ADT, so a residual `fn f(&self)`
+/// receives the int (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+#[test]
+fn borrowed_rootscope_is_the_save_point_int() {
+    let scope = struct_decl(
+        0,
+        ident_path(&["pyre_object", "gc_roots", "RootScope"]),
+        serde_json::json!([{
+            "name": "save_point",
+            "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let llbc = llbc_with_types("pyre_object", vec![scope], vec![]);
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let tomb = no_tombstoned_leaves();
+    let by_value = adt_ty(0);
+    let borrowed = TyRef::Other(
+        serde_json::json!({
+            "Ref": ["Erased", adt_node(0), "Shared"]
+        })
+        .into(),
+    );
+    assert!(super::tyref_is_rootscope_word(&by_value, &llbc, tomb, &gc));
+    assert!(super::tyref_is_borrowed_rootscope_word(
+        &borrowed, &llbc, tomb, &gc
+    ));
+    assert_eq!(
+        tyref_to_value_type(&by_value, &llbc),
+        ValueType::Unsigned,
+        "RootScope peels to save_point: usize"
+    );
+    assert_eq!(
+        tyref_to_value_type(&borrowed, &llbc),
+        ValueType::Unsigned,
+        "&RootScope is the same save_point word, not an address"
     );
 }
 
@@ -22504,6 +22710,7 @@ fn stamp_option_method_inputs(
         &[],
         crate::ErrorCarrierSpec::default(),
         None,
+        false,
     );
     graph
         .block(graph.startblock)
@@ -23601,8 +23808,15 @@ fn generic_payload_enum_instantiations_get_distinct_variant_structs() {
     assert_ne!(ref_sid, template);
 
     let cc = call_control_from_program(&program);
-    let unit_parent = size_parent(&cc, "__discriminant", "payload::E::V", unit_sid);
-    let ref_disc = size_parent(&cc, "__discriminant", "payload::E::V", ref_sid);
+    // `rclass.InstanceRepr._get_field` keys `__discriminant` on the BASE
+    // STRUCT, so `size_parent` of the tag is the enum layout. The variant
+    // instance list is `bh_size_spec_for` (`heaptracker.all_fielddescrs`).
+    let unit_parent =
+        crate::codewriter::assembler::bh_size_spec_for(&cc, "payload::E::V", Some(unit_sid))
+            .expect("unit variant size");
+    let ref_disc =
+        crate::codewriter::assembler::bh_size_spec_for(&cc, "payload::E::V", Some(ref_sid))
+            .expect("ref variant size");
     let ref_pos = size_parent(&cc, "__pos_0", "payload::E::V", ref_sid);
     assert_eq!(field_keys(&unit_parent), vec!["__discriminant".to_string()]);
     assert_eq!(
@@ -23732,8 +23946,18 @@ fn unshelled_generic_payload_enum_instance_layout_is_tag_plus_payload() {
     assert_ne!(unit_sid, i64_sid);
 
     let cc = call_control_from_program(&program);
-    let unit_parent = size_parent(&cc, "__discriminant", "ops::range::E::Included", unit_sid);
-    let i64_disc = size_parent(&cc, "__discriminant", "ops::range::E::Included", i64_sid);
+    let unit_parent = crate::codewriter::assembler::bh_size_spec_for(
+        &cc,
+        "ops::range::E::Included",
+        Some(unit_sid),
+    )
+    .expect("unit variant size");
+    let i64_disc = crate::codewriter::assembler::bh_size_spec_for(
+        &cc,
+        "ops::range::E::Included",
+        Some(i64_sid),
+    )
+    .expect("i64 variant size");
     let i64_pos = size_parent(&cc, "__pos_0", "ops::range::E::Included", i64_sid);
     assert_eq!(field_keys(&unit_parent), vec!["__discriminant".to_string()]);
     assert_eq!(
@@ -23997,7 +24221,8 @@ fn nongeneric_fat_pointer_payload_enum_instance_layout_is_tag_plus_payload() {
     let sid = super::concrete_adt_struct_id(template, Some(&adt), &llbc, &tomb);
     assert_eq!(sid, template, "empty args leave the template identity");
     let cc = call_control_from_program(&program);
-    let parent = size_parent(&cc, "__discriminant", "fmt::Arg::Bytes", sid);
+    let parent = crate::codewriter::assembler::bh_size_spec_for(&cc, "fmt::Arg::Bytes", Some(sid))
+        .expect("Bytes variant size");
     let keys = field_keys(&parent);
     assert!(
         keys.iter().any(|k| k == "__discriminant"),
@@ -24129,7 +24354,9 @@ fn residual_sibling_arg_occupying_payload_is_tag_plus_payload() {
     let sid = super::concrete_adt_struct_id(template, Some(&adt), &llbc, &tomb);
     assert_ne!(sid, template);
     let cc = call_control_from_program(&program);
-    let parent = size_parent(&cc, "__discriminant", "ops::Flow::Continue", sid);
+    let parent =
+        crate::codewriter::assembler::bh_size_spec_for(&cc, "ops::Flow::Continue", Some(sid))
+            .expect("Continue variant size");
     assert_eq!(
         field_keys(&parent),
         vec!["__discriminant".to_string(), "__pos_0".to_string()]
@@ -30018,6 +30245,26 @@ fn tyref_is_gcref_spelling_is_exactly_one_pointer_onto_gcrefopaque() {
         Some("ref"),
         "*mut *mut GCREFOpaque slot token"
     );
+    assert!(
+        super::tyref_gcref_slot_cell_root(&mut_gcref, &llbc)
+            .as_deref()
+            .is_some_and(|root| root.starts_with("MutRef<")),
+        "*mut GCREF extra-root occupies a MutRef cell"
+    );
+    assert!(
+        super::tyref_gcref_slot_cell_root(&ref_gcref, &llbc)
+            .as_deref()
+            .is_some_and(|root| root.starts_with("MutRef<")),
+        "&mut GCREF extra-root occupies a MutRef cell"
+    );
+    assert!(
+        super::tyref_gcref_slot_cell_root(&gcref_alias, &llbc).is_none(),
+        "GCREF word is the payload, not the slot"
+    );
+    assert!(
+        super::tyref_gcref_slot_cell_root(&mut_gcrefopaque, &llbc).is_none(),
+        "*mut GCREFOpaque is the GCREF word"
+    );
 }
 
 /// Live interpreter ULLBC sees `GCREFOpaque` as a Foreign Opaque
@@ -33014,7 +33261,6 @@ fn fun_decl_body_has_backedge(
     seen.insert(0);
     dfs(llbc, body, 0, &mut seen, &mut seeing)
 }
-
 #[test]
 fn nested_mut_ref_keeps_a_distinct_outer_write_level() {
     let llbc = empty_llbc();
@@ -33029,4 +33275,99 @@ fn nested_mut_ref_keeps_a_distinct_outer_write_level() {
     assert!(!super::tyref_is_nested_mut_ref(&inner, &llbc));
     assert!(super::tyref_is_nested_mut_ref(&nested, &llbc));
     assert!(!super::tyref_is_nested_mut_ref(&shared_outer, &llbc));
+}
+
+#[test]
+fn refcount_header_follows_ptr_field_without_allocator_argument() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "sync::Arc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<sync::ArcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "sync::ArcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("data".to_string(), "??TypeVar#0".to_string()),
+        ],
+    );
+    reg.fields.insert(
+        "Payload".to_string(),
+        vec![("value".to_string(), "usize".to_string())],
+    );
+    let handle =
+        super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload,alloc::alloc::Global>")
+            .expect("the handle's declared ptr field identifies its header");
+    let header = super::refcount_header_struct_ptr_lltype(&reg, "sync::ArcInner<Payload>")
+        .expect("header TYPE");
+    assert_eq!(handle, header, "allocator is not a header type argument");
+    assert!(!super::is_refcount_header_or_thin_handle_path(
+        "Arc<Payload>"
+    ));
+    assert!(!super::is_refcount_header_or_thin_handle_path(
+        "user::ArcInner<Payload>"
+    ));
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "&sync::ArcInner<Payload>"
+    ));
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "NonNull<sync::ArcInner<Payload>>"
+    ));
+    assert!(super::refcount_header_struct_ptr_lltype(&reg, "Arc<Payload>").is_none());
+
+    // Harvest preserves the actual header TYPE, including its namespace.
+    reg.fields.insert(
+        "sync::Arc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "*mut sync::ArcInner<??TypeVar#0>".to_string(),
+        )],
+    );
+    let harvested = super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload>")
+        .expect("qualified header from one_word_handle_field_spelling");
+    assert_eq!(harvested, header);
+    for unrelated in [
+        "ArcInner<Payload>",
+        "user::ArcInner<Payload>",
+        "*mut *mut sync::ArcInner<Payload>",
+    ] {
+        assert!(
+            super::refcount_header_struct_ptr_lltype(&reg, unrelated).is_none(),
+            "neither user owners nor an extra pointer level are the header TYPE: {unrelated}"
+        );
+    }
+}
+
+#[test]
+fn refcount_header_rc_uses_declared_header_name() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "rc::Rc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<rc::RcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "rc::RcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("value".to_string(), "usize".to_string()),
+        ],
+    );
+    let handle = super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>")
+        .expect("declared RcInner pointee");
+    let header =
+        super::refcount_header_struct_ptr_lltype(&reg, "rc::RcInner<usize>").expect("header TYPE");
+    assert_eq!(handle, header);
+    reg.fields.remove("rc::Rc");
+    assert!(
+        super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>").is_none(),
+        "a header name cannot be guessed when the handle declaration is absent"
+    );
 }

@@ -5263,6 +5263,23 @@ fn records_inside_transparent_helper(addr: i64) -> bool {
         .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
 }
 
+/// Portal-runner residual: `portal_runner_adr` (`do_recursive_call` /
+/// `direct_assembler_call`).
+fn is_jitdriver_portal_residual(addr: i64) -> bool {
+    if addr <= 0 {
+        return false;
+    }
+    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+        return false;
+    };
+    driver
+        .meta_interp()
+        .staticdata
+        .jitdrivers_sd
+        .iter()
+        .any(|jd| jd.portal_runner_adr != 0 && jd.portal_runner_adr == addr)
+}
+
 fn transparent_helper_recordable_leaf(path: &str) -> bool {
     path.rsplit("::").next().is_some_and(|leaf| {
         let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
@@ -5655,6 +5672,13 @@ fn may_force_needs_helper_frame_resume<Sym: WalkSym>(
         // into Python, so the post-call `GUARD_NOT_FORCED` does
         // not fail and the call can be recorded.
         && !records_inside_transparent_helper(addr)
+        // `do_recursive_call` records CALL_ASSEMBLER / CALL_MAY_FORCE +
+        // GUARD_NOT_FORCED from the live framestack, helper MIFrame
+        // included (`rebuild_from_resumedata`). A residual of the
+        // portal runner (or next_w's `_filter_jitdriver` ABI wrapper)
+        // is that same call; refusing it aborts a bridge that resumed
+        // mid-helper at the portal residual.
+        && !is_jitdriver_portal_residual(addr)
         && !pyre_interpreter::is_rewindable_root_bracket_residual(addr as usize)
         // Fused `pyerror_*_to_exc_object` stay `dont_look_inside`, so the
         // graph is top (`EF_RANDOM_EFFECTS`) and the opcode is may-force.
@@ -14034,6 +14058,7 @@ fn publish_executed_conditional_call<Sym: WalkSym>(
     ei: &majit_ir::descr::EffectInfo,
 ) {
     ctx.live_after_jit_pc = next_pc;
+    majit_metainterp::note_residual_committed_for_effect(ei);
     if !ei.check_is_elidable() && ei.extraeffect != majit_ir::ExtraEffect::LoopInvariant {
         fbw_bump_executed_effect("conditional_call");
     }

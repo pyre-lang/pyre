@@ -347,7 +347,7 @@ pub fn do_call_positional(
         }
     }
     let func = func_ptr as usize;
-    match descr.result_type() {
+    let result = match descr.result_type() {
         majit_ir::Type::Int => unsafe {
             let calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(descr);
             majit_backend::call_stub::bh_call_i_with_descr(
@@ -385,7 +385,9 @@ pub fn do_call_positional(
             )
             .to_bits() as i64
         },
-    }
+    };
+    crate::note_residual_committed_for_effect(descr.get_extra_info());
+    result
 }
 
 /// executor.py `do_cond_call(cpu, metainterp, argboxes, descr)`:
@@ -442,6 +444,7 @@ fn do_call_n(
     }
     let calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(descr);
     cpu.bh_call_v(func_ptr, &args_i, &args_r, &args_f, &calldescr);
+    crate::note_residual_committed_for_effect(descr.get_extra_info());
 }
 
 /// `executor.py _do_call`: split argboxes[1..] into I/R/F and call
@@ -476,7 +479,7 @@ fn do_call<M: Clone>(
     } else {
         majit_jitcode::jitcode::BhCallDescr::from_call_descr(descr)
     };
-    match result_type {
+    let result = match result_type {
         majit_ir::Type::Int => cpu.bh_call_i(func, &args_i, &args_r, &args_f, &calldescr),
         majit_ir::Type::Ref => cpu.bh_call_r(func, &args_i, &args_r, &args_f, &calldescr).0 as i64,
         majit_ir::Type::Void => {
@@ -484,7 +487,9 @@ fn do_call<M: Clone>(
             0
         }
         majit_ir::Type::Float => cpu.bh_call_i(func, &args_i, &args_r, &args_f, &calldescr),
-    }
+    };
+    crate::note_residual_committed_for_effect(descr.get_extra_info());
+    result
 }
 
 pub fn execute_varargs<M: Clone>(

@@ -802,6 +802,7 @@ impl CodeWriter {
             for var in graph_owned.iter_variables() {
                 *var.annotation.borrow_mut() = None;
             }
+            crate::translator::rtyper::cutover::stamp_rootscope_int_bank(&graph_owned);
         }
         // `rtyper.py specialize_block` rewrote hops to Constants on the
         // PyGraph (`translate_hl_to_ll` `same_as(Constant, op.result)`).

@@ -6253,68 +6253,6 @@ impl<'a> Lowering<'a> {
         Ok((base, field))
     }
 
-    /// `(ptr, meta)` of a fat `&dyn Trait` field: the ordinary field
-    /// read (`resolve_place`), then `FatData` / `FatMeta` of that same
-    /// descriptor (`pair_field_parts`; `rtuple.py` `TupleRepr`;
-    /// `rclass.py` `InstanceRepr.getfield` / `ClassRepr.getvtable`).
-    pub(in crate::front::mir) fn dyn_fat_field_parts(
-        &mut self,
-        mir_bb: usize,
-        place: &Place,
-    ) -> Result<Option<(Variable, Variable)>, LowerError> {
-        let PlaceKind::Projection(_, elem) = &place.kind else {
-            return Ok(None);
-        };
-        let is_field = matches!(
-            elem,
-            ProjectionElem::Tagged(v) if v.get("Field").is_some()
-        );
-        if !is_field {
-            return Ok(None);
-        }
-        let bb_id = self.emit_bb(mir_bb);
-        let ptr = self.resolve_place(mir_bb, place.clone())?;
-        let block = self.graph.block_mut(bb_id);
-        let Some(SpaceOperation {
-            result: Some(result),
-            kind:
-                OpKind::FieldRead {
-                    base,
-                    field,
-                    ty,
-                    pure,
-                },
-        }) = block.operations.last_mut()
-        else {
-            return Ok(None);
-        };
-        if *result != ptr {
-            return Ok(None);
-        }
-        let owner_declared_gc = field.owner_declared_gc;
-        *ty = fat_part_value_type(crate::model::VecFieldPart::FatData, owner_declared_gc);
-        *field = field
-            .clone()
-            .with_vec_part(crate::model::VecFieldPart::FatData);
-        let meta_ty = fat_part_value_type(crate::model::VecFieldPart::FatMeta, owner_declared_gc);
-        let meta_read = OpKind::FieldRead {
-            base: base.clone(),
-            field: field
-                .clone()
-                .with_vec_part(crate::model::VecFieldPart::FatMeta),
-            ty: meta_ty.clone(),
-            pure: *pure,
-        };
-        let meta = self
-            .graph
-            .alloc_value_var_with_type(fat_part_concretetype(&meta_ty));
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(meta.clone()),
-            kind: meta_read,
-        });
-        Ok(Some((ptr, meta)))
-    }
-
     fn emit_fat_pair_field_write(
         &mut self,
         mir_bb: usize,
@@ -8341,6 +8279,58 @@ impl<'a> Lowering<'a> {
             .and_then(|block| block.operations.get(idx))
     }
 
+    /// FieldRead of a GC `Option<Vec>` overlay is the header word, even
+    /// when `taken_by_address` is set (`FieldDescriptor::taken_by_address`:
+    /// address-of still yields the field's value; `rewrite_op_getfield`
+    /// keeps getfield). A raw owner keeps getsubstruct (`int_add`); that
+    /// Variable is the overlay address.
+    fn recv_is_ref_input(&self, recv: &Variable) -> bool {
+        matches!(
+            self.producer_op(recv).map(|op| &op.kind),
+            Some(OpKind::Input {
+                ty: crate::model::ValueType::Ref(_),
+                ..
+            })
+        )
+    }
+
+    fn recv_is_gc_overlay_field_value(&self, recv: &Variable) -> bool {
+        let mut current = recv.clone();
+        for _ in 0..8 {
+            let Some(op) = self.producer_op(&current) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as"
+                    || name == "cast_ptr_to_int"
+                    || name == "cast_int_to_ptr" =>
+                {
+                    current = operand.clone();
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|s| {
+                    s == "cast_ptr_to_int" || s == "cast_int_to_ptr" || s == "same_as"
+                }) =>
+                {
+                    let Some(arg) = args.first().and_then(|a| a.as_variable()) else {
+                        return false;
+                    };
+                    current = arg.clone();
+                }
+                OpKind::FieldRead { field, .. } => {
+                    return field.owner_declared_gc != Some(false);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Constant byte a predicate closure compares its item against
     /// (`|&byte| byte == c`). The needle lives in the closure FunDecl
     /// body; captures are empty.
@@ -8526,6 +8516,104 @@ impl<'a> Lowering<'a> {
             idx,
             false,
             Some(owners),
+        )?;
+        Ok(true)
+    }
+
+    /// `bool::then_some(t)` → `if self { Some(t) } else { None }`.
+    ///
+    /// `core::bool::<Impl>::then_some` is a foreign leaf for every
+    /// instantiation Charon did not extract. An unregistered callee
+    /// Skips the calling graph (`call.py guess_call_kind` residual of a
+    /// funcobj without a graph; [`crate::front::slice_get`] documents
+    /// the same Skip cascade for Opaque `<[T]>::get`). The residual ABI
+    /// of a non-niche `Option<T>` is two registers with the discriminant
+    /// in the first (`ResidualRet`), so a walker that reads one result
+    /// word receives `1` for `Some` and then `getfield_gc` of
+    /// `__discriminant` at address 1 faults.
+    ///
+    /// Synthesize the diamond the extracted body already lowers to,
+    /// via [`crate::front::option_variant::emit_option_variant`]. A
+    /// one-word niche forwards `t` versus a typed null. `bool::then`
+    /// takes a closure and stays a call.
+    pub(in crate::front::mir) fn try_lower_then_some(
+        &mut self,
+        mir_bb: usize,
+        segments: &[String],
+        args: &[Variable],
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let is_then_some =
+            crate::front::mir::fmt_path_ends_with(segments, &["bool", "<Impl>", "then_some"])
+                || (segments.last().is_some_and(|leaf| {
+                    crate::front::clause_spec::unspecialized_leaf(leaf) == "then_some"
+                }) && segments.iter().any(|s| s == "bool"));
+        if !is_then_some {
+            return Ok(false);
+        }
+        let [disc, payload] = args else {
+            return Ok(false);
+        };
+        let niche = self.tyref_is_niche_option_ptr(dest_ty);
+        let tagged_owners = if niche {
+            None
+        } else {
+            match self.resolve_option_dest_owners(dest_ty) {
+                Some(owners) => Some(owners),
+                None => return Ok(false),
+            }
+        };
+        let option_owner = tagged_owners.as_ref().map(|(o, _, _)| o.clone());
+        let some_owner = tagged_owners.as_ref().map(|(_, s, _)| s.clone());
+        let payload_ty = tagged_owners.as_ref().map(|(_, _, t)| t.clone());
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some")?;
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None")?;
+        let option_owner_some = option_owner.clone();
+        let payload = payload.clone();
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            disc.clone(),
+            false,
+            false,
+            std::slice::from_ref(&payload),
+            &[],
+            move |this, some_bb, mapped| {
+                if niche {
+                    mapped[0].clone()
+                } else {
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        some_bb,
+                        option_owner_some.as_ref().expect("tagged Option owner"),
+                        1,
+                        Some((
+                            some_owner.as_ref().expect("tagged Some owner").as_str(),
+                            mapped[0].clone(),
+                            payload_ty.clone().expect("tagged Option payload"),
+                        )),
+                        some_vsid,
+                    )
+                }
+            },
+            move |this, none_bb, _| {
+                if niche {
+                    let cast = this.option_niche_null_cast(dest_ty);
+                    this.graph.push_niche_null(none_bb, cast.as_ref())
+                } else {
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        none_bb,
+                        option_owner.as_ref().expect("tagged Option owner"),
+                        0,
+                        None,
+                        none_vsid,
+                    )
+                }
+            },
         )?;
         Ok(true)
     }
@@ -8929,6 +9017,335 @@ impl<'a> Lowering<'a> {
             return false;
         };
         self.tyref_is_niche_option_ptr(&receiver_ty) && self.tyref_is_niche_option_ptr(dest_ty)
+    }
+
+    /// True when an `Option` payload is a string-family value (`String` /
+    /// `&str` / `Wtf8` / `PathBuf`) or a nested `Option` of one. Heap
+    /// `String` paints `Ref` (`option_niche_null_cast`) while the rtyper
+    /// annotates the payload FieldRead as `Str`, which is
+    /// `pairtype(SomeObject, SomeObject).union` of `Ref ∪ Str`.
+    fn option_as_ref_payload_is_string_family(&self, ty: &TyRef) -> bool {
+        let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, self.llbc) else {
+            return false;
+        };
+        let payload = self.tyref_peel_ref_to_pointee(&payload).unwrap_or(payload);
+        if tyref_is_string_value(&payload, self.llbc)
+            || tyref_is_cow_str(&payload, self.llbc)
+            || tyref_is_rust_heap_string(&payload, self.llbc)
+            || tyref_is_string_or_os_path_family(&payload, self.llbc)
+        {
+            return true;
+        }
+        crate::front::result_exc::tyref_is_option(&payload, self.llbc)
+            && self.option_as_ref_payload_is_string_family(&payload)
+    }
+
+    /// Tagged `Option<T>::as_ref` / `as_mut` → null-niche `Option<&T>`.
+    ///
+    /// `core::option::Option::as_ref` is an Opaque FunDecl (no unstructured
+    /// body), so `call.py guess_call_kind` residualizes it. A pointer-niche
+    /// receiver is identity ([`Self::is_option_value_identity`]). Int-bank
+    /// dest (`ty_is_raw_address`, `Option<&RawStruct>`) is
+    /// `rewrite_op_getsubstruct`. Ref-bank dest of a non-string payload is
+    /// the disc / payload / null diamond `lower_rbigint_option_as_deref`
+    /// already emits.
+    pub(in crate::front::mir) fn try_lower_tagged_option_as_ref(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+        dest_local: usize,
+        recv: Variable,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(false);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(false);
+        };
+        let np = fd.item_meta.name_path_str();
+        let Some(leaf) = np.rsplit("::").next() else {
+            return Ok(false);
+        };
+        if !matches!(leaf, "as_ref" | "as_mut") {
+            return Ok(false);
+        }
+        let receiver_is_option = first_arg_ty.is_some_and(|ty| {
+            crate::front::result_exc::tyref_is_option(ty, self.llbc)
+                || crate::front::result_exc::tyref_is_option_ref(ty, self.llbc)
+        });
+        if !receiver_is_option {
+            return Ok(false);
+        }
+        let Some(receiver_ty) = first_arg_ty.and_then(|ty| self.tyref_peel_ref_to_pointee(ty))
+        else {
+            return Ok(false);
+        };
+        if self.tyref_is_niche_option_ptr(&receiver_ty) {
+            return Ok(false);
+        }
+        if !self.tyref_is_niche_option_ptr(dest_ty) {
+            return Ok(false);
+        }
+        let Some((option_owner, some_owner, payload_ty)) =
+            self.resolve_option_consumer_owners(&receiver_ty)
+        else {
+            return Ok(false);
+        };
+        if self.option_as_ref_payload_is_string_family(&receiver_ty)
+            || self.option_as_ref_payload_is_string_family(dest_ty)
+        {
+            return Ok(false);
+        }
+        let take_addr = self.option_niche_is_int_bank(dest_ty);
+        if !take_addr {
+            let dest_vt = self.value_type_of(dest_ty);
+            if !matches!(
+                (&payload_ty, &dest_vt),
+                (ValueType::Ref(_), ValueType::Ref(_))
+            ) {
+                return Ok(false);
+            }
+        }
+        let some_ty = if take_addr {
+            ValueType::Int
+        } else {
+            payload_ty
+        };
+        let int_null = self.option_niche_int_null(dest_ty);
+        let null_cast = self.option_niche_null_cast(dest_ty);
+        let none_vsid = self.stamp_variant_vsid(&receiver_ty, "None")?;
+        let some_vsid = self.stamp_variant_vsid(&receiver_ty, "Some")?;
+        let bb_id = self.emit_bb(mir_bb);
+        let disc = emit_enum_disc_read(
+            &mut self.graph,
+            bb_id,
+            recv.clone(),
+            &option_owner,
+            none_vsid.or(some_vsid),
+        );
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            disc,
+            false,
+            false,
+            std::slice::from_ref(&recv),
+            &[],
+            |this, some_bb, mapped| {
+                if take_addr {
+                    emit_payload_addr(
+                        &mut this.graph,
+                        some_bb,
+                        mapped[0].clone(),
+                        &some_owner,
+                        some_vsid,
+                        some_ty.clone(),
+                    )
+                } else {
+                    emit_payload_read(
+                        &mut this.graph,
+                        some_bb,
+                        mapped[0].clone(),
+                        &some_owner,
+                        some_vsid,
+                        some_ty.clone(),
+                        false,
+                    )
+                }
+            },
+            |this, none_bb, _| {
+                emit_niche_null(&mut this.graph, none_bb, int_null.as_ref(), &null_cast)
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Copy a `Vec<PyObjectRef>` header into the destination
+    /// `FixedSizeListRepr` GcArray (`rlist.py`; `Vec::as_slice` uses the
+    /// same helper).
+    fn emit_gcarray_from_ref_vec_header(
+        &mut self,
+        block: BlockId,
+        header: Variable,
+        list_root: &str,
+    ) -> Variable {
+        let view = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(block).operations.push(SpaceOperation {
+            result: Some(view.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::FunctionPath {
+                    segments: "pyre_object::gc_roots::gcarray_from_pyobject_vec"
+                        .split("::")
+                        .map(str::to_string)
+                        .collect(),
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![header]),
+                result_ty: ValueType::Ref(None),
+            },
+        });
+        self.narrow_value_to_instance_root(block, crate::model::LinkArg::Value(view), list_root)
+            .as_variable()
+            .expect("cast_instance of a Variable stays a Variable")
+            .clone()
+    }
+
+    /// `Option<Vec<PyObjectRef>>::as_deref` → nullable object GcArray.
+    ///
+    /// Dest `Option<&[PyObjectRef]>` is one `FixedSizeListRepr` word
+    /// (`rlist.py`; `tyref_is_option_of_object_pointer_slice`). Some is
+    /// `gcarray_from_pyobject_vec` of the Vec header (`Vec::as_slice`);
+    /// None is `convert_const(None)` on that list. `ll_vec_items_r` is
+    /// the buffer address, not the GcArray, so it is not this dest.
+    ///
+    /// Storage is the `FLAG_UNSIGNED` overlay (`rrustvec.rs
+    /// rust_vec_lltype`): one word, the header address, 0 = `None`.
+    /// `as_deref` takes `&self`. A Signed receiver is that word: a
+    /// FieldRead of the overlay on a GC owner is getfield of the value
+    /// (`rewrite_op_getfield`; `taken_by_address` still yields the
+    /// field's value). A remaining Ref receiver whose producer is that
+    /// FieldRead is the same overlay word. Any other Ref is the address
+    /// of the overlay (`RawLoad` of `WORD` bytes). Disc is
+    /// `ne(header, 0)` (`rint.py` `IntegerRepr.rtype_bool`). A tagged
+    /// `__discriminant` / `__pos_0` diamond would read a two-word Option
+    /// the overlay does not store.
+    ///
+    /// Header 0 is the common `Arguments::new` keyword-names path. The
+    /// diamond keeps that arm off the `dont_look_inside` helper.
+    pub(in crate::front::mir) fn try_lower_option_of_rust_vec_as_deref(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+        dest_local: usize,
+        recv: Variable,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(false);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(false);
+        };
+        let np = fd.item_meta.name_path_str();
+        let Some(leaf) = np.rsplit("::").next() else {
+            return Ok(false);
+        };
+        if leaf != "as_deref" {
+            return Ok(false);
+        }
+        let receiver_is_option = first_arg_ty.is_some_and(|ty| {
+            crate::front::result_exc::tyref_is_option(ty, self.llbc)
+                || crate::front::result_exc::tyref_is_option_ref(ty, self.llbc)
+        });
+        if !receiver_is_option {
+            return Ok(false);
+        }
+        let Some(receiver_ty) = first_arg_ty.and_then(|ty| self.tyref_peel_ref_to_pointee(ty))
+        else {
+            return Ok(false);
+        };
+        if tyref_option_of_rust_vec_item_kind(&receiver_ty, self.llbc)
+            != Some(majit_ir::rvec::VecItemKind::Ref)
+        {
+            return Ok(false);
+        }
+        if !tyref_is_option_of_object_pointer_slice(dest_ty, self.llbc) {
+            return Ok(false);
+        }
+        if !self.tyref_is_niche_option_ptr(dest_ty) {
+            return Ok(false);
+        }
+        let Some(payload) = crate::front::result_exc::tyref_option_payload(dest_ty, self.llbc)
+        else {
+            return Ok(false);
+        };
+        let Some(list_root) = object_pointer_gcarray_list_root(&payload, self.llbc) else {
+            return Ok(false);
+        };
+        let null_cast = self.option_niche_null_cast(dest_ty);
+        let bb_id = self.emit_bb(mir_bb);
+        let kind = crate::model::FunctionGraph::concretetype_of(&recv);
+        let header = match kind {
+            crate::model::ConcreteType::Signed => recv,
+            crate::model::ConcreteType::Void => self
+                .graph
+                .push_op_var(bb_id, OpKind::ConstInt(0), true)
+                .expect("ConstInt"),
+            _ if self.recv_is_gc_overlay_field_value(&recv) => {
+                push_cast_ptr_to_int(&mut self.graph, bb_id, recv)
+            }
+            // `&Option<Vec>` Input is the field address (`RawLoad`).
+            // An unstamped phi is the overlay SSA word (`Option::map` dest);
+            // loading it as a pointer leaves the ref register unwritten on
+            // the None arm (`flatten.py` `insert_renamings` same-kind copy).
+            _ if self.recv_is_ref_input(&recv) => {
+                let offset = self
+                    .graph
+                    .push_op_var(bb_id, OpKind::ConstInt(0), true)
+                    .expect("ConstInt");
+                self.emit_raw_tag_load(mir_bb, recv, offset, crate::layout::target_word_size())
+            }
+            crate::model::ConcreteType::Unknown => {
+                crate::model::FunctionGraph::set_concretetype_of_inline(
+                    &recv,
+                    crate::model::ConcreteType::Signed,
+                );
+                recv
+            }
+            // Residual `Option::map` dest is a GC Option until the
+            // combinator post-pass rewrites it to the overlay word.
+            // `cast_ptr_to_int` keeps the same SSA in the int bank so
+            // flatten does not `ref_copy` a register the None arm never
+            // wrote (`flatten.py` `insert_renamings`).
+            crate::model::ConcreteType::GcRef => push_cast_ptr_to_int(&mut self.graph, bb_id, recv),
+            _ => {
+                let offset = self
+                    .graph
+                    .push_op_var(bb_id, OpKind::ConstInt(0), true)
+                    .expect("ConstInt");
+                self.emit_raw_tag_load(mir_bb, recv, offset, crate::layout::target_word_size())
+            }
+        };
+        let disc = self.graph.alloc_value_var();
+        let zero = self.graph.alloc_value_var();
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(zero.clone()),
+            kind: OpKind::ConstInt(0),
+        });
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(disc.clone()),
+            kind: OpKind::BinOp {
+                op: "ne".to_string(),
+                lhs: header.clone(),
+                rhs: zero,
+                result_ty: ValueType::Int,
+            },
+        });
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            disc,
+            false,
+            false,
+            std::slice::from_ref(&header),
+            &[],
+            |this, some_bb, mapped| {
+                this.emit_gcarray_from_ref_vec_header(some_bb, mapped[0].clone(), &list_root)
+            },
+            |this, none_bb, _| emit_niche_null(&mut this.graph, none_bb, None, &null_cast),
+        )?;
+        Ok(true)
     }
 
     /// `alloc::fmt::format(args)` (the `format!` macro's String producer)

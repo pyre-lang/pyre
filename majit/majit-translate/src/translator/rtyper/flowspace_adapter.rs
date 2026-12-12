@@ -331,8 +331,9 @@ pub(crate) fn fn_ptr_input_seed(
 ///
 /// A fn-spelled `OpKind::Input` stamps `Ptr(FuncType)` for both a
 /// bare `fn` and `Option<fn>` (`FunctionsPBCRepr.lowleveltype`;
-/// `history.getkind` `'int'`). A spelled `null_fn` dest is
-/// `NoneRepr` Void (`fn_null_constant`). Copy `Ptr(FuncType)` onto
+/// `history.getkind` `'int'`). A bare-fn `null_fn` dest is
+/// `NoneRepr` Void; an `Option<fn>` null keeps `Ptr(FuncType)`.
+/// Copy `Ptr(FuncType)` onto
 /// phi dests that receive a live fn (`propagate_fn_ptr_stamps`).
 /// Twins inherit the stamp through [`seed_variable`].
 fn stamp_fn_ptr_legacy_dests(legacy: &FunctionGraph) {
@@ -366,18 +367,27 @@ fn stamp_fn_ptr_legacy_dests(legacy: &FunctionGraph) {
                     Some(["core", "ptr", "null_fn"])
                 ) =>
                 {
-                    // A ByteStr spelling is `fn_null_constant` → `s_None`
-                    // (`NoneRepr` Void). Empty args are untyped
-                    // `ptr::null_fn()` (`ann_nullptr` `SomePtr`).
-                    if args
-                        .first()
-                        .and_then(|a| match a {
-                            LinkArg::Const(c) => c.value.as_pystr(),
-                            _ => None,
-                        })
-                        .is_some()
-                    {
-                        dest.set_concretetype(Some(LowLevelType::Void));
+                    // A bare fn spelling noneifies a function set.
+                    // A nullable pointer spelling keeps `ann_nullptr`.
+                    if let Some(spelling) = args.first().and_then(|a| match a {
+                        LinkArg::Const(c) => c.value.as_pystr(),
+                        _ => None,
+                    }) {
+                        if crate::annotator::bookkeeper::is_option_fn_type_spelling(spelling) {
+                            if !dest
+                                .concretetype()
+                                .as_ref()
+                                .is_some_and(FunctionGraph::lltype_is_fn_ptr)
+                            {
+                                crate::front::mir::stamp_fn_ptr_spelling(
+                                    dest,
+                                    spelling,
+                                    crate::ErrorCarrierSpec::default(),
+                                );
+                            }
+                        } else {
+                            dest.set_concretetype(Some(LowLevelType::Void));
+                        }
                     } else {
                         crate::front::mir::stamp_fn_ptr_spelling(
                             dest,
@@ -6963,6 +6973,13 @@ pub(crate) fn derive_subject_inputcells(
                         cells.push(projected);
                         continue;
                     }
+                    // Instantiated `ArcInner<T>` / thin `Arc<T>` intern as
+                    // `SomePtr` above. The unsuffixed template has no `T`
+                    // (`Impossible`); do not mint a ClassDef for getattr.
+                    if crate::front::mir::is_refcount_header_or_thin_handle_path(&root) {
+                        cells.push(projected);
+                        continue;
+                    }
                     // `lookup_fields` drops a `<…>` suffix and reads the
                     // harvested template rows. A `RangeInclusive<i64>`
                     // receiver is that instantiation's class
@@ -7028,6 +7045,14 @@ pub(crate) fn derive_subject_inputcells(
                         // `getinstancerepr` (SomeInstance).
                         if let Some(cell) = bk.raw_struct_ptr_annotation(root) {
                             cells.push(cell);
+                            continue;
+                        }
+                        // `RootScope` is the save_point int word. SomeInstance
+                        // here stamped GcRef onto `&self` while FUNC.ARGS of
+                        // `pin_roots` is Int (`history.py` `getkind` of a raw
+                        // `Ptr` / `llmemory.Address`).
+                        if crate::front::mir::is_root_scope_class_root(root) {
+                            cells.push(crate::annotator::model::s_int());
                             continue;
                         }
                         let cd = match interned {
@@ -7117,6 +7142,10 @@ pub(crate) fn derive_subject_inputcells(
                 }
                 if let Some(cell) = bk.raw_struct_ptr_annotation(root) {
                     cells.push(cell);
+                    continue;
+                }
+                if crate::front::mir::is_root_scope_class_root(root) {
+                    cells.push(crate::annotator::model::s_int());
                     continue;
                 }
             }

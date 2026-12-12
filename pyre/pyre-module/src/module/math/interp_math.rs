@@ -1166,10 +1166,14 @@ pub fn atan2(args: &[PyObjectRef]) -> PyResult {
 
 pub fn hypot(args: &[PyObjectRef]) -> PyResult {
     let args = unsafe { pyre_object::w_tuple_items_copy_as_vec(args[0]) };
-    let coords: Vec<f64> = args
-        .iter()
-        .map(|&a| try_get_double(a))
-        .collect::<Result<Vec<_>, _>>()?;
+    // `try_get_double` may invoke `__float__` and collect; pin the copied
+    // argument slice and reload each slot after the previous conversion.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let args_base = _roots.pin_roots(&args);
+    let mut coords = Vec::with_capacity(args.len());
+    for index in 0..args.len() {
+        coords.push(try_get_double(_roots.get(args_base + index))?);
+    }
     Ok(floatobject::w_float_new(pymath::math::hypot(&coords)))
 }
 
@@ -1760,14 +1764,19 @@ pub fn gcd(args: &[PyObjectRef]) -> PyResult {
     {
         return Ok(w_int_new(majit_rlib::rbigint::gcd_binary(a, b)));
     }
-    // RPython's GC transform roots this running rbigint across the next
-    // argument's potentially user-defined `__index__` call. Convert the
-    // argument first so the reload of `result` happens after that
-    // collection, then `set` so the owner-root slot names the new digits
-    // — `*result =` through DerefMut leaves the slot on the previous array.
+    // RPython's GC transform roots both the remaining arguments and this
+    // running rbigint across `get_bigint` (which may call `__index__`) and
+    // `result.gcd` (which allocates digit arrays in the nursery and may
+    // trigger a minor collection, moving later `args` slots). Pin `args` the
+    // same way `lcm` does, convert the argument first so the reload of
+    // `result` happens after any collection, then `set` so the owner-root
+    // slot names the new digits — `*result =` through DerefMut leaves the
+    // slot on the previous array.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let args_base = _roots.pin_roots(&args);
     let mut result = RBigIntGcRoot::new(BigInt::zero());
-    for &arg in &args {
-        let value = RBigIntGcRoot::new(get_bigint(arg)?);
+    for index in 0..args.len() {
+        let value = RBigIntGcRoot::new(get_bigint(_roots.get(args_base + index))?);
         result.set(result.gcd(&value).map_err(map_rbigint_err)?);
     }
     Ok(bigint_to_pyint(&result))
@@ -2179,12 +2188,17 @@ pub fn prod(args: &[PyObjectRef]) -> PyResult {
     let bound = |i: usize| args.get(i).copied().filter(|value| !value.is_null());
     let iterable = bound(0)
         .ok_or_else(|| pyre_interpreter::PyError::type_error("prod() takes at least 1 argument"))?;
-    let start = bound(1).unwrap_or_else(|| w_int_new(1));
+    let start = bound(1).unwrap_or(PY_NULL);
     let _roots = pyre_object::gc_roots::push_roots();
     // Three livevars, a compile-time `pin_roots` array the erase pass
     // scalar-replaces: the running product, the iterator, the current
     // factor. A collected `Vec` is a native buffer, not a jitframe slot.
     let acc_slot = pyre_object::gc_roots::pin_roots(&[start, iterable, PY_NULL]);
+    // Publish the iterable before an omitted start can reach allocation
+    // (`framework.py BaseFrameworkGCTransformer.gct_direct_call`).
+    if start.is_null() {
+        pyre_object::gc_roots::shadow_stack_set(acc_slot, w_int_new(1));
+    }
     let w_iter = pyre_interpreter::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(
         acc_slot + 1,
     ))?;

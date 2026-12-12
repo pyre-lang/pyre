@@ -14,6 +14,11 @@ fn template_leaf_path(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Method leaf of a `FunctionDesc.cachedgraph` specialization.
+fn template_method_leaf(name: &str) -> &str {
+    crate::front::clause_spec::unspecialized_leaf(name)
+}
+
 /// `core::result::<Impl>::map_err` / `std::result::Result::map_err`.
 ///
 /// The leaf name `map_err` is not enough: an extension trait can publish
@@ -198,6 +203,13 @@ pub(in crate::front::mir) enum DiscCombinator {
     /// calls the niladic `f` and rebuilds `Err(f())`.  The receiver tag
     /// follows the Option's representation (`emit_option_recv_tag`).
     OptionOkOrElse,
+    /// `Option::map(opt, f)`: `None` rebuilds `None`, `Some` calls `f` on
+    /// the payload and rebuilds `Some(f(x))`. A function item is a direct
+    /// call (`if x is not None: f(x)`); a closure is `call_once`.
+    OptionMap,
+    /// `Option::and_then(opt, f)`: `None` rebuilds `None`, `Some` forwards
+    /// `f(x)` as an Option.
+    OptionAndThen,
     ResultMap,
     ResultAndThen,
     ResultUnwrapOrElse,
@@ -218,12 +230,15 @@ impl DiscCombinator {
         callee_path: Option<&str>,
     ) -> Option<Self> {
         let path = callee_path.unwrap_or("");
+        let name = template_method_leaf(name);
         match (name, nargs) {
             ("filter", 2) if is_core_option_method(path, "filter") => Some(Self::OptionFilter),
             ("ok_or", 2) if is_core_option_method(path, "ok_or") => Some(Self::OptionOkOr),
             ("ok_or_else", 2) if is_core_option_method(path, "ok_or_else") => {
                 Some(Self::OptionOkOrElse)
             }
+            ("map", 2) if is_core_option_method(path, "map") => Some(Self::OptionMap),
+            ("and_then", 2) if is_core_option_method(path, "and_then") => Some(Self::OptionAndThen),
             ("map", 2) if is_core_result_method(path, "map") => Some(Self::ResultMap),
             ("and_then", 2) if is_core_result_method(path, "and_then") => Some(Self::ResultAndThen),
             ("unwrap_or_else", 2) if is_core_result_method(path, "unwrap_or_else") => {
@@ -243,6 +258,8 @@ impl DiscCombinator {
             self,
             Self::OptionFilter
                 | Self::OptionOkOrElse
+                | Self::OptionMap
+                | Self::OptionAndThen
                 | Self::ResultMap
                 | Self::ResultAndThen
                 | Self::ResultUnwrapOrElse
@@ -255,6 +272,8 @@ impl DiscCombinator {
             Self::OptionFilter => "filter",
             Self::OptionOkOr => "ok_or",
             Self::OptionOkOrElse => "ok_or_else",
+            Self::OptionMap => "map",
+            Self::OptionAndThen => "and_then",
             Self::ResultMap => "map",
             Self::ResultAndThen => "and_then",
             Self::ResultUnwrapOrElse => "unwrap_or_else",
@@ -294,6 +313,10 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     /// The callable is this function item (no closure env): the arm calls it
     /// directly.
     pub(in crate::front::mir) fn_item_segments: Option<Vec<String>>,
+    /// FunDecl identity stamped on that direct call (`call.py`
+    /// `getfunctionptr(graph)`). Harvest `segments` stay for front-end
+    /// matchers; `graphs_from` keys on this path.
+    pub(in crate::front::mir) fn_item_resolved_path: Option<crate::parse::CallPath>,
     /// The function item is an ADT constructor: the arm builds this aggregate
     /// instead of calling it.
     pub(in crate::front::mir) fn_item_ctor: Option<AggregateShape>,
@@ -314,8 +337,12 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     pub(in crate::front::mir) scalar_niche: bool,
     /// The combinator's result is that same nullable pointer.
     pub(in crate::front::mir) result_niche: bool,
-    /// The combinator's result is an `Option<NonZero*>` word.
+    /// The combinator's result is an `Option<NonZero*>` word, or an
+    /// `Option<Vec<T>>` overlay (`None` is integer 0, `Some` the header).
     pub(in crate::front::mir) result_scalar_niche: bool,
+    /// Dest is `Option<Vec<T>>`: the Some arm stores the mapped Vec as a
+    /// Signed header address (`option_rust_vec_store_operand`).
+    pub(in crate::front::mir) result_option_of_rust_vec: bool,
     /// `None` narrowed to the payload class, when the null must share it
     /// (`option_niche_null_cast`).
     pub(in crate::front::mir) niche_null_cast: Option<(String, ValueType)>,
@@ -323,6 +350,10 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     /// int-bank null (`null_fn` / `null_raw`; `rnone.py` `rtype_is_None`).
     /// `None` is a ref-bank niche (`push_niche_null`).
     pub(in crate::front::mir) int_null: Option<crate::model::NicheIntNull>,
+    /// The result Option has its own payload type: a mapping can change
+    /// a GC pointer into a function pointer (`lltype.py` `nullptr`).
+    pub(in crate::front::mir) result_int_null: Option<crate::model::NicheIntNull>,
+    pub(in crate::front::mir) result_niche_null_cast: Option<(String, ValueType)>,
     /// Instance STRUCT of the receiver tag-0 variant (`Result::Ok`).
     pub(in crate::front::mir) recv_tag0_vsid: Option<majit_ir::descr::StructId>,
     /// Instance STRUCT of the receiver tag-1 variant (`Option::Some` /
@@ -445,6 +476,9 @@ pub(in crate::front::mir) struct AggregateField {
     /// vtable as a prebuilt constant. The dest type of an `Unsize` to
     /// `dyn` decides this shape (`tyref_is_fat_dyn`).
     pub(in crate::front::mir) dyn_fat: bool,
+    /// Host-tagged `Option<*mut T>` field: store `{disc, payload}` as
+    /// `{field}.__discriminant` at +0 and `{field}` at +word.
+    pub(in crate::front::mir) tagged_raw_option: bool,
     /// Declared field type is `*mut u8` / `*const u8` (`rffi.py` `CCHARP`).
     pub(in crate::front::mir) raw_u8: bool,
     /// Declared value type is `ValueType::Str` (`Ptr(STR)`). A by-value
@@ -484,6 +518,10 @@ pub(in crate::front::mir) struct AggregateField {
     /// STRUCT, not the untyped `Ref` a missing positional row would
     /// store. `None` is a scalar or a pointer word.
     pub(in crate::front::mir) by_value_struct: Option<String>,
+    /// `Option<Vec<T>>` of a one-word item: the nullable `RustVec` header
+    /// address (`rrustvec.rs rust_vec_lltype`). Stored as
+    /// `FLAG_UNSIGNED` / `ValueType::Unsigned`.
+    pub(in crate::front::mir) option_of_rust_vec: bool,
 }
 
 /// Owner of a constructor `setfield`.
@@ -617,25 +655,36 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
         let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+        let field_desc = crate::model::FieldDescriptor {
+            name: field.name.clone(),
+            owner_root: Some(field_owner),
+            owner_id: field_owner_id,
+            // Built by value: the store is not a dereference of a
+            // live container (`base_is_local_aggregate`).
+            base_is_deref: Some(false),
+            taken_by_address: false,
+            inline_vec: false,
+            vec_part: None,
+            owner_declared_gc: None,
+            owner_typeptr_hint: false,
+            host_index: None,
+            scalar_word: None,
+        };
+        if field.tagged_raw_option {
+            emit_tagged_raw_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
                 base: res.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: field.name.clone(),
-                    owner_root: Some(field_owner),
-                    owner_id: field_owner_id,
-                    // Built by value: the store is not a dereference of a
-                    // live container (`base_is_local_aggregate`).
-                    base_is_deref: Some(false),
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: field_desc,
                 value: crate::model::LinkArg::Value(value),
                 ty,
             },
@@ -665,31 +714,98 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
         let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+        let field_desc = crate::model::FieldDescriptor {
+            name: field.name.clone(),
+            owner_root: Some(field_owner),
+            owner_id: field_owner_id,
+            // Built by value: the store is not a dereference of a
+            // live container (`base_is_local_aggregate`).
+            base_is_deref: Some(false),
+            taken_by_address: false,
+            inline_vec: false,
+            vec_part: None,
+            owner_declared_gc: None,
+            owner_typeptr_hint: false,
+            host_index: None,
+            scalar_word: None,
+        };
+        if field.tagged_raw_option {
+            emit_tagged_raw_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
                 base: res.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: field.name.clone(),
-                    owner_root: Some(field_owner),
-                    owner_id: field_owner_id,
-                    // Built by value: the store is not a dereference of a
-                    // live container (`base_is_local_aggregate`).
-                    base_is_deref: Some(false),
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: field_desc,
                 value: crate::model::LinkArg::Value(value),
                 ty,
             },
         });
     }
     Ok(res)
+}
+
+/// Write a host-tagged `Option<*mut T>` field as two word stores: the
+/// discriminant at `{field}.__discriminant` and the overlay pointer under
+/// the original name. `None` is disc 0 plus a null payload.
+pub(in crate::front::mir) fn emit_tagged_raw_option_field_writes(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    base: Variable,
+    field: crate::model::FieldDescriptor,
+    value: crate::model::LinkArg,
+) -> Result<(), LowerError> {
+    let payload = materialize_tagged_raw_option_payload(graph, block, value)?;
+    let disc = graph.alloc_value_var();
+    graph.push_niche_is_some(block, payload.clone(), None, None, disc.clone());
+    let mut disc_field = field.clone();
+    disc_field.name = tagged_raw_option_disc_field_name(&field.name);
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base: base.clone(),
+            field: disc_field,
+            value: crate::model::LinkArg::Value(disc),
+            ty: ValueType::Int,
+        },
+    });
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base,
+            field,
+            value: crate::model::LinkArg::Value(payload),
+            ty: ValueType::Ref(None),
+        },
+    });
+    Ok(())
+}
+
+fn materialize_tagged_raw_option_payload(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    value: crate::model::LinkArg,
+) -> Result<Variable, LowerError> {
+    match value {
+        crate::model::LinkArg::Value(v) => Ok(v),
+        crate::model::LinkArg::Const(constant) => match &constant.value {
+            crate::flowspace::model::ConstValue::None
+            | crate::flowspace::model::ConstValue::Int(0)
+            | crate::flowspace::model::ConstValue::UInt(0) => Ok(graph
+                .push_op_var(block, OpKind::ConstNone, true)
+                .expect("ConstNone")),
+            _ => Err(LowerError::Unsupported(
+                "tagged raw Option field store of a non-null constant".to_string(),
+            )),
+        },
+    }
 }
 
 /// Operand of a mix-level store into a harvested low-level struct field
@@ -752,6 +868,14 @@ fn ctor_ccharp_field_store(
     if field.cell_address {
         // Raw cell address. `history.getkind` of a raw Ptr is `'int'`.
         return Ok((value.clone(), ValueType::Int));
+    }
+    if field.option_of_rust_vec {
+        // Nullable `RustVec` header address. `history.getkind` of that
+        // raw Ptr is `'int'`; `None` is integer 0.
+        return Ok((
+            option_rust_vec_store_operand(graph, block, value),
+            ValueType::Unsigned,
+        ));
     }
     if field.list_of_str {
         // The operand stays the moved rust-heap header.
@@ -826,6 +950,40 @@ fn ctor_ccharp_field_store(
         stored,
         positional_ctor_field_value_type(&ctor.result_owner, &field.name),
     ))
+}
+
+/// Store operand of `Option<Vec<T>>`: the header address as Signed, or 0.
+///
+/// `rbuiltin.py rtype_cast_ptr_to_int` of a nullptr is 0. A header that
+/// is already int-banked (`rust_vec_lltype`) stays that word so
+/// `rewrite_op_setfield` sees `'i'` and does not emit `setfield_raw_r`.
+pub(in crate::front::mir) fn option_rust_vec_store_operand(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    value: &Variable,
+) -> Variable {
+    if let Some(ct) = value.concretetype() {
+        // `try_getkind` maps raw pointers (including `Ptr(Struct(raw) "RustVec")`
+        // stamped by `stamp_rust_vec_header`) to `Signed`, but the annotator
+        // types those as `SomeRustVec` rather than `SomeInteger`. Emit
+        // `cast_ptr_to_int` for any pointer so `Some(vec)` and `None` (`0`)
+        // unify as `SomeInteger` (`rbuiltin.py rtype_cast_ptr_to_int`).
+        if !matches!(
+            ct,
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(_)
+        ) {
+            match crate::model::try_getkind(&ct, true, true, true) {
+                Ok(crate::model::ConcreteType::Signed) => return value.clone(),
+                Ok(crate::model::ConcreteType::Void) => {
+                    return graph
+                        .push_op_var(block, OpKind::ConstInt(0), true)
+                        .expect("ConstInt");
+                }
+                _ => {}
+            }
+        }
+    }
+    crate::front::mir::push_cast_ptr_to_int(graph, block, value.clone())
 }
 
 /// Untyped (`concretetype` missing) or int-kind (`history.py` `getkind` int).
@@ -939,7 +1097,9 @@ pub(in crate::front::mir) fn locate_combinator_call(
                 && matches!(
                     &op.kind,
                     OpKind::Call { target, args, .. }
-                        if call_target_leaf(target) == Some(method) && *args == site.call_args
+                        if call_target_leaf(target)
+                            .is_some_and(|leaf| template_method_leaf(leaf) == method)
+                            && *args == site.call_args
                 ))
     };
     let a = graph
@@ -977,7 +1137,10 @@ pub(in crate::front::mir) fn locate_combinator_call(
         ));
     };
     let args = match &graph.blocks[a].operations[ci].kind {
-        OpKind::Call { target, args, .. } if call_target_leaf(target) == Some(method) => {
+        OpKind::Call { target, args, .. }
+            if call_target_leaf(target)
+                .is_some_and(|leaf| template_method_leaf(leaf) == method) =>
+        {
             args.iter().map(|arg| arg.clone().into_variable()).collect()
         }
         other => {
@@ -1169,6 +1332,9 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
             DiscCombinator::OptionOkOr | DiscCombinator::OptionOkOrElse => {
                 (true, true, false, false, true)
             }
+            DiscCombinator::OptionMap | DiscCombinator::OptionAndThen => {
+                (true, true, true, false, false)
+            }
             DiscCombinator::ResultMap | DiscCombinator::ResultAndThen => {
                 (false, true, true, true, false)
             }
@@ -1225,6 +1391,7 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
         &then_inputs,
         &name,
     )?;
+    stamp_scalar_overlay_dest(graph, site, b_target, &then_value, &then_args);
     close_goto_mixed(graph, then_bb, b_target, then_args);
     // Function-item `and_then(f)`: `f` is a `FunctionDesc` call
     // (`description.py`). After `exceptiontransform.py`
@@ -1270,6 +1437,7 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
         &else_inputs,
         &name,
     )?;
+    stamp_scalar_overlay_dest(graph, site, b_target, &else_value, &else_args);
     close_goto_mixed(graph, else_bb, b_target, else_args);
 
     let a_id = graph.blocks[a].id;
@@ -1356,6 +1524,7 @@ pub(in crate::front::mir) fn rewire_option_filter_diamond(
         &none_inputs,
         name,
     )?;
+    stamp_scalar_overlay_dest(graph, site, b_target, &none, &none_args);
     close_goto_mixed(graph, none_bb, b_target, none_args);
 
     let recv_in = map_source(&some_sources, &some_inputs, &recv)
@@ -1427,6 +1596,8 @@ pub(in crate::front::mir) fn rewire_option_filter_diamond(
             }
         }
     }
+    stamp_scalar_overlay_dest(graph, site, b_target, &some, &keep_exit);
+    stamp_scalar_overlay_dest(graph, site, b_target, &drop_none, &drop_exit);
     close_goto_mixed(graph, keep_bb, b_target, keep_exit);
     close_goto_mixed(graph, drop_bb, b_target, drop_exit);
     graph.set_branch(
@@ -1499,6 +1670,7 @@ pub(in crate::front::mir) fn emit_disc_callable(
         env,
         &site.call_once_owner,
         site.fn_item_segments.as_deref(),
+        site.fn_item_resolved_path.as_ref(),
         site.fn_item_ctor.as_ref(),
         Some(arg),
         result_ty,
@@ -1568,6 +1740,7 @@ pub(in crate::front::mir) fn build_disc_arm(
                 env,
                 &site.call_once_owner,
                 site.fn_item_segments.as_deref(),
+                site.fn_item_resolved_path.as_ref(),
                 site.fn_item_ctor.as_ref(),
                 None,
                 site.call_result_ty.clone(),
@@ -1587,6 +1760,47 @@ pub(in crate::front::mir) fn build_disc_arm(
                 )),
                 site.result_tag1_vsid,
             ))
+        }
+        (DiscCombinator::OptionMap, true) | (DiscCombinator::OptionAndThen, true) => {
+            let recv = map_source(sources, inputs, recv)
+                .ok_or_else(|| format!("{name}: Option receiver not threaded into Some arm"))?;
+            let env = disc_callable_env(site, sources, inputs, extra, name)?;
+            let payload = option_recv_payload(graph, block, recv, site);
+            let mapped = emit_disc_callable(
+                graph,
+                block,
+                site,
+                env,
+                (
+                    payload,
+                    site.payload1_ty.clone(),
+                    site.payload1_class.clone(),
+                ),
+            )?;
+            let mapped = emit_narrow(graph, block, mapped, &site.call_result_class);
+            if site.kind == DiscCombinator::OptionAndThen {
+                Ok(mapped)
+            } else if site.result_option_of_rust_vec {
+                Ok(option_rust_vec_store_operand(graph, block, &mapped))
+            } else if site.result_niche || site.result_scalar_niche {
+                Ok(mapped)
+            } else {
+                Ok(emit_option_variant(
+                    graph,
+                    block,
+                    &site.result_owner,
+                    1,
+                    Some((
+                        &site.result_tag1_owner,
+                        mapped,
+                        site.result_payload1_ty.clone(),
+                    )),
+                    site.result_tag1_vsid,
+                ))
+            }
+        }
+        (DiscCombinator::OptionMap, false) | (DiscCombinator::OptionAndThen, false) => {
+            Ok(emit_option_result_none(graph, block, site))
         }
         (DiscCombinator::ResultMap, true) | (DiscCombinator::ResultAndThen, true) => {
             let recv = map_source(sources, inputs, recv)
@@ -1978,6 +2192,7 @@ impl CombinatorArmExits<'_> {
             env,
             &site.call_once_owner,
             site.fn_item_segments.as_deref(),
+            site.fn_item_resolved_path.as_ref(),
             site.fn_item_ctor.as_ref(),
             Some((
                 payload,
@@ -2351,6 +2566,69 @@ pub(in crate::front::mir) fn option_recv_payload(
     }
 }
 
+/// Overlay `Option<Vec<T>>` / `Option<NonZero*>` dest is one Signed word.
+/// Stamp the arm value and the continuation phi so flatten copies `int`,
+/// not an unwritten ref (`flatten.py` `insert_renamings` is same-kind).
+fn stamp_scalar_overlay_dest(
+    graph: &FunctionGraph,
+    site: &DiscCombinatorSite,
+    target: crate::model::BlockId,
+    overlay: &Variable,
+    args: &[LinkArg],
+) {
+    if let Some(crate::model::NicheIntNull::FnPtr(Some(spelling))) = &site.result_int_null {
+        // `llannotation.py` `lltype_to_annotation`: both arms and their
+        // continuation carry the one selected Ptr(FuncType), not Integer.
+        let apply = |var: &Variable| {
+            FunctionGraph::copy_fn_ptr_concretetype(&site.result_var, var);
+            if !var
+                .concretetype()
+                .as_ref()
+                .is_some_and(FunctionGraph::lltype_is_fn_ptr)
+            {
+                crate::front::mir::stamp_fn_ptr_spelling(
+                    var,
+                    spelling,
+                    crate::ErrorCarrierSpec::default(),
+                );
+            }
+            let is_null = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                op.result.as_ref() == Some(var)
+                    && matches!(&op.kind, OpKind::Call { target, .. }
+                    if target.path_segments().as_deref() == Some(&["core", "ptr", "null_fn"][..]))
+            });
+            if !is_null
+                && var.annotation.borrow().is_none()
+                && let Some(ty) = var.concretetype()
+            {
+                *var.annotation.borrow_mut() = Some(std::rc::Rc::new(
+                    crate::translator::rtyper::llannotation::lltype_to_annotation(ty),
+                ));
+            }
+        };
+        apply(overlay);
+        for (arg, input) in args.iter().zip(&graph.block(target).inputargs) {
+            if arg.as_variable() == Some(overlay) {
+                apply(input);
+            }
+        }
+        return;
+    }
+    if !site.result_scalar_niche && !site.result_option_of_rust_vec {
+        return;
+    }
+    FunctionGraph::set_concretetype_of_inline(overlay, crate::model::ConcreteType::Signed);
+    let block = graph.block(target);
+    for (arg, input) in args.iter().zip(block.inputargs.iter()) {
+        if arg
+            .as_variable()
+            .is_some_and(|var| var.id() == overlay.id())
+        {
+            FunctionGraph::set_concretetype_of_inline(input, crate::model::ConcreteType::Signed);
+        }
+    }
+}
+
 /// `None` of the combinator's result Option, by that Option's representation.
 pub(in crate::front::mir) fn emit_option_result_none(
     graph: &mut FunctionGraph,
@@ -2359,11 +2637,19 @@ pub(in crate::front::mir) fn emit_option_result_none(
 ) -> Variable {
     use crate::front::option_variant::emit_option_variant;
     if site.result_niche {
-        emit_niche_null(graph, block, site.int_null.as_ref(), &site.niche_null_cast)
+        emit_niche_null(
+            graph,
+            block,
+            site.result_int_null.as_ref(),
+            &site.result_niche_null_cast,
+        )
     } else if site.result_scalar_niche {
-        graph
-            .push_op_var(block, nonzero_option_zero(&site.result_owner), true)
-            .expect("scalar None produces a value")
+        let zero = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: Some(zero.clone()),
+            kind: nonzero_option_zero(&site.result_owner),
+        });
+        zero
     } else {
         emit_option_variant(
             graph,
@@ -2496,6 +2782,44 @@ pub(in crate::front::mir) fn emit_payload_read(
     if field_is_raw_u8 {
         stamp_as_ccharp(&payload);
     }
+    payload
+}
+
+/// Address of a tagged Option `Some` payload (`Option::as_ref` /
+/// `as_mut` → `Option<&T>`). `rewrite_op_getsubstruct` is
+/// `int_add(ptr, offsetof)` for `_gckind == raw`; `owner_declared_gc =
+/// Some(false)` is the same raw owner `mark_place_address_of` records
+/// for `BorrowAddress::RawEnumField`.
+pub(in crate::front::mir) fn emit_payload_addr(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    recv: Variable,
+    owner: &str,
+    owner_id: Option<majit_ir::descr::StructId>,
+    ty: ValueType,
+) -> Variable {
+    let payload = graph.alloc_value_var();
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: Some(payload.clone()),
+        kind: OpKind::FieldRead {
+            base: recv,
+            field: FieldDescriptor {
+                name: "__pos_0".to_string(),
+                owner_root: Some(owner.to_string()),
+                owner_id,
+                base_is_deref: None,
+                taken_by_address: true,
+                inline_vec: false,
+                vec_part: None,
+                owner_declared_gc: Some(false),
+                owner_typeptr_hint: false,
+                host_index: None,
+                scalar_word: None,
+            },
+            ty,
+            pure: true,
+        },
+    });
     payload
 }
 

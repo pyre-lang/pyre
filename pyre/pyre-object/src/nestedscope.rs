@@ -247,51 +247,25 @@ pub struct Cell {
 /// owns the binding.
 pub fn w_cell_new(value: PyObjectRef, family: *const CellFamily) -> PyObjectRef {
     // `gct_fv_gc_malloc` bracket pattern (`framework.py`): `value` and
-    // `family` are live GC pointers that must survive — and be relocated
-    // by — the collection the GC malloc below may trigger. `pin_root`
-    // records them in the shadow stack so the moving collector keeps them
-    // alive and rewrites the slots; we read the relocated addresses back
-    // after the malloc.
+    // `family` are live GC pointers pinned across `get_instantiate` and read
+    // back before the managed allocation. `malloc_typed_managed` uses the
+    // non-collecting nursery bump (`try_gc_alloc`) so `fuse_boxing_alloc`
+    // (`model.rs`) lowers this constructor to `NewWithVtable` (stamping
+    // `ob_type = &CELL_TYPE` after `jtransform.rs rewrite_op_setfield` drops
+    // the explicit typeptr store).
     let _roots = crate::gc_roots::push_roots();
     let save_point = crate::gc_roots::pin_roots(&[value, family as PyObjectRef]);
-    let header = PyObject {
-        ob_type: &CELL_TYPE as *const PyType,
-        w_class: get_instantiate(&CELL_TYPE),
-    };
-    // Same nursery bump as `w_tuple_new` / `w_slice_new` (`malloc_fixedsize`).
-    // A cell whose `contents` is reachable only through this cell (e.g. a
-    // closure cellvar) must itself be GC-traced; a `malloc_typed`
-    // (`std::alloc`) cell is invisible to `is_managed_heap_object`, so the
-    // mark-sweep skips it and the only-reachable-via-cell value is swept.
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(W_CELL_GC_TYPE_ID, W_CELL_OBJECT_SIZE);
+    let w_class = get_instantiate(&CELL_TYPE);
     let value = crate::gc_roots::shadow_stack_get(save_point);
     let family = crate::gc_roots::shadow_stack_get(save_point + 1);
-    if !raw.is_null() {
-        unsafe {
-            std::ptr::write(
-                raw as *mut Cell,
-                Cell {
-                    ob: header,
-                    contents: value,
-                    family,
-                },
-            );
-        }
-        // Nursery-full spills this header to old-gen while `contents` may
-        // still be young. `try_gc_write_barrier` is a no-op on a young
-        // header and records the old-gen store when the bump spilled
-        // (incminimark.py `write_barrier`).
-        crate::gc_hook::try_gc_write_barrier(raw);
-        return raw as PyObjectRef;
-    }
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return crate::PY_NULL;
-    }
-    Cell::allocate(Cell {
-        ob: header,
+    crate::lltype::malloc_typed_managed(Cell {
+        ob: PyObject {
+            ob_type: &CELL_TYPE as *const PyType,
+            w_class,
+        },
         contents: value,
         family,
-    })
+    }) as PyObjectRef
 }
 
 /// Check if an object is a cell.

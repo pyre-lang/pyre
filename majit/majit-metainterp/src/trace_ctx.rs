@@ -5829,6 +5829,60 @@ impl TraceCtx {
         self.virtualizable_info.as_ref()
     }
 
+    /// `jtransform.py Transformer.get_virtualizable_field_descr` stores
+    /// `vinfo.static_field_descrs[index]` as the jitcode `d` operand of
+    /// `getfield_vable_*`. That `vinfo` is `call.py CallControl.get_vinfo`
+    /// of the object's TYPE (`VTYPEPTR`), not `jitdriver_sd.virtualizable_info`
+    /// of the driver currently being traced.
+    ///
+    /// A novable driver (`filter_jitdriver`) leaves
+    /// [`Self::virtualizable_info`] unset. The encoded index still names a
+    /// field of another driver's `VirtualizableInfo` (pypyjit's `PyFrame`).
+    /// `pyjitpl.py MIFrame.opimpl_getfield_vable_*` then runs
+    /// `_nonstandard_virtualizable`, which falls back to getfield_gc when
+    /// the current driver's vinfo is None.
+    ///
+    /// The jitcode index does not name its owning TYPE, so the scan is only
+    /// sound while every registered vinfo is one VTYPE layout; two
+    /// different layouts make the index ambiguous and panic here rather
+    /// than read another TYPE's offsets.
+    fn vable_type_info(&self) -> Option<&std::sync::Arc<VirtualizableInfo>> {
+        if let Some(info) = self.virtualizable_info.as_ref() {
+            return Some(info);
+        }
+        let mut infos = self
+            .metainterp_sd
+            .jitdrivers_sd
+            .iter()
+            .filter_map(|jd| jd.virtualizable_info.as_ref());
+        let first = infos.next()?;
+        assert!(
+            infos.all(|info| first.same_vtype_layout(info)),
+            "vable opcode under a novirtualizable driver: registered drivers carry \
+             different VTYPE layouts, so `fielddescr.get_vinfo()` is ambiguous"
+        );
+        Some(first)
+    }
+
+    /// FieldDescr encoded as the jitcode `d` operand of `getfield_vable_*`.
+    pub fn encoded_vable_static_field_descr(&self, field_idx: usize) -> Option<DescrRef> {
+        self.vable_type_info()?
+            .static_field_descrs()
+            .get(field_idx)
+            .cloned()
+    }
+
+    /// `(arrayfielddescr, arraydescr)` encoded as the jitcode `d` pair of
+    /// `getarrayitem_vable_*`.
+    pub fn encoded_vable_array_descrs(&self, array_idx: usize) -> Option<(DescrRef, DescrRef)> {
+        let pair = |info: &VirtualizableInfo| {
+            let fdescr = info.array_field_descrs().get(array_idx)?.clone();
+            let adescr = info.array_descrs.get(array_idx)?.clone();
+            Some((fdescr, adescr))
+        };
+        pair(self.vable_type_info()?)
+    }
+
     /// pyjitpl.py `_do_jit_force_virtual` reads
     /// `self.metainterp.jitdriver_sd.greenfield_info` — the current
     /// driver, not the first registered one.
@@ -6866,6 +6920,45 @@ impl TraceCtx {
         op
     }
 
+    /// `_opimpl_getarrayitem_vable` nonstandard is `opimpl_getfield_gc_r`
+    /// then `opimpl_getarrayitem_gc_*`. Both go through `execute_with_descr`,
+    /// so the array box carries the heap pointer. A heapcache-forwarded
+    /// `GetfieldGcR` can arrive unstamped; fill it from the live vable
+    /// object (`stamp_vable_array_base`) without recording another op.
+    fn stamp_nonstandard_vable_array_base_if_missing(
+        &mut self,
+        vable_opref: OpRef,
+        array_opref: OpRef,
+        fdescr: &DescrRef,
+    ) {
+        if self.live_ptr_of(array_opref).is_some() {
+            return;
+        }
+        let vable = self.concrete_of_opref(vable_opref);
+        let record_descr = self.vable_array_record_descr(fdescr);
+        self.stamp_vable_array_base(array_opref, vable, &record_descr);
+    }
+
+    /// `_do_getarrayitem_gc_any` miss: `executor.execute` then the result
+    /// box carries `resvalue`. The descr helper already stamps a constant
+    /// index; a non-constant index still has `index_runtime_value` from the
+    /// walker register.
+    fn nonstandard_getarrayitem_live(
+        &mut self,
+        array_opref: OpRef,
+        item: OpRef,
+        index_runtime_value: i64,
+        adescr: &DescrRef,
+        kind: Type,
+    ) -> Option<Value> {
+        if let Some(v) = self.box_value(item) {
+            return Some(v);
+        }
+        let live = self.array_live_value(array_opref, index_runtime_value, adescr, kind)?;
+        self.set_opref_concrete(item, live);
+        Some(live)
+    }
+
     /// pyjitpl.py `opimpl_getfield_vable_i(box, fielddescr, pc)`.
     ///
     /// ```text
@@ -7544,11 +7637,17 @@ impl TraceCtx {
             // arraybox = self.opimpl_getfield_gc_r(box, fdescr)
             // return self.opimpl_getarrayitem_gc_i(arraybox, indexbox, adescr)
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
+            self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            return (
-                self.vable_getarrayitem_int_descr(array_opref, index, adescr),
-                None,
+            let item = self.vable_getarrayitem_int_descr(array_opref, index, adescr.clone());
+            let live = self.nonstandard_getarrayitem_live(
+                array_opref,
+                item,
+                index_runtime_value,
+                &adescr,
+                Type::Int,
             );
+            return (item, live);
         }
         // pyjitpl.py:1170,1177,1184,1228 — the reader asserts the shadow is
         // coherent; it never repairs it.
@@ -7792,9 +7891,19 @@ impl TraceCtx {
                 adescr.index(),
             );
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
+            self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            let item = self.vable_getarrayitem_ref_descr(array_opref, index, adescr);
-            if let Some(v) = fwd {
+            let item = self.vable_getarrayitem_ref_descr(array_opref, index, adescr.clone());
+            let live = fwd.or_else(|| {
+                self.nonstandard_getarrayitem_live(
+                    array_opref,
+                    item,
+                    index_runtime_value,
+                    &adescr,
+                    Type::Ref,
+                )
+            });
+            if let Some(v) = live {
                 self.set_opref_concrete(item, v);
                 return (item, Some(v));
             }
@@ -7878,11 +7987,17 @@ impl TraceCtx {
         let concrete = self.concrete_of_opref(vable_opref);
         if nonstandard {
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
+            self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            return (
-                self.vable_getarrayitem_float_descr(array_opref, index, adescr),
-                None,
+            let item = self.vable_getarrayitem_float_descr(array_opref, index, adescr.clone());
+            let live = self.nonstandard_getarrayitem_live(
+                array_opref,
+                item,
+                index_runtime_value,
+                &adescr,
+                Type::Float,
             );
+            return (item, live);
         }
         if let Some(flat_idx) =
             self.get_arrayitem_vable_index(pc, index, index_runtime_value, &fdescr)
@@ -8065,9 +8180,9 @@ impl TraceCtx {
     ///
     /// `do_residual_call` step 3 runs after the call has already written the
     /// frame. `optimize_VIRTUAL_REF_FINISH` forces the virtual into the trace
-    /// before `direct_call_may_force`; the nonstandard arm
-    /// (`execute_setarrayitem_gc`) already records only, and the standard arm
-    /// skips `write_virtualizable_heap_value_at` / `synchronize_virtualizable_at`.
+    /// before `direct_call_may_force`. The nonstandard arm skips
+    /// `executor.py do_setarrayitem_gc`; the standard arm skips
+    /// `write_virtualizable_heap_value_at` / `synchronize_virtualizable_at`.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
@@ -8125,6 +8240,20 @@ impl TraceCtx {
             // recording. The standard arm below writes through
             // `write_virtualizable_heap_value_at`; `record_only` is
             // `optimize_VIRTUAL_REF_FINISH` after that write already ran.
+            // Pin the stored ref before the GETFIELD record can collect
+            // (`_opimpl_setarrayitem_vable` nonstandard: `opimpl_getfield_gc_r`
+            // then `_opimpl_setarrayitem_gc_any`).
+            let value_pin = match concrete {
+                Value::Ref(gc) if !gc.is_null() && gc != GcRef::NO_CONCRETE => {
+                    let live = majit_gc::gc_current_object_address(gc.0);
+                    (live != 0).then(|| majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(live)))
+                }
+                _ => None,
+            };
+            let stamp = value_pin
+                .as_ref()
+                .map(|g| Value::Ref(g.get()))
+                .unwrap_or(concrete);
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
             // `optimize_VIRTUAL_REF_FINISH` (`virtualize.py`) emits
@@ -8138,7 +8267,15 @@ impl TraceCtx {
             if record_only {
                 self.record_setarrayitem_gc(array_opref, index, value, adescr.clone());
             } else {
-                self.execute_setarrayitem_gc(array_opref, index, value, adescr.clone());
+                self.execute_setarrayitem_gc(
+                    array_opref,
+                    index,
+                    index_runtime_value,
+                    value,
+                    stamp,
+                    adescr.clone(),
+                    false,
+                );
             }
             if !record_only {
                 // `executor.py do_setarrayitem_gc` writes the live array.
@@ -8151,11 +8288,11 @@ impl TraceCtx {
                         vable_ptr,
                         &fdescr,
                         index_runtime_value,
-                        concrete,
+                        stamp,
                     )
                 });
                 if !written && let Some(ptr) = self.live_ptr_of(array_opref) {
-                    self.array_store(ptr, index_runtime_value, &adescr, concrete);
+                    self.array_store(ptr, index_runtime_value, &adescr, stamp);
                 }
             }
             return VableArrayStore::Stored(None);
@@ -8601,17 +8738,16 @@ impl TraceCtx {
     }
 
     /// `execute_setarrayitem_gc(arraydescr, arraybox, indexbox, itembox)`
-    /// (pyjitpl.py): `execute_and_record(SETARRAYITEM_GC)` then
-    /// `heapcache.setarrayitem`.  `gen_store_back_in_vable` deliberately does
-    /// NOT come through here — it records the op directly — so the raw
-    /// recording form stays available as `vable_setarrayitem_descr`.
+    /// (pyjitpl.py): `execute_and_record` runs `executor.execute`
+    /// (`do_setarrayitem_gc`) then records; `heapcache.setarrayitem` is last.
+    /// `gen_store_back_in_vable` deliberately does NOT come through here —
+    /// it records the op directly — so the raw recording form stays
+    /// available as `vable_setarrayitem_descr`.
     ///
-    /// Upstream `execute_and_record` runs `executor.do_setarrayitem_gc`
-    /// (`cpu.bh_setarrayitem_gc_*`) before recording, so the live array holds
-    /// the word the heapcache then publishes. `_do_getarrayitem_gc_any` asserts
-    /// they match on a later hit. The funnel here is record-only (the op is
-    /// never pure and has no `resvalue`), so this method performs that store
-    /// through [`Self::array_store`] first.
+    /// pyre's funnel records only (`execute_and_record.rs`), so the store
+    /// is `array_store` (`executor.py do_setarrayitem_gc`) when
+    /// `execute_store`. Residual step 3 (`vable_setarrayitem_record_only`)
+    /// already wrote the array and passes `false`.
     ///
     /// The heapcache write is what keeps a later read of the same slot from
     /// forwarding the value the cache was seeded with: the element cache is the
@@ -8622,34 +8758,51 @@ impl TraceCtx {
         &mut self,
         array_opref: OpRef,
         index: OpRef,
+        index_runtime_value: i64,
         value: OpRef,
+        concrete: Value,
         descr: DescrRef,
+        execute_store: bool,
     ) {
-        if let Some(array_ptr) = self.live_ptr_of(array_opref) {
-            let index_i = index
-                .inline_const_to_value()
-                .or_else(|| self.concrete_of_opref(index))
-                .and_then(|v| match v {
-                    Value::Int(i) => Some(i),
-                    _ => None,
-                });
-            let stored = self
-                .box_value(value)
-                .or_else(|| self.concrete_of_opref(value));
-            if let (Some(index_i), Some(stored)) = (index_i, stored) {
-                let pin = match stored {
-                    Value::Ref(gc) if !gc.is_null() && gc != GcRef::NO_CONCRETE => {
-                        let live = majit_gc::gc_current_object_address(gc.0);
-                        (live != 0)
-                            .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(live)))
-                    }
-                    _ => None,
-                };
-                let stored = pin.as_ref().map(|g| Value::Ref(g.get())).unwrap_or(stored);
-                let _ = self.array_store(array_ptr, index_i, &descr, stored);
+        let array_pin;
+        let value_pin;
+        if execute_store {
+            // `executor.execute` → `do_setarrayitem_gc` → `cpu.bh_setarrayitem_gc_*`.
+            array_pin = match self.live_ptr_of(array_opref) {
+                Some(ptr) => {
+                    let live = majit_gc::gc_current_object_address(ptr as usize);
+                    (live != 0).then(|| majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(live)))
+                }
+                None => None,
+            };
+            value_pin = match concrete {
+                Value::Ref(gc) if !gc.is_null() && gc != GcRef::NO_CONCRETE => {
+                    let live = majit_gc::gc_current_object_address(gc.0);
+                    (live != 0).then(|| majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(live)))
+                }
+                _ => None,
+            };
+            if let Some(ptr) = array_pin
+                .as_ref()
+                .map(|p| p.get().0 as i64)
+                .or_else(|| self.live_ptr_of(array_opref))
+            {
+                let store_val = value_pin
+                    .as_ref()
+                    .map(|p| Value::Ref(p.get()))
+                    .unwrap_or(concrete);
+                let skip = matches!(store_val, Value::Void)
+                    || matches!(store_val, Value::Ref(gc) if gc == GcRef::NO_CONCRETE);
+                if !skip {
+                    let _ = self.array_store(ptr, index_runtime_value, &descr, store_val);
+                }
             }
+        } else {
+            array_pin = None;
+            value_pin = None;
         }
         self.record_setarrayitem_gc(array_opref, index, value, descr);
+        let _ = (array_pin, value_pin);
     }
 
     /// `execute_and_record(SETARRAYITEM_GC)` plus `heapcache.setarrayitem`,
@@ -9223,6 +9376,65 @@ mod tests {
             adescr,
         );
         assert_eq!(ctx.concrete_of_opref(result), Some(Value::Int(4)));
+    }
+
+    /// `_opimpl_getarrayitem_vable` nonstandard miss: the frame is a live
+    /// heap object the heapcache does not track. `opimpl_getfield_gc_r`
+    /// then `opimpl_getarrayitem_gc_*` still stamp the result box
+    /// (`_do_getarrayitem_gc_any` / `array_live_value`).
+    #[test]
+    fn nonstandard_getarrayitem_stamps_the_executed_item_on_a_cache_miss() {
+        let items: [usize; 2] = [0x1111, 0x2222];
+        let cpu = SanityTestCpu {
+            int_value: 10,
+            ref_value: majit_ir::GcRef(items.as_ptr() as usize),
+            float_value: 1.5,
+        };
+        let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Int]);
+        ctx.set_cpu(Some(&cpu));
+        let frame = OpRef::input_arg_ref(0);
+        ctx.set_opref_concrete(frame, Value::Ref(GcRef(0x1000)));
+        let fdescr = majit_ir::make_field_descr(
+            8,
+            std::mem::size_of::<usize>(),
+            Type::Ref,
+            majit_ir::ArrayFlag::Pointer,
+        );
+        let adescr = majit_ir::descr::make_array_descr_full(1, 0, 8, 8, Type::Ref);
+        // Non-constant index: the descr helper cannot see a ConstInt, so
+        // the live load must use `index_runtime_value`.
+        let index = OpRef::input_arg_int(1);
+
+        let (item, live) =
+            ctx.vable_getarrayitem_ref_checked(true, 0, frame, index, 0, fdescr, adescr);
+        assert_eq!(live, Some(Value::Ref(GcRef(0x1111))));
+        assert_eq!(ctx.concrete_of_opref(item), Some(Value::Ref(GcRef(0x1111))));
+    }
+
+    #[test]
+    fn nonstandard_getarrayitem_int_stamps_the_executed_item_on_a_cache_miss() {
+        let items: [i64; 2] = [10, 20];
+        let cpu = SanityTestCpu {
+            int_value: 10,
+            ref_value: majit_ir::GcRef(items.as_ptr() as usize),
+            float_value: 0.0,
+        };
+        let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
+        ctx.set_cpu(Some(&cpu));
+        let frame = OpRef::input_arg_ref(0);
+        ctx.set_opref_concrete(frame, Value::Ref(GcRef(0x1000)));
+        let fdescr = majit_ir::make_field_descr(
+            8,
+            std::mem::size_of::<usize>(),
+            Type::Ref,
+            majit_ir::ArrayFlag::Pointer,
+        );
+        let adescr = majit_ir::descr::make_array_descr_full(1, 0, 8, 8, Type::Int);
+        let index = ctx.const_int(0);
+        let (item, live) =
+            ctx.vable_getarrayitem_int_checked(true, 0, frame, index, 0, fdescr, adescr);
+        assert_eq!(live, Some(Value::Int(10)));
+        assert_eq!(ctx.concrete_of_opref(item), Some(Value::Int(10)));
     }
 
     /// `heapcache.new_array` answers before any live load, including when
@@ -10199,6 +10411,65 @@ mod tests {
             ops.iter().any(|op| op.opcode == OpCode::PtrEq),
             "the same vinfo must enter the PTR_EQ arm, got {ops:?}"
         );
+    }
+
+    /// `jtransform.py get_virtualizable_field_descr` encodes the TYPE
+    /// vinfo's `static_field_descrs[index]` in the jitcode. A novable
+    /// driver has no bound `virtualizable_info` on the trace; the lookup
+    /// still finds the FieldDescr on another driver's slot
+    /// (`call.py CallControl.get_vinfo(VTYPEPTR)`).
+    #[test]
+    fn encoded_vable_static_field_descr_uses_another_drivers_vinfo() {
+        let mut info = VirtualizableInfo::new(0);
+        info.add_field("pycode", Type::Ref, 8);
+        info.set_parent_descr(majit_ir::descr::make_size_descr(64));
+        let expected_offset = info
+            .static_field_descr(0)
+            .as_field_descr()
+            .unwrap()
+            .offset();
+
+        let mut jd = JitDriverStaticData::new(vec![], vec![]);
+        jd.virtualizable_info = Some(std::sync::Arc::new(info));
+        let mut sd = crate::MetaInterpStaticData::new();
+        sd.jitdrivers_sd.push(jd);
+
+        let mut recorder = Trace::new();
+        recorder.record_input_arg(Type::Ref);
+        let ctx = TraceCtx::new(recorder, 0, std::sync::Arc::new(sd));
+        assert!(ctx.virtualizable_info().is_none());
+        let got = ctx
+            .encoded_vable_static_field_descr(0)
+            .expect("TYPE vinfo FieldDescr");
+        assert_eq!(
+            got.as_field_descr().map(|f| f.offset()),
+            Some(expected_offset)
+        );
+        assert!(ctx.encoded_vable_static_field_descr(99).is_none());
+    }
+
+    /// `descr.py` `ArrayOrFieldDescr.get_vinfo`: an index only names a field
+    /// within one VTYPE. Two registered layouts make the novable fallback
+    /// ambiguous, so it must not pick the first driver's offsets.
+    #[test]
+    #[should_panic(expected = "different VTYPE layouts")]
+    fn encoded_vable_static_field_descr_rejects_two_vtype_layouts() {
+        let vinfo = |offset| {
+            let mut info = VirtualizableInfo::new(0);
+            info.add_field("f", Type::Ref, offset);
+            info.set_parent_descr(majit_ir::descr::make_size_descr(64));
+            std::sync::Arc::new(info)
+        };
+        let mut sd = crate::MetaInterpStaticData::new();
+        for offset in [8, 16] {
+            let mut jd = JitDriverStaticData::new(vec![], vec![]);
+            jd.virtualizable_info = Some(vinfo(offset));
+            sd.jitdrivers_sd.push(jd);
+        }
+        let mut recorder = Trace::new();
+        recorder.record_input_arg(Type::Ref);
+        let ctx = TraceCtx::new(recorder, 0, std::sync::Arc::new(sd));
+        let _ = ctx.encoded_vable_static_field_descr(0);
     }
 
     /// `pyjitpl.py _nonstandard_virtualizable`: empty `virtualizable_boxes`

@@ -9,6 +9,7 @@
 mod common;
 
 mod alloc_instance_object;
+mod arguments_new_lower;
 mod calldescr_kinds_mir;
 mod clause_specialize;
 mod dyn_fat_vtable;

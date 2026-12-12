@@ -329,6 +329,7 @@ fn rewire_one(graph: &mut FunctionGraph, site: &ResultMapErrSite) -> Result<(), 
         &site.call_once_owner,
         site.fn_item_segments.as_deref(),
         None,
+        None,
         Some((
             err_payload,
             site.err_ty.clone(),

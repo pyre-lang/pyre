@@ -1453,10 +1453,13 @@ fn someinstance_fieldread_incoming(
         .and_then(|root| bookkeeper?.classdef_for_known_struct_root(root))
         .filter(|owner| owner.borrow().issubclass(classdef));
     let lookup_classdef = field_classdef.as_ref().unwrap_or(classdef);
-    let s = ClassDef::s_getattr(lookup_classdef, &field.name, &inst.flags).ok()?;
-    if matches!(s, SomeValue::Impossible) {
-        return None;
-    }
+    // `classdesc.py` `ClassDef.about_attribute` is the read-only
+    // interface (`s_value` of the owner attr, Impossible → None).
+    // `s_getattr` would `locate_attribute` / `generalize_attr` on the
+    // shared ClassDef after two-phase rtype has already fixed the
+    // graph (`annrpython.py` `fixed_graphs`). Skip Incoming when the
+    // attr is absent or Impossible so FORCE / Field.ty stay in force.
+    let s = ClassDef::about_attribute(lookup_classdef, &field.name)?;
     // `rewrite_op_getfield` kind is the field's lltype
     // (`rclass.py` / `jtransform.py`). getattr of a raw handle
     // (`*mut c_void` / HKEY) is a classdef-less Instance; overlaying
@@ -1640,9 +1643,9 @@ fn fn_const_registered_host(bk: &Bookkeeper, path: &crate::parse::CallPath) -> O
     found
 }
 
-/// A function-pointer FieldRead / Call seeds lattice bottom.
-/// `stamp_fn_ptr` still stamps `Ptr(FuncType)` on a live fn dest
-/// (`FunctionsPBCRepr.lowleveltype` for one row). An `Option<fn>`
+/// A low-level function-pointer FieldRead / Call keeps `SomePtr` of
+/// its `stamp_fn_ptr` concretetype (`llannotation.py` `lltype_to_annotation`).
+/// An already-bound Python function set stays on its PBC path. An `Option<fn>`
 /// Input is `SomePtr` (`llannotation.py` `SomePtr`; None is
 /// `lltype.py` `ann_nullptr`); a bare `fn` Input stays Impossible so
 /// callers' `pycall` unions the family (`description.py`
@@ -1663,7 +1666,19 @@ fn fn_ptr_annotation_incoming(
         | OpKind::Call {
             result_ty: ValueType::Int,
             ..
-        } => dest_is_fn_ptr(result).then(|| Incoming::Annotation(Rc::new(SomeValue::Impossible))),
+        } if dest_is_fn_ptr(result) => {
+            let s = if matches!(
+                result.annotation.borrow().as_deref(),
+                Some(SomeValue::PBC(_))
+            ) {
+                SomeValue::Impossible
+            } else {
+                crate::translator::rtyper::llannotation::lltype_to_annotation(
+                    result.concretetype()?,
+                )
+            };
+            Some(Incoming::Annotation(Rc::new(s)))
+        }
         OpKind::Input {
             ty: ValueType::Int,
             class_root: Some(root),

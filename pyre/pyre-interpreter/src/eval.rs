@@ -11,7 +11,7 @@ use crate::{
     IterOpcodeHandler, LocalOpcodeHandler, NamespaceOpcodeHandler, OpcodeStepExecutor, PyError,
     PyErrorKind, PyResult, SharedOpcodeHandler, StackOpcodeHandler, StepResult, TruthOpcodeHandler,
     build_list_from_refs, build_map_from_refs, build_tuple_from_refs, decode_instruction_forward,
-    ensure_range_iter, execute_opcode_step, unpack_sequence_exact_tos,
+    ensure_range_iter, execute_opcode_step,
 };
 use crate::{locals_w, locals_w_mut};
 use pyre_object::*;
@@ -191,8 +191,8 @@ pub fn install_current_frame(frame: &mut PyFrame) -> CurrentFrameGuard {
         pyre_object::gc_hook::try_gc_write_barrier(
             frame as *mut PyFrame as pyre_object::gc_hook::GCREF,
         );
-        majit_gc::bh_probe_note_store(
-            frame as *mut PyFrame as usize,
+        majit_gc::bh_probe_note_gc_store(
+            frame as *mut PyFrame as pyre_object::gc_hook::GCREF,
             crate::pyframe::PYFRAME_F_BACKREF_OFFSET,
             3,
         );
@@ -2389,7 +2389,7 @@ pub fn handle_operation_error_attach_tb(
 #[majit_macros::dont_look_inside]
 pub fn handle_operation_error_unwind(
     frame: &mut PyFrame,
-    err: &mut PyError,
+    mut err: PyError,
     next_instr: &mut usize,
 ) -> bool {
     // Everything below allocates before it touches the frame again:
@@ -2574,7 +2574,16 @@ pub fn handle_exception_with_context(
             }
         }
     }
-    handle_operation_error_unwind(unsafe { &mut *frame_anchor.live() }, err, next_instr)
+    let _err_roots = pyre_object::gc_roots::push_roots();
+    let err_slot = err.pin(&_err_roots);
+    err.reload(&_err_roots, err_slot);
+    let handled = handle_operation_error_unwind(
+        unsafe { &mut *frame_anchor.live() },
+        err.clone(),
+        next_instr,
+    );
+    err.reload(&_err_roots, err_slot);
+    handled
 }
 
 enum FrameResume {
@@ -3212,12 +3221,12 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(())
     }
 
-    fn unpack_sequence(
-        &mut self,
-        seq: Self::Value,
-        count: usize,
-    ) -> Result<Vec<Self::Value>, PyError> {
-        unpack_sequence_exact_tos(seq, count)
+    fn unpack_sequence(&mut self, seq: Self::Value, count: usize) -> Result<Self::Value, PyError> {
+        crate::runtime_ops::unpack_sequence_exact_tos_tuple(seq, count)
+    }
+
+    fn unpack_tuple_item(tuple: Self::Value, index: usize) -> Self::Value {
+        crate::runtime_ops::unpack_tuple_item(tuple, index)
     }
 
     fn load_attr(&mut self, obj: Self::Value, name: &str) -> Result<Self::Value, PyError> {
@@ -6768,13 +6777,15 @@ impl OpcodeStepExecutor for PyFrame {
         let before = args.before as usize;
         let after = args.after as usize;
         let value = self.pop();
-        // `unpack_ex_slots` returns the `before + 1 + after` slots in TOS
-        // order (head items, starred list, tail items); push bottom-first so
-        // the first head item ends on top.
+        // `unpack_ex_slots_tuple` returns the `before + 1 + after` slots in TOS
+        // order (head items, starred list, tail items) inside an array-backed
+        // `W_TupleObject`; push bottom-first so the first head item ends on top.
         let anchor = FrameAnchor::new(self);
-        let slots = crate::runtime_ops::unpack_ex_slots(before, after, value)?;
-        for item in slots.into_iter().rev() {
-            Self::push_anchored(&anchor, item)?;
+        let slots = crate::runtime_ops::unpack_ex_slots_tuple(before, after, value)?;
+        let mut i = before + 1 + after;
+        while i > 0 {
+            i -= 1;
+            Self::push_anchored(&anchor, crate::runtime_ops::unpack_tuple_item(slots, i))?;
         }
         Ok(())
     }

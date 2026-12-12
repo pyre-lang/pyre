@@ -1256,13 +1256,26 @@ mod tests {
             })
             .expect("direct_call ll_find_char must rewrite to residual_call");
         assert_eq!(residual.0, ExtraEffect::ElidableCannotRaise);
-        let fnaddr = ops.iter().find_map(|op| match &op.kind {
-            OpKind::ConstFnAddr {
-                value, symbolic, ..
-            } => Some((*value, *symbolic)),
-            _ => None,
-        });
-        let (addr, symbolic) = fnaddr.expect("residual funcptr is a ConstFnAddr");
+        // `flatten.GraphFlattener.serialize_op` colors direct function
+        // constants into the constant window; no working-register copy is owed.
+        let (addr, symbolic) = match &residual.1 {
+            crate::model::CallFuncPtr::Target(target) => {
+                let binding = cc.fnaddr_binding_for_target(target);
+                (binding.addr, binding.symbolic)
+            }
+            crate::model::CallFuncPtr::Value(var) => ops
+                .iter()
+                .find_map(|op| match (&op.result, &op.kind) {
+                    (
+                        Some(result),
+                        OpKind::ConstFnAddr {
+                            value, symbolic, ..
+                        },
+                    ) if result == var => Some((*value, *symbolic)),
+                    _ => None,
+                })
+                .expect("indirect funcptr producer"),
+        };
         assert!(!symbolic, "ll_find_char fnaddr must be executable");
         assert!(!is_symbolic_fnaddr(addr));
         assert_eq!(addr, 0x1000);
@@ -1448,14 +1461,23 @@ mod tests {
 
     fn residual_effect_and_fnaddrs(
         graph: &crate::model::FunctionGraph,
+        cc: &CallControl,
     ) -> (Vec<ExtraEffect>, Vec<(i64, bool)>) {
         let mut effects = Vec::new();
         let mut addrs = Vec::new();
         for block in graph.iter_blocks() {
             for op in &block.operations {
                 match &op.kind {
-                    OpKind::CallResidual { descriptor, .. } => {
+                    OpKind::CallResidual {
+                        descriptor,
+                        funcptr,
+                        ..
+                    } => {
                         effects.push(descriptor.extra_info.extraeffect);
+                        if let crate::model::CallFuncPtr::Target(target) = funcptr {
+                            let binding = cc.fnaddr_binding_for_target(target);
+                            addrs.push((binding.addr, binding.symbolic));
+                        }
                     }
                     OpKind::ConstFnAddr {
                         value, symbolic, ..
@@ -1555,7 +1577,7 @@ mod tests {
         let find_char_xf = Transformer::new(&GraphTransformConfig::default())
             .with_callcontrol(&mut cc)
             .transform(&lower_graph(&find_char_flow));
-        let (find_effects, find_addrs) = residual_effect_and_fnaddrs(&find_char_xf.graph);
+        let (find_effects, find_addrs) = residual_effect_and_fnaddrs(&find_char_xf.graph, &cc);
         assert!(
             find_effects.contains(&ExtraEffect::ElidableCannotRaise),
             "ll_find_char residual is ElidableCannotRaise: {find_effects:?}"
@@ -1568,7 +1590,7 @@ mod tests {
         );
 
         let search_xf = transform_registered(&mut cc, &str_ll_search_path());
-        let (search_effects, search_addrs) = residual_effect_and_fnaddrs(&search_xf);
+        let (search_effects, search_addrs) = residual_effect_and_fnaddrs(&search_xf, &cc);
         assert_eq!(search_effects, vec![ExtraEffect::ElidableOrMemoryError]);
         assert!(
             search_addrs.iter().any(|(addr, symbolic)| *addr == 0x2000
@@ -1666,7 +1688,7 @@ mod tests {
                 .any(|op| matches!(op.kind, OpKind::InlineCall { .. })),
             "ll_search is look-inside: inline_call"
         );
-        let (find_effects, _) = residual_effect_and_fnaddrs(&find_xf.graph);
+        let (find_effects, _) = residual_effect_and_fnaddrs(&find_xf.graph, &cc);
         assert!(
             find_effects.contains(&ExtraEffect::ElidableCannotRaise),
             "ll_find_char residual is ElidableCannotRaise: {find_effects:?}"
@@ -1678,7 +1700,7 @@ mod tests {
             leftover.is_empty(),
             "ll_search leftover Call after rewrite_op_direct_call: {leftover:?}"
         );
-        let (search_effects, _) = residual_effect_and_fnaddrs(&search_xf);
+        let (search_effects, _) = residual_effect_and_fnaddrs(&search_xf, &cc);
         assert_eq!(search_effects, vec![ExtraEffect::ElidableOrMemoryError]);
     }
 
@@ -1767,13 +1789,26 @@ mod tests {
             })
             .expect("direct_call _search_elidable must rewrite to residual_call");
         assert_eq!(residual.0, ExtraEffect::ElidableOrMemoryError);
-        let fnaddr = ops.iter().find_map(|op| match &op.kind {
-            OpKind::ConstFnAddr {
-                value, symbolic, ..
-            } => Some((*value, *symbolic)),
-            _ => None,
-        });
-        let (addr, symbolic) = fnaddr.expect("residual funcptr is a ConstFnAddr");
+        // `flatten.GraphFlattener.serialize_op` colors direct function
+        // constants into the constant window; no working-register copy is owed.
+        let (addr, symbolic) = match &residual.1 {
+            crate::model::CallFuncPtr::Target(target) => {
+                let binding = cc.fnaddr_binding_for_target(target);
+                (binding.addr, binding.symbolic)
+            }
+            crate::model::CallFuncPtr::Value(var) => ops
+                .iter()
+                .find_map(|op| match (&op.result, &op.kind) {
+                    (
+                        Some(result),
+                        OpKind::ConstFnAddr {
+                            value, symbolic, ..
+                        },
+                    ) if result == var => Some((*value, *symbolic)),
+                    _ => None,
+                })
+                .expect("indirect funcptr producer"),
+        };
         assert!(!symbolic, "_search_elidable fnaddr must be executable");
         assert!(!is_symbolic_fnaddr(addr));
         assert_eq!(addr, 0x2000);
@@ -1857,7 +1892,7 @@ mod tests {
                 .any(|op| matches!(op.kind, OpKind::InlineCall { .. })),
             "ll_search is look-inside: inline_call"
         );
-        let (find_effects, find_addrs) = residual_effect_and_fnaddrs(&find_xf.graph);
+        let (find_effects, find_addrs) = residual_effect_and_fnaddrs(&find_xf.graph, &cc);
         assert!(
             find_effects.contains(&ExtraEffect::ElidableCannotRaise),
             "ll_find_char residual is ElidableCannotRaise: {find_effects:?}"
@@ -1870,7 +1905,7 @@ mod tests {
         );
 
         let search_xf = transform_registered(&mut cc, &search_path);
-        let (search_effects, search_addrs) = residual_effect_and_fnaddrs(&search_xf);
+        let (search_effects, search_addrs) = residual_effect_and_fnaddrs(&search_xf, &cc);
         assert_eq!(search_effects, vec![ExtraEffect::ElidableOrMemoryError]);
         assert!(
             search_addrs.iter().any(|(addr, symbolic)| *addr == 0x2000
@@ -2048,7 +2083,7 @@ mod tests {
             "UNICODE ll_find inlines ll_search: {:?}",
             leftover_call_targets(&find_xf.graph)
         );
-        let (find_effects, find_addrs) = residual_effect_and_fnaddrs(&find_xf.graph);
+        let (find_effects, find_addrs) = residual_effect_and_fnaddrs(&find_xf.graph, &cc);
         assert!(
             find_effects.contains(&ExtraEffect::ElidableCannotRaise),
             "UNICODE ll_find_char residual is ElidableCannotRaise: {find_effects:?}"
@@ -2085,7 +2120,7 @@ mod tests {
                 .any(|op| matches!(op.kind, OpKind::InlineCall { .. })),
             "UNICODE ll_search must not inline _search_normal"
         );
-        let (search_effects, search_addrs) = residual_effect_and_fnaddrs(&search_xf);
+        let (search_effects, search_addrs) = residual_effect_and_fnaddrs(&search_xf, &cc);
         assert!(
             search_effects.iter().any(|effect| !matches!(
                 *effect,

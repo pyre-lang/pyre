@@ -10,6 +10,7 @@ use super::{
     cast_pointer_marker_op, dont_look_inside_return_token, no_tombstoned_leaves,
     push_cast_ptr_to_int, push_direct_ptradd, push_ptr_to_unsigned_cast,
     scalar_replace_named_struct_aggregates, tyref_to_attr_value_type_for_struct_field,
+    tyref_to_value_type,
 };
 
 use crate::flowspace::model::Variable;
@@ -3040,6 +3041,7 @@ fn declined_disc_combinator_leaves_disconnected_blocks_that_cleanup_removes() {
         result_payload1_class: None,
         call_once_owner: String::new(),
         fn_item_segments: None,
+        fn_item_resolved_path: None,
         fn_item_ctor: None,
         args_tuple_suffix: String::new(),
         call_result_ty: ValueType::Int,
@@ -3049,8 +3051,11 @@ fn declined_disc_combinator_leaves_disconnected_blocks_that_cleanup_removes() {
         scalar_niche: false,
         result_niche: false,
         result_scalar_niche: false,
+        result_option_of_rust_vec: false,
         niche_null_cast: None,
         int_null: None,
+        result_int_null: None,
+        result_niche_null_cast: None,
         recv_tag0_vsid: None,
         recv_tag1_vsid: None,
         result_tag0_vsid: None,
@@ -3219,6 +3224,63 @@ fn ordinary_raw_adt_pointer_stamps_raw_owner_func_result() {
         header_of(i64_fd).return_type.as_deref(),
         Some("i64"),
         "a machine i64 result still stamps FUNC.RESULT"
+    );
+}
+
+/// `push_roots() -> RootScope` is a by-value raw ADT (save_point word).
+/// `history.getkind` of that word is int; a `"ref"` token would put the
+/// save_point in a JITFRAME GCREF slot.
+#[test]
+fn by_value_raw_adt_stamps_raw_owner_return_token() {
+    use std::collections::HashSet;
+    let owner = struct_decl(0, ident_path(&["fixture", "RootScope"]), i64_field(), false);
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "push_roots"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": {"Adt": {"id": 0, "generics": {
+                "regions": [], "types": [],
+                "const_generics": [], "trait_refs": []
+            }, "builtin": null}}
+        },
+        "body": "Opaque"
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [owner],
+            "fun_decls": [fun],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let empty_gc: HashSet<majit_ir::descr::StructId> = HashSet::new();
+    let fd = llbc.fn_by_id(0).expect("push_roots");
+    assert!(
+        matches!(
+            tyref_to_value_type(&fd.signature.output, &llbc),
+            ValueType::Int
+        ),
+        "by-value one-word raw ADT lives in the int bank, matching FUNC.RESULT"
+    );
+    assert_eq!(
+        dont_look_inside_return_token(
+            &fd.signature.output,
+            &llbc,
+            crate::ErrorCarrierSpec::default(),
+            &empty_gc,
+            &HashSet::<String>::new(),
+            None,
+        )
+        .as_deref(),
+        Some("raw:RootScope"),
+        "by-value raw ADT residual stays an int-bank token"
     );
 }
 
@@ -12725,6 +12787,91 @@ fn option_object_ptr_none_aggregate_is_niche_null_not_void() {
     }
 }
 
+/// `Option<Vec<PyObjectRef>>` is the FLAG_UNSIGNED overlay word
+/// (`rrustvec.rs rust_vec_lltype`): None is integer 0, Some is the Vec
+/// header. A tagged Option instance would make `as_deref`'s `ne(header, 0)`
+/// treat the GC object as a live header.
+fn classify_option_of_rust_vec(n_operands: usize, variant: u64) -> super::AggregateShape {
+    let objptr = serde_json::json!({"RawPtr": [adt_node(2), "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [objptr],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let vec_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["alloc", "vec", "Vec"])),
+        "kind": {"Struct": []}
+    });
+    let object_decl = code_struct(2, &["pyre_object", "pyobject", "PyObject"]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![option_enum(0), vec_decl, object_decl],
+        vec![],
+    );
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let tombstoned = std::collections::HashSet::new();
+    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let lowering = super::Lowering::new(
+        &llbc,
+        "fixture".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        &tombstoned,
+        &gc_struct_ids_llbc,
+        super::no_immutable_fields(),
+        &std::collections::HashSet::<String>::new(),
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+    let dest = TyRef::Other(option_adt_node(0, vec_ty).into());
+    let kind = serde_json::json!({"Adt": [0, variant]});
+    lowering
+        .aggregate_shape(&kind, &dest, n_operands)
+        .expect("Option<Vec> aggregate_shape")
+}
+
+#[test]
+fn option_of_rust_vec_none_is_int_zero_some_is_header() {
+    let none = classify_option_of_rust_vec(0, 0);
+    assert!(
+        matches!(none, super::AggregateShape::Discriminant(0)),
+        "Option<Vec>::None is ConstInt(0), got {none:?}"
+    );
+    let some = classify_option_of_rust_vec(1, 1);
+    assert!(
+        matches!(
+            some,
+            super::AggregateShape::Operand {
+                index: 0,
+                transparent: false
+            }
+        ),
+        "Option<Vec>::Some is the Vec header operand, got {some:?}"
+    );
+}
+
 /// Real `()` still folds to Void `ConstNone` (`emit_unit` / `NoneRepr`).
 #[test]
 fn unit_aggregate_is_still_void_const_none() {
@@ -13057,6 +13204,29 @@ fn unicode_translate_error_str_keeps_regular_call_to_core_result_expect() {
         "unicode_translate_error_str must not keep a live AssertionError raise after simplify"
     );
     assert_extracted_core_body_lowers(llbc, "::result::<Impl>::expect");
+}
+
+#[test]
+fn builtin_function_pointer_return_keeps_none_and_live_word_kind() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "builtin_fixed_arity_fn")
+        .expect("lower borrowed function-pointer return");
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, Some(&bk));
+    crate::translator::rtyper::legacy_resolve::resolve_types(&graph, &Default::default());
+    let ret = &graph.block(graph.returnblock).inputargs[0];
+    assert!(
+        matches!(
+            ret.annotation.borrow().as_deref(),
+            Some(crate::annotator::model::SomeValue::Ptr(_))
+        ),
+        "{}",
+        graph.dump()
+    );
+    assert_eq!(
+        FunctionGraph::concretetype_of(ret),
+        crate::model::ConcreteType::Signed
+    );
 }
 
 /// `range_list_length` is `usize::try_from(...).unwrap()`. The caller
@@ -14612,6 +14782,7 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
         &[],
         crate::ErrorCarrierSpec::default(),
         None,
+        false,
     );
     let OpKind::Input { ty, class_root, .. } = &slot(&graph).kind else {
         panic!("slot op is an input");
@@ -14645,6 +14816,7 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
         &[],
         crate::ErrorCarrierSpec::default(),
         None,
+        true,
     );
     let OpKind::Input { class_root, .. } = &slot(&residual_graph).kind else {
         panic!("slot op is an input");
@@ -14653,6 +14825,238 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
         !class_root.as_deref().unwrap_or("").starts_with("MutRef<"),
         "a residual subject's parameter keeps the raw word"
     );
+}
+
+/// Residual tagged `Option<*mut T>` formals are two startblock Inputs
+/// (disc then payload). Look-inside keeps one niched overlay word.
+#[test]
+fn residual_tagged_raw_option_param_is_two_input_words() {
+    use crate::model::InputParam;
+
+    let object_decl = code_struct(1, &["pyre_object", "pyobject", "PyObject"]);
+    let option_decl = option_enum_with_layout(0, 16);
+    let llbc = llbc_with_types("fixture", vec![option_decl, object_decl], vec![]);
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let opt_ty = option_adt_node(0, serde_json::json!({"RawPtr": [adt_node(1), "Mut"]}));
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": 1,
+        "locals": [
+            {"index": 0, "name": null, "span": span, "ty": {"Tuple": []}},
+            {"index": 1, "name": "w_stararg", "span": span, "ty": opt_ty}
+        ]
+    }))
+    .unwrap();
+    let empty_s: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_u: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let empty_gc = std::collections::HashSet::new();
+    let inputs = |split: bool| {
+        let mut graph = FunctionGraph::new("combine");
+        super::pygraph_initial_block(
+            &mut graph,
+            &locals,
+            &llbc,
+            None,
+            None,
+            &empty_s,
+            &empty_u,
+            &empty_u,
+            &empty_gc,
+            false,
+            &empty_s,
+            &[],
+            crate::ErrorCarrierSpec::default(),
+            None,
+            split,
+        );
+        graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input {
+                    name, ty, param, ..
+                } => Some((name.clone(), ty.clone(), *param)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let look = inputs(false);
+    assert_eq!(look.len(), 1, "{look:?}");
+    assert_eq!(look[0].0, "w_stararg");
+    assert_eq!(look[0].2, Some(InputParam::Whole(1)));
+
+    let residual = inputs(true);
+    assert_eq!(residual.len(), 2, "{residual:?}");
+    assert_eq!(residual[0].0, "w_stararg__discriminant");
+    assert_eq!(residual[0].1, ValueType::Int);
+    assert_eq!(residual[0].2, Some(InputParam::TaggedOptionDisc(1)));
+    assert_eq!(residual[1].0, "w_stararg");
+    assert_eq!(residual[1].2, Some(InputParam::TaggedOptionPayload(1)));
+}
+
+/// rustc ABI is two words even when Charon records a pointer-niche layout.
+#[test]
+fn residual_tagged_raw_option_param_splits_when_charon_niches() {
+    use crate::model::InputParam;
+
+    let object_decl = code_struct(1, &["pyre_object", "pyobject", "PyObject"]);
+    let option_decl = option_enum_with_layout(0, 8);
+    let llbc = llbc_with_types("fixture", vec![option_decl, object_decl], vec![]);
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let opt_ty = option_adt_node(0, serde_json::json!({"RawPtr": [adt_node(1), "Mut"]}));
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": 1,
+        "locals": [
+            {"index": 0, "name": null, "span": span, "ty": {"Tuple": []}},
+            {"index": 1, "name": "w_stararg", "span": span, "ty": opt_ty}
+        ]
+    }))
+    .unwrap();
+    let empty_s: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_u: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let empty_gc = std::collections::HashSet::new();
+    let mut graph = FunctionGraph::new("combine");
+    super::pygraph_initial_block(
+        &mut graph,
+        &locals,
+        &llbc,
+        None,
+        None,
+        &empty_s,
+        &empty_u,
+        &empty_u,
+        &empty_gc,
+        false,
+        &empty_s,
+        &[],
+        crate::ErrorCarrierSpec::default(),
+        None,
+        true,
+    );
+    let residual: Vec<_> = graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input {
+                name, ty, param, ..
+            } => Some((name.clone(), ty.clone(), *param)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(residual.len(), 2, "{residual:?}");
+    assert_eq!(residual[0].0, "w_stararg__discriminant");
+    assert_eq!(residual[0].2, Some(InputParam::TaggedOptionDisc(1)));
+    assert_eq!(residual[1].2, Some(InputParam::TaggedOptionPayload(1)));
+}
+
+/// Charon may collapse `Option<*mut T>` formals to `RawPtr`. The generated
+/// trampoline `__majit_arg_{i}_payload` names recover the two-word ABI.
+#[test]
+fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
+    use crate::model::InputParam;
+
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let i64_ty = serde_json::json!("I64");
+    let raw = serde_json::json!({"RawPtr": [{"Tuple": []}, "Mut"]});
+    let impl_seg = serde_json::json!({"Impl": {"kind": "InherentImplBlock"}});
+    let trampoline_name = serde_json::json!([
+        {"Ident": ["fixture", 0]},
+        impl_seg,
+        {"Ident": ["__majit_call_target_f", 0]}
+    ]);
+    let named_local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let trampoline = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(trampoline_name),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [
+                i64_ty.clone(), i64_ty.clone(), i64_ty.clone(),
+                i64_ty.clone(), i64_ty.clone(), i64_ty.clone()
+            ],
+            "output": {"Tuple": []}
+        },
+        "body": {"Unstructured": {
+            "locals": {
+                "arg_count": 6,
+                "locals": [
+                    named_local(0, None, &i64_ty),
+                    named_local(1, Some("__majit_arg_0"), &i64_ty),
+                    named_local(2, Some("__majit_arg_1"), &i64_ty),
+                    named_local(3, Some("__majit_arg_1_payload"), &i64_ty),
+                    named_local(4, Some("__majit_arg_2"), &i64_ty),
+                    named_local(5, Some("__majit_arg_2_payload"), &i64_ty),
+                    named_local(6, Some("__majit_arg_3"), &i64_ty)
+                ]
+            }
+        }}
+    });
+    let llbc = llbc_with_types("fixture", vec![], vec![trampoline]);
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": 4,
+        "locals": [
+            {"index": 0, "name": null, "span": span, "ty": {"Tuple": []}},
+            {"index": 1, "name": "self", "span": span, "ty": raw},
+            {"index": 2, "name": "a", "span": span, "ty": raw},
+            {"index": 3, "name": "b", "span": span, "ty": raw},
+            {"index": 4, "name": "f", "span": span, "ty": raw}
+        ]
+    }))
+    .unwrap();
+    let empty_s: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_u: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let empty_gc = std::collections::HashSet::new();
+    let mut graph = FunctionGraph::new("f");
+    super::pygraph_initial_block(
+        &mut graph,
+        &locals,
+        &llbc,
+        None,
+        None,
+        &empty_s,
+        &empty_u,
+        &empty_u,
+        &empty_gc,
+        false,
+        &empty_s,
+        &[],
+        crate::ErrorCarrierSpec::default(),
+        None,
+        true,
+    );
+    let residual: Vec<_> = graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { name, param, .. } => Some((name.clone(), *param)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(residual.len(), 6, "{residual:?}");
+    assert_eq!(residual[0].0, "self");
+    assert_eq!(residual[1].0, "a__discriminant");
+    assert_eq!(residual[1].1, Some(InputParam::TaggedOptionDisc(2)));
+    assert_eq!(residual[2].0, "a");
+    assert_eq!(residual[2].1, Some(InputParam::TaggedOptionPayload(2)));
+    assert_eq!(residual[3].0, "b__discriminant");
+    assert_eq!(residual[4].0, "b");
+    assert_eq!(residual[5].0, "f");
 }
 
 /// `Option<&mut T>` of a GC handle is an Option-cell source. Its Some
@@ -15130,6 +15534,135 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
     assert!(lowering.gc_mut_ref_signature(&call(2), &[]).is_none());
 }
 
+/// A `dont_look_inside` residual whose parameter is `*mut GCREF` wraps
+/// that extra-root slot as a MutRef cell. `collect_and_reserve` traces
+/// `*root`.
+#[test]
+fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let empty_g = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let gcrefopaque = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_g.clone()}
+    });
+    let gcref_alias = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": empty_g.clone()}
+    });
+    let gcref_slot = serde_json::json!({"RawPtr": [gcref_alias.clone(), "Mut"]});
+    let item = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        })
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": item(&["majit_gc", "header", "GCREFOpaque"]),
+                    "kind": "Opaque",
+                    "layout": [],
+                    "generics": empty_g.clone()
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": item(&["majit_gc", "header", "GCREF"]),
+                    "kind": {"Alias": {"aliased_ty": {"RawPtr": [gcrefopaque.clone(), "Mut"]}}},
+                    "layout": [],
+                    "generics": empty_g.clone()
+                }
+            ],
+            "fun_decls": [{
+                "def_id": 0,
+                "item_meta": item(&["gc_hook", "residual_gcref_slot"]),
+                "signature": {
+                    "is_unsafe": true,
+                    "inputs": [gcref_slot],
+                    "output": gcref_alias
+                },
+                "body": {"Unstructured": {
+                    "locals": {"arg_count": 0, "locals": []},
+                    "body": [],
+                    "span": span.clone()
+                }}
+            }],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+    let mut dont_look_inside = std::collections::HashSet::new();
+    dont_look_inside.insert("residual_gcref_slot".to_string());
+    let specialize_memo = std::collections::HashSet::new();
+    let subject: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {"arg_count": 0, "locals": []},
+        "body": [],
+    }))
+    .unwrap();
+    let accum = super::AccumulatorFacts::build(&llbc, &subject);
+    let tombstoned_leaves = std::collections::HashSet::new();
+    let gc_struct_ids = std::collections::HashSet::new();
+    let lowering = super::Lowering::new(
+        &llbc,
+        "fixture::holder".into(),
+        &subject,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        &specialize_memo,
+        &tombstoned_leaves,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &std::collections::HashSet::<String>::new(),
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+    let call = serde_json::from_value::<super::CallFunc>(serde_json::json!({
+        "Regular": {
+            "kind": {"Fun": 0},
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }))
+    .unwrap();
+    let sig = lowering
+        .gc_mut_ref_signature(&call, &[])
+        .expect("dont_look_inside *mut GCREF is a MutRef cell");
+    assert_eq!(sig.0, Some(0));
+    assert_eq!(sig.1.len(), 1);
+    assert_eq!(sig.1[0].0, 0);
+    assert!(
+        sig.1[0].1.starts_with("MutRef<"),
+        "extra-root cell name, got {}",
+        sig.1[0].1
+    );
+}
+
 /// `Arguments::new` holds `Option<Vec<PyObjectRef>>`. A `Vec` of one-word
 /// items is the address of its raw header, never null, so that `Option`
 /// keeps its enum tag instead of a null test, and no ref-kinded null
@@ -15223,8 +15756,11 @@ fn struct_ptr_write_copies_inlined_struct_field_leaves() {
                 _ => None,
             })
             .collect();
+        // The `ob_type` leaf copy is a class-word read feeding only a
+        // `typeptr` store, which `prune_dead_boxing_remnants` sweeps
+        // (`jtransform.py rewrite_op_setfield` `is_typeptr_getset`).
         assert!(
-            header_leaves.contains(&"ob_type") && header_leaves.contains(&"w_class"),
+            header_leaves.contains(&"w_class") && !header_leaves.contains(&"ob_type"),
             "offset-0 header is the `super` chain: inner PyObject descriptors, got {header_leaves:?}"
         );
     });
@@ -15275,8 +15811,11 @@ fn snapshot_frame_ctor_stores_inlined_header_as_leaves() {
                 _ => None,
             })
             .collect();
+        // The `ob_type` leaf copy is a class-word read feeding only a
+        // `typeptr` store, which `prune_dead_boxing_remnants` sweeps
+        // (`jtransform.py rewrite_op_setfield` `is_typeptr_getset`).
         assert!(
-            header_leaves.contains(&"ob_type") && header_leaves.contains(&"w_class"),
+            header_leaves.contains(&"w_class") && !header_leaves.contains(&"ob_type"),
             "offset-0 header is the `super` chain: inner PyObject descriptors, got {header_leaves:?}"
         );
     });

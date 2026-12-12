@@ -134,6 +134,21 @@ fn is_option_nonnull(ty: &TyShape) -> bool {
     }
 }
 
+/// Host `Option<*mut T>` / `Option<*const T>` of a thin raw pointer: rustc
+/// stores a tag word plus the payload (`*mut T` has no null niche).
+fn is_option_tagged_raw_ptr(ty: &TyShape) -> bool {
+    match ty {
+        TyShape::Adt { path, args } if path == OPTION_PATH && args.len() == 1 => {
+            matches!(args.first(), Some(TyShape::RawPtr { sized: true, .. }))
+        }
+        _ => false,
+    }
+}
+
+fn arg_word_count(ty: &TyShape) -> usize {
+    if is_option_tagged_raw_ptr(ty) { 2 } else { 1 }
+}
+
 fn is_result_adt(ty: &TyShape) -> Option<(&TyShape, &TyShape)> {
     match ty {
         TyShape::Adt { path, args } if path == RESULT_PATH && args.len() == 2 => {
@@ -161,6 +176,11 @@ struct HandleRefPlan {
 /// conversion even when the graph ABI is the instance word.
 fn handle_ref_plan(ty: &TyShape, cell: bool) -> Option<HandleRefPlan> {
     match ty {
+        // Shared `&PyError` rebuilds the handle from the object word
+        // (`JitWordArg for PyError`). `&mut PyError` is pointer-to-handle,
+        // the same residual word `&mut PyFrame` uses: compiled
+        // `handle_exception_with_context` passes the stack slot
+        // (`llmodel.py` `bh_call_*` / `CallDescr.create_call_stub`).
         TyShape::Ref {
             mutable,
             sized: true,
@@ -188,22 +208,67 @@ fn shape_fits_word(ty: &TyShape) -> bool {
         TyShape::Int { bits, .. } => *bits <= 64,
         TyShape::RawPtr { sized: true, .. } => true,
         TyShape::Ref { sized: true, .. } => true,
+        TyShape::BorrowedScalarAdt { .. } => true,
         _ => is_nonnull_adt(ty) || is_option_nonnull(ty),
+    }
+}
+
+/// `&T` whose register is T's one stored word (`tyref_is_borrowed_rootscope_word`).
+fn borrowed_scalar_adt(ty: &TyShape) -> Option<(bool, &str)> {
+    match ty {
+        TyShape::BorrowedScalarAdt { mutable, path } => Some((*mutable, path.as_str())),
+        _ => None,
+    }
+}
+
+/// One machine-word slice item: a thin pointer.
+///
+/// Integer items are excluded: the one-Ref-word array is the object-pointer
+/// GcArray, and an integer slice is not known to share that layout (`&[u8]`
+/// is the pair-slice arity skip).
+fn shape_is_machine_word_item(ty: &TyShape) -> bool {
+    match ty {
+        TyShape::RawPtr { sized: true, .. } => true,
+        TyShape::Ref { sized: true, .. } => true,
+        _ => is_nonnull_adt(ty) || is_option_nonnull(ty),
+    }
+}
+
+/// Shared `&[T]` whose item is one ABI word: the one-Ref-word object GcArray
+/// (`tyref_is_object_pointer_gcarray_slice` / `gcarray_from_pyobject_vec`).
+fn is_word_slice_param(ty: &TyShape) -> bool {
+    match ty {
+        TyShape::Ref {
+            mutable: false,
+            sized: false,
+            pointee,
+        } => match pointee.as_ref() {
+            TyShape::Slice { item } => shape_is_machine_word_item(item),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
 fn shape_fits_abi_arg(ty: &TyShape, abi: char) -> bool {
     match abi {
-        'w' => shape_fits_word(ty),
+        'w' => shape_fits_word(ty) || is_word_slice_param(ty) || is_option_tagged_raw_ptr(ty),
         'f' => matches!(ty, TyShape::Float { bits: 64 }),
         _ => false,
     }
 }
 
+// Owned vectors use the raw native header address (`RustVecRepr`). Limit
+// generated conversions to the machine-word items that representation models.
+fn is_word_vec(ty: &TyShape) -> bool {
+    matches!(ty, TyShape::Adt { path, args }
+        if path == "alloc::vec::Vec" && args.first().is_some_and(shape_is_machine_word_item))
+}
+
 fn shape_fits_abi_ret(ty: &TyShape, abi: char) -> bool {
     match abi {
         'v' => matches!(ty, TyShape::Unit),
-        'w' => shape_fits_word(ty) || is_pyerror_adt(ty),
+        'w' => shape_fits_word(ty) || is_pyerror_adt(ty) || is_word_vec(ty),
         'f' => matches!(ty, TyShape::Float { bits: 64 }),
         _ => false,
     }
@@ -256,6 +321,9 @@ struct SelectedAdapter<'a> {
     arg_abi: &'a str,
     result_abi: char,
     handle_refs: Vec<Option<HandleRefPlan>>,
+    inputs: &'a [TyShape],
+    /// ABI register index of each `inputs` slot (`Option<*mut T>` occupies two).
+    input_regs: Vec<usize>,
 }
 
 fn select_target<'a>(
@@ -287,11 +355,27 @@ fn select_target<'a>(
     if !ALLOWED_CRATES.contains(&head) {
         return Err("crate");
     }
-    if decl.inputs.len() != arg_abi.len() {
+    let word_count: usize = decl.inputs.iter().map(arg_word_count).sum();
+    if word_count != arg_abi.len() {
         return Err("arity");
     }
-    for (ty, abi_char) in decl.inputs.iter().zip(arg_abi.chars()) {
-        if !shape_fits_abi_arg(ty, abi_char) {
+    let mut input_regs = Vec::with_capacity(decl.inputs.len());
+    let mut abi_chars = arg_abi.chars();
+    let mut reg = 0usize;
+    for ty in &decl.inputs {
+        input_regs.push(reg);
+        for _ in 0..arg_word_count(ty) {
+            let Some(abi_char) = abi_chars.next() else {
+                return Err("arity");
+            };
+            if !shape_fits_abi_arg(ty, abi_char) {
+                return Err("arg-shape");
+            }
+            reg += 1;
+        }
+        if let Some((_, path)) = borrowed_scalar_adt(ty)
+            && rust_path_from_canonical(path).is_none()
+        {
             return Err("arg-shape");
         }
     }
@@ -328,6 +412,8 @@ fn select_target<'a>(
         arg_abi,
         result_abi,
         handle_refs,
+        inputs: &decl.inputs,
+        input_regs,
     })
 }
 
@@ -376,15 +462,16 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     if !rooted_args.is_empty() {
         out.push_str("    let adapter_roots = ::pyre_object::gc_roots::push_roots();\n");
         out.push_str("    let adapter_root_base = adapter_roots.pin_roots(&[\n");
-        for (i, _) in &rooted_args {
-            let _ = writeln!(out, "        a{i} as usize as ::pyre_object::PyObjectRef,");
+        for &(i, _) in &rooted_args {
+            let r = adapter.input_regs[i];
+            let _ = writeln!(out, "        a{r} as usize as ::pyre_object::PyObjectRef,");
         }
         out.push_str("    ]);\n");
     }
     // `shadowstack.py` `push_roots`: publish the complete live set before
     // reloading and unpacking any handle. Nothing between this loop and the
     // native call can collect.
-    for (root_index, (i, plan)) in rooted_args.iter().enumerate() {
+    for (root_index, &(i, plan)) in rooted_args.iter().enumerate() {
         let binding = if plan.mutable { "let mut" } else { "let" };
         let reg = if plan.cell {
             format!(
@@ -399,26 +486,68 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
             plan.rust_type,
         );
     }
-    out.push_str("    let result = unsafe {\n        ");
+    out.push_str("    let result = unsafe {\n");
+    // Word-item `&[T]` is one GcArray Ref word. Copy into a local Vec so
+    // the callee sees non-moving memory (`gcarray_copy_items`).
+    for (i, ty) in adapter.inputs.iter().enumerate() {
+        let r = adapter.input_regs[i];
+        if is_word_slice_param(ty) {
+            let _ = write!(
+                out,
+                "        let __gcarray_{i} = ::pyre_interpreter::jit_word_adapter::gcarray_copy_items(a{r});\n"
+            );
+        } else if borrowed_scalar_adt(ty).is_some() {
+            // The register is the payload word, not an address of a slot.
+            // A local `usize` viewed as `repr(transparent)` T is borrowed for
+            // the call; an owned T would run Drop and rewind the shadow stack.
+            let _ = write!(out, "        let mut __word_{i} = a{r} as usize;\n");
+        }
+    }
+    out.push_str("        ");
     out.push_str(&adapter.rust_path);
     out.push('(');
     if adapter.arg_abi.is_empty() {
         out.push(')');
     } else {
         out.push('\n');
-        for i in 0..adapter.arg_abi.len() {
-            match adapter.handle_refs.get(i).and_then(Option::as_ref) {
-                Some(plan) if plan.mutable => {
-                    let _ = write!(out, "            &mut a{i}_h,\n");
-                }
-                Some(_) => {
-                    let _ = write!(out, "            &a{i}_h,\n");
-                }
-                None => {
-                    out.push_str(
-                        "            unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a",
+        for (i, ty) in adapter.inputs.iter().enumerate() {
+            let r = adapter.input_regs[i];
+            if is_option_tagged_raw_ptr(ty) {
+                let payload = r + 1;
+                let _ = write!(
+                    out,
+                    "            if a{r} == 0 {{ None }} else {{ Some(unsafe {{ ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a{payload}) }}) }},\n"
+                );
+            } else if is_word_slice_param(ty) {
+                let _ = write!(out, "            &__gcarray_{i}[..],\n");
+            } else if let Some((mutable, path)) = borrowed_scalar_adt(ty) {
+                let rust_ty = rust_path_from_canonical(path)
+                    .expect("borrowed scalar ADT path checked in select_target");
+                if mutable {
+                    let _ = write!(
+                        out,
+                        "            __borrow_scalar_word_mut::<{rust_ty}>(&mut __word_{i}),\n"
                     );
-                    let _ = write!(out, "{i}) }},\n");
+                } else {
+                    let _ = write!(
+                        out,
+                        "            __borrow_scalar_word::<{rust_ty}>(&__word_{i}),\n"
+                    );
+                }
+            } else {
+                match adapter.handle_refs.get(i).and_then(Option::as_ref) {
+                    Some(plan) if plan.mutable => {
+                        let _ = write!(out, "            &mut a{i}_h,\n");
+                    }
+                    Some(_) => {
+                        let _ = write!(out, "            &a{i}_h,\n");
+                    }
+                    None => {
+                        out.push_str(
+                            "            unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a",
+                        );
+                        let _ = write!(out, "{r}) }},\n");
+                    }
                 }
             }
         }
@@ -444,6 +573,35 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         );
     }
     out.push_str("    ::pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(result)\n}\n\n");
+}
+
+fn any_borrowed_scalar_adt(selected: &[SelectedAdapter<'_>]) -> bool {
+    selected.iter().any(|adapter| {
+        adapter
+            .inputs
+            .iter()
+            .any(|ty| borrowed_scalar_adt(ty).is_some())
+    })
+}
+
+fn emit_scalar_word_helpers(out: &mut String) {
+    // `tyref_is_borrowed_rootscope_word`: the residual register is T's one
+    // stored word. T is `repr(transparent)` over `usize` (`RootScope.save_point`).
+    out.push_str(
+        r#"unsafe fn __borrow_scalar_word<T>(word: &usize) -> &T {
+    debug_assert_eq!(::core::mem::size_of::<T>(), ::core::mem::size_of::<usize>());
+    debug_assert_eq!(::core::mem::align_of::<T>(), ::core::mem::align_of::<usize>());
+    &*(word as *const usize as *const T)
+}
+
+unsafe fn __borrow_scalar_word_mut<T>(word: &mut usize) -> &mut T {
+    debug_assert_eq!(::core::mem::size_of::<T>(), ::core::mem::size_of::<usize>());
+    debug_assert_eq!(::core::mem::align_of::<T>(), ::core::mem::align_of::<usize>());
+    &mut *(word as *mut usize as *mut T)
+}
+
+"#,
+    );
 }
 
 fn emit_table(out: &mut String, selected: &[SelectedAdapter<'_>]) {
@@ -489,6 +647,9 @@ pub fn write_generated_fnaddr_adapters(out_dir: &str, targets: &[SymbolicFnaddrT
 
     let mut src = String::new();
     src.push_str("// @generated by pyre-jit-trace/build/fnaddr_adapters.rs. Do not edit.\n\n");
+    if any_borrowed_scalar_adt(&selected) {
+        emit_scalar_word_helpers(&mut src);
+    }
     for adapter in &selected {
         emit_adapter(&mut src, adapter);
     }

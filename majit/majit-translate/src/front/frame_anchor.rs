@@ -36,6 +36,11 @@ const FRAME_PATH: &str = "pyre_interpreter::pyframe::PyFrame";
 /// Shared with the erased `FrameBox` word (`frame_box::ErasedTyRef`).
 pub(crate) const FRAME_CLASS_ROOT: &str = "pyframe::PyFrame";
 
+/// Erased frame-anchor field in the JIT layout. The pointer is nullable,
+/// so an optional anchor needs no separate discriminant
+/// (`rclass.py InstanceRepr.convert_const` maps None to null_instance).
+pub(crate) const JIT_FRAME_PTR_FIELD: &str = "*mut pyframe::PyFrame";
+
 const FREE_FNS: &[&str] = &[
     "frame_anchor_push",
     "frame_anchor_live",
@@ -82,26 +87,17 @@ fn peel_leading_ref(spelling: &str) -> &str {
         .trim()
 }
 
-/// Replacement FieldRow spelling for an anchor field: the `*mut PyFrame`
-/// (or `Option<*mut PyFrame>`) row a raw frame pointer already uses.
-///
-/// The pointee is [`FRAME_CLASS_ROOT`], the crate-stripped class root
-/// [`frame_class_root`] yields for [`FRAME_PATH`].
-pub(crate) fn field_spelling_frame_ptr(spelling: &str) -> Option<String> {
+/// Project an anchor field, optional or not, to its erased JIT layout.
+/// The pointee is [`FRAME_CLASS_ROOT`]. Host Rust fields are not rewritten.
+pub(crate) fn field_spelling_frame_ptr(spelling: &str) -> Option<&'static str> {
     let core = peel_leading_ref(spelling.trim());
     if is_anchor_field_core(core) {
-        return Some(format!("*mut {FRAME_CLASS_ROOT}"));
+        return Some(JIT_FRAME_PTR_FIELD);
     }
-    let inner = core
-        .strip_prefix("Option<")
-        .and_then(|rest| rest.strip_suffix('>'))
+    let inner = crate::front::result_exc::option_spelling_payload(core)
         .map(str::trim)
         .map(peel_leading_ref)?;
-    if is_anchor_field_core(inner) {
-        Some(format!("Option<*mut {FRAME_CLASS_ROOT}>"))
-    } else {
-        None
-    }
+    is_anchor_field_core(inner).then_some(JIT_FRAME_PTR_FIELD)
 }
 
 fn is_frame_type_path(path: &str) -> bool {
@@ -664,7 +660,8 @@ mod tests {
                 "crate_name": "c",
                 "type_decls": [
                     frame_anchor_decl(0),
-                    type_decl(1, &["pyre_interpreter", "pyframe", "PyFrame"])
+                    type_decl(1, &["pyre_interpreter", "pyframe", "PyFrame"]),
+                    type_decl(2, &["core", "option", "Option"])
                 ],
                 "fun_decls": [
                     null,
@@ -744,20 +741,56 @@ mod tests {
     #[test]
     fn field_spelling_frame_ptr_maps_anchor_cores_only() {
         assert_eq!(
-            field_spelling_frame_ptr("&FrameAnchor").as_deref(),
+            field_spelling_frame_ptr("&FrameAnchor"),
             Some("*mut pyframe::PyFrame")
         );
         assert_eq!(
-            field_spelling_frame_ptr("eval::FrameAnchor").as_deref(),
+            field_spelling_frame_ptr("eval::FrameAnchor"),
             Some("*mut pyframe::PyFrame")
         );
-        assert_eq!(
-            field_spelling_frame_ptr("Option<FrameAnchor>").as_deref(),
-            Some("Option<*mut pyframe::PyFrame>")
-        );
+        for spelling in [
+            "Option<FrameAnchor>",
+            "core::option::Option<pyre_interpreter::eval::FrameAnchor>",
+        ] {
+            assert_eq!(
+                field_spelling_frame_ptr(spelling),
+                Some(JIT_FRAME_PTR_FIELD)
+            );
+        }
+        assert_eq!(field_spelling_frame_ptr("Option<*mut PyFrame>"), None);
         assert_eq!(field_spelling_frame_ptr("other::FrameAnchor"), None);
         assert_eq!(field_spelling_frame_ptr("FrameAnchorX"), None);
         assert_eq!(field_spelling_frame_ptr("usize"), None);
+    }
+
+    #[test]
+    fn llbc_optional_anchor_field_uses_erased_pointer_layout() {
+        let llbc = fixture();
+        let optional = TyRef::Other(
+            json!({
+                "Adt": {
+                    "id": 2,
+                    "generics": {
+                        "regions": [],
+                        "types": [adt(0)],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            })
+            .into(),
+        );
+        assert!(tyref_is_option_of_anchor(&optional, &llbc));
+        assert_eq!(
+            super::super::lltype::tyref_to_field_layout_string(
+                &optional,
+                &llbc,
+                &HashSet::new(),
+                &HashSet::new(),
+                None,
+            ),
+            JIT_FRAME_PTR_FIELD,
+        );
     }
 
     #[test]

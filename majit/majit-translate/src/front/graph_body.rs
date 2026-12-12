@@ -259,12 +259,13 @@ impl GraphBodyProvider {
     /// duplicate-leaf verdict across that set.
     pub(crate) fn lower_prelinked_crate(
         &mut self,
-        llbc: Llbc,
+        mut llbc: Llbc,
         module_paths: &[&str],
         cross_tombstoned_leaves: &HashSet<String>,
         gc_struct_ids: &HashSet<majit_ir::descr::StructId>,
         raw_alloc_flavor_structs: &HashSet<String>,
     ) -> SemanticProgram {
+        mir::retype_paired_raw_owned_root_guard_fields(&mut llbc);
         let module_filter = mir::normalize_module_filter(module_paths);
         let paint_tombstones =
             mir::prelink_crate(&llbc, cross_tombstoned_leaves, raw_alloc_flavor_structs);
@@ -298,6 +299,7 @@ impl GraphBodyProvider {
             raw_alloc_flavor_structs,
             state.struct_fields(),
         );
+        llbc.release_body_cache();
         let krate = self.wrap_crate(llbc, state);
         let functions = self.declare_crate(&krate, module_filter.as_ref(), None);
         let mut program = krate.state.finish(functions);
@@ -319,9 +321,10 @@ impl GraphBodyProvider {
     #[cfg(test)]
     pub(crate) fn lower_named_for_test(
         &mut self,
-        llbc: Llbc,
+        mut llbc: Llbc,
         function_names: &[&str],
     ) -> SemanticProgram {
+        mir::retype_paired_raw_owned_root_guard_fields(&mut llbc);
         let function_filter: HashSet<String> = function_names
             .iter()
             .map(|name| (*name).to_string())
@@ -350,6 +353,7 @@ impl GraphBodyProvider {
         let empty_raw = HashSet::new();
         let (stubs, foreign) =
             self.collect_residual_stubs(&llbc, &gc_struct_ids, &empty_raw, state.struct_fields());
+        llbc.release_body_cache();
         let krate = self.wrap_crate(llbc, state);
         let functions = self.declare_crate(&krate, None, Some(&function_filter));
         let mut program = krate.state.finish(functions);
@@ -661,7 +665,7 @@ impl ProvidedCrate {
         declared: &FunctionGraph,
     ) -> Option<FunctionGraph> {
         let fd = self.llbc.fn_by_id(def_id)?;
-        self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
+        let built = self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
             Ok(graph) => {
                 let _ = lowering.drain_binding_graphs();
                 let key = crate::front::repr_binding::BindingCacheKey::harvest(
@@ -684,7 +688,9 @@ impl ProvidedCrate {
                 lowering.record_decl_failure(fd, error);
                 None
             }
-        })
+        });
+        fd.release_unstructured_shared();
+        built
     }
 }
 

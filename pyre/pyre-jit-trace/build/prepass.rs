@@ -155,11 +155,13 @@ fn space_cache_variant_qualname(key: pyre_interpreter::SpaceCacheClass) -> &'sta
 /// Driver `specialize:memo` evaluator (`specialize.py memo` `func(*args)`).
 /// Decodes the receiver cache PBC and its positional constant
 /// `SpaceCacheClass` key and returns the rustc value
-/// `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))` as nested HostObjects
-/// (`description.py` `MemoDesc.pycall`). The live leaf is interned by the
-/// active bookkeeper using the enum field's declared type; the two Owned
-/// levels carry qualname-only classes and `specialize.py` `memo` rebinds them
-/// through `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
+/// `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))` as Owned enum
+/// HostObjects around a `ConstValue::LLPtr` header
+/// (`description.py` `MemoDesc.pycall`; `lltype.py` `_ptrEntry`).
+/// The live leaf is interned by the active bookkeeper using the enum
+/// field's declared SomePtr; the two Owned levels carry qualname-only
+/// classes and `specialize.py` `memo` rebinds them through
+/// `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
 /// PREBUILT live address and are refused.
 fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
     use majit_translate::flowspace::model::{ConstValue, HostCall, HostObject};
@@ -192,23 +194,25 @@ fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
         let bk = majit_translate::annotator::bookkeeper::getbookkeeper()
             .ok_or_else(|| "specialize:memo host_call: no active bookkeeper".to_string())?;
         let leaf = bk
-            .intern_prebuilt_field(header, space_cache_variant_qualname(key), "__pos_0")
+            .intern_prebuilt_field_value(header, space_cache_variant_qualname(key), "__pos_0")
             .map_err(|err| format!("specialize:memo host_call: {err}"))?
             .ok_or_else(|| {
                 format!(
-                    "specialize:memo host_call: no ClassDef for {}.__pos_0",
+                    "specialize:memo host_call: no intern for {}.__pos_0",
                     space_cache_variant_qualname(key)
                 )
             })?;
-        for (name, field_addr) in inst.immortal_ptr_fields() {
-            let name = name.rsplit("::").next().expect("prebuilt field symbol");
-            bk.intern_prebuilt_ptr_field(&leaf, key.jit_ref_name(), name, field_addr)
-                .map_err(|err| format!("specialize:memo host_call: {err}"))?;
+        if let ConstValue::HostObject(host) = &leaf {
+            for (name, field_addr) in inst.immortal_ptr_fields() {
+                let name = name.rsplit("::").next().expect("prebuilt field symbol");
+                bk.intern_prebuilt_ptr_field(host, key.jit_ref_name(), name, field_addr)
+                    .map_err(|err| format!("specialize:memo host_call: {err}"))?;
+            }
         }
         let variant_cls = HostObject::new_class(space_cache_variant_qualname(key), Vec::new());
         let variant = HostObject::new_instance(variant_cls, Vec::new());
         variant
-            .instance_set("__pos_0", ConstValue::HostObject(leaf))
+            .instance_set("__pos_0", leaf)
             .map_err(|e| format!("specialize:memo host_call variant __pos_0: {e:?}"))?;
         let ok_cls = HostObject::new_class("result::Result::Ok", Vec::new());
         let ok = HostObject::new_instance(ok_cls, Vec::new());
@@ -1075,6 +1079,92 @@ fn real_main() {
                         "call",
                         "tuple_hash_portal_runner",
                     ])),
+                },
+                majit_translate::JitDriverSpec {
+                    // `listobject.py` `_do_extend_jitdriver`.
+                    // greens=['strategy_type', 'greenkey'], reds='auto'.
+                    // The portal is the source-level split of
+                    // `_do_extend_from_iterable` at `jit_merge_point`.
+                    portal: majit_translate::CallPath::from_segments([
+                        "type_methods",
+                        "list_extend_portal",
+                    ]),
+                    portal_runner: Some(majit_translate::CallPath::from_segments([
+                        "eval",
+                        "ll_list_extend_portal_runner_shim",
+                    ])),
+                    greens: vec!["strategy_type".to_string(), "greenkey".to_string()],
+                    reds: vec![],
+                    green_kinds: vec![majit_ir::Type::Int, majit_ir::Type::Ref],
+                    red_kinds: vec![],
+                    autoreds: true,
+                    virtualizables: vec![],
+                    red_types: vec![],
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `_do_extend_from_iterable` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `list_extend_portal_portal`.
+                    split_portal: true,
+                    extends: None,
+                },
+                majit_translate::JitDriverSpec {
+                    // `functional.py` `filter_jitdriver`.
+                    // greens=['reverse', 'callable_greenkey', 'greenkey'],
+                    // reds='auto'. The portal is the source-level split of
+                    // `_filter_jitdriver` at `jit_merge_point`.
+                    portal: majit_translate::CallPath::from_segments([
+                        "baseobjspace",
+                        "filter_jitdriver_portal",
+                    ]),
+                    portal_runner: Some(majit_translate::CallPath::from_segments([
+                        "eval",
+                        "ll_filter_portal_runner_shim",
+                    ])),
+                    greens: vec![
+                        "reverse".to_string(),
+                        "callable_greenkey".to_string(),
+                        "greenkey".to_string(),
+                    ],
+                    reds: vec![],
+                    green_kinds: vec![
+                        majit_ir::Type::Int,
+                        majit_ir::Type::Ref,
+                        majit_ir::Type::Ref,
+                    ],
+                    red_kinds: vec![],
+                    autoreds: true,
+                    virtualizables: vec![],
+                    red_types: vec![],
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `_filter_jitdriver` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `filter_jitdriver_portal_portal`.
+                    split_portal: true,
+                    extends: None,
+                },
+                majit_translate::JitDriverSpec {
+                    // `generator.py` `_create_unpack_into` for `unpack_into_w`.
+                    // greens=['pycode'], reds='auto', name='unpack_into'.
+                    // The portal is the source-level split of
+                    // `unpack_into_w` at `jit_merge_point`.
+                    portal: majit_translate::CallPath::from_segments([
+                        "baseobjspace",
+                        "unpack_into_w_portal",
+                    ]),
+                    portal_runner: Some(majit_translate::CallPath::from_segments([
+                        "eval",
+                        "ll_unpack_into_w_portal_runner_shim",
+                    ])),
+                    greens: vec!["pycode".to_string()],
+                    reds: vec![],
+                    green_kinds: vec![majit_ir::Type::Ref],
+                    red_kinds: vec![],
+                    autoreds: true,
+                    virtualizables: vec![],
+                    red_types: vec![],
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `unpack_into_w` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `unpack_into_w_portal_portal`.
+                    split_portal: true,
+                    extends: None,
                 },
             ],
             // pyre production registers no trait-dispatch families (#346).

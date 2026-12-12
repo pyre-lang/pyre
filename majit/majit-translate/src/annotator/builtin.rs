@@ -538,8 +538,8 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(&mut reg, "std.ptr.null", ptr_null_constant);
     // `Option<fn>`'s null niche. A GC pointer's null is
     // `ptr_null_constant` (classdef-less only when unspelled); a spelled
-    // `fn` / `Option<fn>` null is `s_None` (`fn_null_constant`) so it
-    // noneifies a function-PBC. Untyped `ptr::null_fn()` stays
+    // bare `fn` null is `s_None` so it noneifies a function-PBC.
+    // `Option<fn>` and untyped `ptr::null_fn()` stay
     // `SomePtr(FuncType)`.
     analyzer_for(&mut reg, "core.ptr.null_fn", fn_null_constant);
     // Raw-address niche `None` (`Option<&Raw>`, `Option<NonNull<Raw>>`).
@@ -2055,10 +2055,9 @@ fn ptr_null_constant(
     }
 }
 
-/// Null `Option<fn>` / spelled `fn`. A spelled `fn` / `Option<fn>`
-/// null is `s_None` so it unions with a function-PBC via
+/// A spelled bare `fn` null is `s_None` so it unions with a function-PBC via
 /// `SomePBC.noneify` (`binaryop.py` `pairtype(SomeObject, SomeNone)`).
-/// Untyped `ptr::null_fn()` (no spelling) and a raw rffi
+/// `Option<fn>` and untyped `ptr::null_fn()` (no spelling) are raw
 /// `nullptr(FuncType)` that never meets a PBC stay `SomePtr`
 /// (`ann_nullptr` `immutablevalue(nullptr(T))`).
 pub(crate) fn fn_null_constant(
@@ -2081,14 +2080,18 @@ pub(crate) fn fn_null_constant(
                     "ptr::null_fn() type argument must be a constant string",
                 ));
             };
-            super::bookkeeper::fn_ptr_somevalue_for_spelling_in(spelling, Some(bk)).ok_or_else(
-                || {
+            let mut s = super::bookkeeper::fn_ptr_somevalue_for_spelling_in(spelling, Some(bk))
+                .ok_or_else(|| {
                     AnnotatorError::new(format!(
                         "ptr::null_fn() type argument is not a function pointer: {spelling}"
                     ))
-                },
-            )?;
-            Ok(super::model::s_none())
+                })?;
+            if super::bookkeeper::is_option_fn_type_spelling(spelling) {
+                stamp_fn_null_const(&mut s);
+                Ok(s)
+            } else {
+                Ok(super::model::s_none())
+            }
         }
         _ => Err(AnnotatorError::new(
             "ptr::null_fn() takes an optional function-pointer type argument",

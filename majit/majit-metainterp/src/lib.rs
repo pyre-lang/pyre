@@ -500,10 +500,57 @@ pub fn take_walk_abort() -> bool {
 /// abort is an unbound symbolic target and no residual has run — replay
 /// of the source arm is then sound. After a mutating residual, replay
 /// applies that effect twice (`ITER_NEXT` after `iter_next_store` has
-/// already popped the iterator). The host sets this so the publisher
-/// keeps the live portal pc.
+/// already popped the iterator). The walk residual-call executors call
+/// this after a concrete invoke: `pyjitpl.py` `do_residual_call` /
+/// `execute_varargs` (`opimpl_residual_call_*`, `executor::do_call` /
+/// `do_call_positional`) and the pyre walker's residual helpers
+/// (`execute_residual_call`, `publish_executed_conditional_call`).
 pub fn note_residual_committed() {
     RESIDUAL_COMMITTED.with(|cell| cell.set(true));
+}
+
+/// After a walk residual has really run: mark it when `EffectInfo` is
+/// not replay-safe.
+///
+/// `effectinfo.py` extraeffect: `EF_ELIDABLE_*` and `EF_LOOPINVARIANT`
+/// are replay-safe. Everything that can raise, force, or has random
+/// effects commits, and so does `EF_CANNOT_RAISE` with write effects
+/// (or unknown write sets).
+pub fn note_residual_committed_for_effect(info: &majit_ir::EffectInfo) {
+    if residual_call_commits(info) {
+        note_residual_committed();
+    }
+}
+
+fn residual_call_commits(info: &majit_ir::EffectInfo) -> bool {
+    if info.check_is_elidable() || info.extraeffect == majit_ir::ExtraEffect::LoopInvariant {
+        return false;
+    }
+    if info.check_can_raise(false)
+        || info.check_forces_virtual_or_virtualizable()
+        || info.has_random_effects()
+    {
+        return true;
+    }
+    !residual_write_sets_known_empty(info)
+}
+
+fn residual_write_sets_known_empty(info: &majit_ir::EffectInfo) -> bool {
+    write_set_known_empty(&info._write_descrs_fields, &info.write_descrs_fields)
+        && write_set_known_empty(&info._write_descrs_arrays, &info.write_descrs_arrays)
+        && write_set_known_empty(
+            &info._write_descrs_interiorfields,
+            &info.write_descrs_interiorfields,
+        )
+}
+
+fn write_set_known_empty<T>(raw: &Option<Vec<T>>, bits: &Option<Vec<u8>>) -> bool {
+    match raw {
+        Some(v) => v.is_empty(),
+        None => bits
+            .as_ref()
+            .is_some_and(|b| b.iter().all(|&byte| byte == 0)),
+    }
 }
 
 /// Consume [`note_residual_committed`]. Cleared at the start of each walk.

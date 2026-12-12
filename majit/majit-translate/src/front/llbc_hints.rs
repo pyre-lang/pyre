@@ -2901,6 +2901,35 @@ mod tests {
     }
 
     #[test]
+    fn crate_lowering_dont_look_inside_comes_from_unioned_func_hints() {
+        let llbc = hint_llbc(vec![], vec![]);
+        let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+        let raw = std::collections::HashSet::<String>::new();
+        let mut hints = std::collections::HashMap::new();
+        hints.insert(
+            "gateway::receiver_mismatch".to_string(),
+            vec!["dont_look_inside".to_string()],
+        );
+        let state = crate::front::mir::CrateLoweringState::new(
+            &llbc,
+            &std::collections::HashSet::new(),
+            hints,
+            Default::default(),
+            &gc,
+            &raw,
+            None,
+            None,
+            Default::default(),
+            &[],
+        );
+        assert!(
+            state.dont_look_inside_contains("gateway::receiver_mismatch"),
+            "unioned func_hints must seed dont_look_inside for foreign DLI callees"
+        );
+        assert!(!state.dont_look_inside_contains("gateway::not_a_dli"));
+    }
+
+    #[test]
     #[should_panic(expected = "_exception_class_ Gone:")]
     fn harvest_exception_class_missing_enum_panics() {
         let llbc = hint_llbc(

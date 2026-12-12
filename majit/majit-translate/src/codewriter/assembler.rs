@@ -614,6 +614,14 @@ trait AssemblerEncode {
         callcontrol: Option<&CallControl>,
     ) -> u8;
 
+    fn emit_residual_funcptr_operand(
+        &mut self,
+        funcptr: &crate::model::CallFuncPtr,
+        regallocs: &HashMap<RegKind, RegAllocator>,
+        state: &mut AssemblyState,
+        callcontrol: Option<&CallControl>,
+    ) -> (u8, char);
+
     fn emit_vtable_const(
         &mut self,
         impl_key: &str,
@@ -1900,21 +1908,15 @@ impl AssemblerEncode for Assembler {
                 let base = "residual_call";
                 // RPython `jtransform.py` `rewrite_call` emits args
                 // by kind (I, R, F) first, then the calldescr, producing
-                // keys like `residual_call_ir_r/iIRd>r`. jtransform now
-                // materializes direct-call funcptrs as `ConstFnAddr` values,
-                // so every post-jtransform call op reaches the assembler
-                // as `CallFuncPtr::Value(...)` and encodes the orthodox
-                // leading `i` operand.
-                match funcptr {
-                    crate::model::CallFuncPtr::Value(var) => {
-                        let (reg, kc) = self.lookup_reg_with_kind_var(var, regallocs);
-                        state.code.push(reg);
-                        argcodes.push(kc);
-                    }
-                    crate::model::CallFuncPtr::Target(target) => {
-                        panic!("call op reached assembler without materialized funcptr: {target}");
-                    }
-                }
+                // keys like `residual_call_ir_r/iIRd>r`. Direct-call
+                // funcptrs are `CallFuncPtr::Target` (`flatten.py getcolor`
+                // of the Constant; `assembler.py emit_const` writes a
+                // `constants_i` slot `>= num_regs_i`). Indirect funcptrs
+                // stay a working register.
+                let (func_byte, kc) =
+                    self.emit_residual_funcptr_operand(funcptr, regallocs, state, callcontrol);
+                state.code.push(func_byte);
+                argcodes.push(kc);
                 // RPython `assembler.py:197-203`: resolve the descriptor
                 // through `_descr_dict` before writing the two bytes. The
                 // bytes are still written AFTER the I/R/F lists to match
@@ -4566,6 +4568,27 @@ impl AssemblerEncode for Assembler {
         self.emit_const_i_reloc(fnaddr, ConstIRelocKind::FnAddr { path, symbolic }, state)
     }
 
+    /// `assembler.py emit_const` of the residual_call funcptr Constant
+    /// (`flatten.py getcolor` returns the Constant). A direct call is
+    /// [`CallFuncPtr::Target`]: emit the `constants_i` slot. An indirect
+    /// funcptr is [`CallFuncPtr::Value`]: emit the working register
+    /// (`flatten.py getcolor` of a Register).
+    fn emit_residual_funcptr_operand(
+        &mut self,
+        funcptr: &crate::model::CallFuncPtr,
+        regallocs: &HashMap<RegKind, RegAllocator>,
+        state: &mut AssemblyState,
+        callcontrol: Option<&CallControl>,
+    ) -> (u8, char) {
+        match funcptr {
+            crate::model::CallFuncPtr::Value(var) => self.lookup_reg_with_kind_var(var, regallocs),
+            crate::model::CallFuncPtr::Target(target) => {
+                let func_byte = self.emit_fnaddr_const(target, state, callcontrol);
+                (func_byte, 'i')
+            }
+        }
+    }
+
     /// `assembler.py emit_const` of `CLASSTYPE` / `getvtable`: the
     /// constant object is the reloc key, never a short `c` byte.
     fn emit_vtable_const(
@@ -6569,6 +6592,7 @@ pub(crate) fn bh_size_spec_for(
         && !all_fielddescrs
             .iter()
             .any(|field| field.field_key() == "__discriminant")
+        && let Some(tag) = inherited_enum_tag_spec(cc, template_owner)
     {
         for (index, field) in all_fielddescrs.iter_mut().enumerate() {
             field.index = (index + 1) as u32;
@@ -6579,23 +6603,6 @@ pub(crate) fn bh_size_spec_for(
         // recorded u8 stays u8. Reconstructing every missing tag as WORD
         // Signed would disagree with that interned row for the same
         // `type_id` (`prepass.rs` `canonical_layouts`).
-        let tag = inherited_enum_tag_spec(cc, template_owner).unwrap_or_else(|| {
-            bh_field_spec_from_parts(
-                0,
-                template_owner,
-                "__discriminant",
-                0,
-                0,
-                word,
-                majit_ir::value::Type::Int,
-                majit_ir::descr::ArrayFlag::Signed,
-                false,
-                false,
-                0,
-                false,
-                false,
-            )
-        });
         all_fielddescrs.insert(0, tag);
     }
     // The generic TypeDecl skips a TypeVar payload row
@@ -6744,54 +6751,120 @@ pub(crate) fn bh_size_spec_for(
     })
 }
 
+/// The discriminant-only enum base `variant_owner` inherits.
+///
+/// `rclass.InstanceRepr._setup_repr` embeds that base as `super`. Evidence is
+/// the `__discriminant`-only base registration `front/mir.rs` writes, or the
+/// explicit Result/Option shell (`is_explicit_shell_variant_owner`) whose tag
+/// is the same inherited row.
+fn tag_carrying_enum_base_of_variant<'a>(
+    cc: &CallControl,
+    variant_owner: &'a str,
+) -> Option<&'a str> {
+    let (base_owner, _variant) = variant_owner.rsplit_once("::")?;
+    let base_is_tag_enum = cc.struct_fields().is_enum_base(base_owner)
+        || cc
+            .struct_field_entries(base_owner)
+            .is_some_and(|entries| entries.len() == 1 && entries[0].name == "__discriminant");
+    if base_is_tag_enum || is_explicit_shell_variant_owner(variant_owner) {
+        Some(base_owner)
+    } else {
+        None
+    }
+}
+
+/// Display owner of an inherited `__discriminant` row: the enum leaf plus its
+/// origin (`canonical_struct_name`), with any `<…>` instantiation reattached.
+fn canonical_enum_base_display(base_owner: &str) -> String {
+    let leaf = base_owner.rsplit("::").next().unwrap_or(base_owner);
+    majit_ir::descr::canonical_struct_name(leaf)
+}
+
+fn with_enum_base_tag_owner(
+    tag: crate::jitcode::BhFieldSpec,
+    base_owner: &str,
+) -> crate::jitcode::BhFieldSpec {
+    let base_name = canonical_enum_base_display(base_owner);
+    if tag.name == bh_field_name(&base_name, "__discriminant") {
+        tag
+    } else {
+        bh_field_spec_from_parts(
+            0,
+            &base_name,
+            "__discriminant",
+            tag.declaring_struct_key,
+            tag.offset,
+            tag.field_size,
+            tag.field_type,
+            tag.field_flag,
+            tag.is_immutable,
+            tag.is_quasi_immutable,
+            0,
+            tag.load_is_acquire,
+            tag.store_is_release,
+        )
+    }
+}
+
 /// The enum base's `__discriminant` row that `variant_owner` inherits, or
 /// `None` when `variant_owner` does not name a variant of a tag-carrying enum.
 ///
-/// The evidence is the `__discriminant`-only base registration `front/mir.rs`
-/// writes for every payload enum whose tag width Charon spelled -- a plain
-/// struct whose path merely contains `::` registers its own rows under that
-/// key and fails the shape test, and an enum whose tag width was recorded but
-/// is unspellable registers no base at all, which is the state that wants a
-/// declining read rather than a reconstructed slot.
-///
-/// The row is named under the *variant*, the way the explicit shell's own tag
-/// row is: it is the variant's slot 0, and what identifies it as the base's
-/// field is the inheritance edge the read side resolves. Charon can spell the
-/// variant with a crate prefix or only the enum leaf while the discriminant
-/// read uses the crate-stripped canonical base. Rebuild the variant owner from
-/// that leaf's registered origin so both spell the same inheritance edge.
+/// `heaptracker.all_fielddescrs` recurses into `'super'` and keeps the base
+/// STRUCT's FieldDescr object. Return that BASE spec without renaming it onto
+/// the variant. Charon can spell the variant with a crate prefix or only the
+/// enum leaf; the discriminant read uses the crate-stripped canonical base, so
+/// the returned row's display owner is that canonical base.
 fn inherited_enum_tag_spec(
     cc: &CallControl,
     variant_owner: &str,
 ) -> Option<crate::jitcode::BhFieldSpec> {
-    let (base_owner, variant) = variant_owner.rsplit_once("::")?;
-    let entries = cc.struct_field_entries(base_owner)?;
-    if entries.len() != 1 || entries[0].name != "__discriminant" {
-        return None;
-    }
-    let tag = bh_all_field_specs_for_struct(cc, base_owner)
+    let base_owner = tag_carrying_enum_base_of_variant(cc, variant_owner)?;
+    if let Some(tag) = bh_all_field_specs_for_struct(cc, base_owner)
         .into_iter()
-        .find(|spec| spec.field_key() == "__discriminant")?;
-    let base_leaf = base_owner.rsplit("::").next().unwrap_or(base_owner);
-    let canonical_variant_owner = format!(
-        "{}::{variant}",
-        majit_ir::descr::canonical_struct_name(base_leaf)
-    );
+        .find(|spec| spec.field_key() == "__discriminant")
+    {
+        return Some(with_enum_base_tag_owner(tag, base_owner));
+    }
+    let base_name = canonical_enum_base_display(base_owner);
     Some(bh_field_spec_from_parts(
         0,
-        &canonical_variant_owner,
+        &base_name,
         "__discriminant",
         0,
-        tag.offset,
-        tag.field_size,
-        tag.field_type,
-        tag.field_flag,
-        tag.is_immutable,
-        tag.is_quasi_immutable,
         0,
-        tag.load_is_acquire,
-        tag.store_is_release,
+        crate::layout::target_word_size(),
+        majit_ir::value::Type::Int,
+        majit_ir::descr::ArrayFlag::Signed,
+        false,
+        false,
+        0,
+        false,
+        false,
     ))
+}
+
+/// `rclass.InstanceRepr._get_field` walks `rbase` after `cast_pointer`, so
+/// `cpu.fielddescrof` is keyed on the BASE STRUCT. Rewrite a `__discriminant`
+/// access whose owner is `Enum::Variant` (or whose `owner_id` is a variant
+/// STRUCT while the spelling already names the base) onto that base.
+pub(crate) fn fielddescrof_enum_base_owner(
+    cc: &CallControl,
+    field_name: &str,
+    owner: &str,
+    owner_id: Option<majit_ir::descr::StructId>,
+) -> (String, Option<majit_ir::descr::StructId>) {
+    if field_name != "__discriminant" {
+        return (owner.to_string(), owner_id);
+    }
+    if let Some(base_owner) = tag_carrying_enum_base_of_variant(cc, owner) {
+        let base_sid = majit_ir::descr::struct_id_for_name(base_owner);
+        return (base_owner.to_string(), base_sid);
+    }
+    if cc.struct_fields().is_enum_base(owner) {
+        let base_sid = majit_ir::descr::struct_id_for_name(owner);
+        return (owner.to_string(), base_sid.or(owner_id));
+    }
+    (owner.to_string(), owner_id)
 }
 
 fn bh_all_field_specs_for_struct(
@@ -6879,6 +6952,52 @@ fn bh_skip_flattened_field(
         || local_name.starts_with("c__pad")
 }
 
+fn bh_push_tagged_raw_option_specs(
+    specs: &mut Vec<crate::jitcode::BhFieldSpec>,
+    root_owner: &str,
+    field_prefix: &str,
+    field_name: &str,
+    declaring_struct_key: u64,
+    field_offset: usize,
+    is_immutable: bool,
+    is_quasi: bool,
+    is_atomic: bool,
+) {
+    let word = crate::layout::target_word_size();
+    let disc_name = crate::front::mir::tagged_raw_option_disc_field_name(field_name);
+    for (name, offset, field_type, field_flag) in [
+        (
+            disc_name.as_str(),
+            field_offset,
+            majit_ir::value::Type::Int,
+            majit_ir::descr::ArrayFlag::Signed,
+        ),
+        (
+            field_name,
+            field_offset + word,
+            majit_ir::value::Type::Ref,
+            majit_ir::descr::ArrayFlag::Pointer,
+        ),
+    ] {
+        let index_in_parent = specs.len();
+        let field_key = format!("{field_prefix}{name}");
+        specs.push(bh_field_spec_from_parts(
+            index_in_parent as u32,
+            root_owner,
+            &field_key,
+            declaring_struct_key,
+            offset,
+            word,
+            field_type,
+            field_flag,
+            is_immutable,
+            is_quasi,
+            index_in_parent,
+            is_quasi && is_atomic,
+            is_quasi && is_atomic,
+        ));
+    }
+}
 /// Build the variant-owned portion of the explicit `Result<T, PyError>` /
 /// `Option<T>` shell.  The front end deliberately represents these as one
 /// inherited tag word followed by one-word payload fields (`front/mir.rs`'s
@@ -7003,6 +7122,67 @@ fn bh_all_field_specs_for_struct_into(
             {
                 continue;
             }
+            // `heaptracker.all_fielddescrs` recurses `'super'` and reuses the
+            // base FieldDescr; the variant registry still lists the prepended
+            // `__discriminant` row for slot order (`front/mir.rs`). Skip it so
+            // `inherited_enum_tag_spec` prepends the BASE spec
+            // (`bh_result_variant_field_specs` already skips the same row).
+            if field_prefix.is_empty()
+                && fl.name == "__discriminant"
+                && tag_carrying_enum_base_of_variant(cc, root_owner).is_some()
+            {
+                continue;
+            }
+            if let Some(native) = cc.native_vec_field_layout(owner, &fl.name) {
+                // `heaptracker.all_fielddescrs` recursively visits each
+                // scalar of an inline struct. Index the same three words
+                // the native-field transfer emits, including resume/forcing.
+                let word = crate::layout::target_word_size();
+                let vec = crate::vec_layout::layout_for_word(word);
+                for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
+                    let index = specs.len();
+                    specs.push(bh_field_spec_from_parts(
+                        index as u32,
+                        root_owner,
+                        &format!("{field_key}.__native_word_{part}"),
+                        declaring_struct_key,
+                        base_offset + native.offset + part,
+                        word,
+                        majit_ir::Type::Int,
+                        majit_ir::descr::ArrayFlag::Unsigned,
+                        fl.is_immutable(),
+                        fl.is_quasi_immutable(),
+                        index,
+                        false,
+                        false,
+                    ));
+                }
+                continue;
+            }
+            let row_ty = entries
+                .iter()
+                .find(|row| row.name == fl.name)
+                .map(|row| row.ty.as_str());
+            if fl.flag == majit_ir::descr::ArrayFlag::Struct
+                && fl.size > crate::layout::target_word_size()
+                && row_ty.is_some_and(crate::front::result_exc::option_of_thin_raw_ptr_spelling)
+            {
+                let is_atomic = entries
+                    .iter()
+                    .any(|row| row.is_atomic && row.name == fl.name);
+                bh_push_tagged_raw_option_specs(
+                    specs,
+                    root_owner,
+                    field_prefix,
+                    &fl.name,
+                    declaring_struct_key,
+                    base_offset + fl.offset,
+                    fl.is_immutable(),
+                    fl.is_quasi_immutable(),
+                    is_atomic,
+                );
+                continue;
+            }
             if fl.flag == majit_ir::descr::ArrayFlag::Struct {
                 // `heaptracker.py:68-69 isinstance(FIELD, lltype.Struct):
                 //  all_fielddescrs(gccache, FIELD, only_gc, res, get_field_descr)`.
@@ -7098,8 +7278,32 @@ fn bh_all_field_specs_for_struct_into(
             field_name,
             declaring_struct_key,
         );
+        if field_prefix.is_empty()
+            && field_name == "__discriminant"
+            && tag_carrying_enum_base_of_variant(cc, root_owner).is_some()
+        {
+            offset += field_size;
+            continue;
+        }
         if !is_skipped_field {
             if field_flag == majit_ir::descr::ArrayFlag::Struct
+                && field_size > crate::layout::target_word_size()
+                && crate::front::result_exc::option_of_thin_raw_ptr_spelling(field_type_str)
+            {
+                let rank = cc.field_immutability(Some(owner), field_name);
+                let is_quasi = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
+                bh_push_tagged_raw_option_specs(
+                    specs,
+                    root_owner,
+                    field_prefix,
+                    field_name,
+                    declaring_struct_key,
+                    base_offset + offset,
+                    rank.is_some(),
+                    is_quasi,
+                    is_quasi && row.is_atomic,
+                );
+            } else if field_flag == majit_ir::descr::ArrayFlag::Struct
                 && bh_nested_struct_to_flatten(cc, field_type_str)
             {
                 // `heaptracker.py` recursive flatten for nested structs.
@@ -7298,6 +7502,35 @@ pub(crate) fn fielddescrof(
     callcontrol: Option<&CallControl>,
     is_gc: bool,
 ) -> crate::jitcode::BhDescr {
+    if let (Some(cc), Some(owner), Some(part)) =
+        (callcontrol, field.owner_root.as_deref(), field.vec_part)
+        && let Some(native) = cc.native_vec_field_layout(owner, &field.name)
+        && matches!(
+            part,
+            crate::model::VecFieldPart::Buf | crate::model::VecFieldPart::Len
+        )
+    {
+        let layout = crate::vec_layout::probe();
+        let part = if part == crate::model::VecFieldPart::Buf {
+            layout.ptr_offset
+        } else {
+            layout.len_offset
+        };
+        let mut word = field.clone();
+        word.name = format!("{}.__native_word_{part}", field.name);
+        word.vec_part = None;
+        word.scalar_word = Some(crate::model::ScalarFieldWord {
+            offset: native.offset + part,
+            size: crate::layout::target_word_size(),
+            width: crate::model::ScalarFieldWidth::Unsigned,
+        });
+        return fielddescrof(
+            &word,
+            &crate::model::ValueType::Unsigned,
+            callcontrol,
+            is_gc,
+        );
+    }
     let (mut offset, mut field_size, mut field_type, mut field_flag, mut is_field_signed) = {
         let (field_size, field_type, field_flag, signed) = fallback_field_layout(ty);
         (0, field_size, field_type, field_flag, signed)
@@ -7323,8 +7556,17 @@ pub(crate) fn fielddescrof(
     };
 
     let canonical_owner = canonical_field_owner(field);
+    let mut descr_owner = canonical_owner.clone().unwrap_or_default();
     if let (Some(cc), Some(owner)) = (callcontrol, canonical_owner.as_deref()) {
-        parent = bh_size_spec_for(cc, owner, field.owner_id);
+        // `rclass.InstanceRepr._get_field` walks `rbase` after `cast_pointer`,
+        // so `cpu.fielddescrof` is keyed on the BASE STRUCT.
+        let (owner, owner_id) =
+            fielddescrof_enum_base_owner(cc, field_key.as_str(), owner, field.owner_id);
+        descr_owner = owner.clone();
+        let mut field = field.clone();
+        field.owner_root = Some(owner.clone());
+        field.owner_id = owner_id;
+        parent = bh_size_spec_for(cc, &owner, owner_id);
         // RPython `descr.py` keys both the SizeDescr and
         // FieldDescr caches on the low-level STRUCT object, never on the
         // spelling used to reach that object.  The Rust front end can carry
@@ -7335,9 +7577,7 @@ pub(crate) fn fielddescrof(
         // both operations resolve through one parent SizeDescr and therefore
         // one `__discriminant` FieldDescr.
         if let Some(parent_spec) = parent.as_mut()
-            && let Some(owner_id) = field
-                .owner_id
-                .or_else(|| majit_ir::descr::struct_id_for_name(owner))
+            && let Some(owner_id) = owner_id.or_else(|| majit_ir::descr::struct_id_for_name(&owner))
         {
             if parent_spec.is_gc_managed {
                 // Keep the STRUCT `bh_size_spec_for` walked
@@ -7353,7 +7593,7 @@ pub(crate) fn fielddescrof(
                 // StructId identifies the nominal declaration only. Raw and
                 // GC variants of that declaration are distinct lltypes, so
                 // retain the storage discriminator installed above.
-                parent_spec.type_id = majit_ir::descr::path_hash_for_gc_kind(owner, false);
+                parent_spec.type_id = majit_ir::descr::path_hash_for_gc_kind(&owner, false);
             }
         }
         // `resolve_field_layout` mints in this order: `bh_field_lookup`
@@ -7361,7 +7601,7 @@ pub(crate) fn fielddescrof(
         // accepts only Parent / Layout (`descr.py get_field_descr`). The
         // Layout arm still runs `transparent_scalar_field` here so a
         // one-word newtype stays a leaf load.
-        let resolution = resolve_field_layout(cc, field);
+        let resolution = resolve_field_layout(cc, &field);
         let mut found_parent_field = matches!(resolution, FieldLayoutResolution::Parent(_));
         match resolution {
             FieldLayoutResolution::Parent(spec) => {
@@ -7435,7 +7675,7 @@ pub(crate) fn fielddescrof(
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let layout_fields = bh_struct_layout_for_field(cc, owner, field.owner_id)
+                let layout_fields = bh_struct_layout_for_field(cc, &owner, field.owner_id)
                     .map(|layout| {
                         layout
                             .fields
@@ -7452,12 +7692,12 @@ pub(crate) fn fielddescrof(
                 );
             }
         }
-        if let Some(rank) = cc.field_immutability(Some(owner), &field_key) {
+        if let Some(rank) = cc.field_immutability(Some(&owner), &field_key) {
             // descr.py get_field_descr is_pure = STRUCT._immutable_field(fieldname) != False
             is_immutable = true;
             is_quasi_immutable = rank.is_quasi_immutable();
         }
-        if is_quasi_immutable && cc.field_row_is_atomic(owner, &field_key) {
+        if is_quasi_immutable && cc.field_row_is_atomic(&owner, &field_key) {
             load_is_acquire = true;
             store_is_release = true;
         }
@@ -7669,7 +7909,7 @@ pub(crate) fn fielddescrof(
         index_in_parent,
         parent: parent.map(std::sync::Arc::new),
         name: field_key,
-        owner: canonical_owner.unwrap_or_default(),
+        owner: descr_owner,
         load_is_acquire,
         store_is_release,
     }
@@ -8556,6 +8796,59 @@ mod tests {
         assert_eq!(specs[1].index_in_parent, 1);
     }
 
+    /// A host-tagged `Option<*mut T>` field is two word descrs, never a
+    /// single-register store wider than a word.
+    #[test]
+    fn flatten_splits_tagged_raw_option_field_into_word_leaves() {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "error::ExceptionNormalization".to_string(),
+            vec![
+                ("w_type".to_string(), "*mut PyObject".to_string()),
+                ("w_value".to_string(), "*mut PyObject".to_string()),
+                (
+                    "_application_traceback".to_string(),
+                    "core::option::Option<*mut PyObject>".to_string(),
+                ),
+            ],
+        );
+        cc.set_struct_fields(fields);
+
+        let specs = bh_all_field_specs_for_struct(&cc, "error::ExceptionNormalization");
+        let word = crate::layout::target_word_size();
+        assert!(
+            specs.iter().all(|spec| spec.field_size <= word),
+            "no single-register store wider than a word: {:?}",
+            specs
+                .iter()
+                .map(|s| (s.field_key().to_string(), s.field_size))
+                .collect::<Vec<_>>()
+        );
+        let keys: Vec<_> = specs.iter().map(|s| s.field_key().to_string()).collect();
+        assert!(
+            keys.iter()
+                .any(|k| k == "_application_traceback.__discriminant"),
+            "discriminant leaf: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "_application_traceback"),
+            "payload leaf: {keys:?}"
+        );
+        let disc = specs
+            .iter()
+            .find(|s| s.field_key() == "_application_traceback.__discriminant")
+            .expect("disc");
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "_application_traceback")
+            .expect("payload");
+        assert_eq!(disc.field_size, word);
+        assert_eq!(disc.field_type, majit_ir::value::Type::Int);
+        assert_eq!(payload.field_size, word);
+        assert_eq!(payload.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(payload.offset, disc.offset + word);
+    }
     /// `descr.py get_type_flag` of the canonical RustVec header-pointer
     /// spellings is FLAG_UNSIGNED / Int / word, matching `get_type_flag`.
     #[test]
@@ -9431,6 +9724,10 @@ mod tests {
         use crate::call::CallControl;
         use crate::model::FieldDescriptor;
 
+        // `STRUCT_ID_BY_NAME` is process-wide: hold its lock with the
+        // shell-only table, so a `Result` base row another test registered
+        // does not become the parent SizeDescr's STRUCT here.
+        let _registry = register_struct_ids_serialized(standard_shell_struct_ids());
         let mut cc = CallControl::new();
         let mut struct_fields = crate::front::StructFieldRegistry::default();
         for owner in ["core::result::Result", "result::Result"] {
@@ -9463,6 +9760,60 @@ mod tests {
             parent_type_id("core::result::Result<i64,PyError>"),
             owner_id.as_u64(),
         );
+    }
+
+    #[test]
+    fn fielddescrof_variant_discriminant_uses_the_enum_base_descr() {
+        use crate::call::CallControl;
+        use crate::model::FieldDescriptor;
+
+        let mut ids = standard_shell_struct_ids();
+        let result_base = majit_ir::descr::StructId::from_canonical("core::result::Result");
+        for name in [
+            "Result",
+            "result::Result",
+            "std::result::Result",
+            "core::result::Result",
+        ] {
+            ids.insert(name.to_string(), Some(result_base));
+        }
+        let _registry = register_struct_ids_serialized(ids);
+        let mut cc = CallControl::new();
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        for owner in ["result::Result", "core::result::Result"] {
+            struct_fields.fields.insert(
+                owner.to_string(),
+                vec![("__discriminant".to_string(), "i64".to_string())],
+            );
+        }
+        struct_fields.fields.insert(
+            "result::Result::Err".to_string(),
+            vec![
+                ("__discriminant".to_string(), "i64".to_string()),
+                ("__pos_0".to_string(), "i64".to_string()),
+            ],
+        );
+        cc.set_struct_fields(struct_fields);
+
+        let descr = |owner: &str| {
+            let field = FieldDescriptor::new("__discriminant", Some(owner.to_string()));
+            let crate::jitcode::BhDescr::Field {
+                parent: Some(parent),
+                name,
+                ..
+            } = fielddescrof(&field, &crate::model::ValueType::Int, Some(&cc), true)
+            else {
+                panic!("Result discriminant must carry a parent descriptor");
+            };
+            (parent.type_id, name)
+        };
+
+        let (err_tid, err_key) = descr("result::Result::Err");
+        let (base_tid, base_key) = descr("result::Result");
+        assert_eq!(err_tid, base_tid, "variant tag uses the enum-base parent");
+        assert_eq!(err_tid, result_base.as_u64());
+        assert_eq!(err_key, base_key);
+        assert_eq!(err_key, "__discriminant");
     }
 
     use crate::test_support::register_struct_ids_serialized;
@@ -9784,6 +10135,127 @@ mod tests {
             Some(&cc),
             true,
         );
+    }
+
+    #[test]
+    fn native_vec_words_share_allocation_and_access_field_indices() {
+        use crate::call::{CallControl, StructLayout};
+        use crate::front::semantic::FieldRow;
+        let word = crate::layout::target_word_size();
+        for optional in [false, true] {
+            let owner = if optional {
+                "fixture::OptionalNativeVec"
+            } else {
+                "fixture::NativeVec"
+            };
+            let mut cc = CallControl::new();
+            let mut registry = crate::front::StructFieldRegistry::default();
+            registry.fields.insert(
+                owner.into(),
+                vec![
+                    FieldRow::named("items", "*mut Vec<*mut u8>").with_native_vec(Some(optional)),
+                    FieldRow::named("tail", "usize"),
+                ],
+            );
+            let outer = format!("{owner}Container");
+            registry
+                .fields
+                .insert(outer.clone(), vec![FieldRow::named("inner", owner)]);
+            cc.set_struct_fields(registry);
+            cc.set_known_struct_names([owner.to_string()].into_iter().collect());
+            let mut layout = StructLayout::from_type_strings(
+                &[
+                    ("items".into(), "usize".into()),
+                    ("tail".into(), "usize".into()),
+                ],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            );
+            layout.fields[1].offset = 3 * word;
+            layout.size = 4 * word;
+            cc.set_struct_layout(majit_ir::descr::StructId::from_canonical(owner), layout);
+            let mut outer_layout = StructLayout::from_type_strings(
+                &[("inner".into(), "usize".into())],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            );
+            outer_layout.fields[0].offset = word;
+            outer_layout.fields[0].size = 4 * word;
+            outer_layout.fields[0].flag = majit_ir::descr::ArrayFlag::Struct;
+            outer_layout.fields[0].field_type = majit_ir::Type::Ref;
+            outer_layout.size = 5 * word;
+            cc.set_struct_layout(
+                majit_ir::descr::StructId::from_canonical(&outer),
+                outer_layout,
+            );
+            let nested = cc.native_vec_field_layout(&outer, "inner.items").unwrap();
+            assert_eq!(nested.offset, word);
+            assert_eq!(nested.optional, optional);
+            assert!(nested.declared);
+            let nested_spec = bh_size_spec_from_callcontrol(&cc, &outer).unwrap();
+            assert_eq!(nested_spec.all_fielddescrs.len(), 4);
+            assert_eq!(nested_spec.all_fielddescrs[2].offset, 3 * word);
+            assert_eq!(
+                nested_spec.all_fielddescrs[2].field_key(),
+                format!("inner.items.__native_word_{}", 2 * word)
+            );
+            let component = fielddescrof(
+                &crate::model::FieldDescriptor::new("inner.items", Some(outer))
+                    .with_vec_part(crate::model::VecFieldPart::Len),
+                &crate::model::ValueType::Unsigned,
+                Some(&cc),
+                true,
+            );
+            let crate::jitcode::BhDescr::Field {
+                offset,
+                index_in_parent,
+                ..
+            } = component
+            else {
+                panic!("length field");
+            };
+            assert_eq!(offset, 3 * word);
+            assert_eq!(index_in_parent, Some(2));
+            let spec = bh_size_spec_from_callcontrol(&cc, owner).unwrap();
+            assert_eq!(spec.all_fielddescrs.len(), 4);
+            for (index, part) in [0, word, 2 * word].into_iter().enumerate() {
+                let name = format!("items.__native_word_{part}");
+                let mut field = crate::model::FieldDescriptor::new(&name, Some(owner.into()));
+                field.scalar_word = Some(crate::model::ScalarFieldWord {
+                    offset: part,
+                    size: word,
+                    width: crate::model::ScalarFieldWidth::Unsigned,
+                });
+                let FieldLayoutResolution::Parent(access) = resolve_field_layout(&cc, &field)
+                else {
+                    panic!("native component must belong to allocation descriptor");
+                };
+                assert_eq!(access.field_key(), name);
+                assert_eq!(access.index_in_parent, index);
+                assert_eq!(access.offset, part);
+                assert_eq!(access.field_size, word);
+                assert_eq!(spec.all_fielddescrs[index].index_in_parent, index);
+                assert_eq!(spec.all_fielddescrs[index].field_key(), name);
+            }
+            assert_eq!(spec.all_fielddescrs[3].field_key(), "tail");
+            assert_eq!(spec.all_fielddescrs[3].index_in_parent, 3);
+            for (index, part) in [0, word, 2 * word].into_iter().enumerate() {
+                let name = format!("items.__native_word_{part}");
+                assert_eq!(
+                    crate::codewriter::heaptracker::get_fielddescr_index_in(&cc, owner, &name, 0),
+                    index as isize,
+                    "heaptracker index_in_parent must agree with BhSizeSpec for {name}"
+                );
+            }
+        }
     }
 
     /// Template `Result::Ok` keeps only the inherited tag (TypeVar payload
@@ -10652,13 +11124,13 @@ mod tests {
                 .expect("BinOperand variant size");
         assert_eq!(
             bin_operand.all_fielddescrs[0].name,
-            "grain::bytecode::op::BinOperand::Local.__discriminant"
+            "grain::bytecode::op::BinOperand.__discriminant"
         );
 
         let union = bh_size_spec_from_callcontrol(&cc, "Union::Int").expect("Union variant size");
         assert_eq!(
             union.all_fielddescrs[0].name,
-            "types::dynamic::Union::Int.__discriminant"
+            "types::dynamic::Union.__discriminant"
         );
     }
 
@@ -11352,6 +11824,185 @@ mod tests {
             "conditional_call funcptr must take the FnAddr constant channel, got {:?}",
             state.reloc_consts_i[0].kind
         );
+    }
+
+    /// `flatten.py getcolor` of the residual_call funcptr Constant +
+    /// `assembler.py emit_const`: `CallFuncPtr::Target` is that Constant.
+    /// The operand is a `constants_i` slot (`>= num_regs_i`). Blackhole
+    /// starting at the residual reads `copy_constants` of that slot
+    /// (`blackhole.py copy_constants`).
+    #[test]
+    fn residual_call_direct_target_uses_constant_window() {
+        use crate::call::CallDescriptor;
+        use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, OpKind, SpaceOperation};
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        let arg = crate::flowspace::model::Variable::new();
+        FunctionGraph::set_concretetype_of_inline(&arg, crate::model::ConcreteType::GcRef);
+
+        let mut regallocs = empty_regallocs();
+        let ref_ra = regallocs.get_mut(&RegKind::Ref).unwrap();
+        ref_ra.coloring.insert(arg.clone(), 0);
+        ref_ra.num_regs = 1;
+
+        let residual = SpaceOperation {
+            result: None,
+            kind: OpKind::CallResidual {
+                funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
+                descriptor: CallDescriptor::from_signature(
+                    &[Type::Ref],
+                    Type::Void,
+                    EffectInfo::default(),
+                ),
+                args_i: vec![],
+                args_r: vec![arg],
+                args_f: vec![],
+                result_kind: 'v',
+                indirect_targets: None,
+            },
+        };
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        asm.encode_op(&residual, &regallocs, &mut state, None);
+
+        let key = "residual_call_r_v/iRd";
+        assert!(
+            asm.insns.contains_key(key),
+            "expected {key}, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(state.code[0], asm.insns[key]);
+        let funcptr_byte = state.code[1];
+        assert!(
+            funcptr_byte as usize >= state.num_regs_i,
+            "residual funcptr {funcptr_byte} must be a constants_i slot (num_regs_i={})",
+            state.num_regs_i
+        );
+        assert_eq!(funcptr_byte, state.num_regs_i as u8);
+        assert_eq!(state.reloc_consts_i.len(), 1);
+        assert!(
+            matches!(
+                &state.reloc_consts_i[0].kind,
+                ConstIRelocKind::FnAddr {
+                    path,
+                    symbolic: true,
+                } if path.ends_with("helpers::foo")
+            ),
+            "residual funcptr must take the FnAddr constant channel, got {:?}",
+            state.reloc_consts_i[0].kind
+        );
+    }
+
+    /// `assembler.py emit_const` of a published `jit_trace_fnaddrs` row:
+    /// `CallControl.fnaddr_binding_for_target` supplies the concrete
+    /// address, so the `constants_i` slot is not a symbolic hash.
+    #[test]
+    fn residual_call_direct_target_uses_published_fnaddr() {
+        use crate::call::CallDescriptor;
+        use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, OpKind, SpaceOperation};
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        const PUBLISHED: i64 = 0x00AB_CDEF;
+        let mut cc = crate::call::CallControl::new();
+        cc.register_macro_helper_trace_fnaddr("helpers::foo", PUBLISHED);
+
+        let arg = crate::flowspace::model::Variable::new();
+        FunctionGraph::set_concretetype_of_inline(&arg, crate::model::ConcreteType::GcRef);
+
+        let mut regallocs = empty_regallocs();
+        let ref_ra = regallocs.get_mut(&RegKind::Ref).unwrap();
+        ref_ra.coloring.insert(arg.clone(), 0);
+        ref_ra.num_regs = 1;
+
+        let residual = SpaceOperation {
+            result: None,
+            kind: OpKind::CallResidual {
+                funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
+                descriptor: CallDescriptor::from_signature(
+                    &[Type::Ref],
+                    Type::Void,
+                    EffectInfo::default(),
+                ),
+                args_i: vec![],
+                args_r: vec![arg],
+                args_f: vec![],
+                result_kind: 'v',
+                indirect_targets: None,
+            },
+        };
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        asm.encode_op(&residual, &regallocs, &mut state, Some(&cc));
+
+        assert_eq!(state.constants_i, vec![PUBLISHED]);
+        assert_eq!(state.reloc_consts_i.len(), 1);
+        assert!(
+            matches!(
+                &state.reloc_consts_i[0].kind,
+                ConstIRelocKind::FnAddr {
+                    path,
+                    symbolic: false,
+                } if path.ends_with("helpers::foo")
+            ),
+            "published residual funcptr must not be symbolic, got {:?}",
+            state.reloc_consts_i[0].kind
+        );
+    }
+
+    /// Indirect residual funcptr is a Register (`flatten.py getcolor`).
+    #[test]
+    fn residual_call_indirect_funcptr_uses_working_register() {
+        use crate::call::CallDescriptor;
+        use crate::model::{CallFuncPtr, FunctionGraph, OpKind, SpaceOperation};
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        let funcptr = crate::flowspace::model::Variable::new();
+        let arg = crate::flowspace::model::Variable::new();
+        FunctionGraph::set_concretetype_of_inline(&funcptr, crate::model::ConcreteType::Signed);
+        FunctionGraph::set_concretetype_of_inline(&arg, crate::model::ConcreteType::GcRef);
+
+        let mut regallocs = empty_regallocs();
+        let int_ra = regallocs.get_mut(&RegKind::Int).unwrap();
+        int_ra.coloring.insert(funcptr.clone(), 0);
+        int_ra.num_regs = 1;
+        let ref_ra = regallocs.get_mut(&RegKind::Ref).unwrap();
+        ref_ra.coloring.insert(arg.clone(), 0);
+        ref_ra.num_regs = 1;
+
+        let residual = SpaceOperation {
+            result: None,
+            kind: OpKind::CallResidual {
+                funcptr: CallFuncPtr::Value(funcptr),
+                descriptor: CallDescriptor::from_signature(
+                    &[Type::Ref],
+                    Type::Void,
+                    EffectInfo::default(),
+                ),
+                args_i: vec![],
+                args_r: vec![arg],
+                args_f: vec![],
+                result_kind: 'v',
+                indirect_targets: None,
+            },
+        };
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        asm.encode_op(&residual, &regallocs, &mut state, None);
+
+        let key = "residual_call_r_v/iRd";
+        assert_eq!(state.code[0], asm.insns[key]);
+        let funcptr_byte = state.code[1];
+        assert_eq!(
+            funcptr_byte, 0,
+            "indirect funcptr must be the working register, got {funcptr_byte}"
+        );
+        assert!(state.reloc_consts_i.is_empty());
     }
 
     /// `jtransform.py _rewrite_op_cond_call` value form /

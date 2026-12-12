@@ -66,6 +66,9 @@ impl ResidualSlot for crate::objspace::descroperation::BinopDunder {}
 impl ResidualSlot for crate::objspace::descroperation::UnaryDunder {}
 impl ResidualSlot for crate::objspace::descroperation::SeqBase {}
 impl ResidualSlot for crate::objspace::descroperation::RepeatDunder {}
+/// `ContextSource` is a fieldless enum (`tyref_is_fieldless_enum_free`), so
+/// it fills one integer argument slot.
+impl ResidualSlot for crate::eval::ContextSource {}
 
 impl<T> ResidualSlot for &T {}
 impl<T> ResidualSlot for &mut T {}
@@ -84,6 +87,11 @@ impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
 /// `PyError` is `#[repr(transparent)]` over `NonNull<PyObject>` — one `'r'` word.
 impl ResidualSlot for crate::PyError {}
+// The transparent NonNull carrier supplies the null niche. This is a
+// returned value (`rclass.InstanceRepr.convert_const`), not an exception exit.
+impl ResidualRet for Option<crate::PyError> {}
+const _: () =
+    assert!(std::mem::size_of::<Option<crate::PyError>>() == std::mem::size_of::<usize>());
 
 /// `RootScope` is one `usize` (`gc_roots.rs` `root_scope_payload_is_one_word`).
 /// The CALL_KW `_match_signature` walk residual-calls `push_roots`; without a
@@ -222,10 +230,14 @@ extern "C" fn handle_alloc_error_word_jit_abi(layout: i64) {
     std::alloc::handle_alloc_error(layout);
 }
 
-/// Word ABI for `majit_gc::bh_probe_note_store(usize, usize, u32)`; the
+/// Word ABI for `majit_gc::bh_probe_note_gc_store(GCREF, usize, u32)`; the
 /// interpreter's traced frame-enter paths call it beside the write barrier.
-extern "C" fn bh_probe_note_store_word(obj: i64, offset: i64, site: i64) {
-    majit_gc::bh_probe_note_store(obj as usize, offset as usize, site as u32);
+extern "C" fn bh_probe_note_gc_store_word(obj: i64, offset: i64, site: i64) {
+    majit_gc::bh_probe_note_gc_store(
+        obj as usize as majit_gc::GCREF,
+        offset as usize,
+        site as u32,
+    );
 }
 
 /// One-word residual ABI for `w_list_pop_end`. Empty is NULL; the generated
@@ -672,6 +684,57 @@ pub(crate) extern "C" fn pyframe_load_name_value_word(
     }
 }
 
+/// Word-ABI residual for `mapdict.py MapdictDictSupport.getdictvalue`.
+///
+/// JIT code holds `&Wtf8` as one rstr `STR` word (`helper_fnaddr.rs`
+/// `rstr_payload`). The Result is a nullable object plus `ResidualError`
+/// (`descr.py` `CallDescr.create_call_stub`, `llmodel.py` `bh_call_r`).
+#[inline(never)]
+pub(crate) extern "C" fn instance_node_getdictvalue_checked_word(obj: i64, name: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::instance_node_getdictvalue_checked_word");
+    let name = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(name))
+    };
+    match unsafe {
+        crate::objspace::std::mapdict::instance_node_getdictvalue_checked(
+            obj as usize as pyre_object::PyObjectRef,
+            name,
+        )
+    } {
+        Ok(Some(v)) => v as usize as i64,
+        Ok(None) => 0,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err) as usize as i64,
+    }
+}
+
+/// Word-ABI residual for `W_Root.getdictvalue`'s non-mapdict arm.
+///
+/// Exception instances take this path (`exception_peek_dict_backing`).
+/// The residual name is one rstr `STR` word (`llmodel.py` `bh_call_r`);
+/// `Result<Option<PyObjectRef>, PyError>` is a nullable object plus
+/// `ResidualError`.
+#[inline(never)]
+pub(crate) extern "C" fn getdictvalue_via_dict_word(obj: i64, name: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::getdictvalue_via_dict_word");
+    let name = unsafe { str_from_rstr_word(name) };
+    match crate::baseobjspace::getdictvalue_via_dict(obj as usize as pyre_object::PyObjectRef, name)
+    {
+        Ok(Some(v)) => v as usize as i64,
+        Ok(None) => 0,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err) as usize as i64,
+    }
+}
+
+/// Word-ABI residual for `getdictvalue_native`: rstr name in, nullable
+/// object out. The miss-or-error swallow is the native spelling.
+#[inline(never)]
+pub(crate) extern "C" fn getdictvalue_native_word(obj: i64, name: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::getdictvalue_native_word");
+    let name = unsafe { str_from_rstr_word(name) };
+    crate::baseobjspace::getdictvalue_native(obj as usize as pyre_object::PyObjectRef, name)
+        .unwrap_or(pyre_object::PY_NULL) as usize as i64
+}
+
 /// Word-ABI residual for `finditem_str_named`;
 /// `llmodel.py bh_call_r` passes the `&str` as one rstr STR word.
 #[inline(never)]
@@ -797,6 +860,14 @@ extern "C" fn bh_w_type_is_cpython_immutabletype(w_type: i64) -> i64 {
     }
 }
 
+/// Widen the mutable instantiation flag just like the other type predicates.
+extern "C" fn bh_w_type_disallows_instantiation(w_type: i64) -> i64 {
+    let result = unsafe {
+        pyre_object::w_type_disallows_instantiation(w_type as usize as pyre_object::PyObjectRef)
+    };
+    result as i64
+}
+
 /// `w_type_get_flag_map_or_seq` returns `u8`. Residual calls read a whole word, so
 /// zero-extend it (`descr.py CallDescr.create_call_stub`).
 extern "C" fn bh_w_type_get_flag_map_or_seq(w_type: i64) -> i64 {
@@ -885,6 +956,64 @@ override_enum_arg!(
     MulPair,
     IMul
 );
+override_enum_arg!(
+    context_source_arg,
+    crate::eval::ContextSource,
+    GeneratorChain,
+    ResumedFrameOnly
+);
+
+/// Residual ABI for `eval::handle_bytecode_record_context`.
+/// `dont_look_inside` (`pyopcode.py PyFrame.handle_bytecode`) residual-calls
+/// it from `eval_loop_jit`. The lowered caller passes the `PyError` GC
+/// handle word directly (`address.rs` `unwrap_residual_gc_mut_ref`), not a
+/// stack-slot pointer; `ContextSource` is a fieldless enum word and the
+/// result is `bool` widened to `i64` (`descr.py CallDescr.create_call_stub`).
+extern "C" fn eval_handle_bytecode_record_context_word(err: i64, context_source: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::eval_handle_bytecode_record_context_word");
+    let mut err_h = crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef);
+    crate::eval::handle_bytecode_record_context(&mut err_h, context_source_arg(context_source))
+        as i64
+}
+
+/// Residual ABI for `eval::handle_operation_error_unwind`.
+/// `dont_look_inside` (`pyopcode.py PyFrame.handle_operation_error`)
+/// residual-calls it from `eval_loop_jit`. `err` arrives as the `PyError`
+/// carrier word (`eval_handle_operation_error_attach_tb_word`), `next_instr`
+/// as the raw-spilled out-parameter slot, and the result is `bool` widened
+/// to `i64` (`descr.py CallDescr.create_call_stub`).
+extern "C" fn eval_handle_operation_error_unwind_word(
+    frame: i64,
+    err: i64,
+    next_instr: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::eval_handle_operation_error_unwind_word");
+    crate::eval::handle_operation_error_unwind(
+        unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) },
+        crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef),
+        unsafe { &mut *(next_instr as usize as *mut usize) },
+    ) as i64
+}
+
+/// Residual ABI for `eval::handle_exception_with_context`.
+/// `dont_look_inside` (`pyopcode.py handle_operation_error`) residual-calls
+/// it from `handle_exception`. `ContextSource` is a fieldless enum (one
+/// int slot) and the result is `bool`; the residual dispatcher reads a
+/// whole word (`descr.py CallDescr.create_call_stub`).
+extern "C" fn handle_exception_with_context_word(
+    frame: i64,
+    err: i64,
+    next_instr: i64,
+    context_source: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::handle_exception_with_context_word");
+    crate::eval::handle_exception_with_context(
+        unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) },
+        unsafe { &mut *(err as usize as *mut crate::PyError) },
+        unsafe { &mut *(next_instr as usize as *mut usize) },
+        context_source_arg(context_source),
+    ) as i64
+}
 
 macro_rules! override_call_stub {
     ($stub:ident, $helper:ident, $($arg:ident => $value:expr),+ $(,)?) => {
@@ -1160,6 +1289,18 @@ pub mod word_publish {
             self as i64
         }
     }
+    impl WordAbi for crate::eval::ContextSource {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            super::context_source_arg(reg)
+        }
+        fn into_reg(self) -> i64 {
+            self as i64
+        }
+    }
     impl WordAbi for pyre_object::identitydict::IdentityKey {
         type Reg = i64;
         const IS_WORD: bool = false;
@@ -1206,6 +1347,17 @@ pub mod word_publish {
         }
         fn into_reg(self) -> i64 {
             self.as_raw() as usize as i64
+        }
+    }
+
+    impl WordAbi for Option<crate::PyError> {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        unsafe fn from_reg(reg: i64) -> Self {
+            (reg != 0).then(|| crate::PyError::from_raw(reg as usize as _))
+        }
+        fn into_reg(self) -> i64 {
+            crate::jit_word_adapter::JitWordRet::into_reg(self)
         }
     }
 
@@ -2610,6 +2762,14 @@ pub fn dyn_impl_vtable_for(impl_key: &str, trait_leaf: &str) -> Option<*const ()
     })
 }
 
+/// `Transformer.handle_residual_call` calls the native graph. Slice arguments
+/// arrive as a GcArray word; the owned result is a native Vec header address.
+extern "C" fn copy_object_slice_word(array: i64) -> i64 {
+    use crate::jit_word_adapter::JitWordRet;
+    let items = unsafe { crate::jit_word_adapter::gcarray_copy_items(array) };
+    crate::argument::copy_object_slice(&items).into_reg()
+}
+
 /// Build-time equivalent of `#[jit_module]::__majit_helper_trace_fnaddrs()`.
 ///
 /// The registry includes both the module-qualified path produced by the
@@ -2729,8 +2889,8 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     );
     cp3!(
         &mut entries,
-        "majit_gc::bh_probe_note_store",
-        bh_probe_note_store_word,
+        "majit_gc::bh_probe_note_gc_store",
+        bh_probe_note_gc_store_word,
     );
     // Residual `malloc_varsize` / `init_gc_object_immortal` leaves the
     // translator emits as `functionptr_with_external_name`. Publish the
@@ -2879,6 +3039,134 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         crate::runtime_ops::bh_next,
     );
     cp1!(&mut entries, "next", crate::runtime_ops::bh_next);
+    // The `next_w` bodies `shortcut_next` dispatches to are residual calls in
+    // its JitCode; each binds to its `bh_*_next_w` bridge.
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::count_next_w",
+        crate::runtime_ops::bh_count_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::repeat_next_w",
+        crate::runtime_ops::bh_repeat_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::takewhile_next_w",
+        crate::runtime_ops::bh_takewhile_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::dropwhile_next_w",
+        crate::runtime_ops::bh_dropwhile_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::filterfalse_next_w",
+        crate::runtime_ops::bh_filterfalse_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::islice_next_w",
+        crate::runtime_ops::bh_islice_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::batched_next_w",
+        crate::runtime_ops::bh_batched_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::product_next_w",
+        crate::runtime_ops::bh_product_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::groupby_next_w",
+        crate::runtime_ops::bh_groupby_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::groupby_iterator_next_w",
+        crate::runtime_ops::bh_groupby_iterator_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::tee_iterable_next_w",
+        crate::runtime_ops::bh_tee_iterable_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::compress_next_w",
+        crate::runtime_ops::bh_compress_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::starmap_next_w",
+        crate::runtime_ops::bh_starmap_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::accumulate_next_w",
+        crate::runtime_ops::bh_accumulate_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::zip_longest_next_w",
+        crate::runtime_ops::bh_zip_longest_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::filter_next_w",
+        crate::runtime_ops::bh_filter_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::map_next_w",
+        crate::runtime_ops::bh_map_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::zip_next_w",
+        crate::runtime_ops::bh_zip_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::pairwise_next_w",
+        crate::runtime_ops::bh_pairwise_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::cycle_next_w",
+        crate::runtime_ops::bh_cycle_next_w,
+    );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::chain_next_w",
+        crate::runtime_ops::bh_chain_next_w,
+    );
+    // `shortcut_next` residualizes the combinations family as `*_descr_next`
+    // (`interp_itertools.py` `W_Combinations.descr_next`), not `*_next_w`.
+    // Same word ABI as the `bh_*_next_w` row: `PyResult` is sret.
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::combinations_descr_next",
+        "baseobjspace::combinations_descr_next",
+        crate::runtime_ops::bh_combinations_descr_next,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::combinations_with_replacement_descr_next",
+        "baseobjspace::combinations_with_replacement_descr_next",
+        crate::runtime_ops::bh_combinations_with_replacement_descr_next,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::permutations_descr_next",
+        "baseobjspace::permutations_descr_next",
+        crate::runtime_ops::bh_permutations_descr_next,
+    );
     cpa2!(
         &mut entries,
         "pyre_object::listobject::drain_list_append",
@@ -3235,6 +3523,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::baseobjspace::filterfalse_next_w",
         crate::opcode_ops::jit_baseobjspace_filterfalse_next_w,
     );
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::opcode_ops::load_common_constant_value",
+        crate::opcode_ops::jit_opcode_ops_load_common_constant_value,
+    );
     cp2!(
         &mut entries,
         "pyre_interpreter::opcode_ops::list_extend_value",
@@ -3481,6 +3774,15 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::root_scope_close_word",
         pyre_object::gc_roots::root_scope_close_word,
     );
+    // The bracket's open. `dont_look_inside` residualises `push_roots`; the
+    // result is one `save_point` word. An unbound path aborts any walk that
+    // inlines `next` through the shortcut pin.
+    pa0!(
+        &mut entries,
+        "pyre_object::gc_roots::push_roots",
+        "pyre_object::push_roots",
+        pyre_object::gc_roots::push_roots,
+    );
     cpa2!(
         &mut entries,
         "pyre_object::typeobject::w_type_set_uses_object_setattr",
@@ -3510,6 +3812,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::typeobject::w_type_is_cpython_immutabletype",
         "pyre_object::w_type_is_cpython_immutabletype",
         bh_w_type_is_cpython_immutabletype,
+    );
+    // Mutable per-type instantiation flag; widen the boolean result.
+    cpa1!(
+        &mut entries,
+        "pyre_object::typeobject::w_type_disallows_instantiation",
+        "pyre_object::w_type_disallows_instantiation",
+        bh_w_type_disallows_instantiation,
     );
     // `flag_map_or_seq` read for `is_iterable` / mapping checks; one-byte result widened.
     cpa1!(
@@ -3622,6 +3931,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::gc_roots::copy_object_slice_range_into_vec",
         "pyre_object::copy_object_slice_range_into_vec",
         pyre_object::gc_roots::copy_object_slice_range_into_vec_jit_abi,
+    );
+    // `pop_roots` into a `Vec` header: `(usize, &mut Vec<PyObjectRef>) -> ()`.
+    // `ResidualSlot` `impl<T> for &mut T` and `WordAbi` `impl<'a, T> for &'a mut T`
+    // already cover `&mut Vec`; no wrapper. `gc_roots` is not `#[jit_module]`,
+    // so this is not in `__majit_helper_trace_fnaddrs`.
+    pa2!(
+        &mut entries,
+        "pyre_object::gc_roots::shadow_stack_copy_range_into_vec",
+        "pyre_object::shadow_stack_copy_range_into_vec",
+        pyre_object::gc_roots::shadow_stack_copy_range_into_vec,
     );
     // `mark_prebuilt_roots_dirty` sets the static `PREBUILT_ROOTS_DIRTY` bit,
     // and `try_gc_add_root` dispatches the TLS `GC_ADD_ROOT_HOOK` — both through
@@ -3772,6 +4091,21 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         &mut entries,
         "w_dict_new",
         pyre_object::dictmultiobject::w_dict_new
+    );
+    // `dictmultiobject.py create_empty_unicode_key_dict` residualises as
+    // `r_dict` / `ll_newdict` (`rordereddict.py`). Zero-arg `fn() -> GCREF`
+    // so the storage-box malloc resolves; the payload-by-value
+    // `gc_alloc_young_storage_box` graph does not fit a residual slot.
+    pa0!(
+        &mut entries,
+        "pyre_object::dictmultiobject::create_empty_unicode_key_dict",
+        "pyre_object::create_empty_unicode_key_dict",
+        pyre_object::dictmultiobject::create_empty_unicode_key_dict,
+    );
+    p0!(
+        &mut entries,
+        "create_empty_unicode_key_dict",
+        pyre_object::dictmultiobject::create_empty_unicode_key_dict
     );
     // `w_dict_new_instance` is `#[dont_look_inside]` (it dispatches through the
     // `MAKE_INSTANCE_DICT_HOOK` fn-pointer cell); bind its zero-arg
@@ -4048,6 +4382,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::try_gc_alloc_young_nonmoving_no_collect_raw",
         pyre_object::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw,
     );
+    pa2!(
+        &mut entries,
+        "pyre_object::gc_hook::try_gc_alloc_collecting_raw",
+        "pyre_object::try_gc_alloc_collecting_raw",
+        pyre_object::gc_hook::try_gc_alloc_collecting_raw,
+    );
     // `w_int_gc_alloc` is the collector-heap arm of `w_int_new`, reached from
     // inside a descended body whenever a fold boxes an int. Bind the
     // macro-emitted trampoline rather than the raw fn, for the reason
@@ -4233,6 +4573,14 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::call_builtin_code_positional",
         crate::call::call_builtin_code_positional_jit_abi,
     );
+    // `dont_look_inside` type/descriptor dispatcher. Slice + `PyResult`
+    // are the same word shape as `call_builtin_code_positional_jit_abi`.
+    cpa5!(
+        &mut entries,
+        "pyre_interpreter::call::call_non_function_callable_with_mode",
+        "pyre_interpreter::call_non_function_callable_with_mode",
+        crate::call::call_non_function_callable_with_mode_jit_abi,
+    );
     cpa2!(
         &mut entries,
         "pyre_interpreter::importing::handle_fromlist_fast",
@@ -4328,19 +4676,17 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::dict_missing_or_key_error",
         crate::baseobjspace::dict_missing_or_key_error_jit_abi,
     );
-    push_abi_unsound_argument_alias_pair(
+    cpa2!(
         &mut entries,
-        &mut abi_unsound_arguments,
         "pyre_interpreter::baseobjspace::getdictvalue_via_dict",
         "pyre_interpreter::getdictvalue_via_dict",
-        crate::baseobjspace::getdictvalue_via_dict as *const (),
+        getdictvalue_via_dict_word,
     );
-    push_abi_unsound_argument_alias_pair(
+    cpa2!(
         &mut entries,
-        &mut abi_unsound_arguments,
         "pyre_interpreter::baseobjspace::getdictvalue_native",
         "pyre_interpreter::getdictvalue_native",
-        crate::baseobjspace::getdictvalue_native as *const (),
+        getdictvalue_native_word,
     );
     pa1!(
         &mut entries,
@@ -4429,14 +4775,15 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::jit_portal_call_3",
         crate::importing::jit_portal_call_3,
     );
-    // `getdictvalue` mapdict arm: already `#[dont_look_inside]`, but
-    // unpublished so the `_initializing` read was a symbolic residual.
-    push_abi_unsound_argument_alias_pair(
+    // `mapdict.py getdictvalue` is `dont_look_inside`. Publish the word
+    // stub `create_call_stub` would emit: rstr name in, nullable object
+    // out. The raw `Result<Option<PyObjectRef>, PyError>` target is sret
+    // and must not be the residual address (`llmodel.py` `bh_call_r`).
+    cpa2!(
         &mut entries,
-        &mut abi_unsound_arguments,
         "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue_checked",
         "pyre_interpreter::instance_node_getdictvalue_checked",
-        crate::objspace::std::mapdict::instance_node_getdictvalue_checked as *const (),
+        instance_node_getdictvalue_checked_word,
     );
     // The same shape over four more runtime-mutable cells:
     // `_io::unsupported_operation_type` reads the `UNSUPPORTED_OPERATION_TYPE`
@@ -4536,6 +4883,28 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::set_in_flight_exception",
         crate::eval::set_in_flight_exception,
     );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_bytecode_record_context",
+        "pyre_interpreter::handle_bytecode_record_context",
+        eval_handle_bytecode_record_context_word,
+    );
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_operation_error_unwind",
+        "pyre_interpreter::handle_operation_error_unwind",
+        eval_handle_operation_error_unwind_word,
+    );
+    // `handle_exception_with_context` is `dont_look_inside`; without a
+    // host address the residual from `handle_exception` stays a
+    // symbolic path. Bind the word-ABI bridge: enum discriminant in,
+    // bool widened to a word out (`CallDescr.create_call_stub`).
+    cpa4!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_exception_with_context",
+        "pyre_interpreter::handle_exception_with_context",
+        handle_exception_with_context_word,
+    );
     // `mmap_type` / `cdata_bytes_object` residuals live on the optional-module
     // hook after those modules moved.
     pa0!(
@@ -4625,15 +4994,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         crate::call::eval_current_frame_raw,
     );
     // Generator completion residualizes `PyFrame::clear_references`. The
-    // symbolic path the codewriter records is the impl-method key.
+    // symbolic path the codewriter records is the impl-method key; the
+    // `pyre_interpreter::` spellings are registered via `pa1!` below.
     p1!(
         &mut entries,
         "pyframe::PyFrame::clear_references",
-        crate::pyframe::PyFrame::clear_references,
-    );
-    p1!(
-        &mut entries,
-        "pyre_interpreter::pyframe::PyFrame::clear_references",
         crate::pyframe::PyFrame::clear_references,
     );
     p1!(
@@ -4719,6 +5084,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         &mut entries,
         "pyre_interpreter::objspace::descroperation::compare_slot",
         crate::objspace::descroperation::compare_slot_jit_abi,
+    );
+    // `compare` residualizes `compare_slot_rest` for non-int/float/long/str
+    // pairs (`look_inside_graph`). Bind the word-ABI twin the same way as
+    // `compare_slot`: an unbound hash aborts the walk after `space.next`
+    // has already run (`do_residual_call` before `SwitchToBlackhole`).
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::objspace::descroperation::compare_slot_rest",
+        "objspace::descroperation::compare_slot_rest",
+        crate::objspace::descroperation::compare_slot_rest_jit_abi,
     );
     // `binop_impl`'s builtin-fast-path override gates.  Each is
     // `dont_look_inside` so the type-static and typeobject-registry loads stay
@@ -6420,6 +6795,33 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::dict_entries_insert_hashed",
         dict_entries_insert_hashed_word,
     );
+    // `rordereddict.py ll_dict_setitem` callback-free / reentrant probes
+    // (`@jit.dont_look_inside`, `rlib/jit.py`).
+    publish_upa6(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_object_setitem_callback_free",
+        "pyre_object::w_dict_object_setitem_callback_free",
+        |obj, key, hash, hash_known, value, hash_out| unsafe {
+            pyre_object::dictmultiobject::w_dict_object_setitem_callback_free(
+                obj, key, hash, hash_known, value, hash_out,
+            )
+        },
+        pyre_object::dictmultiobject::w_dict_object_setitem_callback_free,
+    );
+    upa4!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_object_setitem_reentrant",
+        "pyre_object::w_dict_object_setitem_reentrant",
+        pyre_object::dictmultiobject::w_dict_object_setitem_reentrant,
+    );
+    // `instance_write_barrier` analog: GC header-flag test stays residual
+    // (`rlib/jit.py dont_look_inside`).
+    pa1!(
+        &mut entries,
+        "pyre_object::dictmultiobject::dict_write_barrier",
+        "pyre_object::dict_write_barrier",
+        pyre_object::dictmultiobject::dict_write_barrier,
+    );
     upa1!(
         &mut entries,
         "pyre_object::dictmultiobject::dict_entries_pop_last",
@@ -7026,9 +7428,19 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::call::set_call_error",
         crate::call::set_call_error,
     );
-    // `take_call_error` deliberately remains unpublished: it returns an error
-    // as a value, so routing it through `BH_LAST_EXC_VALUE` would convert the
-    // returned value into a raise.
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::argument::copy_object_slice",
+        "argument::copy_object_slice",
+        copy_object_slice_word,
+    );
+    // `SomeInstance.can_be_None`: return the nullable error carrier as a
+    // value. The generic word adapter does not publish an exception for it.
+    p0!(
+        &mut entries,
+        "pyre_interpreter::call::take_call_error",
+        crate::call::take_call_error,
+    );
     p0!(
         &mut entries,
         "pyre_interpreter::call::clear_call_error",
@@ -7077,7 +7489,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::stack_check::drain_jit_pending_exception",
         crate::stack_check::drain_jit_pending_exception_jit_abi,
     );
-
     // `ncells` / `npure_cellvars` take a `CodeObject` and carry
     // `#[elidable_cannot_raise]`.  `call.rs:has_cannot_raise_assertion`
     // only honours the assertion when `function_fnaddrs.contains_key(p)`,
@@ -9169,6 +9580,30 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_slice_copy_residual_returns_an_owned_vec_header() {
+        #[repr(C)]
+        struct Array {
+            len: usize,
+            items: [pyre_object::PyObjectRef; 2],
+        }
+        let array = Array {
+            len: 2,
+            items: [
+                std::ptr::null_mut(),
+                0x1000usize as pyre_object::PyObjectRef,
+            ],
+        };
+        let word = super::copy_object_slice_word(&array as *const Array as usize as i64);
+        let result = unsafe { Box::from_raw(word as usize as *mut Vec<pyre_object::PyObjectRef>) };
+        assert_eq!(&**result, &array.items);
+        assert_ne!(result.as_ptr(), array.items.as_ptr());
+        let bindings = super::jit_trace_fnaddrs();
+        assert!(bindings.iter().any(|(path, addr)| *path
+            == "pyre_interpreter::argument::copy_object_slice"
+            && *addr == super::copy_object_slice_word as *const () as usize as i64));
+    }
+
     use super::*;
     use std::collections::HashMap;
 
@@ -9238,6 +9673,65 @@ mod tests {
         assert!(!is_abi_unsound_argument_residual(
             bindings["pyre_interpreter::call::set_call_error"] as usize
         ));
+        for path in [
+            "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue_checked",
+            "pyre_interpreter::instance_node_getdictvalue_checked",
+        ] {
+            assert!(
+                !is_abi_unsound_argument_residual(bindings[path] as usize),
+                "{path} is the word stub, not the sret Result target"
+            );
+            assert_ne!(
+                bindings[path],
+                crate::objspace::std::mapdict::instance_node_getdictvalue_checked as *const ()
+                    as usize as i64,
+                "{path} must not bind the raw sret function"
+            );
+            assert_occupied_binding(
+                &bindings,
+                path,
+                instance_node_getdictvalue_checked_word as *const () as usize as i64,
+            );
+        }
+        for (path, stub) in [
+            (
+                "pyre_interpreter::baseobjspace::getdictvalue_via_dict",
+                getdictvalue_via_dict_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::getdictvalue_via_dict",
+                getdictvalue_via_dict_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::baseobjspace::getdictvalue_native",
+                getdictvalue_native_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::getdictvalue_native",
+                getdictvalue_native_word as *const () as usize as i64,
+            ),
+        ] {
+            assert!(
+                !is_abi_unsound_argument_residual(bindings[path] as usize),
+                "{path} is the word stub, not the fat &str target"
+            );
+            assert_occupied_binding(&bindings, path, stub);
+        }
+        for path in [
+            "pyre_interpreter::call::call_non_function_callable_with_mode",
+            "pyre_interpreter::call_non_function_callable_with_mode",
+        ] {
+            assert!(
+                !is_abi_unsound_argument_residual(bindings[path] as usize),
+                "{path} is the array-word stub, not the fat-slice target"
+            );
+            assert_occupied_binding(
+                &bindings,
+                path,
+                crate::call::call_non_function_callable_with_mode_jit_abi as *const () as usize
+                    as i64,
+            );
+        }
         for path in [
             "pyre_interpreter::importing::sys_modules_registry_get",
             "pyre_interpreter::sys_modules_registry_get",

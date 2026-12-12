@@ -37,7 +37,10 @@ use majit_jitcode::parse::{CallPath, GraphSpecialization};
 /// publishes the immutable result. Its remaining interior cells are
 /// `std::sync::OnceLock` caches. Keeping this proof on the runtime wrapper
 /// avoids falsely declaring the translation-time `JitCode` Sync.
-struct FrozenJitCode(Arc<JitCode>);
+struct FrozenJitCode {
+    code: Arc<JitCode>,
+    decoded: OnceLock<Box<[DecodedOp]>>,
+}
 
 // SAFETY: see the publication/frozen-payload invariant above.
 unsafe impl Send for FrozenJitCode {}
@@ -154,16 +157,33 @@ fn load_jitcode(index: usize) -> Arc<JitCode> {
     jitcode
 }
 
-pub(crate) fn get_jitcode_ref_by_index(index: usize) -> Option<&'static Arc<JitCode>> {
+fn frozen_jitcode_at(index: usize) -> Option<&'static FrozenJitCode> {
     let cell = JITCODE_CELLS.get(index)?;
-    Some(&cell.get_or_init(|| FrozenJitCode(load_jitcode(index))).0)
+    Some(cell.get_or_init(|| FrozenJitCode {
+        code: load_jitcode(index),
+        decoded: OnceLock::new(),
+    }))
+}
+
+pub(crate) fn get_jitcode_ref_by_index(index: usize) -> Option<&'static Arc<JitCode>> {
+    Some(&frozen_jitcode_at(index)?.code)
+}
+
+/// Linear decode of the body at `index`, filled once on the frozen cell.
+pub(crate) fn decoded_ops_for_jitcode_index(index: usize) -> Option<&'static [DecodedOp]> {
+    let frozen = frozen_jitcode_at(index)?;
+    Some(frozen.decoded.get_or_init(|| {
+        decoded_ops(frozen.code.code.as_slice())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }))
 }
 
 /// Already-published body at `index`, or `None` if that cell was never
 /// decoded. Does not run [`load_jitcode`].
 #[cfg(test)]
 pub(crate) fn peek_jitcode_ref_by_index(index: usize) -> Option<&'static Arc<JitCode>> {
-    JITCODE_CELLS.get(index)?.get().map(|frozen| &frozen.0)
+    JITCODE_CELLS.get(index)?.get().map(|frozen| &frozen.code)
 }
 
 fn load_compiled_jit_drivers() -> Vec<CompiledJitDriver> {
@@ -705,6 +725,18 @@ pub fn portal_metainterp_jitcode() -> Option<Arc<majit_metainterp::jitcode::JitC
 pub fn portal_jitcode_for_key(key: &str) -> Option<Arc<JitCode>> {
     let idx = compute_portal_jitcode_index_for_key(key)?;
     get_jitcode_by_index(idx)
+}
+
+/// Wrapped `jd.mainjitcode` for the portal named by `key`.
+///
+/// `call.py grab_initial_jitcodes` binds this object once. The process-wide
+/// runtime wrapper table is that owner: one `from_canonical` per index,
+/// later readers take an `Arc`. `from_canonical` takes an owned core because
+/// the wrapper stores it by value; the RunCompiled path does not mutate it
+/// (`JitCodeExecState` OnceLocks are caches).
+pub fn portal_mainjitcode_for_key(key: &str) -> Option<Arc<majit_metainterp::jitcode::JitCode>> {
+    let idx = compute_portal_jitcode_index_for_key(key)?;
+    get_runtime_jitcode_by_index(idx)
 }
 
 // Cached index of the charon-extracted `w_list_append` body within
@@ -2204,6 +2236,12 @@ fn register_struct_tid_now(size: usize, offsets: Vec<usize>) -> u32 {
         return 0;
     }
     majit_gc::gc_sync::gc_op(|gc| {
+        if let Some(tid) = gc.types.find_fixed_type(size, &offsets) {
+            return tid;
+        }
+        if gc.types.is_frozen() {
+            return 0;
+        }
         gc.register_type(majit_gc::trace::TypeInfo::with_gc_ptrs(size, offsets))
     })
 }
@@ -3481,7 +3519,7 @@ pub fn build_default_bh_builder() -> majit_metainterp::blackhole::BlackholeInter
 /// RPython parity: `blackhole.py` `_get_method.handler` consumes
 /// operand bytes per `argcodes` char; this struct captures the same byte
 /// layout without executing.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct DecodedOp {
     /// The `opname/argcodes` key from the `insns` table.
     pub key: &'static str,
@@ -5745,9 +5783,14 @@ mod tests {
     /// once `return_trace` has run, and `finally: leave(self, w_exitvalue,
     /// got_exception)`. The try body is inline in
     /// `eval_frame_plain_with_resume`, so `got_exception` is one int
-    /// register: every `ExecutionContext::leave` residual call takes it,
-    /// and that register is written `1` and later `0`, not left at the
-    /// value it had before the body ran.
+    /// register: every `ExecutionContext::leave` call takes it, and that
+    /// register is written `1` and later `0`, not left at the value it
+    /// had before the body ran.
+    ///
+    /// `ExecutionContext.leave` has no `@jit.dont_look_inside`;
+    /// `policy.look_inside_graph` looks inside it, so the call is an
+    /// `inline_call_*` of that jitcode. A residual `FnAddr` form is still
+    /// accepted when the codewriter residualizes the same graph.
     #[test]
     fn eval_frame_plain_with_resume_leave_takes_cleared_got_exception() {
         use majit_jitcode::jitcode::ConstIRelocKind;
@@ -5763,6 +5806,7 @@ mod tests {
             })
             .expect("expected a Regular eval_frame_plain_with_resume jitcode");
         let jc = get_jitcode_by_index(idx).expect("eval_frame_plain_with_resume jitcode");
+        let runtime = get_runtime_jitcode_by_index(idx);
         let leave_consts: std::collections::HashSet<usize> = jc
             .reloc_consts_i
             .iter()
@@ -5775,10 +5819,31 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            !leave_consts.is_empty(),
-            "eval_frame_plain_with_resume must residual_call ExecutionContext::leave"
-        );
+        let inline_callee_index = |op: &DecodedOp| -> Option<usize> {
+            let descr_idx = decoded_op_descr_index(&jc.code, op)? as usize;
+            runtime
+                .as_ref()
+                .and_then(|frame| frame.descr_at(descr_idx))
+                .and_then(|descr| descr.as_jitcode_exec())
+                .map(|callee| callee.index())
+                .or_else(|| {
+                    descr_ref_table()
+                        .at(descr_idx)
+                        .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
+                })
+                .or_else(|| match get_descr_by_index(descr_idx) {
+                    Some(BhDescr::JitCode { jitcode_index, .. }) => Some(*jitcode_index),
+                    _ => None,
+                })
+        };
+        let leave_callee_path = |op: &DecodedOp| -> Option<String> {
+            let callee = inline_callee_index(op)?;
+            jitcode_index()
+                .paths
+                .get(callee)
+                .and_then(|path| path.as_ref())
+                .map(|path| path.display_name())
+        };
         let regs_i = vec![0i64; 4096];
         let regs_r = vec![0i64; 4096];
         let regs_f = vec![0i64; 4096];
@@ -5798,46 +5863,18 @@ mod tests {
             }
             _ => None,
         };
-        let mut got_exception_regs = std::collections::HashSet::new();
-        for (i, op) in ops.iter().enumerate() {
-            if !op.decoded.opname.starts_with("residual_call") {
-                continue;
-            }
-            let Some(ResolvedOperand::IntReg {
-                reg: fnaddr_reg, ..
-            }) = op.operands.first()
-            else {
-                continue;
-            };
-            let fnaddr_is_leave = ops[..i].iter().rev().find_map(|prev| match prev.result {
-                Some(ResolvedResult::Int { reg }) if reg == *fnaddr_reg => Some(
-                    prev.decoded.opname == "int_copy"
-                        && matches!(
-                            prev.operands.first(),
-                            Some(ResolvedOperand::IntReg { reg, .. })
-                                if *reg >= n_i
-                                    && leave_consts.contains(&((*reg - n_i) as usize))
-                        ),
-                ),
-                _ => None,
-            });
-            if fnaddr_is_leave != Some(true) {
-                continue;
-            }
+        let take_got_exception = |op: &ResolvedOp| -> u8 {
             let Some(ResolvedOperand::IntList(ints)) = op
                 .operands
                 .iter()
                 .find(|operand| matches!(operand, ResolvedOperand::IntList(_)))
             else {
-                panic!(
-                    "leave residual_call must have an int-arg list; op={:?}",
-                    op.decoded
-                );
+                panic!("leave call must have an int-arg list; op={:?}", op.decoded);
             };
             assert_eq!(
                 ints.len(),
                 1,
-                "leave residual_call must pass got_exception as its one int arg; op={:?}",
+                "leave call must pass got_exception as its one int arg; op={:?}",
                 op.decoded
             );
             assert!(
@@ -5845,13 +5882,91 @@ mod tests {
                 "leave got_exception must be a register, not a constant; op={:?}",
                 op.decoded
             );
-            got_exception_regs.insert(ints[0].0);
+            ints[0].0
+        };
+        let mut got_exception_regs = std::collections::HashSet::new();
+        let mut leave_sites: Vec<(usize, &'static str, String)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            if op.decoded.opname.starts_with("residual_call") {
+                let Some(ResolvedOperand::IntReg {
+                    reg: fnaddr_reg, ..
+                }) = op.operands.first()
+                else {
+                    continue;
+                };
+                let fnaddr_is_leave = ops[..i].iter().rev().find_map(|prev| match prev.result {
+                    Some(ResolvedResult::Int { reg }) if reg == *fnaddr_reg => Some(
+                        prev.decoded.opname == "int_copy"
+                            && matches!(
+                                prev.operands.first(),
+                                Some(ResolvedOperand::IntReg { reg, .. })
+                                    if *reg >= n_i
+                                        && leave_consts.contains(&((*reg - n_i) as usize))
+                            ),
+                    ),
+                    _ => None,
+                });
+                if fnaddr_is_leave != Some(true) {
+                    continue;
+                }
+                got_exception_regs.insert(take_got_exception(op));
+                leave_sites.push((
+                    op.decoded.pc,
+                    op.decoded.opname,
+                    "ExecutionContext::leave".to_string(),
+                ));
+                continue;
+            }
+            if !op.decoded.opname.starts_with("inline_call") {
+                continue;
+            }
+            let Some(path) = leave_callee_path(&op.decoded) else {
+                continue;
+            };
+            if !path.ends_with("ExecutionContext::leave") {
+                continue;
+            }
+            got_exception_regs.insert(take_got_exception(op));
+            leave_sites.push((op.decoded.pc, op.decoded.opname, path));
+        }
+        if leave_sites.is_empty() {
+            let inline_callees: Vec<(usize, &str, Option<String>)> = ops
+                .iter()
+                .filter(|op| op.decoded.opname.starts_with("inline_call"))
+                .map(|op| {
+                    (
+                        op.decoded.pc,
+                        op.decoded.opname,
+                        leave_callee_path(&op.decoded),
+                    )
+                })
+                .collect();
+            let residual_ops: Vec<(usize, &str)> = ops
+                .iter()
+                .filter(|op| op.decoded.opname.starts_with("residual_call"))
+                .map(|op| (op.decoded.pc, op.decoded.opname))
+                .collect();
+            let fnaddrs: Vec<_> = jc
+                .reloc_consts_i
+                .iter()
+                .filter_map(|desc| match &desc.kind {
+                    ConstIRelocKind::FnAddr { path, .. } => Some(path.as_str()),
+                    _ => None,
+                })
+                .filter(|path| path.contains("leave"))
+                .collect();
+            panic!(
+                "eval_frame_plain_with_resume must call ExecutionContext::leave \
+                 (inline_call of that jitcode, or residual FnAddr); \
+                 leave_fnaddrs={fnaddrs:?} inline_callees={inline_callees:?} \
+                 residual_ops={residual_ops:?}"
+            );
         }
         assert_eq!(
             got_exception_regs.len(),
             1,
             "every ExecutionContext::leave call must take the same got_exception \
-             register, got {got_exception_regs:?}"
+             register, got {got_exception_regs:?} sites={leave_sites:?}"
         );
         let got_exception = *got_exception_regs.iter().next().unwrap();
         let writes: Vec<(usize, Option<i64>)> = ops
@@ -5874,11 +5989,11 @@ mod tests {
             (Some(t), Some(f)) => assert!(
                 t < f,
                 "got_exception %i{got_exception} must be cleared after it is set: \
-                 writes={writes:?}"
+                 writes={writes:?} sites={leave_sites:?}"
             ),
             _ => panic!(
                 "got_exception %i{got_exception} must be written 1 and then 0 before \
-                 leave; writes={writes:?}"
+                 leave; writes={writes:?} sites={leave_sites:?}"
             ),
         }
     }

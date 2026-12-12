@@ -2609,7 +2609,9 @@ impl RPythonAnnotator {
     /// is no longer in `annotated`: `raise_if_subject_blocked` (q.v.)
     /// evicts a Skipped subject's blocks from `annotated` without pruning
     /// the shared `notify` map, leaving a position whose `Weak<Block>`
-    /// still upgrades against a session-retained `Rc`.
+    /// still upgrades against a session-retained `Rc`. Upstream
+    /// `reflowfromposition` always delegates to `reflowpendingblock`,
+    /// which asserts the graph is not in `fixed_graphs`.
     pub(crate) fn reflowfromposition(&self, position_key: &PositionKey) {
         REFLOW_COUNT.fetch_add(1, Ordering::Relaxed);
         // upstream: `graph, block, index = position_key`
@@ -5742,6 +5744,26 @@ mod tests {
         // The evicted block was neither re-scheduled nor re-blocked.
         assert!(!ann.annotated.borrow().contains_key(&bkey));
         assert!(!ann.blocked_blocks.borrow().contains_key(&bkey));
+    }
+
+    #[test]
+    #[should_panic(expected = "reflowpendingblock: graph is fixed")]
+    fn reflowfromposition_of_fixed_graph_still_raises() {
+        // Upstream `reflowfromposition` always calls `reflowpendingblock`,
+        // which asserts `graph not in fixed_graphs` (`annrpython.py`).
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph = mk_graph("fixed", 1);
+        let startblock = graph.borrow().startblock.clone();
+        ann.addpendinggraph(&graph, &[Some(SomeValue::Integer(SomeInteger::default()))]);
+        let bkey = BlockKey::of(&startblock);
+        ann.annotated
+            .borrow_mut()
+            .insert(bkey, Some(Rc::clone(&graph)));
+        ann.fixed_graphs
+            .borrow_mut()
+            .insert(GraphKey::of(&graph), Rc::clone(&graph));
+        let position = super::super::bookkeeper::PositionKey::from_refs(&graph, &startblock, 0);
+        ann.reflowfromposition(&position);
     }
 
     // Dispatch::None consider() — upstream operation.py.

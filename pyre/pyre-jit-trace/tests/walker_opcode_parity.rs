@@ -294,13 +294,11 @@ const PYRE_ONLY: &[&str] = &[
     "new_array_clear/cd>r",
     "setarrayitem_gc_i/ricd",
     "setarrayitem_gc_r/rcrd",
-    // The push/pop bank transfers.
-    "float_pop/>f",
-    "float_push/f",
-    "int_pop/>i",
-    "int_push/i",
-    "ref_pop/>r",
-    "ref_push/r",
+    // The push/pop bank transfers (`float_pop/>f`, `float_push/f`,
+    // `int_pop/>i`, `int_push/i`, `ref_pop/>r`, `ref_push/r`) left this
+    // list when majit's tracer gained `pyjitpl.py` `_opimpl_any_push` /
+    // `_opimpl_any_pop` (`opimpl_int_push` / `opimpl_ref_push` /
+    // `opimpl_float_push` and matching pops).
     // Raw float store.
     "raw_store_f/iifd",
     // `pyjitpl.py opimpl_gc_load_indexed_i`. Majit's tracer has no arm.

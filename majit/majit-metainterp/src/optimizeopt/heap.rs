@@ -1934,6 +1934,30 @@ impl OptHeapState {
         }
     }
 
+    /// heap.py `emit_postponed_op`: emit the parked comparison / ovf /
+    /// CALL_MAY_FORCE, then clear the slot. `emit()` runs this after
+    /// `emitting_operation` so a guard's forced lazy sets land ahead of
+    /// the parked op and the guard stays adjacent to it.
+    fn emit_postponed_op(
+        &mut self,
+        current: &Op,
+        opt: &mut Option<&mut crate::optimizeopt::optimizer::Optimizer>,
+        ctx: &mut OptContext,
+    ) {
+        if let Some(postponed) = self.postponed_op.take() {
+            if crate::majit_log_enabled() {
+                eprintln!(
+                    "[opt-heap] emit postponed {:?} pos={:?} before {:?} pos={:?}",
+                    postponed.opcode,
+                    postponed.pos().get(),
+                    current.opcode,
+                    current.pos().get()
+                );
+            }
+            self.emit_extra(opt, postponed, ctx);
+        }
+    }
+
     /// Flush lazy stores for objects a residual call can observe: the
     /// escaped-argument closure plus any trace-allocated object that has
     /// already escaped.
@@ -3599,20 +3623,28 @@ impl OptHeapState {
                         op.descr
                     );
                 }
-                // heap.py `emit()` postpones CALL_MAY_FORCE after
-                // `emitting_operation`. This arm returns Remove, so
-                // `propagate_forward`'s emit() parity does not run
-                // `emitting_operation`; do that flush here, at first
-                // see, before postponing.
-                // heap.py `emitting_operation`: is_call +
-                // `has_random_effects()` falls through to
-                // `force_all_lazy_sets` then `clean_caches`; otherwise
-                // `force_from_effectinfo` and return.
+                // heap.py `emit()`:
+                //   emitting_operation(op)
+                //   emit_postponed_op()
+                //   postponed_op = op   # is_call_may_force
+                // This arm returns Remove, so `propagate_forward`'s emit()
+                // parity does not run those steps; do them here in that
+                // order. Parking the call before the flush lets a nested
+                // `OptHeap.emit` of STRSETITEM (`vstring.py`
+                // `optstring.emit_extra` re-entering this pass while
+                // forcing a virtual-string SETFIELD rhs) emit the parked
+                // call, then the store, so GUARD_NOT_FORCED is no longer
+                // adjacent.
                 let escaped_owners = self.call_argument_owner_closure(op, ctx);
                 self.mark_escaped_varargs(op, ctx);
                 // See `emit_residual_call`: argument flush until flatten
                 // residuals carry `effectinfo_from_writeanalyze` descrs.
                 self.force_call_argument_lazy_sets(&escaped_owners, opt, ctx);
+                // heap.py `emitting_operation`: is_call +
+                // `has_random_effects()` falls through to
+                // `force_all_lazy_sets` then `clean_caches`; otherwise
+                // `force_from_effectinfo` and return. `check_can_invalidate`
+                // runs on the same is_call arm, before the force.
                 if Self::call_can_invalidate(op) {
                     self.seen_guard_not_invalidated = false;
                 }
@@ -3629,18 +3661,7 @@ impl OptHeapState {
                 // which re-enters this pass. Those stores must land before
                 // the call so GUARD_NOT_FORCED stays at +1
                 // (`assembler.py` `_store_force_index`).
-                if let Some(postponed) = self.postponed_op.take() {
-                    if crate::majit_log_enabled() {
-                        eprintln!(
-                            "[opt-heap] emit postponed {:?} pos={:?} before {:?} pos={:?}",
-                            postponed.opcode,
-                            postponed.pos().get(),
-                            op.opcode,
-                            op.pos().get()
-                        );
-                    }
-                    self.emit_extra(opt, postponed, ctx);
-                }
+                self.emit_postponed_op(op, opt, ctx);
                 self.postponed_op = Some(Self::postpone_held_op(op, op_rc, &ctx.arena));
                 OptimizationResult::Remove
             }
@@ -3896,18 +3917,7 @@ impl OptHeapState {
                 _ => {}
             }
             // heap.py `emit_postponed_op()`.
-            if let Some(postponed) = self.postponed_op.take() {
-                if crate::majit_log_enabled() {
-                    eprintln!(
-                        "[opt-heap] emit postponed {:?} pos={:?} before {:?} pos={:?}",
-                        postponed.opcode,
-                        postponed.pos().get(),
-                        op.opcode,
-                        op.pos().get()
-                    );
-                }
-                self.emit_extra(opt, postponed, ctx);
-            }
+            self.emit_postponed_op(op, opt, ctx);
         }
         // heap.py:419-423 — postpone comparison / ovf ops. CALL_MAY_FORCE is
         // postponed in its own arm, which returns Remove before reaching here.
@@ -4461,6 +4471,7 @@ mod tests {
     use crate::history::test_support::{
         rooted_inputarg_operand, rooted_resop_operand, trace_inputargs_from_ops,
     };
+    use crate::optimizeopt::vstring::OptString;
 
     /// oparser-faithful drop-in for a position `OpRef` at op-arg /
     /// fail-arg sites where `o` is a bound-at-runtime `OpRef`. Constants shed
@@ -4694,6 +4705,15 @@ mod tests {
             ei_index: AtomicU32::new(u32::MAX),
             parent: test_parent_descr(),
         })
+    }
+
+    /// Ref-typed field so a SETFIELD_GC of a virtual string rhs does not
+    /// mix Int/Ref in the heap cache.
+    fn ref_descr(idx: u32) -> DescrRef {
+        Arc::new(
+            majit_ir::SimpleFieldDescr::new(idx, idx as usize * 8, 8, Type::Ref, false)
+                .with_parent_descr(test_parent_descr(), idx as usize),
+        )
     }
 
     fn immutable_descr(idx: u32) -> DescrRef {
@@ -5449,6 +5469,26 @@ mod tests {
     fn run_heap_opt_typed(ops: &mut [Op], int_slots: &[u32]) -> Vec<Op> {
         assign_positions(ops);
         let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(OptHeap::new()));
+        let mut types = vec![Type::Ref; 1024];
+        for &idx in int_slots {
+            types[idx as usize] = Type::Int;
+        }
+        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(ops);
+        opt.trace_inputargs = trace_inputargs_from_ops(&ops, &types);
+        opt.snapshot_boxes = snapshots;
+        opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024)
+    }
+
+    /// OptString then OptHeap: a virtual NEWSTR SETFIELD rhs re-enters
+    /// OptHeap from `vstring.py` `optstring.emit_extra` (STRSETITEM)
+    /// while CALL_MAY_FORCE is the current op. heap.py `emit()` flushes
+    /// the lazy set before parking the call so that nested emit cannot
+    /// splice the call between NEWSTR and STRSETITEM.
+    fn run_string_heap_opt_typed(ops: &mut [Op], int_slots: &[u32]) -> Vec<Op> {
+        assign_positions(ops);
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(OptString::new()));
         opt.add_pass(Box::new(OptHeap::new()));
         let mut types = vec![Type::Ref; 1024];
         for &idx in int_slots {
@@ -8832,6 +8872,176 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_two_lazy_sets_flush_before_call_may_force_not_between_it_and_guard() {
+        // Two pending SETFIELD_GC rows (the tagged-Option split writes
+        // `{field}.__discriminant` then `{field}`) must both emit before
+        // CALL_MAY_FORCE. heap.py `emit()` runs `emitting_operation` then
+        // `emit_postponed_op` then parks the call, so GUARD_NOT_FORCED
+        // stays at +1.
+        let d0 = descr(0);
+        let d1 = descr(1);
+        let call_d = call_descr(83, crate::call_descr::default_effect_info());
+        let mut ops = vec![
+            Op::with_descr(
+                OpCode::SetfieldGc,
+                &[
+                    rooted_inputarg_operand(Type::Ref, 100),
+                    rooted_inputarg_operand(Type::Int, 101),
+                ],
+                d0,
+            ),
+            Op::with_descr(
+                OpCode::SetfieldGc,
+                &[
+                    rooted_inputarg_operand(Type::Ref, 100),
+                    rooted_inputarg_operand(Type::Int, 102),
+                ],
+                d1,
+            ),
+            Op::with_descr(
+                OpCode::CallMayForceN,
+                &[rooted_inputarg_operand(Type::Ref, 200)],
+                call_d,
+            ),
+            Op::new(OpCode::GuardNotForced, &[]),
+            Op::new(OpCode::Jump, &[]),
+        ];
+        let result = run_heap_opt_typed(&mut ops, &[101, 102]);
+        let emitted: Vec<OpCode> = result.iter().map(|o| o.opcode).collect();
+        let call_pos = emitted
+            .iter()
+            .position(|&op| op == OpCode::CallMayForceN)
+            .expect("CALL_MAY_FORCE must survive");
+        let set_positions: Vec<usize> = emitted
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| **op == OpCode::SetfieldGc)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            set_positions.len(),
+            2,
+            "both lazy SETFIELD_GC rows must be emitted; got {emitted:?}"
+        );
+        assert!(
+            set_positions.iter().all(|&i| i < call_pos),
+            "both SETFIELD_GC stores must precede CALL_MAY_FORCE; got {emitted:?}"
+        );
+        assert_eq!(
+            emitted.get(call_pos + 1),
+            Some(&OpCode::GuardNotForced),
+            "GUARD_NOT_FORCED must follow CALL_MAY_FORCE immediately; got {emitted:?}"
+        );
+    }
+
+    #[test]
+    fn test_virtual_string_lazy_set_flushes_before_call_may_force_not_between_it_and_guard() {
+        // OptString virtualizes NEWSTR; OptEarlyForce leaves SETFIELD_GC
+        // args unforced; OptHeap parks the store. A random-effects
+        // CALL_MAY_FORCE that does not take the string as an argument
+        // then `force_all_lazy_sets`. `vstring.py` `StrPtrInfo.force_box`
+        // emits NEWSTR (force_direct) then STRSETITEM through
+        // `optstring.emit_extra`, which re-enters OptHeap. heap.py
+        // `emit()` flushes that lazy set before parking the call, so
+        // NEWSTR / STRSETITEM / both SETFIELD_GC rows precede the call
+        // and GUARD_NOT_FORCED stays at +1.
+        let value = ref_descr(0);
+        let hash = descr(1);
+        let call_d = call_descr(83, crate::call_descr::default_effect_info());
+        let arena = CompileArena::new();
+        let mut ops = vec![
+            Op::new(
+                OpCode::Newstr,
+                &[Operand::const_from_value_in(
+                    majit_ir::Value::Int(2),
+                    &arena,
+                )],
+            ),
+            Op::new(
+                OpCode::Strsetitem,
+                &[
+                    rooted_resop_operand(Type::Ref, 0),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
+                    Operand::const_from_value_in(majit_ir::Value::Int(b'a' as i64), &arena),
+                ],
+            ),
+            Op::new(
+                OpCode::Strsetitem,
+                &[
+                    rooted_resop_operand(Type::Ref, 0),
+                    Operand::const_from_value_in(majit_ir::Value::Int(1), &arena),
+                    Operand::const_from_value_in(majit_ir::Value::Int(b'b' as i64), &arena),
+                ],
+            ),
+            Op::with_descr(
+                OpCode::SetfieldGc,
+                &[
+                    rooted_inputarg_operand(Type::Ref, 100),
+                    rooted_resop_operand(Type::Ref, 0),
+                ],
+                value,
+            ),
+            Op::with_descr(
+                OpCode::SetfieldGc,
+                &[
+                    rooted_inputarg_operand(Type::Ref, 100),
+                    rooted_inputarg_operand(Type::Int, 101),
+                ],
+                hash,
+            ),
+            Op::with_descr(
+                OpCode::CallMayForceN,
+                &[rooted_inputarg_operand(Type::Ref, 200)],
+                call_d,
+            ),
+            Op::new(OpCode::GuardNotForced, &[]),
+            Op::new(OpCode::Jump, &[]),
+        ];
+        let result = run_string_heap_opt_typed(&mut ops, &[101]);
+        let emitted: Vec<OpCode> = result.iter().map(|o| o.opcode).collect();
+        let call_pos = emitted
+            .iter()
+            .position(|&op| op == OpCode::CallMayForceN)
+            .expect("CALL_MAY_FORCE must survive");
+        assert!(
+            emitted.iter().any(|&op| op == OpCode::Newstr),
+            "forcing the virtual string must emit NEWSTR; got {emitted:?}"
+        );
+        assert!(
+            emitted
+                .iter()
+                .filter(|&&op| op == OpCode::Strsetitem)
+                .count()
+                >= 2,
+            "forcing the virtual string must emit STRSETITEM; got {emitted:?}"
+        );
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|&&op| op == OpCode::SetfieldGc)
+                .count(),
+            2,
+            "both lazy SETFIELD_GC rows must be emitted; got {emitted:?}"
+        );
+        for (i, op) in emitted.iter().enumerate() {
+            if matches!(
+                *op,
+                OpCode::Newstr | OpCode::Strsetitem | OpCode::SetfieldGc
+            ) {
+                assert!(
+                    i < call_pos,
+                    "{op:?} at {i} must precede CALL_MAY_FORCE; got {emitted:?}"
+                );
+            }
+        }
+        assert_eq!(
+            emitted.get(call_pos + 1),
+            Some(&OpCode::GuardNotForced),
+            "GUARD_NOT_FORCED must follow CALL_MAY_FORCE immediately; got {emitted:?}"
+        );
     }
 
     #[test]

@@ -336,7 +336,25 @@ impl<'a> Lowering<'a> {
                 }
                 None
             }
-            "base" | "pin_roots" | "shadow_stack_len" if receiver_scope.is_some() => None,
+            "pin_roots" => {
+                // `shadowstack.py` `push_roots` keeps the pin. Erasing it
+                // while a residual `shadow_stack_get` still names the dest
+                // (`dunder_import_inner` `reload_import`) reads a different
+                // Call's Int (`rewrite.py` `gen_write_barrier` /
+                // `llop.gc_writebarrier` VOID) or `get(0)`. rustc may also
+                // reuse the dest for a prior Call. Residualize unless this
+                // plan recorded a unique unbound base whose reads it
+                // answered.
+                if receiver_scope.is_none()
+                    || !self.root_bracket.base_results.contains_key(&dest_local)
+                    || self.local_var[dest_local].is_some()
+                    || !self.root_bracket.pin_dest_has_answered_read(dest_local)
+                {
+                    return Ok(false);
+                }
+                None
+            }
+            "base" | "shadow_stack_len" if receiver_scope.is_some() => None,
             "shadow_stack_copy_range" | "shadow_stack_copy_range_into_vec"
                 if receiver_scope.is_some() =>
             {
@@ -1241,6 +1259,12 @@ pub(in crate::front::mir) fn tyref_is_root_scope(ty: &TyRef, llbc: &Llbc) -> boo
         .is_some_and(|decl| gc_root_scope_type_path(&decl.item_meta.name_path()))
 }
 
+/// Class-root / intern-key spelling of [`ROOT_SCOPE_TYPE`]: the module
+/// path `gc_roots::RootScope`, or the harvested leaf.
+pub(crate) fn is_root_scope_class_root(name: &str) -> bool {
+    gc_root_scope_type_path(name) || name == ROOT_SCOPE_TYPE
+}
+
 /// Match Charon's `gc_roots::RootScope::<Impl>::drop_in_place` path.
 pub(in crate::front::mir) fn gc_root_scope_drop_glue_path(name: &str) -> bool {
     let segments: Vec<&str> = name.split("::").collect();
@@ -1555,6 +1579,14 @@ pub(in crate::front::mir) fn user_drop_call_for_place(
     if drop_place_is_object_lock_guard(place, llbc) {
         return None;
     }
+    if owner_root_guard::tyref_is_erased_drop(&place.ty, llbc)
+        || rbigint_gc_root::tyref_is_erased_drop(&place.ty, llbc)
+        || frame_anchor::tyref_is_erased_drop(&place.ty, llbc)
+        || frame_box::erased_tyref_lowering(&place.ty, llbc).is_some()
+        || tyref_is_error_carrier(&place.ty, llbc)
+    {
+        return None;
+    }
     // A `PlaceKind::Local` of the `_virtualizable_` root is a constructor
     // aggregate (`FieldDescriptor::base_is_local_aggregate`), never the
     // portal red. The live virtualizable is a Deref of a pointer/ref and
@@ -1587,6 +1619,26 @@ pub(in crate::front::mir) fn user_drop_call_for_place(
     None
 }
 
+/// Charon wrote drop glue whose unstructured body (or the `Drop::drop`
+/// it immediately calls) does `get` then `pop_to` of one receiver
+/// field. `TermKind::Drop` of that local is the glue call, the same
+/// `finally` `execute_frame` runs `executioncontext.leave` through.
+/// Other glue keeps the legacy goto.
+pub(in crate::front::mir) fn drop_glue_body_is_available(
+    place: &Place,
+    fn_ptr: &RegularCall,
+    llbc: &Llbc,
+) -> bool {
+    if !matches!(place.kind, PlaceKind::Local(_)) {
+        return false;
+    }
+    match &fn_ptr.kind {
+        CallKind::Fun(FunId::Regular { id }) => llbc.fn_by_id(*id).is_some_and(|fd| {
+            super::shadow_stack_erase::fun_is_paired_raw_owned_root_guard_drop(fd, llbc)
+        }),
+        _ => false,
+    }
+}
 /// Match the lowered RootScope close used by result/exception rewrites.
 ///
 /// #1689 hoists Charon's `drop_in_place` glue; this branch emits the named
@@ -1620,10 +1672,11 @@ pub(crate) fn is_shadow_stack_bracket_close(kind: &OpKind) -> bool {
 }
 
 /// A user `Drop::drop` or Charon drop-glue call `lower_drop_as_glue_call`
-/// emitted. Leaf `drop` is the Drop trait method (`drop_method_id`);
-/// leaf `drop_in_place` is Charon's Builtin DropGlue
-/// (`builtin_path_label`). Result/exception rewrites replay it on the
-/// raise edge (`FinallyBlock.handle`).
+/// emitted. Leaf `drop` is the Drop trait method (`drop_method_id`, which
+/// always sits under an `<Impl>` / `<impl ...>` segment, unlike free
+/// `core::mem::drop`); leaf `drop_in_place` / `drop_glue` is Charon's
+/// Builtin DropGlue (`builtin_path_label`). Result/exception rewrites
+/// replay it on the raise edge (`FinallyBlock.handle`).
 pub(crate) fn is_user_drop_glue_call(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call {
@@ -1631,12 +1684,16 @@ pub(crate) fn is_user_drop_glue_call(kind: &OpKind) -> bool {
             ..
         } => {
             let leaf = segments.last().map(String::as_str);
-            leaf == Some("drop") || leaf == Some("drop_in_place")
+            matches!(leaf, Some("drop_in_place" | "drop_glue"))
+                || (leaf == Some("drop")
+                    && segments
+                        .iter()
+                        .any(|s| s == "<Impl>" || s.starts_with("<impl ")))
         }
         OpKind::Call {
             target: CallTarget::Method { name, .. },
             ..
-        } => name == "drop" || name == "drop_in_place",
+        } => matches!(name.as_str(), "drop" | "drop_in_place" | "drop_glue"),
         _ => false,
     }
 }
@@ -1893,6 +1950,7 @@ pub(in crate::front::mir) fn glue_call_drop_blocks(
             || match glue {
                 Some(fn_ptr) => {
                     drop_lowers_as_glue_call(place, fn_ptr, llbc)
+                        || drop_glue_body_is_available(place, fn_ptr, llbc)
                         || user_drop_call_for_place(place, Some(fn_ptr), llbc).is_some()
                 }
                 None => {
@@ -2039,6 +2097,16 @@ impl RootBracketPlan {
         }
         let scope = self.free_sites.get(&mir_bb).copied()?;
         self.scopes.contains(scope).then_some(scope)
+    }
+
+    /// Whether this plan answered a `get` / leftover-slice read of the
+    /// bracket that owns `dest_local`. Empty reads must not erase the
+    /// pin (`shadowstack.py` `push_roots`).
+    pub(in crate::front::mir) fn pin_dest_has_answered_read(&self, dest_local: usize) -> bool {
+        self.base_results.contains_key(&dest_local)
+            && (!self.get_sites.is_empty()
+                || !self.slice_gets.is_empty()
+                || !self.slice_copies.is_empty())
     }
 
     /// The guard an erased-bracket call's receiver operand names.
@@ -4444,6 +4512,33 @@ pub(in crate::front::mir) struct RootSlotSum {
     pub(in crate::front::mir) from_run: Option<usize>,
 }
 
+/// Whether `scope_gets` names this scope's `pin_roots` dest (or an
+/// offset of it). A classified `get` of a `shadow_stack_len` dest
+/// (`dunder_import_inner` `w_mod`) is not a read of the `pin_roots`
+/// dest; residual `reload_import` still names that dest.
+/// `shadowstack.py` `push_roots` keeps that pin. A bracket with no
+/// `pin_roots` dest (`pin_root` only) has nothing to require.
+pub(in crate::front::mir) fn scope_gets_read_pin_run(
+    scope: usize,
+    scope_gets: &[(usize, usize, u64)],
+    run_dests: &std::collections::HashMap<usize, (usize, usize)>,
+    bases: &std::collections::HashMap<usize, usize>,
+    offsets: &std::collections::HashMap<usize, RootSlotSum>,
+) -> bool {
+    if !run_dests.values().any(|(run_scope, _)| *run_scope == scope) {
+        return true;
+    }
+    scope_gets.iter().any(|(_, index_local, _)| {
+        run_dests
+            .get(index_local)
+            .is_some_and(|(run_scope, _)| *run_scope == scope)
+            || bases.get(index_local) == Some(&scope)
+            || offsets
+                .get(index_local)
+                .is_some_and(|slot| slot.scope == scope && slot.from_run.is_some())
+    })
+}
+
 /// The pin index of a `pin_roots` dest (or a copy of one) in `ordered`.
 ///
 /// `pin_roots` answers with the slot its first value took. The first run in
@@ -6151,6 +6246,27 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
         std::collections::HashMap::new();
     // A destination two `shadow_stack_len` calls write names no one depth.
     let mut len_poison = bit_set::BitSet::new();
+    // Call terminator destinations, counted separately from statement
+    // `Assign`s. `assigned` ignores Call dests so a `shadow_stack_len`
+    // dest with no statement still looks unique (`unwrap_or(0)==0`).
+    // `pin_roots` that shares its dest with another Call (a residual
+    // `try_gc_write_barrier`) must not be a base: erasing it leaves
+    // `shadow_stack_get` reading the barrier's Int, which for a nursery
+    // object is 0 (`rewrite.py` `gen_write_barrier` /
+    // `llop.gc_writebarrier` VOID).
+    let mut call_dest_counts: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward_blocks[bb_idx] {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            continue;
+        };
+        if let PlaceKind::Local(dest) = call.dest.kind {
+            *call_dest_counts.entry(dest as usize).or_default() += 1;
+        }
+    }
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
@@ -6179,6 +6295,10 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             let Some(scope) = open_scope_at(bb_idx) else {
                 continue;
             };
+            let dest = *dest as usize;
+            if call_dest_counts.get(&dest).copied() != Some(1) {
+                continue;
+            }
             if let Some(run) = pin_roots_slice_values(body, slice, &assigned, &forward_blocks) {
                 pin_runs.insert(bb_idx, (scope, run.0, run.1));
             } else if let Some(run) =
@@ -6189,8 +6309,8 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                 continue;
             }
             free_sites.insert(bb_idx, scope);
-            bases.insert(*dest as usize, scope);
-            run_dests.insert(*dest as usize, (scope, bb_idx));
+            bases.insert(dest, scope);
+            run_dests.insert(dest, (scope, bb_idx));
             continue;
         }
         // `pin_root(value)` pins onto the bracket open where it runs. The
@@ -6252,6 +6372,11 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
         if pins_many {
             // `scope.pin_roots(&[..])` answers with the slot its first value
             // took. The first run is the scope's base; a later run is not.
+            // A dest another Call also writes is not a unique base; see
+            // the free `pin_roots` arm.
+            if call_dest_counts.get(&(*dest as usize)).copied() != Some(1) {
+                continue;
+            }
             let Some(slice) = operand_local(call.args.get(1)) else {
                 continue;
             };
@@ -6914,6 +7039,16 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             if !ok {
                 continue;
             }
+            // `cdataobj.py` `descr_call` leftover-slice erasure answers
+            // `get(base + k)` as `getarrayitem`. Empty `sites` and
+            // `copies` is `dunder_import_inner` `reload_import`: the
+            // gets live in closures this pass did not classify.
+            // Erasing `pin_roots` then leaves residual
+            // `shadow_stack_get` of that dest (`shadowstack.py`
+            // `push_roots` keeps the pin).
+            if sites.is_empty() && copies.is_empty() {
+                continue;
+            }
             plan.scopes.insert(scope);
             plan.slice_gets.extend(sites);
             plan.slice_copies.extend(copies);
@@ -6975,6 +7110,12 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             if !ok {
                 continue;
             }
+            // Same empty-read KEEP as the leftover-slice arm:
+            // `shadowstack.py` `push_roots` keeps a pin whose `get`
+            // this pass cannot answer.
+            if sites.is_empty() {
+                continue;
+            }
             plan.scopes.insert(scope);
             plan.slice_gets.extend(sites);
             for (base_local, base_scope) in &bases {
@@ -7002,12 +7143,16 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                 continue;
             }
         } else if scope_gets.is_empty()
-            && single_pins
-                .values()
-                .any(|(pin_scope, _)| *pin_scope == scope)
+            || !scope_gets_read_pin_run(scope, &scope_gets, &run_dests, &bases, &offsets)
         {
-            // A free `pin_root` published a slot nothing read back. The close
-            // still rewinds that slot, so the bracket stays.
+            // A pin published a slot this pass cannot name a read-back for.
+            // Erasing it leaves a residual `shadow_stack_get` of that dest
+            // (`dunder_import_inner` `reload_import`) reading a different
+            // Call's Int (`rewrite.py` `gen_write_barrier` /
+            // `llop.gc_writebarrier` VOID). A classified `get` of a
+            // different dest (`shadow_stack_len` / `w_mod`) is not a
+            // read of the `pin_roots` dest. `shadowstack.py` `push_roots`
+            // keeps the unread pin, whether `pin_root` or `pin_roots`.
             continue;
         } else {
             let region = root_bracket_region(llbc, body, opener, scope, &name_of);
@@ -8054,16 +8199,19 @@ pub(in crate::front::mir) fn vec_init_at_drop(
 /// Charon keeps the scope-end `Drop _v` that rustc's drop elaboration
 /// (`elaborate_drops`) removes for a local moved out on every path to it.
 /// The same rule [`elaborate_explicit_root_closes`] applies to a root
-/// guard: a `Vec<T>` local definitely moved out at its `Drop` becomes a
-/// `Goto`, a definitely-initialised `Drop` stays (it USES `_v` and
-/// lowers to `ll_vec_free_*`), and a mixed (maybe-initialised) `Drop`
-/// is left for the lowering to decline rather than invent a drop flag.
+/// guard: a `Vec<T>` or local user-`Drop` local definitely moved out at
+/// its `Drop` becomes a `Goto`, a definitely-initialised `Drop` stays
+/// (it USES `_v` and lowers to `ll_vec_free_*` or `Drop::drop`), and a
+/// mixed (maybe-initialised) `Drop` is left for the lowering to decline
+/// rather than invent a drop flag.
 pub(in crate::front::mir) fn elaborate_vec_drops(llbc: &Llbc, body: &mut Unstructured) {
     let vec_locals: Vec<usize> = body
         .locals
         .locals
         .iter()
-        .filter(|local| tyref_is_owned_vec(&local.ty, llbc))
+        .filter(|local| {
+            tyref_is_owned_vec(&local.ty, llbc) || tyref_has_local_user_drop(&local.ty, llbc)
+        })
         .map(|local| local.index as usize)
         .collect();
     if vec_locals.is_empty() {

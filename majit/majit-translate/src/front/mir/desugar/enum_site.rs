@@ -1682,6 +1682,8 @@ impl<'a> Lowering<'a> {
                     DiscCombinator::OptionFilter
                     | DiscCombinator::OptionOkOr
                     | DiscCombinator::OptionOkOrElse
+                    | DiscCombinator::OptionMap
+                    | DiscCombinator::OptionAndThen
                         if !is_option =>
                     {
                         return None;
@@ -1743,6 +1745,7 @@ impl<'a> Lowering<'a> {
                     result_payload1_class: None,
                     call_once_owner: String::new(),
                     fn_item_segments: None,
+                    fn_item_resolved_path: None,
                     fn_item_ctor: None,
                     args_tuple_suffix: String::new(),
                     call_result_ty: ValueType::Ref(None),
@@ -1752,8 +1755,11 @@ impl<'a> Lowering<'a> {
                     scalar_niche: false,
                     result_niche: false,
                     result_scalar_niche: false,
+                    result_option_of_rust_vec: false,
                     niche_null_cast: None,
                     int_null: None,
+                    result_int_null: None,
+                    result_niche_null_cast: None,
                     recv_tag0_vsid: None,
                     recv_tag1_vsid: None,
                     result_tag0_vsid: None,
@@ -1821,6 +1827,16 @@ impl<'a> Lowering<'a> {
                             if segments.is_empty() {
                                 return None;
                             }
+                            let leaf = segments
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| registered_leaf(self.llbc, fd));
+                            site.fn_item_resolved_path = Some(identity_path_for_fun_decl(
+                                self.llbc,
+                                fd,
+                                &leaf,
+                                crate::parse::GraphSpecialization::Regular,
+                            ));
                             site.fn_item_segments = Some(segments);
                             fn_item = Some(fd);
                         }
@@ -1839,10 +1855,36 @@ impl<'a> Lowering<'a> {
                         site.result_niche = self.tyref_is_niche_option_ptr(dest_ty);
                         site.result_scalar_niche =
                             !site.result_niche && tyref_option_nonzero_scalar(dest_ty, self.llbc);
-                        if let Some(cast) = self.option_niche_null_cast(dest_ty) {
-                            site.niche_null_cast = Some(cast);
-                        }
+                        site.result_niche_null_cast = self.option_niche_null_cast(dest_ty);
+                        site.result_int_null = self.option_niche_int_null(dest_ty);
                         site.call_result_ty = ValueType::Bool;
+                        site.args_tuple_suffix = option_payload_tuple_suffix(&recv_ty, self.llbc);
+                    }
+                    DiscCombinator::OptionMap | DiscCombinator::OptionAndThen => {
+                        let dest = self.peel_to_option_or_result(dest_ty)?;
+                        if !crate::front::result_exc::tyref_is_option(&dest, self.llbc) {
+                            return None;
+                        }
+                        let (option_owner, some_owner, payload_ty) =
+                            self.resolve_option_consumer_owners(&dest)?;
+                        site.result_owner = option_owner;
+                        site.result_tag1_owner = some_owner;
+                        site.result_payload1_ty = payload_ty.clone();
+                        site.result_payload1_class = self.option_payload_instance_class_root(&dest);
+                        site.result_niche = self.tyref_is_niche_option_ptr(&dest);
+                        site.result_option_of_rust_vec =
+                            tyref_option_of_rust_vec_item_kind(&dest, self.llbc).is_some();
+                        site.result_scalar_niche = !site.result_niche
+                            && (tyref_option_nonzero_scalar(&dest, self.llbc)
+                                || site.result_option_of_rust_vec);
+                        site.result_niche_null_cast = self.option_niche_null_cast(&dest);
+                        site.result_int_null = self.option_niche_int_null(&dest);
+                        if kind == DiscCombinator::OptionMap {
+                            site.call_result_ty = payload_ty;
+                            site.call_result_class = site.result_payload1_class.clone();
+                        } else {
+                            site.call_result_ty = self.value_type_of(&dest);
+                        }
                         site.args_tuple_suffix = option_payload_tuple_suffix(&recv_ty, self.llbc);
                     }
                     DiscCombinator::OptionOkOr | DiscCombinator::OptionOkOrElse => {
@@ -1960,7 +2002,15 @@ impl<'a> Lowering<'a> {
                             &self.peel_to_option_or_result(dest_ty)?,
                             self.llbc,
                         )?,
-                        DiscCombinator::ResultAndThen | DiscCombinator::ResultOrElse => {
+                        DiscCombinator::OptionMap => {
+                            crate::front::result_exc::tyref_option_payload(
+                                &self.peel_to_option_or_result(dest_ty)?,
+                                self.llbc,
+                            )?
+                        }
+                        DiscCombinator::ResultAndThen
+                        | DiscCombinator::ResultOrElse
+                        | DiscCombinator::OptionAndThen => {
                             self.peel_to_option_or_result(dest_ty)?
                         }
                         DiscCombinator::ResultUnwrapOrElse => dest_ty.clone(),
@@ -2265,18 +2315,20 @@ impl<'a> Lowering<'a> {
         option_ty: &TyRef,
     ) -> Option<crate::model::NicheIntNull> {
         if self.option_niche_is_int_bank(option_ty) {
-            // `Option<fn>` None is spelled `null_fn` (`fn_null_constant`).
-            // A spelling annotates `s_None` so a can_be_None PBC
-            // (`executioncontext.py` `profilefunc`) noneifies; untyped
-            // `ptr::null_fn()` stays `SomePtr`. `rnone.py` `rtype_is_None`
-            // of the Ptr is `ptr_iszero`.
+            // Keep the nullable pointer spelling: `ann_nullptr` annotates
+            // `Ptr(FuncType)`, and `rtype_is_None` becomes `ptr_iszero`.
             if tyref_option_payload_is_fn_ptr(option_ty, self.llbc)
                 || tyref_node(option_ty, self.llbc)
                     .is_some_and(|node| type_node_is_fn_ptr(node, self.llbc))
             {
-                return Some(crate::model::NicheIntNull::FnPtr(tyref_fn_ptr_spelling(
-                    option_ty, self.llbc,
-                )));
+                let spelling = tyref_fn_ptr_spelling(option_ty, self.llbc).map(|s| {
+                    if tyref_option_payload_is_fn_ptr(option_ty, self.llbc) {
+                        format!("Option<{s}>")
+                    } else {
+                        s
+                    }
+                });
+                return Some(crate::model::NicheIntNull::FnPtr(spelling));
             }
             let seed = crate::front::result_exc::tyref_option_payload(option_ty, self.llbc)
                 .unwrap_or_else(|| option_ty.clone());

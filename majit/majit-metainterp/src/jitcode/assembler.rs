@@ -7688,6 +7688,67 @@ mod tests {
         }
     }
 
+    /// `recursive_call_ending_at` / `inline_resume_site_for` recover the
+    /// dest byte of `BC_RECURSIVE_CALL_*` the way
+    /// `pyjitpl.py make_result_of_lastop` reads
+    /// `ord(self.bytecode[self.pc-1])` after
+    /// `_opimpl_recursive_call` `perform_call(portal_code)`.
+    #[test]
+    fn recursive_call_ending_at_recovers_portal_return_slot() {
+        use crate::jitcode::{InlineResumeSiteError, JitArgKind};
+
+        let mut builder = JitCodeBuilder::new();
+        builder.int_guard_value(4);
+        let start = builder.current_pos();
+        builder.recursive_call_ref(
+            3,
+            9,
+            &[(JitArgKind::Int, 1), (JitArgKind::Ref, 0)],
+            &[(JitArgKind::Ref, 2)],
+        );
+        let end = builder.current_pos();
+        let caller = builder.finish();
+
+        assert_eq!(
+            caller.inline_call_ending_at(end),
+            None,
+            "a recursive_call is not an inline_call"
+        );
+        let site = caller
+            .recursive_call_ending_at(end)
+            .expect("the recursive_call ends here, so it must decode");
+        assert_eq!(site.sub_idx, 3, "jitdriver index from the const-pool i");
+        assert_eq!(site.result_slot(), Some((JitArgKind::Ref, 9)));
+        assert_eq!(caller.recursive_call_ending_at(end - 1), None);
+        assert_eq!(caller.recursive_call_ending_at(start), None);
+
+        let mut portal_builder = JitCodeBuilder::new();
+        portal_builder.ref_return(0);
+        let portal = portal_builder.finish();
+        portal.set_jitdriver_sd(3);
+        let wired = caller
+            .inline_resume_site_for(end, &portal)
+            .expect("portal jitdriver_sd matches the encoded jdindex");
+        assert_eq!(wired.result_slot(), Some((JitArgKind::Ref, 9)));
+
+        let mut helper_builder = JitCodeBuilder::new();
+        helper_builder.ref_return(0);
+        let helper = helper_builder.finish();
+        assert_eq!(
+            caller.inline_resume_site_for(end, &helper),
+            Err(InlineResumeSiteError::CallSiteCalleeMismatch)
+        );
+
+        let mut other_builder = JitCodeBuilder::new();
+        other_builder.ref_return(0);
+        let other = other_builder.finish();
+        other.set_jitdriver_sd(4);
+        assert_eq!(
+            caller.inline_resume_site_for(end, &other),
+            Err(InlineResumeSiteError::CallSiteCalleeMismatch)
+        );
+    }
+
     fn assert_no_resulttype_after(emit: impl FnOnce(&mut JitCodeBuilder)) {
         let mut builder = JitCodeBuilder::new();
         emit(&mut builder);

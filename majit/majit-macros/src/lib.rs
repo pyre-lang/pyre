@@ -926,33 +926,30 @@ fn is_version_tag_type(ty: &Type) -> bool {
     path_type_last_ident(ty).is_some_and(|id| id == "VersionTag")
 }
 
-/// Shared `&self` / `self: &Self` / `self: &T`. `&mut self` and by-value
-/// `self` stay [`HelperFnAddrSkip::MethodReceiver`].
-///
-/// `rlib/jit.py elidable_promote` treats a method as an ordinary function
-/// whose first argument is `self` (`celldict.py
-/// _getdictvalue_no_unwrapping_pure(self, version, w_dict, key)`).
-fn shared_ref_receiver_is_shared(recv: &syn::Receiver) -> bool {
-    if recv.reference.is_some() {
-        return recv.mutability.is_none();
-    }
-    matches!(
-        &*recv.ty,
-        Type::Reference(reference) if reference.mutability.is_none()
-    )
+/// Shared or exclusive reference receiver. The trampoline lives in the
+/// impl and names the method through `Self::` (`elidable_promote` passes
+/// `self` as the first ordinary argument). By-value `self` stays
+/// [`HelperFnAddrSkip::MethodReceiver`].
+fn helper_has_ref_receiver(func: &ItemFn) -> bool {
+    func.sig.receiver().is_some_and(|recv| {
+        if recv.reference.is_some() {
+            return true;
+        }
+        matches!(&*recv.ty, Type::Reference(_))
+    })
 }
 
-fn helper_has_shared_ref_receiver(func: &ItemFn) -> bool {
-    func.sig
-        .receiver()
-        .is_some_and(shared_ref_receiver_is_shared)
+fn receiver_is_by_value(recv: &syn::Receiver) -> bool {
+    recv.reference.is_none() && !matches!(&*recv.ty, Type::Reference(_))
 }
 
-/// `Option<T>` whose `T` is one Ref-word pointer (`PyObjectRef`, `*mut X`,
-/// `*const X` with a thin pointee). `None` is the null word and `Some(p)` is
-/// `p`. Applies to both arguments and returns. `Option<i64>`, `Option<bool>`,
-/// `Option<&T>`, `Option<GcRef>` and an `Option` of a fat pointer stay
-/// ordinary words the trampoline does not rebuild.
+/// `Option<T>` whose `T` is a thin raw pointer (`PyObjectRef`, `*mut X`,
+/// `*const X`). rustc stores a tag word plus the payload (`*mut T` has no
+/// null niche), so a residual *argument* is two ABI words. Overlay SSA and
+/// a residual *return* still use the nullable pointer (`None` = 0).
+/// `Option<i64>`, `Option<bool>`, `Option<&T>`, `Option<GcRef>` and an
+/// `Option` of a fat pointer stay ordinary words the trampoline does not
+/// rebuild.
 fn nullable_pointer_option_inner(ty: &Type) -> Option<&Type> {
     let Type::Path(type_path) = ty else {
         return None;
@@ -1368,12 +1365,14 @@ fn pair_slice_expr(
 }
 
 /// ABI words of `inputs`.  A pair-slice parameter is two words (pointer, length).
+/// A host-tagged `Option<*mut T>` is two words (tag, payload).
 /// A shared object-GcArray slice ([`object_gcarray_param`]) is one `Ref` word.
 fn helper_abi_words(inputs: &syn::punctuated::Punctuated<FnArg, syn::token::Comma>) -> u8 {
     inputs
         .iter()
         .map(|arg| match arg {
             FnArg::Typed(pat_type) if pair_slice_param(&pat_type.ty).is_some() => 2u8,
+            FnArg::Typed(pat_type) if nullable_pointer_option_inner(&pat_type.ty).is_some() => 2u8,
             FnArg::Typed(pat_type) if object_gcarray_param(&pat_type.ty).is_some() => 1u8,
             _ => 1u8,
         })
@@ -1393,6 +1392,9 @@ fn trampoline_abi_string(func: &ItemFn, word_enums: &[Path]) -> String {
         match arg {
             FnArg::Receiver(_) => abi.push('w'),
             FnArg::Typed(pat_type) if pair_slice_param(&pat_type.ty).is_some() => {
+                abi.push_str("ww");
+            }
+            FnArg::Typed(pat_type) if nullable_pointer_option_inner(&pat_type.ty).is_some() => {
                 abi.push_str("ww");
             }
             FnArg::Typed(pat_type)
@@ -1436,6 +1438,8 @@ fn trampoline_abi_from_types(args: &[Type], result: &Type) -> String {
     let mut abi = String::new();
     for ty in args {
         if pair_slice_param(ty).is_some() {
+            abi.push_str("ww");
+        } else if nullable_pointer_option_inner(ty).is_some() {
             abi.push_str("ww");
         } else if matches!(
             primitive_type_ident(ty)
@@ -1588,9 +1592,10 @@ fn wrap_result_exc_call(
 /// projects `Result<T, PyError>` to `T`, a pair-slice `T` is that same pair
 /// (pointer word plus length slot); a non-pair fat-pointer `T` still
 /// skips.  A return of `&str` or `&Wtf8` still skips.
-/// A shared `&self` / `self: &Self` is one `Ref` word, rebuilt as
-/// `&T` (`rlib/jit.py elidable_promote` passes `self` as the first ordinary
-/// argument). `&mut self` and by-value `self` still skip as `MethodReceiver`.
+/// A shared `&self` / exclusive `&mut self` / `self: &Self` is one `Ref`
+/// word, rebuilt as `&T` / `&mut T` (`rlib/jit.py elidable_promote` passes
+/// `self` as the first ordinary argument). By-value `self` still skips as
+/// `MethodReceiver`.
 fn trampoline_skip_reason(
     func: &ItemFn,
     attr_name: &str,
@@ -1637,7 +1642,7 @@ fn trampoline_skip_reason(
         return Some(HelperFnAddrSkip::Other);
     }
     if let Some(recv) = func.sig.receiver()
-        && !shared_ref_receiver_is_shared(recv)
+        && receiver_is_by_value(recv)
     {
         return Some(HelperFnAddrSkip::MethodReceiver);
     }
@@ -1646,6 +1651,9 @@ fn trampoline_skip_reason(
             FnArg::Receiver(_) => continue,
             FnArg::Typed(pat_type) => {
                 if pair_slice_param(&pat_type.ty).is_some() {
+                    continue;
+                }
+                if nullable_pointer_option_inner(&pat_type.ty).is_some() {
                     continue;
                 }
                 if helper_arg_from_i64(&format_ident!("__probe"), &pat_type.ty).is_none()
@@ -2166,7 +2174,7 @@ fn emit_helper_call_target_fn(
 
     let trace_target_name = helper_call_target_fn_name(&Path::from(func.sig.ident.clone()))?;
     let concrete_target_name = format_ident!("{}_concrete", trace_target_name);
-    let in_impl = helper_has_shared_ref_receiver(func);
+    let in_impl = helper_has_ref_receiver(func);
     let mut wrapper_params = Vec::new();
     let mut converted_args = Vec::new();
     let mut fnaddr_params = Vec::new();
@@ -2195,6 +2203,26 @@ fn emit_helper_call_target_fn(
             converted_args.push(rebuilt.clone());
             fnaddr_params.push(quote! { #arg_ident: i64 });
             fnaddr_params.push(quote! { #len_ident: i64 });
+            fnaddr_args.push(rebuilt);
+            continue;
+        }
+        if let Some(inner) = nullable_pointer_option_inner(&pat_type.ty) {
+            let payload_ident = format_ident!("__majit_arg_{index}_payload");
+            wrapper_params.push(quote! { #arg_ident: i64 });
+            wrapper_params.push(quote! { #payload_ident: i64 });
+            let Some(inner_conv) = helper_arg_from_i64(&payload_ident, inner) else {
+                return Ok(None);
+            };
+            let rebuilt = quote! {
+                if #arg_ident == 0 {
+                    None
+                } else {
+                    Some(#inner_conv)
+                }
+            };
+            converted_args.push(rebuilt.clone());
+            fnaddr_params.push(quote! { #arg_ident: i64 });
+            fnaddr_params.push(quote! { #payload_ident: i64 });
             fnaddr_args.push(rebuilt);
             continue;
         }
@@ -2602,7 +2630,7 @@ fn helper_policy_tokens_for_fn(
     };
     // Sibling associated fns name the trampoline through `Self::` — a bare
     // ident is not in scope inside the impl (`E0425`).
-    let in_impl = helper_has_shared_ref_receiver(func);
+    let in_impl = helper_has_ref_receiver(func);
     let trace_addr = trampoline_fn_ptr(trace_target_name, in_impl);
     let concrete_addr = trampoline_fn_ptr(concrete_target_name, in_impl);
     // 6-tuple: (policy, inline_builder, trace_target, concrete_target, prebuild, save_err).
@@ -5904,10 +5932,7 @@ mod tests {
             Some(HelperFnAddrSkip::ResultReturn)
         );
         assert_eq!(skip("fn f(&self, x: i64) -> i64 { x }"), None);
-        assert_eq!(
-            skip("fn f(&mut self, x: i64) -> i64 { x }"),
-            Some(HelperFnAddrSkip::MethodReceiver)
-        );
+        assert_eq!(skip("fn f(&mut self, x: i64) -> i64 { x }"), None);
         assert_eq!(
             skip("fn f(self, x: i64) -> i64 { x }"),
             Some(HelperFnAddrSkip::MethodReceiver)
@@ -6183,10 +6208,38 @@ mod tests {
                 .expect("emit")
                 .expect("trampoline");
         let text = tokens.to_string();
-        assert!(text.contains("if (__majit_arg_0) == 0"), "{text}");
+        assert!(
+            text.contains(
+                "fn __majit_call_target_f (__majit_arg_0 : i64 , __majit_arg_0_payload : i64) -> i64"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("if __majit_arg_0 == 0"), "{text}");
         assert!(text.contains("None"), "{text}");
         assert!(text.contains("Some"), "{text}");
-        assert!(text.contains("as * const () , 1"), "{text}");
+        assert!(text.contains("as * const () , 2"), "{text}");
+    }
+
+    #[test]
+    fn mut_self_tagged_option_trampoline_is_six_words() {
+        let func = parse_fn(
+            "fn _combine_wrapped(&mut self, a: Option<PyObjectRef>, b: Option<PyObjectRef>, f: PyObjectRef) -> Result<(), PyError> { Ok(()) }",
+        );
+        assert_eq!(trampoline_skip_reason(&func, "dont_look_inside", &[]), None);
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let text = tokens.to_string();
+        assert!(
+            text.contains(
+                "__majit_arg_0 : i64 , __majit_arg_1 : i64 , __majit_arg_1_payload : i64 , __majit_arg_2 : i64 , __majit_arg_2_payload : i64 , __majit_arg_3 : i64"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("6u8"), "{text}");
+        assert!(text.contains("wwwwww>v"), "{text}");
+        assert!(text.contains("Self :: _combine_wrapped"), "{text}");
     }
 
     #[test]
@@ -6339,7 +6392,13 @@ mod tests {
             compact.contains("__majit_self._orig_leaf_unlikely_name(x)"),
             "{compact}"
         );
-        assert!(!compact.contains("asusize"), "{compact}");
+        // `rlib/jit.py promote` of `&mut self` is the pointer (`*mut Self`).
+        // The UFCS trampoline still rebuilds `&mut Self` from an i64 ABI word.
+        assert!(
+            !compact.contains("promote(selfas*mut_asusize)")
+                && !compact.contains("promote(selfas*mutSelfasusize)"),
+            "{compact}"
+        );
     }
 
     #[test]

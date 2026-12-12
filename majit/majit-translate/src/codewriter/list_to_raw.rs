@@ -493,7 +493,7 @@ mod tests {
         let lowered = Transformer::new(&GraphTransformConfig::default())
             .with_callcontrol(&mut cc)
             .transform(&model);
-        assert_transformed_outer(&lowered.graph);
+        assert_transformed_outer(&lowered.graph, &cc);
     }
 
     fn const_int_of(graph: &FunctionGraph, var: &Variable) -> Option<i64> {
@@ -534,7 +534,7 @@ mod tests {
         var
     }
 
-    fn assert_transformed_outer(graph: &FunctionGraph) {
+    fn assert_transformed_outer(graph: &FunctionGraph, cc: &CallControl) {
         let mut paths = Vec::new();
         let mut saw_ptr_field = false;
         let mut saw_memcopy = false;
@@ -574,7 +574,10 @@ mod tests {
                                 }) => (*value, path.clone(), *symbolic),
                                 _ => continue,
                             },
-                            CallFuncPtr::Target(target) => (0, target.to_string(), true),
+                            CallFuncPtr::Target(target) => {
+                                let binding = cc.fnaddr_binding_for_target(target);
+                                (binding.addr, binding.path, binding.symbolic)
+                            }
                         };
                         paths.push(path.clone());
                         if !path.contains("ll_copy_list_to_raw_array") {
