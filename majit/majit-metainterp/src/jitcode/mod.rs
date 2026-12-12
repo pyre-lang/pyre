@@ -699,11 +699,6 @@ pub struct JitCode {
     /// [`JitCode::blackhole_may_reject_unresolved_call`], memoized on the
     /// JitCode it describes for the reason `reachable_symbolic_residuals` is.
     blackhole_may_reject_unresolved_call: std::sync::OnceLock<bool>,
-    /// Answers of a helper-resume blocker query for this body, one row per
-    /// asked `(pc, entry_tag)`. `entry_tag` 0 is no array-length fact;
-    /// `len + 1` is a known length that fits in a byte. A later ask at the
-    /// same key reuses the stored bool instead of walking the body again.
-    helper_resume_blocker_at_pc: std::sync::Mutex<Vec<(u32, u8, bool)>>,
 }
 
 /// The static residual-call refusal facts reachable from one JitCode.
@@ -736,7 +731,6 @@ impl JitCode {
             uses_global_descr_pool: false,
             reachable_symbolic_residuals: std::sync::OnceLock::new(),
             blackhole_may_reject_unresolved_call: std::sync::OnceLock::new(),
-            helper_resume_blocker_at_pc: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -768,7 +762,6 @@ impl JitCode {
             uses_global_descr_pool: true,
             reachable_symbolic_residuals: std::sync::OnceLock::new(),
             blackhole_may_reject_unresolved_call: std::sync::OnceLock::new(),
-            helper_resume_blocker_at_pc: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -831,12 +824,6 @@ impl Clone for JitCode {
             uses_global_descr_pool: self.uses_global_descr_pool,
             reachable_symbolic_residuals: self.reachable_symbolic_residuals.clone(),
             blackhole_may_reject_unresolved_call: self.blackhole_may_reject_unresolved_call.clone(),
-            helper_resume_blocker_at_pc: std::sync::Mutex::new(
-                self.helper_resume_blocker_at_pc
-                    .lock()
-                    .map(|rows| rows.clone())
-                    .unwrap_or_default(),
-            ),
         }
     }
 }
@@ -892,32 +879,6 @@ impl JitCode {
     /// at their start, so they keep the whole-body answer.
     pub fn blackhole_may_reject_unresolved_call_at(&self, starts: &[usize]) -> bool {
         compute_blackhole_may_reject_unresolved_call(self, Some(starts))
-    }
-
-    /// The stored helper-resume blocker answer for `(pc, entry_tag)`, if this
-    /// body has already been asked that question.
-    pub fn cached_helper_resume_blocker(&self, pc: u32, entry_tag: u8) -> Option<bool> {
-        self.helper_resume_blocker_at_pc
-            .lock()
-            .ok()?
-            .iter()
-            .find(|(stored_pc, stored_tag, _)| *stored_pc == pc && *stored_tag == entry_tag)
-            .map(|(_, _, blocked)| *blocked)
-    }
-
-    /// Record the helper-resume blocker answer for `(pc, entry_tag)`. A row
-    /// already stored for that key is left unchanged.
-    pub fn store_helper_resume_blocker(&self, pc: u32, entry_tag: u8, blocked: bool) {
-        let Ok(mut rows) = self.helper_resume_blocker_at_pc.lock() else {
-            return;
-        };
-        if rows
-            .iter()
-            .any(|(stored_pc, stored_tag, _)| *stored_pc == pc && *stored_tag == entry_tag)
-        {
-            return;
-        }
-        rows.push((pc, entry_tag, blocked));
     }
 }
 

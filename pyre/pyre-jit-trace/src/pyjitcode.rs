@@ -419,6 +419,70 @@ struct BlackholeResumePcScan {
     slots: [std::cell::OnceCell<BlackholeResumeFacts>; 2],
 }
 
+/// Remaining-body blocker bits for one helper-resume CFG mode.
+///
+/// `capture_resumedata` (`pyjitpl.py` / `resume.py`) numbers live `MIFrame`
+/// boxes and does not rescan helper bodies. Pyre's remaining-body bit is a
+/// static property of this assembled body after publication (`blackhole.py`
+/// `_resume_mainloop` / `reject_unresolved_call`), stored on the owner the
+/// same way `liveness.py` `compute_liveness` stores live-around on the
+/// jitcode. Mode 0 is CFG (`goto_if*` both arms, exception edges from every
+/// raising predecessor); 1 is must-execute; 2 is success-remaining.
+#[derive(Default)]
+struct HelperResumeModeCells {
+    cfg: std::cell::OnceCell<bool>,
+    must_execute: std::cell::OnceCell<bool>,
+    success_remaining: std::cell::OnceCell<bool>,
+}
+
+impl HelperResumeModeCells {
+    fn cell(&self, mode: usize) -> &std::cell::OnceCell<bool> {
+        match mode {
+            0 => &self.cfg,
+            1 => &self.must_execute,
+            _ => &self.success_remaining,
+        }
+    }
+}
+
+/// Per-op helper-resume remaining-body facts, one slot per `decoded_ops`
+/// entry. `tag0` is no entry-array-length fact; `by_entry_len[len]` is a
+/// known r0 length that fits in the descent entry-length slots. `abort` is
+/// the remaining-CFG `bhimpl_abort` / `bhimpl_unreachable` overlay
+/// (`helper_resume_can_reach_abort`), independent of entry length.
+pub(crate) struct HelperResumePcScan {
+    tag0: HelperResumeModeCells,
+    pub(crate) abort: std::cell::OnceCell<bool>,
+    by_entry_len:
+        [HelperResumeModeCells; majit_jitcode::codewriter::jitcode::DESCENT_ENTRY_LEN_SLOTS],
+}
+
+impl HelperResumePcScan {
+    fn new() -> Self {
+        Self {
+            tag0: HelperResumeModeCells::default(),
+            abort: std::cell::OnceCell::new(),
+            by_entry_len: Default::default(),
+        }
+    }
+
+    /// Slot for `(entry_array_len, mode)`. `None` when the length is past
+    /// the descent entry-length slots: that ask recomputes and is not stored.
+    pub(crate) fn blocker_cell(
+        &self,
+        entry_array_len: Option<usize>,
+        mode: usize,
+    ) -> Option<&std::cell::OnceCell<bool>> {
+        match entry_array_len {
+            None => Some(self.tag0.cell(mode)),
+            Some(len) if len < majit_jitcode::codewriter::jitcode::DESCENT_ENTRY_LEN_SLOTS => {
+                Some(self.by_entry_len[len].cell(mode))
+            }
+            Some(_) => None,
+        }
+    }
+}
+
 impl BlackholeResumePcScan {
     fn new() -> Self {
         Self {
@@ -602,6 +666,9 @@ pub struct PyJitCodePayload {
     /// Lazily-built per-pc answers of [`Self::blackhole_resume_facts`],
     /// dropped with the body by `replace_with`.
     pub(crate) blackhole_resume_scans: std::cell::OnceCell<Box<[BlackholeResumePcScan]>>,
+    /// Per-op helper-resume remaining-body blocker bits, one slot per
+    /// [`Self::decoded_ops`] entry. Dropped with the body by `replace_with`.
+    pub(crate) helper_resume_scans: std::cell::OnceCell<Box<[HelperResumePcScan]>>,
     /// Lazily-built per-`start_pc` answers of `trace.rs
     /// loop_body_abort_permanent_pc`, dropped with the body by `replace_with`.
     pub(crate) loop_body_abort_permanent:
@@ -746,10 +813,30 @@ impl PyJitCodePayload {
             .and_then(|entry| self.loop_scan().merge_point_at_or_after(entry))
     }
 
+    /// Remaining-body helper-resume slot for the instruction that starts
+    /// at `pc`.
+    ///
+    /// `capture_resumedata` (`pyjitpl.py` `MetaInterp.capture_resumedata` /
+    /// `resume.py` `capture_resumedata`) numbers live `MIFrame` boxes with
+    /// no helper-body rescan. The remaining-body blocker bit is a function
+    /// of this published jitcode and that pc (`liveness.py`
+    /// `compute_liveness` / `JitCode.get_live_vars_info`), so it lives on
+    /// the op's owner rather than in a `(pc, tag)` side table. A jit pc
+    /// that is not an op start has no slot.
+    pub(crate) fn helper_resume_scan_at(&self, pc: usize) -> Option<&HelperResumePcScan> {
+        let ops = self.decoded_ops();
+        let i = ops.binary_search_by_key(&pc, |op| op.pc).ok()?;
+        let n = ops.len();
+        let table = self
+            .helper_resume_scans
+            .get_or_init(|| (0..n).map(|_| HelperResumePcScan::new()).collect());
+        Some(&table[i])
+    }
+
     /// Remaining-body facts from `pc` under `in_flight_callee_may_raise`.
     ///
-    /// Same owner and per-pc `OnceCell` shape as
-    /// [`crate::jitcode_dispatch::helper_resume_reaches_blocker`]. The
+    /// Same owner and per-op `OnceCell` shape as
+    /// [`Self::helper_resume_scan_at`]. The
     /// answer is a property of this body after publication, so the first
     /// abort from a pc pays the scan and later aborts read the slot.
     pub(crate) fn blackhole_resume_facts(
@@ -822,7 +909,7 @@ pub struct PyJitCode {
 // publication path, which runs under pyre's single-threaded JIT setup before
 // the populated object is handed to runtime readers. Runtime-visible index
 // stamping uses atomics on the inner `RuntimeJitCode`. The lazily-built
-// `sub_descr_pool` / `blackhole_resume_scans`
+// `sub_descr_pool` / `blackhole_resume_scans` / `helper_resume_scans`
 // `OnceCell`s and the `decoded_ops` / `op_marker_facts` `OnceLock`s
 // are initialized only from the
 // trace-side walker, which runs on the single thread owning the
@@ -993,6 +1080,7 @@ impl PyJitCode {
             helper_resume_body_summary: std::cell::OnceCell::new(),
             helper_resume_component_index: std::cell::Cell::new(None),
             blackhole_resume_scans: std::cell::OnceCell::new(),
+            helper_resume_scans: std::cell::OnceCell::new(),
             loop_body_abort_permanent: std::cell::OnceCell::new(),
             loop_body_referenced_roots: std::cell::OnceCell::new(),
             const_r_box_indexes: std::cell::OnceCell::new(),
@@ -1052,6 +1140,7 @@ impl PyJitCode {
             helper_resume_body_summary,
             helper_resume_component_index,
             blackhole_resume_scans,
+            helper_resume_scans,
             loop_body_abort_permanent,
             loop_body_referenced_roots,
             const_r_box_indexes,
@@ -1082,6 +1171,7 @@ impl PyJitCode {
             current.helper_resume_body_summary = helper_resume_body_summary;
             current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;
+            current.helper_resume_scans = helper_resume_scans;
             current.loop_body_abort_permanent = loop_body_abort_permanent;
             current.loop_body_referenced_roots = loop_body_referenced_roots;
             current.const_r_box_indexes = const_r_box_indexes;

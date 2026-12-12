@@ -1837,8 +1837,14 @@ fn descent_decline(
 /// to `pc` is not counted. Callees named by `inline_call_*` past `pc` count
 /// with their whole-body summary. An inline callee with a callable `fnaddr`
 /// contributes no body blockers: the blackhole calls it natively
-/// (`bhimpl_inline_call_*`). The facts are specific to this resume and
-/// entry argument array, and the answer is stored on the JitCode.
+/// (`bhimpl_inline_call_*`).
+///
+/// The answer is a function of the published jitcode, `pc`, the remaining-CFG
+/// mode, and the optional entry array length — not of the live `MIFrame`
+/// boxes. `capture_resumedata` (`pyjitpl.py` / `resume.py`) therefore has
+/// no counterpart scan; pyre stores the bit on the op's owner
+/// (`PyJitCodePayload::helper_resume_scan_at`, the `liveness.py`
+/// `compute_liveness` / `JitCode.get_live_vars_info` shape).
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
     pc: usize,
@@ -1944,60 +1950,63 @@ fn helper_resume_reaches_blocker_scan(
     if pc >= pjc.jitcode.code.len() {
         return true;
     }
-    let entry_tag = matches!(scan_mode, HelperResumeScan::Cfg)
-        .then(|| helper_resume_entry_tag(entry_array_len))
-        .flatten();
-    if let Some(tag) = entry_tag
-        && let Some(cached) = pjc.jitcode.cached_helper_resume_blocker(pc as u32, tag)
-    {
-        return cached;
+    let Some(slot) = pjc.helper_resume_scan_at(pc) else {
+        return true;
+    };
+    let blocked = match slot.blocker_cell(entry_array_len, scan_mode.memo_index()) {
+        Some(cell) => {
+            *cell.get_or_init(|| helper_resume_mode_blocked(&pjc, pc, entry_array_len, scan_mode))
+        }
+        None => helper_resume_mode_blocked(&pjc, pc, entry_array_len, scan_mode),
+    };
+    if blocked {
+        return true;
     }
-    // `JitCode.descr_at` / `blackhole.py` `read_descr` (`self.descrs[index]`)
-    // read this jitcode's own `exec.descrs`.
-    let descr_refs = helper_resume_descr_refs(jitcode_index, &pjc);
-    let entry_array_lengths: Vec<(usize, usize)> =
-        entry_array_len.map(|len| (0, len)).into_iter().collect();
-    // The memoised whole-body facts are the `Cfg` scan from entry;
-    // the other modes stop at the first branch and are scanned per query.
-    let blocked =
-        if pc == 0 && entry_array_len.is_none() && matches!(scan_mode, HelperResumeScan::Cfg) {
-            helper_resume_whole_body_summary(&pjc).blocked
-        } else {
-            let summary = helper_resume_blocker_summary(
-                &pjc,
-                Some(pc),
-                &entry_array_lengths,
-                helper_resume_whole_body_summary,
-                scan_mode,
-            );
-            summary.body_not_walked
-                || summary.blocker_effect_free.is_some()
-                || summary.blocker_after_effect.is_some()
-        };
-    // The dataflow scan starts at entry and may prune a `goto_if` /
-    // `switch` arm (`known_goto_if_taken`). A red discriminant at deopt
-    // can take any legal arm, so an `abort` still reachable from `pc`
-    // is a blocker even when encoded entry constants excluded its arm.
-    let blocked = blocked
-        || abort_reachable_from_in(
-            pjc.jitcode.code.as_slice(),
-            pc,
-            descr_refs,
-            Some(pjc.decoded_ops()),
-        );
-    if let Some(tag) = entry_tag {
-        pjc.jitcode
-            .store_helper_resume_blocker(pc as u32, tag, blocked);
-    }
-    blocked
+    *slot
+        .abort
+        .get_or_init(|| helper_resume_abort_reachable(&pjc, jitcode_index, pc))
 }
 
-fn helper_resume_entry_tag(entry_array_len: Option<usize>) -> Option<u8> {
-    match entry_array_len {
-        None => Some(0),
-        Some(len) if len < 255 => Some(len as u8 + 1),
-        Some(_) => None,
+impl HelperResumeScan {
+    fn memo_index(self) -> usize {
+        match self {
+            Self::Cfg => 0,
+            Self::MustExecute => 1,
+            Self::SuccessRemaining => 2,
+        }
     }
+}
+
+fn helper_resume_mode_blocked(
+    pjc: &std::sync::Arc<crate::PyJitCode>,
+    pc: usize,
+    entry_array_len: Option<usize>,
+    scan_mode: HelperResumeScan,
+) -> bool {
+    if pc == 0 && entry_array_len.is_none() && matches!(scan_mode, HelperResumeScan::Cfg) {
+        return helper_resume_whole_body_summary(pjc).blocked;
+    }
+    let entry_array_lengths: Vec<(usize, usize)> =
+        entry_array_len.map(|len| (0, len)).into_iter().collect();
+    let summary = helper_resume_blocker_summary(
+        pjc,
+        Some(pc),
+        &entry_array_lengths,
+        helper_resume_whole_body_summary,
+        scan_mode,
+    );
+    summary.body_not_walked
+        || summary.blocker_effect_free.is_some()
+        || summary.blocker_after_effect.is_some()
+}
+
+fn helper_resume_abort_reachable(pjc: &crate::PyJitCode, jitcode_index: usize, pc: usize) -> bool {
+    abort_reachable_from_in(
+        pjc.jitcode.code.as_slice(),
+        pc,
+        helper_resume_descr_refs(jitcode_index, pjc),
+        Some(pjc.decoded_ops()),
+    )
 }
 
 /// Whether a blackhole seated at `pc` can reach an `abort` opcode in this
@@ -2012,14 +2021,15 @@ pub(crate) fn helper_resume_can_reach_abort(jitcode_index: usize, pc: usize) -> 
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
-    let payload = std::sync::Arc::clone(&pjc);
-    let descr_refs = helper_resume_descr_refs(jitcode_index, &payload);
-    abort_reachable_from_in(
-        payload.jitcode.code.as_slice(),
-        pc,
-        descr_refs,
-        Some(payload.decoded_ops()),
-    )
+    if pc >= pjc.jitcode.code.len() {
+        return true;
+    }
+    let Some(slot) = pjc.helper_resume_scan_at(pc) else {
+        return true;
+    };
+    *slot
+        .abort
+        .get_or_init(|| helper_resume_abort_reachable(&pjc, jitcode_index, pc))
 }
 
 /// `bhimpl_unreachable` (`blackhole.py`) panics; a no-default switch miss
@@ -2028,6 +2038,10 @@ pub(crate) fn helper_resume_can_reach_abort(jitcode_index: usize, pc: usize) -> 
 /// remaining-body opcode and stays a blocker when reachable.
 fn op_is_unreachable(code: &[u8], pc: usize) -> bool {
     crate::jitcode_runtime::decode_op_at(code, pc).is_some_and(|d| d.opname == "unreachable")
+}
+
+fn op_is_unreachable_in(ops: &[DecodedOp], pc: usize) -> bool {
+    decoded_op_at_pc(ops, pc).is_some_and(|d| d.opname == "unreachable")
 }
 
 fn abort_reachable_from_in(
@@ -2095,7 +2109,7 @@ fn abort_reachable_from_in(
                 .and_then(|index| switch_targets_for_body(descr_refs, index))
             {
                 Some(mut targets) => {
-                    if !op_is_unreachable(code, d.next_pc) {
+                    if !op_is_unreachable_in(ops, d.next_pc) {
                         targets.push(d.next_pc);
                     }
                     targets
@@ -2103,7 +2117,7 @@ fn abort_reachable_from_in(
                 None => starts
                     .iter()
                     .copied()
-                    .filter(|&t| !op_is_unreachable(code, t))
+                    .filter(|&t| !op_is_unreachable_in(ops, t))
                     .collect(),
             },
             // `goto_if_*` and straight-line ops: the label (if any) plus
