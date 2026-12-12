@@ -50,11 +50,14 @@ pub struct KwargsDictStrategy;
 
 /// `ll_getitem_fast` on the parallel `keys_w` / `values_w` lists
 /// (`kwargsdict.py` `keys_w[i]` / `values_w[i]`).
-fn kwargs_at(items: &[PyObjectRef], i: usize) -> PyObjectRef {
-    // Scalar slice index, not `as_ptr().add`: the front-end already
-    // lowers `core::slice::index::<Impl>::index` to `getitem`
-    // (`rlist.py` `ll_getitem_fast`).  A raw-pointer walk types the
-    // load as Integer and `__cast_instance_intrinsic` to PyObject fails.
+#[expect(
+    clippy::ptr_arg,
+    reason = "keys_w[i] indexes the list itself; a &[T] Deref of a Vec<PyObjectRef> lowers as a GcArray copy"
+)]
+fn kwargs_at(items: &Vec<PyObjectRef>, i: usize) -> PyObjectRef {
+    // Vec index, not a slice Deref: `&Vec` as `&[T]` copies through
+    // `gcarray_from_pyobject_vec`. `ll_vec_getitem_fast` loads the
+    // header's ptr word and the item (`rlist.py` `ll_getitem_fast`).
     items[i]
 }
 
@@ -161,13 +164,8 @@ unsafe fn kwargs_storage<'a>(obj: PyObjectRef) -> &'a (Vec<PyObjectRef>, Vec<PyO
 
 /// `len(keys_w)` (`kwargsdict.py`). One word.
 ///
-/// Residual, like the two item readers below: `dstorage` is a host
-/// `(Vec, Vec)` box and the front end has no lowering for a borrow of one
-/// of its fields, so the last modellable point is the call.
-///
 /// # Safety
 /// Same as [`kwargs_storage`].
-#[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_kwargs_len(obj: PyObjectRef) -> usize {
     kwargs_storage(obj).0.len()
 }
@@ -176,7 +174,6 @@ pub unsafe fn w_dict_kwargs_len(obj: PyObjectRef) -> usize {
 ///
 /// # Safety
 /// Same as [`kwargs_storage`]; `i` is a live index.
-#[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_kwargs_key_at(obj: PyObjectRef, i: usize) -> PyObjectRef {
     kwargs_at(&kwargs_storage(obj).0, i)
 }
@@ -185,7 +182,6 @@ pub unsafe fn w_dict_kwargs_key_at(obj: PyObjectRef, i: usize) -> PyObjectRef {
 ///
 /// # Safety
 /// Same as [`w_dict_kwargs_key_at`].
-#[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_kwargs_value_at(obj: PyObjectRef, i: usize) -> PyObjectRef {
     kwargs_at(&kwargs_storage(obj).1, i)
 }

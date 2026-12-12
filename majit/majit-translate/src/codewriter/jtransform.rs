@@ -25539,6 +25539,107 @@ mod tests {
         );
     }
 
+    /// `&storage.1` of a host `(Vec, Vec)` is `rewrite_op_getsubstruct`:
+    /// `int_add(ptr, 3*WORD)`. The synthesized Tuple layout is two
+    /// FLAG_STRUCT headers, not two `RustVecRepr` words.
+    #[test]
+    fn raw_tuple_inline_vec_field_borrow_is_getsubstruct() {
+        use crate::call::CallControl;
+        use crate::model::FieldDescriptor;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let owner = "Tuple<Vec<*mut PyObject>,Vec<*mut PyObject>>";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let word = crate::layout::target_word_size();
+        let mut cc = CallControl::new();
+        let layout = cc
+            .struct_layout_for(owner)
+            .expect("positional Tuple<Vec,Vec> synthesizes a layout");
+        assert_eq!(layout.gckind, GcKind::Raw);
+        assert_eq!(
+            layout
+                .fields
+                .iter()
+                .find(|row| row.name == "__pos_1")
+                .map(|row| row.offset),
+            Some(3 * word),
+            "second inline Vec starts after three header words"
+        );
+
+        let field = FieldDescriptor::new("__pos_1", Some(owner.into())).with_taken_by_address(true);
+        assert_eq!(
+            wide_inline_borrow_offset(&field, Some(&cc)),
+            Some(Ok(3 * word))
+        );
+
+        let mut graph = FunctionGraph::new("kwargs_value_at");
+        let storage = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "storage".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, storage.clone());
+        let header = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: storage,
+                    field,
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(header));
+
+        let out = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = out
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .collect();
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::BinOp { op, rhs, .. } if op == "add" && matches!(
+                    ops.iter().find(|c| c.result.as_ref() == Some(rhs)).map(|c| &c.kind),
+                    Some(OpKind::ConstInt(off)) if *off == 3 * word as i64
+                )
+            )),
+            "address is base + 3*WORD; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__pos_1"
+            )),
+            "the inline Vec field is not loaded as its first word; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::Abort { kind: crate::model::UnknownKind::UnsupportedExpr { variant } }
+                    if *variant == crate::model::UnsupportedExprKind::RawAddr
+            )),
+            "a raw host tuple Vec borrow is not refused; ops={ops:?}"
+        );
+    }
+
     /// `&tuple.0` of a `TUPLE_TYPE` intern is `TupleRepr.getitem`
     /// (`getfield` of the item pointer). Offset 0 of the synthesized
     /// raw layout would `cast_ptr_to_int` the Tuple itself.

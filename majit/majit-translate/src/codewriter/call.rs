@@ -6360,6 +6360,13 @@ fn type_str_holds_gc_pointer(
     visiting: &mut std::collections::HashSet<String>,
 ) -> bool {
     let type_str = type_str.trim();
+    // The inline Vec header is three unsigned words. Its item buffer is
+    // reached by the owner's custom trace, not by STRUCT field descrs.
+    // Walking `T` would mark `Tuple<Vec<*mut PyObject>,_>` Gc and
+    // `rewrite_op_getsubstruct` would Abort RawAddr.
+    if crate::vec_layout::field_layout_is_inline_vec(type_str) {
+        return false;
+    }
     let (flag, _, _) = field_metadata(
         type_str,
         known_structs,
@@ -6593,8 +6600,13 @@ impl StructLayout {
             // variant subclass, `rtuple.py` item): the nested ADT is a
             // GCREF word (`explicit_sum_shell` WORD slot; Field descrs
             // mint FLAG_POINTER). Recursing into a scalar pointee would
-            // miss the pointer on this layout.
-            if name.starts_with("__pos_") && flag == majit_ir::descr::ArrayFlag::Struct {
+            // miss the pointer on this layout. An inline Vec item is the
+            // raw three-word header (`rewrite_op_getsubstruct`), not a
+            // GCREF word.
+            if name.starts_with("__pos_")
+                && flag == majit_ir::descr::ArrayFlag::Struct
+                && !crate::vec_layout::field_layout_is_inline_vec(type_str)
+            {
                 return true;
             }
             type_str_holds_gc_pointer(
@@ -19321,6 +19333,17 @@ fn field_metadata(
             majit_ir::value::Type::Ref,
             nested_size,
         )
+    } else if crate::vec_layout::field_layout_is_inline_vec(type_str) {
+        // A by-value `Vec` field is the three-word header in the parent
+        // (`{cap, ptr, len}`). `get_type_flag` of a one-word-item Vec is
+        // the `RustVecRepr` *value* (`Ptr(Struct(raw) "RustVec")`,
+        // FLAG_UNSIGNED word); a field of a host `(Vec, Vec)` is the
+        // inline aggregate `rewrite_op_getsubstruct` addresses.
+        (
+            majit_ir::descr::ArrayFlag::Struct,
+            majit_ir::value::Type::Ref,
+            3 * crate::layout::target_word_size(),
+        )
     } else {
         get_type_flag_with_size(
             type_str,
@@ -31787,6 +31810,42 @@ mod tests {
             Some(GcKind::Gc),
             "a Raw-stored layout with a FLAG_POINTER field is a GC owner"
         );
+    }
+
+    /// Host `(Vec, Vec)` is two inline three-word headers. `TUPLE_TYPE`
+    /// of one-word `RustVecRepr` items would stride 8; `rewrite_op_getsubstruct`
+    /// of `__pos_1` needs offset 24.
+    #[test]
+    fn from_type_strings_inline_vec_tuple_is_raw_six_words() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("__pos_0".into(), "Vec<*mut PyObject>".into()),
+                ("__pos_1".into(), "Vec<*mut PyObject>".into()),
+            ],
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(layout.gckind, GcKind::Raw);
+        assert!(!layout.holds_gc_pointer());
+        assert_eq!(layout.effective_gckind(), GcKind::Raw);
+        assert_eq!(layout.fields.len(), 2);
+        assert_eq!(layout.fields[0].name, "__pos_0");
+        assert_eq!(layout.fields[0].offset, 0);
+        assert_eq!(layout.fields[0].size, 3 * word);
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Struct);
+        assert_eq!(layout.fields[1].name, "__pos_1");
+        assert_eq!(layout.fields[1].offset, 3 * word);
+        assert_eq!(layout.fields[1].size, 3 * word);
+        assert_eq!(layout.fields[1].flag, ArrayFlag::Struct);
+        assert_eq!(layout.size, 6 * word);
     }
 
     /// Inlined nested Struct: Gc only when a FLAG_POINTER field is

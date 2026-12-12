@@ -22,6 +22,33 @@ fn object_llbc() -> &'static Llbc {
     load_llbc(OBJECT_LLBC)
 }
 
+fn graph_calls_gcarray_copy(graph: &FunctionGraph) -> bool {
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("gcarray_from_pyobject_vec"),
+            _ => false,
+        })
+    })
+}
+
+/// `&kwargs_storage(obj).0` is a Vec field borrow, not a slice Deref that
+/// copies through `gcarray_from_pyobject_vec`.
+#[test]
+fn kwargs_key_at_does_not_copy_through_gcarray() {
+    let llbc = object_llbc();
+    for name in ["w_dict_kwargs_key_at", "w_dict_kwargs_value_at"] {
+        let graph = lower_function(llbc, name).unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        assert!(
+            !graph_calls_gcarray_copy(&graph),
+            "{name} must not residualize gcarray_from_pyobject_vec\n{}",
+            graph.dump()
+        );
+    }
+}
+
 fn is_ll_vec_length(target: &CallTarget) -> bool {
     match target {
         CallTarget::FunctionPath { segments, .. } => segments.last().is_some_and(|leaf| {

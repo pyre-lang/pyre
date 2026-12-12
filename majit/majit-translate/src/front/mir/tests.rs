@@ -90428,14 +90428,11 @@ fn str_family_getitem_option_none_annotates_somestring_can_be_none() {
 }
 
 /// `[PyObject]` narrowing follows the ARRAY identity
-/// (`SomeList.rtyper_makerepr`), not a graph-name test. `kwargs_at`
-/// and `w_tuple_new_from_slice` share `&[PyObjectRef]`.
+/// (`SomeList.rtyper_makerepr`), not a graph-name test.
+/// `w_tuple_new_from_slice` indexes a `&[PyObjectRef]`.
 #[test]
 fn object_array_index_narrows_from_the_array_type() {
-    for name in [
-        "pyre_object::kwargsdict::kwargs_at",
-        "pyre_object::tupleobject::w_tuple_new_from_slice",
-    ] {
+    for name in ["pyre_object::tupleobject::w_tuple_new_from_slice"] {
         let graph = lower_object_fn(name);
         let ops = graph_ops(&graph);
         assert!(
@@ -90678,10 +90675,7 @@ fn rust_string_actual_to_str_formal_recasts_to_stringrepr() {
 /// `externalvsinternal` boundary, not a generic array recast.
 #[test]
 fn object_array_index_does_not_recast_element_to_str() {
-    for name in [
-        "pyre_object::kwargsdict::kwargs_at",
-        "pyre_object::tupleobject::w_tuple_new_from_slice",
-    ] {
+    for name in ["pyre_object::tupleobject::w_tuple_new_from_slice"] {
         let graph = lower_object_fn(name);
         let ops = graph_ops(&graph);
         assert!(
