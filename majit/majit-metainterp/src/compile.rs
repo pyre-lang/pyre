@@ -626,7 +626,7 @@ pub fn patch_new_loop_to_load_virtualizable_fields(
     // walks those slots through `get_box_replacement` as it copies the body.
     // The caller has already run `forget_optimization_info` over the ops and
     // inputargs, so the only chains here are the ones this function writes.
-    use majit_ir::{Op, OpCode, OpRef, descr::ArrayFlag};
+    use majit_ir::{Op, OpCode, OpRef};
 
     /// `compile.py emit_op`: append `op` to `extra_ops`, first replacing
     /// every argument by what it is forwarded to. An op whose arguments
@@ -789,49 +789,33 @@ pub fn patch_new_loop_to_load_virtualizable_fields(
             Type::Float => OpCode::GetarrayitemGcF,
             Type::Void => panic!("virtualizable array {ai} has Void item_type"),
         };
-        let (item_opcode, item_descr, item_base) = match array_info.storage {
-            crate::virtualizable::VableArrayStorage::DirectPointer => {
-                (item_opcode, array_descr, array_box)
-            }
-            crate::virtualizable::VableArrayStorage::EmbeddedArray { ptr_offset } => {
+        let item_base = match array_info.storage {
+            crate::virtualizable::VableArrayStorage::DirectPointer => array_box,
+            crate::virtualizable::VableArrayStorage::EmbeddedArray { ptr_offset: _ } => {
                 // TODO (heap layout divergence):
                 // RPython's `vinfo.array_field_descrs` points at a real
-                // GC array field; `compile.py:445 ResOperation(GETFIELD_GC_R)`
-                // returns the array Box and `:451 ResOperation(GETARRAYITEM_GC_*)`
-                // reads the items directly. Pyre's `FixedObjectArray` is
-                // a `{ ptr: *T, len: usize }` container struct, so we
-                // first emit `GetfieldGcI` to project the backing-storage
-                // pointer (via `ptr_offset`), then use `GetarrayitemRaw*`
-                // (raw because the items live behind a non-GC pointer).
-                // The `make_array_descr(0, item_size, item_type)` mirrors
-                // RPython's `array_descrs[arrayindex]` shape; only the
-                // base-pointer indirection step is added. Convergence
-                // would require switching pyre's `FixedObjectArray` to
-                // RPython's flat GC-array layout — out of scope.
-                let ptr_load = Op::new(OpCode::GetfieldGcI, std::slice::from_ref(&array_box));
-                ptr_load.pos().set(fresh_pos(&mut next_opref, Type::Int));
-                ptr_load.setdescr(majit_ir::descr::make_field_descr(
-                    ptr_offset,
-                    std::mem::size_of::<usize>(),
-                    Type::Int,
-                    ArrayFlag::Unsigned,
-                ));
+                // GC array field; `compile.py patch_new_loop_to_load_virtualizable_fields`
+                // `ResOperation(GETFIELD_GC_R)` returns the array Box and
+                // `ResOperation(GETARRAYITEM_GC_*)` reads the items directly.
+                // Pyre's EmbeddedArray is a `{ ptr, len }` container (vs a
+                // flat `GcArray`), so the extra `GETFIELD_GC_R` of the
+                // backing pointer stays; items then use the same
+                // `GETARRAYITEM_GC_*` + `vinfo.array_descrs[ai]` the
+                // DirectPointer arm uses. The ptr field descr is interned
+                // once at construction (`Type::Ref` / `ArrayFlag::Pointer`).
+                // The remaining divergence is the container hop vs a flat
+                // GcArray, and the backing pointer typed as a GC ref.
+                // Switching the container to a flat GC-array layout is out
+                // of scope.
+                let ptr_descr = array_info
+                    .ptr_field_descr
+                    .clone()
+                    .expect("EmbeddedArray ptr_field_descr interned at add_embedded_array_field");
+                let ptr_load = Op::new(OpCode::GetfieldGcR, std::slice::from_ref(&array_box));
+                ptr_load.pos().set(fresh_pos(&mut next_opref, Type::Ref));
+                ptr_load.setdescr(ptr_descr);
                 emit_op(&mut extra_ops, &OpRc::new(ptr_load));
-                let ptr_box =
-                    Operand::from_bound_op(extra_ops.last().expect("emit_op appended ptr load"));
-
-                let raw_opcode = match array_info.item_type {
-                    Type::Int => OpCode::GetarrayitemRawI,
-                    Type::Ref => OpCode::GetarrayitemRawR,
-                    Type::Float => OpCode::GetarrayitemRawF,
-                    Type::Void => unreachable!(),
-                };
-                let raw_descr = majit_ir::descr::make_array_descr(
-                    0,
-                    crate::virtualizable::item_size_for_type(array_info.item_type),
-                    array_info.item_type,
-                );
-                (raw_opcode, raw_descr, ptr_box)
+                Operand::from_bound_op(extra_ops.last().expect("emit_op appended ptr load"))
             }
         };
         for index in 0..array_len {
@@ -846,7 +830,7 @@ pub fn patch_new_loop_to_load_virtualizable_fields(
             elem_op
                 .pos()
                 .set(fresh_pos(&mut next_opref, array_info.item_type));
-            elem_op.setdescr(item_descr.clone());
+            elem_op.setdescr(array_descr.clone());
             emit_op(&mut extra_ops, &OpRc::new(elem_op));
             forward_to_last(&expanded_inputargs[i], &extra_ops);
             i += 1;
@@ -1481,17 +1465,34 @@ mod tests {
         );
     }
 
+    fn add_test_embedded_array(
+        vinfo: &mut crate::virtualizable::VirtualizableInfo,
+        name: &str,
+        item_type: Type,
+        identity: &str,
+    ) {
+        let mut gc = majit_ir::descr::gc_cache().lock();
+        vinfo.add_embedded_array_field(
+            &mut *gc,
+            name,
+            item_type,
+            8,
+            0,
+            8,
+            0,
+            majit_ir::descr::make_array_descr(0, 8, item_type),
+            identity,
+        );
+    }
+
     #[test]
     fn test_patch_new_loop_reads_embedded_array_items_from_backing_storage() {
         let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
-        vinfo.add_embedded_array_field(
+        add_test_embedded_array(
+            &mut vinfo,
             "locals_cells_stack_w",
             Type::Ref,
-            8,
-            0,
-            8,
-            0,
-            majit_ir::descr::make_array_descr(0, 8, Type::Ref),
+            "compile::test::locals_cells_stack_w",
         );
         vinfo.set_parent_descr(majit_ir::descr::make_size_descr(16));
 
@@ -1525,7 +1526,7 @@ mod tests {
         );
         assert_eq!(ops.len(), 5);
         assert_eq!(ops[0].opcode, OpCode::GetfieldGcR);
-        assert_eq!(ops[1].opcode, OpCode::GetfieldGcI);
+        assert_eq!(ops[1].opcode, OpCode::GetfieldGcR);
         assert_eq!(
             ops[1]
                 .args_slice()
@@ -1534,9 +1535,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![ops[0].pos().get()]
         );
-        assert_eq!(ops[2].opcode, OpCode::GetarrayitemRawR);
+        assert_eq!(ops[2].opcode, OpCode::GetarrayitemGcR);
         assert_eq!(ops[2].arg(0).to_opref(), ops[1].pos().get());
-        assert_eq!(ops[3].opcode, OpCode::GetarrayitemRawR);
+        assert_eq!(ops[3].opcode, OpCode::GetarrayitemGcR);
         assert_eq!(ops[3].arg(0).to_opref(), ops[1].pos().get());
         assert_eq!(ops[4].opcode, OpCode::Label);
         assert_eq!(
@@ -1553,6 +1554,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_patch_new_loop_reuses_vinfo_owned_embedded_array_descrs() {
+        let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
+        add_test_embedded_array(
+            &mut vinfo,
+            "locals_cells_stack_w",
+            Type::Ref,
+            "compile::test::locals_cells_stack_w",
+        );
+        vinfo.set_parent_descr(majit_ir::descr::make_size_descr(16));
+        let ptr_owned = vinfo
+            .embedded_ptr_field_descr(0)
+            .expect("ptr field descr interned at construction");
+        let array_owned = vinfo.array_item_descr(0);
+
+        let compile_once = || {
+            let mut inputargs = vec![
+                InputArg::new_ref_rc(0),
+                InputArg::new_ref_rc(1),
+                InputArg::new_ref_rc(2),
+            ];
+            let ops = vec![Op::new(
+                OpCode::Label,
+                &inputargs
+                    .iter()
+                    .map(majit_ir::operand::Operand::from_bound_inputarg)
+                    .collect::<Vec<_>>(),
+            )];
+            let mut ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
+            let arena = CompileArena::new();
+            patch_new_loop_to_load_virtualizable_fields(
+                &mut ops,
+                &mut inputargs,
+                &vinfo,
+                &[2],
+                1,
+                0,
+                &arena,
+            );
+            assert_eq!(ops[1].opcode, OpCode::GetfieldGcR);
+            assert_eq!(ops[2].opcode, OpCode::GetarrayitemGcR);
+            assert_eq!(ops[3].opcode, OpCode::GetarrayitemGcR);
+            (
+                ops[1].getdescr().expect("ptr GETFIELD descr"),
+                ops[2].getdescr().expect("GETARRAYITEM descr"),
+                ops[3].getdescr().expect("second GETARRAYITEM descr"),
+            )
+        };
+        let (p1, a1a, a1b) = compile_once();
+        let (p2, a2a, a2b) = compile_once();
+        assert!(Arc::ptr_eq(&p1, &ptr_owned));
+        assert!(Arc::ptr_eq(&p2, &ptr_owned));
+        assert!(Arc::ptr_eq(&a1a, &array_owned));
+        assert!(Arc::ptr_eq(&a1b, &array_owned));
+        assert!(Arc::ptr_eq(&a2a, &array_owned));
+        assert!(Arc::ptr_eq(&a2b, &array_owned));
+    }
+
     /// Residual body-LABEL `RefOp`s that still forward to an expanded
     /// inputarg are the same Box as `loop.inputargs[i]`. `emit_op` must
     /// rewrite them to the GETARRAYITEM, not leave a producerless hole.
@@ -1561,14 +1620,11 @@ mod tests {
         use crate::history::test_support::rooted_resop_operand;
 
         let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
-        vinfo.add_embedded_array_field(
+        add_test_embedded_array(
+            &mut vinfo,
             "locals_cells_stack_w",
             Type::Ref,
-            8,
-            0,
-            8,
-            0,
-            majit_ir::descr::make_array_descr(0, 8, Type::Ref),
+            "compile::test::locals_cells_stack_w",
         );
         vinfo.set_parent_descr(majit_ir::descr::make_size_descr(16));
 
@@ -1602,7 +1658,7 @@ mod tests {
         let label = ops.iter().find(|op| op.opcode == OpCode::Label).unwrap();
         let getitem = ops
             .iter()
-            .find(|op| op.opcode == OpCode::GetarrayitemRawR)
+            .find(|op| op.opcode == OpCode::GetarrayitemGcR)
             .unwrap();
         assert_eq!(
             label
@@ -1626,15 +1682,7 @@ mod tests {
     #[test]
     fn test_patch_new_loop_truncates_at_the_callers_entry_prefix_not_a_red_count() {
         let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
-        vinfo.add_embedded_array_field(
-            "regs",
-            Type::Int,
-            8,
-            0,
-            8,
-            0,
-            majit_ir::descr::make_array_descr(0, 8, Type::Int),
-        );
+        add_test_embedded_array(&mut vinfo, "regs", Type::Int, "compile::test::regs");
         vinfo.set_parent_descr(majit_ir::descr::make_size_descr(16));
 
         let mut inputargs = vec![
@@ -1673,9 +1721,9 @@ mod tests {
         // The array load reads through the virtualizable at slot 1, not the
         // int scalar at slot 0.
         assert_eq!(ops[0].arg(0).to_opref(), OpRef::input_arg_ref(1));
-        assert_eq!(ops[1].opcode, OpCode::GetfieldGcI);
-        assert_eq!(ops[2].opcode, OpCode::GetarrayitemRawI);
-        assert_eq!(ops[3].opcode, OpCode::GetarrayitemRawI);
+        assert_eq!(ops[1].opcode, OpCode::GetfieldGcR);
+        assert_eq!(ops[2].opcode, OpCode::GetarrayitemGcI);
+        assert_eq!(ops[3].opcode, OpCode::GetarrayitemGcI);
         assert_eq!(ops[4].opcode, OpCode::Label);
         assert_eq!(
             ops[4]
