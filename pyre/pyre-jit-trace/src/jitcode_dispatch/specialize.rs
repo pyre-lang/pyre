@@ -6817,9 +6817,11 @@ pub(crate) fn try_walker_specialize_make_function<Sym: WalkSym>(
 /// guards, a strategy guard, elidable `rstr.ll_strhash`, `dict.lookup`, a
 /// non-negative guard on the returned entry index, then a guarded value read.
 ///
-/// Tuples, dict misses, empty-strategy lists, negative indices, and every
-/// other operand shape fall through to the generic `CallMayForce` record
-/// (`Ok(None)`), preserving Python `__getitem__` semantics.
+/// An exact int-strategy dict miss walks `getitem_slot`
+/// (`W_DictMultiObject.descr_getitem`): `AbstractTypedStrategy.getitem`
+/// records `ll_dict_get`, then `raise_key_error`. Tuples, empty-strategy
+/// lists, negative indices, and every other operand shape fall through to
+/// the generic `CallMayForce` record (`Ok(None)`).
 pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -6863,6 +6865,38 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
             ctx, op_pc, list_op, key_op, list_obj, hit, dst, dst_bank,
         )?
         .map(|()| DispatchOutcome::Continue));
+    }
+
+    // Int-strategy miss: `descr_getitem` after `getitem` returned None.
+    // Walk `getitem_slot` so `ll_dict_get` + `raise_key_error` record.
+    let int_dict_miss = unsafe {
+        std::ptr::eq((*list_obj).ob_type, &pyre_object::pyobject::DICT_TYPE)
+            && walker_exact_builtin_class(list_obj).is_some()
+            && pyre_object::dictmultiobject::w_dict_get_strategy(list_obj).strategy_kind()
+                == pyre_object::dictmultiobject::StrategyKind::Int
+            && pyre_object::listobject::is_plain_int1(key_obj)
+            && pyre_object::is_int(key_obj)
+    };
+    if int_dict_miss {
+        match try_walker_orthodox_dict_getitem(
+            ctx, op_pc, list_op, key_op, list_obj, key_obj, dst_bank,
+        )? {
+            Some(DispatchOutcome::SubReturn {
+                result: Some(boxed),
+            }) => {
+                write_no_driver_finishframe_dest(
+                    ctx,
+                    op_pc,
+                    no_driver_finishframe_latch(ctx, op_pc),
+                    dst,
+                    dst_bank,
+                    boxed,
+                )?;
+                return Ok(Some(DispatchOutcome::Continue));
+            }
+            Some(raised @ DispatchOutcome::SubRaise { .. }) => return Ok(Some(raised)),
+            Some(_) | None => {}
+        }
     }
 
     // A `str` receiver descends `getitem_str` (`descr_getitem`'s scalar arm).
@@ -7109,6 +7143,14 @@ pub(crate) struct HelperDescent {
     pub(crate) path: &'static str,
     pub(crate) decline_tag: &'static str,
 }
+
+/// `dictmultiobject.py W_DictMultiObject.descr_getitem` — the builtin
+/// `__getitem__` slot body. Miss after `AbstractTypedStrategy.getitem`
+/// records `ll_dict_get` then `baseobjspace.py raise_key_error`.
+const GETITEM_SLOT_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::getitem_slot",
+    decline_tag: "GETITEM-SLOT-SUBWALK",
+};
 
 /// `argument.py` `_match_signature` `space.newdict(kwargs=True)` —
 /// `dictmultiobject.py allocate_and_init_instance` kwargs branch.
@@ -8399,6 +8441,112 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
             }
             if fbw_debug_abort_enabled() {
                 eprintln!("[decline-why] LIST-GETITEM-SUBWALK pc={pc}");
+            }
+            ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+            Ok(None)
+        }
+        Ok((walk_outcome, _)) => {
+            match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
+                InPlaceHelperFinish::Returned(boxed) => Ok(Some(DispatchOutcome::SubReturn {
+                    result: Some(boxed),
+                })),
+                InPlaceHelperFinish::Raised(raised) => Ok(Some(raised)),
+                InPlaceHelperFinish::Other => {
+                    ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+                    Ok(None)
+                }
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Walk `getitem_slot` for an exact int-strategy dict (`descr_getitem`).
+/// A helper `SubRaise` is the CALL outcome (`pyjitpl.py`
+/// `MetaInterp.finishframe_exception`). An unfinished walk leaves the
+/// generic residual.
+fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    dict_op: OpRef,
+    key_op: OpRef,
+    dict_obj: pyre_object::PyObjectRef,
+    key_obj: pyre_object::PyObjectRef,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if dst_bank != 'r' {
+        return Ok(None);
+    }
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &GETITEM_SLOT_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let dict_pin = residual_call::owner_root_if_gc(dict_obj as usize);
+    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
+    let canonical_dict = pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE);
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
+        dict_op,
+        &pyre_object::pyobject::DICT_TYPE as *const _ as i64,
+        canonical_dict,
+    )?;
+    walker_guard_stamped_dict_strategy(
+        ctx,
+        op_pc,
+        dict_op,
+        pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
+    )?;
+    let int_type = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
+        key_op,
+        int_type,
+        pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
+    )?;
+    let dict_obj = pinned_obj(&dict_pin, dict_obj);
+    let key_obj = pinned_obj(&key_pin, key_obj);
+    ctx.trace_ctx.set_opref_concrete(
+        dict_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(dict_obj as usize)),
+    );
+    ctx.trace_ctx.set_opref_concrete(
+        key_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(key_obj as usize)),
+    );
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
+    let exc_before = ctx.last_exc_value();
+    let sym = unsafe { &*prep.sym_ptr };
+    let walk = run_orthodox_helper_subwalk(
+        ctx,
+        op_pc,
+        sym,
+        &prep.body,
+        prep.nested,
+        &[],
+        &[],
+        &[dict_op, key_op],
+        &[ConcreteValue::Ref(dict_obj), ConcreteValue::Ref(key_obj)],
+        &[],
+    );
+    match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
+        Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
+            if abort_blackhole_latched() {
+                return Err(error);
+            }
+            if fbw_debug_abort_enabled() {
+                eprintln!("[decline-why] {} pc={pc}", GETITEM_SLOT_DESCENT.decline_tag);
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
             Ok(None)
@@ -11604,10 +11752,10 @@ fn walker_emit_exact_dict_hit<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<()>, DispatchError> {
-    // Int-strategy hit is the fail arm of the same `dict.lookup` the miss
-    // fold emits (`ll_dict_getitem_with_hash`: `int_lt(index, 0)` then
-    // `d.entries[index].value`).  A separate `lookup_or_null` would pin
-    // the first hit's value and storm the guard on every other key.
+    // Int-strategy hit is the success arm of `ll_dict_getitem_with_hash`:
+    // `int_lt(index, 0)` then `d.entries[index].value`. A separate
+    // `lookup_or_null` would pin the first hit's value and storm the
+    // guard on every other key.
     if matches!(hit.key_probe, DictFoldKeyProbe::Int) {
         return walker_emit_exact_dict_int_hit(
             ctx, op_pc, dict_op, key_op, dict, hit, dst, dst_bank,
@@ -11658,8 +11806,8 @@ fn walker_emit_exact_dict_hit<Sym: WalkSym>(
 }
 
 /// Hit arm of `ll_dict_getitem_with_hash` after `IntDictStrategy.getitem`
-/// found the key: the same `dict.lookup` the miss fold emits, then
-/// `int_lt(index, 0)` / `guard_false` and `d.entries[index].value`.
+/// found the key: `dict.lookup`, then `int_lt(index, 0)` / `guard_false`
+/// and `d.entries[index].value`.
 fn walker_emit_exact_dict_int_hit<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -11714,23 +11862,6 @@ fn walker_emit_exact_dict_int_hit<Sym: WalkSym>(
     walker_guard_stamped_nonnull(ctx, op_pc, value, hit_value)?;
     write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
     Ok(Some(()))
-}
-
-/// `IntDictStrategy.getitem` miss: the key is a plain int and the table
-/// has no entry.  `descr_getitem` then does `space.raise_key_error(w_key)`.
-fn walker_probe_exact_dict_int_miss(
-    dict: pyre_object::PyObjectRef,
-    key: pyre_object::PyObjectRef,
-) -> bool {
-    if !unsafe { std::ptr::eq((*dict).ob_type, &pyre_object::pyobject::DICT_TYPE) } {
-        return false;
-    }
-    let strategy_kind =
-        unsafe { pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind() };
-    strategy_kind == pyre_object::dictmultiobject::StrategyKind::Int
-        && unsafe { pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key) }
-        && unsafe { pyre_object::dictmultiobject::w_dict_index_of_int_strategy(dict, key) }
-            .is_none()
 }
 
 /// `rordereddict.py ll_dict_lookup` for an Int strategy: class / strategy /
@@ -11810,92 +11941,6 @@ fn walker_emit_int_dict_lookup_index<Sym: WalkSym>(
         .set_opref_concrete(index_op, majit_ir::Value::Int(index_concrete));
     let _ = key;
     Ok((index_op, storage_op))
-}
-
-/// BINARY_SUBSCR miss on an exact int-strategy dict: `descr_getitem` after
-/// `IntDictStrategy.getitem` returned None.  Emits `dict.lookup` +
-/// `int_lt(index, 0)` then `raise_key_error`, and surfaces `SubRaise` so
-/// the inlined `except KeyError` catches it.
-pub(crate) fn try_walker_specialize_subscr_int_miss<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    r_args: &[OpRef],
-) -> Result<Option<DispatchOutcome>, DispatchError> {
-    if !ctx.is_authoritative_executor || r_args.len() != 2 {
-        return Ok(None);
-    }
-    // Same decline as the hit fold: a virtual dict stays on the inlined
-    // getitem body. `Err` here would abort the trace.
-    if ctx.trace_ctx.is_likely_virtual(r_args[0]) {
-        return Ok(None);
-    }
-    let (Some(dict), Some(key)) = (
-        walker_concrete_ref_object(ctx, r_args[0]),
-        walker_concrete_ref_object(ctx, r_args[1]),
-    ) else {
-        return Ok(None);
-    };
-    if !walker_probe_exact_dict_int_miss(dict, key) {
-        return Ok(None);
-    }
-    walker_emit_exact_dict_key_error(ctx, op_pc, r_args[0], r_args[1], dict, key)
-}
-
-/// `descr_getitem` miss after `IntDictStrategy.getitem` returned None:
-/// `space.raise_key_error(w_key)` — `KeyError(w_key)` then raise.  The
-/// exception is built inline so a locally-caught `except KeyError` DCEs it,
-/// matching the look-inside raise PyPy records after `int_lt(index, 0)`.
-fn walker_emit_exact_dict_key_error<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    dict_op: OpRef,
-    key_op: OpRef,
-    dict: pyre_object::PyObjectRef,
-    key: pyre_object::PyObjectRef,
-) -> Result<Option<DispatchOutcome>, DispatchError> {
-    let Some(ec) = walker_ensure_execution_context(ctx) else {
-        return Ok(None);
-    };
-    let (index_op, _storage_op) =
-        walker_emit_int_dict_lookup_index(ctx, op_pc, dict_op, key_op, dict, key, -1)?;
-    let zero = ctx.trace_ctx.const_int(0);
-    let is_miss = ctx.trace_ctx.record_op(OpCode::IntLt, &[index_op, zero]);
-    ctx.trace_ctx
-        .set_opref_concrete(is_miss, majit_ir::Value::Int(1));
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[is_miss])?;
-
-    let concrete = pyre_interpreter::PyError::key_error_with_key(key).exc_object;
-    if concrete.is_null() || !unsafe { pyre_object::is_exception(concrete) } {
-        return Ok(None);
-    }
-    // Static typeptr: read it before `emit_rlist_inline` can collect.
-    let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(concrete) };
-    let kind = pyre_object::interp_exceptions::ExcKind::KeyError;
-    // `emit_rlist_inline` / `const_ref` / `emit_exception_new_inline` append
-    // to `Trace._ops` and can collect. The exception is a Rust local;
-    // `shadowstack.py` protects the managed result across those calls.
-    let exc_pin = residual_call::owner_root_if_gc(concrete as usize);
-    let args_list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &[key_op]);
-    let class = pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind);
-    let class = ctx.trace_ctx.const_ref(class as i64);
-    let raised =
-        crate::helpers::emit_exception_new_inline(ctx.trace_ctx, kind, class, args_list, user);
-    let concrete = pinned_obj(&exc_pin, concrete);
-    ctx.trace_ctx.heap_cache_mut().class_now_known(raised);
-    ctx.trace_ctx.set_opref_concrete(
-        raised,
-        majit_ir::Value::Ref(majit_ir::GcRef(concrete as usize)),
-    );
-    fbw_built_exc_insert(raised);
-    walker_chain_exception_context(ctx, ec, raised, concrete, kind, user);
-    fbw_count_executed_residual(true, true);
-    ctx.set_last_exc_value(raised, ConcreteValue::Ref(concrete));
-    ctx.fbw_mode.class_of_last_exc_is_const = true;
-    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(concrete as i64));
-    Ok(Some(DispatchOutcome::SubRaise {
-        exc: raised,
-        exc_concrete: ConcreteValue::Ref(concrete),
-    }))
 }
 
 /// Fold plain `getattr(type, name)` when

@@ -8053,11 +8053,12 @@ pub(in crate::front::mir) fn ret_len_slot_index(
 
 /// Graph name of an `RDict` method whose key formal is `&Q`
 /// (`rordereddict.py` `ll_dict_get` / `ll_dict_lookup`). Body formals of a
-/// descended method stay STR views (`space.bytes_w`).
+/// descended method stay STR views (`space.bytes_w`). `get_value` is the
+/// Copy spelling of `.get(key, None)` (`rtype_method_get`).
 pub(in crate::front::mir) fn is_rdict_borrowed_key_method(name: &str) -> bool {
     matches!(
         rdict_method_leaf_if_owner(name),
-        Some("get" | "get_mut" | "contains_key" | "remove")
+        Some("get" | "get_value" | "get_mut" | "contains_key" | "remove")
     )
 }
 
@@ -8097,12 +8098,16 @@ pub(in crate::front::mir) fn mark_dict_method_str_view_keys(
     }
 }
 
-/// `RDict::insert` / `RDict::get` (`rordereddict.py`
+/// `RDict::insert` / `RDict::get` / `RDict::get_value` (`rordereddict.py`
 /// `ll_dict_setitem_with_hash` / `ll_dict_get` / `ll_dict_lookup`). The key
 /// is one `str` word (`space.bytes_w`); never a spliced window.
 pub(in crate::front::mir) fn is_rdict_host_rewritten_call(reg: &RegularCall, llbc: &Llbc) -> bool {
-    regular_call_name_path(reg, llbc)
-        .is_some_and(|path| matches!(rdict_method_leaf_if_owner(&path), Some("insert" | "get")))
+    regular_call_name_path(reg, llbc).is_some_and(|path| {
+        matches!(
+            rdict_method_leaf_if_owner(&path),
+            Some("insert" | "get" | "get_value")
+        )
+    })
 }
 
 /// `BytesBlock` as the lowleveltype (`rstr.py` `STR` analogue): the ADT

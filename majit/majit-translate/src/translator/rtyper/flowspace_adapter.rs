@@ -1921,10 +1921,13 @@ fn is_vec_deref_segments(segments: &[String]) -> bool {
         || (segments.len() == 2 && segments[0] == "Vec" && segments[1] == "deref")
 }
 
-/// `RDict::insert` / `RDict::get` (`rordereddict.py`
-/// `ll_dict_setitem_with_hash` / `ll_dict_get`). The owner segment is the
+/// `RDict::insert` / `RDict::get` / `RDict::get_value` (`rordereddict.py`
+/// `ll_dict_setitem_with_hash` / `ll_dict_get`). `get_value` is the Copy
+/// spelling of `.get(key, None)` (`AbstractTypedStrategy.getitem`);
+/// `rtype_method_get` still emits `ll_dict_get`. The owner segment is the
 /// type; `unspecialized_leaf` sees through the monomorphized copy. The
-/// hash in the leaf is not part of the match.
+/// hash in the leaf is not part of the match (`get_value_with_hash` stays
+/// a body).
 pub(crate) fn rdict_type_leaf(seg: &str) -> bool {
     let leaf = seg.rsplit("::").next().unwrap_or(seg);
     leaf == "RDict" || leaf.starts_with("RDict<")
@@ -1935,7 +1938,12 @@ fn rdict_insert_or_get_leaf(segments: &[String]) -> Option<&str> {
         return None;
     }
     let leaf = crate::front::clause_spec::unspecialized_leaf(segments.last()?);
-    matches!(leaf, "insert" | "get").then_some(leaf)
+    match leaf {
+        "insert" => Some("insert"),
+        // `rordereddict.py rtype_method_get` → `ll_dict_get`.
+        "get" | "get_value" => Some("get"),
+        _ => None,
+    }
 }
 
 fn rdict_insert_or_get_method(
@@ -1945,7 +1953,7 @@ fn rdict_insert_or_get_method(
 ) -> Option<&'static str> {
     let leaf = match name {
         "insert" => "insert",
-        "get" => "get",
+        "get" | "get_value" => "get",
         _ => return None,
     };
     let root_is_rdict = receiver_root.is_some_and(rdict_type_leaf);
@@ -8644,6 +8652,30 @@ mod tests {
     /// share state with an enclosing annotator.
     fn empty_call_registry() -> CallRegistry {
         CallRegistry::new(Rc::new(Bookkeeper::new()))
+    }
+
+    #[test]
+    fn rdict_get_value_leaf_rewrites_like_get() {
+        let segs = |leaf: &str| {
+            vec![
+                "pyre_object".to_string(),
+                "rordereddict".to_string(),
+                "RDict".to_string(),
+                leaf.to_string(),
+            ]
+        };
+        assert_eq!(rdict_insert_or_get_leaf(&segs("get")), Some("get"));
+        assert_eq!(rdict_insert_or_get_leaf(&segs("get_value")), Some("get"));
+        assert_eq!(rdict_insert_or_get_leaf(&segs("insert")), Some("insert"));
+        assert_eq!(rdict_insert_or_get_leaf(&segs("get_value_with_hash")), None);
+        assert_eq!(
+            rdict_insert_or_get_method("get_value", Some("RDict"), None),
+            Some("get")
+        );
+        assert_eq!(
+            rdict_insert_or_get_method("get_value_with_hash", Some("RDict"), None),
+            None
+        );
     }
 
     #[test]
