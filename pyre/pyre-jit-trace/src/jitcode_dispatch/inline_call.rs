@@ -23388,6 +23388,31 @@ fn bind_nested_generator_resume_at_parent<'a, Sym: WalkSym>(
     }
 }
 
+/// The `ec` a generator resume hands the generator's portal body.
+///
+/// `generator.py resume_execute_frame` enters `pyframe.py execute_frame`,
+/// which reads `space.getexecutioncontext()`: a `threadlocalref_get`, so the
+/// trace holds a box, never a constant. Inside the portal that object is the
+/// walk's own `ec` red (`interp_jit.py PyPyJitDriver.reds = ['frame', 'ec']`).
+/// A `ConstPtr` of the recording thread's context would hand that context to
+/// every other thread entering the compiled code, and its generator level
+/// would resume against the wrong frame chain.
+fn generator_resume_execution_context<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>) -> OpRef {
+    let ec = walker_ensure_execution_context(ctx).unwrap_or_else(|| {
+        crate::helpers::emit_current_execution_context(
+            ctx.trace_ctx,
+            "ExecutionContext::GeneratorResume",
+        )
+    });
+    if !matches!(
+        ctx.trace_ctx.concrete_of_opref(ec),
+        Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE
+    ) {
+        super::stamp_live_execution_context(ctx.trace_ctx, ec);
+    }
+    ec
+}
+
 fn subwalk_frame_walk_ctx<'b, 'a: 'b, Sym: WalkSym>(
     parent: &'b mut SubWalkFrame<'a, Sym>,
     trace_ctx: &'b mut TraceCtx,
@@ -23892,9 +23917,7 @@ fn walk_generator_resume<Sym: WalkSym>(
     if cannot_inline {
         let gen_frame = live_generator_frame(frame_root);
         let is_being_profiled = crate::driver::frame_is_being_profiled(gen_frame as usize);
-        let ec_box = ctx
-            .trace_ctx
-            .const_ref(pyre_interpreter::call::getexecutioncontext() as i64);
+        let ec_box = generator_resume_execution_context(ctx);
         super::resume_snapshot::refresh_paused_parent_concretes(ctx, &mut parent_frame);
         super::resume_snapshot::refresh_paused_parent_blackhole(&mut parent_frame);
         match finish_generator_resume_call_assembler(
@@ -23993,10 +24016,8 @@ fn walk_generator_resume<Sym: WalkSym>(
     // address from `code_root` at subwalk setup, after register-bank
     // allocation and the collecting intern/hash below.
     ctx.fbw_mode.generator_resume = Some(resume);
-    let ec_box = ctx
-        .trace_ctx
-        .const_ref(pyre_interpreter::call::getexecutioncontext() as i64);
-    // `const_ref` of the execution context can intern and minor-collect.
+    let ec_box = generator_resume_execution_context(ctx);
+    // A recovered execution context is a residual call and can minor-collect.
     let (extra_int_seeds, mut extra_ref_seeds) = generator_resume_entry_seeds(
         ctx,
         &pjc,
@@ -28249,9 +28270,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     let gen_frame = live as *mut pyre_interpreter::PyFrame;
                     let is_being_profiled =
                         crate::driver::frame_is_being_profiled(gen_frame as usize);
-                    let ec_box = walk_ctx
-                        .trace_ctx
-                        .const_ref(pyre_interpreter::call::getexecutioncontext() as i64);
+                    let ec_box = generator_resume_execution_context(&mut walk_ctx);
                     let body_coord =
                         fbw_foriter_body_from_op_pc(&walk_ctx, op.pc).unwrap_or_else(|| {
                             InflightForiterBody::Py(walk_ctx.entry_py_pc() as usize + 1)
