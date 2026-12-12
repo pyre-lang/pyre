@@ -233,7 +233,7 @@ fn complete_pending_blocks(
                         .or_else(|| fn_ptr_annotation_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| raw_ptr_annotation_incoming(result, &op.kind))
                         .or_else(|| type_someobject_incoming(&op.kind))
-                        .or_else(|| jit_merge_point_none_incoming(&op.kind))
+                        .or_else(|| jit_marker_none_incoming(&op.kind))
                         .or_else(|| bool_and_none_compare_incoming(&op.kind))
                         .or_else(|| option_payload_const_none_incoming(&op.kind))
                         .or_else(|| integer_annotation_incoming(&op.kind, bookkeeper))
@@ -655,22 +655,21 @@ fn link_is_raise_like(link: &Link) -> bool {
     link.last_exception.is_some() && link.last_exc_value.is_some()
 }
 
-/// `ExtEnterLeaveMarker.compute_result_annotation` (`rlib/jit.py`) is
+/// `ExtEnterLeaveMarker.compute_result_annotation` (`rlib/jit.py`,
+/// `jit_merge_point` and `can_enter_jit`) and
+/// `ExtLoopHeader.compute_result_annotation` (`loop_header`) are
 /// `s_None`. Bound methods are registered per driver
-/// (`JitDriver._make_extregistryentries`); a `jit_merge_point` name on
-/// an unregistered receiver is not a marker.
-fn jit_merge_point_none_incoming(kind: &OpKind) -> Option<Incoming> {
+/// (`JitDriver._make_extregistryentries`); a marker name on an
+/// unregistered receiver is not a marker.
+fn jit_marker_none_incoming(kind: &OpKind) -> Option<Incoming> {
     let OpKind::Call { target, .. } = kind else {
         return None;
     };
-    matches!(
-        crate::codewriter::jtransform::jit_marker_key_from_target(
-            target,
-            &crate::codewriter::jtransform::default_jitdriver_receiver_roots(),
-        ),
-        Some(crate::codewriter::jtransform::JitMarkerKey::JitMergePoint)
+    crate::codewriter::jtransform::jit_marker_key_from_target(
+        target,
+        &crate::codewriter::jtransform::default_jitdriver_receiver_roots(),
     )
-    .then_some(Incoming::Annotation(Rc::new(s_none())))
+    .map(|_| Incoming::Annotation(Rc::new(s_none())))
 }
 
 fn operand_is_s_none(var: &Variable) -> bool {
@@ -1069,26 +1068,26 @@ fn incoming_from_link_arg(src: &LinkArg, bookkeeper: Option<&Rc<Bookkeeper>>) ->
     }
 }
 
-/// `bookkeeper.py immutablevalue(int)` → `SomeInteger(nonneg = x >= 0)`;
-/// `UInt` is the unsigned shell (`rarithmetic` `r_uint`). Without a
-/// bookkeeper the flags are the same `SomeInteger::new` value.
+/// `bookkeeper.py immutablevalue(int)` → `SomeInteger(nonneg = x >= 0)`
+/// with `result.const = x`; `UInt` is the unsigned shell (`rarithmetic`
+/// `r_uint`, `SomeInteger(knowntype=r_uint)`). Without a bookkeeper the
+/// annotation is the one `Bookkeeper::immutablevalue` builds, constant
+/// included, so a constant integer switch still prunes.
 fn integer_const_incoming(value: &ConstValue, bookkeeper: Option<&Rc<Bookkeeper>>) -> Incoming {
     if let Some(bk) = bookkeeper
         && let Ok(sv) = bk.immutablevalue(value)
     {
         return Incoming::Annotation(Rc::new(sv));
     }
-    match value {
-        ConstValue::Int(n) => Incoming::Annotation(Rc::new(SomeValue::Integer(SomeInteger::new(
-            *n >= 0,
-            false,
-        )))),
-        ConstValue::UInt(_) => {
-            Incoming::Annotation(Rc::new(SomeValue::Integer(SomeInteger::new(false, true))))
-        }
-        ConstValue::Bool(b) => constant_bool_incoming(*b),
-        _ => Incoming::Flat(const_value_type(value)),
-    }
+    let (nonneg, unsigned) = match value {
+        ConstValue::Int(n) => (*n >= 0, false),
+        ConstValue::UInt(_) => (true, true),
+        ConstValue::Bool(b) => return constant_bool_incoming(*b),
+        _ => return Incoming::Flat(const_value_type(value)),
+    };
+    let mut s = SomeInteger::new(nonneg, unsigned);
+    s.base.const_box = Some(Constant::new(value.clone()));
+    Incoming::Annotation(Rc::new(SomeValue::Integer(s)))
 }
 
 /// `unaryop.py` `SomeObject.len` / `SomeString.len` and `SomeChar.ord`
@@ -5530,6 +5529,53 @@ mod tests {
             }),
             "Some arm must stay unannotated after the constant-False prune"
         );
+    }
+
+    #[test]
+    fn every_registered_driver_marker_is_s_none() {
+        // `JitDriver._make_extregistryentries`: `jit_merge_point` and
+        // `can_enter_jit` are `ExtEnterLeaveMarker`, `loop_header` is
+        // `ExtLoopHeader`; each `compute_result_annotation` is `s_None`.
+        let marker = |name: &str, receiver: &str| OpKind::Call {
+            target: CallTarget::method(name, Some(receiver.into())),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Bool,
+        };
+        for name in ["jit_merge_point", "can_enter_jit", "loop_header"] {
+            let incoming = jit_marker_none_incoming(&marker(name, "TupleHashJitDriver"));
+            assert!(
+                matches!(
+                    incoming,
+                    Some(Incoming::Annotation(ref s)) if matches!(s.as_ref(), SomeValue::None_(_))
+                ),
+                "{name} is s_None"
+            );
+        }
+        assert!(
+            jit_marker_none_incoming(&marker("can_enter_jit", "NotADriver")).is_none(),
+            "a marker name on an unregistered receiver is not a marker"
+        );
+    }
+
+    #[test]
+    fn integer_constant_keeps_its_value_without_a_bookkeeper() {
+        // `bookkeeper.py immutablevalue(int)`: `SomeInteger(nonneg = x >= 0)`
+        // with `result.const = x`; `r_uint` is the unsigned shell.
+        for (value, nonneg, unsigned) in [
+            (ConstValue::Int(-3), false, false),
+            (ConstValue::Int(5), true, false),
+            (ConstValue::UInt(7), true, true),
+        ] {
+            let Incoming::Annotation(s) = integer_const_incoming(&value, None) else {
+                panic!("{value:?} is an annotation");
+            };
+            let SomeValue::Integer(si) = s.as_ref() else {
+                panic!("{value:?} is SomeInteger, got {s:?}");
+            };
+            assert_eq!(si.nonneg, nonneg, "{value:?} nonneg");
+            assert_eq!(si.unsigned, unsigned, "{value:?} unsigned");
+            assert_eq!(s.const_(), Some(&value), "{value:?} keeps its constant");
+        }
     }
 
     #[test]

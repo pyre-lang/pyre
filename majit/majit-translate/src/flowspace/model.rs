@@ -4606,14 +4606,23 @@ impl ConstValue {
         }
     }
 
-    fn python_int_eq_key(&self) -> Option<i128> {
+    /// Every Python int carrier compares numerically: `bool`, the host
+    /// ints, `long` (`rarithmetic.py is_valid_int` accepts a small long
+    /// as a switch case) and `build_int` instances.
+    fn python_int_eq_key(&self) -> Option<BigInt> {
+        use crate::rlib::rarithmetic::RIntValue;
         match self {
-            ConstValue::Bool(b) => Some(i128::from(*b)),
-            ConstValue::Int(n) => Some(i128::from(*n)),
-            ConstValue::Int128(n) => Some(*n),
-            ConstValue::UInt(n) => Some(i128::from(*n)),
-            ConstValue::UInt128(n) => i128::try_from(*n).ok(),
-            ConstValue::RInt(c, n, _) => crate::rlib::rarithmetic::rint_value(*c, n).as_i128(),
+            ConstValue::Bool(b) => Some(BigInt::from(u8::from(*b))),
+            ConstValue::Int(n) => Some(BigInt::from(*n)),
+            ConstValue::Int128(n) => Some(BigInt::from(*n)),
+            ConstValue::UInt(n) => Some(BigInt::from(*n)),
+            ConstValue::UInt128(n) => Some(BigInt::from(*n)),
+            ConstValue::Long(n) => Some(n.clone()),
+            ConstValue::RInt(c, n, _) => Some(match crate::rlib::rarithmetic::rint_value(*c, n) {
+                RIntValue::Signed(v) => BigInt::from(v),
+                RIntValue::Unsigned(v) => BigInt::from(v),
+                RIntValue::SignedBig(v) | RIntValue::UnsignedBig(v) => v,
+            }),
             _ => None,
         }
     }
@@ -7643,6 +7652,20 @@ mod tests {
         let r = crate::rlib::rarithmetic::rint_new(class, 0).expect("r_uchar(0)");
         assert!(ConstValue::Int(0).python_eq(&r));
         assert!(r.python_eq(&ConstValue::Int(0)));
+    }
+
+    #[test]
+    fn python_eq_long_matches_host_ints_numerically() {
+        // `0L == 0`, `1L == True`: a small long is a valid switch case
+        // (`rarithmetic.py is_valid_int`) and compares by value.
+        let long = |n: i64| ConstValue::Long(BigInt::from(n));
+        assert!(long(0).python_eq(&ConstValue::Int(0)));
+        assert!(ConstValue::Int(0).python_eq(&long(0)));
+        assert!(long(1).python_eq(&ConstValue::Bool(true)));
+        assert!(
+            ConstValue::UInt128(u128::MAX).python_eq(&ConstValue::Long(BigInt::from(u128::MAX)))
+        );
+        assert!(!long(2).python_eq(&ConstValue::Int(3)));
     }
 
     #[test]
