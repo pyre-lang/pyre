@@ -1767,6 +1767,24 @@ pub unsafe fn w_dict_get_strategy(
     dict.dstrategy.imp
 }
 
+/// `W_DictObject.get_strategy` / `W_ModuleDictObject.get_strategy` — the
+/// strategy holder stored in `dstrategy` / `mstrategy`.
+///
+/// `BaseIteratorImplementation.__init__` keeps this pointer as
+/// `self.strategy`; `_new_next` tests identity against
+/// `self.w_dict.get_strategy()`.
+///
+/// # Safety
+/// `obj` must point to a live `W_DictObject` or `W_ModuleDictObject`.
+#[inline]
+pub unsafe fn w_dict_strategy_ref(obj: PyObjectRef) -> &'static DictStrategyRef {
+    if is_module_dict(obj) {
+        &*(*(obj as *const W_ModuleDictObject)).mstrategy
+    } else {
+        (*(obj as *const W_DictObject)).dstrategy
+    }
+}
+
 /// `DictStrategyRef.kind` on `W_DictObject.dstrategy` /
 /// `W_ModuleDictObject.mstrategy` — a getfield, not a vtable
 /// `strategy_kind` call (`strategy_is`).
@@ -2857,38 +2875,6 @@ pub unsafe fn w_module_dict_strategy_or_null(
         return std::ptr::null_mut();
     }
     w_module_dict_get_strategy(obj)
-}
-
-/// Strategy identity stamp used by `_new_next` parity (`dictmultiobject
-/// .py:829 self.strategy is self.w_dict.get_strategy()`).
-///
-/// Returns a `usize` that is stable across the dict's lifetime as long
-/// as no strategy transition occurs, and changes whenever the strategy
-/// transitions (e.g. `W_ModuleDictObject::switch_to_object_strategy`
-/// replacing `mstrategy`). Distinct dicts
-/// MAY share the same id when they share the strategy singleton
-/// (e.g. two regular W_DictObject instances both on
-/// `OBJECT_DICT_STRATEGY`); iterator parity is preserved because
-/// the comparison is only performed against the SAME dict the iterator
-/// was opened on.
-///
-/// Residual: the id is the address of the strategy, and
-/// `jtransform.py rewrite_op_cast_ptr_to_adr` has no look-inside form for
-/// the address of a GC pointer (`bhimpl_cast_ptr_to_int` takes a tagged
-/// immediate only).
-///
-/// # Safety
-/// `obj` must point to a valid dict (W_DictObject or W_ModuleDictObject).
-#[majit_macros::dont_look_inside]
-pub unsafe fn w_dict_strategy_id(obj: PyObjectRef) -> usize {
-    if is_module_dict(obj) {
-        let m = &*(obj as *const W_ModuleDictObject);
-        return m.mstrategy as usize;
-    }
-    let d = &*(obj as *const W_DictObject);
-    // The holder's own address, not `imp`'s data pointer. One holder per
-    // singleton gives one distinct address per strategy.
-    d.dstrategy as *const DictStrategyRef as usize
 }
 
 /// `interp_magic.py strategy` — concrete dict strategy class name.
@@ -7050,7 +7036,7 @@ pub static DICT_REVERSEITEMITERATOR_TYPE: PyType =
 
 /// `dictmultiobject.py _new_next` — captures both the source
 /// dict's `len` and the active strategy at iter() time; `next()`
-/// performs two parity-mandated checks per `:821-822` and `:829`:
+/// performs two parity-mandated checks:
 ///   * `self.len != self.w_dict.length()` -> RuntimeError
 ///     ("dictionary changed size during iteration"). Re-assigning
 ///     an existing key inside a loop (`for k in d: d[k] = new`) is
@@ -7059,16 +7045,17 @@ pub static DICT_REVERSEITEMITERATOR_TYPE: PyType =
 ///     transition (e.g. `switch_to_object_strategy` mid-iteration).
 ///     The (key, value) pair in `result` may be out-of-date; PyPy
 ///     re-looks up the key in the dict and raises "dictionary
-///     changed during iteration" if the key was removed (`:837-841`).
-///     Keys/values iterators accept the stale result.
+///     changed during iteration" if the key was removed
+///     (`_new_next`). Keys/values iterators accept the stale result.
 #[repr(C)]
 pub struct W_BaseDictMultiIterObject {
     pub ob_header: PyObject,
-    /// `:1707 self.w_dict` — back-pointer to the live source dict.
+    /// `BaseIteratorImplementation.__init__` `self.w_dict` — back-pointer
+    /// to the live source dict.
     pub w_dict: PyObjectRef,
-    /// `:809 self.len = w_dict.length()` parity — captures len at
-    /// iter() time; iterator compares against `w_dict.length()` on
-    /// each `next()` step.
+    /// `BaseIteratorImplementation.__init__` `self.len = w_dict.length()`
+    /// — captures len at iter() time; iterator compares against
+    /// `w_dict.length()` on each `next()` step.
     pub startlen: usize,
     /// Key-set state of the live strategy iterator at construction time.
     /// This is the explicit counterpart of the mutation state retained by
@@ -7094,28 +7081,28 @@ pub struct W_BaseDictMultiIterObject {
     /// PyPy represents this in the concrete `iterreversed()` implementation;
     /// the cursor position remains the number of already-consumed entries.
     pub reverse: bool,
-    /// `:807 self.strategy = strategy` — strategy identity at iter()
-    /// time, stored as the strategy pointer cast to `usize` for
-    /// identity comparison (PyPy's `self.strategy is
-    /// self.w_dict.get_strategy()` at `:829`). Strategy singletons
-    /// are `'static` so the cast is stable across the iterator's
-    /// lifetime.
-    pub start_strategy_id: usize,
+    /// `BaseIteratorImplementation.__init__` `self.strategy = strategy`.
+    /// Identity with `W_DictMultiObject.get_strategy` is the
+    /// `_new_next` strategy-transition test.
+    pub strategy: &'static DictStrategyRef,
 }
 
 pub const DICT_VIEW_ITER_W_DICT_OFFSET: usize =
     std::mem::offset_of!(W_BaseDictMultiIterObject, w_dict);
+pub const DICT_VIEW_ITER_STRATEGY_OFFSET: usize =
+    std::mem::offset_of!(W_BaseDictMultiIterObject, strategy);
 
 /// Runtime-assigned GC type id shared by the three concrete iterator types.
-/// PyPy's `W_BaseDictMultiIterObject` is a GC object whose `w_dict` edge is
-/// traced.  Keep this auto-numbered because the fixed registration chain has
-/// grown past the historical slot 42.
+/// `BaseIteratorImplementation` is a GC object whose `w_dict` and
+/// `strategy` edges are traced. Keep this auto-numbered because the
+/// fixed registration chain has grown past the historical slot 42.
 pub static W_DICT_VIEW_ITERATOR_GC_TYPE_ID: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::auto();
 pub const W_DICT_VIEW_ITERATOR_OBJECT_SIZE: usize =
     std::mem::size_of::<W_BaseDictMultiIterObject>();
 
-pub const W_DICT_VIEW_ITERATOR_GC_PTR_OFFSETS: [usize; 1] = [DICT_VIEW_ITER_W_DICT_OFFSET];
+pub const W_DICT_VIEW_ITERATOR_GC_PTR_OFFSETS: [usize; 2] =
+    [DICT_VIEW_ITER_W_DICT_OFFSET, DICT_VIEW_ITER_STRATEGY_OFFSET];
 
 /// Reads the runtime-assigned dict-view iterator type id (stamped once at
 /// init by the JIT driver's GC registration); the value is not a build-time
@@ -7148,7 +7135,7 @@ pub fn dict_view_iterator_type_for_kind(kind: DictViewKind, reverse: bool) -> &'
 
 /// Allocate a fresh dict iterator capturing `w_dict`'s current length
 /// and active strategy. Mirrors `dictmultiobject.py
-/// W_BaseIteratorImplementation.__init__`:
+/// BaseIteratorImplementation.__init__`:
 ///
 /// ```python
 /// self.strategy = strategy
@@ -7186,8 +7173,7 @@ fn w_dict_view_iterator_new_direction(
     let startlen = unsafe { w_dict_len(crate::gc_roots::shadow_stack_get(dict_slot)) };
     let start_keys_version =
         unsafe { w_dict_keys_version(crate::gc_roots::shadow_stack_get(dict_slot)) };
-    let start_strategy_id =
-        unsafe { w_dict_strategy_id(crate::gc_roots::shadow_stack_get(dict_slot)) };
+    let strategy = unsafe { w_dict_strategy_ref(crate::gc_roots::shadow_stack_get(dict_slot)) };
     let value = W_BaseDictMultiIterObject {
         ob_header: PyObject {
             ob_type: tp as *const PyType,
@@ -7200,7 +7186,7 @@ fn w_dict_view_iterator_new_direction(
         slot: if reverse { usize::MAX } else { 0 },
         kind,
         reverse,
-        start_strategy_id,
+        strategy,
     };
     let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
         dict_view_iterator_gc_type_id(),
@@ -7310,16 +7296,13 @@ pub unsafe fn w_dict_view_iterator_set_slot(obj: PyObjectRef, value: usize) {
     }
 }
 
-/// `:807 self.strategy = strategy` — strategy id captured at iter()
-/// creation. Consumers compare it against the dict's current
-/// `w_dict_strategy_id` to detect strategy transitions
-/// (`dictmultiobject.py:829`).
+/// `BaseIteratorImplementation.strategy` captured at construction.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_BaseDictMultiIterObject`.
 #[inline]
-pub unsafe fn w_dict_view_iterator_get_start_strategy_id(obj: PyObjectRef) -> usize {
-    unsafe { (*(obj as *const W_BaseDictMultiIterObject)).start_strategy_id }
+pub unsafe fn w_dict_view_iterator_get_strategy(obj: PyObjectRef) -> &'static DictStrategyRef {
+    unsafe { (*(obj as *const W_BaseDictMultiIterObject)).strategy }
 }
 
 // `W_DictViewObject`

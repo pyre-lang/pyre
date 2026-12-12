@@ -23702,12 +23702,12 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
                 "dictionary keys changed during iteration".to_string(),
             ));
         }
-        let start_strategy_id = dv::w_dict_view_iterator_get_start_strategy_id(obj);
+        let start_strategy = dv::w_dict_view_iterator_get_strategy(obj);
         let kind = dv::w_dict_view_iterator_get_kind(obj);
         dv::w_dict_view_iterator_set_index(obj, index + 1);
         dv::w_dict_view_iterator_set_slot(obj, if reverse { slot } else { slot + 1 });
-        // `:829-841` strategy-transition handling.
-        let current_strategy_id = pyre_object::dictmultiobject::w_dict_strategy_id(dict);
+        // `_new_next` strategy-transition handling.
+        let current_strategy = pyre_object::dictmultiobject::w_dict_strategy_ref(dict);
         // `jit_w_tuple2` does not pin its arguments: `wraptuple2` →
         // `w_specialised_tuple_oo_new` stores the pointers it was given.
         // Keep the entry words on the shadow stack across `w_dict_lookup`
@@ -23715,10 +23715,10 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         let kv_base = pyre_object::gc_roots::pin_roots(&[k, v]);
         let mut k = pyre_object::gc_roots::shadow_stack_get(kv_base);
         let mut v = pyre_object::gc_roots::shadow_stack_get(kv_base + 1);
-        if start_strategy_id != current_strategy_id
+        if !std::ptr::eq(start_strategy, current_strategy)
             && matches!(kind, pyre_object::dictmultiobject::DictViewKind::Items)
         {
-            // `:837-841`: re-look-up the key on the new strategy;
+            // `_new_next`: re-look-up the key on the new strategy;
             // raise if it was removed during the transition.
             // Re-read `dict` after the entry pin: that normalize is a
             // safepoint when another mutator exists, and the walk slot
