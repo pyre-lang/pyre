@@ -1841,10 +1841,12 @@ fn descent_decline(
 ///
 /// The answer is a function of the published jitcode, `pc`, the remaining-CFG
 /// mode, and the optional entry array length — not of the live `MIFrame`
-/// boxes. `capture_resumedata` (`pyjitpl.py` / `resume.py`) therefore has
-/// no counterpart scan; pyre stores the bit on the op's owner
-/// (`PyJitCodePayload::helper_resume_scan_at`, the `liveness.py`
-/// `compute_liveness` / `JitCode.get_live_vars_info` shape).
+/// boxes. Upstream `capture_resumedata` (`pyjitpl.py`
+/// `MetaInterp.capture_resumedata` / `resume.py` `capture_resumedata`)
+/// numbers those boxes and has no such test; this scan is a pre-existing
+/// divergence. The memo lives on the owning payload
+/// (`PyJitCodePayload::helper_resume_scan_at`) in the same shape as
+/// `blackhole_resume_scans`, not in a `(pc, tag)` side table.
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
     pc: usize,

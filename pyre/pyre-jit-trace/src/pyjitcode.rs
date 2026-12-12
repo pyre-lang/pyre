@@ -421,12 +421,14 @@ struct BlackholeResumePcScan {
 
 /// Remaining-body blocker bits for one helper-resume CFG mode.
 ///
-/// `capture_resumedata` (`pyjitpl.py` / `resume.py`) numbers live `MIFrame`
-/// boxes and does not rescan helper bodies. Pyre's remaining-body bit is a
-/// static property of this assembled body after publication (`blackhole.py`
-/// `_resume_mainloop` / `reject_unresolved_call`), stored on the owner the
-/// same way `liveness.py` `compute_liveness` stores live-around on the
-/// jitcode. Mode 0 is CFG (`goto_if*` both arms, exception edges from every
+/// Memo of pyre's blackhole-executability scan (`blackhole.py`
+/// `_resume_mainloop` / `reject_unresolved_call`). Upstream
+/// `capture_resumedata` (`pyjitpl.py` `MetaInterp.capture_resumedata` /
+/// `resume.py` `capture_resumedata`) numbers live `MIFrame` boxes and has
+/// no such test; this is a pre-existing divergence. The memo lives on the
+/// owning payload in the same shape as
+/// [`PyJitCodePayload::blackhole_resume_scans`], not in a `(pc, tag)` side
+/// table. Mode 0 is CFG (`goto_if*` both arms, exception edges from every
 /// raising predecessor); 1 is must-execute; 2 is success-remaining.
 #[derive(Default)]
 struct HelperResumeModeCells {
@@ -816,13 +818,12 @@ impl PyJitCodePayload {
     /// Remaining-body helper-resume slot for the instruction that starts
     /// at `pc`.
     ///
+    /// Memo of pyre's blackhole-executability scan. Upstream
     /// `capture_resumedata` (`pyjitpl.py` `MetaInterp.capture_resumedata` /
-    /// `resume.py` `capture_resumedata`) numbers live `MIFrame` boxes with
-    /// no helper-body rescan. The remaining-body blocker bit is a function
-    /// of this published jitcode and that pc (`liveness.py`
-    /// `compute_liveness` / `JitCode.get_live_vars_info`), so it lives on
-    /// the op's owner rather than in a `(pc, tag)` side table. A jit pc
-    /// that is not an op start has no slot.
+    /// `resume.py` `capture_resumedata`) numbers live `MIFrame` boxes and has
+    /// no such test. The memo lives on this payload in the same shape as
+    /// [`Self::blackhole_resume_scans`], not in a `(pc, tag)` side table.
+    /// A jit pc that is not an op start has no slot.
     pub(crate) fn helper_resume_scan_at(&self, pc: usize) -> Option<&HelperResumePcScan> {
         let ops = self.decoded_ops();
         let i = ops.binary_search_by_key(&pc, |op| op.pc).ok()?;

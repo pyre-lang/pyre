@@ -7967,7 +7967,7 @@ impl PyPyJitDriver {
         // `PYRE_PORTAL_METATRACE=1`; skip the never-inlined probe on the
         // warm back-edge (`warmstate.py maybe_compile_and_run`).
         drop(pycode_root);
-        if portal_metatrace_enabled() {
+        let frame = if portal_metatrace_enabled() {
             let mut frame_root = FrameRoot::new(frame);
             let matched_cell = Some(resolved.clone());
             let green_key = resolved.cell_key().unwrap_or(green_key_hash);
@@ -7984,8 +7984,15 @@ impl PyPyJitDriver {
                 portal_diag_bump(1);
                 return true;
             }
+            // `gctransform/shadowstack.py`: every reference used after a
+            // collection point is reloaded from its root. Drop this root
+            // before `maybe_compile_and_run` pins its own.
+            let reloaded = frame_root.frame() as *mut PyFrame;
             drop(frame_root);
-        }
+            unsafe { &mut *reloaded }
+        } else {
+            frame
+        };
         let Some(loop_result) =
             maybe_compile_and_run(frame, resolved, next_instr, driver, info, &env)
         else {
@@ -16839,7 +16846,10 @@ fn maybe_compile_and_run(
     // existing frame root is enough until `bound_reached` / `EnterJitAssembler`.
     // `code_slot` is unused when the hook is absent
     // (`maybe_compile_and_run_step_on_driver`).
-    let step = driver.maybe_compile_and_run_step(resolved, 0, loop_header_pc, &[]);
+    // `warmstate.py maybe_compile_and_run` passes the cell it matched to
+    // `bound_reached(hash, cell, *args)`. Clone is one `Rc` bump on
+    // `ResolvedJitCell`; the original is the StartTracing arm's cell.
+    let step = driver.maybe_compile_and_run_step(resolved.clone(), 0, loop_header_pc, &[]);
     match step {
         (majit_metainterp::warmstate::HotResult::NotHot, _, _)
         | (majit_metainterp::warmstate::HotResult::AlreadyTracing, _, _) => None,
@@ -16849,15 +16859,7 @@ fn maybe_compile_and_run(
             if !backedge_frame_may_trace(frame_root.frame(), loop_header_pc, pycode_root.get()) {
                 return None;
             }
-            let is_being_profiled = frame_root.frame().get_is_being_profiled();
-            let pycode = pycode_root.get();
-            let green_key_hash = make_green_key(pycode, loop_header_pc, is_being_profiled);
-            let resolved = driver.resolve_jit_cell(
-                green_key_hash,
-                &majit_ir::pypyjit_greenargs(loop_header_pc, is_being_profiled, pycode as u64),
-                &majit_ir::PYPYJIT_GREEN_TYPES,
-            );
-            let green_key = resolved.cell_key().unwrap_or(green_key_hash);
+            let green_key = resolved.cell_key().unwrap_or(resolved.hash);
             static GEN_ENTRY_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *GEN_ENTRY_DIAG.get_or_init(|| std::env::var_os("PYRE_GEN_ENTRY_DIAG").is_some()) {
                 let code = unsafe { &*pyre_interpreter::pyframe_get_pycode(frame_root.frame()) };
