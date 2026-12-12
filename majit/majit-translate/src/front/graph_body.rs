@@ -1741,6 +1741,82 @@ mod tests {
         );
     }
 
+    /// Cross-crate non-generic BindingKey `id(&*p)`: the Call names the
+    /// same `FunctionDesc.cachedgraph` entry
+    /// `defining_crate_return_binding` analyzed (`FunctionReprBase.call`).
+    #[test]
+    fn cross_crate_binding_key_call_names_the_return_binding_cache_leaf() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_id_identity_f64_llbc(), &["id"]);
+        let caller = provider.lower_named_for_test(caller_id_identity_f64_llbc(), &["use_id"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut binding_calls: Vec<&str> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf.contains("__p0_sa_") {
+                binding_calls.push(leaf);
+            }
+        }
+        assert_eq!(
+            binding_calls.len(),
+            1,
+            "one cross-crate BindingKey Call; ops={:?} declared={:?}",
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            provider
+                .declared_funcobjs()
+                .iter()
+                .map(|decl| decl.path.segments.join("::"))
+                .collect::<Vec<_>>()
+        );
+        let leaf = binding_calls[0];
+        assert!(
+            !leaf.contains("__spec_"),
+            "Call names the harvest cache leaf; {leaf}"
+        );
+        let declared = provider.declared_funcobjs();
+        let mut id_binding: Vec<String> = declared
+            .iter()
+            .filter_map(|decl| decl.path.segments.last().cloned())
+            .filter(|name| name.contains("__p0_sa_"))
+            .collect();
+        id_binding.sort();
+        id_binding.dedup();
+        assert_eq!(
+            id_binding.len(),
+            1,
+            "one BindingKey graph for id; declared={:?} paths={:?}",
+            id_binding,
+            declared
+                .iter()
+                .map(|decl| decl.path.segments.join("::"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            id_binding[0], leaf,
+            "published graph is the Call target; leaf={leaf}"
+        );
+    }
+
     fn graph_return_kind(graph: &FunctionGraph) -> &'static str {
         use crate::model::ValueType;
         let mut saw_int = false;

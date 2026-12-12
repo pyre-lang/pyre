@@ -11832,15 +11832,17 @@ impl<'a> Lowering<'a> {
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
         let (types, const_generics) =
             crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
-        let harvest = path.rsplit("::").next().unwrap_or("fn").to_string();
-        // Non-generic BindingKey copies keep the harvest leaf
-        // (`specialize_argtype` analog). `spec_leaf` still suffixes
-        // `__spec_{hash}` with empty type args.
-        let leaf = if crate::front::clause_spec::decl_is_generic(fd) {
-            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, generics, self.llbc)
-        } else {
-            harvest
-        };
+        // `FunctionDesc.cachedgraph` / `FunctionReprBase.call`: the leaf
+        // `binding_cache_identity` puts on the BindingCacheKey is the
+        // graph this call names.
+        let leaf = crate::front::clause_spec::binding_cache_identity(
+            fd,
+            self.llbc,
+            bindings.clone(),
+            Some(generics),
+        )
+        .0
+        .leaf;
         spec.borrow_mut()
             .enqueue(crate::front::clause_spec::SpecRequest {
                 fn_id: fd.def_id,
@@ -11853,9 +11855,10 @@ impl<'a> Lowering<'a> {
         Some(spec_segments(self.llbc, fd, &leaf))
     }
 
-    /// `FunctionDesc.cachedgraph(key)` for an Opaque-imported generic:
-    /// the body lives on the defining crate, so the spec is declared
-    /// there under the leaf hashed from that crate's remapped generics.
+    /// `FunctionDesc.cachedgraph(key)` for an Opaque import: the body
+    /// lives on the defining crate, so the spec is declared there under
+    /// the leaf `binding_cache_identity` names from that crate's remapped
+    /// generics and remapped BindingKey (`FunctionReprBase.call`).
     fn enqueue_cross_crate_spec(
         &self,
         _fd: &FunDecl,
@@ -11913,13 +11916,14 @@ impl<'a> Lowering<'a> {
                 serde_json::Value::Array(trait_refs.clone()),
             );
             let remapped_generics = serde_json::Value::Object(generics);
-            let leaf = path.rsplit("::").next().unwrap_or("fn").to_string();
-            let leaf = crate::front::clause_spec::spec_leaf(
-                &leaf,
-                def_fd.def_id,
-                &remapped_generics,
+            let leaf = crate::front::clause_spec::binding_cache_identity(
+                def_fd,
                 def_llbc,
-            );
+                remapped_bindings.clone(),
+                Some(&remapped_generics),
+            )
+            .0
+            .leaf;
             // Un-postfixed leaf, same as same-crate `enqueue_spec`.
             // `apply_binding_key_to_call_target` names the BindingKey
             // graph (`FunctionDesc.specialize` / `cachedgraph`).
