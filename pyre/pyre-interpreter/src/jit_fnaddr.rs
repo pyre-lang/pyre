@@ -4102,21 +4102,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "w_dict_new",
         pyre_object::dictmultiobject::w_dict_new
     );
-    // `dictmultiobject.py create_empty_unicode_key_dict` residualises as
-    // `r_dict` / `ll_newdict` (`rordereddict.py`). Zero-arg `fn() -> GCREF`
-    // so the storage-box malloc resolves; the payload-by-value
-    // `gc_alloc_young_storage_box` graph does not fit a residual slot.
-    pa0!(
-        &mut entries,
-        "pyre_object::dictmultiobject::create_empty_unicode_key_dict",
-        "pyre_object::create_empty_unicode_key_dict",
-        pyre_object::dictmultiobject::create_empty_unicode_key_dict,
-    );
-    p0!(
-        &mut entries,
-        "create_empty_unicode_key_dict",
-        pyre_object::dictmultiobject::create_empty_unicode_key_dict
-    );
     // `w_dict_new_instance` is `#[dont_look_inside]` (it dispatches through the
     // `MAKE_INSTANCE_DICT_HOOK` fn-pointer cell); bind its zero-arg
     // `fn() -> PyObjectRef` so the residual call resolves, mirroring `w_dict_new`.

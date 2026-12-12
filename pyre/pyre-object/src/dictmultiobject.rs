@@ -1566,17 +1566,22 @@ dict_storage_gc_type_id!(
 );
 
 /// `dictmultiobject.py create_empty_unicode_key_dict` — the empty
-/// `r_dict(unicode_eq, unicode_hash)` (`rordereddict.py ll_newdict`).
-/// `gc_alloc_young_storage_box` takes the `RDict` payload by value, which does
-/// not fit a residual argument slot, so the residual boundary is this zero-arg
-/// graph.
-#[majit_macros::dont_look_inside]
-#[inline(never)]
+/// `r_dict(unicode_eq, unicode_hash)`, a nursery `dicttable`
+/// (`rordereddict.py ll_newdict`: malloc + field stores).
 pub fn create_empty_unicode_key_dict() -> GCREF {
-    crate::gc_storage::gc_alloc_young_storage_box(
-        object_dict_storage_new(),
+    let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
         object_dict_storage_gc_type_id(),
-    ) as GCREF
+        OBJECT_DICT_STORAGE_SIZE,
+    );
+    let d = if raw.is_null() {
+        crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<ObjectDictStorage>()
+    } else {
+        raw as *mut ObjectDictStorage
+    };
+    unsafe {
+        crate::rordereddict::rdict_ll_newdict_in_place(d);
+    }
+    d as GCREF
 }
 dict_storage_gc_type_id!(
     INT_DICT_STORAGE_GC_TYPE_ID,
@@ -9294,25 +9299,7 @@ impl DictStrategy for UnicodeDictStrategy {
     }
 
     fn get_empty_storage(&self) -> GCREF {
-        // `dictmultiobject.py create_empty_unicode_key_dict`
-        // returns an empty `r_dict(unicode_eq, unicode_hash)`, a nursery
-        // `dicttable`. `ll_newdict`: malloc + field stores.
-        let tid = crate::dictmultiobject::object_dict_storage_gc_type_id();
-        let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
-            tid,
-            crate::dictmultiobject::OBJECT_DICT_STORAGE_SIZE,
-        );
-        let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<
-                crate::dictmultiobject::ObjectDictStorage,
-            >()
-        } else {
-            raw as *mut crate::dictmultiobject::ObjectDictStorage
-        };
-        unsafe {
-            crate::rordereddict::rdict_ll_newdict_in_place(d);
-        }
-        d as GCREF
+        crate::dictmultiobject::create_empty_unicode_key_dict()
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.getitem`.
