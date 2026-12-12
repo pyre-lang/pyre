@@ -36413,6 +36413,51 @@ mod tests {
     }
 
     #[test]
+    fn positional_overlay_projects_its_option_payload_before_layout() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        for shape in [
+            "Tuple<Option<*mut PyObject>,core::option::Option<*mut PyObject>>",
+            "Array<Option<PyObjectRef>;2>",
+        ] {
+            let (rows, _) = crate::front::mir::positional_shape_metadata(shape).unwrap();
+            let fields: Vec<_> = rows.into_iter().map(|row| (row.name, row.ty)).collect();
+            let layout = StructLayout::from_type_strings(
+                &fields,
+                &empty,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &empty,
+                &Default::default(),
+            );
+            assert_eq!(layout.fields.len(), 2);
+            for (index, field) in layout.fields.iter().enumerate() {
+                assert_eq!(
+                    (field.offset, field.flag, field.field_type, field.size),
+                    (index * word, ArrayFlag::Pointer, Type::Ref, word),
+                    "{shape}",
+                );
+            }
+        }
+        // Result::Ok and ControlFlow::Continue shells use this same
+        // projection; do not classify the original Rust declaration as
+        // a pointer merely because it spells the same payload.
+        let spelling = "core::option::Option<*mut PyObject>";
+        assert_eq!(
+            crate::front::mir::positional_field_type(spelling),
+            "*mut PyObject"
+        );
+        assert_eq!(
+            get_type_flag_known(spelling, &empty),
+            Some((ArrayFlag::Struct, Type::Int, 2 * word))
+        );
+    }
+
+    #[test]
     fn erased_optional_frame_anchor_is_a_gc_pointer_field() {
         use crate::front::mir::frame_anchor::field_spelling_frame_ptr;
         use majit_ir::descr::ArrayFlag;

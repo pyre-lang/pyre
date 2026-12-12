@@ -2654,7 +2654,11 @@ fn enum_variant_instance_field_offsets(
             // of that STRUCT field). A TypeVar has no recorded size, so
             // occupying stays the interned InstanceRepr word
             // (`rclass.py` `_setup_repr`).
-            record_declared_field_size(&mut field_offsets, &fname, &field.ty, llbc);
+            if explicit_sum_shell && tyref_is_charon_tagged_option_of_raw_ptr(&field_ty, llbc) {
+                field_offsets.set_type_size(&fname, word);
+            } else {
+                record_declared_field_size(&mut field_offsets, &fname, &field.ty, llbc);
+            }
             field_offsets.insert(fname, off);
         }
     }
@@ -2820,6 +2824,14 @@ fn ensure_enum_variant_instance_layout(
             }
             continue;
         }
+        // This per-instance layout replaces the template's layout when
+        // lowering stamps the concrete variant. It describes the translated
+        // sum shell, not the Rust payload's tag+pointer representation.
+        let concrete = if explicit_sum_shell {
+            positional_nullable_pointer_type(&concrete).unwrap_or(concrete)
+        } else {
+            concrete
+        };
         occupying.push(field_decl_row(i, field, concrete));
     }
     if occupying.is_empty() {
@@ -6958,6 +6970,18 @@ pub(crate) fn shaped_array_parts(shape: &str) -> Option<(&str, usize)> {
     Some((item, len.trim().parse().ok()?))
 }
 
+fn positional_nullable_pointer_type(ty: &str) -> Option<String> {
+    if !crate::front::result_exc::option_of_thin_raw_ptr_spelling(ty) {
+        return None;
+    }
+    let payload = crate::front::result_exc::option_spelling_payload(ty)?.trim();
+    if payload.rsplit("::").next() == Some("PyObjectRef") {
+        Some("*mut PyObject".to_string())
+    } else {
+        Some(payload.to_string())
+    }
+}
+
 /// Low-level field spelling of one positional `__pos_N` item.
 ///
 /// `TupleRepr` stores an instance as one GC pointer, so a nominal item is
@@ -6966,6 +6990,14 @@ pub(crate) fn shaped_array_parts(shape: &str) -> Option<(&str, usize)> {
 /// turn that item into a word-sized reference.
 pub(crate) fn positional_field_type(ty: &str) -> String {
     let ty = ty.trim();
+    // The producer of a TupleRepr or explicit sum shell stores its
+    // nullable SSA pointer, not the host Rust Option tag and payload
+    // (`rtuple.py TupleRepr`, `rclass.py InstanceRepr.convert_const`).
+    // Publish that pointer as the field type; declared Rust fields
+    // bypass this projection and retain their native Option layout.
+    if let Some(payload) = positional_nullable_pointer_type(ty) {
+        return payload;
+    }
     let value_type = tuple_field_value_type(ty);
     let inline_array = ty.starts_with('[') && ty.ends_with(']');
     if matches!(value_type, ValueType::Ref(_))
@@ -9656,7 +9688,13 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 enum_layout.as_ref().and_then(|l| l.field_offset(vidx, i))
                             };
                             if let Some(off) = field_offset {
-                                record_declared_field_size(&mut voffsets, &fname, &f.ty, llbc);
+                                if explicit_sum_shell
+                                    && positional_nullable_pointer_type(&row_ty).is_some()
+                                {
+                                    voffsets.set_type_size(&fname, word);
+                                } else {
+                                    record_declared_field_size(&mut voffsets, &fname, &f.ty, llbc);
+                                }
                                 voffsets.insert(fname.clone(), off);
                             }
                             // `rtuple.py TupleRepr` / `rclass.py InstanceRepr`
