@@ -619,62 +619,21 @@ pub fn w_str_from_wtf8_managed(value: Wtf8Buf) -> PyObjectRef {
     w_str_from_wtf8_managed_borrowed(&value)
 }
 
-/// Nursery `str` from borrowed WTF-8. `objspace.py` `newutf8` copies the bytes
-/// once into the STR payload (`rstr.mallocstr`); the caller keeps its buffer.
-/// Residualised (`@dont_look_inside`), matching `w_str_from_codepoint` and
-/// `w_str_slice_codepoints`: allocates via raw `try_gc_alloc_nursery_raw` and
-/// loops over UTF-8 codepoints.
-#[majit_macros::dont_look_inside]
+/// Nursery `str` from borrowed WTF-8. `objspace.py` `newtext`:
+/// `lgt = rutf8.codepoints_in_utf8(s)` then `W_UnicodeObject(s, lgt)`,
+/// which is `newutf8` (`w_str_from_storage_and_length`). The borrowed
+/// buffer is copied once into a STR payload (`rstr.mallocstr`) before
+/// that wrap; the caller keeps its own buffer.
 pub fn w_str_from_wtf8_managed_borrowed(value: &Wtf8) -> PyObjectRef {
     if !crate::gc_interp::enabled() || lowlevel_str_gc_type_id() == 0 {
         return w_str_from_wtf8_ref(value);
     }
-    let byte_len = value.len();
-    // `objspace.py` `newtext` stores `rutf8.codepoints_in_utf8`.
-    let char_len = utf8_codepoint_len(value);
-    // The STR payload is a live GC child with no heap edge until the header
-    // is written.  Pin it (and the class word `get_instantiate` may allocate)
-    // across the header malloc, then remember the old-to-young edge — the
-    // same bracket `w_str_from_storage` / `build_bytes` already use.
-    let _roots = crate::gc_roots::push_roots();
-    let value = alloc_utf8_payload(value.as_bytes(), true);
-    if value.is_null() {
+    let length = crate::rutf8::codepoints_in_utf8(value, 0, value.len());
+    let payload = alloc_utf8_payload(value.as_bytes(), true);
+    if payload.is_null() {
         return crate::PY_NULL;
     }
-    let value_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(value as PyObjectRef);
-    let class_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(get_instantiate(&STR_TYPE));
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(W_UNICODE_GC_TYPE_ID, W_UNICODE_OBJECT_SIZE);
-    let value = crate::gc_roots::shadow_stack_get(value_slot) as *mut UnicodeValueStorage;
-    let unicode = W_UnicodeObject {
-        ob_header: PyObject {
-            ob_type: &STR_TYPE as *const PyType,
-            w_class: crate::gc_roots::shadow_stack_get(class_slot),
-        },
-        value,
-        byte_len,
-        len: char_len,
-        index_storage: std::ptr::null_mut(),
-        hash: 0,
-    };
-    if raw.is_null() {
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return crate::PY_NULL;
-        }
-        // Header alloc failed after the value box: rebuild a fully immortal
-        // string rather than pair a `malloc_typed` header with a GC value box it
-        // cannot grey. `gc_alloc_storage_box` may have returned a GC-owned
-        // pointer (its doc forbids `Box::from_raw` on that — the sweep reclaims
-        // it), so copy the bytes out and abandon the box instead of freeing it.
-        let recovered = unsafe { utf8_payload_wtf8(value).to_owned() };
-        return w_str_from_wtf8_immortal(recovered);
-    }
-    unsafe {
-        std::ptr::write(raw as *mut W_UnicodeObject, unicode);
-    }
-    crate::gc_hook::try_gc_write_barrier_managed(raw);
-    raw as PyObjectRef
+    w_str_from_storage_and_length(payload, length)
 }
 
 /// Allocate a dynamic exact string at a terminal, GC-safe return site.

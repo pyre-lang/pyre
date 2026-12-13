@@ -16178,6 +16178,81 @@ fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
 }
 
 #[test]
+fn w_str_from_wtf8_managed_borrowed_jitcode_is_the_newtext_leaf() {
+    // `objspace.py` `newtext`: `rutf8.codepoints_in_utf8` then
+    // `W_UnicodeObject(s, lgt)` (`newutf8` / `w_str_from_storage_and_length`).
+    let name = "pyre_object::unicodeobject::w_str_from_wtf8_managed_borrowed";
+    let jc = crate::jitcode_runtime::pathed_jitcode(name)
+        .or_else(|| crate::jitcode_runtime::named_jitcode("w_str_from_wtf8_managed_borrowed"))
+        .expect("w_str_from_wtf8_managed_borrowed must be a discovered jitcode");
+    let _body = jc
+        .try_body()
+        .expect("w_str_from_wtf8_managed_borrowed body must be assembled");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .map(|op| op.opname)
+        .collect();
+    eprintln!("{name} {} ops: {ops:?}", ops.len());
+    let relocs: Vec<&str> = jc
+        .reloc_consts_i
+        .iter()
+        .filter_map(|reloc| match &reloc.kind {
+            majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("{name} residual fnaddrs: {relocs:?}");
+    let has_new_with_vtable = ops.iter().any(|op| *op == "new_with_vtable");
+    let newutf8_ops: Vec<&str> = crate::jitcode_runtime::newutf8_jitcode()
+        .map(|n| {
+            crate::jitcode_runtime::decoded_ops(&n.code)
+                .map(|op| op.opname)
+                .collect()
+        })
+        .unwrap_or_default();
+    let inlined_newutf8 = ops
+        .iter()
+        .any(|op| op.starts_with("inline_call_") && op.ends_with("_r"))
+        && newutf8_ops.iter().any(|op| *op == "new_with_vtable");
+    assert!(
+        has_new_with_vtable || inlined_newutf8,
+        "{name} must record new_with_vtable (body or inlined newutf8); ops={ops:?} newutf8={newutf8_ops:?}"
+    );
+    assert!(
+        relocs.iter().any(|p| p.contains("codepoints_in_utf8")),
+        "{name} must residualise codepoints_in_utf8; relocs={relocs:?} ops={ops:?}"
+    );
+    let runtime = crate::jitcode_runtime::get_runtime_jitcode_by_index(jc.index());
+    let mut saw_elidable_codepoints = false;
+    for op in crate::jitcode_runtime::decoded_ops(&jc.code) {
+        if !op.opname.starts_with("residual_call") {
+            continue;
+        }
+        let debug = crate::jitcode_runtime::call_op_effect_debug(&jc.code, &op, runtime.as_deref());
+        eprintln!("  residual {} {debug}", op.opname);
+        let ee = crate::jitcode_runtime::call_op_extraeffect(&jc.code, &op, runtime.as_deref());
+        let elidable = matches!(
+            ee,
+            Some(majit_ir::ExtraEffect::ElidableCannotRaise)
+                | Some(majit_ir::ExtraEffect::ElidableCanRaise)
+                | Some(majit_ir::ExtraEffect::ElidableOrMemoryError)
+        );
+        if elidable {
+            saw_elidable_codepoints = true;
+        }
+    }
+    assert!(
+        saw_elidable_codepoints,
+        "{name} codepoints_in_utf8 must be an elidable residual_call; ops={ops:?} relocs={relocs:?}"
+    );
+    assert!(
+        !relocs
+            .iter()
+            .any(|p| p.contains("try_gc_alloc_nursery_raw")),
+        "{name} must not residualise try_gc_alloc_nursery_raw; relocs={relocs:?} ops={ops:?}"
+    );
+}
+
+#[test]
 fn build_iterators_from_args_one_item_list_is_the_newlist_leaf() {
     // `functional.py build_iterators_from_args` length-1 arm is
     // `rlist.py ll_newlist` / `jtransform.py do_fixed_newlist` of count 1,
