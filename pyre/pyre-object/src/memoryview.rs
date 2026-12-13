@@ -75,25 +75,22 @@ pub fn bufferview_alloc(view: BufferView) -> *const BufferView {
     Box::into_raw(Box::new(view)) as *const BufferView
 }
 
-/// Allocate the `W_MemoryView` header in GC old-gen with no view attached
-/// yet (mirrors `w_set_new` allocating an empty body).
+/// Allocate the `W_MemoryView` header with no view attached yet.
 ///
-/// Old-gen (`try_gc_alloc_stable`, non-moving mark-sweep) so the object
-/// carries `TRACK_YOUNG_PTRS` and `memoryview_object_custom_trace` runs on a
-/// minor collection once the header sits in the remembered set — without
-/// that, the managed `format` / `shape` / `strides` objects reachable only
-/// through the view's off-heap box would be swept.  Allocating the header
-/// *before* the ref-bearing box keeps no half-built box alive across the
-/// collection this call may trigger: the caller re-reads its pinned refs
-/// from the shadow stack (post-relocation) and attaches the box with
-/// [`w_memoryview_set_view`].  Falls back to `malloc_typed` when no GC hook
-/// is installed (unit tests).
-/// Residualised (`@dont_look_inside`) because it allocates via raw
-/// `try_gc_alloc_nursery_raw` rather than `NewWithVtable`; looking inside
-/// would let `jtransform.rs rewrite_op_setfield` drop the `ob_type` store.
-#[majit_macros::dont_look_inside]
+/// `memoryobject.py` `W_MemoryView.__init__`. `malloc_typed_managed` so
+/// `fuse_boxing_alloc` (`model.rs`) emits `new_with_vtable`;
+/// `try_gc_alloc_nursery_raw` residualises (`dont_look_inside`). The
+/// no-collect nursery bump (`try_gc_alloc`) may spill old-gen; the
+/// allocator's write barrier then puts the header in the remembered set so
+/// `memoryview_object_custom_trace` runs on a minor collection. Allocating
+/// the header *before* the ref-bearing box keeps no half-built box alive
+/// across a later collecting call: the caller re-reads its pinned refs
+/// from the shadow stack and attaches the box with [`w_memoryview_set_view`].
+/// Falls back to `malloc_typed` when no GC hook is installed (unit tests);
+/// `gc_alloc_failed_pending` returns null (`malloc_typed_managed`).
+#[inline(never)]
 pub fn w_memoryview_alloc_header(released: bool, owns_export: bool) -> PyObjectRef {
-    let payload = W_MemoryView {
+    crate::lltype::malloc_typed_managed(W_MemoryView {
         ob: PyObject {
             ob_type: &MEMORYVIEW_TYPE as *const PyType,
             w_class: crate::pyobject::get_instantiate(&MEMORYVIEW_TYPE),
@@ -105,26 +102,7 @@ pub fn w_memoryview_alloc_header(released: bool, owns_export: bool) -> PyObjectR
         w_weakreflifeline: PY_NULL,
         restricted: false,
         owns_export,
-    };
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
-        <W_MemoryView as crate::lltype::GcType>::type_id(),
-        <W_MemoryView as crate::lltype::GcType>::SIZE,
-    );
-    if !raw.is_null() {
-        unsafe { std::ptr::write(raw as *mut W_MemoryView, payload) };
-        // Nursery-full spill lands in old-gen with TRACK_YOUNG_PTRS still
-        // set (`spill_to_oldgen_or_null`). `w_class` is an old-gen type.
-        crate::gc_hook::try_gc_write_barrier_managed(raw);
-        raw as PyObjectRef
-    } else {
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            // W_MemoryView.__init__ / copy: a refused header is fatal; NoRoute
-            // still uses the host fallback.
-            crate::gc_hook::gc_alloc_failed(<W_MemoryView as crate::lltype::GcType>::SIZE);
-        } else {
-            crate::lltype::malloc_typed(payload) as PyObjectRef
-        }
-    }
+    }) as PyObjectRef
 }
 
 /// Allocate CPython's `_buffer_wrapper(mv, obj)`, rooting both constructor

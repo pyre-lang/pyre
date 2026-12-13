@@ -2988,6 +2988,9 @@ fn internal_memoryview_at(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inte
     let _ = roots.pin_root(pyre_object::w_str_new_managed("B"));
     let w_obj = pyre_object::w_none();
     let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+    }
     let mv_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(mv);
     let view = pyre_object::bufferview::BufferView::Raw {

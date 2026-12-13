@@ -3547,6 +3547,184 @@ static W_CELL_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     )
 });
 
+/// `generator.py GeneratorIterator` / `Coroutine` / `AsyncGenerator` share
+/// one Rust STRUCT (`GeneratorIterator`) with three typeptrs. One SizeDescr
+/// (`descr.py get_size_descr`; `heaptracker.py` one descr per STRUCT); the
+/// group names `GENERATOR_TYPE`, and `fuse_boxing_alloc` captures the
+/// constructor `ob_type` into `NewWithVtable.vtable`, the `W_DictViewObject`
+/// shape. `GeneratorOrCoroutine._immutable_fields_ = ['pycode']`.
+static W_GENERATOR_ITERATOR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    use pyre_object::generator::{
+        GeneratorIterator, W_GENERATOR_GC_TYPE_ID, W_GENERATOR_OBJECT_SIZE,
+    };
+    let r = |key, offset| (key, offset, WORD, Type::Ref, false, false, false);
+    let b = |key, offset| {
+        (
+            key,
+            offset,
+            std::mem::size_of::<bool>(),
+            Type::Int,
+            false,
+            false,
+            false,
+        )
+    };
+    build_object_descr_group_with_def_path(
+        W_GENERATOR_OBJECT_SIZE,
+        W_GENERATOR_GC_TYPE_ID,
+        &pyre_object::generator::GENERATOR_TYPE as *const _ as usize,
+        &[
+            r(
+                "frame_ptr",
+                std::mem::offset_of!(GeneratorIterator, frame_ptr),
+            ),
+            (
+                "pycode",
+                std::mem::offset_of!(GeneratorIterator, pycode),
+                WORD,
+                Type::Ref,
+                false,
+                true,
+                false,
+            ),
+            b("started", std::mem::offset_of!(GeneratorIterator, started)),
+            b(
+                "exhausted",
+                std::mem::offset_of!(GeneratorIterator, exhausted),
+            ),
+            b("running", std::mem::offset_of!(GeneratorIterator, running)),
+            r("name", std::mem::offset_of!(GeneratorIterator, name)),
+            r(
+                "qualname",
+                std::mem::offset_of!(GeneratorIterator, qualname),
+            ),
+            r(
+                "cr_origin",
+                std::mem::offset_of!(GeneratorIterator, cr_origin),
+            ),
+            b(
+                "warned_unawaited",
+                std::mem::offset_of!(GeneratorIterator, warned_unawaited),
+            ),
+            r(
+                "saved_exc_value",
+                std::mem::offset_of!(GeneratorIterator, saved_exc_value),
+            ),
+            r(
+                "previous_gen_or_coroutine",
+                std::mem::offset_of!(GeneratorIterator, previous_gen_or_coroutine),
+            ),
+            b(
+                "hooks_inited",
+                std::mem::offset_of!(GeneratorIterator, hooks_inited),
+            ),
+            b(
+                "ag_running",
+                std::mem::offset_of!(GeneratorIterator, ag_running),
+            ),
+            r(
+                "w_finalizer",
+                std::mem::offset_of!(GeneratorIterator, w_finalizer),
+            ),
+            r(
+                "lifeline",
+                std::mem::offset_of!(GeneratorIterator, lifeline),
+            ),
+            (
+                "PyObject.w_class",
+                pyre_object::pyobject::W_CLASS_OFFSET,
+                WORD,
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+        ],
+        "GeneratorIterator",
+        "generator::GeneratorIterator",
+    )
+});
+
+/// `memoryobject.py W_MemoryView` fields. No `_immutable_fields_`.
+/// `w_weakreflifeline` is `make_weakref_descr` `_lifeline_`. `view` is
+/// `*const BufferView`, a raw host address (`bufferview_alloc` =
+/// `Box::into_raw`; `history.getkind` of `Ptr` whose `TO._gckind ==
+/// 'raw'` is `"int"`; `get_type_flag` FLAG_UNSIGNED).
+static W_MEMORYVIEW_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    build_object_descr_group_with_def_path(
+        std::mem::size_of::<pyre_object::memoryview::W_MemoryView>(),
+        <pyre_object::memoryview::W_MemoryView as pyre_object::lltype::GcType>::type_id(),
+        &pyre_object::memoryview::MEMORYVIEW_TYPE as *const _ as usize,
+        &[
+            (
+                "view",
+                std::mem::offset_of!(pyre_object::memoryview::W_MemoryView, view),
+                WORD,
+                Type::Int,
+                false,
+                false,
+                false,
+            ),
+            (
+                "w_hash",
+                std::mem::offset_of!(pyre_object::memoryview::W_MemoryView, w_hash),
+                std::mem::size_of::<i64>(),
+                Type::Int,
+                true,
+                false,
+                false,
+            ),
+            (
+                "released",
+                std::mem::offset_of!(pyre_object::memoryview::W_MemoryView, released),
+                std::mem::size_of::<bool>(),
+                Type::Int,
+                false,
+                false,
+                false,
+            ),
+            (
+                "exports",
+                std::mem::offset_of!(pyre_object::memoryview::W_MemoryView, exports),
+                std::mem::size_of::<i64>(),
+                Type::Int,
+                true,
+                false,
+                false,
+            ),
+            (
+                "w_weakreflifeline",
+                std::mem::offset_of!(pyre_object::memoryview::W_MemoryView, w_weakreflifeline),
+                WORD,
+                Type::Ref,
+                false,
+                false,
+                false,
+            ),
+            (
+                "restricted",
+                std::mem::offset_of!(pyre_object::memoryview::W_MemoryView, restricted),
+                std::mem::size_of::<bool>(),
+                Type::Int,
+                false,
+                false,
+                false,
+            ),
+            (
+                "owns_export",
+                std::mem::offset_of!(pyre_object::memoryview::W_MemoryView, owns_export),
+                std::mem::size_of::<bool>(),
+                Type::Int,
+                false,
+                false,
+                false,
+            ),
+        ],
+        "W_MemoryView",
+        "memoryview::W_MemoryView",
+    )
+});
+
 /// `descriptor.py W_Super` field layout — `w_starttype`, `w_objtype`,
 /// `w_self`, plus the inherited header `PyObject.w_class`.
 ///
@@ -18387,6 +18565,12 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     }),
     ("nestedscope::Cell", || {
         LazyLock::force(&W_CELL_DESCR_GROUP);
+    }),
+    ("generator::GeneratorIterator", || {
+        LazyLock::force(&W_GENERATOR_ITERATOR_DESCR_GROUP);
+    }),
+    ("memoryview::W_MemoryView", || {
+        LazyLock::force(&W_MEMORYVIEW_DESCR_GROUP);
     }),
     ("descriptor::W_Super", || {
         LazyLock::force(&W_SUPER_DESCR_GROUP);

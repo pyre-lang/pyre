@@ -214,10 +214,8 @@ impl W_BufferedRandom {
         // bare address, so the owner is rooted here instead.
         let _ = pyre_object::gc_roots::pin_root(w_owner);
         let window_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(crate::builtins::w_memoryview_new_raw_window(
-            dest as usize,
-            length,
-        ));
+        let window = crate::builtins::w_memoryview_new_raw_window(dest as usize, length)?;
+        let _ = pyre_object::gc_roots::pin_root(window);
         let raw_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(Self::from_slot(slot).w_raw);
         let outcome = super::call_method_result(

@@ -16052,6 +16052,47 @@ fn itertools_constructor_jitcodes_are_new_with_vtable() {
 }
 
 #[test]
+fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
+    // `generator.py` `GeneratorIterator` / `Coroutine` / `AsyncGenerator`
+    // and `memoryobject.py` `W_MemoryView.__init__` have no JIT hint.
+    // `malloc_typed_managed` + `fuse_boxing_alloc` records
+    // `new_with_vtable` + setfields, matching `w_zip_allocate`.
+    // `w_memoryview_alloc_header` is a callee of harvested memoryview
+    // methods. The three generator constructors live only under
+    // `initialize_as_generator`, which the prepass does not take as a
+    // graph; when they are harvested they must be the same shape, not
+    // `try_gc_alloc_nursery_raw`.
+    let required = ["pyre_object::memoryview::w_memoryview_alloc_header"];
+    let optional = [
+        "pyre_object::generator::w_generator_new",
+        "pyre_object::generator::w_coroutine_new",
+        "pyre_object::generator::w_async_generator_new",
+    ];
+    for name in required.iter().chain(optional.iter()) {
+        let Some(jc) = crate::jitcode_runtime::pathed_jitcode(name) else {
+            assert!(
+                optional.contains(name),
+                "{name} must be a discovered jitcode"
+            );
+            eprintln!("{name} not in the prepass callee set");
+            continue;
+        };
+        let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+            .map(|op| op.opname)
+            .collect();
+        eprintln!("{name} {} ops: {ops:?}", ops.len());
+        assert!(
+            ops.iter().any(|op| *op == "new_with_vtable"),
+            "{name} must box via new_with_vtable; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.contains("residual")),
+            "{name} must not residualise try_gc_alloc_nursery_raw; ops={ops:?}"
+        );
+    }
+}
+
+#[test]
 fn build_iterators_from_args_one_item_list_is_the_newlist_leaf() {
     // `functional.py build_iterators_from_args` length-1 arm is
     // `rlist.py ll_newlist` / `jtransform.py do_fixed_newlist` of count 1,

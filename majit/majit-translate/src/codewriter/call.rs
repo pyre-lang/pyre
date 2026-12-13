@@ -7345,8 +7345,23 @@ impl CallControl {
         // `<…>`, so peel with `strip_generic_args` rather than looking the
         // suffix up as its own class.
         let stripped = majit_ir::descr::strip_generic_args(owner);
-        if stripped.as_ref() != owner {
-            return self.rank_for_owner_spelling(stripped.as_ref(), field_name);
+        if stripped.as_ref() != owner
+            && let Some(rank) = self.rank_for_owner_spelling(stripped.as_ref(), field_name)
+        {
+            return Some(rank);
+        }
+        // An enum variant owner `X::Variant` inherits `_immutable_fields_` of
+        // `X` (`ClassDesc.get_param` walks the MRO).
+        let variant_root = if stripped.as_ref() != owner {
+            stripped.as_ref()
+        } else {
+            owner
+        };
+        if let Some((enum_owner, _)) = variant_root.rsplit_once("::")
+            && !enum_owner.is_empty()
+            && let Some(rank) = self.rank_for_owner_spelling(enum_owner, field_name)
+        {
+            return Some(rank);
         }
         None
     }
@@ -22052,6 +22067,30 @@ mod tests {
         );
         assert_eq!(
             cc.field_immutability(Some("other::CodeObject<ConstantData>"), "varnames"),
+            None
+        );
+    }
+
+    /// `ClassDesc.get_param` walks the MRO, so an enum variant owner
+    /// `X::Variant` inherits `_immutable_fields_` of `X`.
+    #[test]
+    fn field_immutability_enum_variant_inherits_enum_class() {
+        use crate::model::ImmutableRank;
+        let mut cc = CallControl::new();
+        cc.immutable_fields_by_struct.insert(
+            "bufferview::BufferView".to_string(),
+            vec![("w_obj".to_string(), ImmutableRank::Immutable)],
+        );
+        assert_eq!(
+            cc.field_immutability(Some("bufferview::BufferView::Simple"), "w_obj"),
+            Some(ImmutableRank::Immutable)
+        );
+        assert_eq!(
+            cc.field_immutability(Some("bufferview::BufferView"), "w_obj"),
+            Some(ImmutableRank::Immutable)
+        );
+        assert_eq!(
+            cc.field_immutability(Some("other::BufferView::Simple"), "w_obj"),
             None
         );
     }
