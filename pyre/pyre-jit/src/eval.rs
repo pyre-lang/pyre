@@ -7929,20 +7929,13 @@ impl PyPyJitDriver {
         if jit_is_off() {
             return false;
         }
-        // The translated marker signature retains the red `frame` name; the
-        // untranslated warm-state path reloads it through the shadow-stack
-        // root below after possible collection points.
-        // `interp_jit.py` `PyFrame.jump_absolute` emits the backward-edge
-        // marker without consulting a user-bytecode graph.
-        // Pin before `w_code_get_ptr` / the green hash: `hash_whatever(Ref)`
-        // may allocate a nursery shadow (`incminimark.py _find_shadow`), and
-        // a copied wrapper would go stale (`gctransform/shadowstack.py`).
-        // Address the red frame by slot so this pin can stay on top across
-        // `maybe_compile_and_run`; `FrameView::reload` would otherwise read
-        // the wrapper as a `PyFrame`.
-        let mut frame_root = FrameRoot::new(frame);
-        let pycode_root = PortalPycodeRoot::pin(frame_root.frame().pycode);
         let _ = pycode;
+        // `eval_loop_jit` CloseLoop already roots the frame (`root_slot`).
+        // Pin pycode across `hash_whatever(Ref)` (`incminimark.py _find_shadow`).
+        // NotHot is `JitCounter.tick` (`counter.py tick`) and does not collect,
+        // so the extra `FrameRoot` waits for `bound_reached` / `EnterJitAssembler`
+        // (`warmstate.py maybe_compile_and_run`).
+        let pycode_root = PortalPycodeRoot::pin(frame.pycode);
         let code_ptr = unsafe {
             pyre_interpreter::w_code_get_ptr(pycode_root.get() as pyre_object::PyObjectRef)
         };
@@ -7965,41 +7958,44 @@ impl PyPyJitDriver {
             &majit_ir::pypyjit_greenargs(next_instr, is_being_profiled, pycode_root.get() as u64),
             &majit_ir::PYPYJIT_GREEN_TYPES,
         );
-        let matched_cell = Some(resolved.clone());
-        let green_key = resolved.cell_key().unwrap_or(green_key_hash);
         // Safe to tally here and nowhere upstream of it: `jtransform` rewrites
         // the `can_enter_jit` call into the `loop_header` operation, so this
         // body is never part of a traced graph.  See `PORTAL_DIAG_LABELS`.
         portal_diag_bump(0);
-        // `drive_portal_metatrace` reloads the top slot as the frame.
+        // `drive_portal_metatrace` reloads the top slot as the frame, so the
+        // pycode pin must drop first. The probe is off unless
+        // `PYRE_PORTAL_METATRACE=1`; skip the never-inlined probe on the
+        // warm back-edge (`warmstate.py maybe_compile_and_run`).
         drop(pycode_root);
-        if let Some(result) = portal_metatrace_maybe(
-            driver,
-            info,
-            &env,
-            green_key,
-            matched_cell,
-            next_instr,
-            frame_root.frame() as *mut PyFrame,
-        ) {
-            set_pending_loop_exit(ec, result);
-            portal_diag_bump(1);
-            return true;
-        }
-        let pycode_root = PortalPycodeRoot::pin(frame_root.frame().pycode);
-        let Some(loop_result) = maybe_compile_and_run(
-            &mut frame_root,
-            resolved,
-            next_instr,
-            &pycode_root,
-            driver,
-            info,
-            &env,
-        ) else {
-            // `execute_assembler` / blackhole CRN may have moved the frame
-            // and rewritten `last_instr` / `valuestackdepth`. Reload before
-            // the interpreter reads them on Fallthrough.
-            let _ = frame_root.frame();
+        let frame = if portal_metatrace_enabled() {
+            let mut frame_root = FrameRoot::new(frame);
+            let matched_cell = Some(resolved.clone());
+            let green_key = resolved.cell_key().unwrap_or(green_key_hash);
+            if let Some(result) = portal_metatrace_maybe(
+                driver,
+                info,
+                &env,
+                green_key,
+                matched_cell,
+                next_instr,
+                frame_root.frame() as *mut PyFrame,
+            ) {
+                set_pending_loop_exit(ec, result);
+                portal_diag_bump(1);
+                return true;
+            }
+            // `gctransform/shadowstack.py`: every reference used after a
+            // collection point is reloaded from its root. Drop this root
+            // before `maybe_compile_and_run` pins its own.
+            let reloaded = frame_root.frame() as *mut PyFrame;
+            drop(frame_root);
+            unsafe { &mut *reloaded }
+        } else {
+            frame
+        };
+        let Some(loop_result) =
+            maybe_compile_and_run(frame, resolved, next_instr, driver, info, &env)
+        else {
             return false;
         };
         set_pending_loop_exit(ec, loop_result);
@@ -16817,14 +16813,16 @@ fn pypyjit_confirm_reds(driver: &JitDriver<PyreJitState>, frame: &mut PyFrame) -
 /// BEFORE counter.tick(). This prevents compiled loops from occupying
 /// counter hash-table slots and evicting non-compiled loops (the 5-way
 /// associative cache has only 5 slots per bucket).
+///
+/// `warmstate.py maybe_compile_and_run._dont_inline_ = True`: keep this a
+/// call (`dont_look_inside`). Do not mark it `#[cold]` — NotHot is the
+/// common back-edge answer until `bound_reached`.
 // dont_look_inside: warmstate maybe_compile_and_run; the tracer must not enter the driver.
-#[cold]
 #[majit_macros::dont_look_inside]
 fn maybe_compile_and_run(
-    frame_root: &mut FrameRoot,
+    frame: &mut PyFrame,
     resolved: majit_metainterp::warmstate::ResolvedJitCell,
     loop_header_pc: usize,
-    pycode_root: &PortalPycodeRoot,
     driver: &mut JitDriver<PyreJitState>,
     info: &majit_metainterp::virtualizable::VirtualizableInfo,
     env: &PyreEnv,
@@ -16835,9 +16833,6 @@ fn maybe_compile_and_run(
     if jit_is_off() {
         return None;
     }
-    // The caller's `FrameRoot` is the red-frame pin; `pycode_root` is the
-    // portal wrapper. Do not nest another `FrameRoot` on top
-    // (`gctransform/shadowstack.py`).
 
     // `warmstate.py maybe_compile_and_run`: `cell.flags & JC_TRACING` is
     // read only on the cell the one `lookup_chain` / `comparekey` walk
@@ -16845,53 +16840,55 @@ fn maybe_compile_and_run(
     // another key or driver must not suppress enter or the counter tick.
     // `JC_TEMPORARY` ticks toward compiling the real loop. The enter
     // predicate is this cell's `get_procedure_token()`.
-    let matched = Some(resolved.clone());
-    let green_key = resolved.cell_key().unwrap_or(resolved.hash);
-    static GEN_ENTRY_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *GEN_ENTRY_DIAG.get_or_init(|| std::env::var_os("PYRE_GEN_ENTRY_DIAG").is_some()) {
-        let code = unsafe { &*pyre_interpreter::pyframe_get_pycode(frame_root.frame()) };
-        let runnable = driver.has_runnable_compiled_loop(green_key);
-        let last = driver.last_compiled_key();
-        let ws = driver
-            .meta_interp_mut()
-            .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX);
-        let state = ws.get_cell_state(green_key);
-        let (present, seen_token, has_token) = match ws.get_cell(green_key) {
-            Some(cell) => (
-                true,
-                cell.has_seen_a_procedure_token(),
-                cell.get_procedure_token().is_some(),
-            ),
-            None => (false, false, false),
-        };
-        eprintln!(
-            "[gen-entry] code={} pc={} key={} runnable={} last_compiled={:?} cell_present={} state={:?} seen_token={} has_token={}",
-            code.obj_name.as_str(),
-            loop_header_pc,
-            green_key,
-            runnable,
-            last,
-            present,
-            state,
-            seen_token,
-            has_token,
-        );
-    }
-    // The decision alone, without the `cell.flags |= JC_TRACING` that
-    // warmstate.py makes with it: upstream marks the cell in the same
-    // `bound_reached` that runs the trace, and pyre marks that same cell
-    // in `start_tracing_cell`.
-    // `warmstate.py maybe_compile_and_run` looks up the cell and ticks.
-    // The frame-shape walk and `liveness_for` are not on that path: they
-    // run only once the counter has reached `bound_reached`, or when a
-    // compiled token is about to be entered.
-    let reds = pypyjit_confirm_reds(driver, frame_root.frame());
-    let step =
-        driver.maybe_compile_and_run_step(resolved, pycode_root.save(), loop_header_pc, &reds);
+    //
+    // `confirm_enter_jit` is not installed (`interp_jit.py` omits the kwarg).
+    // NotHot is `JitCounter.tick` and does not collect, so the eval loop's
+    // existing frame root is enough until `bound_reached` / `EnterJitAssembler`.
+    // `code_slot` is unused when the hook is absent
+    // (`maybe_compile_and_run_step_on_driver`).
+    // `warmstate.py maybe_compile_and_run` passes the cell it matched to
+    // `bound_reached(hash, cell, *args)`. Clone is one `Rc` bump on
+    // `ResolvedJitCell`; the original is the StartTracing arm's cell.
+    let step = driver.maybe_compile_and_run_step(resolved.clone(), 0, loop_header_pc, &[]);
     match step {
+        (majit_metainterp::warmstate::HotResult::NotHot, _, _)
+        | (majit_metainterp::warmstate::HotResult::AlreadyTracing, _, _) => None,
         (majit_metainterp::warmstate::HotResult::StartTracing, _, _) => {
+            let mut frame_root = FrameRoot::new(frame);
+            let pycode_root = PortalPycodeRoot::pin(frame_root.frame().pycode);
             if !backedge_frame_may_trace(frame_root.frame(), loop_header_pc, pycode_root.get()) {
                 return None;
+            }
+            let green_key = resolved.cell_key().unwrap_or(resolved.hash);
+            static GEN_ENTRY_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *GEN_ENTRY_DIAG.get_or_init(|| std::env::var_os("PYRE_GEN_ENTRY_DIAG").is_some()) {
+                let code = unsafe { &*pyre_interpreter::pyframe_get_pycode(frame_root.frame()) };
+                let runnable = driver.has_runnable_compiled_loop(green_key);
+                let last = driver.last_compiled_key();
+                let ws = driver
+                    .meta_interp_mut()
+                    .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX);
+                let state = ws.get_cell_state(green_key);
+                let (present, seen_token, has_token) = match ws.get_cell(green_key) {
+                    Some(cell) => (
+                        true,
+                        cell.has_seen_a_procedure_token(),
+                        cell.get_procedure_token().is_some(),
+                    ),
+                    None => (false, false, false),
+                };
+                eprintln!(
+                    "[gen-entry] code={} pc={} key={} runnable={} last_compiled={:?} cell_present={} state={:?} seen_token={} has_token={}",
+                    code.obj_name.as_str(),
+                    loop_header_pc,
+                    green_key,
+                    runnable,
+                    last,
+                    present,
+                    state,
+                    seen_token,
+                    has_token,
+                );
             }
             // `warmstate.py` `maybe_compile_and_run` has already tested
             // this cell's `JC_TRACING`. `is_tracing_key` also matches
@@ -16904,11 +16901,13 @@ fn maybe_compile_and_run(
                 driver,
                 info,
                 env,
-                pycode_root,
-                matched,
+                &pycode_root,
+                Some(resolved),
             )
         }
         (majit_metainterp::warmstate::HotResult::RunCompiled, compiled_key, procedure_token) => {
+            let mut frame_root = FrameRoot::new(frame);
+            let pycode_root = PortalPycodeRoot::pin(frame_root.frame().pycode);
             if !backedge_vsd_matches(frame_root.frame(), loop_header_pc, pycode_root.get()) {
                 return None;
             }
@@ -16925,8 +16924,6 @@ fn maybe_compile_and_run(
                 env,
             )
         }
-        (majit_metainterp::warmstate::HotResult::NotHot, _, _) => None,
-        (majit_metainterp::warmstate::HotResult::AlreadyTracing, _, _) => None,
     }
 }
 
