@@ -110,4 +110,51 @@ for _ in range(2000):
     acc += globals()[sur]
 assert acc == 2000 * (1 + 2 + 2 + 3 + 4)
 
+# Module-dict surrogate key identity: `_wrapkey` intern, so iteration
+# hands back one exact-str object per value (`celldict.py _wrapkey`).
+mod_sur_keys = [k for k in vars(mod) if k == sur]
+assert len(mod_sur_keys) == 1
+assert type(mod_sur_keys[0]) is str
+assert next(k for k in vars(mod) if k == sur) is next(k for k in vars(mod) if k == sur)
+
+# globals() surrogate get / set / del on a hot loop, still on the
+# module strategy (no subclass key has switched it yet).
+for _ in range(2000):
+    globals()[sur] = 7
+    assert globals()[sur] == 7
+    del globals()[sur]
+    assert sur not in globals()
+
+# Collision compare: a stored custom `__eq__` must see `len("é") == 1`
+# (`objspace.py newtext` counts code points, not UTF-8 bytes).
+class Collide:
+    last_len = None
+
+    def __hash__(self):
+        return hash("é")
+
+    def __eq__(self, other):
+        Collide.last_len = len(other)
+        return False
+
+
+probe = {}
+probe[Collide()] = 1
+assert probe.get("é") is None
+assert Collide.last_len == 1
+
+# A str-subclass key in globals() is not exact `str`
+# (`try_unwrap_key`), so the module dict switches and keeps identity.
+class GStr(str):
+    pass
+
+
+gkey = GStr("__gstr_key__")
+globals()[gkey] = 99
+got = next(k for k in globals() if k == "__gstr_key__")
+assert got is gkey
+assert globals()[gkey] == 99
+assert globals()["__gstr_key__"] == 99
+del globals()[gkey]
+
 print("OK")

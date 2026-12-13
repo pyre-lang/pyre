@@ -764,10 +764,11 @@ pub(crate) extern "C" fn finditem_str_named_word(
 }
 
 /// `celldict.py ModuleDictStrategy._getdictvalue_no_unwrapping_pure` has
-/// an elidable native call boundary. Adapt its `&str` and Option result
+/// an elidable native call boundary. Adapt its `&Wtf8` and Option result
 /// to `llmodel.py bh_call_r` words; keep the actual dictionary lookup in
 /// the original method. Method decorators cannot emit a free fnaddr entry
 /// without their enclosing Self type, so this bridge names that type.
+/// `&Wtf8` is one rstr `Ref` word (`is_shared_rstr_ref`), same as `&str`.
 #[inline(never)]
 pub(crate) extern "C" fn module_dict_getdictvalue_no_unwrapping_pure_word(
     strategy: i64,
@@ -778,7 +779,9 @@ pub(crate) extern "C" fn module_dict_getdictvalue_no_unwrapping_pure_word(
     majit_ir::icf_identity!("jit_fnaddr::module_dict_getdictvalue_no_unwrapping_pure_word");
     let strategy = strategy as usize as *const pyre_object::celldict::ModuleDictStrategy;
     let dict = dict as usize as pyre_object::PyObjectRef;
-    let key = unsafe { str_from_rstr_word(key) };
+    let key = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(key))
+    };
     unsafe {
         (*strategy)._getdictvalue_no_unwrapping_pure(
             version as usize as *mut pyre_object::celldict::VersionTag,

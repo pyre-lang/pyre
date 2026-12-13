@@ -256,16 +256,30 @@ impl std::hash::Hasher for StrKeyHasher {
 
 pub type StrKeyBuildHasher = std::hash::BuildHasherDefault<StrKeyHasher>;
 
-/// View a key as `&str` only when it is a str whose backing is valid UTF-8.
-/// A lone-surrogate str returns `None` so the `&str`-keyed proxy fast paths
-/// (which cannot represent it) fall through to the generic object-keyed path.
+/// `celldict.py ModuleDictStrategy.try_unwrap_key`: exact `str` only
+/// (`space.is_w(space.type(w_key), space.w_text)`), returning the raw
+/// `_utf8` (`W_UnicodeObject.text_w`), surrogates included.
 #[inline]
-unsafe fn key_as_utf8(key: PyObjectRef) -> Option<&'static str> {
-    if crate::is_str(key) {
-        crate::w_str_get_value_opt(key)
+unsafe fn try_unwrap_key(key: PyObjectRef) -> Option<&'static rustpython_wtf8::Wtf8> {
+    if crate::is_exact_type(key, &crate::STR_TYPE) {
+        Some(crate::w_str_get_wtf8(key))
     } else {
         None
     }
+}
+
+/// `objspace.py` `newtext`: wrap an existing `_utf8` payload with
+/// `rutf8.codepoints_in_utf8` as `_length`. [`crate::unicodeobject::w_str_from_storage`]
+/// assumes ASCII (byte length as the code-point count).
+#[inline]
+unsafe fn wrap_str_storage(key: *mut Utf8Str) -> PyObjectRef {
+    let n = if key.is_null() {
+        0
+    } else {
+        let wtf8 = crate::unicodeobject::utf8_payload_wtf8(key);
+        crate::rutf8::codepoints_in_utf8(wtf8, 0, wtf8.len())
+    };
+    crate::unicodeobject::w_str_from_storage_and_length(key, n)
 }
 
 /// `dictmultiobject.py get_empty_storage r_dict(_, hash_w, ...)` —
@@ -351,10 +365,9 @@ impl crate::rordereddict::Equivalent<ObjectKey> for StrLookupKey {
                     let _roots = crate::gc_roots::push_roots();
                     let key_slot = crate::gc_roots::shadow_stack_len();
                     let _ = crate::gc_roots::pin_root(self.key as PyObjectRef);
-                    let w_key =
-                        crate::gc_roots::pin_root(crate::unicodeobject::jit_w_str_from_storage(
-                            crate::gc_roots::shadow_stack_get(key_slot) as *mut Utf8Str,
-                        ));
+                    let w_key = crate::gc_roots::pin_root(wrap_str_storage(
+                        crate::gc_roots::shadow_stack_get(key_slot) as *mut Utf8Str,
+                    ));
                     dict_keys_equal(k.0, w_key)
                 }
             } else {
@@ -370,10 +383,9 @@ impl crate::rordereddict::Equivalent<ObjectKey> for StrLookupKey {
                 let _roots = crate::gc_roots::push_roots();
                 let key_slot = crate::gc_roots::shadow_stack_len();
                 let _ = crate::gc_roots::pin_root(self.key as PyObjectRef);
-                let w_key =
-                    crate::gc_roots::pin_root(crate::unicodeobject::jit_w_str_from_storage(
-                        crate::gc_roots::shadow_stack_get(key_slot) as *mut Utf8Str,
-                    ));
+                let w_key = crate::gc_roots::pin_root(wrap_str_storage(
+                    crate::gc_roots::shadow_stack_get(key_slot) as *mut Utf8Str,
+                ));
                 dict_keys_equal(k.0, w_key)
             }
         }
@@ -889,7 +901,7 @@ unsafe fn dict_entries_get_str(
         };
         nullable_to_option(dict_entries_probe_str(entries, hash, key))
     } else {
-        dict_entries_probe_object(entries, crate::unicodeobject::jit_w_str_from_storage(key))
+        dict_entries_probe_object(entries, wrap_str_storage(key))
     }
 }
 
@@ -942,7 +954,7 @@ unsafe fn dict_entries_index_of_str_or_absent(
             .map(|slot| slot as isize)
             .unwrap_or(-1)
     } else {
-        let (object_key, hash) = object_key_for(crate::unicodeobject::jit_w_str_from_storage(key));
+        let (object_key, hash) = object_key_for(wrap_str_storage(key));
         entries
             .index_of_with_hash(hash as u64, &object_key)
             .map(|slot| slot as isize)
@@ -1061,7 +1073,7 @@ pub unsafe fn dict_entries_index_of_object(
 /// key this dict now owns never hashes its bytes again.
 #[inline]
 unsafe fn object_key_for_new_str(key: *mut Utf8Str, hash: i64) -> (ObjectKey, i64) {
-    let obj = crate::unicodeobject::jit_w_str_from_storage(key);
+    let obj = wrap_str_storage(key);
     let hash = match hash {
         0 => match crate::dict_eq_hook::try_hash_str(key) {
             Some(hash) => hash,
@@ -1833,7 +1845,9 @@ pub unsafe fn module_dict_cell_slot_of(obj: PyObjectRef, name: &str) -> Option<u
     if w_module_dict_is_object_strategy(obj) || md.dstorage.is_null() {
         return None;
     }
-    (*(md.dstorage as *const crate::celldict::ModuleDictStorage)).index_of(name)
+    (*(md.dstorage as *const crate::celldict::ModuleDictStorage)).index_of(
+        &crate::celldict::Wtf8Chars(rustpython_wtf8::Wtf8::new(name)),
+    )
 }
 
 /// `celldict.py _getdictvalue_no_unwrapping_pure` — the raw stored
@@ -2756,7 +2770,7 @@ pub unsafe fn w_module_dict_switch_to_object_strategy(obj: PyObjectRef) {
         debug_assert_eq!(holder.strategy_kind(), StrategyKind::Module);
         let storage = &*(raw.dstorage as *mut crate::celldict::ModuleDictStorage);
         for (k, v) in storage.iter() {
-            key_strs.push(k.as_str().to_owned());
+            key_strs.push(k.as_wtf8().to_owned());
             values.push(*v);
         }
     }
@@ -3017,6 +3031,19 @@ pub unsafe fn w_dict_bump_keys_version(obj: PyObjectRef) {
 /// # Safety
 /// `obj` must point to a valid `W_ModuleDictObject`.
 pub unsafe fn w_module_dict_setitem_str(obj: PyObjectRef, key: &str, w_value: PyObjectRef) {
+    w_module_dict_setitem_wtf8(obj, rustpython_wtf8::Wtf8::new(key), w_value);
+}
+
+/// [`w_module_dict_setitem_str`] for an unwrapped WTF-8 name
+/// (`DictStrategy.setitem_str` / `celldict.py setitem_str`).
+///
+/// # Safety
+/// Same as [`w_module_dict_setitem_str`].
+pub unsafe fn w_module_dict_setitem_wtf8(
+    obj: PyObjectRef,
+    key: &rustpython_wtf8::Wtf8,
+    w_value: PyObjectRef,
+) {
     w_module_dict_setitem_str_internal(obj, key, w_value);
 }
 
@@ -3029,10 +3056,14 @@ pub unsafe fn w_module_dict_setitem_str_no_proxy(
     key: &str,
     w_value: PyObjectRef,
 ) {
-    w_module_dict_setitem_str_internal(obj, key, w_value);
+    w_module_dict_setitem_wtf8(obj, rustpython_wtf8::Wtf8::new(key), w_value);
 }
 
-unsafe fn w_module_dict_setitem_str_internal(obj: PyObjectRef, key: &str, w_value: PyObjectRef) {
+unsafe fn w_module_dict_setitem_str_internal(
+    obj: PyObjectRef,
+    key: &rustpython_wtf8::Wtf8,
+    w_value: PyObjectRef,
+) {
     // `ModuleDictStrategy.setitem_str` is a cell lookup plus `write_cell`.
     // `write_cell` / `VersionTag()` are no-collect nursery births
     // (`malloc_typed_managed`). Dicttable reindex can collect
@@ -3062,24 +3093,19 @@ unsafe fn w_module_dict_setitem_str_internal(obj: PyObjectRef, key: &str, w_valu
         let base = crate::gc_roots::pin_roots(&[obj, w_value]);
         let obj_slot = base;
         let value_slot = base + 1;
-        let key_str = crate::unicodeobject::prebuilt_str_storage(key);
+        let key_str = crate::unicodeobject::prebuilt_str_storage_bytes(key.as_bytes());
         let idx = dict_entries_index_of_str_or_absent(
             w_module_dict_object_storage_mut(roots.get(obj_slot)),
             key_str,
         );
         if idx < 0 {
-            let w_key = crate::unicodeobject::jit_w_str_from_storage(key_str);
+            let w_key = wrap_str_storage(key_str);
             let entries = w_module_dict_object_storage_mut(roots.get(obj_slot));
             dict_entries_insert_object(entries, w_key, roots.get(value_slot));
             w_dict_bump_keys_version(roots.get(obj_slot));
         } else {
             let entries = w_module_dict_object_storage_mut(roots.get(obj_slot));
-            dict_entries_setitem_lookup_done(
-                entries,
-                rustpython_wtf8::Wtf8::new(key),
-                roots.get(value_slot),
-                idx as usize,
-            );
+            dict_entries_setitem_lookup_done(entries, key, roots.get(value_slot), idx as usize);
         }
         dict_write_barrier(roots.get(obj_slot));
         return;
@@ -3094,7 +3120,7 @@ unsafe fn w_module_dict_setitem_str_internal(obj: PyObjectRef, key: &str, w_valu
 /// a length sandwich on the in-place cell store.
 unsafe fn w_module_dict_setitem_str_module_strategy(
     mut obj: PyObjectRef,
-    key: &str,
+    key: &rustpython_wtf8::Wtf8,
     w_value: PyObjectRef,
 ) {
     let strategy = w_module_dict_module_strategy_mut(obj);
@@ -3131,12 +3157,9 @@ pub unsafe fn w_module_dict_getitem_str(
         }
     }
     let strategy = &*w_module_dict_get_strategy(obj);
-    // Module-dict keys are stored from `&str` (`try_unwrap_key`). The
-    // rstr `STR` of a LOAD_GLOBAL name is UTF-8; `from_utf8_unchecked` is
-    // identity (`front/mir.rs::wtf8_string_identity_alias`) so the probe
-    // does not record a UTF-8 validation loop.
-    let key_str = std::str::from_utf8_unchecked(crate::unicodeobject::utf8_payload_bytes(key));
-    strategy.getitem_str(obj, key_str)
+    // `celldict.py getitem_str` probes the unwrapped `_utf8`, surrogates
+    // included (`W_UnicodeObject.text_w`).
+    strategy.getitem_str(obj, crate::unicodeobject::utf8_payload_wtf8(key))
 }
 
 /// GC root walk over a `W_ModuleDictObject`'s movable references.
@@ -3207,6 +3230,17 @@ pub unsafe fn w_module_dict_walk_gc_cells(
 /// # Safety
 /// `obj` must point to a valid `W_ModuleDictObject`.
 pub unsafe fn w_module_dict_delitem_str(obj: PyObjectRef, key: &str) -> Option<PyObjectRef> {
+    w_module_dict_delitem_wtf8(obj, rustpython_wtf8::Wtf8::new(key))
+}
+
+/// [`w_module_dict_delitem_str`] for an unwrapped WTF-8 name.
+///
+/// # Safety
+/// Same as [`w_module_dict_delitem_str`].
+pub unsafe fn w_module_dict_delitem_wtf8(
+    obj: PyObjectRef,
+    key: &rustpython_wtf8::Wtf8,
+) -> Option<PyObjectRef> {
     w_module_dict_delitem_str_internal(obj, key)
 }
 
@@ -3218,16 +3252,19 @@ pub unsafe fn w_module_dict_delitem_str_no_proxy(
     obj: PyObjectRef,
     key: &str,
 ) -> Option<PyObjectRef> {
-    w_module_dict_delitem_str_internal(obj, key)
+    w_module_dict_delitem_wtf8(obj, rustpython_wtf8::Wtf8::new(key))
 }
 
-unsafe fn w_module_dict_delitem_str_internal(obj: PyObjectRef, key: &str) -> Option<PyObjectRef> {
+unsafe fn w_module_dict_delitem_str_internal(
+    obj: PyObjectRef,
+    key: &rustpython_wtf8::Wtf8,
+) -> Option<PyObjectRef> {
     lock_dict_refs!(_module_guard, obj);
     if w_module_dict_is_object_strategy(obj) {
         // Post-switch ObjectStrategy: route through `dict_keys_equal`
         // for the same r_dict bucket reason as `w_module_dict_setitem_str`
         // / `w_module_dict_getitem_str` (Item 2.2).
-        let w_key = crate::w_str_new(key);
+        let w_key = crate::unicodeobject::w_str_from_wtf8_managed_borrowed(key);
         let entries = w_module_dict_object_storage_mut(obj);
         let (object_key, hash) = object_key_for(w_key);
         if let Some(removed) = entries.remove_with_hash(hash as u64, &object_key) {
@@ -3829,7 +3866,7 @@ pub unsafe fn w_module_dict_lookup_inner(
     if w_module_dict_object_storage(obj).is_some() {
         return w_module_dict_lookup_object_entries(obj, key);
     }
-    if let Some(_ks) = key_as_utf8(key) {
+    if try_unwrap_key(key).is_some() {
         return w_module_dict_getitem_str(obj, crate::unicodeobject::w_str_storage(key));
     }
     if _never_equal_to_string(key) {
@@ -3888,7 +3925,7 @@ pub unsafe fn w_module_dict_lookup_inner_checked(
         }
         return Ok(hit);
     }
-    if let Some(_ks) = key_as_utf8(key) {
+    if try_unwrap_key(key).is_some() {
         return Ok(w_module_dict_getitem_str(
             obj,
             crate::unicodeobject::w_str_storage(key),
@@ -4605,9 +4642,9 @@ pub unsafe fn w_module_dict_store_inner(obj: PyObjectRef, key: PyObjectRef, valu
     // Prebuilt-family store (see `w_module_dict_setitem_str_internal`).
     crate::gc_roots::mark_prebuilt_roots_dirty();
     if !w_module_dict_is_object_strategy(obj)
-        && let Some(ks) = key_as_utf8(key)
+        && let Some(ks) = try_unwrap_key(key)
     {
-        return w_module_dict_setitem_str(obj, ks, value);
+        return w_module_dict_setitem_wtf8(obj, ks, value);
     }
     if !w_module_dict_is_object_strategy(obj) {
         w_module_dict_switch_to_object_strategy(obj);
@@ -4662,9 +4699,9 @@ pub unsafe fn w_module_dict_store_inner_checked(
     // `celldict.py` `ModuleDictStrategy.setitem_str` stays in this graph.
     // A non-str key promotes, then one object-strategy `ll_dict_setitem`.
     if !w_module_dict_is_object_strategy(obj)
-        && let Some(ks) = key_as_utf8(key)
+        && let Some(ks) = try_unwrap_key(key)
     {
-        w_module_dict_setitem_str(obj, ks, value);
+        w_module_dict_setitem_wtf8(obj, ks, value);
         // `celldict.py setitem_str` raises MemoryError from the key's STR
         // allocation; the caller fetches it (`take_pending_dict_key_error`).
         if crate::gc_hook::gc_alloc_failed_pending() {
@@ -4958,7 +4995,7 @@ pub unsafe fn w_dict_setitem_str_hashed(
     // run user `__eq__` / `__hash__`.
     if is_module_dict(obj) && !w_module_dict_is_object_strategy(obj) {
         let _ = hash;
-        w_module_dict_setitem_str_module_strategy(obj, key, value);
+        w_module_dict_setitem_str_module_strategy(obj, rustpython_wtf8::Wtf8::new(key), value);
         return;
     }
     // `UnicodeDictStrategy.setitem_str` (`dictmultiobject.py`): storage is
@@ -5227,22 +5264,7 @@ pub unsafe fn w_dict_setitem_wtf8_no_proxy(
 pub unsafe fn w_dict_delitem_wtf8_no_proxy(obj: PyObjectRef, key: &rustpython_wtf8::Wtf8) -> bool {
     lock_dict_refs!(_dict_guard, obj);
     if is_module_dict(obj) {
-        if let Ok(key) = key.as_str() {
-            return w_module_dict_delitem_str_no_proxy(obj, key).is_some();
-        }
-        if !w_module_dict_is_object_strategy(obj) {
-            w_module_dict_switch_to_object_strategy(obj);
-        }
-        let obj = _dict_guard.root(0);
-        let entries = w_module_dict_object_storage_mut(obj);
-        let _roots = crate::gc_roots::push_roots();
-        let w_key = crate::gc_roots::pin_root(crate::w_str_from_wtf8_managed(key.to_wtf8_buf()));
-        let (object_key, hash) = object_key_for(w_key);
-        let removed = entries.remove_with_hash(hash as u64, &object_key).is_some();
-        if removed {
-            w_dict_bump_keys_version(obj);
-        }
-        return removed;
+        return w_module_dict_delitem_str_internal(obj, key).is_some();
     }
     let dict = &mut *(obj as *mut W_DictObject);
     // Detect via `strategy_kind()` on the holder (`DictStrategyRef.kind`).
@@ -5787,8 +5809,8 @@ pub unsafe fn w_module_dict_delitem_inner(obj: PyObjectRef, key: PyObjectRef) ->
         }
         return false;
     }
-    if let Some(ks) = key_as_utf8(key) {
-        return w_module_dict_delitem_str(obj, ks).is_some();
+    if let Some(ks) = try_unwrap_key(key) {
+        return w_module_dict_delitem_wtf8(obj, ks).is_some();
     }
     if _never_equal_to_string(key) {
         return false;
@@ -5827,8 +5849,8 @@ pub unsafe fn w_module_dict_delitem_inner_checked(
         }
         return Ok(false);
     }
-    if let Some(ks) = key_as_utf8(key) {
-        return Ok(w_module_dict_delitem_str(obj, ks).is_some());
+    if let Some(ks) = try_unwrap_key(key) {
+        return Ok(w_module_dict_delitem_wtf8(obj, ks).is_some());
     }
     if _never_equal_to_string(key) {
         return Ok(false);
@@ -6882,7 +6904,7 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
             let Some(i) = strategy.next_entry_slot(storage, slot) else {
                 break;
             };
-            let name = storage.get_slot(i).map(|(k, _)| k.as_str()).unwrap();
+            let name = storage.get_slot(i).map(|(k, _)| k.as_wtf8()).unwrap();
             let _ = roots.pin_root(crate::celldict::_wrapkey(name));
             n += 1;
             slot = i + 1;
@@ -6941,7 +6963,7 @@ pub unsafe fn w_module_dict_nth_key_inner(obj: PyObjectRef, index: usize) -> PyO
     }
     let Some(key) = w_module_dict_module_storage(obj())
         .get_slot(index)
-        .map(|(k, _)| k.as_str())
+        .map(|(k, _)| k.as_wtf8())
     else {
         return PY_NULL;
     };
@@ -7612,7 +7634,7 @@ pub trait DictStrategy {
     unsafe fn getitem_str(&self, mut w_dict: PyObjectRef, key: *mut Utf8Str) -> PyObjectRef {
         let mut w_key_str = key as PyObjectRef;
         let w_key = crate::with_roots!(w_dict, w_key_str => {
-            crate::unicodeobject::jit_w_str_from_storage(w_key_str as *mut Utf8Str)
+            wrap_str_storage(w_key_str as *mut Utf8Str)
         });
         self.getitem(w_dict, w_key)
     }
@@ -7661,13 +7683,12 @@ pub trait DictStrategy {
         key: *mut Utf8Str,
         mut w_value: PyObjectRef,
     ) {
-        // `dictmultiobject.py setitem_str` — wrap then `setitem`. Residual
-        // wrap so the walker does not record `w_str_from_storage_and_length`.
+        // `dictmultiobject.py setitem_str` — wrap then `setitem`.
         // KwargsDictStrategy uses this default; routing UTF-8 through
         // [`w_dict_setitem_str`] recurses (`setitem_str_hashed` → here).
         let mut w_key_str = key as PyObjectRef;
         let w_key = crate::with_roots!(w_dict, w_key_str, w_value => {
-            crate::unicodeobject::jit_w_str_from_storage(w_key_str as *mut Utf8Str)
+            wrap_str_storage(w_key_str as *mut Utf8Str)
         });
         self.setitem(w_dict, w_key, w_value);
     }
@@ -8945,7 +8966,7 @@ impl DictStrategy for ObjectDictStrategy {
     ) {
         let mut w_key_str = key as PyObjectRef;
         let w_key = crate::with_roots!(w_dict, w_key_str, w_value => {
-            crate::unicodeobject::jit_w_str_from_storage(w_key_str as *mut Utf8Str)
+            wrap_str_storage(w_key_str as *mut Utf8Str)
         });
         self.setitem(w_dict, w_key, w_value);
     }

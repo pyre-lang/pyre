@@ -6571,7 +6571,7 @@ pub fn finditem_str_named(
         // `_getdictvalue_no_unwrapping_pure` walk.
         let strategy = unsafe { pyre_object::dictmultiobject::w_module_dict_strategy_or_null(obj) };
         if !strategy.is_null() {
-            return Ok(unsafe { (*strategy).getitem_str(obj, key) });
+            return Ok(unsafe { (*strategy).getitem_str(obj, Wtf8::new(key)) });
         }
         // `objspace.py StdObjSpace.finditem_str` — `w_obj.getitem_str(key)`
         // with no DictOperationGuard.  The lock lives on the user-facing
