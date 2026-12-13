@@ -405,6 +405,314 @@ fn option_map_fn_item_lowers_to_discriminant_and_direct_call() {
     assert_eq!(called, 0, "Some is not a residual constructor call");
 }
 
+/// Scoped `Result<T, carrier>` a combinator arm keeps as data.
+///
+/// The suffix keys the shells `catch_and_rewrap` rebuilds
+/// (`exceptiontransform.py` `transform_completely`). `payload_ty` is `T`.
+fn stored_scoped_result(payload_ty: ValueType) -> super::StoredScopedResult {
+    super::StoredScopedResult {
+        suffix: "<*mut PyObject,PyError>".to_string(),
+        payload_ty,
+        ok_vsid: None,
+        err_vsid: None,
+    }
+}
+
+fn rewire_one_site(graph: &mut FunctionGraph, site: super::DiscCombinatorSite) {
+    super::rewire_one_disc_combinator(graph, &site, crate::ErrorCarrierSpec::default())
+        .unwrap_or_else(|err| panic!("{err}"));
+    crate::front::result_exc::split_trailing_ops_off_canraise_blocks(graph);
+}
+
+fn transparent_ctor_count(graph: &FunctionGraph, name: &str) -> usize {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name: ctor, .. },
+                    ..
+                } if ctor == name
+            )
+        })
+        .count()
+}
+
+fn block_builds(graph: &FunctionGraph, block: crate::model::BlockId, name: &str) -> bool {
+    graph.blocks[block.0].operations.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name: ctor, .. },
+                ..
+            } if ctor == name
+        )
+    })
+}
+
+fn assert_no_live_marker(graph: &FunctionGraph) {
+    let live = graph.blocks.iter().any(|block| {
+        block
+            .operations
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Live { .. }))
+    });
+    assert!(
+        !live,
+        "the liveness marker that keeps Err.__pos_0 (liveness.py compute_liveness) must not remain"
+    );
+}
+
+fn pos0_owner(op: &crate::model::SpaceOperation) -> Option<&str> {
+    match &op.kind {
+        OpKind::FieldWrite { field, .. } if field.name == "__pos_0" => field.owner_root.as_deref(),
+        _ => None,
+    }
+}
+
+/// `call` sits on `LastException`. Its normal successor rebuilds `Ok(T)`
+/// and its exception successor rebuilds `Err` (`flowcontext.py`
+/// `guessexception`). Both shells meet at `join_variant`.
+fn assert_catch_and_rewrap(
+    graph: &FunctionGraph,
+    leaf: &str,
+    payload_ty: &ValueType,
+    join_variant: &str,
+) {
+    let call_block = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| call_leaf_is(&op.kind, leaf))
+        })
+        .unwrap_or_else(|| panic!("missing {leaf}"));
+    assert!(
+        matches!(call_block.exitswitch, Some(ExitSwitch::LastException)),
+        "{leaf} must expose normal and exception successors"
+    );
+    let result_ty = call_block
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call { result_ty, .. } if call_leaf_is(&op.kind, leaf) => Some(result_ty),
+            _ => None,
+        })
+        .expect("call result type");
+    assert_eq!(
+        result_ty, payload_ty,
+        "{leaf} result is T after transform_completely"
+    );
+    let normal = call_block
+        .exits
+        .iter()
+        .find(|link| link.exitcase.is_none())
+        .expect("normal exit");
+    let raising = call_block
+        .exits
+        .iter()
+        .find(|link| link.exitcase.is_some())
+        .expect("exception exit");
+    assert!(
+        block_builds(graph, normal.target, "Ok"),
+        "normal arm rebuilds Ok"
+    );
+    assert!(
+        block_builds(graph, raising.target, "Err"),
+        "exception arm rebuilds Err"
+    );
+    let join = graph.blocks[normal.target.0].exits[0].target;
+    assert_eq!(graph.blocks[raising.target.0].exits[0].target, join);
+    assert!(
+        block_builds(graph, join, join_variant),
+        "the join stores the rebuilt Result inside {join_variant}"
+    );
+    let shell_owner = "core::result::Result<*mut PyObject,PyError>";
+    let owners: Vec<&str> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(pos0_owner)
+        .collect();
+    assert!(
+        owners
+            .iter()
+            .any(|owner| *owner == format!("{shell_owner}::Ok")),
+        "Ok.__pos_0 keeps T: {owners:?}"
+    );
+    assert!(
+        owners
+            .iter()
+            .any(|owner| *owner == format!("{shell_owner}::Err")),
+        "Err.__pos_0 keeps the caught carrier: {owners:?}"
+    );
+    assert_no_live_marker(graph);
+}
+
+fn call_leaf_is(kind: &OpKind, leaf: &str) -> bool {
+    match kind {
+        OpKind::Call {
+            target: CallTarget::Method { name, .. },
+            ..
+        } => name == leaf,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().map(String::as_str) == Some(leaf),
+        _ => false,
+    }
+}
+
+/// `Option::map` over a closure whose value is `Result<T, carrier>`.
+/// The call is synthesized after `rewire_result_exc_call_sites`, so the
+/// caller rule is this catch-and-rewrap, and `Some` stores the shell.
+#[test]
+fn stored_scoped_result_option_map_closure_rewraps() {
+    let (mut graph, result) = build_two_arg_combinator("map");
+    let payload_ty = ValueType::Ref(None);
+    let mut site = option_disc_site(super::DiscCombinator::OptionMap, result);
+    site.call_result_ty = ValueType::Ref(Some(
+        "core::result::Result<*mut PyObject,PyError>".to_string(),
+    ));
+    site.result_payload1_ty = site.call_result_ty.clone();
+    site.stored_scoped_result = Some(stored_scoped_result(payload_ty.clone()));
+    rewire_one_site(&mut graph, site);
+    assert_eq!(count_method_calls(&graph, "map"), 0);
+    assert_eq!(count_method_calls(&graph, "call_once"), 1);
+    assert_eq!(transparent_ctor_count(&graph, "Ok"), 1);
+    assert_eq!(transparent_ctor_count(&graph, "Err"), 1);
+    assert_eq!(transparent_ctor_count(&graph, "Some"), 1);
+    assert_catch_and_rewrap(&graph, "call_once", &payload_ty, "Some");
+}
+
+/// Same store, function item: the decision is the scoped-Result value,
+/// not the `call_once` spelling (`description.py` `FunctionDesc`).
+#[test]
+fn stored_scoped_result_option_map_fn_item_rewraps() {
+    let (mut graph, result) = build_two_arg_combinator("map");
+    let payload_ty = ValueType::Ref(None);
+    let mut site = option_disc_site(super::DiscCombinator::OptionMap, result);
+    site.call_once_owner = String::new();
+    site.fn_item_segments = Some(["test", "copy"].map(str::to_string).to_vec());
+    site.call_result_ty = ValueType::Ref(Some(
+        "core::result::Result<*mut PyObject,PyError>".to_string(),
+    ));
+    site.result_payload1_ty = site.call_result_ty.clone();
+    site.stored_scoped_result = Some(stored_scoped_result(payload_ty.clone()));
+    rewire_one_site(&mut graph, site);
+    assert_eq!(count_method_calls(&graph, "call_once"), 0);
+    assert_eq!(transparent_ctor_count(&graph, "Ok"), 1);
+    assert_eq!(transparent_ctor_count(&graph, "Err"), 1);
+    assert_eq!(transparent_ctor_count(&graph, "Some"), 1);
+    assert_catch_and_rewrap(&graph, "copy", &payload_ty, "Some");
+}
+
+/// No stored scoped Result: `Option::map` stays a plain call inside `Some`.
+#[test]
+fn stored_scoped_result_option_map_plain_call_is_not_rewrapped() {
+    let (mut graph, result) = build_two_arg_combinator("map");
+    let mut site = option_disc_site(super::DiscCombinator::OptionMap, result);
+    let shell_ty = ValueType::Ref(Some(
+        "core::result::Result<*mut PyObject,PyError>".to_string(),
+    ));
+    site.call_result_ty = shell_ty.clone();
+    site.result_payload1_ty = shell_ty.clone();
+    rewire_one_site(&mut graph, site);
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .all(|block| !matches!(block.exitswitch, Some(ExitSwitch::LastException))),
+        "a value call has no exception edge"
+    );
+    assert_eq!(transparent_ctor_count(&graph, "Ok"), 0);
+    assert_eq!(transparent_ctor_count(&graph, "Err"), 0);
+    assert_eq!(transparent_ctor_count(&graph, "Some"), 1);
+    let call_block = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| call_leaf_is(&op.kind, "call_once"))
+        })
+        .expect("call_once");
+    let result_ty = call_block.operations.iter().find_map(|op| match &op.kind {
+        OpKind::Call { result_ty, .. } if call_leaf_is(&op.kind, "call_once") => Some(result_ty),
+        _ => None,
+    });
+    assert_eq!(result_ty, Some(&shell_ty));
+}
+
+/// `Result::map` whose `Ok` payload is itself a scoped Result. The outer
+/// `Ok` stores the rebuilt shell; the receiver's `Err` arm is unchanged.
+#[test]
+fn stored_scoped_result_result_map_rewraps() {
+    let (mut graph, result) = build_two_arg_combinator("map");
+    let payload_ty = ValueType::Ref(None);
+    let mut site = disc_site(super::DiscCombinator::ResultMap, result);
+    site.call_result_ty = ValueType::Ref(Some(
+        "core::result::Result<*mut PyObject,PyError>".to_string(),
+    ));
+    site.result_payload0_ty = site.call_result_ty.clone();
+    site.stored_scoped_result = Some(stored_scoped_result(payload_ty.clone()));
+    rewire_one_site(&mut graph, site);
+    assert_eq!(transparent_ctor_count(&graph, "Ok"), 2);
+    assert_eq!(transparent_ctor_count(&graph, "Err"), 2);
+    assert_catch_and_rewrap(&graph, "call_once", &payload_ty, "Ok");
+}
+
+/// `Option::ok_or_else` whose error closure returns a scoped Result.
+/// `Some` is the outer `Ok`; the `None` arm catch-and-rewraps into `Err`.
+#[test]
+fn stored_scoped_result_ok_or_else_rewraps() {
+    let (mut graph, result) = build_two_arg_combinator("ok_or_else");
+    let payload_ty = ValueType::Ref(None);
+    let mut site = option_ok_or_else_site(result);
+    site.call_result_ty = ValueType::Ref(Some(
+        "core::result::Result<*mut PyObject,PyError>".to_string(),
+    ));
+    site.result_payload1_ty = site.call_result_ty.clone();
+    site.stored_scoped_result = Some(stored_scoped_result(payload_ty.clone()));
+    rewire_one_site(&mut graph, site);
+    assert_eq!(transparent_ctor_count(&graph, "Ok"), 2);
+    assert_eq!(transparent_ctor_count(&graph, "Err"), 2);
+    assert_catch_and_rewrap(&graph, "call_once", &payload_ty, "Err");
+}
+
+/// A constructor builds the shell. It does not raise, so the stored-result
+/// flag must not install `LastException` (`exceptiontransform.py`
+/// `transform_completely` is for a call).
+#[test]
+fn stored_scoped_result_constructor_is_not_rewrapped() {
+    let (mut graph, result) = build_two_arg_combinator("map");
+    let mut site = option_disc_site(super::DiscCombinator::OptionMap, result);
+    site.call_once_owner = String::new();
+    site.fn_item_segments = Some(
+        ["core", "option", "Option", "Some"]
+            .map(str::to_string)
+            .to_vec(),
+    );
+    site.fn_item_ctor = Some(some_ctor_shape());
+    site.stored_scoped_result = Some(stored_scoped_result(ValueType::Ref(None)));
+    rewire_one_site(&mut graph, site);
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .all(|block| !matches!(block.exitswitch, Some(ExitSwitch::LastException))),
+        "a constructor arm does not raise"
+    );
+    assert_eq!(transparent_ctor_count(&graph, "Ok"), 0);
+    assert_eq!(transparent_ctor_count(&graph, "Err"), 0);
+}
+
 /// `Option<Vec<T>>::map` dest is the overlay word: Some is the mapped
 /// header as Signed (`cast_ptr_to_int`), None is integer 0.
 #[test]

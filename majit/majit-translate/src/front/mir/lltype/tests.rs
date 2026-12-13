@@ -5847,8 +5847,8 @@ fn core_generic_struct_suffixes_only_scalar_args() {
 
 /// Harvested-foreign generic struct with a named-ADT / slice type arg:
 /// one ClassDef per instantiation (`bookkeeper.py` `getuniqueclassdef`,
-/// `rsre_core.specializectx`). Local `CodeObject<ConstantData>` stays
-/// the unsuffixed leaf.
+/// `rsre_core.specializectx`). This fixture does not register the
+/// declaring crate, so that struct's class root stays the unsuffixed leaf.
 #[test]
 fn foreign_generic_struct_with_adt_arg_splits_per_instantiation() {
     let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
@@ -5984,11 +5984,169 @@ fn foreign_generic_struct_with_adt_arg_splits_per_instantiation() {
             tomb,
         ),
         None,
-        "local CodeObject<ConstantData> stays unsuffixed"
+        "unregistered declaring crate stays unsuffixed"
     );
     assert_eq!(
         super::adt_node_class_root_identity(&node_code, &llbc, tomb).as_deref(),
         Some("bytecode::CodeObject")
+    );
+}
+
+/// Two monomorphs of one local generic struct are two class objects
+/// (`objectmodel.specialize`, `rstrategies`, `bookkeeper.py`
+/// `getuniqueclassdef`). `ClassDef.generalize_attr` therefore does not
+/// union a field across them (`classdesc.py`).
+#[test]
+fn local_generic_struct_monomorphs_do_not_share_classdef() {
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots(["fixture".to_string(), "core".to_string()]);
+
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let snap = type_decl_struct(
+        0,
+        &["fixture", "bucket", "Snap"],
+        vec![named_copy_field("plain", tvar.clone())],
+    );
+    let wide = type_decl_struct(
+        1,
+        &["fixture", "bucket", "Wide"],
+        vec![
+            named_copy_field("obj", u64_ty),
+            named_copy_field("hash", i64_ty.clone()),
+        ],
+    );
+    let cell = type_decl_struct(
+        2,
+        &["core", "cell", "Cell"],
+        vec![named_copy_field("value", tvar.clone())],
+    );
+    let mut env = type_decl_struct(
+        3,
+        &["fixture", "bucket", "Env"],
+        vec![named_copy_field("captured", tvar.clone())],
+    );
+    env["src"] = serde_json::json!({"Closure": {"info": {"kind": "FnOnce"}}});
+    let other = type_decl_struct(
+        4,
+        &["other", "Pair"],
+        vec![named_copy_field("x", tvar.clone())],
+    );
+    let llbc = llbc_with_types("fixture", vec![snap, wide, cell, env, other], vec![]);
+    let tomb = super::no_tombstoned_leaves();
+    let snap_i64 = generic_struct_adt(serde_json::json!(0), i64_ty.clone());
+    let snap_wide = generic_struct_adt(serde_json::json!(0), named_adt(1, vec![]));
+    let snap_tvar = generic_struct_adt(serde_json::json!(0), tvar);
+    let cell_named = generic_struct_adt(serde_json::json!(2), named_adt(1, vec![]));
+    let cell_isize = generic_struct_adt(
+        serde_json::json!(2),
+        serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}}),
+    );
+    let env_i64 = generic_struct_adt(serde_json::json!(3), i64_ty.clone());
+    let other_i64 = generic_struct_adt(serde_json::json!(4), i64_ty);
+
+    fn adt_of(node: &serde_json::Value) -> &serde_json::Map<String, serde_json::Value> {
+        node.get("Adt")
+            .and_then(serde_json::Value::as_object)
+            .expect("Adt")
+    }
+
+    let snap_path = "fixture::bucket::Snap";
+    let suffix_i64 = super::struct_instantiation_suffix(snap_path, adt_of(&snap_i64), &llbc, tomb);
+    let suffix_wide =
+        super::struct_instantiation_suffix(snap_path, adt_of(&snap_wide), &llbc, tomb);
+    assert_eq!(suffix_i64.as_deref(), Some("<i64>"));
+    assert_eq!(suffix_wide.as_deref(), Some("<Wide>"));
+    assert_ne!(suffix_i64, suffix_wide);
+    assert_eq!(
+        super::struct_instantiation_suffix(snap_path, adt_of(&snap_tvar), &llbc, tomb),
+        None,
+        "an unsubstituted parameter is the template"
+    );
+    let root_i64 = super::adt_node_class_root_identity(&snap_i64, &llbc, tomb);
+    let root_wide = super::adt_node_class_root_identity(&snap_wide, &llbc, tomb);
+    assert_eq!(root_i64.as_deref(), Some("bucket::Snap<i64>"));
+    assert_eq!(root_wide.as_deref(), Some("bucket::Snap<Wide>"));
+    assert_ne!(root_i64, root_wide);
+    assert_eq!(
+        super::struct_instantiation_suffix("core::cell::Cell", adt_of(&cell_named), &llbc, tomb),
+        None
+    );
+    assert_eq!(
+        super::struct_instantiation_suffix("core::cell::Cell", adt_of(&cell_isize), &llbc, tomb),
+        None,
+        "a registered local core stays lltype"
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&cell_named, &llbc, tomb),
+        None,
+        "core Cell with a named-ADT arg is not a ClassDef"
+    );
+    assert_eq!(
+        super::struct_instantiation_suffix("fixture::bucket::Env", adt_of(&env_i64), &llbc, tomb),
+        None
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&env_i64, &llbc, tomb).as_deref(),
+        Some("bucket::Env"),
+        "a closure env stays one unsuffixed class"
+    );
+    assert_eq!(
+        super::struct_instantiation_suffix("other::Pair", adt_of(&other_i64), &llbc, tomb),
+        None,
+        "an unregistered crate does not split"
+    );
+
+    use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::annotator::classdesc::ClassDef;
+    use crate::annotator::listdef::ListDef;
+    use crate::annotator::model::{KnownType, SomeList, SomeObjectTrait, SomeValue, s_int};
+    use crate::front::StructFieldRegistry;
+    use std::rc::Rc;
+
+    let bk = Rc::new(Bookkeeper::new());
+    let mut reg = StructFieldRegistry::default();
+    reg.fields.insert(
+        "bucket::Snap".to_string(),
+        vec![("plain".to_string(), "??TypeVar#0".to_string())],
+    );
+    assert!(
+        !reg.struct_root_rows_known("bucket::Snap<i64>"),
+        "a suffixed local struct is not seeded"
+    );
+    assert!(reg.struct_root_rows_known("bucket::Snap"));
+    bk.set_struct_fields(Rc::new(reg));
+
+    let host_i64 = bk.intern_class_by_qualname(root_i64.as_deref().expect("Snap<i64> root"));
+    let host_wide = bk.intern_class_by_qualname(root_wide.as_deref().expect("Snap<Wide> root"));
+    assert_ne!(host_i64, host_wide);
+    let cd_i = bk.getuniqueclassdef(&host_i64).expect("Snap<i64> classdef");
+    let cd_w = bk
+        .getuniqueclassdef(&host_wide)
+        .expect("Snap<Wide> classdef");
+    assert!(!Rc::ptr_eq(&cd_i, &cd_w));
+    ClassDef::generalize_attr(&cd_i, "plain", Some(s_int())).expect("int attr on Snap<i64>");
+    let list = SomeValue::List(SomeList::new(ListDef::new(
+        Some(Rc::clone(&bk)),
+        s_int(),
+        false,
+        false,
+    )));
+    ClassDef::generalize_attr(&cd_w, "plain", Some(list)).expect("list attr on Snap<Wide>");
+    assert_eq!(
+        ClassDef::about_attribute(&cd_i, "plain").map(|s| s.knowntype()),
+        Some(KnownType::Int)
+    );
+    assert_eq!(
+        ClassDef::about_attribute(&cd_w, "plain").map(|s| s.knowntype()),
+        Some(KnownType::List)
     );
 }
 

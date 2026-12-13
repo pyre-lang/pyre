@@ -3062,6 +3062,7 @@ fn declined_disc_combinator_leaves_disconnected_blocks_that_cleanup_removes() {
         result_tag0_vsid: None,
         result_tag1_vsid: None,
         result_none_vsid: None,
+        stored_scoped_result: None,
     };
     let live_before: std::collections::HashSet<_> =
         graph.blocks.iter().map(|block| block.id).collect();

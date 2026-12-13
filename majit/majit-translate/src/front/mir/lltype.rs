@@ -11766,15 +11766,15 @@ pub(in crate::front::mir) fn adt_node_class_root_identity(
     let is_core = matches!(crate_root, "core" | "std" | "alloc");
     let is_enum = matches!(td.kind, TypeDeclKind::Enum(_));
     if has_type_args {
-        // A parameterised workspace ADT (e.g. `CodeObject<C>` used at
-        // its one `ConstantData` instantiation) registers in
-        // `struct_fields` under its ungeneric name like any other
-        // decl, so it resolves to that flat classdef — the same
-        // generics collapse `derive_program_metadata` applies.  The
-        // core/std/alloc container family (`Vec<T>`, `Box<T>`, …)
-        // stays excluded: those map to dedicated annotator models
-        // (lists, wrappers), never to a classdef.  Same crate-root
-        // convention as the trait-bound resolver above.
+        // Layout rows stay on the ungeneric template
+        // (`derive_program_metadata`). The ClassDef key does not:
+        // `objectmodel.specialize` and a class factory (`rstrategies`)
+        // mint one class object per monomorph, and `bookkeeper.py`
+        // `getuniqueclassdef` never unions attribute annotations across
+        // them (`classdesc.py` `generalize_attr`). The suffix is
+        // `struct_instantiation_suffix`. The core/std/alloc container
+        // family (`Vec<T>`, `Box<T>`) stays lltype (lists, wrappers),
+        // never a ClassDef.
         //
         // Split-eligible core enums (`Option<i64>`, `Result<i32, E>`,
         // `ControlFlow<i32, E>`) take the instantiation suffix below so a
@@ -11827,11 +11827,11 @@ pub(in crate::front::mir) fn adt_node_class_root_identity(
             });
             // A generic struct in a harvested foreign-body crate is one
             // class per instantiation (`bookkeeper.py` `getuniqueclassdef`).
-            // Local-crate structs stay unsuffixed (closures). Exclusive
-            // `Range` / `RangeInclusive` are named during type harvest so
-            // the class does not wait on FunDecl crate-root notes. The
-            // container family above stays excluded; Opaque TypeDecls
-            // are not `Struct` and do not match.
+            // Exclusive `Range` / `RangeInclusive` are named during type
+            // harvest so the class does not wait on FunDecl crate-root
+            // notes. The container family above stays excluded; Opaque
+            // TypeDecls are not `Struct` and do not match. A closure env
+            // is not this class (`TypeDeclSrc::Closure`).
             let classed_struct = range_struct_instantiation_suffix(&name, adt, llbc, tombstoned)
                 .is_some()
                 || range_inclusive_struct_instantiation_suffix(&name, adt, llbc, tombstoned)
@@ -11988,8 +11988,10 @@ pub(in crate::front::mir) fn llbc_harvested_foreign_body_crate_root(
 /// other harvested crate is one class per instantiation:
 /// `bookkeeper.py` `getuniqueclassdef` is one ClassDef per class object,
 /// and PyPy `_sre` copies matchers onto distinct context classes
-/// (`rsre_core.specializectx`). Local-crate structs are not split
-/// (prepass4: seeding every suffixed root added closure failures).
+/// (`rsre_core.specializectx`). A local-crate struct splits in
+/// `local_generic_struct_instantiation_suffix`, not here. Suffixed
+/// roots stay unseeded (`struct_root_rows_known`): seeding every
+/// suffixed root union-fails `call_once`.
 ///
 /// Harvested crate roots used to live in TLS (`is_foreign_body_crate_root`);
 /// they now live on `StructFieldRegistry`, and this site reconstructs
@@ -12291,6 +12293,39 @@ fn adt_node_is_entry_family_of_typevar(node: &serde_json::Value, llbc: &Llbc) ->
         .any(|arg| super::json_mentions_typevar(arg, llbc, 0))
 }
 
+/// `<…>` for a generic struct in a local crate.
+///
+/// RPython classes are not generic. `objectmodel.specialize` and a
+/// class factory (`rstrategies`) mint one class object per monomorph;
+/// `bookkeeper.py` `getuniqueclassdef` / `classdesc.py` `ClassDesc`
+/// therefore never union attribute annotations across instantiations
+/// (`ClassDef.generalize_attr`). A closure env is not that class
+/// (`TypeDeclSrc::Closure`). `core` / `std` / `alloc` containers stay
+/// lltype. An unsubstituted argument is not an instantiation
+/// (`type_arg_splits_per_instantiation`). Suffixed roots are not seeded
+/// (`struct_root_rows_known`): seeding every suffixed root union-fails
+/// `call_once`.
+fn local_generic_struct_instantiation_suffix(
+    name_path: &str,
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let crate_root = name_path.split("::").next().unwrap_or(name_path);
+    if matches!(crate_root, "core" | "std" | "alloc") {
+        return None;
+    }
+    if !crate::local_crates::is_local_crate_root(crate_root) {
+        return None;
+    }
+    let def_id = type_decl_ref_adt_id(adt)?;
+    let td = llbc.type_by_id(def_id)?;
+    if type_decl_is_closure_env(td) || !matches!(td.kind, TypeDeclKind::Struct(_)) {
+        return None;
+    }
+    split_struct_instantiation_suffix(adt, llbc, tombstoned)
+}
+
 pub(in crate::front::mir) fn struct_instantiation_suffix(
     name_path: &str,
     adt: &serde_json::Map<String, serde_json::Value>,
@@ -12315,6 +12350,7 @@ pub(in crate::front::mir) fn struct_instantiation_suffix(
         .or_else(|| {
             entry_family_holder_struct_instantiation_suffix(name_path, adt, llbc, tombstoned)
         })
+        .or_else(|| local_generic_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
 }
 
 pub(in crate::front::mir) fn split_struct_instantiation_suffix(
@@ -15288,12 +15324,108 @@ pub(in crate::front::mir) fn json_ty_is_copy_scalar_or_thin_ptr(
 /// Copy-scalar / thin-pointer clone identity, plus a zero-sized Copy
 /// type (`BuildHasherDefault<_>`, `PhantomData<_>`). `ll_dict_copy`
 /// (`rordereddict.py`) has no hasher object, so that clone is the value.
+///
+/// A `core::marker::Copy` wrapper whose single payload substitutes to a
+/// Copy scalar is that same value: one field of a struct, or the only
+/// field of a two-variant enum whose other variant is empty. `ll_copy`
+/// (`rlist.py`) copies those words and never calls `T::clone`. A named
+/// struct with no Copy impl stays residual. A tuple is not this
+/// identity; its clone is `space.newtuple` of the cloned fields
+/// (`KwargsDictStrategy.copy`).
 pub(in crate::front::mir) fn json_ty_is_copy_or_zst_clone_identity(
     node: &serde_json::Value,
     llbc: &Llbc,
 ) -> bool {
     json_ty_is_copy_scalar_or_thin_ptr(node, llbc)
         || tyref_is_void_zst(&TyRef::Other(node.clone().into()), llbc)
+        || json_ty_is_copy_scalar_wrapper(node, llbc)
+}
+
+/// One-payload `Copy` wrapper of a Copy scalar. The payload is not
+/// itself a wrapper: a pointer newtype and a nested wrapper stay
+/// residual, matching `ll_copy` only when the element word is the
+/// scalar (`ll_arraycopy` does not call `T::clone`).
+fn json_ty_is_copy_scalar_wrapper(node: &serde_json::Value, llbc: &Llbc) -> bool {
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let Some(node) = type_node_peel_aliases(node, llbc) else {
+        return false;
+    };
+    let Some(id) = adt_node_def_id(node) else {
+        return false;
+    };
+    let Some(td) = llbc.type_by_id(id) else {
+        return false;
+    };
+    if adt_path_is_interior_mutable(td.item_meta.name_path_str()) {
+        return false;
+    }
+    let Some(field_ty) = copy_wrapper_payload_field(td) else {
+        return false;
+    };
+    if !adt_has_positive_copy_impl(llbc, id) {
+        return false;
+    }
+    let field_json = super::consteval::tyref_json(field_ty);
+    let subst = adt_node_type_subst(node, llbc);
+    let substituted = super::consteval::subst_type_args(llbc, &field_json, &subst);
+    json_ty_is_copy_scalar(&substituted, llbc)
+}
+
+/// The one copied word of a scalar wrapper, or `None` when the decl
+/// is not that shape. A struct must have exactly one field. An enum
+/// must have exactly two variants, one empty and one with one field.
+/// Any other shape stays residual.
+fn copy_wrapper_payload_field(td: &TypeDecl) -> Option<&TyRef> {
+    match &td.kind {
+        TypeDeclKind::Struct(fields) if fields.len() == 1 => fields.first().map(|field| &field.ty),
+        TypeDeclKind::Enum(variants) if variants.len() == 2 => {
+            let empty = &variants[0].fields;
+            let full = &variants[1].fields;
+            if empty.is_empty() && full.len() == 1 {
+                full.first().map(|field| &field.ty)
+            } else if full.is_empty() && empty.len() == 1 {
+                empty.first().map(|field| &field.ty)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a positive `impl Copy for Self` names this ADT.
+/// `impl<T: Copy> Copy for Wrapper<T>` is that row (`ll_copy` then
+/// treats the wrapper as the scalar word). A negative impl wins. Zero
+/// rows — a `Clone` struct that is not `Copy` — stay residual.
+fn adt_has_positive_copy_impl(llbc: &Llbc, adt_id: u64) -> bool {
+    let Some(copy_id) = unique_trait_decl_id(llbc, "core::marker::Copy") else {
+        return false;
+    };
+    let mut found = false;
+    for row in llbc.trait_impls_of(copy_id) {
+        let Some(self_ty) = row
+            .get("impl_trait")
+            .and_then(|impl_trait| impl_trait.get("generics"))
+            .and_then(|generics| generics.get("types"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|types| types.first())
+        else {
+            continue;
+        };
+        let Some(self_id) = json_ty_adt_def_id(llbc, self_ty) else {
+            continue;
+        };
+        if self_id != adt_id && !same_nominal_adt(llbc, self_id, adt_id) {
+            continue;
+        }
+        if row.get("is_negative").and_then(serde_json::Value::as_bool) == Some(true) {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 pub(in crate::front::mir) fn tyref_peel_one_ref_node<'l>(
@@ -18099,6 +18231,65 @@ pub(in crate::front::mir) fn fun_decl_is_convert_into_impl(llbc: &Llbc, fd: &Fun
         .is_some_and(|trait_id| trait_decl_is_convert_into(llbc, trait_id))
 }
 
+/// `core::convert::TryFrom` — the obligation the blanket
+/// `TryInto::try_into` forwards to (`blanket_into_devirt`).
+pub(in crate::front::mir) fn trait_decl_is_convert_try_from(llbc: &Llbc, trait_id: u64) -> bool {
+    llbc.trait_by_id(trait_id)
+        .is_some_and(|td| td.item_meta.name_path_str() == "core::convert::TryFrom")
+}
+
+/// `core::convert::TryInto` — the trait the blanket
+/// `core::convert::<Impl>::try_into` implements.
+pub(in crate::front::mir) fn trait_decl_is_convert_try_into(llbc: &Llbc, trait_id: u64) -> bool {
+    llbc.trait_by_id(trait_id)
+        .is_some_and(|td| td.item_meta.name_path_str() == "core::convert::TryInto")
+}
+
+/// Method of `impl<T, U: TryFrom<T>> TryInto<U> for T` in `core::convert`.
+///
+/// The impl's trait is `TryInto` and the method where-clause is
+/// `TryFrom`. That is `U::try_from(self)` (`description.py`
+/// `ClassDesc.lookup`). A `try_into` leaf on any other impl is not
+/// this blanket.
+pub(in crate::front::mir) fn fun_decl_is_blanket_try_into(llbc: &Llbc, fd: &FunDecl) -> bool {
+    if !fundecl_is_core_convert_direct_impl(fd) {
+        return false;
+    }
+    let Some(impl_id) = trait_impl_id_for_fundecl(fd) else {
+        return false;
+    };
+    let Some(trait_id) = trait_impl_decl_id(llbc, impl_id) else {
+        return false;
+    };
+    if !trait_decl_is_convert_try_into(llbc, trait_id) {
+        return false;
+    }
+    fd.generics.as_ref().is_some_and(|generics| {
+        generics.trait_clauses.iter().any(|clause| {
+            clause
+                .trait_id
+                .is_some_and(|id| trait_decl_is_convert_try_from(llbc, id))
+        })
+    })
+}
+
+/// `core::convert::<Impl>::{method}` — an impl directly in
+/// `core::convert`, not `core::convert::num`. The leaf is not compared.
+fn fundecl_is_core_convert_direct_impl(fd: &FunDecl) -> bool {
+    let segs: Vec<&NameSeg> = fd.item_meta.template_name().collect();
+    matches!(
+        segs.as_slice(),
+        [
+            NameSeg::Ident {
+                ident: (crate_name, _),
+            },
+            NameSeg::Ident { ident: (module, _) },
+            NameSeg::Impl { .. },
+            NameSeg::Ident { .. },
+        ] if crate_name == "core" && module == "convert"
+    )
+}
+
 /// FunDecl of the reflexive `impl<T> From<T> for T`. Direct calls alias
 /// (`is_reflexive_from`); a fn-item value is
 /// `FunctionDesc.getuniquegraph` of that instantiation
@@ -18853,7 +19044,7 @@ fn to_string_input_is_rstr_ll_str(llbc: &Llbc, ty: &TyRef) -> bool {
 }
 
 /// Outcome of devirtualizing a blanket `core::convert::<Impl>::into`
-/// callsite — see `Lowering::blanket_into_devirt`.
+/// or `try_into` callsite — see `Lowering::blanket_into_devirt`.
 pub(in crate::front::mir) enum IntoDevirt {
     /// The reflexive `impl<T> From<T> for T` was selected — the call
     /// is a `T -> T` identity conversion.

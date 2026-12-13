@@ -15549,6 +15549,19 @@ pub(in crate::front::mir) fn trait_clone_call_fixture(
     self_ty: serde_json::Value,
     type_decls: Vec<serde_json::Value>,
 ) -> Llbc {
+    trait_clone_call_fixture_ext(caller_name, self_ty, type_decls, Vec::new(), Vec::new())
+}
+
+/// [`trait_clone_call_fixture`] plus extra trait decls (indexed by `def_id`)
+/// and `trait_impls` rows. A `Copy` impl is what makes a scalar wrapper's
+/// clone the value.
+pub(in crate::front::mir) fn trait_clone_call_fixture_ext(
+    caller_name: &str,
+    self_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+    extra_trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
     let span = || {
         serde_json::json!({
             "data": {
@@ -15668,6 +15681,17 @@ pub(in crate::front::mir) fn trait_clone_call_fixture(
         "item_meta": item_meta(&["core", "clone", "Clone"], false),
         "methods": [{"skip_binder": {"name": "clone"}}]
     });
+    let mut trait_decls = vec![clone_trait];
+    for decl in extra_trait_decls {
+        let Some(id) = decl.get("def_id").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let id = usize::try_from(id).unwrap_or(0);
+        if trait_decls.len() <= id {
+            trait_decls.resize(id + 1, serde_json::Value::Null);
+        }
+        trait_decls[id] = decl;
+    }
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
@@ -15676,9 +15700,9 @@ pub(in crate::front::mir) fn trait_clone_call_fixture(
             "type_decls": type_decls,
             "fun_decls": [caller],
             "global_decls": [],
-            "trait_decls": [clone_trait],
+            "trait_decls": trait_decls,
             "assoc_item_names": [{"types": [], "methods": ["clone"], "consts": []}],
-            "trait_impls": []
+            "trait_impls": trait_impls
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("trait clone fixture Llbc parses")
@@ -16119,6 +16143,349 @@ fn trait_clone_of_vec_pair_is_two_list_copies_and_tuple() {
             }
         )),
         "(Vec, Vec) clone must construct a tuple; ops={ops:?}"
+    );
+}
+
+fn marker_copy_trait_decl() -> serde_json::Value {
+    let span = serde_json::json!({
+        "data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }
+    });
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["marker", 0]},
+                {"Ident": ["Copy", 0]}
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "methods": []
+    })
+}
+
+fn copy_impl_json(self_ty: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 2,
+        "impl_trait": {
+            "id": 1,
+            "generics": {"types": [self_ty]}
+        }
+    })
+}
+
+fn typevar_field_ty() -> serde_json::Value {
+    serde_json::json!({"Value": [0, {"TypeVar": {"Bound": [0, 0]}}]})
+}
+
+fn isize_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}})
+}
+
+fn type_decl_enum(id: u64, path: &[&str], variants: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut decl = type_decl_struct(id, path, Vec::new());
+    decl["kind"] = serde_json::json!({"Enum": variants});
+    decl
+}
+
+fn scalar_option_variants(payload: serde_json::Value) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"name": "Empty", "fields": []}),
+        serde_json::json!({
+            "name": "Full",
+            "fields": [struct_field_json("value", payload)]
+        }),
+    ]
+}
+
+fn lower_trait_clone_ext(
+    caller: &str,
+    self_ty: serde_json::Value,
+    decls: Vec<serde_json::Value>,
+    impl_self: Option<serde_json::Value>,
+) -> (Llbc, crate::model::FunctionGraph) {
+    let (traits, impls) = if let Some(impl_self) = impl_self {
+        (
+            vec![marker_copy_trait_decl()],
+            vec![copy_impl_json(impl_self)],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let llbc = trait_clone_call_fixture_ext(caller, self_ty, decls, traits, impls);
+    let graph = crate::test_support::lower_function(&llbc, caller).expect("lower trait clone");
+    (llbc, graph)
+}
+
+fn assert_no_clone_leaf(ops: &[&SpaceOperation], what: &str) {
+    assert!(
+        !call_leafs(ops).iter().any(|leaf| *leaf == "clone"),
+        "{what} must not residualize Clone::clone; ops={ops:?}"
+    );
+}
+
+fn assert_list_copies(ops: &[&SpaceOperation], n: usize, what: &str) {
+    let list_calls = call_leafs(ops)
+        .iter()
+        .filter(|leaf| *leaf == "list")
+        .count();
+    assert_eq!(list_calls, n, "{what} list copies; ops={ops:?}");
+}
+
+fn assert_tuple_ctor(ops: &[&SpaceOperation], what: &str) {
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { .. },
+                ..
+            }
+        )),
+        "{what} must construct a tuple; ops={ops:?}"
+    );
+}
+
+/// `(Vec<Wrap<usize>>, isize)` where `Wrap<T>` is a one-field `Copy` struct
+/// and the field is the type parameter. The vec is `ll_copy`; the scalar is
+/// the value; the pair is `space.newtuple`.
+#[test]
+fn trait_clone_of_copy_scalar_wrap_vec_pair_is_one_list_copy() {
+    let wrap = named_adt(1, vec![usize_ty()]);
+    let vec_ty = vec_of(wrap.clone());
+    let tuple = tuple_ty(vec![vec_ty.clone(), isize_ty()]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "ScalarWrap"],
+            vec![struct_field_json("value", typevar_field_ty())],
+        ),
+    ];
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_wrap_vec_pair",
+        tuple,
+        decls,
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_some(),
+        "Vec of a Copy scalar wrapper must retarget to list"
+    );
+    assert_list_copies(&ops, 1, "(Vec<Wrap<usize>>, isize)");
+    assert_no_clone_leaf(&ops, "(Vec<Wrap<usize>>, isize)");
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+        )),
+        "wrap vec pair must read field 0; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__pos_1"
+        )),
+        "wrap vec pair must read field 1; ops={ops:?}"
+    );
+    assert_tuple_ctor(&ops, "(Vec<Wrap<usize>>, isize)");
+}
+
+/// The same pair with no `Copy` impl stays the residual `Clone::clone`.
+#[test]
+fn trait_clone_of_scalar_wrap_vec_pair_without_copy_stays_residual() {
+    let wrap = named_adt(1, vec![usize_ty()]);
+    let tuple = tuple_ty(vec![vec_of(wrap), isize_ty()]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "ScalarWrap"],
+            vec![struct_field_json("value", typevar_field_ty())],
+        ),
+    ];
+    let (_llbc, graph) = lower_trait_clone_ext("clone_wrap_vec_pair_nocopy", tuple, decls, None);
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a non-Copy scalar wrapper vec pair must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "non-Copy scalar wrapper vec pair");
+}
+
+/// Direct `Clone` of the one-field `Copy` wrapper is the value.
+#[test]
+fn trait_clone_of_copy_scalar_wrap_is_identity() {
+    let wrap = named_adt(0, vec![usize_ty()]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "ScalarWrap"],
+        vec![struct_field_json("value", typevar_field_ty())],
+    )];
+    let (_llbc, graph) =
+        lower_trait_clone_ext("clone_scalar_wrap", wrap, decls, Some(named_adt(0, vec![])));
+    let ops = graph_ops(&graph);
+    assert_no_clone_leaf(&ops, "Copy scalar wrapper");
+    assert_list_copies(&ops, 0, "Copy scalar wrapper");
+}
+
+/// Two-variant enum, one empty and one scalar field, with a `Copy` impl:
+/// the clone is the value, and a `Vec` of it is `ll_copy`.
+#[test]
+fn trait_clone_of_copy_option_scalar_is_by_value() {
+    let opt = named_adt(0, vec![i64_ty()]);
+    let decls = vec![type_decl_enum(
+        0,
+        &["fixture", "ScalarOpt"],
+        scalar_option_variants(typevar_field_ty()),
+    )];
+    let copy_self = Some(named_adt(0, vec![]));
+    let (_llbc, graph) = lower_trait_clone_ext(
+        "clone_scalar_opt",
+        opt.clone(),
+        decls.clone(),
+        copy_self.clone(),
+    );
+    let ops = graph_ops(&graph);
+    assert_no_clone_leaf(&ops, "Copy scalar option");
+    assert_list_copies(&ops, 0, "Copy scalar option");
+    let tuple = tuple_ty(vec![opt, isize_ty()]);
+    let (_llbc, graph) = lower_trait_clone_ext("clone_scalar_opt_pair", tuple, decls, copy_self);
+    let ops = graph_ops(&graph);
+    assert_no_clone_leaf(&ops, "(ScalarOpt<i64>, isize)");
+    assert_list_copies(&ops, 0, "(ScalarOpt<i64>, isize)");
+    assert_tuple_ctor(&ops, "(ScalarOpt<i64>, isize)");
+}
+
+#[test]
+fn trait_clone_of_vec_of_copy_option_scalar_is_list() {
+    let opt = named_adt(1, vec![i64_ty()]);
+    let vec_ty = vec_of(opt);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_enum(
+            1,
+            &["fixture", "ScalarOpt"],
+            scalar_option_variants(typevar_field_ty()),
+        ),
+    ];
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_vec_scalar_opt",
+        vec_ty.clone(),
+        decls,
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_some(),
+        "Vec of a Copy scalar option must retarget to list"
+    );
+    assert_list_copies(&ops, 1, "Vec<ScalarOpt<i64>>");
+    assert_no_clone_leaf(&ops, "Vec<ScalarOpt<i64>>");
+}
+
+#[test]
+fn trait_clone_of_option_scalar_without_copy_stays_residual() {
+    let opt = named_adt(0, vec![i64_ty()]);
+    let decls = vec![type_decl_enum(
+        0,
+        &["fixture", "ScalarOpt"],
+        scalar_option_variants(typevar_field_ty()),
+    )];
+    let (_llbc, graph) = lower_trait_clone_ext("clone_scalar_opt_nocopy", opt, decls, None);
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a scalar option without Copy must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "scalar option without Copy");
+}
+
+/// A `Copy` struct of two scalars is not a one-word wrapper.
+#[test]
+fn trait_clone_of_two_field_copy_struct_stays_residual() {
+    let wrap = named_adt(0, vec![]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "PairWrap"],
+        vec![
+            struct_field_json("a", i64_ty()),
+            struct_field_json("b", i64_ty()),
+        ],
+    )];
+    let (_llbc, graph) =
+        lower_trait_clone_ext("clone_pair_wrap", wrap, decls, Some(named_adt(0, vec![])));
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a two-field Copy struct must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "two-field Copy struct");
+}
+
+/// A one-field `Copy` pointer newtype is not a scalar word.
+#[test]
+fn trait_clone_of_copy_ptr_wrap_stays_residual() {
+    let ptr = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let wrap = named_adt(0, vec![]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "PtrWrap"],
+        vec![struct_field_json("value", ptr)],
+    )];
+    let (_llbc, graph) =
+        lower_trait_clone_ext("clone_ptr_wrap", wrap, decls, Some(named_adt(0, vec![])));
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a Copy pointer wrapper must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "Copy pointer wrapper");
+}
+
+/// `((Vec<i64>,), isize)` clones by the same field rules: one `ll_copy`
+/// and `space.newtuple` for each tuple.
+#[test]
+fn trait_clone_of_nested_tuple_of_vec_is_list_and_ctors() {
+    let inner = tuple_ty(vec![vec_of(i64_ty())]);
+    let outer = tuple_ty(vec![inner, isize_ty()]);
+    let llbc = trait_clone_call_fixture("clone_nested_tuple_vec", outer, vec_type_decls());
+    let graph = crate::test_support::lower_function(&llbc, "clone_nested_tuple_vec")
+        .expect("lower nested tuple clone");
+    let ops = graph_ops(&graph);
+    assert_list_copies(&ops, 1, "((Vec<i64>,), isize)");
+    assert_no_clone_leaf(&ops, "((Vec<i64>,), isize)");
+    let ctors = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        ctors >= 2,
+        "nested tuple clone must construct both tuples; ops={ops:?}"
     );
 }
 
@@ -19694,6 +20061,184 @@ fn wrapping_neg_of_usize_is_bare_neg() {
         !call_leafs(&ops).iter().any(|leaf| *leaf == "wrapping_neg"),
         "usize::wrapping_neg must not residualize; ops={ops:?}"
     );
+}
+
+fn is_power_of_two_binops(ops: &[&SpaceOperation]) -> Vec<(String, ValueType)> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::BinOp { op, result_ty, .. } => Some((op.clone(), result_ty.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_lowered_is_power_of_two(graph: &FunctionGraph, mask: Option<u64>) {
+    let ops = graph_ops(graph);
+    let mut expect = Vec::new();
+    if mask.is_some() {
+        expect.push(("and".to_string(), ValueType::Unsigned));
+    }
+    expect.extend([
+        ("ne".to_string(), ValueType::Int),
+        ("sub".to_string(), ValueType::Unsigned),
+        ("and".to_string(), ValueType::Unsigned),
+        ("eq".to_string(), ValueType::Int),
+        ("and".to_string(), ValueType::Int),
+    ]);
+    assert_eq!(is_power_of_two_binops(&ops), expect, "ops={ops:?}");
+    if let Some(mask) = mask {
+        assert!(has_and_const_uint(&ops, mask), "ops={ops:?}");
+    }
+    assert!(
+        ops.iter().any(|op| matches!(op.kind, OpKind::ConstUInt(0))),
+        "ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op.kind, OpKind::ConstUInt(1))),
+        "ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(op.kind, OpKind::ConstInt(_))),
+        "ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).is_empty(),
+        "is_power_of_two must not residualize; ops={ops:?}"
+    );
+    let prod = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne"))
+        })
+        .expect("ne block");
+    assert_eq!(prod.exits.len(), 1);
+    assert!(prod.exitswitch.is_none());
+}
+
+fn lower_is_power_of_two(
+    caller: &str,
+    callee: &[&str],
+    arg_ty: serde_json::Value,
+) -> FunctionGraph {
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let llbc = std_extern_call_fixture(caller, callee, &[arg_ty], bool_ty);
+    crate::test_support::lower_function(&llbc, caller).expect("lower is_power_of_two")
+}
+
+#[test]
+fn is_power_of_two_of_usize_is_straight_line_uint_ops() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_usize",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        usize_ty,
+    );
+    let mask = if crate::layout::target_word_size() == 8 {
+        None
+    } else {
+        Some(0xFFFF_FFFF)
+    };
+    assert_lowered_is_power_of_two(&graph, mask);
+}
+
+#[test]
+fn is_power_of_two_of_usize_primitive_self_path() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_usize_self",
+        &["core", "num", "usize", "is_power_of_two"],
+        usize_ty,
+    );
+    let mask = if crate::layout::target_word_size() == 8 {
+        None
+    } else {
+        Some(0xFFFF_FFFF)
+    };
+    assert_lowered_is_power_of_two(&graph, mask);
+}
+
+#[test]
+fn is_power_of_two_of_u64_has_no_mask() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u64",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u64_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, None);
+}
+
+#[test]
+fn is_power_of_two_of_u32_masks_then_tests() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u32",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u32_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, Some(0xFFFF_FFFF));
+}
+
+#[test]
+fn is_power_of_two_of_u16_masks_then_tests() {
+    let u16_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u16",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u16_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, Some(0xFFFF));
+}
+
+#[test]
+fn is_power_of_two_of_u8_masks_then_tests() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u8",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u8_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, Some(0xFF));
+}
+
+#[test]
+fn is_power_of_two_of_i64_stays_a_call() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_i64",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        i64_ty,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "is_power_of_two"),
+        "i64::is_power_of_two must stay a call; ops={ops:?}"
+    );
+    assert!(!has_binop(&ops, "ne"), "ops={ops:?}");
+}
+
+#[test]
+fn is_power_of_two_of_u128_stays_a_call() {
+    let u128_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U128"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u128",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u128_ty,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "is_power_of_two"),
+        "u128::is_power_of_two must stay a call; ops={ops:?}"
+    );
+    assert!(!has_binop(&ops, "ne"), "ops={ops:?}");
 }
 
 fn is_lltype_direct_ptradd(op: &SpaceOperation) -> bool {
@@ -30715,6 +31260,496 @@ fn trait_into_targets_selected_from() {
         "blanket Into must not remain residual; ops={:?} paths={paths:?}",
         graph_ops(&graph)
     );
+}
+
+/// `core::convert::<Impl>::try_into` whose impl is
+/// `impl<T, U: TryFrom<T>> TryInto<U> for T`. `try_into` is
+/// `U::try_from(self)` (`description.py` `ClassDesc.lookup`).
+struct BlanketTryIntoCall {
+    caller: &'static str,
+    try_from_path: &'static [&'static str],
+    try_into_path: &'static [&'static str],
+    src: serde_json::Value,
+    success: serde_json::Value,
+    /// Blanket signature input is `TypeVar` T. The operand type is the
+    /// call-site local (`try_lower_usize_try_from` falls back to it).
+    blanket_input_is_type_var: bool,
+    /// FunDecl where-clause is `TryFrom`. Without it the impl is not
+    /// the blanket, even when the trait is `TryInto`.
+    try_from_clause: bool,
+    /// `CallKind::Trait` of the blanket impl. Otherwise `CallKind::Fun`.
+    trait_call: bool,
+    /// Obligation is `PolyTraitRef`: `regions` + `skip_binder.Value`.
+    poly_obligation: bool,
+    /// Obligation `kind` is still a `Clause`, not a selected `TraitImpl`.
+    unresolved_clause: bool,
+    pointer_size: Option<u8>,
+}
+
+fn blanket_try_into_item_meta(path: &[&str], impl_id: u64, is_local: bool) -> serde_json::Value {
+    serde_json::json!({
+        "name": path.iter().map(|segment| {
+            if *segment == "<Impl>" {
+                serde_json::json!({"Impl": {"Trait": impl_id}})
+            } else {
+                serde_json::json!({"Ident": [*segment, 0]})
+            }
+        }).collect::<Vec<_>>(),
+        "span": interior_span(),
+        "source_text": null,
+        "attr_info": {
+            "attributes": [],
+            "inline": null,
+            "rename": null,
+            "public": true
+        },
+        "is_local": is_local
+    })
+}
+
+fn try_from_obligation_ref(spec: &BlanketTryIntoCall) -> serde_json::Value {
+    let types = vec![spec.success.clone(), spec.src.clone()];
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": types,
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let flat = if spec.unresolved_clause {
+        serde_json::json!({
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {"id": 0, "generics": generics}
+        })
+    } else {
+        serde_json::json!({
+            "kind": {"TraitImpl": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }},
+            "trait_decl_ref": {"id": 0, "generics": generics}
+        })
+    };
+    if !spec.poly_obligation {
+        return flat;
+    }
+    serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {"Value": [0, flat]}
+    })
+}
+
+fn try_into_trait_payload(
+    spec: &BlanketTryIntoCall,
+    obligation: serde_json::Value,
+) -> serde_json::Value {
+    let types = vec![spec.success.clone(), spec.src.clone()];
+    serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": types.clone(),
+                "const_generics": [],
+                "trait_refs": [obligation]
+            }
+        }},
+        "trait_decl_ref": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": types,
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+fn blanket_try_into_generics(with_clause: bool) -> serde_json::Value {
+    let clauses = if with_clause {
+        serde_json::json!([{
+            "clause_id": 0,
+            "origin": "WhereClauseOnImpl",
+            "trait_": {
+                "regions": [],
+                "regions_outlive": [],
+                "types_outlive": [],
+                "skip_binder": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [
+                            {"TypeVar": {"Bound": [0, 1]}},
+                            {"TypeVar": {"Bound": [0, 0]}}
+                        ],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }
+        }])
+    } else {
+        serde_json::json!([])
+    };
+    serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}, {"index": 1, "name": "U"}],
+        "const_generics": [],
+        "trait_clauses": clauses
+    })
+}
+
+fn blanket_try_into_call_term(
+    spec: &BlanketTryIntoCall,
+    result_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let obligation = try_from_obligation_ref(spec);
+    let args = vec![interior_copy(interior_place(1, &spec.src))];
+    let dest = interior_place(0, result_ty);
+    if spec.trait_call {
+        return interior_trait_call(try_into_trait_payload(spec, obligation), args, dest, 2, 1);
+    }
+    serde_json::json!({
+        "span": interior_span(),
+        "kind": {
+            "Call": {
+                "call": {
+                    "func": {
+                        "Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": {
+                                "regions": [],
+                                "types": [],
+                                "const_generics": [],
+                                "trait_refs": [obligation]
+                            }
+                        }
+                    },
+                    "args": args
+                },
+                "dest": dest,
+                "target": 2,
+                "on_unwind": 1
+            }
+        }
+    })
+}
+
+fn lower_blanket_try_into(spec: BlanketTryIntoCall) -> FunctionGraph {
+    let err = adt_node(1);
+    let result_ty = result_adt_node(0, spec.success.clone(), err);
+    let blanket_input = if spec.blanket_input_is_type_var {
+        serde_json::json!({"TypeVar": {"Bound": [0, 0]}})
+    } else {
+        spec.src.clone()
+    };
+    let caller = interior_caller(
+        spec.caller,
+        1,
+        vec![spec.src.clone()],
+        result_ty.clone(),
+        vec![
+            interior_local(0, None, &result_ty),
+            interior_local(1, Some("x"), &spec.src),
+        ],
+        vec![
+            interior_bb(vec![], blanket_try_into_call_term(&spec, &result_ty)),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let try_from = serde_json::json!({
+        "def_id": 1,
+        "item_meta": blanket_try_into_item_meta(spec.try_from_path, 0, false),
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [spec.src.clone()],
+            "output": result_ty.clone()
+        },
+        "body": "Opaque"
+    });
+    let try_into = serde_json::json!({
+        "def_id": 2,
+        "item_meta": blanket_try_into_item_meta(spec.try_into_path, 1, false),
+        "generics": blanket_try_into_generics(spec.try_from_clause),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [blanket_input],
+            "output": result_ty
+        },
+        "body": "Opaque"
+    });
+    let try_from_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": {"types": [spec.success.clone(), spec.src.clone()]}
+        },
+        "methods": [{
+            "kind": {"TraitMethod": [0, 0]},
+            "skip_binder": {"id": 1, "generics": {}}
+        }]
+    });
+    let try_into_impl = serde_json::json!({
+        "def_id": 1,
+        "impl_trait": {
+            "id": 1,
+            "generics": {"types": [spec.success.clone(), spec.src.clone()]}
+        },
+        "methods": [{
+            "kind": {"TraitMethod": [1, 0]},
+            "skip_binder": {"id": 2, "generics": {}}
+        }]
+    });
+    let mut translated = serde_json::json!({
+        "crate_name": "fixture",
+        "type_decls": [
+            result_enum(0),
+            opaque_type_decl(1, &["core", "num", "error", "TryFromIntError"])
+        ],
+        "fun_decls": [caller, try_from, try_into],
+        "global_decls": [],
+        "trait_decls": [
+            convert_trait_decl(0, "TryFrom"),
+            convert_trait_decl(1, "TryInto")
+        ],
+        "trait_impls": [try_from_impl, try_into_impl]
+    });
+    if let Some(pointer_size) = spec.pointer_size {
+        translated["target_information"] = serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "target_pointer_size": pointer_size,
+                "is_little_endian": true
+            }
+        }]);
+    }
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": translated
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("try_into fixture Llbc parses");
+    lower_interior(&llbc, spec.caller)
+}
+
+fn assert_selected_try_from(graph: &FunctionGraph, module_seg: &str) {
+    let paths = call_path_leaves(graph);
+    assert!(
+        paths.iter().any(|segs| {
+            segs.last().map(String::as_str) == Some("try_from")
+                && segs.iter().any(|seg| seg == module_seg)
+                && segs.iter().any(|seg| seg.starts_with("<impl "))
+        }),
+        "blanket try_into must name the selected try_from (`ClassDesc.lookup`); \
+         ops={:?} paths={paths:?}",
+        graph_ops(graph)
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|segs| segs.last().map(String::as_str) != Some("try_into")),
+        "blanket try_into must not remain residual; paths={paths:?}"
+    );
+}
+
+fn assert_residual_try_into(graph: &FunctionGraph) {
+    let paths = call_path_leaves(graph);
+    assert!(
+        paths
+            .iter()
+            .any(|segs| segs.last().map(String::as_str) == Some("try_into")),
+        "this try_into is not the blanket forward; ops={:?} paths={paths:?}",
+        graph_ops(graph)
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|segs| segs.last().map(String::as_str) != Some("try_from")),
+        "non-blanket try_into must not retarget; paths={paths:?}"
+    );
+}
+
+/// `u32.try_into::<SreOpcode>()` is `SreOpcode::try_from` via the
+/// blanket `TryInto` in `core::convert`. The obligation is the
+/// production `PolyTraitRef` (`regions` + `skip_binder.Value`).
+/// Segments are the FunDecl identity `Bookkeeper.getdesc` registers.
+#[test]
+fn blanket_try_into_fun_targets_selected_try_from() {
+    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let success = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "peek_as_opcode",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src,
+        success,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_selected_try_from(&graph, "constants");
+}
+
+/// Equal `TryFrom` type args are still a call. Reflexive
+/// `TryFrom<T> for T` returns `Result<T, Infallible>`, not `T`
+/// (`ClassDesc.lookup`). `Into` would alias here.
+#[test]
+fn blanket_try_into_equal_types_stays_try_from_call() {
+    let word = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_same_word",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src: word.clone(),
+        success: word,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_selected_try_from(&graph, "constants");
+}
+
+/// `CallKind::Trait` of the same blanket is `U::try_from(self)`.
+#[test]
+fn blanket_try_into_trait_targets_selected_try_from() {
+    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let success = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "trait_try_into_opcode",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src,
+        success,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: true,
+        poly_obligation: false,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_selected_try_from(&graph, "constants");
+}
+
+/// `usize::try_from(u64)` reached through the blanket, on an eight-byte
+/// word, is always `Ok` (`rarithmetic.py` `widen`). The blanket
+/// signature input is `TypeVar`; the operand carries `U64`. Identity
+/// segments still match `num_impl_method_leaf`.
+#[test]
+fn blanket_try_into_u64_to_usize_lowers_ok() {
+    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let success = interior_usize();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_usize",
+        try_from_path: &["core", "convert", "num", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src,
+        success,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: Some(8),
+    });
+    let paths = call_path_leaves(&graph);
+    let ops = graph_ops(&graph);
+    assert!(
+        try_from_residual_paths(&graph).is_empty()
+            && paths.iter().all(|segs| {
+                segs.last()
+                    .map(String::as_str)
+                    .is_none_or(|leaf| leaf != "try_into" && !leaf.starts_with("try_from"))
+            }),
+        "blanket u64 try_into::<usize> must lower as the integer try_from; \
+         paths={paths:?} ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "__discriminant"
+        )),
+        "always-Ok Result must write __discriminant; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind, OpKind::ConstInt(0))),
+        "always-Ok Result discriminant is ConstInt(0); ops={ops:?}"
+    );
+}
+
+/// A `try_into` outside `core::convert` stays residual even when it
+/// carries a `TryFrom` clause and a resolved `TryFrom` obligation.
+#[test]
+fn fixture_try_into_with_try_from_clause_stays_try_into() {
+    let src = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "foreign_try_into",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["fixture", "other", "<Impl>", "try_into"],
+        src: src.clone(),
+        success: src,
+        blanket_input_is_type_var: false,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_residual_try_into(&graph);
+}
+
+/// `core::convert::<Impl>::try_into` whose impl trait is `TryInto` but
+/// whose where-clause is not `TryFrom` is not the blanket.
+#[test]
+fn core_convert_try_into_without_try_from_clause_stays_try_into() {
+    let src = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_no_clause",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src: src.clone(),
+        success: src,
+        blanket_input_is_type_var: false,
+        try_from_clause: false,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_residual_try_into(&graph);
+}
+
+/// An unresolved `Clause` obligation keeps the blanket call. There is
+/// no selected `try_from` to name (`ClassDesc.lookup`).
+#[test]
+fn blanket_try_into_unresolved_clause_stays_try_into() {
+    let src = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_clause",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src: src.clone(),
+        success: src,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: false,
+        unresolved_clause: true,
+        pointer_size: None,
+    });
+    assert_residual_try_into(&graph);
 }
 
 /// `i64::from(u8)` (`core::convert::num::<Impl>::from`) is
@@ -58277,6 +59312,7 @@ pub(in crate::front::mir) fn disc_site(
         result_tag0_vsid: None,
         result_tag1_vsid: None,
         result_none_vsid: None,
+        stored_scoped_result: None,
     }
 }
 
@@ -75272,6 +76308,281 @@ fn dictentry_entry_at_by_value_key_copies_indexed_item() {
     );
 }
 
+fn slot_key_trait_decl() -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "SlotKey"], "", false)
+    })
+}
+
+/// `types[0]` binds associated item 0. Two rows of trait 1 keep the
+/// projection off the unique-impl path (`resolve_trait_assoc_type_value`).
+fn slot_key_impl_row(bound: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "impl_trait": {"id": 1, "generics": {"types": []}},
+        "types": [{
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": bound}
+        }],
+        "implied_trait_refs": []
+    })
+}
+
+fn trait_impl_ref(impl_id: u64, trait_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "kind": {
+            "TraitImpl": {
+                "id": impl_id,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        },
+        "trait_decl_ref": {"skip_binder": {"id": trait_id}}
+    })
+}
+
+fn trait_type_projection(traitref: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "TraitType": [
+            traitref,
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    })
+}
+
+/// `(*entry_at_mut(slot)).key = move key` through a declared-GC item.
+///
+/// `field_ty` is the place type. `value_ty` is the moved local. The
+/// item is `InteriorPtrRepr` (`rptr.py`); a by-value struct key is one
+/// `setinteriorfield` per leaf (`heaptracker.py` `all_fielddescrs`,
+/// `jtransform.py` `rewrite_op_setinteriorfield`).
+fn lower_gc_entry_key_store(
+    field_ty: serde_json::Value,
+    value_ty: serde_json::Value,
+) -> FunctionGraph {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let raw_u8 = interior_raw_mut(interior_u8());
+    let key = interior_c_struct(
+        0,
+        &["fixture", "TwoFieldKey"],
+        &[("hash", i64_ty.clone()), ("obj", raw_u8)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let key_ty = interior_adt(0);
+    let entry = interior_c_struct(
+        1,
+        &["fixture", "Entry"],
+        &[("key", field_ty.clone()), ("value", i64_ty.clone())],
+        24,
+        &[0, 16],
+        false,
+    );
+    let entry_ty = interior_adt(1);
+    let items_ty = interior_array_zero(entry_ty.clone());
+    let header = interior_c_struct(
+        2,
+        &["fixture", "GcEntries"],
+        &[("length", usize_ty.clone()), ("items", items_ty)],
+        8,
+        &[0, 8],
+        false,
+    );
+    let header_ty = interior_adt(2);
+    let header_ptr = interior_raw_mut(header_ty);
+    let dict = interior_c_struct(
+        3,
+        &["fixture", "Dict"],
+        &[("entries", header_ptr)],
+        8,
+        &[0],
+        false,
+    );
+    let dict_ty = interior_adt(3);
+    let dict_ref = interior_shared(dict_ty);
+    let entry_mut = interior_mut_ref(entry_ty.clone());
+    let unit = interior_unit_ty();
+    let caller = interior_caller(
+        "store_entry_key",
+        3,
+        vec![dict_ref.clone(), usize_ty.clone(), value_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("d"), &dict_ref),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("key"), &value_ty),
+            interior_local(4, Some("e"), &entry_mut),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &dict_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &entry_mut),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_field(4, &entry_mut, &entry_ty, &field_ty, 0),
+                        serde_json::json!({
+                            "Use": [{"Move": interior_place(3, &value_ty)}, "No"]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(0, &unit),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let entry_at = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict", "<Impl>", "entry_at_mut"],
+        vec![dict_ref, usize_ty],
+        entry_mut,
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![key, entry, header, dict],
+        vec![caller, entry_at],
+        vec![gctype_trait_decl(), slot_key_trait_decl()],
+        vec![
+            gctype_impl_row(2),
+            slot_key_impl_row(&i64_ty),
+            slot_key_impl_row(&key_ty),
+        ],
+    );
+    lower_interior(&llbc, "store_entry_key")
+}
+
+fn interior_key_write_names(graph: &FunctionGraph) -> Vec<String> {
+    graph_ops(graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::InteriorFieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn field_key_write_names(graph: &FunctionGraph) -> Vec<String> {
+    graph_ops(graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Concrete `TwoFieldKey` through declared-GC `entry_at_mut` is the
+/// same leaf copy as the read (`all_interiorfielddescrs`).
+#[test]
+fn dictentry_interior_entry_at_mut_concrete_key_writes_leaves() {
+    let key_ty = interior_adt(0);
+    let graph = lower_gc_entry_key_store(key_ty.clone(), key_ty);
+    let names = interior_key_write_names(&graph);
+    assert!(
+        names.iter().any(|name| name == "key.hash"),
+        "interior={names:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        names.iter().any(|name| name == "key.obj"),
+        "interior={names:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        !names.iter().any(|name| name == "key"),
+        "the struct is not one setinteriorfield of key; interior={names:?}"
+    );
+}
+
+/// Place type and value type are the same associated type, and the
+/// selected impl binds it to the two-field struct. `all_fielddescrs`
+/// stores `key.hash` and `key.obj`.
+#[test]
+fn dictentry_interior_entry_at_mut_assoc_key_writes_leaves() {
+    let proj = trait_type_projection(trait_impl_ref(2, 1));
+    let graph = lower_gc_entry_key_store(proj.clone(), proj);
+    let names = interior_key_write_names(&graph);
+    assert!(
+        names.iter().any(|name| name == "key.hash"),
+        "interior={names:?} field={:?} ops={:?}",
+        field_key_write_names(&graph),
+        graph_ops(&graph)
+    );
+    assert!(
+        names.iter().any(|name| name == "key.obj"),
+        "interior={names:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        !names.iter().any(|name| name == "key"),
+        "the struct is not one setinteriorfield of key; interior={names:?}"
+    );
+}
+
+/// A different value type is not that struct's leaves.
+#[test]
+fn dictentry_interior_entry_at_mut_other_type_stays_one_key() {
+    let proj = trait_type_projection(trait_impl_ref(2, 1));
+    let graph = lower_gc_entry_key_store(proj, interior_i64());
+    let interior = interior_key_write_names(&graph);
+    let field = field_key_write_names(&graph);
+    assert!(
+        !interior.iter().any(|name| name.contains('.'))
+            && !field.iter().any(|name| name.contains('.')),
+        "interior={interior:?} field={field:?}"
+    );
+    assert!(
+        interior.iter().any(|name| name == "key") || field.iter().any(|name| name == "key"),
+        "interior={interior:?} field={field:?} ops={:?}",
+        graph_ops(&graph)
+    );
+}
+
+/// A clause projection with two impls is not a unique binding
+/// (`resolve_trait_assoc_type_value`). The store stays one field.
+#[test]
+fn dictentry_interior_entry_at_mut_unresolved_assoc_stays_one_key() {
+    let proj = trait_type_projection(serde_json::json!({
+        "kind": {"Clause": {"Bound": [0, 0]}},
+        "trait_decl_ref": {"skip_binder": {"id": 1}}
+    }));
+    let graph = lower_gc_entry_key_store(proj.clone(), proj);
+    let interior = interior_key_write_names(&graph);
+    let field = field_key_write_names(&graph);
+    assert!(
+        !interior.iter().any(|name| name.contains('.'))
+            && !field.iter().any(|name| name.contains('.')),
+        "interior={interior:?} field={field:?}"
+    );
+    assert!(
+        interior.iter().any(|name| name == "key") || field.iter().any(|name| name == "key"),
+        "interior={interior:?} field={field:?} ops={:?}",
+        graph_ops(&graph)
+    );
+}
+
 /// `entry_at_mut(slot).value = v` stays a call. The store is `setfield`
 /// (`PtrRepr.rtype_setattr`). `gct_setfield` is the gc write.
 #[test]
@@ -87856,6 +89167,201 @@ fn nested_noncontainer_field_borrow_is_not_prefix_interior_word() {
         ["a.pad", "a.b.n", "a.b.tag"],
         "getinteriorfield copies the Mid leaves; graph={}",
         graph.dump()
+    );
+}
+
+/// `Option<&Key>` built from `&(*item).key`. `Key` is a by-value struct
+/// with a GC-instance field; `Key` itself is not a `GcType`.
+///
+/// `InteriorPtrRepr.rtype_getattr` of that container field keeps the
+/// interior word (`_interior_ptr._expose`). A niche `Option<&Key>` of a
+/// classed instance is that instance (`option_payload_instance_class_root`,
+/// `null_instance`). The `Some` arm must be the by-value struct:
+/// `unionof` of `SomeInstance` and `SomeInteriorPtr` raises `UnionError`
+/// (`llannotation.py` `SomeInteriorPtr`, `annotator/model.py` `unionof`).
+/// An int-bank niche stays the pointer word (`option_niche_is_int_bank`).
+///
+/// The pointer leaf of that copy is `cast_gcref_to_instance` or
+/// `cast_base_ptr_to_instance` (`annlowlevel.py`), keyed on the GcArray
+/// ITEM (`rdict.py` `recast_key` / `recast_value`).
+#[test]
+fn gcarray_item_instance_key_option_return_is_not_interior_word() {
+    fn chain_is_interior(graph: &FunctionGraph, var: &Variable) -> bool {
+        let mut current = var;
+        for _ in 0..8 {
+            if super::operation::annotated_interior(current).is_some() {
+                return true;
+            }
+            match op_producer(graph, current) {
+                Some(OpKind::UnaryOp { op, operand, .. }) if op == "same_as" => current = operand,
+                _ => return false,
+            }
+        }
+        super::operation::annotated_interior(current).is_some()
+    }
+
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let bool_ty = interior_bool();
+    let obj = interior_adt(0);
+    let obj_ptr = interior_raw_mut(obj.clone());
+    let key = interior_adt(1);
+    let key_shared = interior_shared(key.clone());
+    let item = interior_adt(2);
+    let item_ptr = interior_raw_mut(item.clone());
+    let option_id = 4u64;
+    let option_ty = option_adt_node(option_id, key_shared.clone());
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Obj"],
+            &[("n", i64_ty.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Key"],
+            &[("obj", obj_ptr), ("hash", i64_ty)],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Item"],
+            &[("key", key.clone())],
+            16,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            3,
+            &["fixture", "Wrap"],
+            &[
+                ("length", usize_ty),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+        option_enum(option_id),
+    ];
+    let option_head = option_ty
+        .get("Adt")
+        .cloned()
+        .expect("Option type is an Adt");
+    let some_agg = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head.clone(), 1, null]},
+            [{"Move": interior_place(3, &key_shared)}]
+        ]
+    });
+    let none_agg = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head, 0, null]},
+            []
+        ]
+    });
+    let caller = interior_caller(
+        "option_of_item_key",
+        2,
+        vec![item_ptr.clone(), bool_ty.clone()],
+        option_ty.clone(),
+        vec![
+            interior_local(0, None, &option_ty),
+            interior_local(1, Some("item"), &item_ptr),
+            interior_local(2, Some("flag"), &bool_ty),
+            interior_local(3, Some("r"), &key_shared),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 2, 3),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &key_shared),
+                        interior_shared_ref_rvalue(interior_field(1, &item_ptr, &item, &key, 0)),
+                    ),
+                    interior_assign(interior_place(0, &option_ty), some_agg),
+                ],
+                interior_goto(4),
+            ),
+            interior_bb(
+                vec![interior_assign(interior_place(0, &option_ty), none_agg)],
+                interior_goto(4),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[0, 3]);
+    let graph = lower_interior(&llbc, "option_of_item_key");
+    let mut returned = Vec::new();
+    for block in &graph.blocks {
+        for link in &block.exits {
+            if link.target != graph.returnblock {
+                continue;
+            }
+            let Some(var) = link.args.first().and_then(LinkArg::as_variable) else {
+                continue;
+            };
+            returned.push(var);
+        }
+    }
+    assert!(
+        !returned.is_empty(),
+        "both arms return Option<&Key>; graph={}",
+        graph.dump()
+    );
+    assert!(
+        returned.iter().all(|var| !chain_is_interior(&graph, var)),
+        "Option<&Key> return joins an interior word; graph={}",
+        graph.dump()
+    );
+    let copied = graph_ops(&graph).iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::New { owner, .. } if owner == "fixture::Key" || owner.ends_with("::Key")
+        )
+    });
+    assert!(
+        copied,
+        "Some arm copies Key by value; graph={}",
+        graph.dump()
+    );
+    let key_word = graph_ops(&graph).iter().any(|op| {
+        op.result.as_ref().is_some_and(|var| {
+            super::operation::interior_field_offset_names(var)
+                .is_some_and(|names| names.last().map(String::as_str) == Some("key"))
+        })
+    });
+    assert!(
+        key_word,
+        "the borrow of key stays an interior word; graph={}",
+        graph.dump()
+    );
+    let ops: Vec<SpaceOperation> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter().cloned())
+        .collect();
+    let obj_read = gcarray_item_field_result(&ops, "key.obj");
+    let stored_obj = gcarray_item_stored_var(&ops, "obj");
+    let stored_kind = gcarray_item_producing(&ops, stored_obj);
+    let cast_root = crate::model::cast_instance_of(stored_kind, obj_read).unwrap_or_else(|| {
+        panic!(
+            "obj leaf is cast_instance of the getinteriorfield, not the raw pointer; got {stored_kind:?}\nops={ops:?}"
+        )
+    });
+    assert_eq!(
+        gcarray_item_class_leaf(cast_root),
+        "Obj",
+        "cast_gcref_to_instance names the GC class; ops={ops:?}"
     );
 }
 

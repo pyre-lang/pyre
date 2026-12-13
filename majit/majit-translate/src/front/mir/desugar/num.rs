@@ -788,10 +788,83 @@ impl<'a> Lowering<'a> {
         Ok(false)
     }
 
+    /// `highest_bit`'s power-of-two test, straight-line:
+    /// `n != 0 and (n & (n - 1)) == 0`. `_rtype_template` lowers a Bool
+    /// `and_` with `int_and` and converts back to Bool, so this does not
+    /// branch. `uint_sub` wraps: `0 & MAX == 0`, and the `ne` against 0
+    /// is the zero guard. A receiver narrower than the box is masked
+    /// first (`_int_to_int_cast`).
+    fn emit_unsigned_is_power_of_two(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        operand: Variable,
+        truncation: crate::front::checked_arith_uint::WrappingTruncation,
+    ) -> Variable {
+        let value = self.emit_narrow_truncation(bb_id, operand, truncation, ValueType::Unsigned);
+        let push = |graph: &mut FunctionGraph, kind: OpKind| {
+            let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(result.clone()),
+                kind,
+            });
+            result
+        };
+        let zero = push(&mut self.graph, OpKind::ConstUInt(0));
+        let one = push(&mut self.graph, OpKind::ConstUInt(1));
+        // Comparisons stay on the Int bank. An Unsigned result is
+        // re-expressed as `r_uint` and would no longer be Bool.
+        let nonzero = push(
+            &mut self.graph,
+            OpKind::BinOp {
+                op: "ne".to_string(),
+                lhs: value.clone(),
+                rhs: zero.clone(),
+                result_ty: ValueType::Int,
+            },
+        );
+        let decremented = push(
+            &mut self.graph,
+            OpKind::BinOp {
+                op: "sub".to_string(),
+                lhs: value.clone(),
+                rhs: one,
+                result_ty: ValueType::Unsigned,
+            },
+        );
+        let cleared_lowest = push(
+            &mut self.graph,
+            OpKind::BinOp {
+                op: "and".to_string(),
+                lhs: value,
+                rhs: decremented,
+                result_ty: ValueType::Unsigned,
+            },
+        );
+        let single_bit = push(
+            &mut self.graph,
+            OpKind::BinOp {
+                op: "eq".to_string(),
+                lhs: cleared_lowest,
+                rhs: zero,
+                result_ty: ValueType::Int,
+            },
+        );
+        push(
+            &mut self.graph,
+            OpKind::BinOp {
+                op: "and".to_string(),
+                lhs: nonzero,
+                rhs: single_bit,
+                result_ty: ValueType::Int,
+            },
+        )
+    }
+
     /// `i64`/`u64`/`isize`/`usize::wrapping_neg` is `llop.int_neg`.  The
     /// binary wrapping table cannot take it: the method is unary. A
     /// receiver narrower than the i64 box (4-byte `usize`/`isize`, `i32`/
     /// `u32`) is `int_neg` then the same truncation as wrapping_add.
+    /// Unsigned `is_power_of_two` is the other unary row of `wrapping_plan`.
     pub(in crate::front::mir) fn try_lower_wrapping_unop(
         &mut self,
         mir_bb: usize,
@@ -801,10 +874,9 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
         target: usize,
     ) -> Result<bool, LowerError> {
-        if crate::front::mir::num_impl_method_leaf(segments) != Some("wrapping_neg") {
+        let Some(leaf) = crate::front::mir::num_impl_method_leaf(segments) else {
             return Ok(false);
-        }
-        let leaf = "wrapping_neg";
+        };
         let [operand] = args else {
             return Ok(false);
         };
@@ -825,36 +897,44 @@ impl<'a> Lowering<'a> {
             _ => return Ok(false),
         };
         use crate::front::checked_arith_uint::WrappingPlan;
-        let Some(WrappingPlan::Inline {
-            op,
-            unsigned_receiver,
-            truncation,
-            ..
-        }) = crate::front::checked_arith_uint::wrapping_plan(atom, leaf, word_bytes)
-        else {
+        let outcome = match crate::front::checked_arith_uint::wrapping_plan(atom, leaf, word_bytes)
+        {
+            Some(WrappingPlan::Inline {
+                op: "neg",
+                unsigned_receiver,
+                truncation,
+                ..
+            }) => {
+                let bb_id = self.emit_bb(mir_bb);
+                let result_ty = if unsigned_receiver {
+                    ValueType::Unsigned
+                } else {
+                    ValueType::Int
+                };
+                let res = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(res.clone()),
+                    kind: OpKind::UnaryOp {
+                        op: "neg".to_string(),
+                        operand: operand.clone(),
+                        result_ty: result_ty.clone(),
+                    },
+                });
+                let res = self.emit_narrow_truncation(bb_id, res, truncation, result_ty);
+                Some((bb_id, res))
+            }
+            Some(WrappingPlan::IsPowerOfTwo { truncation }) => {
+                let bb_id = self.emit_bb(mir_bb);
+                let res = self.emit_unsigned_is_power_of_two(bb_id, operand.clone(), truncation);
+                Some((bb_id, res))
+            }
+            _ => None,
+        };
+        let Some((bb_id, res)) = outcome else {
             return Ok(false);
         };
-        if op != "neg" {
-            return Ok(false);
-        }
-        let bb_id = self.emit_bb(mir_bb);
-        let result_ty = if unsigned_receiver {
-            ValueType::Unsigned
-        } else {
-            ValueType::Int
-        };
-        let res = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(res.clone()),
-            kind: OpKind::UnaryOp {
-                op: op.to_string(),
-                operand: operand.clone(),
-                result_ty: result_ty.clone(),
-            },
-        });
-        let res = self.emit_narrow_truncation(bb_id, res, truncation, result_ty);
         self.local_var[dest_local] = Some(LocalValue::One(res));
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;

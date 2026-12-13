@@ -2479,6 +2479,7 @@ impl<'a> Lowering<'a> {
                         elem.clone(),
                         LinkArg::Value(loaded),
                         &place.ty,
+                        None,
                     )?;
                 }
             }
@@ -4091,6 +4092,7 @@ impl<'a> Lowering<'a> {
                             elem,
                             LinkArg::Value(loaded),
                             &ty,
+                            None,
                         )?;
                     }
                     PlaceKind::Global { .. } | PlaceKind::Unknown => {

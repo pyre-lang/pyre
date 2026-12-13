@@ -367,6 +367,25 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     pub(in crate::front::mir) result_tag1_vsid: Option<majit_ir::descr::StructId>,
     /// Instance STRUCT of the built result `Option::None`.
     pub(in crate::front::mir) result_none_vsid: Option<majit_ir::descr::StructId>,
+    /// The callable returns a scoped `Result<T, carrier>` and the combinator
+    /// stores that value inside the outer shell. The call is synthesized
+    /// after `rewire_result_exc_call_sites`, so it is absent from
+    /// `result_exc_call_results`. `catch_and_rewrap` is the caller rule
+    /// (`flowcontext.py` `guessexception`, `Link.last_exception`).
+    pub(in crate::front::mir) stored_scoped_result: Option<StoredScopedResult>,
+}
+
+/// Scoped `Result` a disc-combinator arm keeps as data.
+///
+/// `suffix` / `payload_ty` / the variant STRUCTs are the same record
+/// `ResultExcCall` carries into `catch_and_rewrap`. `payload_ty` is `T`
+/// after `exceptiontransform.py` `transform_completely`.
+#[derive(Clone)]
+pub(in crate::front::mir) struct StoredScopedResult {
+    pub(in crate::front::mir) suffix: String,
+    pub(in crate::front::mir) payload_ty: ValueType,
+    pub(in crate::front::mir) ok_vsid: Option<majit_ir::descr::StructId>,
+    pub(in crate::front::mir) err_vsid: Option<majit_ir::descr::StructId>,
 }
 
 #[derive(Clone)]
@@ -1293,8 +1312,6 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
     site: &DiscCombinatorSite,
     spec: crate::ErrorCarrierSpec<'_>,
 ) -> Result<(), String> {
-    use crate::front::option_variant::{close_goto_mixed, reproduce_exit_args};
-
     let name = graph.name.clone();
     let method = site.kind.method_name();
     let (a, ci, flow_result, args) = locate_combinator_call(graph, site, method, &name)?;
@@ -1400,40 +1417,19 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
         true,
         &name,
     )?;
-    let then_args = reproduce_exit_args(
-        &saved_exit,
-        &flow_result,
+    close_disc_arm(
+        graph,
+        site,
+        then_bb,
         &then_value,
         &then_sources,
         &then_inputs,
+        &saved_exit,
+        &flow_result,
+        b_target,
+        true,
         &name,
     )?;
-    stamp_scalar_overlay_dest(graph, site, b_target, &then_value, &then_args);
-    close_goto_mixed(graph, then_bb, b_target, then_args);
-    // Function-item `and_then(f)`: `f` is a `FunctionDesc` call
-    // (`description.py`). After `exceptiontransform.py`
-    // `create_exception_handling` the callee returns `T` and raises
-    // (`flowspace/model.py` `Link.last_exception`). Carrier disc
-    // combinators run before `rewire_result_exc_call_sites`, so this
-    // synthesized FunctionPath is not in the ResultExcCall list.
-    // `catch_and_rewrap` installs LastException with N=`Ok(raw)` and
-    // E=`Err(last_exc_value)` (`except OperationError as e`).
-    if site.kind == DiscCombinator::ResultAndThen
-        && site.carrier_recv
-        && site.fn_item_segments.is_some()
-        && site.fn_item_ctor.is_none()
-    {
-        let suffix = result_shell_suffix(&site.result_owner);
-        crate::front::result_exc::catch_and_rewrap(
-            graph,
-            then_bb.0,
-            &then_value,
-            suffix,
-            &site.result_payload0_ty,
-            site.result_tag0_vsid,
-            site.result_tag1_vsid,
-        )?;
-    }
 
     let else_value = build_disc_arm(
         graph,
@@ -1446,16 +1442,19 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
         false,
         &name,
     )?;
-    let else_args = reproduce_exit_args(
-        &saved_exit,
-        &flow_result,
+    close_disc_arm(
+        graph,
+        site,
+        else_bb,
         &else_value,
         &else_sources,
         &else_inputs,
+        &saved_exit,
+        &flow_result,
+        b_target,
+        false,
         &name,
     )?;
-    stamp_scalar_overlay_dest(graph, site, b_target, &else_value, &else_args);
-    close_goto_mixed(graph, else_bb, b_target, else_args);
 
     let a_id = graph.blocks[a].id;
     for _ in ci..=remove_upto {
@@ -1654,6 +1653,201 @@ pub(in crate::front::mir) fn disc_callable_env(
         .ok_or_else(|| format!("{name}: {method} env not threaded"))
 }
 
+/// The arm stores a scoped-Result call as outer-shell data, so the call
+/// block must not also build that shell. `catch_and_rewrap` needs the
+/// call's own result on the block exit (`flowcontext.py` `guessexception`).
+fn stores_scoped_call(site: &DiscCombinatorSite, is_then: bool) -> bool {
+    site.fn_item_ctor.is_none()
+        && site.stored_scoped_result.is_some()
+        && matches!(
+            (site.kind, is_then),
+            (DiscCombinator::OptionMap, true)
+                | (DiscCombinator::ResultMap, true)
+                | (DiscCombinator::OptionOkOrElse, false)
+        )
+}
+
+/// `produced` is the arm call, not a `Some`/`Ok`/`Err` shell the arm built.
+fn produced_by_scoped_call(graph: &FunctionGraph, block: BlockId, produced: &Variable) -> bool {
+    graph.block(block).operations.iter().any(|op| {
+        op.result.as_ref() == Some(produced)
+            && matches!(
+                &op.kind,
+                OpKind::Call { target, .. }
+                    if !matches!(target, CallTarget::SyntheticTransparentCtor { .. })
+            )
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one diamond arm's produced value, its threaded inputs, and the saved continuation"
+)]
+fn close_disc_arm(
+    graph: &mut FunctionGraph,
+    site: &DiscCombinatorSite,
+    call_bb: BlockId,
+    produced: &Variable,
+    sources: &[Variable],
+    inputs: &[Variable],
+    saved_exit: &Link,
+    flow_result: &Variable,
+    cont: BlockId,
+    is_then: bool,
+    name: &str,
+) -> Result<(), String> {
+    use crate::front::option_variant::{close_goto_mixed, reproduce_exit_args};
+
+    if stores_scoped_call(site, is_then) {
+        if !produced_by_scoped_call(graph, call_bb, produced) {
+            return Err(format!("{name}: stored scoped result is not the arm call"));
+        }
+        return anchor_stored_scoped_result(
+            graph,
+            site,
+            call_bb,
+            produced,
+            sources,
+            inputs,
+            saved_exit,
+            flow_result,
+            cont,
+            name,
+        );
+    }
+    let args = reproduce_exit_args(saved_exit, flow_result, produced, sources, inputs, name)?;
+    stamp_scalar_overlay_dest(graph, site, cont, produced, &args);
+    close_goto_mixed(graph, call_bb, cont, args);
+    // Function-item `and_then(f)`: `f` is a `FunctionDesc` call
+    // (`description.py`). After `exceptiontransform.py`
+    // `create_exception_handling` the callee returns `T` and raises
+    // (`flowspace/model.py` `Link.last_exception`). Carrier disc
+    // combinators run before `rewire_result_exc_call_sites`, so this
+    // synthesized FunctionPath is not in the ResultExcCall list.
+    // `catch_and_rewrap` installs LastException with N=`Ok(raw)` and
+    // E=`Err(last_exc_value)` (`except OperationError as e`).
+    if is_then
+        && site.kind == DiscCombinator::ResultAndThen
+        && site.carrier_recv
+        && site.fn_item_segments.is_some()
+        && site.fn_item_ctor.is_none()
+    {
+        let suffix = result_shell_suffix(&site.result_owner);
+        crate::front::result_exc::catch_and_rewrap(
+            graph,
+            call_bb.0,
+            produced,
+            suffix,
+            &site.result_payload0_ty,
+            site.result_tag0_vsid,
+            site.result_tag1_vsid,
+        )?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the stored Result is rebuilt on a join between the call block and the continuation"
+)]
+fn anchor_stored_scoped_result(
+    graph: &mut FunctionGraph,
+    site: &DiscCombinatorSite,
+    call_bb: BlockId,
+    raw: &Variable,
+    sources: &[Variable],
+    inputs: &[Variable],
+    saved_exit: &Link,
+    flow_result: &Variable,
+    cont: BlockId,
+    name: &str,
+) -> Result<(), String> {
+    use crate::front::option_variant::{
+        close_goto_mixed, emit_narrow, emit_sum_variant, map_source, reproduce_exit_args,
+    };
+
+    let info = site
+        .stored_scoped_result
+        .as_ref()
+        .ok_or_else(|| format!("{name}: stored scoped result missing"))?;
+    let (variant, disc, variant_owner, payload_ty, vsid) = match site.kind {
+        DiscCombinator::OptionMap => (
+            "Some",
+            1_i64,
+            site.result_tag1_owner.as_str(),
+            &site.result_payload1_ty,
+            site.result_tag1_vsid,
+        ),
+        DiscCombinator::ResultMap => (
+            "Ok",
+            0,
+            site.result_tag0_owner.as_str(),
+            &site.result_payload0_ty,
+            site.result_tag0_vsid,
+        ),
+        DiscCombinator::OptionOkOrElse => (
+            "Err",
+            1,
+            site.result_tag1_owner.as_str(),
+            &site.result_payload1_ty,
+            site.result_tag1_vsid,
+        ),
+        _ => {
+            return Err(format!("{name}: stored scoped result has no outer shell"));
+        }
+    };
+    for arg in &saved_exit.args {
+        if let LinkArg::Value(v) = arg
+            && v != flow_result
+            && map_source(sources, inputs, v).is_none()
+        {
+            return Err(format!("{name}: exit arg not threaded into diamond arm"));
+        }
+    }
+    // The call block exits to a join that wraps the rebuilt Result in
+    // the outer shell. `catch_and_rewrap` then splits the call exit into
+    // normal `Ok(T)` and `except OperationError as e` →
+    // `Err(last_exc_value)` (`flowcontext.py` `guessexception`).
+    let mut exit_args: Vec<LinkArg> = inputs.iter().cloned().map(LinkArg::Value).collect();
+    exit_args.push(LinkArg::Value(raw.clone()));
+    let (join_bb, join_inputs) = graph.create_block_with_arg_vars(exit_args.len());
+    let shell_in = join_inputs
+        .last()
+        .cloned()
+        .ok_or_else(|| format!("{name}: stored scoped result join has no shell input"))?;
+    let shell = emit_narrow(graph, join_bb, shell_in, &site.call_result_class);
+    let stored = emit_sum_variant(
+        graph,
+        join_bb,
+        &site.result_owner,
+        variant,
+        disc,
+        Some((variant_owner, shell, payload_ty.clone())),
+        vsid,
+    );
+    let args = reproduce_exit_args(
+        saved_exit,
+        flow_result,
+        &stored,
+        sources,
+        &join_inputs,
+        name,
+    )?;
+    stamp_scalar_overlay_dest(graph, site, cont, &stored, &args);
+    close_goto_mixed(graph, join_bb, cont, args);
+    close_goto_mixed(graph, call_bb, join_bb, exit_args);
+    crate::front::result_exc::catch_and_rewrap(
+        graph,
+        call_bb.0,
+        raw,
+        &info.suffix,
+        &info.payload_ty,
+        info.ok_vsid,
+        info.err_vsid,
+    )?;
+    Ok(())
+}
+
 /// Instantiation suffix `catch_and_rewrap` keys the rebuilt `Ok`/`Err`
 /// ClassDef with, taken from the combinator dest owner the diamond Err
 /// arm already uses (`emit_sum_variant`).
@@ -1772,6 +1966,9 @@ pub(in crate::front::mir) fn build_disc_arm(
                 site.call_result_ty.clone(),
                 &site.args_tuple_suffix,
             )?;
+            if stores_scoped_call(site, false) {
+                return Ok(err);
+            }
             let err = emit_narrow(graph, block, err, &site.call_result_class);
             Ok(emit_sum_variant(
                 graph,
@@ -1803,6 +2000,12 @@ pub(in crate::front::mir) fn build_disc_arm(
                     site.payload1_class.clone(),
                 ),
             )?;
+            // The outer `Some` is built on the join after the call, which
+            // receives the rebuilt Result. Building it here would store
+            // the call's `T` (`exceptiontransform.py` `transform_completely`).
+            if stores_scoped_call(site, true) {
+                return Ok(mapped);
+            }
             let mapped = emit_narrow(graph, block, mapped, &site.call_result_class);
             if site.kind == DiscCombinator::OptionAndThen {
                 Ok(mapped)
@@ -1852,6 +2055,9 @@ pub(in crate::front::mir) fn build_disc_arm(
                     site.payload0_class.clone(),
                 ),
             )?;
+            if stores_scoped_call(site, true) {
+                return Ok(mapped);
+            }
             let mapped = emit_narrow(graph, block, mapped, &site.call_result_class);
             // `and_then(f)` forwards `f(t)` as a Result. A closure
             // `call_once` keeps that spelling; a constructor item already

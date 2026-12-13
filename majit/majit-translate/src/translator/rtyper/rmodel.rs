@@ -301,10 +301,18 @@ fn lowlevel_array_item_type(container: &LowLevelType) -> Option<LowLevelType> {
 }
 
 fn lowlevel_container_field_type(container: &LowLevelType, attr: &str) -> Option<LowLevelType> {
+    // `InteriorPtrRepr.rtype_getattr`: `FIELD_TYPE = getattr(TO, attr)`.
+    // An inlined by-value struct is one dotted name (`key.obj`,
+    // `all_fielddescrs` / `struct_field_type_at_path`), not a direct
+    // `_flds` key. A miss here is `missing interior field`.
     match container {
-        LowLevelType::Struct(t) => t.getattr_field_type(attr),
+        LowLevelType::Struct(t) => {
+            crate::translator::rtyper::llannotation::struct_field_type_at_path(t, attr)
+        }
         LowLevelType::ForwardReference(t) => match t.resolved() {
-            Some(LowLevelType::Struct(t)) => t.getattr_field_type(attr),
+            Some(LowLevelType::Struct(t)) => {
+                crate::translator::rtyper::llannotation::struct_field_type_at_path(&t, attr)
+            }
             _ => None,
         },
         _ => None,
@@ -4967,6 +4975,144 @@ mod tests {
             panic!("expose identity must return the source variable");
         };
         assert_eq!(v.id(), v_self.id());
+    }
+
+    #[test]
+    fn interiorptr_rtype_getattr_of_inlined_noncontainer_leaf_emits_getinteriorfield() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, InteriorOffset, InteriorPtr, Ptr, PtrTarget, Struct,
+        };
+
+        // GcArray ITEM holds `Key { obj, hash }` by value. The interior
+        // word's TO is the ITEM (`offsets` are `[Index(0)]`).
+        // `InteriorPtrRepr.rtype_getattr` of a non-container leaf is
+        // `getinteriorfield`. The leaf is `key.obj`
+        // (`struct_field_type_at_path`, `all_fielddescrs`); an interior
+        // word stands only for a ContainerType (`_interior_ptr._expose`).
+        let obj = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new("Obj", vec![("n".into(), LowLevelType::Signed)])),
+        }));
+        let key = LowLevelType::Struct(Box::new(Struct::new(
+            "Key",
+            vec![
+                ("obj".into(), obj.clone()),
+                ("hash".into(), LowLevelType::Signed),
+            ],
+        )));
+        let item = Struct::new("Item", vec![("key".into(), key)]);
+        let array_type = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Struct(Box::new(
+            item.clone(),
+        )))));
+        let iptr = InteriorPtr {
+            PARENTTYPE: Box::new(array_type),
+            TO: Box::new(LowLevelType::Struct(Box::new(item))),
+            offsets: vec![InteriorOffset::Index(0)],
+        };
+        let r_iptr = Arc::new(InteriorPtrRepr::new(iptr.clone()));
+        let r_iptr_dyn: Arc<dyn Repr> = r_iptr.clone();
+        let (_ann, rtyper) = live_rtyper_for_hop();
+        let r_obj: Arc<dyn Repr> = Arc::new(TestRepr::new(obj, "PtrRepr"));
+        let hop = empty_hop(&rtyper, "getattr");
+        let v_self = Variable::new();
+        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        hop.args_v
+            .borrow_mut()
+            .extend([Hlvalue::Variable(v_self), void_field_const("key.obj")]);
+        hop.args_s.borrow_mut().extend([
+            SomeValue::InteriorPtr(SomeInteriorPtr::new(iptr)),
+            const_string_annotation("key.obj"),
+        ]);
+        hop.args_r
+            .borrow_mut()
+            .extend([Some(r_iptr_dyn), Some(impossible_repr() as Arc<dyn Repr>)]);
+        *hop.r_result.borrow_mut() = Some(r_obj);
+
+        let result = r_iptr.rtype_getattr(&hop).unwrap().unwrap();
+        assert!(matches!(result, Hlvalue::Variable(_)));
+        let ops = hop.llops.borrow();
+        let get = ops
+            .ops
+            .iter()
+            .find(|op| op.opname == "getinteriorfield")
+            .expect("non-container leaf is getinteriorfield");
+        let field = get.args.last().expect("field name");
+        let Hlvalue::Constant(c) = field else {
+            panic!("field name is a constant, got {field:?}");
+        };
+        assert_eq!(c.value, ConstValue::byte_str("key.obj"));
+    }
+
+    #[test]
+    fn interiorptr_rtype_setattr_of_inlined_noncontainer_leaf_emits_setinteriorfield() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, InteriorOffset, InteriorPtr, Ptr, PtrTarget, Struct,
+        };
+
+        // Same item as the getattr leaf: `Key { obj, hash }` inlined in
+        // `Item.key`. `InteriorPtrRepr.rtype_setattr` of `key.hash` is
+        // `setinteriorfield` (`rptr.py`; `jtransform.py`
+        // `rewrite_op_setinteriorfield`). `struct_field_type_at_path`
+        // walks the dot; the leaf is not a container.
+        let obj = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new("Obj", vec![("n".into(), LowLevelType::Signed)])),
+        }));
+        let key = LowLevelType::Struct(Box::new(Struct::new(
+            "Key",
+            vec![("obj".into(), obj), ("hash".into(), LowLevelType::Signed)],
+        )));
+        let item = Struct::new("Item", vec![("key".into(), key)]);
+        let array_type = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Struct(Box::new(
+            item.clone(),
+        )))));
+        let iptr = InteriorPtr {
+            PARENTTYPE: Box::new(array_type),
+            TO: Box::new(LowLevelType::Struct(Box::new(item))),
+            offsets: vec![InteriorOffset::Index(0)],
+        };
+        let r_iptr = Arc::new(InteriorPtrRepr::new(iptr.clone()));
+        let r_iptr_dyn: Arc<dyn Repr> = r_iptr.clone();
+        let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
+        let (_ann, rtyper) = live_rtyper_for_hop();
+        let hop = empty_hop(&rtyper, "setattr");
+        let v_self = Variable::new();
+        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        hop.args_v.borrow_mut().extend([
+            Hlvalue::Variable(v_self),
+            void_field_const("key.hash"),
+            Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::Int(3),
+                LowLevelType::Signed,
+            )),
+        ]);
+        hop.args_s.borrow_mut().extend([
+            SomeValue::InteriorPtr(SomeInteriorPtr::new(iptr)),
+            const_string_annotation("key.hash"),
+            SomeValue::Integer(SomeInteger::new(false, false)),
+        ]);
+        hop.args_r.borrow_mut().extend([
+            Some(r_iptr_dyn),
+            Some(impossible_repr() as Arc<dyn Repr>),
+            Some(r_signed),
+        ]);
+
+        assert!(r_iptr.rtype_setattr(&hop).unwrap().is_none());
+        let ops = hop.llops.borrow();
+        let set = ops
+            .ops
+            .iter()
+            .find(|op| op.opname == "setinteriorfield")
+            .expect("non-container leaf is setinteriorfield");
+        let field = set
+            .args
+            .iter()
+            .find(|arg| {
+                matches!(
+                    arg,
+                    Hlvalue::Constant(c) if c.value == ConstValue::byte_str("key.hash")
+                )
+            })
+            .expect("field name is key.hash");
+        let _ = field;
     }
 
     #[test]

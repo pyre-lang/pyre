@@ -434,21 +434,40 @@ impl SomePtr {
 /// (`celldict.py` `StrKey(*mut Utf8Str)`, `dictmultiobject.py`
 /// `BytesKey(*mut BytesBlock)`) still writes `key.__pos_0`; the outer
 /// field is already that word.
-fn struct_field_type_at_path(st: &lltype::Struct, attr: &str) -> Option<lltype::LowLevelType> {
+/// `InteriorPtrRepr.rtype_getattr` reads the same path
+/// (`lowlevel_container_field_type`): a direct `_flds` miss on `key.obj`
+/// is the inlined leaf, not a missing field. `ForwardReference.become`
+/// has already replaced that field with the real container.
+pub(crate) fn struct_field_type_at_path(
+    st: &lltype::Struct,
+    attr: &str,
+) -> Option<lltype::LowLevelType> {
     if let Some(t) = st.getattr_field_type(attr) {
         return Some(t);
     }
     let (head, rest) = attr.split_once('.')?;
-    match st.getattr_field_type(head)? {
-        lltype::LowLevelType::Struct(inner) => struct_field_type_at_path(&inner, rest),
+    struct_field_type_at_path_step(&st.getattr_field_type(head)?, rest)
+}
+
+fn struct_field_type_at_path_step(
+    field: &lltype::LowLevelType,
+    rest: &str,
+) -> Option<lltype::LowLevelType> {
+    match field {
+        lltype::LowLevelType::Struct(inner) => struct_field_type_at_path(inner, rest),
+        lltype::LowLevelType::ForwardReference(fwd) => match fwd.resolved() {
+            Some(lltype::LowLevelType::Struct(inner)) => struct_field_type_at_path(&inner, rest),
+            Some(other) => struct_field_type_at_path_step(&other, rest),
+            None => None,
+        },
         lltype::LowLevelType::Ptr(p) => {
             let walked = match &p.TO {
                 lltype::PtrTarget::Struct(inner) => struct_field_type_at_path(inner, rest),
                 _ => None,
             };
-            walked.or_else(|| transparent_pos0_payload(rest, lltype::LowLevelType::Ptr(p)))
+            walked.or_else(|| transparent_pos0_payload(rest, lltype::LowLevelType::Ptr(p.clone())))
         }
-        other if is_pointer_word_lltype(&other) => transparent_pos0_payload(rest, other),
+        other if is_pointer_word_lltype(other) => transparent_pos0_payload(rest, other.clone()),
         _ => None,
     }
 }

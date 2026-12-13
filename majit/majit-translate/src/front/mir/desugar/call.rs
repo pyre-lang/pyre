@@ -2785,9 +2785,9 @@ impl<'a> Lowering<'a> {
                 }
                 // Trait `Clone::clone` of `Vec<T>` whose T-clone is
                 // identity (`rlist.py` `ll_copy` / `ll_arraycopy`), or a
-                // tuple of Copy and such `Vec` fields, specialized on the
-                // receiver before the call becomes residual
-                // `["Clone","clone"]`.
+                // tuple of those fields (a nested tuple included),
+                // specialized on the receiver before the call becomes
+                // residual `["Clone","clone"]`.
                 if args.len() == 1
                     && self.try_lower_trait_clone(
                         mir_bb,
@@ -5196,6 +5196,7 @@ impl<'a> Lowering<'a> {
                                     elem,
                                     value.into(),
                                     &field_ty,
+                                    None,
                                 )
                             },
                         )?;
@@ -11808,7 +11809,10 @@ impl<'a> Lowering<'a> {
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
         // Naming that graph residualizes the unspecialized Into path;
         // Identity / Target run at `lower_call` / `call_target_segments`.
-        if fun_decl_is_convert_into_impl(self.llbc, fd) {
+        // Blanket `TryInto` is `U::try_from(self)` the same way.
+        if fun_decl_is_convert_into_impl(self.llbc, fd)
+            || fun_decl_is_blanket_try_into(self.llbc, fd)
+        {
             return None;
         }
         // No unstructured body here. `enqueue_spec` names
@@ -11877,8 +11881,10 @@ impl<'a> Lowering<'a> {
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
         // Copying that body residualizes `["From", "from"]`; the
         // selected From impl is the graph (`description.py`
-        // `ClassDesc.lookup`).
+        // `ClassDesc.lookup`). Blanket `TryInto` is the same forward
+        // to the selected `TryFrom::try_from`.
         fun_decl_is_convert_into_impl(self.llbc, fd)
+            || fun_decl_is_blanket_try_into(self.llbc, fd)
             // A builtin is not a `FunctionDesc` (`BUILTIN_ANALYZERS`); it gets no specialized graph.
             || self.callee_is_host_builtin(fd)
             || self.dont_look_inside_residual_on(self.llbc, fd, self.dont_look_inside)
@@ -12182,6 +12188,8 @@ impl<'a> Lowering<'a> {
                     // before `enqueue_spec` copies it.  (The reflexive
                     // `Identity` outcome is intercepted at `lower_call`
                     // before reaching here.)
+                    // Blanket `TryInto::try_into` is the same forward
+                    // to `U::try_from(self)` (`ClassDesc.lookup`).
                     if let Some(IntoDevirt::Target { segments, .. }) = self.blanket_into_devirt(reg)
                     {
                         return (segments, None);
@@ -12239,7 +12247,8 @@ impl<'a> Lowering<'a> {
             // points at an `Impl` block).
             CallKind::Trait(v) => {
                 // Same Target-before-spec as the Fun arm: a Trait
-                // `into` is still `U::from(self)` (`ClassDesc.lookup`).
+                // `into` is still `U::from(self)`, and `try_into` is
+                // `U::try_from(self)` (`ClassDesc.lookup`).
                 if let Some(IntoDevirt::Target { segments, .. }) = self.blanket_into_devirt(reg) {
                     return Ok((segments, None));
                 }

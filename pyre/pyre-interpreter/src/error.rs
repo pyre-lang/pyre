@@ -3471,7 +3471,11 @@ impl PyError {
         let msg = self.wrap_display_message_str();
         let msg_slot = roots.pin_roots(&[msg]);
         self.reload(&roots, handle_slot);
-        if roots.get(msg_slot).is_null() {
+        // `exceptiontransform.py` inserts the NULL-malloc
+        // `rpyexc_occurred` test only after the codewriter, so each
+        // allocation below fails through the MemoryError flag
+        // (`gc_alloc_failed_pending_const` annotates the query as False).
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return pyre_object::PY_NULL;
         }
         let exc = pyre_object::interp_exceptions::w_exception_new_empty_builtin_user(
@@ -3480,13 +3484,13 @@ impl PyError {
         );
         let exc_slot = roots.pin_roots(&[exc]);
         self.reload(&roots, handle_slot);
-        if roots.get(exc_slot).is_null() {
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return pyre_object::PY_NULL;
         }
         let args = pyre_object::interp_exceptions::w_exception_args_new1(roots.get(msg_slot));
         let args_slot = roots.pin_roots(&[args]);
         self.reload(&roots, handle_slot);
-        if roots.get(args_slot).is_null() {
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return pyre_object::PY_NULL;
         }
         unsafe {

@@ -207,6 +207,13 @@ pub(crate) enum WrappingPlan {
         shift_count_mask: Option<u32>,
         truncation: WrappingTruncation,
     },
+    /// Unsigned `is_power_of_two`. `highest_bit` spells the test
+    /// `n and (n & (n - 1)) == 0`; it is not one wrapping op.
+    /// `truncation` masks the receiver (`_int_to_int_cast`) when the
+    /// atom is narrower than the box.
+    IsPowerOfTwo {
+        truncation: WrappingTruncation,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,7 +234,27 @@ enum WrapKind {
 /// the receiver is already canonical. `wrapping_div` / `wrapping_rem`
 /// stay a `Call` unless the receiver is the signed bank (`I64` / 8-byte
 /// `Isize`): `uint_floordiv` / `uint_mod` are different insns.
+/// Unsigned `is_power_of_two` is a row of this table too: `highest_bit`
+/// assumes `n and (n & (n - 1)) == 0`. A signed receiver stays residual.
+/// `U128` stays a `Call`, same as `wrapping_add`.
 pub(crate) fn wrapping_plan(atom: &str, leaf: &str, word_bytes: usize) -> Option<WrappingPlan> {
+    // Same leaf table as the wrapping rows. Signed `is_power_of_two` is a
+    // different test (`n > 0` and one set bit) and is not this row.
+    if leaf == "is_power_of_two" {
+        if !matches!(atom, "U8" | "U16" | "U32" | "U64" | "Usize" | "U128") {
+            return None;
+        }
+        let bits = literal_int_atom_bits(atom, word_bytes)?;
+        if bits > JIT_BANK_BITS {
+            return Some(WrappingPlan::Call);
+        }
+        let truncation = if bits < JIT_BANK_BITS {
+            WrappingTruncation::Mask(bits)
+        } else {
+            WrappingTruncation::None
+        };
+        return Some(WrappingPlan::IsPowerOfTwo { truncation });
+    }
     let (op, signed_only, kind) = match leaf {
         "wrapping_add" => ("add", false, WrapKind::Arith),
         "wrapping_sub" => ("sub", false, WrapKind::Arith),
@@ -923,7 +950,52 @@ mod tests {
             plan_inline("mod", false, None, none)
         );
 
+        let pow = |truncation| Some(WrappingPlan::IsPowerOfTwo { truncation });
+        for word in [4usize, 8] {
+            assert_eq!(wrapping_plan("U8", "is_power_of_two", word), pow(Mask(8)));
+            assert_eq!(wrapping_plan("U16", "is_power_of_two", word), pow(Mask(16)));
+            assert_eq!(wrapping_plan("U32", "is_power_of_two", word), pow(mask32));
+            assert_eq!(wrapping_plan("U64", "is_power_of_two", word), pow(none));
+            assert_eq!(wrapping_plan("U128", "is_power_of_two", word), call);
+            assert_eq!(wrapping_plan("I8", "is_power_of_two", word), None);
+            assert_eq!(wrapping_plan("I32", "is_power_of_two", word), None);
+            assert_eq!(wrapping_plan("I64", "is_power_of_two", word), None);
+            assert_eq!(wrapping_plan("I128", "is_power_of_two", word), None);
+        }
+        assert_eq!(wrapping_plan("Usize", "is_power_of_two", 4), pow(mask32));
+        assert_eq!(wrapping_plan("Usize", "is_power_of_two", 8), pow(none));
+        assert_eq!(wrapping_plan("Isize", "is_power_of_two", 4), None);
+        assert_eq!(wrapping_plan("Isize", "is_power_of_two", 8), None);
+
         assert_eq!(wrapping_plan("U32", "checked_add", 8), None);
+    }
+
+    /// `highest_bit`'s test, masked to the atom width, for 0, 1, 2, 3,
+    /// 64, and `usize::MAX`.
+    #[test]
+    fn is_power_of_two_spelling_matches_unsigned_values() {
+        fn spelled(x: u128, bits: u32) -> bool {
+            let x = if bits >= 128 {
+                x
+            } else {
+                x & ((1u128 << bits) - 1)
+            };
+            x != 0 && (x & x.wrapping_sub(1)) == 0
+        }
+        let samples = [0u128, 1, 2, 3, 64, usize::MAX as u128];
+        for n in samples {
+            assert_eq!(spelled(n, 8), (n as u8).is_power_of_two(), "u8 {n}");
+            assert_eq!(spelled(n, 16), (n as u16).is_power_of_two(), "u16 {n}");
+            assert_eq!(spelled(n, 32), (n as u32).is_power_of_two(), "u32 {n}");
+            assert_eq!(spelled(n, 64), (n as u64).is_power_of_two(), "u64 {n}");
+            assert_eq!(
+                spelled(n, usize::BITS),
+                (n as usize).is_power_of_two(),
+                "usize {n}"
+            );
+        }
+        assert!(!spelled(0x100, 8));
+        assert!(!(0x100u16 as u8).is_power_of_two());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Statement / rvalue / place → SpaceOperation (`rpython/flowspace/operation.py`).
 
-use super::desugar::std_call::ItemInteriorWords;
+use super::desugar::std_call::{ItemInteriorWords, tyrefs_equal};
 use super::*;
 
 /// Low-level word of one `GcArray` ITEM field (`rordereddict.py`
@@ -611,6 +611,34 @@ pub(in crate::front::mir) fn clear_impossible_annotation(var: &Variable) {
     );
     if clear {
         *var.annotation.borrow_mut() = None;
+    }
+}
+
+/// Type `tyref_by_value_struct_decl` classifies for `e.field = v`.
+///
+/// A concrete place type is already that struct. A trait projection is
+/// the struct its impl binds (`resolve_trait_assoc_type_value`) only when
+/// `v` has the place's type (`tyrefs_equal`); the returned binding is what
+/// `heaptracker.py` `all_fielddescrs` flattens. Any other projection stays
+/// the place type, so the store is one field (`lltype.py` `_interior_ptr`
+/// stores one primitive or pointer).
+fn inlined_struct_store_ty<'a>(
+    dest_ty: &'a TyRef,
+    value_ty: Option<&TyRef>,
+    llbc: &Llbc,
+) -> std::borrow::Cow<'a, TyRef> {
+    let Some(node) = tyref_node(dest_ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return std::borrow::Cow::Borrowed(dest_ty);
+    };
+    if trait_type_projection_args(node).is_none() {
+        return std::borrow::Cow::Borrowed(dest_ty);
+    }
+    if !value_ty.is_some_and(|value_ty| tyrefs_equal(dest_ty, value_ty)) {
+        return std::borrow::Cow::Borrowed(dest_ty);
+    }
+    match trait_assoc_projection_target(node, llbc) {
+        Some(bound) => std::borrow::Cow::Owned(bound),
+        None => std::borrow::Cow::Borrowed(dest_ty),
     }
 }
 
@@ -2894,6 +2922,7 @@ impl<'a> Lowering<'a> {
         elem: ProjectionElem,
         mut value: LinkArg,
         dest_ty: &TyRef,
+        value_ty: Option<&TyRef>,
     ) -> Result<(), LowerError> {
         // `rewrite_op_setfield` drops a void store (`getkind == 'v'`).
         // `RDict.hash_builder` is `BuildHasherDefault<H>` (`rordereddict.py`
@@ -2968,10 +2997,10 @@ impl<'a> Lowering<'a> {
                     ProjectionElem::Atom("Deref".to_string()),
                     value,
                     dest_ty,
+                    value_ty,
                 ),
-                PlaceKind::Projection(parent, projection) => {
-                    self.emit_projection_write(mir_bb, *parent, projection, value, dest_ty)
-                }
+                PlaceKind::Projection(parent, projection) => self
+                    .emit_projection_write(mir_bb, *parent, projection, value, dest_ty, value_ty),
                 other => Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: integer-newtype field write through {other:?}"
                 ))),
@@ -3374,6 +3403,7 @@ impl<'a> Lowering<'a> {
                                     elem,
                                     value,
                                     &ty,
+                                    None,
                                 );
                             }
                         }
@@ -3479,6 +3509,11 @@ impl<'a> Lowering<'a> {
                     // returns None when `variant_idx.is_some()`; that is
                     // "not an inlined struct field", not a nonzero inlined
                     // offset for `nest_inline_leaf`.
+                    // `e.field = v` copies those leaves only when `v` has
+                    // the place's type (`inlined_struct_store_ty`).
+                    // `lltype.py` `_interior_ptr` stores one primitive or
+                    // pointer otherwise.
+                    let struct_ty = inlined_struct_store_ty(dest_ty, value_ty, self.llbc);
                     if !store_rstr_attr
                         && !store_list_of_str
                         && !store_raw_owned
@@ -3486,7 +3521,7 @@ impl<'a> Lowering<'a> {
                         && indexed_field_parts(field_payload)
                             .is_none_or(|(variant_idx, _)| variant_idx.is_none())
                         && let Some(nested) = tyref_by_value_struct_decl(
-                            dest_ty,
+                            struct_ty.as_ref(),
                             self.llbc,
                             self.tombstoned_leaves,
                             self.gc_struct_ids,
@@ -3548,7 +3583,7 @@ impl<'a> Lowering<'a> {
                                     &words,
                                     &src,
                                     nested,
-                                    dest_ty,
+                                    struct_ty.as_ref(),
                                     container_field.owner_root.as_deref(),
                                     &path,
                                 );
@@ -3573,7 +3608,7 @@ impl<'a> Lowering<'a> {
                                     &words,
                                     &src,
                                     nested,
-                                    dest_ty,
+                                    struct_ty.as_ref(),
                                     container_field.owner_root.as_deref(),
                                     &path,
                                 );
@@ -3585,7 +3620,7 @@ impl<'a> Lowering<'a> {
                             &base,
                             &src,
                             nested,
-                            dest_ty,
+                            struct_ty.as_ref(),
                             &container_field,
                             is_first_struct,
                             field_offset.is_some(),
@@ -7176,7 +7211,29 @@ impl<'a> Lowering<'a> {
                             .into_iter()
                             .nth(index)
                             .expect("aggregate_shape checked the operand index");
-                        let value = self.resolve_operand(mir_bb, operand)?;
+                        let op_ty = operand_tyref(&operand).map(clone_tyref);
+                        let mut value = self.resolve_operand(mir_bb, operand)?;
+                        // Niche `Option<&K>` of a classed instance is that
+                        // instance (`option_payload_instance_class_root`,
+                        // `null_instance`). `InteriorPtrRepr.rtype_getattr`
+                        // of a non-container field is `getinteriorfield`;
+                        // the interior word stays only for a `ContainerType`
+                        // (`_interior_ptr._expose`). Binding that word as the
+                        // Some-arm unions `SomeInstance` with `SomeInteriorPtr`
+                        // (`llannotation.py` `SomeInteriorPtr`,
+                        // `annotator/model.py` `unionof`). The by-value read
+                        // is `materialize_shared_interior_borrow`. An int-bank
+                        // niche (`option_niche_is_int_bank`) stays the
+                        // pointer word.
+                        let niche_instance = self.tyref_is_niche_option_ptr(dest_ty)
+                            && self.option_payload_instance_class_root(dest_ty).is_some();
+                        if niche_instance
+                            && let Some(ty) = op_ty.as_ref()
+                            && let Some(copied) =
+                                self.materialize_shared_interior_borrow(mir_bb, &value, ty)?
+                        {
+                            value = copied;
+                        }
                         // `GcRef(p as usize)`: the operand is the address integer
                         // from `cast_ptr_to_int` + `r_uint`, but the list item
                         // kind is the `GcRef::NULL` `ConstRefNull`
@@ -11204,6 +11261,31 @@ impl<'a> Lowering<'a> {
         interior_annotation_has_field(var) && self.is_shared_by_value_struct_ty(shared_ty)
     }
 
+    /// ITEM Struct named by this word's parent ARRAY
+    /// (`InteriorPtr.PARENTTYPE`, `Array.OF`).
+    ///
+    /// `recast_key` / `recast_value` (`rdict.py`) cast a pointer leaf of
+    /// that ITEM (`struct_root_template_is_gcarray_item`). The by-value
+    /// field struct is not the array element, so its name is not an
+    /// owner. `None` leaves the caller's owner in place.
+    fn interior_gcarray_item_owner(&self, var: &Variable) -> Option<String> {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let interior = annotated_interior(var)?;
+        let LowLevelType::Array(array) = interior.ll_ptrtype.PARENTTYPE.as_ref() else {
+            return None;
+        };
+        let LowLevelType::Struct(item) = &array.OF else {
+            return None;
+        };
+        let name = item._name.as_str();
+        if name.is_empty() {
+            return None;
+        }
+        let reg = self.struct_fields?;
+        crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, name)
+            .then(|| name.to_string())
+    }
+
     /// Leaf copy of a shared `&K` whose binding is a field-annotated
     /// interior word (`emit_inlined_struct_value_read`).
     ///
@@ -11235,13 +11317,17 @@ impl<'a> Lowering<'a> {
         ) else {
             return Ok(None);
         };
-        let owner = nested.item_meta.name_path_str();
         // `InteriorPtr.offsets` already names the field
-        // (`bind_extended_interior_word`). This descriptor only carries
-        // the owner for `recast_key` / `recast_value`. No further field
-        // is peeled between that word and the struct being copied.
-        let container_field =
-            FieldDescriptor::new("", Some(owner.to_string())).with_base_is_deref(true);
+        // (`bind_extended_interior_word`). The owner is the GcArray ITEM
+        // (`interior_gcarray_item_owner`): `recast_key` / `recast_value`
+        // key the cast on that template. The by-value struct's own name
+        // is not an ITEM, so a pointer leaf would stay the
+        // `getinteriorfield` word (`Ptr`) and `setattr` of the instance
+        // field would `unionof` it with `SomeInstance`.
+        let owner = self
+            .interior_gcarray_item_owner(var)
+            .unwrap_or_else(|| nested.item_meta.name_path_str().to_string());
+        let container_field = FieldDescriptor::new("", Some(owner)).with_base_is_deref(true);
         let container_path = interior_field_offset_names(var).unwrap_or_default();
         let copied = self.emit_inlined_struct_value_read(
             mir_bb,
@@ -16422,11 +16508,10 @@ impl<'a> Lowering<'a> {
                     &name_path,
                     self.tombstoned_leaves,
                 ));
-                // A generic struct in a harvested foreign-body crate is
-                // one class per instantiation (`bookkeeper.py`
-                // `getuniqueclassdef`); `Entry<K, V>` is the local-crate
-                // split. An unsuffixed template unions scalar fields
-                // across instantiations.
+                // One class per instantiation (`bookkeeper.py`
+                // `getuniqueclassdef`, `objectmodel.specialize`). An
+                // unsuffixed template unions field annotations across
+                // monomorphs (`classdesc.py` `generalize_attr`).
                 //
                 // The aggregate head is often a bare type_id (same as the
                 // enum arm below). Prefer the destination place's

@@ -824,10 +824,22 @@ pub trait GcArrayType {
 /// the nursery is full. A caller holding GC refs across this call must root
 /// them. The allocator writes the GcArray length header; callers must not.
 /// Returns null on failure and keeps the `gc_alloc_failed_pending`
-/// contract. GC ownership of a non-null result is
+/// contract. Every null return stores MemoryError through
+/// [`crate::gc_hook::GcAllocOutcome::allocated_or_raise`] on `Failed`
+/// (`_ll_malloc_fixedsize`). `payload_layout` returning `None`
+/// is `IncrementalMiniMarkGC.external_malloc`: `ovfcheck` overflow or a
+/// negative length raises MemoryError. A no-hook `alloc_fallback` null
+/// is `llarena.arena_malloc` failing (`raise MemoryError`). With no
+/// raise hook installed, `raise_memory_error` is `debug.py fatalerror`.
+/// GC ownership of a non-null result is
 /// [`crate::gc_hook::try_gc_owns_object`].
 #[inline]
 pub unsafe fn malloc_varsize_clear<T: GcArrayType>(n: i64) -> *mut T {
+    // The `Failed` outcome stores MemoryError (`_ll_malloc_fixedsize`).
+    let memory_error_null = || {
+        let _ = crate::gc_hook::GcAllocOutcome::Failed.allocated_or_raise();
+        std::ptr::null_mut()
+    };
     match T::payload_layout(n) {
         Some(payload) => {
             let raw = crate::gc_hook::try_gc_alloc_collecting(T::type_id(), payload.size());
@@ -849,7 +861,7 @@ pub unsafe fn malloc_varsize_clear<T: GcArrayType>(n: i64) -> *mut T {
                 None => {}
             }
         }
-        None => return std::ptr::null_mut(),
+        None => return memory_error_null(),
     }
     match T::payload_layout(n) {
         Some(layout) => match unsafe { T::alloc_fallback(layout) } {
@@ -857,9 +869,9 @@ pub unsafe fn malloc_varsize_clear<T: GcArrayType>(n: i64) -> *mut T {
                 unsafe { T::write_length_header(ptr, n) };
                 ptr
             }
-            None => std::ptr::null_mut(),
+            None => memory_error_null(),
         },
-        None => std::ptr::null_mut(),
+        None => memory_error_null(),
     }
 }
 

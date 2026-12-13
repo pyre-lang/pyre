@@ -1831,6 +1831,30 @@ fn exception_transformed_formal_class_root(
         })
 }
 
+/// Type of the value an `Assign` stores into a trait associated-type
+/// projection.
+///
+/// `e.field = v` copies the inlined struct's leaves only when `v` has
+/// that same type (`tyrefs_equal`). `heaptracker.py` `all_fielddescrs`
+/// flattens the struct; `lltype.py` `_interior_ptr` stores one primitive
+/// or pointer. A place that is not a projection does not need the value
+/// type: the place type is already the struct
+/// (`tyref_by_value_struct_decl`).
+fn projection_assign_value_ty(rvalue: &Rvalue, dest_ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let is_projection = tyref_node(dest_ty, llbc)
+        .and_then(|node| strip_ty_indirections(node, llbc))
+        .is_some_and(|node| trait_type_projection_args(node).is_some());
+    if !is_projection {
+        return None;
+    }
+    match rvalue {
+        Rvalue::Use(op, _) => operand_tyref(op).map(clone_tyref),
+        Rvalue::Cast(_, _, ty) | Rvalue::ShallowInitBox(_, ty) => Some(clone_tyref(ty)),
+        Rvalue::Aggregate(_, _) | Rvalue::Repeat { .. } => Some(clone_tyref(dest_ty)),
+        _ => None,
+    }
+}
+
 impl<'a> Lowering<'a> {
     #[cfg(test)]
     pub(in crate::front::mir) fn new(
@@ -5686,6 +5710,7 @@ impl<'a> Lowering<'a> {
                         }
                     };
                 }
+                let stored_ty = projection_assign_value_ty(&rvalue, &dest_ty, self.llbc);
                 let value = match self.field_write_inline_const(&inner, &elem, &rvalue, &dest_ty)? {
                     // An int / bool / float field write keeps its constant
                     // operand inline (`LinkArg::Const`) instead of
@@ -5720,7 +5745,14 @@ impl<'a> Lowering<'a> {
                         LinkArg::Value(value_var)
                     }
                 };
-                self.emit_projection_write(mir_bb, *inner, elem, value, &dest_ty)
+                self.emit_projection_write(
+                    mir_bb,
+                    *inner,
+                    elem,
+                    value,
+                    &dest_ty,
+                    stored_ty.as_ref(),
+                )
             }
             _ => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: Assign to {:?} destination not yet supported",

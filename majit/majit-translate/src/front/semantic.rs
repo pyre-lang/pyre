@@ -1079,7 +1079,8 @@ impl StructFieldRegistry {
     /// (`struct_instantiation_suffix`: the entry family, a struct whose
     /// template field names that family parametrized by its own type
     /// variables, plus a generic struct in a harvested foreign-body
-    /// crate). A broad `field_rows` knownness seeds every suffixed
+    /// crate). A local generic struct's suffixed root is not in that
+    /// set. A broad `field_rows` knownness seeds every suffixed
     /// closure / Option and union-fails their `call_once`.
     pub(crate) fn struct_root_rows_known(&self, root: &str) -> bool {
         if self.intern_field_rows(root).is_none() {

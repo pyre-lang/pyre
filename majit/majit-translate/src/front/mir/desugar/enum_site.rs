@@ -1766,6 +1766,7 @@ impl<'a> Lowering<'a> {
                     result_tag0_vsid: None,
                     result_tag1_vsid: None,
                     result_none_vsid: None,
+                    stored_scoped_result: None,
                 };
 
                 if is_option {
@@ -2044,7 +2045,97 @@ impl<'a> Lowering<'a> {
                 site.result_tag1_vsid = self.stamp_variant_vsid(&dest, "Err")?;
             }
         }
+        // A carrier receiver is rewritten before `lower_result_exc_returns_for_sum`.
+        // Shells built that early are the callee's own returns
+        // (`exceptiontransform.py` `transform_completely`), not data.
+        if site.fn_item_ctor.is_none()
+            && !site.carrier_recv
+            && !site.result_niche
+            && !site.result_scalar_niche
+            && !site.result_option_of_rust_vec
+            && let Some(stored) = self.stored_scoped_result_of(kind, dest_ty)?
+        {
+            site.stored_scoped_result = Some(stored);
+        }
         Ok(Some(site))
+    }
+
+    /// `Result<T, carrier>` the combinator stores as an outer-shell payload.
+    ///
+    /// `Option::map` stores `f(x)` in `Some`, `Result::map` stores it in
+    /// `Ok`, `Option::ok_or_else` stores `f()` in `Err`. `and_then` forwards
+    /// the callable result as the combinator result, so it is not this record.
+    /// A constructor builds the shell; it does not raise
+    /// (`exceptiontransform.py` `transform_completely` is for a call).
+    fn stored_scoped_result_of(
+        &self,
+        kind: DiscCombinator,
+        dest_ty: &TyRef,
+    ) -> Result<Option<super::StoredScopedResult>, LowerError> {
+        let Some(dest) = self.peel_to_option_or_result(dest_ty) else {
+            return Ok(None);
+        };
+        let stored = match kind {
+            DiscCombinator::OptionMap => {
+                if !crate::front::result_exc::tyref_is_option(&dest, self.llbc) {
+                    return Ok(None);
+                }
+                crate::front::result_exc::tyref_option_payload(&dest, self.llbc)
+            }
+            DiscCombinator::ResultMap => {
+                if !crate::front::result_exc::tyref_is_result(&dest, self.llbc) {
+                    return Ok(None);
+                }
+                crate::front::result_exc::tyref_result_ok(&dest, self.llbc)
+            }
+            DiscCombinator::OptionOkOrElse => {
+                if !crate::front::result_exc::tyref_is_result(&dest, self.llbc) {
+                    return Ok(None);
+                }
+                crate::front::result_exc::tyref_result_err(&dest, self.llbc)
+            }
+            _ => None,
+        };
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        if !crate::front::result_exc::tyref_is_result_of_carrier(
+            &stored,
+            self.llbc,
+            self.static_addrs.error_carrier,
+        ) {
+            return Ok(None);
+        }
+        let payload_ty = if crate::front::result_exc::tyref_result_ok_is_unit(&stored, self.llbc) {
+            ValueType::Void
+        } else if self.result_pair_slice_kind(&stored).is_some() {
+            ValueType::Unsigned
+        } else {
+            crate::front::result_exc::tyref_result_ok(&stored, self.llbc)
+                .map(|ty| {
+                    tyref_enum_payload_value_type(
+                        &ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                })
+                .unwrap_or(ValueType::Ref(None))
+        };
+        let suffix = crate::front::result_exc::tyref_result_instantiation_suffix(
+            &stored,
+            self.llbc,
+            self.tombstoned_leaves,
+        )
+        .unwrap_or_default();
+        Ok(Some(super::StoredScopedResult {
+            suffix,
+            payload_ty,
+            ok_vsid: self.stamp_variant_vsid(&stored, "Ok")?,
+            err_vsid: self.stamp_variant_vsid(&stored, "Err")?,
+        }))
     }
 
     /// Resolve `Option::ok_or_else(opt, closure) -> Result<T, E>` for the
