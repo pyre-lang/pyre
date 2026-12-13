@@ -2728,6 +2728,10 @@ unsafe fn clone_debugdata_ptr(
             );
             let ptr = pyre_object::gc_roots::shadow_stack_get(src_slot) as *mut FrameDebugData;
             if !raw.is_null() {
+                // The nursery is not zero-filled (`framework.py` `gct_zero_gc_pointers_inside`).
+                unsafe {
+                    std::ptr::write_bytes(raw as *mut u8, 0, std::mem::size_of::<FrameDebugData>());
+                }
                 std::ptr::write(raw as *mut FrameDebugData, (*ptr).clone());
                 // The clone may carry young locals / trace callback refs.
                 remember_frame_debug_data(raw as *mut FrameDebugData);
@@ -4334,6 +4338,12 @@ impl PyFrame {
             } else {
                 std::ptr::null_mut()
             };
+            if !raw.is_null() {
+                // The nursery is not zero-filled (`framework.py` `gct_zero_gc_pointers_inside`).
+                unsafe {
+                    std::ptr::write_bytes(raw as *mut u8, 0, std::mem::size_of::<FrameDebugData>());
+                }
+            }
             // Build the payload only after that allocation.  `FrameDebugData::init`
             // copies the code object's first-seen globals into this stack
             // temporary; a collection inside the allocation forwards the

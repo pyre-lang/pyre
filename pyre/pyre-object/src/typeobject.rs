@@ -1664,12 +1664,18 @@ pub unsafe fn w_type_get_name_obj(obj: PyObjectRef) -> PyObjectRef {
             }
             i += 1;
         }
-        let bare = if t.flag_heaptype {
-            name_as_str(t.name)
+        // UTF-8 names take residual `w_str_new` so first materialisation is
+        // CallR. A heaptype name that is not UTF-8 cannot use that constructor.
+        let w_name = if t.flag_heaptype {
+            let wtf8 = crate::unicodeobject::utf8_payload_wtf8(t.name);
+            if crate::dictmultiobject::wtf8_key_is_utf8(wtf8) {
+                crate::w_str_new(crate::dictmultiobject::wtf8_key_as_str_unchecked(wtf8))
+            } else {
+                crate::unicodeobject::w_str_from_wtf8_ref(wtf8)
+            }
         } else {
-            unsafe { std::str::from_utf8_unchecked(&bytes[last..]) }
+            crate::w_str_new(unsafe { std::str::from_utf8_unchecked(&bytes[last..]) })
         };
-        let w_name = crate::w_str_new(bare);
         type_write_barrier(obj);
         t.w_name = w_name;
     }

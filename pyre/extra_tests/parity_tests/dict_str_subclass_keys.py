@@ -4,6 +4,7 @@
 """MapDict transitions must preserve non-exact-str key behavior."""
 
 import sys
+import types
 
 
 class MyStr(str):
@@ -59,5 +60,54 @@ except HashError:
     pass
 else:
     raise AssertionError("MapDictStrategy swallowed the key's __hash__ error")
+
+# Lone-surrogate keys are WTF-8, not UTF-8: kwargs, setattr/getattr,
+# exec dicts, and module globals must probe those bytes on both the
+# interpreter and a traced loop.
+sur = "\ud800"
+
+
+def f(**kw):
+    return kw[sur]
+
+
+assert f(**{sur: 1}) == 1
+
+obj = Holder()
+setattr(obj, sur, 2)
+assert getattr(obj, sur) == 2
+
+class SurClass:
+    pass
+
+
+setattr(SurClass, sur, 2)
+assert getattr(SurClass, sur) == 2
+
+g = {}
+exec("x = 1", g)
+g[sur] = 3
+assert g[sur] == 3
+
+globals()[sur] = 4
+assert globals()[sur] == 4
+
+mod = types.ModuleType("sur_mod")
+setattr(mod, sur, 5)
+assert getattr(mod, sur) == 5
+assert vars(mod)[sur] == 5
+
+acc = 0
+for _ in range(2000):
+    acc += f(**{sur: 1})
+    setattr(obj, sur, 2)
+    acc += getattr(obj, sur)
+    setattr(SurClass, sur, 2)
+    acc += getattr(SurClass, sur)
+    g[sur] = 3
+    acc += g[sur]
+    globals()[sur] = 4
+    acc += globals()[sur]
+assert acc == 2000 * (1 + 2 + 2 + 3 + 4)
 
 print("OK")

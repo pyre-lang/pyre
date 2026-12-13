@@ -1493,9 +1493,11 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
         w_dict: PyObjectRef,
         key: *mut crate::unicodeobject::Utf8Str,
     ) -> PyObjectRef {
-        let key_bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(key) };
-        let key = unsafe { std::str::from_utf8_unchecked(key_bytes) };
-        ModuleDictStrategy::getitem_str(self, w_dict, key).unwrap_or(PY_NULL)
+        match std::str::from_utf8(crate::unicodeobject::utf8_payload_bytes(key)) {
+            Ok(key) => ModuleDictStrategy::getitem_str(self, w_dict, key).unwrap_or(PY_NULL),
+            // `celldict.py try_unwrap_key`: UnicodeEncodeError → None.
+            Err(_) => PY_NULL,
+        }
     }
 
     /// `celldict.py setitem` + `_setitem_str_cell_known` — str
@@ -1510,13 +1512,27 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
     /// `celldict.py setitem_str`.
     unsafe fn setitem_str(
         &self,
-        w_dict: PyObjectRef,
+        mut w_dict: PyObjectRef,
         key: *mut crate::unicodeobject::Utf8Str,
-        w_value: PyObjectRef,
+        mut w_value: PyObjectRef,
     ) {
-        let key_bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(key) };
-        let key = unsafe { std::str::from_utf8_unchecked(key_bytes) };
-        crate::dictmultiobject::w_module_dict_setitem_str(w_dict, key, w_value);
+        match std::str::from_utf8(crate::unicodeobject::utf8_payload_bytes(key)) {
+            Ok(key) => crate::dictmultiobject::w_module_dict_setitem_str(w_dict, key, w_value),
+            Err(_) => {
+                // `celldict.py try_unwrap_key` failed: promote, then store.
+                // The STR payload is a movable GC object; pin it with
+                // `w_dict` / `w_value` across `w_module_dict_switch_to_object_strategy`.
+                let mut w_key = key as PyObjectRef;
+                crate::with_roots!(w_dict, w_key, w_value => {
+                    crate::dictmultiobject::w_module_dict_switch_to_object_strategy(w_dict);
+                });
+                crate::dictmultiobject::setitem_str_on_current_strategy(
+                    w_dict,
+                    w_key as *mut crate::unicodeobject::Utf8Str,
+                    w_value,
+                );
+            }
+        }
     }
 
     /// `celldict.py delitem` — str fast path, else

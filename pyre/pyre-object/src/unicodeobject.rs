@@ -503,7 +503,7 @@ pub fn w_str_from_wtf8(value: Wtf8Buf) -> PyObjectRef {
     w_str_from_wtf8_ref(&value)
 }
 
-fn w_str_from_wtf8_ref(value: &Wtf8) -> PyObjectRef {
+pub(crate) fn w_str_from_wtf8_ref(value: &Wtf8) -> PyObjectRef {
     let byte_len = value.len();
     // `objspace.py` `newtext` stores `rutf8.codepoints_in_utf8`.
     let char_len = utf8_codepoint_len(value);

@@ -16,6 +16,7 @@
 
 use crate::dictmultiobject::DictStrategy;
 use crate::pyobject::{PY_NULL, PyObjectRef};
+use rustpython_wtf8::Wtf8;
 
 /// `kwargsdict.py KwargsDictStrategy`.
 ///
@@ -439,7 +440,7 @@ pub unsafe fn w_dict_lookup_or_null_kwargs_strategy(
 
 /// `kwargsdict.py _getitem_correct_indirection` iff, keyed on the borrowed
 /// str: `jit.isconstant(self.length(w_dict)) and jit.isconstant(key)`.
-fn kwargs_getitem_str_iff(w_dict: PyObjectRef, key: &str) -> bool {
+fn kwargs_getitem_str_iff(w_dict: PyObjectRef, key: &Wtf8) -> bool {
     let length = unsafe { KWARGS_DICT_STRATEGY.length(w_dict) };
     majit_rlib::jit::isconstant(&length) && majit_rlib::jit::isconstant(key)
 }
@@ -452,9 +453,11 @@ fn kwargs_getitem_str_iff(w_dict: PyObjectRef, key: &str) -> bool {
 /// residual wasm slot is rustc's five-param ABI against `getcalldescr`'s
 /// four rstr words (`llmodel.py bh_call_r`). Keys on this strategy are exact
 /// str (`is_correct_type`); `W_UnicodeObject.eq_w` is WTF-8 byte equality.
+/// The key is `&Wtf8` (one rstr `Ref` word, same as `&str`) so a lone
+/// surrogate is compared as bytes and never rebuilt as `&str`.
 /// `pub` so `jit_fnaddr.rs` can name the look_inside_iff trampoline adapter.
 #[majit_macros::look_inside_iff(kwargs_getitem_str_iff)]
-pub unsafe fn kwargs_getitem_str(w_dict: PyObjectRef, key: &str) -> PyObjectRef {
+pub unsafe fn kwargs_getitem_str(w_dict: PyObjectRef, key: &Wtf8) -> PyObjectRef {
     let (keys_w, values_w) = kwargs_storage(w_dict);
     for i in 0..keys_w.len() {
         if crate::w_str_get_wtf8(kwargs_at(keys_w, i)).as_bytes() == key.as_bytes() {
@@ -520,9 +523,7 @@ impl DictStrategy for KwargsDictStrategy {
         w_dict: PyObjectRef,
         key: *mut crate::unicodeobject::Utf8Str,
     ) -> PyObjectRef {
-        let key_bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(key) };
-        let key = unsafe { std::str::from_utf8_unchecked(key_bytes) };
-        kwargs_getitem_str(w_dict, key)
+        kwargs_getitem_str(w_dict, crate::unicodeobject::utf8_payload_wtf8(key))
     }
 
     unsafe fn getitem_str_hashed(
