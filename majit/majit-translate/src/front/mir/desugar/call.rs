@@ -1698,6 +1698,19 @@ impl<'a> Lowering<'a> {
                 )? {
                     return Ok(());
                 }
+                // IntegerRepr `write_i64` is `ll_hash_int` identity. Must
+                // win over `scalar_field_stores` FieldWrite of the Int
+                // word (`rint.py`; a residual hasher pointer is unbound).
+                if self.try_lower_hasher_write_i64(
+                    mir_bb,
+                    &reg,
+                    first_arg_ty.as_ref(),
+                    dest_local,
+                    &args,
+                    target,
+                )? {
+                    return Ok(());
+                }
                 let mut args = self.coerce_ccharp_call_args(mir_bb, &reg, args, &call_arg_tys);
                 // A boundary the consumer declared as one scalar field
                 // store ([`crate::ScalarFieldStore`]).  Emit the
@@ -2933,6 +2946,42 @@ impl<'a> Lowering<'a> {
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
                     self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // `i64::hash(&v, s)` is `s.write_i64(v)` (`core::hash`).
+                if self.try_lower_integer_hash_hash(
+                    mir_bb,
+                    &reg,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    dest_local,
+                    &args,
+                    target,
+                    &spec_bindings,
+                )? {
+                    return Ok(());
+                }
+                // `BuildHasherDefault<H>::build_hasher` is `H::default()`.
+                if self.try_lower_build_hasher_default_build_hasher(
+                    mir_bb,
+                    &reg,
+                    first_arg_ty.as_ref(),
+                    &call.dest.ty,
+                    dest_local,
+                    target,
+                )? {
+                    return Ok(());
+                }
+                // `Hasher::finish(&state)` is the hasher impl (`ll_hash_int`).
+                if self.try_lower_hasher_finish(
+                    mir_bb,
+                    &reg,
+                    first_arg_ty.as_ref(),
+                    &call.dest.ty,
+                    dest_local,
+                    &args,
+                    target,
+                )? {
                     return Ok(());
                 }
                 if args.len() == 1 && self.is_const_ptr_as_ref(&reg) {

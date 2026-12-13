@@ -36,6 +36,123 @@ fn is_gc_write_barrier_from_array_name_path(path: &str) -> bool {
     false
 }
 
+/// `BuildHasherDefault<H>` / a `type T = BuildHasherDefault<H>` alias.
+fn tyref_is_build_hasher_default(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc)
+        .and_then(|n| strip_ty_wrappers(n, llbc))
+        .and_then(|n| type_node_peel_aliases(n, llbc))
+    else {
+        return false;
+    };
+    let path = adt_node_def_id(node)
+        .and_then(|id| llbc.type_by_id(id))
+        .map(|td| td.item_meta.name_path())
+        .or_else(|| {
+            node.get("Adt")
+                .and_then(|adt| adt.get("id"))
+                .and_then(|id| id.get("Path"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    path.is_some_and(|path| {
+        let leaf = path
+            .split('<')
+            .next()
+            .unwrap_or(path.as_str())
+            .rsplit("::")
+            .next()
+            .unwrap_or(path.as_str());
+        leaf == "BuildHasherDefault"
+    })
+}
+
+/// ADT def id of `ty`, peeling a `TraitType` associated-type projection
+/// (`<S as BuildHasher>::Hasher` → `IntKeyHasher`).
+fn tyref_adt_id_after_assoc(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let node = tyref_node(ty, llbc)?;
+    let peeled = strip_ty_wrappers(node, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
+    if let Some(id) = adt_node_def_id(peeled) {
+        return Some(id);
+    }
+    let resolved = trait_assoc_projection_target(peeled, llbc)?;
+    let resolved_node = tyref_node(&resolved, llbc)?;
+    let peeled =
+        strip_ty_wrappers(resolved_node, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
+    adt_node_def_id(peeled)
+}
+
+/// Concrete type a `TraitType` projection names, or `None` when `ty` is
+/// already an ADT / scalar (the caller keeps `ty`).
+fn tyref_resolve_assoc(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let node = tyref_node(ty, llbc)?;
+    let peeled = strip_ty_wrappers(node, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
+    if adt_node_def_id(peeled).is_some() {
+        return None;
+    }
+    trait_assoc_projection_target(peeled, llbc)
+}
+
+/// `H` of `Hash::hash` / `Hasher::finish` is IntegerRepr (`rint.py`
+/// `ll_hash_int`) when the hasher ADT is a one-integer tuple struct.
+/// The ADT is resolved the same way [`tyref_adt_id_after_assoc`] names
+/// the `Hasher` impl: peel refs, then `<S as BuildHasher>::Hasher`.
+fn hasher_is_integer_repr(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_adt_id_after_assoc(ty, llbc)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|td| type_decl_is_by_value_integer_newtype(td, llbc))
+}
+
+/// Type-argument JSON for IntegerRepr `H` (`Hash::hash<H>`).
+fn integer_repr_hasher_type_arg(ty: &TyRef, llbc: &Llbc) -> Option<serde_json::Value> {
+    let id = tyref_adt_id_after_assoc(ty, llbc)?;
+    Some(serde_json::json!({
+        "Adt": {
+            "id": id,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }))
+}
+
+/// Hasher method `core::hash` uses for an integer `Hash::hash` (`write_i64` …).
+fn integer_hasher_write_leaf(ty: &TyRef, llbc: &Llbc) -> Option<&'static str> {
+    let node = tyref_node(ty, llbc)?;
+    let peeled = strip_ty_wrappers(node, llbc)?;
+    let integer = peeled
+        .as_object()?
+        .get("Scalar")?
+        .as_object()?
+        .get("Integer")?
+        .as_object()?;
+    if let Some(width) = integer.get("Signed").and_then(serde_json::Value::as_str) {
+        return Some(match width {
+            "I8" => "write_i8",
+            "I16" => "write_i16",
+            "I32" => "write_i32",
+            "I64" => "write_i64",
+            "I128" => "write_i128",
+            "Isize" => "write_isize",
+            _ => return None,
+        });
+    }
+    if let Some(width) = integer.get("Unsigned").and_then(serde_json::Value::as_str) {
+        return Some(match width {
+            "U8" => "write_u8",
+            "U16" => "write_u16",
+            "U32" => "write_u32",
+            "U64" => "write_u64",
+            "U128" => "write_u128",
+            "Usize" => "write_usize",
+            _ => return None,
+        });
+    }
+    None
+}
+
 fn format_memo_operand(op: &Operand) -> String {
     match op {
         Operand::Copy(place) => format!("Copy({})", format_memo_place(&place.kind)),
@@ -8389,6 +8506,452 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// `<T as core::hash::Hash>::hash` — Trait payload, a FunDecl that is
+    /// that trait method on a `Hash` impl (resolved through the impl's
+    /// trait ref), or the core Fun path.
+    pub(in crate::front::mir) fn is_core_hash_hash_call(&self, reg: &RegularCall) -> bool {
+        if let CallKind::Trait(v) = &reg.kind {
+            return trait_payload_path_and_method(v, self.llbc).is_some_and(
+                |(trait_path, method_leaf)| {
+                    matches!(trait_path.as_str(), "core::hash::Hash" | "std::hash::Hash")
+                        && method_leaf == "hash"
+                },
+            );
+        }
+        if let CallKind::Fun(FunId::Regular { id }) = &reg.kind
+            && let Some(fd) = self.llbc.fn_by_id(*id)
+            && fun_decl_impl_trait_method(self.llbc, fd).is_some_and(|(path, method)| {
+                matches!(path.as_str(), "core::hash::Hash" | "std::hash::Hash") && method == "hash"
+            })
+        {
+            return true;
+        }
+        regular_call_name_path(reg, self.llbc).is_some_and(|p| is_core_hash_hash_path(&p))
+    }
+
+    /// `BuildHasher::build_hasher` — Trait payload or the core Fun impl.
+    pub(in crate::front::mir) fn is_core_build_hasher_build_hasher_call(
+        &self,
+        reg: &RegularCall,
+    ) -> bool {
+        if let CallKind::Trait(v) = &reg.kind {
+            return trait_payload_path_and_method(v, self.llbc).is_some_and(
+                |(trait_path, method_leaf)| {
+                    matches!(
+                        trait_path.as_str(),
+                        "core::hash::BuildHasher" | "std::hash::BuildHasher"
+                    ) && method_leaf == "build_hasher"
+                },
+            );
+        }
+        regular_call_name_path(reg, self.llbc)
+            .is_some_and(|p| is_core_build_hasher_build_hasher_path(&p))
+    }
+
+    /// `Hasher::finish` — Trait payload or the core Fun impl.
+    pub(in crate::front::mir) fn is_core_hasher_finish_call(&self, reg: &RegularCall) -> bool {
+        if let CallKind::Trait(v) = &reg.kind {
+            return trait_payload_path_and_method(v, self.llbc).is_some_and(
+                |(trait_path, method_leaf)| {
+                    matches!(
+                        trait_path.as_str(),
+                        "core::hash::Hasher" | "std::hash::Hasher"
+                    ) && method_leaf == "finish"
+                },
+            );
+        }
+        regular_call_name_path(reg, self.llbc).is_some_and(|p| is_core_hasher_finish_path(&p))
+    }
+
+    /// `Hasher::write_i64` — Trait payload, the core Fun impl path, or a
+    /// FunDecl that is that trait method on a `Hasher` impl (resolved
+    /// through the impl's trait ref).
+    pub(in crate::front::mir) fn is_core_hasher_write_i64_call(&self, reg: &RegularCall) -> bool {
+        if let CallKind::Trait(v) = &reg.kind {
+            return trait_payload_path_and_method(v, self.llbc).is_some_and(
+                |(trait_path, method_leaf)| {
+                    matches!(
+                        trait_path.as_str(),
+                        "core::hash::Hasher" | "std::hash::Hasher"
+                    ) && method_leaf == "write_i64"
+                },
+            );
+        }
+        if let CallKind::Fun(FunId::Regular { id }) = &reg.kind
+            && let Some(fd) = self.llbc.fn_by_id(*id)
+            && fun_decl_impl_trait_method(self.llbc, fd).is_some_and(|(path, method)| {
+                matches!(path.as_str(), "core::hash::Hasher" | "std::hash::Hasher")
+                    && method == "write_i64"
+            })
+        {
+            return true;
+        }
+        regular_call_name_path(reg, self.llbc).is_some_and(|p| is_core_hasher_write_i64_path(&p))
+    }
+
+    /// `i64::hash(&v, s)` is `s.write_i64(v)` (`core::hash` integer impls).
+    /// An IntegerRepr hasher (`IntKeyHasher`) is `ll_hash_int`: the hasher
+    /// word becomes the key (`rint.py`).
+    pub(in crate::front::mir) fn try_lower_integer_hash_hash(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        second_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        args: &[Variable],
+        target: usize,
+        spec_bindings: &crate::front::repr_binding::BindingKey,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 || !self.is_core_hash_hash_call(reg) {
+            return Ok(false);
+        }
+        let Some(key_ty) = first_arg_ty else {
+            return Ok(false);
+        };
+        let Some(hasher_ty) = second_arg_ty else {
+            return Ok(false);
+        };
+        // IntegerRepr (`rint.py` `ll_hash_int`): `&mut H` is in-out. An
+        // integer key rebinds the hasher word to the key. Any other key
+        // calls `Hash::hash`, which returns the hasher word after
+        // `write_i64` identity in the callee (`rstr.py`
+        // `AbstractStringRepr.get_ll_hash_function` is that body when the
+        // impl writes the STR hash into the hasher word).
+        if hasher_is_integer_repr(hasher_ty, self.llbc) {
+            let bb_id = self.emit_bb(mir_bb);
+            if integer_hasher_write_leaf(key_ty, self.llbc).is_some() {
+                self.rebind_locals_holding(&args[1], args[0].clone());
+            } else {
+                let segments = self
+                    .integer_repr_hash_hash_spec_segments(reg, first_arg_ty, hasher_ty)
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        self.call_target_segments(mir_bb, reg, first_arg_ty, spec_bindings)
+                            .map(|(segments, _)| segments)
+                    })?;
+                let res = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(res.clone()),
+                    kind: OpKind::Call {
+                        target: CallTarget::function_path(segments),
+                        args: crate::model::call_args(args.to_vec()),
+                        result_ty: ValueType::Int,
+                    },
+                });
+                self.rebind_locals_holding(&args[1], res);
+            }
+            let res = self.emit_unit(bb_id);
+            self.local_var[dest_local] = Some(LocalValue::One(res));
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(true);
+        }
+        let Some(write_leaf) = integer_hasher_write_leaf(key_ty, self.llbc) else {
+            return Ok(false);
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let Some((fn_id, segments)) = self.hasher_method_target(hasher_ty, write_leaf) else {
+            return Ok(false);
+        };
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Void);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(segments).with_fun_decl_id(fn_id),
+                args: crate::model::call_args(vec![args[1].clone(), args[0].clone()]),
+                result_ty: ValueType::Void,
+            },
+        });
+        self.local_var[dest_local] = Some(LocalValue::One(res));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// `Hasher::finish(&state)` is the hasher impl's `finish` (`ll_hash_int`).
+    pub(in crate::front::mir) fn try_lower_hasher_finish(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+        dest_local: usize,
+        args: &[Variable],
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 1 || !self.is_core_hasher_finish_call(reg) {
+            return Ok(false);
+        }
+        let Some(hasher_ty) = first_arg_ty else {
+            return Ok(false);
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        if hasher_is_integer_repr(hasher_ty, self.llbc) {
+            self.local_var[dest_local] = Some(LocalValue::One(args[0].clone()));
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(true);
+        }
+        let Some((fn_id, segments)) = self.hasher_method_target(hasher_ty, "finish") else {
+            return Ok(false);
+        };
+        let result_ty = self.value_type_of(dest_ty);
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(segments).with_fun_decl_id(fn_id),
+                args: crate::model::call_args(vec![args[0].clone()]),
+                result_ty,
+            },
+        });
+        self.local_var[dest_local] = Some(LocalValue::One(res));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// `Hasher::write_i64(&mut state, value)` of IntegerRepr is
+    /// `state = value` (`rint.py` `ll_hash_int` / `IntKeyHasher::write_i64`).
+    /// The trait default writes the integer as bytes and stays residual.
+    pub(in crate::front::mir) fn try_lower_hasher_write_i64(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        args: &[Variable],
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 || !self.is_core_hasher_write_i64_call(reg) {
+            return Ok(false);
+        }
+        // Default `Hasher::write_i64` is `write(&i.to_ne_bytes())`. Skip
+        // when the receiver is a known non-IntegerRepr hasher.
+        if let Some(hasher_ty) = first_arg_ty
+            && !hasher_is_integer_repr(hasher_ty, self.llbc)
+            && let Some((fn_id, _)) = self.hasher_method_target(hasher_ty, "write_i64")
+            && let Some(fd) = self.llbc.fn_by_id(fn_id)
+            && is_core_hasher_write_i64_path(&fd.item_meta.name_path_str())
+        {
+            return Ok(false);
+        }
+        // IntegerRepr hasher is the Int word (`rint.py` `ll_hash_int`).
+        // `Hash::hash<H>` still types `write_i64` as `&mut H`; the
+        // receiver may be a reborrow, so rebind the hasher formal (the
+        // in-out word) as well as the receiver.
+        let hasher_word = if let Some(word) = self.integer_repr_hash_hash_return_word() {
+            Some(word)
+        } else if matches!(
+            crate::model::FunctionGraph::concretetype_of(&args[0]),
+            crate::model::ConcreteType::Signed
+        ) {
+            Some(args[0].clone())
+        } else if let Some(param) = self.integer_last_arg() {
+            Some(param)
+        } else if first_arg_ty.is_some_and(|ty| {
+            hasher_is_integer_repr(ty, self.llbc)
+                || matches!(
+                    self.value_type_of(ty),
+                    crate::model::ValueType::Int | crate::model::ValueType::Unsigned
+                )
+        }) {
+            Some(args[0].clone())
+        } else {
+            None
+        };
+        let Some(hasher_word) = hasher_word else {
+            return Ok(false);
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let value = args[1].clone();
+        self.rebind_locals_holding(&hasher_word, value.clone());
+        if args[0] != hasher_word {
+            self.rebind_locals_holding(&args[0], value);
+        }
+        let res = self.emit_unit(bb_id);
+        self.local_var[dest_local] = Some(LocalValue::One(res));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// Last formal when it is already the IntegerRepr hasher word. `Hash::hash`
+    /// is `(self, hasher)`; local 0 is the return slot. The inner field
+    /// may be Signed or Unsigned (`ObjectKeyHasher(u64)`).
+    fn integer_last_arg(&self) -> Option<Variable> {
+        if self.arg_count < 2 {
+            return None;
+        }
+        let LocalValue::One(v) = self.local_var.get(self.arg_count)?.as_ref()? else {
+            return None;
+        };
+        matches!(
+            crate::model::FunctionGraph::concretetype_of(v),
+            crate::model::ConcreteType::Signed
+        )
+        .then(|| v.clone())
+    }
+
+    fn rebind_locals_holding(&mut self, from: &Variable, to: Variable) {
+        for slot in &mut self.local_var {
+            if let Some(LocalValue::One(v)) = slot
+                && v == from
+            {
+                *slot = Some(LocalValue::One(to.clone()));
+            }
+        }
+    }
+
+    /// `BuildHasherDefault<H>::build_hasher` is `H::default()`.
+    pub(in crate::front::mir) fn try_lower_build_hasher_default_build_hasher(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if !self.is_core_build_hasher_build_hasher_call(reg) {
+            return Ok(false);
+        }
+        let Some(recv_ty) = first_arg_ty else {
+            return Ok(false);
+        };
+        if !tyref_is_build_hasher_default(recv_ty, self.llbc) {
+            return Ok(false);
+        }
+        let resolved_dest = tyref_resolve_assoc(dest_ty, self.llbc);
+        let dest_ty = resolved_dest.as_ref().unwrap_or(dest_ty);
+        let bb_id = self.emit_bb(mir_bb);
+        if let Some(value) = self.emit_default_of_ty(bb_id, dest_ty) {
+            self.local_var[dest_local] = Some(LocalValue::One(value));
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(true);
+        }
+        let Some((fn_id, segments)) = self.default_impl_target(dest_ty) else {
+            return Ok(false);
+        };
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let result_ty = self.value_type_of(dest_ty);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(segments).with_fun_decl_id(fn_id),
+                args: Vec::new(),
+                result_ty,
+            },
+        });
+        self.local_var[dest_local] = Some(LocalValue::One(res));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// `Hash::hash` with an IntegerRepr hasher: specialize `H` to that
+    /// hasher ADT so the callee types `&mut H` as Int and returns the
+    /// hasher word (`rint.py` `ll_hash_int`).
+    fn integer_repr_hash_hash_spec_segments(
+        &self,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        hasher_ty: &TyRef,
+    ) -> Option<Vec<String>> {
+        let fn_id = match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => *id,
+            CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, self.llbc)
+                .map(|(id, _)| id)
+                .or_else(|| {
+                    trait_method_on_known_receiver(first_arg_ty, v, self.llbc).map(|(id, _, _)| id)
+                })?,
+            _ => return None,
+        };
+        let fd = self.llbc.fn_by_id(fn_id)?;
+        // `fn hash<H: Hasher>(...)`: bind `H` to the hasher ADT the
+        // call already resolved (`tyref_adt_id_after_assoc`). Call
+        // generics may list `Self` first; the FunDecl's type argument
+        // is the hasher.
+        let hasher_ty_arg = integer_repr_hasher_type_arg(hasher_ty, self.llbc)?;
+        let generics = serde_json::json!({
+            "regions": [],
+            "types": [hasher_ty_arg],
+            "const_generics": [],
+            "trait_refs": [],
+        });
+        self.enqueue_spec(
+            fd,
+            &generics,
+            crate::front::repr_binding::BindingKey::all_one(),
+        )
+    }
+
+    /// Hasher word `Hash::hash` returns when `&mut H` is IntegerRepr
+    /// (`rint.py` `ll_hash_int`). The last formal's local holds that word
+    /// after `write_i64` rebinds it.
+    pub(in crate::front::mir) fn integer_repr_hash_hash_return_word(&self) -> Option<Variable> {
+        let fd = self.llbc.fn_by_id(self.fn_id)?;
+        if !integer_repr_hash_hash_inout(self.llbc, fd, &self.body.locals) {
+            return None;
+        }
+        match self.local_var.get(self.arg_count)?.as_ref()? {
+            LocalValue::One(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    fn hasher_method_target(
+        &self,
+        hasher_ty: &TyRef,
+        method_leaf: &str,
+    ) -> Option<(u64, Vec<String>)> {
+        let adt_id = tyref_adt_id_after_assoc(hasher_ty, self.llbc)?;
+        for path in ["core::hash::Hasher", "std::hash::Hasher"] {
+            let Some(trait_id) = unique_trait_decl_id(self.llbc, path) else {
+                continue;
+            };
+            let Some(impl_id) = unique_trait_impl_for_adt(self.llbc, trait_id, adt_id) else {
+                continue;
+            };
+            let Some(method_idx) =
+                (0..64u64).find(|&i| self.llbc.trait_method_name(trait_id, i) == Some(method_leaf))
+            else {
+                continue;
+            };
+            if let Some(target) = impl_method_call_segments(self.llbc, impl_id, method_idx) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    fn default_impl_target(&self, dest_ty: &TyRef) -> Option<(u64, Vec<String>)> {
+        let adt_id = tyref_adt_id_after_assoc(dest_ty, self.llbc)?;
+        let trait_id = unique_trait_decl_id(self.llbc, "core::default::Default")
+            .or_else(|| unique_trait_decl_id(self.llbc, "std::default::Default"))?;
+        let impl_id = unique_trait_impl_for_adt(self.llbc, trait_id, adt_id)?;
+        let method_idx =
+            (0..16u64).find(|&i| self.llbc.trait_method_name(trait_id, i) == Some("default"))?;
+        impl_method_call_segments(self.llbc, impl_id, method_idx)
+    }
+
     /// `CallKind::Trait` naming `core::ops::function::FnOnce::call_once` /
     /// `Fn::call` / `FnMut::call_mut`. The generated shim for a function item.
     pub(in crate::front::mir) fn is_fn_family_call_once(&self, reg: &RegularCall) -> bool {
@@ -8620,6 +9183,7 @@ impl<'a> Lowering<'a> {
         // and empty rstr `STR` in the lifted model.
         tyref_default_is_unit(ty, self.llbc)
             || tyref_is_primitive_scalar(ty, self.llbc)
+            || tyref_by_value_integer_newtype_inner(ty, self.llbc, self.gc_struct_ids).is_some()
             || tyref_is_vec_value(ty, self.llbc)
             || tyref_is_string_value(ty, self.llbc)
             || tyref_is_rust_heap_string(ty, self.llbc)
@@ -8643,6 +9207,10 @@ impl<'a> Lowering<'a> {
         }
         if tyref_is_primitive_scalar(ty, self.llbc) {
             return self.emit_zero_constant_of_ty(bb_id, ty);
+        }
+        if let Some(inner) = tyref_by_value_integer_newtype_inner(ty, self.llbc, self.gc_struct_ids)
+        {
+            return self.emit_zero_constant_of_ty(bb_id, inner);
         }
         if tyref_is_vec_value(ty, self.llbc) {
             return Some(self.emit_vec_new(bb_id, ty));

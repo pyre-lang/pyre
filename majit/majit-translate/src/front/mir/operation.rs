@@ -2945,12 +2945,17 @@ impl<'a> Lowering<'a> {
         // field read loads (`tyref_transparent_nonzst_field`). A STR
         // pointer newtype is the same one-word peel (`rordereddict.py`
         // `get_ll_dict` key is STR; construction and `.0` are identity).
-        // By-value is that word; a write through `&mut` stores it through
-        // the pointer.
+        // By-value is that word. A write through `&mut` is `setfield` of
+        // that field on the pointer, matching FieldRead of `(*self).0`
+        // (`integer_newtype_shared_ref_method_returns_the_inner_integer`).
+        // Rewriting `(*p).0 = v` to `*p = v` (`raw_store`) puts a GCREF
+        // MutRef in `rewrite_op_raw_store`; assembler `raw_store` base is
+        // int-kind (`IntKeyHasher::write_i64`).
         if self.integer_newtype_field_projection(&inner, &elem) {
             let borrowed = output_type_is_ref(&inner.ty, self.llbc);
-            return match inner.kind {
+            match &inner.kind {
                 PlaceKind::Local(local) if !borrowed => {
+                    let local = *local;
                     let variable = match value {
                         LinkArg::Value(variable) => variable,
                         constant @ LinkArg::Const(_) => {
@@ -2986,25 +2991,113 @@ impl<'a> Lowering<'a> {
                         return Ok(());
                     }
                     self.local_var[local as usize] = Some(LocalValue::One(variable));
-                    Ok(())
+                    return Ok(());
                 }
-                PlaceKind::Local(local) => self.emit_projection_write(
-                    mir_bb,
-                    Place {
-                        kind: PlaceKind::Local(local),
-                        ty: inner.ty,
-                    },
-                    ProjectionElem::Atom("Deref".to_string()),
-                    value,
-                    dest_ty,
-                    value_ty,
-                ),
-                PlaceKind::Projection(parent, projection) => self
-                    .emit_projection_write(mir_bb, *parent, projection, value, dest_ty, value_ty),
-                other => Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: integer-newtype field write through {other:?}"
-                ))),
-            };
+                PlaceKind::Projection(parent, ProjectionElem::Atom(s)) if s == "Deref" => {
+                    // `IntegerRepr` has no field (`rint.py`). `(*self).0 = v`
+                    // of `&mut IntKeyHasher` rebinds the hasher word
+                    // (`ll_hash_int`). setfield of an Int-bank hasher would
+                    // be `setfield_raw` of the hash value as an address.
+                    if let PlaceKind::Local(local) = &parent.kind
+                        && tyref_is_borrowed_mut_integer_newtype(&parent.ty, self.llbc)
+                    {
+                        let local = *local;
+                        let variable = match value {
+                            LinkArg::Value(variable) => variable,
+                            constant @ LinkArg::Const(_) => {
+                                let kind = tyref_to_value_type_with(
+                                    dest_ty,
+                                    self.llbc,
+                                    self.tombstoned_leaves,
+                                    self.gc_struct_ids,
+                                    &self.raw_alloc_flavor_structs,
+                                    self.struct_fields,
+                                );
+                                let op = link_arg_as_alias_op(&constant, &kind).ok_or_else(|| {
+                                    LowerError::Unsupported(format!(
+                                        "bb{mir_bb}: integer-newtype field constant is not materialisable"
+                                    ))
+                                })?;
+                                let variable = self
+                                    .graph
+                                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                                let bb_id = self.emit_bb(mir_bb);
+                                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                                    result: Some(variable.clone()),
+                                    kind: op,
+                                });
+                                variable
+                            }
+                        };
+                        self.local_var[local as usize] = Some(LocalValue::One(variable));
+                        return Ok(());
+                    }
+                    // A `repr(transparent)` scalar borrow / cell address is
+                    // the raw word (`rdtoa.py` `end_ptr`); `*p = v` is
+                    // `rewrite_op_raw_store`.
+                    let through_raw_cell = tyref_is_borrowed_transparent_scalar(
+                        &parent.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    ) || self.place_is_cell_address_repr(parent)?
+                        || matches!(&parent.kind, PlaceKind::Local(local) if self.is_cell_local(*local as usize));
+                    let next_elem = if through_raw_cell {
+                        ProjectionElem::Atom("Deref".to_string())
+                    } else {
+                        elem
+                    };
+                    return self.emit_projection_write(
+                        mir_bb,
+                        clone_place(parent),
+                        next_elem,
+                        value,
+                        dest_ty,
+                        value_ty,
+                    );
+                }
+                PlaceKind::Local(local) => {
+                    let local = *local;
+                    let through_raw_cell = tyref_is_borrowed_transparent_scalar(
+                        &inner.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    ) || self.is_cell_local(local as usize);
+                    if through_raw_cell {
+                        return self.emit_projection_write(
+                            mir_bb,
+                            Place {
+                                kind: PlaceKind::Local(local),
+                                ty: clone_tyref(&inner.ty),
+                            },
+                            ProjectionElem::Atom("Deref".to_string()),
+                            value,
+                            dest_ty,
+                            value_ty,
+                        );
+                    }
+                }
+                PlaceKind::Projection(parent, projection) => {
+                    return self.emit_projection_write(
+                        mir_bb,
+                        clone_place(parent),
+                        clone_projection_elem(projection),
+                        value,
+                        dest_ty,
+                        value_ty,
+                    );
+                }
+                other => {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: integer-newtype field write through {other:?}"
+                    )));
+                }
+            }
         }
         // `(*s)[i] = value` over a pair slice, or `a[i] = value` over a
         // raw-buffer array, writes through the item pointer.

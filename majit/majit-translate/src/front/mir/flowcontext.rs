@@ -1204,7 +1204,9 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                         niche_option_storage_raw_struct_root(&local.ty, llbc, tombstoned_leaves)
                     })
                     .or_else(|| {
-                        if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc) {
+                        if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc)
+                            || tyref_is_borrowed_mut_integer_newtype(&local.ty, llbc)
+                        {
                             None
                         } else if let Some(root) =
                             tyref_rootscope_class_root(&local.ty, llbc, tombstoned_leaves)
@@ -1827,7 +1829,9 @@ fn exception_transformed_formal_class_root(
         .or_else(|| tyref_fieldless_enum_class_root(ty, llbc))
         .or_else(|| niche_option_storage_raw_struct_root(ty, llbc, tombstoned))
         .or_else(|| {
-            if tyref_is_borrowed_fieldless_enum_free(ty, llbc) {
+            if tyref_is_borrowed_fieldless_enum_free(ty, llbc)
+                || tyref_is_borrowed_mut_integer_newtype(ty, llbc)
+            {
                 None
             } else {
                 raw_address_owner_root(ty, llbc, tombstoned, gc_struct_ids, raw_alloc)
@@ -2258,7 +2262,9 @@ impl<'a> Lowering<'a> {
                             niche_option_storage_raw_struct_root(&local.ty, llbc, tombstoned_leaves)
                         })
                         .or_else(|| {
-                            if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc) {
+                            if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc)
+                                || tyref_is_borrowed_mut_integer_newtype(&local.ty, llbc)
+                            {
                                 None
                             } else if let Some(root) =
                                 tyref_rootscope_class_root(&local.ty, llbc, tombstoned_leaves)
@@ -6021,7 +6027,28 @@ impl<'a> Lowering<'a> {
                             "return bindings disagree (convert_from_to)".to_string(),
                         )
                     })?;
-                    self.graph.set_return(bb_id, None);
+                    // IntegerRepr `Hash::hash` is `fn(&K, hasher)`; write_i64
+                    // rebinds the hasher formal (`rint.py` `ll_hash_int`).
+                    // Return that local so the caller can rebind (`&mut H`
+                    // is in-out). Stamp Signed: the hasher Input may still
+                    // be Unknown, and the returnblock phi is a distinct var.
+                    if let Some(word) = self.integer_repr_hash_hash_return_word() {
+                        crate::model::FunctionGraph::set_concretetype_of_inline(
+                            &word,
+                            crate::model::ConcreteType::Signed,
+                        );
+                        self.graph.set_return(bb_id, Some(word));
+                        if let Some(phi) =
+                            self.graph.block(self.graph.returnblock).inputargs.first()
+                        {
+                            crate::model::FunctionGraph::set_concretetype_of_inline(
+                                phi,
+                                crate::model::ConcreteType::Signed,
+                            );
+                        }
+                    } else {
+                        self.graph.set_return(bb_id, None);
+                    }
                     return Ok(());
                 }
                 self.note_return_binding()?;

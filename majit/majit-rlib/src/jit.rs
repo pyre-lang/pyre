@@ -37,7 +37,8 @@ pub fn we_are_jitted() -> bool {
 /// ever rewrites the call to `*_isconstant`.
 #[majit_macros::specialize_call_location]
 #[majit_macros::oopspec("jit.isconstant(value)")]
-pub fn isconstant<T: ?Sized>(_value: &T) -> bool {
+pub fn isconstant<T: ?Sized>(value: &T) -> bool {
+    let _ = value;
     crate::nonconst::non_constant(false)
 }
 
@@ -46,7 +47,8 @@ pub fn isconstant<T: ?Sized>(_value: &T) -> bool {
 /// Non-constant for the same reason as [`isconstant`].
 #[majit_macros::specialize_call_location]
 #[majit_macros::oopspec("jit.isvirtual(value)")]
-pub fn isvirtual<T: ?Sized>(_value: &T) -> bool {
+pub fn isvirtual<T: ?Sized>(value: &T) -> bool {
+    let _ = value;
     crate::nonconst::non_constant(false)
 }
 

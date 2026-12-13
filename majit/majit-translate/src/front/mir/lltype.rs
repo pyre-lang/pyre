@@ -2488,6 +2488,61 @@ pub(in crate::front::mir) fn trait_impl_trait_path_for_fundecl(
     Some(trait_path)
 }
 
+/// Trait path and trait-method leaf of an impl-owned FunDecl, resolved
+/// through the impl's `impl_trait` ref and that trait's method table.
+/// Core/std traits are included (`Hasher::write_i64`, `Hash::hash`).
+pub(in crate::front::mir) fn fun_decl_impl_trait_method(
+    llbc: &Llbc,
+    fd: &FunDecl,
+) -> Option<(String, String)> {
+    let impl_id = trait_impl_id_for_fundecl(fd)?;
+    let trait_id = llbc
+        .trait_impl_by_id(impl_id)?
+        .get("impl_trait")?
+        .get("id")?
+        .as_u64()?;
+    let trait_path = llbc.trait_by_id(trait_id)?.item_meta.name_path();
+    if trait_path.is_empty() {
+        return None;
+    }
+    let methods = llbc.trait_impl_methods_of_def(impl_id)?;
+    for method in methods.iter().flatten() {
+        if method.fn_id != Some(fd.def_id) {
+            continue;
+        }
+        let idx = method.method_idx?;
+        let name = llbc.trait_method_name(trait_id, idx)?;
+        return Some((trait_path, name.to_string()));
+    }
+    None
+}
+
+/// `Hash::hash` whose hasher formal is IntegerRepr (`rint.py`
+/// `ll_hash_int`): `&mut H` is in-out of the hasher word, so the graph
+/// returns that Int rather than unit.
+pub(in crate::front::mir) fn integer_repr_hash_hash_inout_ty(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    hasher_ty: &TyRef,
+) -> bool {
+    fun_decl_impl_trait_method(llbc, fd).is_some_and(|(path, method)| {
+        matches!(path.as_str(), "core::hash::Hash" | "std::hash::Hash") && method == "hash"
+    }) && tyref_is_borrowed_mut_integer_newtype(hasher_ty, llbc)
+}
+
+pub(in crate::front::mir) fn integer_repr_hash_hash_inout(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    locals: &majit_charon_reader::ullbc::Locals,
+) -> bool {
+    let hasher = locals.arg_count as usize;
+    hasher >= 2
+        && locals
+            .locals
+            .get(hasher)
+            .is_some_and(|local| integer_repr_hash_hash_inout_ty(llbc, fd, &local.ty))
+}
+
 /// Return the concrete Charon trait-impl id carried by an impl-owned
 /// function's penultimate name segment. Inherent impls and free functions do
 /// not carry this identity.
@@ -4606,6 +4661,14 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     if tyref_is_borrowed_fieldless_enum_free(ty, llbc) {
         return ValueType::Int;
     }
+    // `&mut` of a one-integer tuple struct is that integer (`rint.py`
+    // `IntegerRepr`). `Rvalue::Ref` aliases the hasher word, so
+    // `write_i64(&mut self, value)` receives two int args — a GCREF
+    // self plus the key is `InlineCallIntArityMismatch`. Shared `&T`
+    // stays an address (`(*self).0` FieldRead).
+    if let Some(inner) = tyref_borrowed_mut_integer_newtype_value_type(ty, llbc, gc_struct_ids) {
+        return inner;
+    }
     // `is_none` / `is_some` take `&self`. The borrow is identity on a
     // one-word Option (null pointer / niche), so that `&Option<P>` uses
     // the same paint as `Option<P>`. A tagged multi-word Option is an
@@ -5700,6 +5763,43 @@ pub(in crate::front::mir) fn tyref_is_borrowed_fieldless_enum_free(
     llbc: &Llbc,
 ) -> bool {
     tyref_borrowed_fieldless_enum_def(ty, llbc).is_some()
+}
+
+/// `&mut T` of a by-value one-integer tuple struct (`IntKeyHasher(u64)`).
+///
+/// The wrapper is `IntegerRepr` by value (`history.getkind`). `Rvalue::Ref`
+/// aliases that word, so a `fn write_i64(&mut self, value: i64)` method
+/// receives the hasher word, not a GCREF (`rint.py` `ll_hash_int`). Shared
+/// `&T` stays an address: `(*self).0` is FieldRead of the integer.
+pub(in crate::front::mir) fn tyref_is_borrowed_mut_integer_newtype(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> bool {
+    tyref_borrowed_mut_integer_newtype_def(ty, llbc).is_some()
+}
+
+pub(in crate::front::mir) fn tyref_borrowed_mut_integer_newtype_value_type(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<ValueType> {
+    let decl = tyref_borrowed_mut_integer_newtype_def(ty, llbc)?;
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return None;
+    };
+    integer_newtype_inner_value_type(decl, fields, llbc, gc_struct_ids)
+}
+
+pub(in crate::front::mir) fn tyref_borrowed_mut_integer_newtype_def<'l>(
+    ty: &TyRef,
+    llbc: &'l Llbc,
+) -> Option<&'l TypeDecl> {
+    let node = tyref_node(ty, llbc)?;
+    let pointee = type_node_mut_ref_pointee(node, llbc)?;
+    let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+    let def_id = inline_adt_def_id(pointee).or_else(|| adt_node_def_id(pointee))?;
+    llbc.type_by_id(def_id)
+        .filter(|td| type_decl_is_by_value_integer_newtype(td, llbc))
 }
 
 /// Pointee of one shared borrow of `Option<T>` (`&Option<T>`).
@@ -7504,6 +7604,11 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_with(
     if tyref_is_borrowed_fieldless_enum_free(ty, llbc) {
         return ValueType::Int;
     }
+    // Matching [`tyref_to_value_type`]: `&mut` of a one-integer tuple
+    // struct is that integer (`rint.py` `IntegerRepr`).
+    if let Some(inner) = tyref_borrowed_mut_integer_newtype_value_type(ty, llbc, gc_struct_ids) {
+        return inner;
+    }
     // Matching [`tyref_to_value_type`]: a shared borrow of a one-word
     // `Option<P>` is the Option word. A tagged aggregate stays a pointer
     // (`ty_is_raw_address`). `Option<NonZero<_>>` stays a pointer param.
@@ -8437,6 +8542,14 @@ fn type_node_mut_ref_pointee<'l>(
             continue;
         }
         if let Some(arr) = obj.get("Value").and_then(serde_json::Value::as_array)
+            && arr.len() == 2
+        {
+            node = &arr[1];
+            continue;
+        }
+        if let Some(arr) = obj
+            .get("HashConsedValue")
+            .and_then(serde_json::Value::as_array)
             && arr.len() == 2
         {
             node = &arr[1];
@@ -11254,6 +11367,20 @@ pub(in crate::front::mir) fn type_decl_is_by_value_integer_newtype(
         return false;
     };
     integer_newtype_scalar_field_structural(field, llbc).is_some()
+}
+
+/// Inner integer of a by-value one-integer tuple struct (`IntKeyHasher(u64)`).
+pub(in crate::front::mir) fn tyref_by_value_integer_newtype_inner<'a>(
+    ty: &'a TyRef,
+    llbc: &'a Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<&'a TyRef> {
+    let node = tyref_node(ty, llbc).and_then(|node| strip_ty_wrappers(node, llbc))?;
+    let decl = llbc.type_by_id(adt_node_def_id(node)?)?;
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return None;
+    };
+    integer_newtype_inner_field(decl, fields, llbc, gc_struct_ids)
 }
 
 /// True when `ty` is a primitive word, not an instance with a classdef.
@@ -17572,6 +17699,29 @@ fn tyref_to_ast_string_with(
 /// inner word: a `&Wrapper` local is that scalar, so the layout row
 /// of a capture of that borrow must be the inner scalar too. A GC
 /// handle borrow (`&PyError`) is not this predicate and keeps `&T`.
+fn borrowed_mut_integer_newtype_field_layout_spelling(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    ambiguous_leaves: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> Option<String> {
+    let decl = tyref_borrowed_mut_integer_newtype_def(ty, llbc)?;
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return None;
+    };
+    let inner = integer_newtype_inner_field(decl, fields, llbc, gc_struct_ids)?;
+    Some(tyref_to_field_layout_string_with(
+        inner,
+        llbc,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        ambiguous_leaves,
+        struct_fields,
+    ))
+}
+
 fn borrowed_transparent_scalar_field_layout_spelling(
     ty: &TyRef,
     llbc: &Llbc,
@@ -17655,6 +17805,20 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     // Spell it as the discriminant scalar before the reference arm, which
     // would otherwise keep `&E` as a pointer row against an Int FORCE.
     if let Some(spelling) = fieldless_enum_field_layout_spelling(ty, llbc) {
+        return spelling;
+    }
+    // `&mut` of a one-integer tuple struct is that integer
+    // (`tyref_to_value_type` / `tyref_is_borrowed_mut_integer_newtype`).
+    // Spell it as the inner scalar before the reference arm, which would
+    // otherwise keep `&mut Word` as a pointer row against an Int FORCE.
+    if let Some(spelling) = borrowed_mut_integer_newtype_field_layout_spelling(
+        ty,
+        llbc,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        ambiguous_leaves,
+        struct_fields,
+    ) {
         return spelling;
     }
     // A borrow of a `repr(transparent)` scalar wrapper is that inner
@@ -18361,8 +18525,7 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type(
     if subst.is_empty() {
         return Some(charon_type_value_to_ast_string(value, llbc, depth + 1));
     }
-    let mut value = value.clone();
-    crate::front::clause_spec::substitute_type_vars(&mut value, llbc, &subst, &[]);
+    let value = substitute_assoc_impl_binding(value, llbc, &subst);
     Some(charon_type_value_to_ast_string(&value, llbc, depth + 1))
 }
 
@@ -18370,18 +18533,23 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type(
 /// impl binds it to, following a chain of projections but stopping at a
 /// small bound so a self-referential binding cannot spin.  `None` when the
 /// value is not a projection, or when the walk cannot resolve one.
-pub(in crate::front::mir) fn trait_assoc_projection_target<'a>(
-    value: &'a serde_json::Value,
-    llbc: &'a Llbc,
+///
+/// A generic impl's binding is a type parameter (`BuildHasherDefault<H>::Hasher
+/// = H`). The selected `TraitImpl` instantiation's type arguments are
+/// substituted here, matching [`resolve_trait_assoc_type`].
+pub(in crate::front::mir) fn trait_assoc_projection_target(
+    value: &serde_json::Value,
+    llbc: &Llbc,
 ) -> Option<TyRef> {
-    let mut cur: &serde_json::Value = value;
-    let mut resolved: Option<&'a serde_json::Value> = None;
+    let mut cur = value.clone();
+    let mut resolved: Option<serde_json::Value> = None;
     for _ in 0..4 {
-        let Some(arr) = trait_type_projection_args(cur) else {
+        let Some(arr) = trait_type_projection_args(&cur) else {
             break;
         };
-        let next = resolve_trait_assoc_type_value(&arr[0], &arr[1], llbc)?;
-        resolved = Some(next);
+        let (binding, subst) = resolve_trait_assoc_binding(&arr[0], &arr[1], llbc)?;
+        let next = substitute_assoc_impl_binding(binding, llbc, &subst);
+        resolved = Some(next.clone());
         cur = next;
     }
     // Hand back only a value that is no longer a projection.  The caller
@@ -18392,13 +18560,13 @@ pub(in crate::front::mir) fn trait_assoc_projection_target<'a>(
     // without bound.  Declining here caps the whole resolution at four hops
     // and leaves such a chain typed `Ref`, which is what it was before this
     // walk existed.
-    if trait_type_projection_args(cur).is_some() {
+    if trait_type_projection_args(&cur).is_some() {
         return None;
     }
     // The binding is an ordinary type reference: it may be inline, hash
     // consed or a dedup id, and `TyRef`'s own deserializer is what knows
     // the three shapes apart.
-    serde_json::from_value::<TyRef>(resolved?.clone()).ok()
+    serde_json::from_value::<TyRef>(resolved?).ok()
 }
 
 /// Peel `Deduplicated` / `Value` so a trait projection in an
@@ -18459,10 +18627,21 @@ fn resolve_trait_assoc_binding<'a>(
     // ref. That impl's `types[]` binding wins; `unique_trait_assoc_value`
     // is only the fallback when the ref is not an impl or the impl has
     // no binding for `assoc` (two impls then answer `None`).
+    //
+    // A generic impl binds the associated type to a type parameter
+    // (`BuildHasherDefault<H>::Hasher = H`). The `TraitImpl` instantiation's
+    // type arguments are that subst (`H = IntKeyHasher`). An open binding
+    // with no type args falls through to predicate unification.
     if let Some(impl_id) = traitref_impl_id(traitref, llbc, 0)
         && let Some(value) = trait_impl_assoc_value(llbc, impl_id, assoc)
     {
-        return Some((value, Vec::new()));
+        if !assoc_impl_pattern_is_open(value, llbc) {
+            return Some((value, Vec::new()));
+        }
+        let subst = traitref_impl_type_subst(traitref, llbc);
+        if !subst.is_empty() {
+            return Some((value, subst));
+        }
     }
     let trait_id = traitref_decl_id(traitref, llbc, 0)?;
     // One index per LLBC: the same projection is rendered once per
@@ -18577,8 +18756,77 @@ fn assoc_binding_for_matching_impl<'a>(
     None
 }
 
-/// True when `ty` still names an impl type parameter: a depth-0
-/// `TypeVar`, including one nested under a constructor (`Vec<T>`).
+/// `AssocType.value` is `skip_binder.value` of a `RegionBinder`.
+/// Charon's `move_under_binder` stores type parameters as `Bound[1, i]`.
+/// [`crate::front::clause_spec::substitute_type_vars`] matches `Bound[d]`
+/// only at `binder_depth == d`, so wrap `d` poly binders around the
+/// extracted value before subst (`FunctionDesc.cachedgraph`).
+fn substitute_assoc_impl_binding(
+    binding: &serde_json::Value,
+    llbc: &Llbc,
+    subst: &[serde_json::Value],
+) -> serde_json::Value {
+    if subst.is_empty() {
+        return binding.clone();
+    }
+    let depth = assoc_binding_max_typevar_depth(binding, llbc, 0);
+    let mut wrapped = binding.clone();
+    for _ in 0..depth {
+        wrapped = serde_json::json!({
+            "regions": [],
+            "skip_binder": wrapped,
+        });
+    }
+    crate::front::clause_spec::substitute_type_vars(&mut wrapped, llbc, subst, &[]);
+    let mut next = wrapped;
+    for _ in 0..depth {
+        match next.get("skip_binder") {
+            Some(inner) => next = inner.clone(),
+            None => break,
+        }
+    }
+    next
+}
+
+fn assoc_binding_max_typevar_depth(ty: &serde_json::Value, llbc: &Llbc, hop: usize) -> u64 {
+    if hop > 8 {
+        return 0;
+    }
+    let ty = strip_ty_indirections(ty, llbc).unwrap_or(ty);
+    if let Some(var) = ty.get("TypeVar") {
+        if let Some(bound) = var.get("Bound").and_then(serde_json::Value::as_array) {
+            return bound
+                .first()
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+        }
+        return 0;
+    }
+    let mut max_d = 0u64;
+    if let Some(types) = ty
+        .get("Adt")
+        .and_then(|adt| adt.get("generics"))
+        .and_then(|generics| generics.get("types"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for inner in types {
+            max_d = max_d.max(assoc_binding_max_typevar_depth(inner, llbc, hop + 1));
+        }
+    }
+    if let Some(pref) = ty.get("Ref") {
+        let (inner, _) = ref_inner_and_kind(pref);
+        if let Some(inner) = inner {
+            max_d = max_d.max(assoc_binding_max_typevar_depth(inner, llbc, hop + 1));
+        }
+    }
+    max_d
+}
+
+/// True when `ty` still names an impl type parameter: a `TypeVar` at
+/// any De Bruijn depth, including one interned as `Deduplicated` and
+/// one nested under a constructor (`Vec<T>`). Associated-type values
+/// live under a `RegionBinder`; Charon `move_under_binder` stores the
+/// parameter as `Bound[1, i]`.
 fn assoc_impl_pattern_is_open(ty: &serde_json::Value, llbc: &Llbc) -> bool {
     assoc_impl_pattern_is_open_at(ty, llbc, 0)
 }
@@ -18588,7 +18836,7 @@ fn assoc_impl_pattern_is_open_at(ty: &serde_json::Value, llbc: &Llbc, depth: usi
         return false;
     }
     let ty = strip_ty_indirections(ty, llbc).unwrap_or(ty);
-    if depth0_typevar_index(ty).is_some() {
+    if ty.get("TypeVar").is_some() {
         return true;
     }
     if let Some(types) = ty
@@ -18656,6 +18904,29 @@ pub(in crate::front::mir) fn traitref_decl_id(
     crate::front::clause_spec::trait_decl_pred(traitref_unwrap(v, llbc, depth)?)?
         .get("id")?
         .as_u64()
+}
+
+/// Instantiation type arguments of a selected `TraitImpl` ref
+/// (`kind.TraitImpl.generics.types`). Empty when the ref is not an impl
+/// or names no type args. A generic associated-type binding (`Hasher = H`)
+/// is substituted with this list (`FunctionDesc.cachedgraph`).
+fn traitref_impl_type_subst(traitref: &serde_json::Value, llbc: &Llbc) -> Vec<serde_json::Value> {
+    let Some(resolved) = traitref_unwrap(traitref, llbc, 0) else {
+        return Vec::new();
+    };
+    let Some(generics) = resolved
+        .get("kind")
+        .and_then(|kind| kind.get("TraitImpl"))
+        .and_then(|impl_ref| impl_ref.get("generics"))
+    else {
+        return Vec::new();
+    };
+    let generics = generics.get("skip_binder").unwrap_or(generics);
+    generics
+        .get("types")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Recover the trait *impl* id a resolved `TraitRef` selected —
@@ -20736,6 +21007,7 @@ pub(in crate::front::mir) fn enum_payload_instance_class_root(
     // by value, with no ClassDef: a scalar payload carries no class root.
     if tyref_is_fieldless_enum_free(payload, llbc)
         || tyref_is_borrowed_fieldless_enum_free(payload, llbc)
+        || tyref_is_borrowed_mut_integer_newtype(payload, llbc)
     {
         return None;
     }

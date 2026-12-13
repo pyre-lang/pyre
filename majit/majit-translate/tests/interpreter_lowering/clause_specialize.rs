@@ -13,9 +13,13 @@ use common::{
 };
 use majit_charon_reader::Llbc;
 use majit_translate::{
-    HostStaticAddrs,
+    CallPath, HostStaticAddrs,
+    codewriter::{
+        call::{CallControl, CallKind},
+        policy::{DefaultJitPolicy, JitPolicy, contains_unsupported_variable_type},
+    },
     front::llbc_hints::harvest_hints_from_llbcs,
-    model::{CallTarget, ConcreteType, FunctionGraph, OpKind, ValueType},
+    model::{CallTarget, ConcreteType, FunctionGraph, OpKind, SpaceOperation, ValueType},
 };
 
 #[test]
@@ -726,12 +730,218 @@ fn int_dict_lookup_orig_is_unroll_safe() {
     );
 }
 
-/// `ll_dict_hash_of` is `dont_look_inside` (`fnkeyhash` residual, #184).
-/// Spec/inst copies keep that hint so the residual CALL binds a funcptr
-/// rather than inlining `BuildHasher::build_hasher`. `RDict::hash_of` is
-/// the thin `#[inline]` wrapper and is no longer the residual.
+/// The int-strategy getitem body calls `ll_dict_hash_of` and
+/// `ll_dict_lookup` (or the look_inside_iff trampoline). `fnkeyhash`
+/// for `IntDictStrategy` is `ll_hash_int` (`rint.py`); the trampoline
+/// is `OS_DICT_LOOKUP`.
 #[test]
-fn rdict_hash_of_spec_copy_is_dont_look_inside() {
+fn int_strategy_getitem_calls_hash_of_and_lookup() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let harvested = harvest_hints_from_llbcs(std::slice::from_ref(llbc));
+    let trampoline_rows: Vec<_> = harvested
+        .iter()
+        .filter(|(path, _)| {
+            path.contains("ll_dict_lookup_trampoline") && !path.contains("oopspec_")
+        })
+        .map(|(path, hints)| format!("{path} -> {hints:?}"))
+        .collect();
+    assert!(
+        trampoline_rows.iter().any(|row| {
+            row.contains("oopspec:ordereddict.lookup(d, key, hash, 0)")
+                && row.contains("oopspec_argnames:d,key,hash,flag")
+        }),
+        "trampoline harvest missing ordereddict.lookup argnames: {trampoline_rows:?}"
+    );
+
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject", "rordereddict"],
+        &[
+            "w_dict_lookup_int_strategy",
+            "get_value",
+            "get_value_with_hash",
+            "ll_dict_hash_of",
+            "ll_dict_lookup",
+            "ll_dict_lookup_orig",
+            "ll_dict_lookup_trampoline",
+        ],
+    )
+    .expect("lower int-strategy getitem");
+
+    let mut calls = Vec::new();
+    for f in &program.functions {
+        if !(f.name.contains("w_dict_lookup_int_strategy")
+            || f.name.contains("get_value")
+            || f.name.contains("ll_dict_lookup"))
+        {
+            continue;
+        }
+        for op in f.graph().blocks.iter().flat_map(|b| &b.operations) {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let leaf = segments.last().map(String::as_str).unwrap_or("");
+            if leaf.contains("hash_of")
+                || leaf.contains("ll_dict_lookup")
+                || leaf.contains("get_value")
+            {
+                calls.push(format!(
+                    "{} -> {} argc={}",
+                    f.name,
+                    segments.join("::"),
+                    args.len()
+                ));
+            }
+        }
+    }
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains("ll_dict_hash_of") || c.contains("hash_of")),
+        "int strategy getitem never calls hash_of/ll_dict_hash_of: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains("ll_dict_lookup") || c.contains("ll_dict_lookup_trampoline")),
+        "int strategy getitem never calls ll_dict_lookup: {calls:?}"
+    );
+}
+
+fn call_target_debug(op: &SpaceOperation) -> Option<String> {
+    match &op.kind {
+        OpKind::Call { target, args, .. } => Some(format!("{target:?} argc={}", args.len())),
+        _ => None,
+    }
+}
+
+/// `w_dict_lookup_checked` must Regular-call `w_dict_lookup_int_strategy`,
+/// and that callee must be looked inside so the trampoline residual is
+/// `OS_DICT_LOOKUP` (`rordereddict.py` `ll_dict_lookup`).
+#[test]
+fn lookup_int_strategy_is_looked_inside_from_checked() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject", "rordereddict"],
+        &[
+            "w_dict_lookup_checked",
+            "w_dict_lookup_int_strategy",
+            "get_value",
+            "get_value_with_hash",
+            "ll_dict_hash_of",
+            "ll_dict_lookup",
+            "ll_dict_lookup_orig",
+            "ll_dict_lookup_trampoline",
+        ],
+    )
+    .expect("lower checked/int-strategy");
+
+    let mut cc = CallControl::new();
+    cc.set_struct_fields(program.struct_fields.clone());
+    let mut checked_path = None;
+    let mut lookup_path = None;
+    let mut lookup_graph = None;
+    for func in &program.functions {
+        let graph = std::rc::Rc::new(func.graph().clone());
+        let mut paths = Vec::new();
+        if !func.call_segments.is_empty() {
+            paths.push(CallPath::from_segments(func.call_segments.iter().cloned()));
+        }
+        if !func.harvest_segments.is_empty() {
+            paths.push(CallPath::from_segments(
+                func.harvest_segments.iter().cloned(),
+            ));
+        }
+        if let Some(owner) = func.self_ty_root.as_deref() {
+            paths.push(CallPath::for_impl_method(owner, &func.name));
+        }
+        if paths.is_empty() {
+            paths.push(CallPath::from_segments([func.name.clone()]));
+        }
+        if func.name.contains("w_dict_lookup_checked") && checked_path.is_none() {
+            checked_path = Some(paths[0].clone());
+        }
+        if func.name.contains("w_dict_lookup_int_strategy") && lookup_path.is_none() {
+            lookup_path = Some(paths[0].clone());
+            lookup_graph = Some(std::rc::Rc::clone(&graph));
+        }
+        for path in paths {
+            cc.register_function_graph(path, std::rc::Rc::clone(&graph));
+        }
+    }
+    let checked_path = checked_path.expect("w_dict_lookup_checked path");
+    let lookup_path = lookup_path.expect("w_dict_lookup_int_strategy path");
+    let lookup = lookup_graph.expect("w_dict_lookup_int_strategy graph");
+
+    let checked_func = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains("w_dict_lookup_checked"))
+        .expect("checked func");
+    let lookup_calls: Vec<String> = checked_func
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(call_target_debug)
+        .filter(|s| s.contains("lookup_int_strategy") || s.contains("get_value"))
+        .collect();
+
+    let mut policy = DefaultJitPolicy::new();
+    policy.state_mut().supports_floats = true;
+    policy.state_mut().supports_longlong = true;
+    policy.state_mut().supports_singlefloats = true;
+    cc.find_helper_graphs(&mut policy, std::slice::from_ref(&checked_path));
+
+    let lookup_call_op = checked_func
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .find(|op| call_target_debug(op).is_some_and(|s| s.contains("w_dict_lookup_int_strategy")));
+    let kind = lookup_call_op.map(|op| cc.guess_call_kind(op));
+    let candidate = cc.is_candidate(&lookup_path);
+    let look = {
+        let mut p = DefaultJitPolicy::new();
+        p.state_mut().supports_floats = true;
+        p.state_mut().supports_longlong = true;
+        p.state_mut().supports_singlefloats = true;
+        p.look_inside_graph(&lookup)
+    };
+    let unsupported = contains_unsupported_variable_type(&lookup, true, true, true);
+
+    assert!(
+        lookup_call_op.is_some(),
+        "checked does not call lookup_int_strategy\n{lookup_calls:?}"
+    );
+    assert!(
+        look,
+        "lookup_int_strategy declined look_inside={look} unsupported={unsupported}"
+    );
+    assert!(
+        candidate,
+        "lookup_int_strategy is not a BFS candidate under {lookup_path:?}"
+    );
+    assert_eq!(
+        kind,
+        Some(CallKind::Regular),
+        "checked must Regular-call lookup_int_strategy so OS_DICT_LOOKUP can record"
+    );
+}
+
+/// `rordereddict.py` `fnkeyhash` for `IntDictStrategy` is `ll_hash_int`
+/// (`rint.py`). `ll_dict_hash_of` is looked inside so that monomorph
+/// records `write_i64` / `finish` instead of a residual hash CALL.
+#[test]
+fn rdict_hash_of_is_looked_inside() {
     let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         std::slice::from_ref(&llbc),
@@ -763,10 +973,251 @@ fn rdict_hash_of_spec_copy_is_dont_look_inside() {
     );
     for f in &hashes {
         assert!(
-            f.hints.iter().any(|h| h == "dont_look_inside"),
-            "{} hints {:?}",
+            !f.hints.iter().any(|h| h == "dont_look_inside"),
+            "{} must be looked inside (fnkeyhash / ll_hash_int); hints {:?}",
             f.name,
             f.hints
+        );
+    }
+    let spec = hashes
+        .iter()
+        .find(|f| f.name.contains("ll_dict_hash_of__spec_i64"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no i64 ll_dict_hash_of spec, names {:?}",
+                hashes.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+            )
+        });
+    let calls: Vec<Vec<String>> = spec
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(segments.clone()),
+            _ => None,
+        })
+        .collect();
+    for residual in [
+        ["Hash", "hash"].as_slice(),
+        ["BuildHasher", "build_hasher"].as_slice(),
+        ["Hasher", "finish"].as_slice(),
+    ] {
+        assert!(
+            !calls.iter().any(|s| s == residual),
+            "i64 fnkeyhash residualized {residual:?}; calls={calls:?}"
+        );
+    }
+    assert!(
+        !calls.iter().any(|s| s
+            .last()
+            .is_some_and(|leaf| { leaf.contains("write_i64") || leaf.contains("finish") })),
+        "i64 fnkeyhash is ll_hash_int identity of the key (rint.py); calls={calls:?}"
+    );
+}
+
+/// IntegerRepr `Hash::hash` (`rint.py` `ll_hash_int`): `&mut H` is the
+/// hasher word in and the hasher word out. `Hasher::write_i64` is
+/// identity of that word, so a specialized graph does not residualize
+/// it and the CFG returns Int.
+#[test]
+fn integer_repr_hash_hash_is_int_inout() {
+    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(&llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject", "rordereddict", "lowlevel_string"],
+        &[
+            "w_dict_store_int_strategy",
+            "w_dict_store_object_strategy",
+            "w_dict_store_bytes_strategy",
+            "ll_dict_setitem_lookup_done_orig",
+            "ll_dict_hash_of",
+            "hash",
+            "write_i64",
+        ],
+    )
+    .expect("lower IntegerRepr Hash::hash");
+    let start_inputs = |f: &majit_translate::SemanticFunction| -> Vec<ValueType> {
+        let graph = f.graph();
+        graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input { ty, .. } => Some(ty.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let call_segments = |f: &majit_translate::SemanticFunction| -> Vec<Vec<String>> {
+        f.graph()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(segments.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let hash_leaf = |name: &str| {
+        let leaf = name.rsplit("::").next().unwrap_or(name);
+        leaf.starts_with("hash__spec_")
+    };
+    let hashes: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            hash_leaf(&f.name) && {
+                let inputs = start_inputs(f);
+                inputs.len() >= 2
+                    && matches!(inputs.last(), Some(ValueType::Int | ValueType::Unsigned))
+            }
+        })
+        .collect();
+    assert!(
+        !hashes.is_empty(),
+        "no IntegerRepr Hash::hash spec (hasher Input Int); graphs {:?}",
+        program
+            .functions
+            .iter()
+            .filter(|f| {
+                let leaf = f.name.rsplit("::").next().unwrap_or(&f.name);
+                leaf.contains("hash")
+            })
+            .map(|f| (f.name.as_str(), start_inputs(f), call_segments(f)))
+            .collect::<Vec<_>>()
+    );
+    if std::env::var_os("PYRE_DUMP_HASH_GRAPHS").is_some() {
+        for f in program.functions.iter().filter(|f| {
+            let leaf = f.name.rsplit("::").next().unwrap_or(&f.name);
+            leaf.starts_with("hash__spec_") || leaf.contains("ll_dict_hash_of")
+        }) {
+            eprintln!(
+                "GRAPH {} inputs={:?} return={:?} calls={:?}",
+                f.name,
+                start_inputs(f),
+                f.graph().return_type,
+                call_segments(f)
+            );
+            for (bi, block) in f.graph().blocks.iter().enumerate() {
+                for op in &block.operations {
+                    eprintln!("  bb{bi} {op:?}");
+                }
+            }
+        }
+    }
+    for f in &hashes {
+        let calls = call_segments(f);
+        assert!(
+            !calls
+                .iter()
+                .any(|s| s.last().is_some_and(|leaf| leaf.contains("write_i64"))),
+            "{} residualized write_i64 (rint.py ll_hash_int identity); calls={calls:?} return={:?}",
+            f.name,
+            f.graph().return_type
+        );
+        assert_ne!(
+            f.graph().return_type.as_deref(),
+            Some("()"),
+            "{} stamped void; IntegerRepr Hash::hash returns the hasher word",
+            f.name
+        );
+        let graph = f.graph();
+        let ret = graph.block(graph.returnblock);
+        let kind = ret.inputargs.first().map(FunctionGraph::concretetype_of);
+        assert_eq!(
+            kind,
+            Some(ConcreteType::Signed),
+            "{} CFG return is {kind:?}, expected Int hasher word; calls={calls:?}",
+            f.name
+        );
+        // `write_i64` rebinds the hasher formal to the written word
+        // (`rint.py` `ll_hash_int`). Returning the Input itself means
+        // the rebind hit a reborrow, not the in-out local.
+        let hasher_input = graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input { .. } => op.result.clone(),
+                _ => None,
+            })
+            .last();
+        let has_int_call = graph.blocks.iter().any(|b| {
+            b.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        result_ty: ValueType::Int | ValueType::Unsigned,
+                        ..
+                    }
+                )
+            })
+        });
+        if has_int_call {
+            assert_ne!(
+                ret.inputargs.first(),
+                hasher_input.as_ref(),
+                "{} returns the hasher Input unrebound; calls={calls:?}",
+                f.name
+            );
+        }
+    }
+}
+
+/// `IntKeyHasher::write_i64` is `self.0 = value as u64`. `IntegerRepr`
+/// has no field (`rint.py` `ll_hash_int`): `(*self).0 = v` rebinds the
+/// hasher word. `raw_store` / `setfield` of the Int-bank word would treat
+/// the hash value as an address.
+#[test]
+fn intkeyhasher_write_i64_is_setfield_not_raw_store() {
+    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(&llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject"],
+        &["write_i64"],
+    )
+    .expect("lower IntKeyHasher::write_i64");
+    let writes: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            f.name.contains("write_i64")
+                || f.call_segments.iter().any(|s| s.contains("write_i64"))
+                || f.harvest_segments.iter().any(|s| s.contains("write_i64"))
+        })
+        .collect();
+    assert!(
+        !writes.is_empty(),
+        "no write_i64 graph, names {:?}",
+        program
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.self_ty_root.as_deref(), &f.call_segments))
+            .collect::<Vec<_>>()
+    );
+    for f in &writes {
+        let ops: Vec<_> = f
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(op.kind, OpKind::RawStore { .. } | OpKind::FieldWrite { .. })),
+            "{} {:?} rebinds the IntegerRepr word, not raw_store/setfield; ops={ops:?}",
+            f.name,
+            f.call_segments
         );
     }
 }

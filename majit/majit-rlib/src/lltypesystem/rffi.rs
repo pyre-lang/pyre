@@ -377,17 +377,22 @@ pub fn raw_write_ptr(data: usize, value: usize) {
 }
 
 /// One `f64` loaded from a raw address.
-#[majit_macros::oopspec("raw_read_f64(data)")]
+/// Identifiers match `_cffi_backend/misc.py` `raw_read_f64(p)` so a
+/// `free_function_alias_paths` leaf alias of the two funcobjs still
+/// feeds `support.py parse_oopspec` a spec whose slots are that
+/// funcobj's `co_varnames`.
+#[majit_macros::oopspec("raw_read_f64(p)")]
 #[majit_macros::dont_look_inside_cannot_raise]
-pub fn raw_read_f64(data: usize) -> f64 {
-    unsafe { (data as *const f64).read() }
+pub fn raw_read_f64(p: usize) -> f64 {
+    unsafe { (p as *const f64).read() }
 }
 
 /// One `f64` stored to a raw address.
-#[majit_macros::oopspec("raw_write_f64(data, value)")]
+/// Identifiers match `_cffi_backend/misc.py` `raw_write_f64(p, v)`.
+#[majit_macros::oopspec("raw_write_f64(p, v)")]
 #[majit_macros::dont_look_inside_cannot_raise]
-pub fn raw_write_f64(data: usize, value: f64) {
-    unsafe { (data as *mut f64).write(value) }
+pub fn raw_write_f64(p: usize, v: f64) {
+    unsafe { (p as *mut f64).write(v) }
 }
 
 /// `_StrFinalizerQueue` (`rffi.py`). `Class = None` so the queue holds

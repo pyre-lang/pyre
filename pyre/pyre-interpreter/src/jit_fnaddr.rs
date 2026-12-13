@@ -417,11 +417,12 @@ where
 }
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_trampoline`]
-/// (`ll_dict_lookup`).
+/// (`ll_dict_lookup`). `rordereddict.py` `ll_dict_lookup(d, key, hash, store_flag, T)`.
 fn ll_dict_lookup_trampoline_word<K, V, S>(
     d: &pyre_object::rordereddict::RDict<K, V, S>,
-    hash: u64,
     key: K,
+    hash: u64,
+    flag: i64,
 ) -> isize
 where
     K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
@@ -430,7 +431,7 @@ where
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
-    pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, hash, &key)
+    pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, &key, hash, flag)
 }
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_contains_trampoline`].
@@ -2027,6 +2028,14 @@ macro_rules! p3 {
         publish_p3($e, $p, |a0, a1, a2| $f(a0, a1, a2), $f);
     };
 }
+macro_rules! p4 {
+    ($e:expr, $p:expr, $f:path $(,)?) => {
+        publish_p4($e, $p, $f, $f);
+    };
+    ($e:expr, $p:expr, $f:expr $(,)?) => {
+        publish_p4($e, $p, |a0, a1, a2, a3| $f(a0, a1, a2, a3), $f);
+    };
+}
 macro_rules! pa3 {
     ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
         publish_pa3($e, $m, $r, $f, $f);
@@ -2137,6 +2146,11 @@ macro_rules! p2_inst {
 macro_rules! p3_inst {
     ($e:expr, $template:expr, $f:path, $types:expr $(,)?) => {
         p3!($e, interned_residual_inst_path($template, $types), $f);
+    };
+}
+macro_rules! p4_inst {
+    ($e:expr, $template:expr, $f:path, $types:expr $(,)?) => {
+        p4!($e, interned_residual_inst_path($template, $types), $f);
     };
 }
 macro_rules! p5_inst {
@@ -8105,7 +8119,7 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p3_inst!(
+    p4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>,
@@ -8145,7 +8159,7 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p3_inst!(
+    p4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         ll_dict_lookup_trampoline_word::<K, V, S>,
@@ -10694,7 +10708,12 @@ mod tests {
         let mut d = pyre_object::dictmultiobject::IntDictStorage::new();
         d.insert(7, 1 as usize as pyre_object::PyObjectRef);
         assert!(
-            super::ll_dict_lookup_trampoline_word(&d, super::ll_dict_hash_of_word(&d, 7), 7) >= 0
+            super::ll_dict_lookup_trampoline_word(
+                &d,
+                7,
+                super::ll_dict_hash_of_word(&d, 7),
+                pyre_object::rordereddict::FLAG_LOOKUP,
+            ) >= 0
         );
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,

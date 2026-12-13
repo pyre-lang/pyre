@@ -10243,6 +10243,21 @@ impl FuncEffects {
         if let Some(spec) = hint.strip_prefix("oopspec:") {
             if !spec.is_empty() {
                 self.oopspec = Some(spec.to_string());
+                // `support.py parse_oopspec` reads `ll_func.oopspec` and
+                // `ll_func.__code__.co_varnames` of one function object.
+                self.oopspec_argnames.clear();
+            }
+            return;
+        }
+        if let Some(names) = hint.strip_prefix("oopspec_argnames:") {
+            let parsed: Vec<String> = names
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !parsed.is_empty() {
+                self.oopspec_argnames = parsed;
             }
             return;
         }
@@ -10284,8 +10299,10 @@ impl FuncEffects {
     pub fn merge_from(&mut self, other: &FuncEffects) {
         if other.oopspec.is_some() {
             self.oopspec = other.oopspec.clone();
-        }
-        if !other.oopspec_argnames.is_empty() {
+            // Same funcobj: `parse_oopspec` pairs `oopspec` with
+            // `co_varnames`. An empty companion list is still that pair.
+            self.oopspec_argnames = other.oopspec_argnames.clone();
+        } else if !other.oopspec_argnames.is_empty() {
             self.oopspec_argnames = other.oopspec_argnames.clone();
         }
         if other.llop.is_some() {
@@ -13306,6 +13323,23 @@ mod tests {
         assert_eq!(
             into_default, set,
             "a set flag in `other` must win over a cleared `self`"
+        );
+
+        // `parse_oopspec` pairs `oopspec` with `co_varnames` of one funcobj.
+        // A later spec with no companion names must not keep the earlier list.
+        let mut kept_names = FuncEffects {
+            oopspec: Some("raw_write_f64(data, value)".to_string()),
+            oopspec_argnames: vec!["data".to_string(), "value".to_string()],
+            ..FuncEffects::default()
+        };
+        kept_names.merge_from(&FuncEffects {
+            oopspec: Some("raw_write_f64(p, v)".to_string()),
+            ..FuncEffects::default()
+        });
+        assert_eq!(kept_names.oopspec.as_deref(), Some("raw_write_f64(p, v)"));
+        assert!(
+            kept_names.oopspec_argnames.is_empty(),
+            "a new oopspec drops the previous funcobj's co_varnames"
         );
 
         let mut from_default = set.clone();

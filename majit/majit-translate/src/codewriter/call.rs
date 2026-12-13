@@ -3417,6 +3417,7 @@ impl FuncObjAttrs {
             let token = match attr {
                 DecoratorAttr::Oopspec(spec) => {
                     func.oopspec = Some(spec);
+                    func.oopspec_argnames.clear();
                     None
                 }
                 DecoratorAttr::OopspecArgnames(argnames) => {
@@ -5058,6 +5059,31 @@ impl FuncRef<'_> {
             let spec = hint.strip_prefix("oopspec:")?;
             (!spec.is_empty()).then_some(spec)
         })
+    }
+
+    /// `func.oopspec_argnames`, or the `oopspec_argnames:` token still
+    /// sitting on `graph.hints` (`support.py` `co_varnames[:nb_args]`).
+    fn recorded_oopspec_argnames(&self) -> Vec<String> {
+        if !self.oopspec_argnames.is_empty() {
+            return self.oopspec_argnames.clone();
+        }
+        let FuncRef::Graph(graph) = self else {
+            return Vec::new();
+        };
+        graph
+            .hints
+            .iter()
+            .find_map(|hint| {
+                let names = hint.strip_prefix("oopspec_argnames:")?;
+                let parsed: Vec<String> = names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                (!parsed.is_empty()).then_some(parsed)
+            })
+            .unwrap_or_default()
     }
 
     /// Declared llop opname, or the `llop:` token still sitting on `graph.hints`.
@@ -10107,6 +10133,15 @@ impl CallControl {
         {
             return Some(alt);
         }
+        if let Some(user) = user_path_behind_template_callable(path)
+            && let Some(alt) = self.func_effects_with_crate_alias(&user)
+            && (alt.recorded_oopspec().is_some()
+                || alt.recorded_llop().is_some()
+                || alt.elidable
+                || direct.is_none())
+        {
+            return Some(alt);
+        }
         // A callsite spells the defining crate (`pyre_module::module::…`)
         // while the harvest key and the module-qualified alias are
         // crate-stripped (`module::…`). A graph registered under the full
@@ -10130,6 +10165,15 @@ impl CallControl {
                 return Some(alt);
             }
             if let Some(user) = user_path_behind_majit_call_target(&stripped)
+                && let Some(alt) = self.func_effects_with_crate_alias(&user)
+                && (alt.recorded_oopspec().is_some()
+                    || alt.recorded_llop().is_some()
+                    || alt.elidable
+                    || direct.is_none())
+            {
+                return Some(alt);
+            }
+            if let Some(user) = user_path_behind_template_callable(&stripped)
                 && let Some(alt) = self.func_effects_with_crate_alias(&user)
                 && (alt.recorded_oopspec().is_some()
                     || alt.recorded_llop().is_some()
@@ -15587,7 +15631,14 @@ impl CallControl {
     /// `guess_call_kind` classifies the call `Builtin` and the BFS does
     /// not follow it, both derived directly from `oopspec.is_some()`.
     pub fn mark_oopspec(&mut self, path: CallPath, spec: String) {
-        self.func_effects_mut(&path).oopspec = Some(spec);
+        let func = self.func_effects_mut(&path);
+        func.oopspec = Some(spec);
+        // `support.py parse_oopspec` reads `ll_func.oopspec` and
+        // `ll_func.__code__.co_varnames[:nb_args]` of one function object.
+        // A later spec on a `free_function_alias_paths` leaf alias must
+        // drop the previous funcobj's names; `mark_oopspec_argnames` on
+        // the same hint batch fills the companion list.
+        func.oopspec_argnames.clear();
     }
 
     /// RPython: `getattr(func, 'oopspec', None)` — look up oopspec for a target.
@@ -15631,7 +15682,7 @@ impl CallControl {
     /// (the dominant case today).
     pub fn get_oopspec_argnames(&self, target: &CallTarget) -> Option<Vec<String>> {
         self.target_func_effects(target)
-            .map(|f| f.oopspec_argnames.clone())
+            .map(|f| f.recorded_oopspec_argnames())
             .filter(|names| !names.is_empty())
     }
 
@@ -17159,6 +17210,23 @@ fn user_path_behind_majit_call_target(path: &CallPath) -> Option<CallPath> {
     }
     let mut derived = path.clone();
     *derived.segments.last_mut()? = user.to_string();
+    Some(derived)
+}
+
+/// Residual-inst / spec copies share the declaration's `func.oopspec`
+/// (`call.py` `getattr(func, 'oopspec')`; every `specialize:` copy of
+/// one function object keeps that attribute). The template is the same
+/// path with the last segment stripped of `__spec_` / `__inst_` /
+/// generic args (`template_callable_leaf`); a different function that
+/// happens to share a leaf is a different full path.
+fn user_path_behind_template_callable(path: &CallPath) -> Option<CallPath> {
+    let leaf = path.segments.last()?;
+    let template = crate::front::clause_spec::template_callable_leaf(leaf);
+    if template == leaf || template.is_empty() {
+        return None;
+    }
+    let mut derived = path.clone();
+    *derived.segments.last_mut()? = template.to_string();
     Some(derived)
 }
 
@@ -34506,6 +34574,167 @@ mod tests {
                 CallKind::Builtin,
             );
             assert_eq!(cc.get_oopspec(&target).as_deref(), Some("int.py_div(x, y)"),);
+        });
+    }
+
+    #[test]
+    fn get_oopspec_argnames_falls_back_to_hint_token() {
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("ll_dict_lookup_trampoline");
+        graph.func.oopspec = Some("ordereddict.lookup(d, key, hash, 0)".to_string());
+        graph
+            .hints
+            .push("oopspec_argnames:d,key,hash,flag".to_string());
+        cc.register_function_graph(
+            CallPath::from_segments(["ll_dict_lookup_trampoline"]),
+            graph,
+        );
+        let target = CallTarget::function_path(["ll_dict_lookup_trampoline"]);
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn mark_decorator_hints_oopspec_clears_previous_funcobj_argnames() {
+        // `support.py parse_oopspec` reads `ll_func.oopspec` and
+        // `ll_func.__code__.co_varnames[:nb_args]` of one function object.
+        // `free_function_alias_paths` stamps two `raw_write_f64` funcobjs
+        // onto the same leaf; a later spec without companion names must
+        // not keep the earlier `co_varnames`.
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["raw_write_f64"]);
+        cc.mark_decorator_hints(
+            &path,
+            &[
+                "oopspec:raw_write_f64(data, value)".to_string(),
+                "oopspec_argnames:data,value".to_string(),
+            ],
+        );
+        cc.mark_decorator_hints(&path, &["oopspec:raw_write_f64(p, v)".to_string()]);
+        let target = CallTarget::function_path(["raw_write_f64"]);
+        assert_eq!(
+            cc.get_oopspec(&target).as_deref(),
+            Some("raw_write_f64(p, v)")
+        );
+        assert_eq!(cc.get_oopspec_argnames(&target), None);
+        cc.mark_decorator_hints(
+            &path,
+            &[
+                "oopspec:raw_write_f64(p, v)".to_string(),
+                "oopspec_argnames:p,v".to_string(),
+            ],
+        );
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["p".to_string(), "v".to_string()])
+        );
+    }
+
+    #[test]
+    fn guess_call_kind_oopspec_follows_trampoline_inst_leaf() {
+        let mut cc = CallControl::new();
+        cc.mark_oopspec(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+        let target = CallTarget::function_path([
+            "pyre_object",
+            "rordereddict",
+            "ll_dict_lookup_trampoline__inst_i64__Pmut_Spyre__object_Cpyobject_CPyObject",
+        ]);
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            assert_eq!(
+                cc.guess_call_kind(&direct_call_op(target.clone())),
+                CallKind::Builtin,
+            );
+            assert_eq!(
+                cc.get_oopspec(&target).as_deref(),
+                Some("ordereddict.lookup(d, key, hash, 0)"),
+            );
+            assert_eq!(
+                cc.get_oopspec_argnames(&target),
+                Some(vec![
+                    "d".to_string(),
+                    "key".to_string(),
+                    "hash".to_string(),
+                    "flag".to_string()
+                ])
+            );
+        });
+    }
+
+    #[test]
+    fn guess_call_kind_oopspec_follows_spec_copy_of_same_template() {
+        let mut cc = CallControl::new();
+        cc.mark_oopspec(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+        let target = CallTarget::function_path([
+            "pyre_object",
+            "rordereddict",
+            "ll_dict_lookup_trampoline__spec_ObjectKey_deadbeef",
+        ]);
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            assert_eq!(
+                cc.guess_call_kind(&direct_call_op(target.clone())),
+                CallKind::Builtin,
+            );
+            assert_eq!(
+                cc.get_oopspec(&target).as_deref(),
+                Some("ordereddict.lookup(d, key, hash, 0)"),
+            );
+        });
+    }
+
+    #[test]
+    fn guess_call_kind_spec_copy_does_not_alias_a_different_template() {
+        // `ll_dict_grow_orig__spec_ObjectKey` is a specialize: copy of
+        // `ll_dict_grow_orig`, not of the lookup trampoline. Leaf-only
+        // fallback used to attach `ordereddict.lookup` to that graph
+        // (`history.getkind` of an `Entry` Struct). Full-path identity
+        // keeps the template's own module path.
+        let mut cc = CallControl::new();
+        cc.mark_oopspec(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        let target = CallTarget::function_path([
+            "pyre_object",
+            "rordereddict",
+            "ll_dict_grow_orig__spec_ObjectKey_deadbeef",
+        ]);
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            assert_ne!(
+                cc.guess_call_kind(&direct_call_op(target.clone())),
+                CallKind::Builtin,
+            );
+            assert_eq!(cc.get_oopspec(&target), None);
         });
     }
 

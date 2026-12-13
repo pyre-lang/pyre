@@ -8947,6 +8947,185 @@ fn trait_assoc_impl_ref_resolves_its_own_binding() {
     );
 }
 
+/// A generic impl binds the associated type to a type parameter. The
+/// selected `TraitImpl` instantiation's type arguments substitute that
+/// parameter (`BuildHasherDefault<H>::Hasher = H`).
+#[test]
+fn trait_assoc_impl_ref_substitutes_open_binding() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let binding = serde_json::json!({
+        "kind": {"TraitType": [0, 0]},
+        "skip_binder": {"value": typevar}
+    });
+    let row = serde_json::json!({
+        "impl_trait": {"id": 0, "generics": {"types": [typevar]}},
+        "types": [binding],
+        "implied_trait_refs": []
+    });
+    let impl_ref = serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 0,
+            "generics": {"regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []}
+        }},
+        "trait_decl_ref": {
+            "skip_binder": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [i64_ty],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let llbc = llbc_with_trait_impls(serde_json::json!([row]));
+    let projection = serde_json::json!({
+        "TraitType": [
+            impl_ref,
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    });
+    let resolved = super::trait_assoc_projection_target(&projection, &llbc)
+        .expect("open Hasher binding instantiates");
+    let node = super::tyref_node(&resolved, &llbc).expect("resolved node");
+    assert_eq!(
+        node, &i64_ty,
+        "TraitImpl subst of Hasher = H is the instantiation i64"
+    );
+}
+
+/// Charon `move_under_binder` stores the associated-type parameter as
+/// `Bound[1, i]` under the `RegionBinder` (`skip_binder.value`).
+#[test]
+fn trait_assoc_impl_ref_substitutes_bound1_open_binding() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [1, 0]}});
+    let binding = serde_json::json!({
+        "kind": {"TraitType": [0, 0]},
+        "skip_binder": {"value": typevar}
+    });
+    let row = serde_json::json!({
+        "impl_trait": {"id": 0, "generics": {"types": [typevar]}},
+        "types": [binding],
+        "implied_trait_refs": []
+    });
+    let impl_ref = serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 0,
+            "generics": {"regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []}
+        }},
+        "trait_decl_ref": {
+            "skip_binder": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [i64_ty],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let llbc = llbc_with_trait_impls(serde_json::json!([row]));
+    let projection = serde_json::json!({
+        "TraitType": [
+            impl_ref,
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    });
+    let resolved = super::trait_assoc_projection_target(&projection, &llbc)
+        .expect("Bound[1] Hasher binding instantiates");
+    let node = super::tyref_node(&resolved, &llbc).expect("resolved node");
+    assert_eq!(
+        node, &i64_ty,
+        "TraitImpl subst of interned-depth Hasher = H is i64"
+    );
+}
+
+/// Live Charon intern the Bound[1] TypeVar (`Deduplicated` of the type
+/// table). `BuildHasherDefault<H>::Hasher = H` is that id.
+#[test]
+fn trait_assoc_impl_ref_substitutes_dedup_bound1_open_binding() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let bound1 = serde_json::json!({"TypeVar": {"Bound": [1, 0]}});
+    let span = serde_json::json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+    let binding = serde_json::json!({
+        "kind": {"TraitType": [0, 0]},
+        "skip_binder": {"value": {"Deduplicated": 10}}
+    });
+    let row = serde_json::json!({
+        "impl_trait": {"id": 0, "generics": {"types": [{"Deduplicated": 10}]}},
+        "types": [binding],
+        "implied_trait_refs": []
+    });
+    let impl_ref = serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 0,
+            "generics": {"regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []}
+        }},
+        "trait_decl_ref": {
+            "skip_binder": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [i64_ty],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [{
+                "def_id": 0,
+                "item_meta": {
+                    "name": [{"Ident": ["f", 0]}],
+                    "span": span,
+                    "source_text": null,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                    "is_local": true
+                },
+                "signature": {
+                    "is_unsafe": false,
+                    "inputs": [],
+                    "output": {"Value": [10, bound1]}
+                },
+                "body": null
+            }],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": [row],
+            "files": []
+        }
+    });
+    let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+        .expect("fixture interned Bound[1]");
+    assert_eq!(llbc.dedup_body(10), Some(&bound1));
+    let projection = serde_json::json!({
+        "TraitType": [
+            impl_ref,
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    });
+    let resolved = super::trait_assoc_projection_target(&projection, &llbc)
+        .expect("interned Bound[1] Hasher binding instantiates");
+    let node = super::tyref_node(&resolved, &llbc).expect("resolved node");
+    assert_eq!(
+        node, &i64_ty,
+        "TraitImpl subst of Deduplicated Bound[1] Hasher = H is i64"
+    );
+}
+
 #[test]
 fn trait_assoc_pred_generics_select_among_impls() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
@@ -19707,6 +19886,102 @@ fn integer_newtype_shared_ref_method_returns_the_inner_integer() {
         reads.len(),
         1,
         "(*self).0 of &Word must be a FieldRead of the integer, graph={}",
+        graph.dump()
+    );
+}
+
+/// `&mut self` of a one-integer tuple struct is that integer (`rint.py`
+/// `IntegerRepr`). `self.0 = v` rebinds the hasher word (`ll_hash_int`);
+/// `raw_store` / `setfield` of the Int-bank word would treat the hash
+/// value as an address.
+#[test]
+fn integer_newtype_mut_ref_field_store_is_setfield() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let word_mut = serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let word_decl = struct_decl(0, ident_path(&["fixture", "Word"]), i64_field(), false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_place = place(
+        serde_json::json!({"Projection": [
+            place(
+                serde_json::json!({"Projection": [
+                    place(serde_json::json!({"Local": 1}), &word_mut),
+                    "Deref"
+                ]}),
+                &word_adt
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &i64_ty,
+    );
+    let set_raw = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Word", "set_raw"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        field_place,
+                        {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [set_raw],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let mut_ty = TyRef::Other(word_mut.clone().into());
+    assert_eq!(
+        super::tyref_to_value_type(&mut_ty, &llbc),
+        ValueType::Int,
+        "&mut Word is the IntegerRepr word, got {:?}",
+        super::tyref_to_value_type(&mut_ty, &llbc)
+    );
+    let graph = super::lower_function(&llbc, "set_raw").expect("lower set_raw");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldWrite { .. } | OpKind::RawStore { .. })),
+        "(*self).0 = v of &mut Word rebinds the integer word; graph={}",
         graph.dump()
     );
 }

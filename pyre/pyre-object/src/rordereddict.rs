@@ -80,6 +80,10 @@ pub const DELETED: u32 = 1;
 /// The bias an entry number carries inside the index table, so that entry 0 is
 /// distinguishable from [`FREE`] (rordereddict.py).
 pub const VALID_OFFSET: u32 = 2;
+/// `FLAG_LOOKUP` (rordereddict.py). Residual `OS_DICT_LOOKUP` flag.
+pub const FLAG_LOOKUP: i64 = 0;
+/// `FLAG_STORE` (rordereddict.py). Residual `OS_DICT_LOOKUP` flag.
+pub const FLAG_STORE: i64 = 1;
 
 /// `DICT_INITSIZE` (rordereddict.py).
 const DICT_INITSIZE: usize = 16;
@@ -1354,8 +1358,13 @@ where
 
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-#[majit_macros::oopspec("ordereddict.lookup")]
-pub fn ll_dict_lookup_trampoline<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> isize
+#[majit_macros::oopspec("ordereddict.lookup(d, key, hash, 0)")]
+pub fn ll_dict_lookup_trampoline<K, V, S, Q>(
+    d: &RDict<K, V, S>,
+    key: &Q,
+    hash: u64,
+    flag: i64,
+) -> isize
 where
     K: Hash + Eq + Copy + EntryDummy,
     V: Copy + EntryDummy,
@@ -1363,6 +1372,7 @@ where
     (K, V): GcEntriesType,
     Q: Equivalent<K> + ?Sized,
 {
+    let _ = flag;
     ll_dict_lookup_orig(d, hash, key)
 }
 
@@ -1377,7 +1387,7 @@ where
     if !majit_rlib::jit::we_are_jitted() || rdict_lookup_iff(d, hash, key) {
         ll_dict_lookup_orig(d, hash, key)
     } else {
-        ll_dict_lookup_trampoline(d, hash, key)
+        ll_dict_lookup_trampoline(d, key, hash, FLAG_LOOKUP)
     }
 }
 
@@ -1475,10 +1485,11 @@ where
     ll_dict_lookup_orig(d, hash, key) >= 0
 }
 
-/// `d.keyhash` / `fnkeyhash` (`rordereddict.py`). Residual `getfunctionptr`:
-/// `RandomState::build_hasher` is not a translation subject.
+/// `d.keyhash` / `fnkeyhash` (`rordereddict.py`). Looked inside like the
+/// per-type `fnkeyhash`; `IntDictStrategy` is `ll_hash_int` (`rint.py`)
+/// via `IntKeyHasher::write_i64` / `finish`. A std hasher body Charon
+/// does not extract (`RandomState` / SipHasher) stays a residual call.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn ll_dict_hash_of<K, V, S, Q>(d: &RDict<K, V, S>, key: &Q) -> u64
 where
     K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
@@ -1828,10 +1839,11 @@ where
     ///
     /// Returns the slot holding `key`.
     ///
-    /// `@jit.oopspec('ordereddict.lookup')` (`ll_dict_lookup`,
-    /// `ll_call_lookup_function`). The spec is the bare name: Rust's
-    /// parameters are `(self, hash, key)`, and `global_marker_str`
-    /// harvests only the spec string.
+    /// `@jit.oopspec('ordereddict.lookup(d, key, hash, flag)')` lives on
+    /// the look_inside_iff trampoline (`ll_call_lookup_function`). The
+    /// residual ABI is `(d, key, hash, flag)`; the spec injects
+    /// `FLAG_LOOKUP` (`0`) so `parse_oopspec` emits the 4-arg
+    /// `OS_DICT_LOOKUP` OptHeap consumes.
     ///
     /// # A comparison that mutates this dict
     ///

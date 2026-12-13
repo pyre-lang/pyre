@@ -17929,6 +17929,35 @@ fn fun_regular_hash_impl_default_of_build_hasher_default_is_unit() {
 }
 
 #[test]
+fn trait_build_hasher_default_build_hasher_is_dest_default() {
+    let hasher = named_adt(0, vec![named_adt(1, vec![])]);
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let recv = serde_json::json!({"Ref": ["Erased", hasher, "Shared"]});
+    let llbc = std_trait_call_fixture(
+        "trait_build_hasher",
+        &["core", "hash", "BuildHasher"],
+        "build_hasher",
+        &[recv],
+        i64_ty,
+        vec![
+            type_decl_struct(0, &["core", "hash", "BuildHasherDefault"], vec![]),
+            type_decl_struct(1, &["fixture", "IntKeyHasher"], vec![]),
+        ],
+    );
+    let graph = super::lower_function(&llbc, "trait_build_hasher")
+        .expect("lower BuildHasherDefault::build_hasher");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(op.kind, OpKind::ConstInt(0))),
+        "BuildHasherDefault::build_hasher of an i64 hasher is Default of dest; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| *leaf == "build_hasher"),
+        "BuildHasherDefault::build_hasher must not residualize; ops={ops:?}"
+    );
+}
+
+#[test]
 fn trait_default_of_i64_is_zero() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let llbc = std_trait_call_fixture(

@@ -50,6 +50,64 @@ pub(crate) fn is_core_default_path(path: &str) -> bool {
     )
 }
 
+/// `<T as core::hash::Hash>::hash`. The i64 impl is `s.write_i64(*self)`.
+pub(crate) fn is_core_hash_hash_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "hash"]
+            | ["core" | "std", "hash", "impls", "<Impl>", "hash"]
+            | ["core" | "std", "hash", "Hash", "hash"]
+    )
+}
+
+/// `BuildHasher::build_hasher`. `BuildHasherDefault<H>` is `H::default()`.
+pub(crate) fn is_core_build_hasher_build_hasher_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "build_hasher"]
+            | [
+                "core" | "std",
+                "hash",
+                "BuildHasherDefault",
+                "<Impl>",
+                "build_hasher"
+            ]
+            | ["core" | "std", "hash", "BuildHasher", "build_hasher"]
+    )
+}
+
+/// `Hasher::finish`. `IntKeyHasher::finish` is the identity of `write_i64`
+/// (`rint.py` `ll_hash_int`).
+pub(crate) fn is_core_hasher_finish_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "finish"] | ["core" | "std", "hash", "Hasher", "finish"]
+    )
+}
+
+/// `Hasher::write_i64`. IntegerRepr (`IntKeyHasher` / `ObjectKeyHasher`)
+/// is `self.0 = value` (`rint.py` `ll_hash_int`). The trait default
+/// writes the integer as bytes.
+pub(crate) fn is_core_hasher_write_i64_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "write_i64"]
+            | ["core" | "std", "hash", "Hasher", "write_i64"]
+    )
+}
+
 /// `impl Default for String` in `alloc::string`. Distinct from
 /// [`is_core_default_path`] and from the lookalike
 /// `core::default::Default::default`.

@@ -5109,7 +5109,9 @@ impl<'l> CrateLowering<'l> {
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
         );
-        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier) {
+        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier)
+            && !integer_repr_hash_hash_inout(self.llbc, fd, locals)
+        {
             graph.return_type = Some("()".to_string());
         }
         Some(stamp.apply(graph))
@@ -5600,7 +5602,9 @@ impl<'l> CrateLowering<'l> {
             .first()
             .map(|local| &local.ty)
             .unwrap_or(&fd.signature.output);
-        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier) {
+        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier)
+            && !integer_repr_hash_hash_inout(self.llbc, fd, &spec.body.body.locals)
+        {
             graph.return_type = Some("()".to_string());
         }
         crate::front::repr_binding::apply_binding_key_to_graph_inputs(
@@ -6315,37 +6319,46 @@ impl SemanticFunctionHeader {
         // A clause-spec copy may substitute a signature whose output
         // no longer looks like the empty-tuple ADT; the FunDecl's own
         // output is still unit. Either one is `FUNC.RESULT = void`.
-        let return_type =
-            if is_unit_type(&signature.output, llbc) || is_unit_type(&fd.signature.output, llbc) {
-                Some("()".to_string())
-            } else if stamp_return_token {
-                signature_token
-            } else if signature_token.as_deref().is_some_and(scalar_result_token)
-                && !output_is_raw_address_word(
-                    &signature.output,
-                    llbc,
-                    error_carrier,
-                    gc_struct_ids,
-                    raw_alloc_flavor_structs,
-                )
-            {
-                signature_token
-            } else if signature_token.as_deref()
-                == Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE)
-            {
-                signature_token
-            } else if signature_token
-                .as_deref()
-                .is_some_and(|s| s.starts_with("raw:") && s.len() > 4)
-            {
-                // `history.py` `getkind` of a raw `Ptr` is `'int'`. Stamp
-                // FUNC.RESULT on look-inside graphs too (`call.py`
-                // `RESULT == FUNC.RESULT`) so a frontend Ref dest rewrites
-                // to `inline_call_*_i`.
-                signature_token
-            } else {
-                None
-            };
+        // IntegerRepr `Hash::hash` is `fn(&K, hasher) -> hasher` in-out
+        // (`rint.py` `ll_hash_int`): skip the unit stamp so FUNC.RESULT
+        // follows the CFG Int.
+        let integer_repr_hash_hash = signature
+            .inputs
+            .last()
+            .is_some_and(|hasher| integer_repr_hash_hash_inout_ty(llbc, fd, hasher));
+        let return_type = if integer_repr_hash_hash {
+            None
+        } else if is_unit_type(&signature.output, llbc) || is_unit_type(&fd.signature.output, llbc)
+        {
+            Some("()".to_string())
+        } else if stamp_return_token {
+            signature_token
+        } else if signature_token.as_deref().is_some_and(scalar_result_token)
+            && !output_is_raw_address_word(
+                &signature.output,
+                llbc,
+                error_carrier,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            )
+        {
+            signature_token
+        } else if signature_token.as_deref()
+            == Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE)
+        {
+            signature_token
+        } else if signature_token
+            .as_deref()
+            .is_some_and(|s| s.starts_with("raw:") && s.len() > 4)
+        {
+            // `history.py` `getkind` of a raw `Ptr` is `'int'`. Stamp
+            // FUNC.RESULT on look-inside graphs too (`call.py`
+            // `RESULT == FUNC.RESULT`) so a frontend Ref dest rewrites
+            // to `inline_call_*_i`.
+            signature_token
+        } else {
+            None
+        };
         let return_class_root = dont_look_inside_return_class_root(
             &signature.output,
             llbc,
@@ -12923,10 +12936,14 @@ fn lower_unstructured_body(
                 lo.graph.return_type = Some("()".to_string());
             }
         }
-        if declared_result_is_unit(&fd.signature.output, llbc, static_addrs.error_carrier) {
+        if declared_result_is_unit(&fd.signature.output, llbc, static_addrs.error_carrier)
+            && !integer_repr_hash_hash_inout(llbc, fd, &u.locals)
+        {
             // A plain `fn(...) -> ()` is the same Void RESULT: the CFG
             // still returns the unit shell as Ref. Stamp FUNC.RESULT only;
-            // do not rewrite the return value here.
+            // do not rewrite the return value here. IntegerRepr
+            // `Hash::hash` returns the hasher word (`rint.py`
+            // `ll_hash_int`) and must not stamp void.
             lo.graph.return_type = Some("()".to_string());
         }
         // The `?`-diamond rewrite (`rewire_result_exc_call_sites`) detaches

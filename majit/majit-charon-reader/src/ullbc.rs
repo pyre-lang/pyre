@@ -785,6 +785,16 @@ impl FunDecl {
             .clone()
     }
 
+    /// Source names of the argument locals (local indices `1..=arg_count`;
+    /// index 0 is the return slot). `None` when the body is absent, Charon
+    /// dropped a name, or the locals table is shorter than `arg_count`.
+    ///
+    /// `support.py parse_oopspec` reads `ll_func.__code__.co_varnames[:nb_args]`
+    /// to resolve identifier slots in `@oopspec("...(d, key, hash, 0)")`.
+    pub fn arg_local_names(&self) -> Option<Vec<String>> {
+        self.project_arg_local_names()
+    }
+
     fn project_first_arg_local_name(&self) -> Option<String> {
         #[derive(Deserialize)]
         struct Proj {
@@ -811,6 +821,39 @@ impl FunDecl {
             return None;
         }
         proj.u.locals.locals.get(1).and_then(|l| l.name.clone())
+    }
+
+    fn project_arg_local_names(&self) -> Option<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Proj {
+            #[serde(rename = "Unstructured")]
+            u: BodyProj,
+        }
+        #[derive(Deserialize)]
+        struct BodyProj {
+            locals: LocalsProj,
+        }
+        #[derive(Deserialize)]
+        struct LocalsProj {
+            arg_count: u64,
+            locals: Vec<LocalNameProj>,
+        }
+        #[derive(Deserialize)]
+        struct LocalNameProj {
+            #[serde(default)]
+            name: Option<String>,
+        }
+        let body = self.body.as_ref()?;
+        let proj = serde_json::from_str::<Proj>(body.get()).ok()?;
+        let n = proj.u.locals.arg_count as usize;
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let mut names = Vec::with_capacity(n);
+        for i in 1..=n {
+            names.push(proj.u.locals.locals.get(i)?.name.clone()?);
+        }
+        Some(names)
     }
 
     /// Returns `Some(msg)` if Charon recorded a translation error

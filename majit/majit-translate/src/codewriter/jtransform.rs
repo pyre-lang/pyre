@@ -977,25 +977,32 @@ fn type_leaf_base(name: &str) -> &str {
     base.rsplit("::").next().unwrap_or(base)
 }
 
-/// The `RDict` owner `fielddescrof(d, 'entries')` names. Prefer the
-/// qualified `i64`/`PyObject` monomorph `get_ll_dict` would have built.
-fn dict_lookup_rdict_owner(cc: &crate::call::CallControl) -> Option<String> {
-    let matches: Vec<String> = cc
-        .struct_fields()
+/// Struct name of a dict Variable when rtyped (`op.args[1].concretetype.TO`).
+fn dict_var_struct_name(dict: &crate::flowspace::model::Variable) -> Option<String> {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    fn from_ty(ty: &LowLevelType) -> Option<String> {
+        match ty {
+            LowLevelType::Struct(st) => Some(st._name.clone()),
+            LowLevelType::Ptr(ptr) => match &ptr.TO {
+                PtrTarget::Struct(st) => Some(st._name.clone()),
+                PtrTarget::ForwardReference(fwd) => from_ty(fwd.resolved().as_ref()?),
+                _ => None,
+            },
+            LowLevelType::ForwardReference(fwd) => from_ty(fwd.resolved().as_ref()?),
+            _ => None,
+        }
+    }
+    from_ty(dict.concretetype().as_ref()?)
+}
+
+fn rdict_has_entries(cc: &crate::call::CallControl, key: &str) -> bool {
+    cc.struct_fields()
         .fields
-        .keys()
-        .filter(|key| {
-            type_leaf_base(key) == "RDict"
-                && key.contains("i64")
-                && (key.contains("PyObject") || key.contains("pyobject"))
-                && cc
-                    .struct_fields()
-                    .fields
-                    .get(key)
-                    .is_some_and(|rows| rows.iter().any(|row| row.name == "entries"))
-        })
-        .cloned()
-        .collect();
+        .get(key)
+        .is_some_and(|rows| rows.iter().any(|row| row.name == "entries"))
+}
+
+fn prefer_rordereddict_owner(matches: &[String]) -> Option<String> {
     matches
         .iter()
         .find(|key| key.starts_with("pyre_object::"))
@@ -1009,30 +1016,62 @@ fn dict_lookup_rdict_owner(cc: &crate::call::CallControl) -> Option<String> {
         })
 }
 
-/// `arraydescrof(DICTENTRYARRAY)` identity for `Entry<i64, *mut PyObject>`.
-fn dict_lookup_entry_array_id(cc: &crate::call::CallControl) -> Option<String> {
+/// The `RDict` owner `fielddescrof(d, 'entries')` names.
+///
+/// `jtransform.py` `_handle_dict_lookup_call` reads
+/// `op.args[1].concretetype.TO`. When that Variable is rtyped, use it;
+/// otherwise the qualified `i64`/`PyObject` monomorph `get_ll_dict` would
+/// have built (the int-strategy residual).
+fn dict_lookup_rdict_owner(
+    cc: &crate::call::CallControl,
+    dict: Option<&crate::flowspace::model::Variable>,
+) -> Option<String> {
+    if let Some(name) = dict.and_then(dict_var_struct_name)
+        && type_leaf_base(&name) == "RDict"
+        && rdict_has_entries(cc, &name)
+    {
+        return Some(name);
+    }
+    let matches: Vec<String> = cc
+        .struct_fields()
+        .fields
+        .keys()
+        .filter(|key| {
+            type_leaf_base(key) == "RDict"
+                && key.contains("i64")
+                && (key.contains("PyObject") || key.contains("pyobject"))
+                && rdict_has_entries(cc, key)
+        })
+        .cloned()
+        .collect();
+    prefer_rordereddict_owner(&matches)
+}
+
+fn rdict_owner_key_type(owner: &str) -> Option<&str> {
+    let start = owner.find('<')? + 1;
+    let rest = &owner[start..];
+    let end = rest.find(',')?;
+    Some(rest[..end].trim())
+}
+
+/// `arraydescrof(DICTENTRYARRAY)` identity for the owner's `Entry<K, V>`.
+fn dict_lookup_entry_array_id(cc: &crate::call::CallControl, owner: &str) -> Option<String> {
+    let key_ty = rdict_owner_key_type(owner);
     let matches: Vec<String> = cc
         .struct_fields()
         .fields
         .keys()
         .filter(|key| {
             type_leaf_base(key) == "Entry"
-                && key.contains("i64")
                 && (key.contains("PyObject") || key.contains("pyobject"))
+                && match key_ty {
+                    Some(ty) => key.contains(ty),
+                    None => key.contains("i64"),
+                }
         })
         .cloned()
         .collect();
-    let name = matches
-        .iter()
-        .find(|key| key.starts_with("pyre_object::"))
-        .cloned()
-        .or_else(|| {
-            if matches.len() == 1 {
-                Some(matches[0].clone())
-            } else {
-                None
-            }
-        })?;
+    let name = prefer_rordereddict_owner(&matches)?;
     Some(format!("GcArray<{name}>"))
 }
 
@@ -14629,6 +14668,9 @@ impl<'a> Transformer<'a> {
             // jtransform.py handle_builtin_call: oopspec_name.endswith('dict.lookup')
             // (also `ordereddict.lookup`) → `_handle_dict_lookup_call`.
             if base.ends_with("dict.lookup") {
+                // rordereddict.py `ll_dict_lookup(d, key, hash, store_flag, T)`.
+                // Residual ABI is `(d, key, hash, flag)`; decode injects
+                // FLAG_LOOKUP (`0`) from the oopspec literal.
                 let result =
                     self._handle_dict_lookup_call(graph, op, target, args, result_ty, graph_name);
                 return prepend_const_prefix(&mut const_prefix_ops, result);
@@ -14717,15 +14759,10 @@ impl<'a> Transformer<'a> {
         // RPython reuses the same calldescr for both the op and callinfocollection.
         // We compute arg types once and clone for the collection.
         //
-        // jtransform.py _handle_dict_lookup_call passes
-        // `extradescr=[cpu.fielddescrof(STRUCT, 'entries'), cpu.arraydescrof(STRUCT.entries.TO)]`
-        // derived from `op.args[1].concretetype.TO`. pyre's
-        // `FunctionGraph::concretetype_of(&v)` collapses lltype to four kinds, so
-        // the dict struct is not recoverable here — extradescrs stays
-        // None until full lltype propagation lands.
-        // OptHeap::_optimize_call_dict_lookup returns false on None extradescrs
-        // and the call falls through emit_residual_call (heap.py emit
-        // → force_from_effectinfo on the call's own effectinfo).
+        // `ordereddict.lookup` is rewritten above in `_handle_dict_lookup_call`
+        // (`jtransform.py`), which stamps `OS_DICT_LOOKUP` plus
+        // `fielddescrof(d, 'entries')` / `arraydescrof(DICTENTRYARRAY)`.
+        // This residual arm is the unhandled-oopspec fallthrough.
         let non_void_args = resolve_non_void_arg_types_from_vars(args);
         let result_ir_type = self
             .resolve_call_result(op.result.as_ref(), result_ty)
@@ -17244,6 +17281,10 @@ impl<'a> Transformer<'a> {
     /// `Transformer._handle_dict_lookup_call` (`jtransform.py`): residual
     /// `OS_DICT_LOOKUP` with extra descrs `fielddescrof(d, 'entries')` and
     /// `arraydescrof(DICTENTRYARRAY)`.
+    ///
+    /// Residual args are `ll_dict_lookup`'s `(d, key, hash, store_flag)`
+    /// (`decode_builtin_call` FLAG_LOOKUP). Extra descrs and
+    /// `OopSpecIndex::DictLookup` stamp the calldescr.
     fn _handle_dict_lookup_call(
         &mut self,
         graph: &mut FunctionGraph,
@@ -17278,7 +17319,7 @@ impl<'a> Transformer<'a> {
         cc: &crate::call::CallControl,
         args: &[crate::flowspace::model::Variable],
     ) -> Option<Vec<majit_ir::DescrRef>> {
-        let owner = dict_lookup_rdict_owner(cc)?;
+        let owner = dict_lookup_rdict_owner(cc, args.first())?;
         let field_idx = cc
             .descr_indices
             .field_index(&Some(owner.clone()), "entries");
@@ -17288,7 +17329,7 @@ impl<'a> Transformer<'a> {
             .and_then(dict_lookup_entry_array)
             .map(|arr| cc.arraydescrof_array(&arr))
             .or_else(|| {
-                let entry_array = dict_lookup_entry_array_id(cc)?;
+                let entry_array = dict_lookup_entry_array_id(cc, &owner)?;
                 Some(cc.arraydescrof_for_type(
                     &ValueType::Ref(None),
                     &Some(entry_array),
@@ -22336,19 +22377,36 @@ fn newlist_clear_shape(
         }
     }
 
-    // Element `LowLevelType` → `ValueType`, collapsed through `getkind`'s
-    // kind space.  `getkind` never returns `Void`/`Unknown` for a real
-    // array element (it panics on the unsupported longlonglong / longfloat
-    // / interiorptr shapes), so those arms are defensive and land on the
-    // GC-pointer default.
-    fn element_value_type(elem: &LowLevelType) -> ValueType {
+    // Element `LowLevelType` → register `ValueType`, collapsed through
+    // `try_getkind` (`history.py` `getkind`). STRUCT / ARRAY items are
+    // not SSA concretetypes (`NotSupported`); `DICTENTRYARRAY` is one
+    // such ARRAY (`rordereddict.py` `get_ll_dict`). Those callers use
+    // `cpu.arraydescrof(ARRAY)` (`do_fixed_list_ll_arraycopy`) instead
+    // of panicking.
+    fn element_value_type(elem: &LowLevelType) -> Option<ValueType> {
         use crate::codewriter::type_state::ConcreteType;
-        match crate::model::getkind(elem) {
-            ConcreteType::Signed => ValueType::Int,
-            ConcreteType::Float => ValueType::Float,
-            ConcreteType::GcRef | ConcreteType::Void | ConcreteType::Unknown => {
-                ValueType::Ref(None)
+        match crate::model::try_getkind(elem, true, true, true) {
+            Ok(ConcreteType::Signed) => Some(ValueType::Int),
+            Ok(ConcreteType::Float) => Some(ValueType::Float),
+            Ok(ConcreteType::GcRef | ConcreteType::Void | ConcreteType::Unknown) => {
+                Some(ValueType::Ref(None))
             }
+            Err(_) => None,
+        }
+    }
+
+    /// `cpu.arraydescrof(ARRAY)` for ARRAY.OF STRUCT (`DICTENTRYARRAY`).
+    /// `do_fixed_list_ll_arraycopy` residualizes `OS_ARRAYCOPY`; the
+    /// write descr is the ARRAY, and the item kind is the interior-field
+    /// `Ref` identity (`offset_array_item_value_type`).
+    fn struct_item_array_shape(
+        a: &crate::translator::rtyper::lltypesystem::lltype::Array,
+    ) -> NewlistClearShape {
+        let gc_array = crate::translator::rtyper::lltypesystem::lltype::Array::gc(a.OF.clone());
+        NewlistClearShape::Fixed {
+            item_ty: ValueType::Ref(None),
+            array_type_id: Some(crate::codewriter::call::array_type_id_of_lltype(&gc_array)),
+            array: Some(gc_array),
         }
     }
 
@@ -22378,14 +22436,22 @@ fn newlist_clear_shape(
                 Ok(crate::codewriter::type_state::ConcreteType::Signed)
             )
             && let Some(LowLevelType::Array(a)) = s._flds.get(fld)
-            && matches!(element_value_type(&a.OF), ValueType::Ref(_))
         {
-            return Some((
-                crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID.to_string(),
-                Some(crate::translator::rtyper::lltypesystem::lltype::Array::gc(
-                    a.OF.clone(),
-                )),
-            ));
+            match element_value_type(&a.OF) {
+                Some(ValueType::Ref(_)) => {
+                    return Some((
+                        crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID.to_string(),
+                        Some(crate::translator::rtyper::lltypesystem::lltype::Array::gc(
+                            a.OF.clone(),
+                        )),
+                    ));
+                }
+                // STRUCT items (`DICTENTRYARRAY`): not the object-pointer
+                // ARRAY. Skip the rust-layout arm, which paints an unknown
+                // spelling as `Ref` and would name `OBJECT_REF_GCARRAY_TYPE_ID`.
+                None => return None,
+                Some(_) => {}
+            }
         }
         let fields = callcontrol.and_then(|cc| {
             cc.struct_field_entries(&s._name).or_else(|| {
@@ -22450,7 +22516,7 @@ fn newlist_clear_shape(
             && let Some(LowLevelType::Array(a)) = s._flds.get(fld)
         {
             match element_value_type(&a.OF) {
-                ValueType::Int => {
+                Some(ValueType::Int) => {
                     return Some((
                         ValueType::Int,
                         LIST_INT_ITEMS_ARRAY.to_string(),
@@ -22459,7 +22525,7 @@ fn newlist_clear_shape(
                         )),
                     ));
                 }
-                ValueType::Float => {
+                Some(ValueType::Float) => {
                     return Some((
                         ValueType::Float,
                         LIST_FLOAT_ITEMS_ARRAY.to_string(),
@@ -22573,8 +22639,11 @@ fn newlist_clear_shape(
             let Some(LowLevelType::Array(a)) = resolve(items_ptr.TO.clone()) else {
                 return NewlistClearShape::Fallback;
             };
+            let Some(item_ty) = element_value_type(&a.OF) else {
+                return NewlistClearShape::Fallback;
+            };
             NewlistClearShape::Resized {
-                item_ty: element_value_type(&a.OF),
+                item_ty,
                 array_type_id: Some(crate::codewriter::call::array_type_id_of_lltype(&a)),
                 array: Some((*a).clone()),
             }
@@ -22583,10 +22652,13 @@ fn newlist_clear_shape(
         // A bare `Ptr(GcArray(ITEM))` has no Rust-type ARRAY spelling;
         // width comes from `item_ty`.  The physical items block a tuple
         // slice allocates is the var-size struct arm below.
-        LowLevelType::Array(a) => NewlistClearShape::Fixed {
-            item_ty: element_value_type(&a.OF),
-            array_type_id: Some(crate::codewriter::call::array_type_id_of_lltype(&a)),
-            array: Some((*a).clone()),
+        LowLevelType::Array(a) => match element_value_type(&a.OF) {
+            Some(item_ty) => NewlistClearShape::Fixed {
+                item_ty,
+                array_type_id: Some(crate::codewriter::call::array_type_id_of_lltype(&a)),
+                array: Some((*a).clone()),
+            },
+            None => struct_item_array_shape(&a),
         },
         LowLevelType::Struct(s) => {
             if let Some((array_type_id, array)) = object_items_array_id(&s, callcontrol) {
@@ -22603,6 +22675,19 @@ fn newlist_clear_shape(
                     array_type_id: Some(array_type_id),
                     array,
                 };
+            }
+            if s._names.len() == 2
+                && let Some(fld) = s._arrayfld.as_ref()
+                && s._names.last() == Some(fld)
+                && let Some(first_ty) = s._flds.get(&s._names[0])
+                && matches!(
+                    crate::model::try_getkind(first_ty, true, true, true),
+                    Ok(crate::codewriter::type_state::ConcreteType::Signed)
+                )
+                && let Some(LowLevelType::Array(a)) = s._flds.get(fld)
+                && element_value_type(&a.OF).is_none()
+            {
+                return struct_item_array_shape(a);
             }
             if crate::front::mir::type_spelling_is_fixed_object_array(&s._name) {
                 return NewlistClearShape::Fixed {
@@ -56064,6 +56149,62 @@ mod tests {
         }
     }
 
+    /// `GcEntries { length, items: [DICTENTRY; 0] }` (`rordereddict.py`
+    /// `DICTENTRYARRAY`). `history.getkind` does not apply to STRUCT
+    /// items; `do_fixed_list_ll_arraycopy` still names
+    /// `cpu.arraydescrof(ARRAY)` of that ARRAY.
+    #[test]
+    fn newlist_clear_shape_length_struct_items_is_fixed_dictentry_array() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        use crate::translator::rtyper::rtyper::variable_with_lltype;
+
+        let entry = Struct::new(
+            "odictentry",
+            vec![
+                ("key".to_string(), LowLevelType::Signed),
+                ("f_valid".to_string(), LowLevelType::Bool),
+                ("value".to_string(), OBJECTPTR.clone()),
+                ("f_hash".to_string(), LowLevelType::Unsigned),
+            ],
+        );
+        let items =
+            LowLevelType::Array(Box::new(Array::new(LowLevelType::Struct(Box::new(entry)))));
+        let block = Struct::gc(
+            "GcEntries",
+            vec![
+                ("length".to_string(), LowLevelType::Signed),
+                ("items".to_string(), items),
+            ],
+        );
+        let block_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(block),
+        }));
+        let result = variable_with_lltype("a", block_ptr);
+        match newlist_clear_shape(Some(&result), None) {
+            NewlistClearShape::Fixed {
+                item_ty,
+                array_type_id,
+                array,
+            } => {
+                assert!(
+                    matches!(item_ty, ValueType::Ref(None)),
+                    "STRUCT items use the interior-field Ref identity, got {item_ty:?}"
+                );
+                let id = array_type_id.expect("DICTENTRYARRAY must name cpu.arraydescrof(ARRAY)");
+                assert!(
+                    id.contains("odictentry"),
+                    "ARRAY identity must keep the STRUCT item name, got {id}"
+                );
+                assert!(array.is_some(), "ARRAY lltype is interned for the descr");
+            }
+            NewlistClearShape::Resized { .. } => panic!("expected Fixed, got Resized"),
+            NewlistClearShape::Fallback => panic!("expected Fixed, got Fallback"),
+        }
+    }
+
     /// End-to-end rendezvous: a minted throwaway helper graph is given the
     /// `newlist_clear(count)` oopspec via [`CallControl::mark_oopspec`]
     /// (the same field [`CallControl::get_oopspec`] reads at
@@ -59233,9 +59374,61 @@ mod tests {
         cc.set_known_struct_names(names);
         cc.set_struct_fields(fields);
         assert_eq!(
-            super::dict_lookup_entry_array_id(&cc).as_deref(),
+            super::dict_lookup_entry_array_id(&cc, owner).as_deref(),
             Some("GcArray<pyre_object::rordereddict_entries::Entry<i64,*mut PyObject>>")
         );
-        assert_eq!(super::dict_lookup_rdict_owner(&cc).as_deref(), Some(owner));
+        assert_eq!(
+            super::dict_lookup_rdict_owner(&cc, None).as_deref(),
+            Some(owner)
+        );
+    }
+
+    #[test]
+    fn dict_lookup_extra_descrs_follow_the_dict_variable_struct() {
+        use crate::call::CallControl;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, Ptr, PtrTarget, Struct,
+        };
+
+        let entry = "pyre_object::rordereddict_entries::Entry<ObjectKey,*mut PyObject>";
+        let owner =
+            "pyre_object::rordereddict::RDict<ObjectKey,*mut PyObject,ObjectKeyBuildHasher>";
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            entry.to_string(),
+            vec![
+                ("key".to_string(), "ObjectKey".to_string()),
+                ("f_valid".to_string(), "bool".to_string()),
+                ("value".to_string(), "*mut PyObject".to_string()),
+                ("f_hash".to_string(), "u64".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("indexes".to_string(), "*mut TypedItemsBlock".to_string()),
+                ("entries".to_string(), "*mut GcEntries".to_string()),
+            ],
+        );
+        let mut names = std::collections::HashSet::new();
+        names.insert(entry.to_string());
+        names.insert(owner.to_string());
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        cc.set_struct_fields(fields);
+
+        let dict = crate::flowspace::model::Variable::new();
+        dict.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new(owner, vec![])),
+        }))));
+        assert_eq!(
+            super::dict_lookup_rdict_owner(&cc, Some(&dict)).as_deref(),
+            Some(owner)
+        );
+        assert_eq!(
+            super::dict_lookup_entry_array_id(&cc, owner).as_deref(),
+            Some("GcArray<pyre_object::rordereddict_entries::Entry<ObjectKey,*mut PyObject>>")
+        );
     }
 }
