@@ -6560,7 +6560,13 @@ impl<'a> Lowering<'a> {
                 vec![],
                 ValueType::Unsigned,
             );
-            let target_op = self.pair_call_target(mir_bb, reg, args, pair_lens)?;
+            let target_op = self.pair_call_target(
+                mir_bb,
+                reg,
+                args,
+                pair_lens,
+                &crate::front::repr_binding::BindingKey::all_one(),
+            )?;
             let mut call_args = splice_pair_lens(args.to_vec(), pair_lens.to_vec());
             call_args.push(slot.clone());
             let ptr = self
@@ -6587,7 +6593,13 @@ impl<'a> Lowering<'a> {
             );
             return Ok((self.ensure_window_ccharp(mir_bb, ptr), len));
         }
-        let target_op = self.pair_call_target(mir_bb, reg, args, pair_lens)?;
+        let target_op = self.pair_call_target(
+            mir_bb,
+            reg,
+            args,
+            pair_lens,
+            &crate::front::repr_binding::BindingKey::all_one(),
+        )?;
         let call_args = splice_pair_lens(args.to_vec(), pair_lens.to_vec());
         let fat = self
             .graph

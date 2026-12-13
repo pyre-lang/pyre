@@ -69413,6 +69413,156 @@ fn look_inside_slice_then_scalar_address_args_match_callee_inputs() {
     );
 }
 
+/// Pair-call target selection is the call's BindingKey
+/// (`FunctionReprBase.call` / `getgraph`). `lower_all` publishes that
+/// graph; the Call leaf names it once.
+#[test]
+fn look_inside_slice_then_scalar_address_call_names_published_binding_key_graph() {
+    let i64_ty = interior_i64();
+    let f64_ty = interior_f64();
+    let slice = interior_slice_shared(i64_ty.clone());
+    let ptr_ty = interior_raw_mut(f64_ty.clone());
+    let shared_f64 = shared_ref(&f64_ty);
+    let caller = interior_caller(
+        "call_take_pair_and_word",
+        2,
+        vec![slice.clone(), ptr_ty.clone()],
+        f64_ty.clone(),
+        vec![
+            interior_local(0, None, &f64_ty),
+            interior_local(1, Some("s"), &slice),
+            interior_local(2, Some("p"), &ptr_ty),
+            interior_local(3, Some("q"), &shared_f64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_shared_deref_reborrow(
+                    interior_place(3, &shared_f64),
+                    interior_deref(2, &ptr_ty, &f64_ty),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &slice)),
+                        interior_copy(interior_place(3, &shared_f64)),
+                    ],
+                    interior_place(0, &f64_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, take_pair_and_word_fun()]);
+    let functions = with_crate_lowering(&llbc, |lowering| lowering.lower_all(None, None));
+    let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+    let caller = functions
+        .iter()
+        .find(|f| f.name == "call_take_pair_and_word")
+        .unwrap_or_else(|| panic!("published call_take_pair_and_word; names={names:?}"));
+    let ops = graph_ops(caller.graph());
+    let take_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => {
+                call_target_leaf_starts_with(target, "take_pair_and_word")
+            }
+            _ => false,
+        })
+        .unwrap_or_else(|| {
+            panic!("look-inside take_pair_and_word Call; ops={ops:?} names={names:?}")
+        });
+    let OpKind::Call { target, .. } = &take_call.kind else {
+        unreachable!("filtered to Call");
+    };
+    let leaf = match target {
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => {
+            let leaf = segments.last().expect("take_pair_and_word leaf");
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(leaf.as_str()),
+                    "resolved_path and segments name one graph; segments={segments:?} resolved={path:?}"
+                );
+            }
+            leaf.as_str()
+        }
+        CallTarget::Method {
+            name,
+            resolved_path,
+            ..
+        } => {
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(name.as_str()),
+                    "resolved_path and Method name one graph; name={name} resolved={path:?}"
+                );
+            }
+            name.as_str()
+        }
+        other => panic!("direct take_pair_and_word Call; {other:?}"),
+    };
+    assert_eq!(
+        leaf.match_indices("__p").count(),
+        1,
+        "BindingKey postfix once; leaf={leaf}"
+    );
+    let published = functions
+        .iter()
+        .find(|f| f.name == leaf)
+        .unwrap_or_else(|| {
+            panic!("Call leaf names a published function; leaf={leaf} names={names:?}")
+        });
+    assert_eq!(
+        published.graph().name.rsplit("::").next(),
+        Some(leaf),
+        "emitted target leaf equals the BindingKey graph leaf; graph={} target={target}",
+        published.graph().name
+    );
+    let callee_params: Vec<Option<crate::model::InputParam>> = published
+        .graph()
+        .block(published.graph().startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { param, .. } => Some(*param),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        callee_params,
+        vec![
+            Some(crate::model::InputParam::Data(1)),
+            Some(crate::model::InputParam::Length(1)),
+            Some(crate::model::InputParam::Whole(2)),
+        ],
+        "published BindingKey Inputs are Data/Length of the slice then Whole of param 2; {}",
+        published.graph().name
+    );
+    let input_kinds: Vec<char> = published
+        .graph()
+        .block(published.graph().startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { ty, .. } => Some(kind_of_value_type(ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        input_kinds.get(2).copied(),
+        Some('i'),
+        "ScalarAddress word is at position 2; inputs={input_kinds:?} leaf={leaf}"
+    );
+}
+
 fn take_pair_and_word_fun() -> serde_json::Value {
     let i64_ty = interior_i64();
     let f64_ty = interior_f64();

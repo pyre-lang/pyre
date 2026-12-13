@@ -4654,6 +4654,16 @@ impl CrateLoweringState {
         &self.spec
     }
 
+    pub(crate) fn binding_graphs(
+        &self,
+    ) -> &std::cell::RefCell<crate::front::repr_binding::BindingGraphCache> {
+        &self.binding_graphs
+    }
+
+    pub(crate) fn dont_look_inside(&self) -> &std::collections::HashSet<String> {
+        &self.dont_look_inside
+    }
+
     pub(crate) fn cross_crate(&self) -> Option<&dyn crate::front::clause_spec::CrossCrateLookup> {
         self.cross_crate.as_deref()
     }
@@ -5233,6 +5243,20 @@ impl<'l> CrateLowering<'l> {
 
     pub(crate) fn has_pending_bindings(&self) -> bool {
         self.state.binding_graphs.borrow().has_pending()
+    }
+
+    /// `addpendingblock` positions this cache recorded for another crate.
+    pub(crate) fn take_foreign_pending(
+        &self,
+    ) -> Vec<(usize, crate::front::repr_binding::BindingCacheKey)> {
+        self.state
+            .binding_graphs
+            .borrow_mut()
+            .take_foreign_pending()
+    }
+
+    pub(crate) fn enqueue_binding_pending(&self, key: crate::front::repr_binding::BindingCacheKey) {
+        self.state.binding_graphs.borrow_mut().enqueue_pending(key);
     }
 
     /// Drain the annotator worklist (`complete_pending_blocks`).

@@ -4645,7 +4645,13 @@ impl<'a> Lowering<'a> {
                         vec![],
                         ValueType::Unsigned,
                     );
-                    let target_op = self.pair_call_target(mir_bb, reg, &args, &pair_lens)?;
+                    let target_op = self.pair_call_target(
+                        mir_bb,
+                        reg,
+                        &args,
+                        &pair_lens,
+                        &crate::front::repr_binding::BindingKey::all_one(),
+                    )?;
                     let mut call_args = splice_pair_lens(args, pair_lens);
                     call_args.push(slot.clone());
                     let ptr = self
@@ -5528,19 +5534,19 @@ impl<'a> Lowering<'a> {
     /// (`getattr` + `simple_call`) keeps the unspliced arity
     /// (`RDict::get` is receiver + key; `OrderedDictRepr.rtype_method_get`
     /// → `ll_dict_get`), while the specialized body takes the two-word ABI.
+    ///
+    /// `FunctionReprBase.call` selects one graph (`getgraph`); `bindings`
+    /// is that selection so `enqueue_spec` publishes the same BindingKey
+    /// graph the Call names.
     pub(in crate::front::mir) fn pair_call_target(
         &self,
         mir_bb: usize,
         reg: &RegularCall,
         args: &[Variable],
         pair_lens: &[(usize, Variable)],
+        bindings: &crate::front::repr_binding::BindingKey,
     ) -> Result<CallTarget, LowerError> {
-        let (segments, method_hint) = self.call_target_segments(
-            mir_bb,
-            reg,
-            None,
-            &crate::front::repr_binding::BindingKey::all_one(),
-        )?;
+        let (segments, method_hint) = self.call_target_segments(mir_bb, reg, None, bindings)?;
         let fun_decl_id = regular_call_fun_decl_id(&reg.kind);
         let receiver_is_pair = fun_decl_id
             .and_then(|id| self.llbc.fn_by_id(id))

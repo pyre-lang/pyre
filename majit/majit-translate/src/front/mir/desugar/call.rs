@@ -738,11 +738,9 @@ impl<'a> Lowering<'a> {
             },
             _ => None,
         };
-        let callee_return_binding = if look_inside_fds.is_empty() {
-            None
-        } else {
-            let need_callee_graph = !call_bindings.is_all_one()
-                || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
+        let need_callee_graph =
+            !call_bindings.is_all_one() || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
+        let callee_return_binding = if !look_inside_fds.is_empty() {
             if need_callee_graph {
                 self.union_look_inside_return_bindings(
                     &look_inside_fds,
@@ -752,6 +750,18 @@ impl<'a> Lowering<'a> {
             } else {
                 Some(crate::model::GraphReturnBinding::One)
             }
+        } else if self.call_names_defining_crate_body(&call.func) {
+            if need_callee_graph {
+                self.defining_crate_return_binding(
+                    &call.func,
+                    &call_bindings,
+                    specialize_generics.as_ref(),
+                )?
+            } else {
+                Some(crate::model::GraphReturnBinding::One)
+            }
+        } else {
+            None
         };
         // One graph decision (`find_all_graphs` / `callparse`): BindingKey
         // graph vs residual. Address preservation and the Call postfix
@@ -1650,7 +1660,8 @@ impl<'a> Lowering<'a> {
                 self.pair_callee_decl(mir_bb, &reg, &name, &pair_lens, callee_output_is_pair)?;
                 // The `?`-site capture below keys the callee's scope on it.
                 callee_name_path = Some(name);
-                let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
+                let target =
+                    self.pair_call_target(mir_bb, &reg, &args, &pair_lens, &spec_bindings)?;
                 // Stamp before splice so FunDecl input indices still match.
                 let args = self.coerce_ccharp_call_args(mir_bb, &reg, args, &call_arg_tys);
                 let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
@@ -8177,7 +8188,13 @@ impl<'a> Lowering<'a> {
                                 callee_output_is_pair,
                             )?;
                             callee_name_path = Some(name);
-                            let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
+                            let target = self.pair_call_target(
+                                mir_bb,
+                                &reg,
+                                &args,
+                                &pair_lens,
+                                &spec_bindings,
+                            )?;
                             let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
                             OpKind::Call {
                                 target,
@@ -11283,10 +11300,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// BindingKey of the graph this call names (`find_all_graphs` /
-    /// `callparse`). Look-inside with a return binding, or an Opaque
-    /// import whose defining crate has the body (`bookkeeper.py`
-    /// `getdesc`), selects `call_bindings`. Failed look-inside and
-    /// residual stay all-One: no address word, no postfix.
+    /// `callparse`). Look-inside or an Opaque import whose defining
+    /// crate has the body (`bookkeeper.py` `getdesc`) selects
+    /// `call_bindings` when `recursivecall` returned a binding. Failed
+    /// analysis and residual stay all-One: no address word, no postfix.
     fn binding_graph_key_of_call(
         &self,
         func: &CallFunc,
@@ -11294,20 +11311,20 @@ impl<'a> Lowering<'a> {
         callee_return_binding: Option<&crate::model::GraphReturnBinding>,
         call_bindings: &crate::front::repr_binding::BindingKey,
     ) -> crate::front::repr_binding::BindingKey {
-        if !look_inside_fds.is_empty() {
+        if !look_inside_fds.is_empty() || self.call_names_defining_crate_body(func) {
             if callee_return_binding.is_some() {
                 return call_bindings.clone();
             }
             return crate::front::repr_binding::BindingKey::all_one();
-        }
-        if self.call_names_defining_crate_body(func) {
-            return call_bindings.clone();
         }
         crate::front::repr_binding::BindingKey::all_one()
     }
 
     /// Opaque import whose defining crate carries the unstructured body
     /// (`unique_local_unstructured` / `FunctionDesc.cachedgraph`).
+    /// `find_all_graphs` / `JitPolicy.look_inside_graph` refuse the same
+    /// residual families `enqueue_spec` does, so BindingKey args, dest
+    /// and the Call postfix stay residual (`FunctionReprBase.call`).
     fn call_names_defining_crate_body(&self, func: &CallFunc) -> bool {
         let Some(cross) = self.cross_crate else {
             return false;
@@ -11322,13 +11339,43 @@ impl<'a> Lowering<'a> {
         let Some(fd) = self.llbc.fn_by_id(*id) else {
             return false;
         };
+        if self.spec_graph_refused(fd) {
+            return false;
+        }
         let path = fd.item_meta.name_path();
         let mut defining = false;
         cross.with_crates(&mut |crates| {
-            defining =
-                crate::front::clause_spec::unique_local_unstructured(crates, &path).is_some();
+            defining = self.unique_defining_spec_fun(crates, &path).is_ok();
         });
         defining
+    }
+
+    /// Defining-crate FunDecl `unique_local_unstructured` names when
+    /// `dont_look_inside_residual_on` does not refuse it. `find_all_graphs` /
+    /// `JitPolicy.look_inside_graph` share this with `enqueue_spec`
+    /// (`FunctionReprBase.call`).
+    fn unique_defining_spec_fun<'c>(
+        &self,
+        crates: &[crate::front::clause_spec::CrateView<'c>],
+        path: &str,
+    ) -> Result<(usize, &'c FunDecl), &'static str> {
+        let Some((def_idx, def_fd)) =
+            crate::front::clause_spec::unique_local_unstructured(crates, path)
+        else {
+            return Err("no-defining-fun");
+        };
+        // Blanket `Into` and host builtin were decided on the caller's Opaque
+        // decl (`spec_graph_refused`); `dont_look_inside` membership is the
+        // defining crate's harvest (`JitPolicy.look_inside_graph` reads it
+        // off the defining funcobj).
+        if self.dont_look_inside_residual_on(
+            crates[def_idx].llbc,
+            def_fd,
+            crates[def_idx].dont_look_inside,
+        ) {
+            return Err("spec-graph-refused");
+        }
+        Ok((def_idx, def_fd))
     }
 
     /// FunDecls this call looks inside (`find_all_graphs`). Empty is
@@ -11400,6 +11447,139 @@ impl<'a> Lowering<'a> {
             })?;
         }
         Ok(Some(acc))
+    }
+
+    /// `RPythonAnnotator.recursivecall` of the defining crate's graph
+    /// (`FunctionReprBase.call` / `getrresult`). Opaque import: the body
+    /// is `unique_local_unstructured` on that crate's
+    /// `FunctionDesc.cachedgraph`. Failed analysis is residual (`None`).
+    fn defining_crate_return_binding(
+        &self,
+        func: &CallFunc,
+        call_bindings: &crate::front::repr_binding::BindingKey,
+        generics: Option<&serde_json::Value>,
+    ) -> Result<Option<crate::model::GraphReturnBinding>, LowerError> {
+        let Some(cross) = self.cross_crate else {
+            return Ok(None);
+        };
+        let CallFunc::Regular(RegularCall {
+            kind: CallKind::Fun(FunId::Regular { id }),
+            ..
+        }) = func
+        else {
+            return Ok(None);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(None);
+        };
+        let path = fd.item_meta.name_path();
+        let caller = crate::front::repr_binding::BindingCacheKey {
+            fn_id: self.fn_id,
+            leaf: self.cache_leaf.clone(),
+            bindings: self.input_bindings.clone(),
+        };
+        let mut result: Result<Option<crate::model::GraphReturnBinding>, LowerError> = Ok(None);
+        cross.with_crates(&mut |crates| {
+            let Some((def_idx, def_fd)) =
+                crate::front::clause_spec::unique_local_unstructured(crates, &path)
+            else {
+                return;
+            };
+            let def_llbc = crates[def_idx].llbc;
+            let empty = serde_json::json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            });
+            let g = generics.unwrap_or(&empty);
+            let Some(trait_refs) =
+                crate::front::clause_spec::concrete_trait_refs_or_empty(g, self.llbc)
+            else {
+                return;
+            };
+            let Some((types, const_generics)) =
+                crate::front::clause_spec::concrete_type_args(g, self.llbc)
+            else {
+                return;
+            };
+            let Ok((trait_refs, types, const_generics)) =
+                crate::front::clause_spec::remap_generics_to_llbc(
+                    self.llbc,
+                    def_llbc,
+                    crates,
+                    &trait_refs,
+                    &types,
+                    &const_generics,
+                )
+            else {
+                return;
+            };
+            let Ok(remapped_bindings) = crate::front::clause_spec::remap_binding_key_to_llbc(
+                self.llbc,
+                def_llbc,
+                crates,
+                call_bindings,
+            ) else {
+                return;
+            };
+            let mut generics = serde_json::Map::new();
+            generics.insert("types".into(), serde_json::Value::Array(types));
+            generics.insert(
+                "const_generics".into(),
+                serde_json::Value::Array(const_generics),
+            );
+            generics.insert("trait_refs".into(), serde_json::Value::Array(trait_refs));
+            let remapped_generics = serde_json::Value::Object(generics);
+            let (key, spec) = crate::front::clause_spec::binding_cache_identity(
+                def_fd,
+                def_llbc,
+                remapped_bindings,
+                Some(&remapped_generics),
+            );
+            let notify = crates
+                .iter()
+                .find(|view| std::ptr::eq(view.llbc, self.llbc))
+                .map(|view| {
+                    if view.id == crates[def_idx].id {
+                        crate::front::repr_binding::NotifySite::Local(caller.clone())
+                    } else {
+                        crate::front::repr_binding::NotifySite::Foreign {
+                            crate_id: view.id,
+                            key: caller.clone(),
+                        }
+                    }
+                });
+            let mut cache = crates[def_idx].binding_graphs.borrow_mut();
+            if cache.get(&key).is_some_and(|entry| entry.failed) {
+                if let Some(site) = notify {
+                    cache.register_notify(&key, site);
+                }
+                result = Ok(None);
+                return;
+            }
+            if cache.get(&key).is_none() {
+                cache.insert_in_progress(key.clone(), spec);
+                cache.enqueue_pending(key.clone());
+            }
+            if let Some(site) = notify {
+                cache.register_notify(&key, site);
+            }
+            let return_binding = cache
+                .get(&key)
+                .map(|entry| entry.return_binding.clone())
+                .unwrap_or(crate::model::GraphReturnBinding::Impossible);
+            result = match crate::front::clause_spec::remap_return_binding_to_llbc(
+                def_llbc,
+                self.llbc,
+                crates,
+                return_binding,
+            ) {
+                Ok(binding) => Ok(Some(binding)),
+                Err(_) => Ok(None),
+            };
+        });
+        result
     }
 
     /// Specialized path for a direct call whose type args are concrete,
@@ -11623,6 +11803,38 @@ impl<'a> Lowering<'a> {
         Some((spec_segments(self.llbc, fd, leaf), None))
     }
 
+    /// Residual families `enqueue_spec` refuses before
+    /// `enqueue_cross_crate_spec`. `find_all_graphs` /
+    /// `JitPolicy.look_inside_graph`: a `dont_look_inside` function has
+    /// no graph; `FunctionReprBase.call` keeps residual argument and
+    /// result Reprs.
+    fn spec_graph_refused(&self, fd: &FunDecl) -> bool {
+        // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
+        // Copying that body residualizes `["From", "from"]`; the
+        // selected From impl is the graph (`description.py`
+        // `ClassDesc.lookup`).
+        fun_decl_is_convert_into_impl(self.llbc, fd)
+            // A builtin is not a `FunctionDesc` (`BUILTIN_ANALYZERS`); it gets no specialized graph.
+            || self.callee_is_host_builtin(fd)
+            || self.dont_look_inside_residual_on(self.llbc, fd, self.dont_look_inside)
+    }
+
+    fn dont_look_inside_residual_on(
+        &self,
+        llbc: &Llbc,
+        fd: &FunDecl,
+        dont_look_inside: &std::collections::HashSet<String>,
+    ) -> bool {
+        // A free-function `dont_look_inside` helper is a residual call
+        // (`residual_generic_fun_segments` / the monomorph's funcptr).
+        // An impl method has no HELPER_FNADDRS row (`HelperFnAddrSkip::Generic`
+        // and the impl-path split), so `FunctionDesc.cachedgraph` is its
+        // specialized graph.
+        fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside)
+            && (impl_method_owner_for_fundecl(llbc, fd).is_none()
+                || fun_decl_is_translator_residual(llbc, fd))
+    }
+
     pub(in crate::front::mir) fn enqueue_spec(
         &self,
         fd: &FunDecl,
@@ -11638,26 +11850,7 @@ impl<'a> Lowering<'a> {
         if !crate::front::clause_spec::decl_is_generic(fd) && bindings.is_all_one() {
             return None;
         }
-        // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
-        // Copying that body residualizes `["From", "from"]`; the
-        // selected From impl is the graph (`description.py`
-        // `ClassDesc.lookup`).
-        if fun_decl_is_convert_into_impl(self.llbc, fd) {
-            return None;
-        }
-        // A builtin is not a `FunctionDesc` (`BUILTIN_ANALYZERS`); it gets no specialized graph.
-        if self.callee_is_host_builtin(fd) {
-            return None;
-        }
-        // A free-function `dont_look_inside` helper is a residual call
-        // (`residual_generic_fun_segments` / the monomorph's funcptr).
-        // An impl method has no HELPER_FNADDRS row (`HelperFnAddrSkip::Generic`
-        // and the impl-path split), so `FunctionDesc.cachedgraph` is its
-        // specialized graph.
-        if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
-            && (impl_method_owner_for_fundecl(self.llbc, fd).is_none()
-                || fun_decl_is_translator_residual(self.llbc, fd))
-        {
+        if self.spec_graph_refused(fd) {
             return None;
         }
         // Only a body this LLBC extracted can be copied here. An Opaque
@@ -11685,15 +11878,17 @@ impl<'a> Lowering<'a> {
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
         let (types, const_generics) =
             crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
-        let harvest = path.rsplit("::").next().unwrap_or("fn").to_string();
-        // Non-generic BindingKey copies keep the harvest leaf
-        // (`specialize_argtype` analog). `spec_leaf` still suffixes
-        // `__spec_{hash}` with empty type args.
-        let leaf = if crate::front::clause_spec::decl_is_generic(fd) {
-            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, generics, self.llbc)
-        } else {
-            harvest
-        };
+        // `FunctionDesc.cachedgraph` / `FunctionReprBase.call`: the leaf
+        // `binding_cache_identity` puts on the BindingCacheKey is the
+        // graph this call names.
+        let leaf = crate::front::clause_spec::binding_cache_identity(
+            fd,
+            self.llbc,
+            bindings.clone(),
+            Some(generics),
+        )
+        .0
+        .leaf;
         spec.borrow_mut()
             .enqueue(crate::front::clause_spec::SpecRequest {
                 fn_id: fd.def_id,
@@ -11706,9 +11901,10 @@ impl<'a> Lowering<'a> {
         Some(spec_segments(self.llbc, fd, &leaf))
     }
 
-    /// `FunctionDesc.cachedgraph(key)` for an Opaque-imported generic:
-    /// the body lives on the defining crate, so the spec is declared
-    /// there under the leaf hashed from that crate's remapped generics.
+    /// `FunctionDesc.cachedgraph(key)` for an Opaque import: the body
+    /// lives on the defining crate, so the spec is declared there under
+    /// the leaf `binding_cache_identity` names from that crate's remapped
+    /// generics and remapped BindingKey (`FunctionReprBase.call`).
     fn enqueue_cross_crate_spec(
         &self,
         _fd: &FunDecl,
@@ -11724,11 +11920,12 @@ impl<'a> Lowering<'a> {
         let mut result = None;
         let mut decline: Option<&'static str> = None;
         cross.with_crates(&mut |crates| {
-            let Some((def_idx, def_fd)) =
-                crate::front::clause_spec::unique_local_unstructured(crates, path)
-            else {
-                decline = Some("no-defining-fun");
-                return;
+            let (def_idx, def_fd) = match self.unique_defining_spec_fun(crates, path) {
+                Ok(found) => found,
+                Err(reason) => {
+                    decline = Some(reason);
+                    return;
+                }
             };
             let def_llbc = crates[def_idx].llbc;
             let remapped = crate::front::clause_spec::remap_generics_to_llbc(
@@ -11766,13 +11963,14 @@ impl<'a> Lowering<'a> {
                 serde_json::Value::Array(trait_refs.clone()),
             );
             let remapped_generics = serde_json::Value::Object(generics);
-            let leaf = path.rsplit("::").next().unwrap_or("fn").to_string();
-            let leaf = crate::front::clause_spec::spec_leaf(
-                &leaf,
-                def_fd.def_id,
-                &remapped_generics,
+            let leaf = crate::front::clause_spec::binding_cache_identity(
+                def_fd,
                 def_llbc,
-            );
+                remapped_bindings.clone(),
+                Some(&remapped_generics),
+            )
+            .0
+            .leaf;
             // Un-postfixed leaf, same as same-crate `enqueue_spec`.
             // `apply_binding_key_to_call_target` names the BindingKey
             // graph (`FunctionDesc.specialize` / `cachedgraph`).

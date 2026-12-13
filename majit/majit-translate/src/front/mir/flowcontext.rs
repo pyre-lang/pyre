@@ -3203,14 +3203,14 @@ impl<'a> Lowering<'a> {
         };
         let mut cache = cache.borrow_mut();
         if cache.get(&key).is_some_and(|entry| entry.failed) {
-            cache.register_notify(&key, caller);
+            cache.register_notify(&key, crate::front::repr_binding::NotifySite::Local(caller));
             return Ok(None);
         }
         if cache.get(&key).is_none() {
             cache.insert_in_progress(key.clone(), spec);
             cache.enqueue_pending(key.clone());
         }
-        cache.register_notify(&key, caller);
+        cache.register_notify(&key, crate::front::repr_binding::NotifySite::Local(caller));
         let return_binding = cache
             .get(&key)
             .map(|entry| entry.return_binding.clone())
