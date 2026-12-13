@@ -4343,6 +4343,12 @@ pub trait Backend: Send {
     /// model.py: finish_once() — called when the JIT shuts down.
     fn finish_once(&self) {}
 
+    /// model.py: set_debug(value) — enable or disable debugging info.
+    /// Does nothing by default. Returns the previous setting.
+    fn set_debug(&self, _value: bool) -> bool {
+        false
+    }
+
     // ── model.py: GC integration ──
 
     /// model.py: gc_set_extra_threshold()

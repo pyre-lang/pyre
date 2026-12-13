@@ -1,4 +1,5 @@
 use indexmap::IndexMap;
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 /// runner.py: AbstractX86CPU — the Backend trait implementation.
@@ -2278,6 +2279,10 @@ pub struct DynasmBackend {
     /// descrs shared across compilations on this CPU instead of re-probing
     /// `gc_cache()` and minting fresh string descrs on every bridge.
     gc_rewriter_descrs: majit_gc::rgil::GilCell<Option<CachedGcRewriterDescrs>>,
+    /// `llsupport/assembler.py` `BaseAssembler._debug` / `loop_run_counters`.
+    /// The per-compile `Asm` is not the long-lived assembler; this CPU-owned
+    /// state is.
+    assembler_debug: crate::assembler::AssemblerDebug,
 }
 
 /// Process-invariant descrs built once per CPU (`gc.py GcLLDescription.__init__`),
@@ -2458,7 +2463,31 @@ impl DynasmBackend {
             jitframe_facts: majit_gc::rgil::GilCell::new(jitframe_facts_at_cpu_init()),
             lifetime_scratch: majit_gc::rgil::GilCell::new(LifetimeScratch::default()),
             gc_rewriter_descrs: majit_gc::rgil::GilCell::new(None),
+            assembler_debug: crate::assembler::AssemblerDebug::new(),
         }
+    }
+
+    /// `assemble_loop` / `assemble_bridge` `_inject_debugging_code` when `_debug`.
+    /// Off: the original slice, no arena, no extra ops.
+    fn maybe_inject_debugging_code<'a>(
+        &self,
+        ops: &'a [OpRc],
+        tp: u8,
+        number: i64,
+    ) -> (Cow<'a, [OpRc]>, Option<Rc<CompileArena>>) {
+        if !self.assembler_debug.debug() {
+            return (Cow::Borrowed(ops), None);
+        }
+        let arena = CompileArena::new();
+        let injected = self
+            .assembler_debug
+            .inject_debugging_code(ops, tp, number, &arena);
+        (Cow::Owned(injected), Some(arena))
+    }
+
+    /// `BaseAssembler.get_loop_run_counters` — `(type, number, i)`.
+    pub fn get_loop_run_counters(&self) -> Vec<(u8, i64, i64)> {
+        self.assembler_debug.get_loop_run_counters()
     }
 
     /// Test helper: attach synthetic per-cpu `DoneWithThisFrame*` +
@@ -3466,8 +3495,13 @@ impl Backend for DynasmBackend {
         token.set_inputarg_types(inputargs.iter().map(|ia| ia.tp.get()).collect());
         let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
         let header_pc = self.next_header_pc.load(Ordering::Relaxed);
+        // `x86/assembler.py assemble_loop`: `_inject_debugging_code` before
+        // `regalloc.prepare_loop` / `rewrite_assembler`.
+        let (ops_for_compile, _inject_arena) =
+            self.maybe_inject_debugging_code(ops, b'e', token.number());
         // gc.py rewrite_assembler parity: run GC rewriter before regalloc.
-        let (prepared_ops, gcrefs, _rewrite_arena) = self.prepare_ops_for_compile(inputargs, ops);
+        let (prepared_ops, gcrefs, _rewrite_arena) =
+            self.prepare_ops_for_compile(inputargs, ops_for_compile.as_ref());
         let pinned_gcrefs = self.pin_rewrite_gcrefs(&gcrefs);
         if crate::trace_ops_diag_id() == Some(trace_id) {
             eprintln!(
@@ -3800,7 +3834,13 @@ impl Backend for DynasmBackend {
         let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
 
         let arglocs = Asm::rebuild_faillocs_from_descr(fail_descr, inputargs);
-        let (prepared_ops, gcrefs, _rewrite_arena) = self.prepare_ops_for_compile(inputargs, ops);
+        // `x86/assembler.py assemble_bridge`: `descr_number = compute_unique_id(faildescr)`
+        // then `_inject_debugging_code` before `prepare_bridge` / rewrite.
+        let descr_number = fail_descr as *const dyn FailDescr as *const () as i64;
+        let (ops_for_compile, _inject_arena) =
+            self.maybe_inject_debugging_code(ops, b'b', descr_number);
+        let (prepared_ops, gcrefs, _rewrite_arena) =
+            self.prepare_ops_for_compile(inputargs, ops_for_compile.as_ref());
         let pinned_gcrefs = self.pin_rewrite_gcrefs(&gcrefs);
         let trace_ops_diag = crate::trace_ops_diag_id() == Some(trace_id);
         if trace_ops_diag {
@@ -5016,6 +5056,10 @@ impl Backend for DynasmBackend {
             // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
             unsafe { &mut *self.arch_cpu_ext.get() }.build_wb_slowpaths();
         }
+        // `llsupport/assembler.py setup_once`:
+        // `set_debug(have_debug_prints_for('jit-backend-counts'))` unless
+        // `_debug` was already set by hand.
+        self.assembler_debug.setup_once();
     }
 
     /// `backend/<arch>/__init__.py` parity — pyre's dynasm backend
@@ -5035,7 +5079,18 @@ impl Backend for DynasmBackend {
         }
     }
 
-    fn finish_once(&self) {}
+    /// `BaseAssembler.finish_once`.
+    fn finish_once(&self) {
+        self.assembler_debug.finish_once();
+    }
+
+    fn set_debug(&self, value: bool) -> bool {
+        self.assembler_debug.set_debug(value)
+    }
+
+    fn get_all_loop_runs(&self) -> Vec<(u64, u64)> {
+        self.assembler_debug.get_all_loop_runs()
+    }
 }
 
 #[cfg(test)]

@@ -21755,6 +21755,11 @@ impl<M: Clone> MetaInterp<M> {
         self.backend.assembler_memory_stats()
     }
 
+    /// `warmspot.py` `add_finish`'s `self.metainterp_sd.cpu.finish_once()`.
+    pub fn cpu_finish_once(&self) {
+        self.backend.finish_once();
+    }
+
     /// Access the backend mutably (for advanced operations).
     pub fn backend_mut(&self) -> &BackendImpl {
         &self.backend

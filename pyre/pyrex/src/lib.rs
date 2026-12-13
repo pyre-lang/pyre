@@ -1271,20 +1271,28 @@ fn maybe_print_jit_stats() {
     if !PRINT_ROOT_ONLY_JIT_STATS.get().copied().unwrap_or(true) {
         return;
     }
-    // `WarmRunnerDesc.add_finish`: `if profiler.initialized: profiler.finish()`.
+    // `WarmRunnerDesc.add_finish`:
+    //     def finish():
+    //         if self.metainterp_sd.profiler.initialized:
+    //             self.metainterp_sd.profiler.finish()
+    //         self.metainterp_sd.cpu.finish_once()
     // `Profiler.print_stats` opens `debug_start("jit-summary")` and emits
     // the body only while that section's ready bit is set, so the
     // `MAJIT_LOG` filter applies inside `finish`. The driver is borrowed
     // only when this thread already built it; constructing one here would
     // run `init_gc_subsystem` on a run that never entered the JIT.
     if let Some(pair) = pyre_jit::eval::existing_driver_pair() {
-        let profiler = &pair.0.meta_interp().staticdata.profiler;
-        if profiler
+        if pair
+            .0
+            .meta_interp()
+            .staticdata
+            .profiler
             .initialized
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            profiler.finish();
+            pair.0.meta_interp().staticdata.profiler.finish();
         }
+        pair.0.meta_interp().cpu_finish_once();
     }
     maybe_print_mc_diag();
     maybe_print_gc_diag();
