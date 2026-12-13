@@ -1742,6 +1742,68 @@ mod tests {
         );
     }
 
+    /// Cross-crate FieldInterior return whose parent type exists only in
+    /// the defining crate: `remap_return_binding_to_llbc` is
+    /// `remap-fi-no-dest`, a lowering error (`FunctionReprBase.call` /
+    /// `RPythonAnnotator.processblock`), not an all-One Call.
+    #[test]
+    fn cross_crate_field_interior_return_remap_failure_is_a_lowering_error() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        let defining = provider.lower_named_for_test(defining_field_mut_llbc(), &["field_mut"]);
+        assert_eq!(defining.functions.len(), 1, "defining funcobjs");
+        let defining_graph = defining.functions[0].graph();
+        assert!(
+            matches!(
+                defining_graph.return_binding,
+                GraphReturnBinding::FieldInterior(ref key)
+                    if key.field_name == "f" && key.owner_def_id.is_some()
+            ),
+            "defining field_mut returns FieldInterior of Obj.f; {:?}",
+            defining_graph.return_binding
+        );
+        let caller =
+            provider.lower_named_for_test(caller_field_mut_absent_obj_llbc(), &["use_field"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        assert!(
+            caller.functions[0].lazy_graph().get().is_none(),
+            "caller graph is unpublished after the remap lowering error"
+        );
+        let skipped: Vec<(String, String)> = provider.tables.skipped.borrow().clone();
+        assert!(
+            skipped.iter().any(|(name, reason)| {
+                reason.contains("remap-fi-no-dest")
+                    && (reason.contains("field_mut") || name.contains("field_mut"))
+            }),
+            "decl failure carries remap-fi-no-dest and the callee path; skipped={skipped:?}"
+        );
+        let call_leaves: Vec<String> = caller
+            .functions
+            .iter()
+            .filter_map(|function| function.lazy_graph().get())
+            .flat_map(|graph| {
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.operations)
+                    .filter_map(|op| match &op.kind {
+                        OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            call_leaves.is_empty(),
+            "no caller Call naming an all-One target; calls={call_leaves:?}"
+        );
+    }
+
     /// Opaque import of a defining-crate `dont_look_inside` `id(&*p)`:
     /// `find_all_graphs` / `JitPolicy.look_inside_graph` has no graph, so
     /// `FunctionReprBase.call` keeps residual target, args and dest.
@@ -2087,6 +2149,15 @@ mod tests {
             .expect("defining id identity f64 dont_look_inside llbc")
     }
 
+    fn defining_field_mut_llbc() -> Llbc {
+        Llbc::from_slice(field_mut_defining_json().as_bytes()).expect("defining field_mut llbc")
+    }
+
+    fn caller_field_mut_absent_obj_llbc() -> Llbc {
+        Llbc::from_slice(field_mut_caller_absent_obj_json().as_bytes())
+            .expect("caller field_mut absent obj llbc")
+    }
+
     fn caller_id_identity_f64_llbc() -> Llbc {
         Llbc::from_slice(id_identity_caller_json_for(id_f64_ty()).as_bytes())
             .expect("caller id identity f64 llbc")
@@ -2412,6 +2483,168 @@ mod tests {
                                         "on_unwind": 1
                                     }}}
                                 },
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                            ]
+                        }}
+                    }
+                ],
+                "global_decls": [],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    /// `fn field_mut(o: &mut Obj) -> &mut i64 { &mut o.f }` on the defining crate.
+    fn field_mut_defining_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let obj_ty = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let mut_obj = json!({"Ref": [null, obj_ty.clone(), "Mut"]});
+        let mut_i64 = json!({"Ref": [null, i64_ty.clone(), "Mut"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let field_f = json!({
+            "kind": {
+                "Projection": [
+                    {
+                        "kind": {"Projection": [place(1, &mut_obj), "Deref"]},
+                        "ty": obj_ty.clone()
+                    },
+                    {"Field": [null, 0]}
+                ]
+            },
+            "ty": i64_ty.clone()
+        });
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "defn",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "field_mut"], true),
+                    "signature": {"is_unsafe": true, "inputs": [mut_obj.clone()], "output": mut_i64.clone()},
+                    "body": {"Unstructured": {
+                        "span": span,
+                        "locals": {
+                            "arg_count": 1,
+                            "locals": [local(0, None, &mut_i64), local(1, Some("o"), &mut_obj)]
+                        },
+                        "body": [{
+                            "statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &mut_i64),
+                                    {"Ref": {
+                                        "place": field_f,
+                                        "kind": "Mut",
+                                        "ptr_metadata": null
+                                    }}
+                                ]}
+                            }],
+                            "kind": "Regular",
+                            "terminator": {"span": span, "kind": "Return"}
+                        }]
+                    }}
+                }],
+                "global_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "Obj"], true),
+                    "kind": {"Struct": [{"name": "f", "ty": i64_ty, "attr_info": null}]},
+                    "layout": [{
+                        "key": "fixture-target",
+                        "value": {
+                            "size": 8,
+                            "align": 8,
+                            "variant_layouts": [{"field_offsets": [0]}],
+                            "repr": {"transparent": false}
+                        }
+                    }]
+                }],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    /// `fn use_field(x: i64) -> &mut i64 { field_mut(x) }` calling an Opaque
+    /// import of `field_mut`. The parent `defn::Obj` is absent here, so
+    /// remapping the defining crate's FieldInterior return is
+    /// `remap-fi-no-dest`.
+    fn field_mut_caller_absent_obj_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let mut_i64 = json!({"Ref": [null, i64_ty.clone(), "Mut"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "field_mut"], false),
+                        "signature": {"is_unsafe": true, "inputs": [i64_ty.clone()], "output": mut_i64.clone()},
+                        "body": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": meta(&["caller", "use_field"], true),
+                        "signature": {"is_unsafe": true, "inputs": [i64_ty.clone()], "output": mut_i64.clone()},
+                        "body": {"Unstructured": {
+                            "span": span,
+                            "locals": {
+                                "arg_count": 1,
+                                "locals": [local(0, None, &mut_i64), local(1, Some("x"), &i64_ty)]
+                            },
+                            "body": [
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                                    "call": {
+                                        "func": {"Regular": {
+                                            "kind": {"Fun": 0},
+                                            "generics": {
+                                                "regions": [],
+                                                "types": [],
+                                                "const_generics": [],
+                                                "trait_refs": []
+                                            }
+                                        }},
+                                        "args": [{"Read": place(1, &i64_ty)}]
+                                    },
+                                    "dest": place(0, &mut_i64),
+                                    "target": 2,
+                                    "on_unwind": 1
+                                }}}},
                                 {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
                                 {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
                             ]

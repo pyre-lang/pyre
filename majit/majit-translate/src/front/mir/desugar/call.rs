@@ -11552,6 +11552,9 @@ impl<'a> Lowering<'a> {
     /// (`FunctionReprBase.call` / `getrresult`). Opaque import: the body
     /// is `unique_local_unstructured` on that crate's
     /// `FunctionDesc.cachedgraph`. Failed analysis is residual (`None`).
+    /// Remapping that result into the caller (`remap_return_binding_to_llbc`)
+    /// is part of the same decision: a remap error is `LowerError`
+    /// (`FunctionReprBase.call` / `RPythonAnnotator.processblock`).
     fn defining_crate_return_binding(
         &self,
         func: &CallFunc,
@@ -11675,7 +11678,7 @@ impl<'a> Lowering<'a> {
                 return_binding,
             ) {
                 Ok(binding) => Ok(Some(binding)),
-                Err(_) => Ok(None),
+                Err(e) => Err(LowerError::Unsupported(format!("{path}: {e}"))),
             };
         });
         result
