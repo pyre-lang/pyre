@@ -13472,10 +13472,10 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                         })? {
                             return Ok(inlined);
                         }
-                        // BINARY_SUBSCR list/str/bytes getitem, and the
-                        // int-strategy dict miss through `getitem_slot`
-                        // (`descr_getitem` / `raise_key_error`). A helper
-                        // `SubRaise` is the CALL outcome (`pyjitpl.py`
+                        // BINARY_SUBSCR list/str/bytes getitem, and exact
+                        // int/unicode-strategy dict through `getitem_slot`
+                        // (`descr_getitem` / `ll_dict_get` / `raise_key_error`).
+                        // A helper `SubRaise` is the CALL outcome (`pyjitpl.py`
                         // `MetaInterp.finishframe_exception`), paired with
                         // `op.next_pc` like `try_walker_orthodox_range_new`.
                         if let Some(outcome) = spec_gate(SpecFold::Subscr, || {

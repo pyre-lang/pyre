@@ -6817,17 +6817,18 @@ pub(crate) fn try_walker_specialize_make_function<Sym: WalkSym>(
 /// guards, a strategy guard, elidable `rstr.ll_strhash`, `dict.lookup`, a
 /// non-negative guard on the returned entry index, then a guarded value read.
 ///
-/// An exact int-strategy dict miss walks `getitem_slot`
-/// (`W_DictMultiObject.descr_getitem`): `AbstractTypedStrategy.getitem`
-/// records `ll_dict_get`, then `raise_key_error`. Tuples, empty-strategy
-/// lists, negative indices, and every other operand shape fall through to
-/// the generic `CallMayForce` record (`Ok(None)`).
+/// Exact int-strategy and unicode-strategy dict subscripts walk
+/// `getitem_slot` (`W_DictMultiObject.descr_getitem`):
+/// `AbstractTypedStrategy.getitem` records `ll_dict_get`; a miss then
+/// records `raise_key_error`. Tuples, empty-strategy lists, negative
+/// indices, and every other operand shape fall through to the generic
+/// `CallMayForce` record (`Ok(None)`).
 pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     r_args: &[OpRef],
-    allboxes: &[OpRef],
-    call_descr: &dyn majit_ir::descr::CallDescr,
+    _allboxes: &[OpRef],
+    _call_descr: &dyn majit_ir::descr::CallDescr,
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
@@ -6860,26 +6861,25 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
         }
     }
 
-    if let Some(hit) = walker_probe_exact_dict_hit(list_obj, key_obj)? {
-        return Ok(walker_emit_exact_dict_hit(
-            ctx, op_pc, list_op, key_op, list_obj, hit, dst, dst_bank,
-        )?
-        .map(|()| DispatchOutcome::Continue));
-    }
-
-    // Int-strategy miss: `descr_getitem` after `getitem` returned None.
-    // Walk `getitem_slot` so `ll_dict_get` + `raise_key_error` record.
-    let int_dict_miss = unsafe {
-        std::ptr::eq((*list_obj).ob_type, &pyre_object::pyobject::DICT_TYPE)
-            && walker_exact_builtin_class(list_obj).is_some()
-            && pyre_object::dictmultiobject::w_dict_get_strategy(list_obj).strategy_kind()
-                == pyre_object::dictmultiobject::StrategyKind::Int
-            && pyre_object::listobject::is_plain_int1(key_obj)
-            && pyre_object::is_int(key_obj)
-    };
-    if int_dict_miss {
+    // Exact int-strategy / unicode-strategy dict: walk `getitem_slot`
+    // (`descr_getitem`). Hit records `ll_dict_get`; miss records
+    // `ll_dict_get` then `raise_key_error`. Strategy pin and key-class
+    // pin are the body's `is_correct_type` tests
+    // (`IntDictStrategy` / `UnicodeDictStrategy`).
+    if let Some((strategy_ref, key_type_addr, key_w_class)) =
+        exact_typed_dict_getitem_pins(list_obj, key_obj)
+    {
         match try_walker_orthodox_dict_getitem(
-            ctx, op_pc, list_op, key_op, list_obj, key_obj, dst_bank,
+            ctx,
+            op_pc,
+            list_op,
+            key_op,
+            list_obj,
+            key_obj,
+            dst_bank,
+            strategy_ref,
+            key_type_addr,
+            key_w_class,
         )? {
             Some(DispatchOutcome::SubReturn {
                 result: Some(boxed),
@@ -6923,152 +6923,6 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
         )? {
             return Ok(Some(outcome));
         }
-    }
-
-    // The `dict.lookup` gate.  Both `w_class` checks are load-bearing: a dict
-    // SUBCLASS shares `ob_type == &DICT_TYPE` but retags `w_class` and reaches
-    // `__missing__` on a miss, and a str SUBCLASS key may override `__hash__` /
-    // `__eq__`, so neither may take the exact-str probe.  The strategy check is
-    // what makes the probe non-raising: `UnicodeDictStrategy` hands the dict to
-    // `ObjectDictStrategy` the moment a non-exact-str key is stored, so while
-    // it holds, every stored key is an exact str and the comparisons are WTF-8
-    // byte equality (`dictmultiobject.py+` `r_dict(unicode_eq,
-    // unicode_hash)`).
-    let dict_unicode = unsafe {
-        std::ptr::eq((*list_obj).ob_type, &pyre_object::pyobject::DICT_TYPE)
-            && pyre_object::dictmultiobject::w_dict_get_strategy(list_obj).strategy_kind()
-                == pyre_object::dictmultiobject::StrategyKind::Unicode
-    };
-    let dict_unicode_hit = dict_unicode
-        && unsafe { std::ptr::eq((*key_obj).ob_type, &pyre_object::pyobject::STR_TYPE) };
-    if dict_unicode_hit {
-        let hash = unsafe { pyre_object::dictmultiobject::w_dict_unicode_key_hash(key_obj) };
-        let index = unsafe {
-            pyre_object::dictmultiobject::w_dict_unicode_lookup_index(list_obj, key_obj, hash, 0)
-        };
-        if index < 0 {
-            return Ok(None);
-        }
-
-        let Some(boxed_result_i64) = walker_execute_may_force_boxed(ctx, allboxes, call_descr)
-        else {
-            return Ok(None);
-        };
-        // The may-force value is live, but this copy is not a root. The
-        // guards below record trace ops and can minor-collect before
-        // `set_opref_concrete`.
-        let _result_roots = pyre_object::gc_roots::push_roots();
-        let result_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(boxed_result_i64 as pyre_object::PyObjectRef);
-
-        let canonical_dict =
-            pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::DICT_TYPE);
-        walker_guard_exact_instance(
-            ctx,
-            op_pc,
-            list_op,
-            &pyre_object::pyobject::DICT_TYPE as *const _ as i64,
-            canonical_dict,
-        )?;
-        let strategy = crate::state::opimpl_getfield_gc_i(
-            ctx.trace_ctx,
-            list_op,
-            crate::descr::dict_strategy_word_descr(),
-        );
-        walker_guard_fold_int(
-            ctx,
-            op_pc,
-            strategy,
-            pyre_object::dictmultiobject::unicode_dict_strategy_ref() as *const _ as i64,
-        )?;
-        walker_guard_exact_str(ctx, op_pc, key_op)?;
-
-        let hash_effect = majit_ir::EffectInfo::new(
-            majit_ir::ExtraEffect::ElidableCannotRaise,
-            majit_ir::OopSpecIndex::None,
-        );
-        // Both residuals bind the macro-emitted `__majit_call_target_*`
-        // trampoline rather than the raw fn: the wasm backend derives a
-        // residual's `call_indirect` type from the descr alone — `(i64 x n) ->
-        // i64` — so a raw `*mut PyObject` argument, `i32` on wasm32, traps
-        // `indirect call type mismatch`. The trampoline takes and returns the
-        // uniform machine word everywhere, and is the address `jit_fnaddr`
-        // registers for these paths.
-        let hash_fn = pyre_interpreter::residual_word_addr!(
-            1,
-            pyre_object::dictmultiobject::__majit_call_target_w_dict_unicode_key_hash
-        );
-        let hash_op = ctx.trace_ctx.call_typed_with_effect_pure(
-            OpCode::CallI,
-            hash_fn,
-            &[key_op],
-            &[majit_ir::Type::Ref],
-            majit_ir::Type::Int,
-            hash_effect,
-            &[
-                majit_ir::Value::Int(hash_fn as i64),
-                majit_ir::Value::Ref(majit_ir::GcRef(key_obj as usize)),
-            ],
-            majit_ir::Value::Int(hash),
-        );
-
-        let mut lookup_effect = majit_ir::EffectInfo::new(
-            majit_ir::ExtraEffect::CannotRaise,
-            majit_ir::OopSpecIndex::DictLookup,
-        );
-        lookup_effect.extradescrs = Some(vec![
-            crate::descr::dict_lookup_namespace_descr(),
-            crate::descr::dict_lookup_entries_array_descr(),
-        ]);
-        let lookup_flag = ctx.trace_ctx.const_int(0);
-        let lookup_fn = pyre_interpreter::residual_word_addr!(
-            4,
-            pyre_object::dictmultiobject::__majit_call_target_w_dict_unicode_lookup_index
-        );
-        let index_op = ctx.trace_ctx.call_typed_with_effect(
-            OpCode::CallI,
-            lookup_fn,
-            &[list_op, key_op, hash_op, lookup_flag],
-            &[
-                majit_ir::Type::Ref,
-                majit_ir::Type::Ref,
-                majit_ir::Type::Int,
-                majit_ir::Type::Int,
-            ],
-            majit_ir::Type::Int,
-            lookup_effect,
-        );
-        ctx.trace_ctx
-            .set_opref_concrete(index_op, majit_ir::Value::Int(index));
-
-        let zero = ctx.trace_ctx.const_int(0);
-        let nonneg = ctx.trace_ctx.record_op(OpCode::IntGe, &[index_op, zero]);
-        ctx.trace_ctx
-            .set_opref_concrete(nonneg, majit_ir::Value::Int(1));
-        walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[nonneg])?;
-
-        let value = ctx.trace_ctx.call_ref_typed_with_effect(
-            pyre_interpreter::residual_word_addr!(4, crate::helpers::jit_dict_value_at),
-            &[list_op, index_op, key_op, hash_op],
-            &[
-                majit_ir::Type::Ref,
-                majit_ir::Type::Int,
-                majit_ir::Type::Ref,
-                majit_ir::Type::Int,
-            ],
-            majit_ir::EffectInfo::new(
-                majit_ir::ExtraEffect::CannotRaise,
-                majit_ir::OopSpecIndex::None,
-            ),
-        );
-        walker_emit_fold_guard_with_snapshot(ctx, op_pc, OpCode::GuardNonnull, &[value])?;
-        let boxed_result = pyre_object::gc_roots::shadow_stack_get(result_slot);
-        ctx.trace_ctx.set_opref_concrete(
-            value,
-            majit_ir::Value::Ref(majit_ir::GcRef(boxed_result as usize)),
-        );
-        write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-        return Ok(Some(DispatchOutcome::Continue));
     }
 
     // Gate: EXACT list, non-negative int index in bounds, object-, int-,
@@ -7145,8 +6999,8 @@ pub(crate) struct HelperDescent {
 }
 
 /// `dictmultiobject.py W_DictMultiObject.descr_getitem` — the builtin
-/// `__getitem__` slot body. Miss after `AbstractTypedStrategy.getitem`
-/// records `ll_dict_get` then `baseobjspace.py raise_key_error`.
+/// `__getitem__` slot body. `AbstractTypedStrategy.getitem` records
+/// `ll_dict_get`; a miss then records `baseobjspace.py raise_key_error`.
 const GETITEM_SLOT_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::getitem_slot",
     decline_tag: "GETITEM-SLOT-SUBWALK",
@@ -8461,10 +8315,53 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
     }
 }
 
-/// Walk `getitem_slot` for an exact int-strategy dict (`descr_getitem`).
-/// A helper `SubRaise` is the CALL outcome (`pyjitpl.py`
-/// `MetaInterp.finishframe_exception`). An unfinished walk leaves the
-/// generic residual.
+/// Admission for [`try_walker_orthodox_dict_getitem`]: exact builtin dict
+/// whose strategy and key class match `AbstractTypedStrategy.getitem`'s
+/// `is_correct_type` arm (`IntDictStrategy` + plain int, or
+/// `UnicodeDictStrategy` + exact str). Returns `(strategy_ref, key type
+/// addr, key w_class)` for the pins the walk records first.
+fn exact_typed_dict_getitem_pins(
+    dict: pyre_object::PyObjectRef,
+    key: pyre_object::PyObjectRef,
+) -> Option<(i64, i64, pyre_object::PyObjectRef)> {
+    unsafe {
+        if !std::ptr::eq((*dict).ob_type, &pyre_object::pyobject::DICT_TYPE) {
+            return None;
+        }
+        if walker_exact_builtin_class(dict).is_none() {
+            return None;
+        }
+        let kind = pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind();
+        match kind {
+            pyre_object::dictmultiobject::StrategyKind::Int
+                if pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key) =>
+            {
+                Some((
+                    pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
+                    &pyre_object::pyobject::INT_TYPE as *const _ as i64,
+                    pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
+                ))
+            }
+            pyre_object::dictmultiobject::StrategyKind::Unicode
+                if pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE) =>
+            {
+                Some((
+                    pyre_object::dictmultiobject::unicode_dict_strategy_ref() as *const _ as i64,
+                    &pyre_object::pyobject::STR_TYPE as *const _ as i64,
+                    pyre_object::get_instantiate(&pyre_object::pyobject::STR_TYPE),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Walk `getitem_slot` for an exact typed-strategy dict (`descr_getitem`).
+/// `strategy_ref` / `key_type_addr` / `key_w_class` are the body's
+/// strategy identity and `is_correct_type` pins (`IntDictStrategy` +
+/// exact int, or `UnicodeDictStrategy` + exact str). A helper `SubRaise`
+/// is the CALL outcome (`pyjitpl.py` `MetaInterp.finishframe_exception`).
+/// An unfinished walk leaves the generic residual.
 fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -8473,6 +8370,9 @@ fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
     dict_obj: pyre_object::PyObjectRef,
     key_obj: pyre_object::PyObjectRef,
     dst_bank: char,
+    strategy_ref: i64,
+    key_type_addr: i64,
+    key_w_class: pyre_object::PyObjectRef,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
     if dst_bank != 'r' {
         return Ok(None);
@@ -8499,20 +8399,8 @@ fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
         &pyre_object::pyobject::DICT_TYPE as *const _ as i64,
         canonical_dict,
     )?;
-    walker_guard_stamped_dict_strategy(
-        ctx,
-        op_pc,
-        dict_op,
-        pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
-    )?;
-    let int_type = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
-    walker_guard_exact_instance(
-        ctx,
-        op_pc,
-        key_op,
-        int_type,
-        pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
-    )?;
+    walker_guard_stamped_dict_strategy(ctx, op_pc, dict_op, strategy_ref)?;
+    walker_guard_exact_instance(ctx, op_pc, key_op, key_type_addr, key_w_class)?;
     let dict_obj = pinned_obj(&dict_pin, dict_obj);
     let key_obj = pinned_obj(&key_pin, key_obj);
     ctx.trace_ctx.set_opref_concrete(
@@ -11676,271 +11564,6 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
         return Ok(None);
     }
     Ok(Some(result))
-}
-
-#[derive(Clone, Copy)]
-enum DictFoldKeyProbe {
-    Int,
-    Unicode,
-}
-
-#[derive(Clone, Copy)]
-struct DictFoldHit {
-    concrete_value: pyre_object::PyObjectRef,
-    key_probe: DictFoldKeyProbe,
-}
-
-fn walker_probe_exact_dict_hit(
-    dict: pyre_object::PyObjectRef,
-    key: pyre_object::PyObjectRef,
-) -> Result<Option<DictFoldHit>, DispatchError> {
-    if !unsafe { std::ptr::eq((*dict).ob_type, &pyre_object::pyobject::DICT_TYPE) } {
-        return Ok(None);
-    }
-
-    // Only the two homogeneous strategies fold: their lookups probe a native
-    // table and so cannot run Python-level `__hash__` or `__eq__`.  Every other
-    // strategy, a mapdict-backed instance dict included, keeps the real lookup.
-    let strategy_kind =
-        unsafe { pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind() };
-    let int_probe = strategy_kind == pyre_object::dictmultiobject::StrategyKind::Int
-        && unsafe { pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key) };
-    let unicode_probe = strategy_kind == pyre_object::dictmultiobject::StrategyKind::Unicode
-        && unsafe {
-            pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE)
-                && pyre_object::w_str_get_value_opt(key).is_some()
-                && pyre_object::dict_eq_hook::try_hash_str(
-                    pyre_object::unicodeobject::w_str_storage(key),
-                )
-                .is_some()
-        };
-
-    let found = if int_probe {
-        let index =
-            unsafe { pyre_object::dictmultiobject::w_dict_index_of_int_strategy(dict, key) };
-        index.and_then(|index| {
-            unsafe { pyre_object::dictmultiobject::w_dict_nth_value(dict, index) }
-                .map(|value| (value, DictFoldKeyProbe::Int))
-        })
-    } else if unicode_probe {
-        let index =
-            unsafe { pyre_object::dictmultiobject::w_dict_index_of_unicode_strategy(dict, key) };
-        index.and_then(|index| {
-            unsafe { pyre_object::dictmultiobject::w_dict_nth_value(dict, index) }
-                .map(|value| (value, DictFoldKeyProbe::Unicode))
-        })
-    } else {
-        None
-    };
-
-    let Some((concrete_value, key_probe)) = found else {
-        return Ok(None);
-    };
-    Ok(Some(DictFoldHit {
-        concrete_value,
-        key_probe,
-    }))
-}
-
-fn walker_emit_exact_dict_hit<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    dict_op: OpRef,
-    key_op: OpRef,
-    dict: pyre_object::PyObjectRef,
-    hit: DictFoldHit,
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    // Int-strategy hit is the success arm of `ll_dict_getitem_with_hash`:
-    // `int_lt(index, 0)` then `d.entries[index].value`. A separate
-    // `lookup_or_null` would pin the first hit's value and storm the
-    // guard on every other key.
-    if matches!(hit.key_probe, DictFoldKeyProbe::Int) {
-        return walker_emit_exact_dict_int_hit(
-            ctx, op_pc, dict_op, key_op, dict, hit, dst, dst_bank,
-        );
-    }
-
-    // Receiver / strategy / key guards append to `opencoder.py Trace._ops`
-    // before the non-null stamp. Pin the hit so
-    // `walker_guard_stamped_nonnull` records `history.py *FrontendOp.value`
-    // with the forwarded address.
-    let value_pin = residual_call::owner_root_if_gc(hit.concrete_value as usize);
-
-    let canonical_dict = pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE);
-    walker_guard_exact_instance(
-        ctx,
-        op_pc,
-        dict_op,
-        &pyre_object::pyobject::DICT_TYPE as *const _ as i64,
-        canonical_dict,
-    )?;
-
-    let strategy_ref = pyre_object::dictmultiobject::unicode_dict_strategy_ref() as *const _ as i64;
-    let lookup_helper = pyre_interpreter::residual_word_addr!(
-        2,
-        crate::helpers::jit_dict_exact_unicode_lookup_or_null
-    );
-
-    walker_guard_stamped_dict_strategy(ctx, op_pc, dict_op, strategy_ref)?;
-
-    walker_guard_exact_str(ctx, op_pc, key_op)?;
-
-    let value = ctx.trace_ctx.call_ref_typed_with_effect(
-        lookup_helper,
-        &[dict_op, key_op],
-        &[majit_ir::Type::Ref, majit_ir::Type::Ref],
-        majit_ir::EffectInfo::new(
-            majit_ir::ExtraEffect::CannotRaise,
-            majit_ir::OopSpecIndex::None,
-        ),
-    );
-    let hit_value = value_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(hit.concrete_value);
-    walker_guard_stamped_nonnull(ctx, op_pc, value, hit_value)?;
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-    Ok(Some(()))
-}
-
-/// Hit arm of `ll_dict_getitem_with_hash` after `IntDictStrategy.getitem`
-/// found the key: `dict.lookup`, then `int_lt(index, 0)` / `guard_false`
-/// and `d.entries[index].value`.
-fn walker_emit_exact_dict_int_hit<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    dict_op: OpRef,
-    key_op: OpRef,
-    dict: pyre_object::PyObjectRef,
-    hit: DictFoldHit,
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    // A virtual dict records `ll_dict_lookup` from the int-strategy body.
-    // This fold reads a concrete table.
-    if ctx.trace_ctx.is_likely_virtual(dict_op) {
-        return Ok(None);
-    }
-    let Some(key) = walker_concrete_ref_object(ctx, key_op) else {
-        return Ok(None);
-    };
-    let value_pin = residual_call::owner_root_if_gc(hit.concrete_value as usize);
-    let Some(index_concrete) =
-        (unsafe { pyre_object::dictmultiobject::w_dict_index_of_int_strategy(dict, key) })
-    else {
-        return Ok(None);
-    };
-    let (index_op, storage_op) = walker_emit_int_dict_lookup_index(
-        ctx,
-        op_pc,
-        dict_op,
-        key_op,
-        dict,
-        key,
-        index_concrete as i64,
-    )?;
-    let zero = ctx.trace_ctx.const_int(0);
-    let is_miss = ctx.trace_ctx.record_op(OpCode::IntLt, &[index_op, zero]);
-    ctx.trace_ctx
-        .set_opref_concrete(is_miss, majit_ir::Value::Int(0));
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardFalse, &[is_miss])?;
-    let value = ctx.trace_ctx.call_ref_typed_with_effect(
-        pyre_interpreter::residual_word_addr!(2, crate::helpers::jit_dict_int_value_at),
-        &[storage_op, index_op],
-        &[majit_ir::Type::Ref, majit_ir::Type::Int],
-        majit_ir::EffectInfo::new(
-            majit_ir::ExtraEffect::CannotRaise,
-            majit_ir::OopSpecIndex::None,
-        ),
-    );
-    let hit_value = value_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(hit.concrete_value);
-    walker_guard_stamped_nonnull(ctx, op_pc, value, hit_value)?;
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-    Ok(Some(()))
-}
-
-/// `rordereddict.py ll_dict_lookup` for an Int strategy: class / strategy /
-/// key pins, `getfield dstorage`, then the four-argument `dict.lookup`
-/// oopspec on the unerased table.  Returns `(index, storage)`.
-///
-/// Shape matches `ll_dict_getitem_with_hash`:
-/// `call_i(lookup, dstorage, plain_int_w(key), hash, FLAG_LOOKUP)`.
-/// Int hash is identity (`ll_int_hash`), so the hash operand is the same
-/// unboxed word as the key.
-fn walker_emit_int_dict_lookup_index<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    dict_op: OpRef,
-    key_op: OpRef,
-    dict: pyre_object::PyObjectRef,
-    key: pyre_object::PyObjectRef,
-    index_concrete: i64,
-) -> Result<(OpRef, OpRef), DispatchError> {
-    let canonical_dict = pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE);
-    walker_guard_exact_instance(
-        ctx,
-        op_pc,
-        dict_op,
-        &pyre_object::pyobject::DICT_TYPE as *const _ as i64,
-        canonical_dict,
-    )?;
-    walker_guard_stamped_dict_strategy(
-        ctx,
-        op_pc,
-        dict_op,
-        pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
-    )?;
-    let int_type = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
-    walker_guard_exact_instance(
-        ctx,
-        op_pc,
-        key_op,
-        int_type,
-        pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
-    )?;
-    let storage_op = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        dict_op,
-        crate::descr::dict_dstorage_descr(),
-    );
-    let storage_ptr =
-        unsafe { pyre_object::dictmultiobject::w_dict_int_storage(dict) as *const _ as usize };
-    ctx.trace_ctx.set_opref_concrete(
-        storage_op,
-        majit_ir::Value::Ref(majit_ir::GcRef(storage_ptr)),
-    );
-    let key_int = walker_unbox_int(ctx, op_pc, key_op, int_type)?;
-    let mut lookup_effect = majit_ir::EffectInfo::new(
-        majit_ir::ExtraEffect::CannotRaise,
-        majit_ir::OopSpecIndex::DictLookup,
-    );
-    lookup_effect.extradescrs = Some(vec![
-        crate::descr::dict_lookup_namespace_descr(),
-        crate::descr::dict_lookup_entries_array_descr(),
-    ]);
-    let lookup_flag = ctx.trace_ctx.const_int(0);
-    let index_op = ctx.trace_ctx.call_typed_with_effect(
-        OpCode::CallI,
-        pyre_interpreter::residual_word_addr!(4, crate::helpers::jit_dict_exact_int_lookup_index),
-        &[storage_op, key_int, key_int, lookup_flag],
-        &[
-            majit_ir::Type::Ref,
-            majit_ir::Type::Int,
-            majit_ir::Type::Int,
-            majit_ir::Type::Int,
-        ],
-        majit_ir::Type::Int,
-        lookup_effect,
-    );
-    ctx.trace_ctx
-        .set_opref_concrete(index_op, majit_ir::Value::Int(index_concrete));
-    let _ = key;
-    Ok((index_op, storage_op))
 }
 
 /// Fold plain `getattr(type, name)` when
