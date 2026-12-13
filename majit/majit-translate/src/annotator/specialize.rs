@@ -1071,9 +1071,16 @@ impl MemoSynth<'_> {
         let funcdesc = desc
             .as_function()
             .ok_or_else(|| AnnotatorError::new("memo helper is not a function"))?;
-        funcdesc
-            .borrow()
-            .set_source_graph(SourceGraph::new(move || graph().map_err(|e| e.to_string())));
+        funcdesc.borrow().set_source_graph(SourceGraph::new({
+            let graph = RefCell::new(Some(graph));
+            move || {
+                let g = graph
+                    .borrow_mut()
+                    .take()
+                    .ok_or_else(|| "memo helper graph already consumed".to_string())?;
+                g().map_err(|e| e.to_string())
+            }
+        }));
         Ok(f)
     }
 

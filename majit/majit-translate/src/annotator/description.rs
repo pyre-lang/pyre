@@ -34,7 +34,7 @@ use super::argument::{ArgErr, ArgumentsForTranslation};
 use super::bookkeeper::{Bookkeeper, PositionKey};
 use super::model::{
     AnnotatorError, SomeInstance, SomeObjectTrait, SomePBC, SomeValue, SomeValueTag,
-    s_impossible_value, union,
+    panic_payload_text, s_impossible_value, union,
 };
 use super::policy::Specializer;
 use super::signature::ParamType;
@@ -1167,11 +1167,11 @@ pub struct FunctionDesc {
     /// synthetic-function failure.
     pub(crate) lift_error: RefCell<Option<String>>,
     /// Code-object analogue of `translator.buildflowgraph`: a pending
-    /// `FnOnce` lift, the memoized [`PyGraph`] that lift produced
+    /// lift, the memoized [`PyGraph`] that lift produced
     /// (`FunctionDesc.buildgraph`), or a bodyless external
     /// (`register_external` / `SomeExternalFunction.call`) carrying its
     /// declared `s_result`. [`Self::source_template`] runs the pending
-    /// lift once; it never writes `_cache`.
+    /// lift; it never writes `_cache`.
     pub(crate) source_graph: RefCell<Option<SourceGraph>>,
     /// Upstream `self.pyobj._signature_` (description.py:294, :315).
     /// Carried on FunctionDesc rather than HostObject because
@@ -1382,9 +1382,11 @@ impl FunctionDesc {
 
     /// The lifted LLBC body or bodyless external stub that plays the
     /// role of the code object `translator.buildflowgraph` reads
-    /// (`FunctionDesc.buildgraph`). Runs a pending lift once and
-    /// memoizes the product in [`Self::source_graph`]; a lift failure
-    /// records `lift_error`. Never writes `_cache`. A
+    /// (`FunctionDesc.buildgraph`). Runs a pending lift and memoizes
+    /// the product in [`Self::source_graph`]; a lift failure records
+    /// `lift_error` and leaves the pending code object in place so a
+    /// later `cachedgraph` does not fall through to
+    /// `buildflowgraph: missing code object`. Never writes `_cache`. A
     /// [`SourceGraph::External`] stub is a built template.
     pub(crate) fn source_template(&self) -> Option<Rc<PyGraph>> {
         match &*self.source_graph.borrow() {
@@ -1393,35 +1395,28 @@ impl FunctionDesc {
             Some(SourceGraph::Pending(_)) => {}
             None => return None,
         }
-        let taken = self.source_graph.borrow_mut().take();
-        match taken {
-            Some(SourceGraph::Pending(build)) => match build() {
-                Ok(pygraph) => {
-                    *self.source_graph.borrow_mut() = Some(SourceGraph::Built(pygraph.clone()));
-                    Some(pygraph)
-                }
-                Err(message) => {
-                    if let (Some(annotator), Some(pyobj)) =
-                        (self.base.bookkeeper.try_annotator(), &self.base.pyobj)
-                    {
-                        annotator
-                            .translator
-                            ._lift_errors
-                            .borrow_mut()
-                            .insert(pyobj.clone(), message.clone());
-                    }
-                    self.record_lift_error(message);
-                    None
-                }
-            },
-            other => {
-                let result = match &other {
-                    Some(SourceGraph::Built(pygraph)) => Some(pygraph.clone()),
-                    Some(SourceGraph::External { stub, .. }) => Some(stub.clone()),
-                    _ => None,
-                };
-                *self.source_graph.borrow_mut() = other;
-                result
+        if self.lift_error.borrow().is_some() {
+            return None;
+        }
+        let pending = match &*self.source_graph.borrow() {
+            Some(SourceGraph::Pending(build)) => Rc::clone(build),
+            _ => return None,
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pending()));
+        match outcome {
+            Ok(Ok(pygraph)) => {
+                *self.source_graph.borrow_mut() = Some(SourceGraph::Built(pygraph.clone()));
+                Some(pygraph)
+            }
+            Ok(Err(message)) => {
+                self.record_source_lift_failure(message);
+                None
+            }
+            Err(payload) => {
+                let message = panic_payload_text(payload.as_ref())
+                    .unwrap_or_else(|| "source lift panicked".to_string());
+                self.record_source_lift_failure(message);
+                None
             }
         }
     }
@@ -1441,6 +1436,19 @@ impl FunctionDesc {
     /// `buildgraph` and propagate the original construction error.
     pub(crate) fn record_lift_error(&self, message: String) {
         *self.lift_error.borrow_mut() = Some(message);
+    }
+
+    fn record_source_lift_failure(&self, message: String) {
+        if let (Some(annotator), Some(pyobj)) =
+            (self.base.bookkeeper.try_annotator(), &self.base.pyobj)
+        {
+            annotator
+                .translator
+                ._lift_errors
+                .borrow_mut()
+                .insert(pyobj.clone(), message.clone());
+        }
+        self.record_lift_error(message);
     }
 
     pub(crate) fn lift_error_message(&self) -> Option<String> {
@@ -1704,7 +1712,7 @@ impl FunctionDesc {
 /// bodyless external (`register_external` /
 /// `SomeExternalFunction.call`) carrying its declared `s_result`.
 pub(crate) enum SourceGraph {
-    Pending(Box<dyn FnOnce() -> Result<Rc<PyGraph>, String>>),
+    Pending(Rc<dyn Fn() -> Result<Rc<PyGraph>, String>>),
     Built(Rc<PyGraph>),
     External {
         stub: Rc<PyGraph>,
@@ -1713,8 +1721,8 @@ pub(crate) enum SourceGraph {
 }
 
 impl SourceGraph {
-    pub(crate) fn new(build: impl FnOnce() -> Result<Rc<PyGraph>, String> + 'static) -> Self {
-        Self::Pending(Box::new(build))
+    pub(crate) fn new(build: impl Fn() -> Result<Rc<PyGraph>, String> + 'static) -> Self {
+        Self::Pending(Rc::new(build))
     }
 }
 
@@ -3685,6 +3693,34 @@ mod tests {
         let msg = err.msg.expect("AnnotatorError should carry message");
         assert!(msg.contains("bad_leaf.cachedgraph: source lift failed"));
         assert!(msg.contains("producer failed before pygraph lift"));
+    }
+
+    /// `translator.buildflowgraph` keeps `func.__code__` when construction
+    /// raises. A pending lift that panics must leave the code-object slot
+    /// in place so `cachedgraph` reports that construction error instead of
+    /// `missing code object`.
+    #[test]
+    fn source_template_keeps_pending_when_lift_panics() {
+        let fd = FunctionDesc::new(bk(), None, "callee", int_sig(&[]), None, None);
+        fd.set_source_graph(SourceGraph::new(|| {
+            panic!("raising operation result cannot flow into exception link")
+        }));
+        assert!(fd.source_template().is_none());
+        assert!(
+            matches!(&*fd.source_graph.borrow(), Some(SourceGraph::Pending(_))),
+            "FunctionDesc.buildgraph must keep the code object when the lift panics"
+        );
+        let err = fd
+            .cachedgraph(GraphCacheKey::None, None, None)
+            .expect_err("panicking lift must not fall through to missing code object");
+        let msg = err.msg.expect("AnnotatorError should carry message");
+        assert!(msg.contains("callee.cachedgraph: source lift failed"));
+        assert!(msg.contains("raising operation result cannot flow into exception link"));
+        assert!(!msg.contains("missing code object"));
+        assert!(
+            matches!(&*fd.source_graph.borrow(), Some(SourceGraph::Pending(_))),
+            "cachedgraph must leave the pending code object in place"
+        );
     }
 
     #[test]

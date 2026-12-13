@@ -3602,7 +3602,7 @@ fn install_source_graph(
                 .user_function()
                 .expect("registered source callable")
                 .clone();
-            lift_callee_to_pygraph_with_func(&source, signature, &registry, func)
+            lift_callee_to_pygraph_with_func(&source, signature.clone(), &registry, func)
                 .map_err(|e| format!("{e}"))
         }));
 }
@@ -16757,6 +16757,116 @@ mod tests {
             Rc::ptr_eq(&first, &after),
             "install_source_graph must keep the first External stub"
         );
+    }
+
+    /// Pass 1 harvest (`declared = false`) mints one FunctionDesc; Pass 2
+    /// installs the pending lift (`Bookkeeper.getdesc` /
+    /// `FunctionDesc.buildgraph`). A panicking lift must keep that code
+    /// object so a later `cachedgraph` reports the construction error
+    /// instead of `missing code object`.
+    #[test]
+    fn harvest_pending_survives_panicking_source_template() {
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let callee = empty_return_graph("call::harvest_fn");
+        let harvest = crate::parse::CallPath::from_segments(["call", "harvest_fn"]);
+        let mut caller = empty_return_graph("call::caller");
+        caller.block_mut(caller.startblock).operations.insert(
+            0,
+            crate::model::SpaceOperation {
+                result: None,
+                kind: crate::model::OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath {
+                        segments: harvest.segments.clone(),
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: Vec::new(),
+                    result_ty: ValueType::Void,
+                },
+            },
+        );
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        graphs.insert(harvest.clone(), callee);
+        graphs.insert(
+            crate::parse::CallPath::from_segments(["call", "caller"]),
+            caller,
+        );
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry).unwrap();
+
+        let harvest_entry = registry
+            .lookup(&FunctionPathKey::from(&harvest))
+            .expect("Pass 1 harvest mint");
+        {
+            let fd = harvest_entry.function_desc.borrow();
+            assert!(
+                matches!(
+                    &*fd.source_graph.borrow(),
+                    Some(crate::annotator::description::SourceGraph::Pending(_))
+                ),
+                "Pass 2 must install a pending source graph on the harvest desc"
+            );
+        }
+
+        let caller_entry = registry
+            .lookup(&FunctionPathKey::from_segments(["call", "caller"]))
+            .expect("caller");
+        let caller_py = caller_entry
+            .function_desc
+            .borrow()
+            .source_template()
+            .expect("caller lifts");
+        let start = caller_py.graph.borrow().startblock.clone();
+        let simple = start
+            .borrow()
+            .operations
+            .iter()
+            .find(|op| op.opname == "simple_call")
+            .cloned()
+            .expect("caller simple_call");
+        let Hlvalue::Constant(callable) = &simple.args[0] else {
+            panic!("simple_call callable must be a Constant");
+        };
+        let ConstValue::HostObject(host) = &callable.value else {
+            panic!("FunctionPath callable must be ConstValue::HostObject");
+        };
+        assert_eq!(
+            host, &harvest_entry.host_object,
+            "lifted caller must call the harvest FunctionDesc HostObject"
+        );
+        {
+            let fd = harvest_entry.function_desc.borrow();
+            assert!(
+                matches!(
+                    &*fd.source_graph.borrow(),
+                    Some(crate::annotator::description::SourceGraph::Pending(_))
+                ),
+                "FunctionPath of the caller must not consume the callee pending lift"
+            );
+            fd.set_source_graph(crate::annotator::description::SourceGraph::new(|| {
+                panic!("raising operation result cannot flow into exception link")
+            }));
+            assert!(fd.source_template().is_none());
+            assert!(
+                matches!(
+                    &*fd.source_graph.borrow(),
+                    Some(crate::annotator::description::SourceGraph::Pending(_))
+                ),
+                "panicking lift must keep the pending code object"
+            );
+            let err = fd
+                .cachedgraph(
+                    crate::annotator::description::GraphCacheKey::None,
+                    None,
+                    None,
+                )
+                .expect_err("must not fall through to missing code object");
+            let msg = err.msg.expect("AnnotatorError should carry message");
+            assert!(msg.contains("source lift failed"));
+            assert!(msg.contains("raising operation result cannot flow into exception link"));
+            assert!(!msg.contains("missing code object"));
+        }
     }
 
     /// GraphStore startblock already has the spliced host pair
