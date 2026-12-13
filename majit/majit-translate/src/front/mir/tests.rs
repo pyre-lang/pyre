@@ -57651,6 +57651,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             peeled_shared_primitive: false,
             by_value_struct: None,
             option_of_rust_vec: false,
+            declared_value_type: None,
         }],
     })
 }
@@ -57709,6 +57710,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             peeled_shared_primitive: false,
             by_value_struct: None,
             option_of_rust_vec: false,
+            declared_value_type: None,
         }],
     })
 }

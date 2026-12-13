@@ -220,6 +220,7 @@ fn tuple_pos_field(name: &str) -> super::super::AggregateField {
         by_value_struct: None,
         option_of_rust_vec: false,
         tagged_raw_option: false,
+        declared_value_type: None,
     }
 }
 

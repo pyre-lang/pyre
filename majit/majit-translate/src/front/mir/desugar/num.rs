@@ -1607,6 +1607,7 @@ impl<'a> Lowering<'a> {
                     peeled_shared_primitive: false,
                     by_value_struct: None,
                     option_of_rust_vec: false,
+                    declared_value_type: None,
                 })
                 .collect(),
         };

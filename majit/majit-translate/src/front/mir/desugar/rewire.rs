@@ -522,6 +522,13 @@ pub(in crate::front::mir) struct AggregateField {
     /// address (`rrustvec.rs rust_vec_lltype`). Stored as
     /// `FLAG_UNSIGNED` / `ValueType::Unsigned`.
     pub(in crate::front::mir) option_of_rust_vec: bool,
+    /// Declared field register class from the Charon field TyRef
+    /// (`raw_field_address_value_type` then `value_type_of`, the same stamp
+    /// `emit_resolved_adt_field_write` uses). `rewrite_op_setfield`
+    /// takes `RESULT = v_value.concretetype`; `InstanceRepr` FIELDTYPE
+    /// is `inst_` + name. `None` when the aggregate has no field TyRef
+    /// (tuple/array placeholder).
+    pub(in crate::front::mir) declared_value_type: Option<ValueType>,
 }
 
 /// Owner of a constructor `setfield`.
@@ -926,7 +933,7 @@ fn ctor_ccharp_field_store(
             .expect("harvested llptr store materialises a Variable");
         return Ok((
             stored,
-            positional_ctor_field_value_type(&ctor.result_owner, &field.name),
+            positional_ctor_field_value_type(&ctor.result_owner, field),
         ));
     }
     let stored = match &field.narrow_root {
@@ -948,7 +955,7 @@ fn ctor_ccharp_field_store(
     }
     Ok((
         stored,
-        positional_ctor_field_value_type(&ctor.result_owner, &field.name),
+        positional_ctor_field_value_type(&ctor.result_owner, field),
     ))
 }
 
@@ -1007,25 +1014,29 @@ fn ctor_field_is_raw_u8(ctor: &AggregateCtor, field: &AggregateField) -> bool {
     })
 }
 
-/// `TupleRepr` field bank of a positional ctor write (`rtuple.py`).
+/// Field bank of a ctor write (`rtuple.py` `TupleRepr` / `rclass.py`
+/// `InstanceRepr` FIELDTYPE).
 ///
-/// [`positional_shape_metadata`] intern's `__pos_N` from the shape
-/// spelling; a raw `*mut usize` item is `int` (`history.py` `getkind`).
-/// The write has to use that same bank so setattr and getattr agree.
+/// A shaped tuple or array uses [`positional_shape_metadata`]'s `__pos_N`
+/// intern: a raw `*mut usize` item is `int` (`history.py` `getkind`).
+/// A named struct uses the Charon-declared field type on
+/// [`AggregateField::declared_value_type`]. The write has to use that
+/// same bank so setattr and getattr agree.
 pub(in crate::front::mir) fn positional_ctor_field_value_type(
     result_owner: &str,
-    field_name: &str,
+    field: &AggregateField,
 ) -> ValueType {
     crate::virtualizable_decl::overlay_virtualizable_llfield_value_type(
         result_owner,
-        field_name,
+        &field.name,
         positional_shape_metadata(result_owner)
             .and_then(|(_, attrs)| {
                 attrs
                     .into_iter()
-                    .find(|(name, _)| name == field_name)
+                    .find(|(name, _)| name == &field.name)
                     .map(|(_, vt)| vt)
             })
+            .or_else(|| field.declared_value_type.clone())
             .unwrap_or(ValueType::Ref(None)),
     )
 }
