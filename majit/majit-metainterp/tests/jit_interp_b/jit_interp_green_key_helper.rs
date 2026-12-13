@@ -26,6 +26,8 @@ use majit_metainterp::virt_array::VirtArray;
 /// one value, and the shape of that value is part of what the macro lowers.
 static PROBE_FOUND: AtomicBool = AtomicBool::new(false);
 static LOOPS_COMPILED: AtomicUsize = AtomicUsize::new(0);
+/// The two tests read the statics the run wrote, so a run and its reads happen under this lock.
+static RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub type Bytecode = [u8];
 
@@ -105,6 +107,7 @@ fn program() -> Vec<u8> {
 
 #[test]
 fn the_generated_green_key_names_the_cell_the_merge_point_filed() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let answer = dispatch_green_key(&program(), 3);
     assert_eq!(answer, 0, "the loop must have run to completion");
     assert!(
@@ -124,6 +127,7 @@ fn the_generated_green_key_names_the_cell_the_merge_point_filed() {
 /// about the KEY and not about the loop having run at all.
 #[test]
 fn the_untraced_tier_agrees() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let answer = dispatch_green_key(&program(), u32::MAX);
     assert_eq!(answer, 0);
     assert!(

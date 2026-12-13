@@ -933,7 +933,7 @@ pub(crate) fn raw_struct_ptr_from_layout(
     if layout_for_owner(layouts, lookup).is_some_and(|(_, layout)| layout.repr_transparent) {
         return None;
     }
-    let mut building: HashMap<String, ForwardReference> = HashMap::new();
+    let mut building: HashMap<(String, GcKind), ForwardReference> = HashMap::new();
     let container = owner_ll_container(registry, layouts, class_root, &mut building)?;
     let LowLevelType::Struct(st) = container else {
         return None;
@@ -1056,7 +1056,7 @@ pub(crate) fn gc_struct_ptr_lltype_from_layout(
                 .filter(|k| majit_ir::descr::struct_id_for_name(generic_owner_lookup(k)).is_some())
         };
     let owner = resolved_owner.as_deref().unwrap_or(pointee);
-    let mut building: HashMap<String, ForwardReference> = HashMap::new();
+    let mut building: HashMap<(String, GcKind), ForwardReference> = HashMap::new();
     let container = owner_ll_container(registry, layouts, owner, &mut building)?;
     let LowLevelType::Struct(st) = &container else {
         return None;
@@ -1200,13 +1200,43 @@ pub(crate) fn intern_nongc_raw_ptr_result_is_int_bank(
 }
 
 /// Container lltype of `name`: a finished `Struct`, or the `ForwardReference`
-/// already being built for a pointer back to it.
+/// already being built for a pointer back to it. In-progress types are
+/// keyed by `(name, gckind)` so a flavor override of the root does not
+/// leak into a nested owner's registered-flavor back-reference. Uses the
+/// registered layout gckind and its `ll_struct` / `ll_struct_by_args` cache.
 fn owner_ll_container(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     name: &str,
     building: &mut HashMap<
-        String,
+        (
+            String,
+            crate::translator::rtyper::lltypesystem::lltype::GcKind,
+        ),
+        crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
+    >,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    let lookup = generic_owner_lookup(name);
+    let (_sid, layout) = layout_for_owner(layouts, lookup)?;
+    owner_ll_container_with_gckind(registry, layouts, name, layout.gckind, building)
+}
+
+/// Container lltype of `name` built with `gckind` as the struct `_gckind`
+/// and as `parent_gckind` for its own fields (`rclass.py`
+/// `InstanceRepr._setup_repr`). Nested owners reached from fields keep
+/// their registered layout gckind. The layout `ll_struct` /
+/// `ll_struct_by_args` cache is used only when `gckind` equals the
+/// registered layout gckind.
+fn owner_ll_container_with_gckind(
+    registry: &crate::front::StructFieldRegistry,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    name: &str,
+    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    building: &mut HashMap<
+        (
+            String,
+            crate::translator::rtyper::lltypesystem::lltype::GcKind,
+        ),
         crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
     >,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
@@ -1219,27 +1249,29 @@ fn owner_ll_container(
     let lookup = generic_owner_lookup(name);
     let generic = name.contains('<');
     let (_sid, layout) = layout_for_owner(layouts, lookup)?;
-    if generic {
-        if let Some(st) = layout.ll_struct_by_args.borrow().get(name).cloned() {
+    let cache = gckind == layout.gckind;
+    if cache {
+        if generic {
+            if let Some(st) = layout.ll_struct_by_args.borrow().get(name).cloned() {
+                return Some(LowLevelType::Struct(Box::new(st)));
+            }
+        } else if let Some(st) = layout.ll_struct.borrow().clone() {
             return Some(LowLevelType::Struct(Box::new(st)));
         }
-    } else if let Some(st) = layout.ll_struct.borrow().clone() {
-        return Some(LowLevelType::Struct(Box::new(st)));
     }
-    if let Some(fwd) = building.get(name) {
+    if let Some(fwd) = building.get(&(name.to_string(), gckind)) {
         return Some(LowLevelType::ForwardReference(Box::new(fwd.clone())));
     }
     let rows = registry.field_rows(lookup)?;
     if rows.is_empty() {
         return None;
     }
-    let gckind = layout.gckind;
     let fwd = if gckind == GcKind::Gc {
         ForwardReference::gc()
     } else {
         ForwardReference::new()
     };
-    building.insert(name.to_string(), fwd.clone());
+    building.insert((name.to_string(), gckind), fwd.clone());
     let mut fields = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         if row.name.is_empty() {
@@ -1258,7 +1290,7 @@ fn owner_ll_container(
         fields.push((row.name.clone(), field_t));
     }
     if fields.is_empty() {
-        building.remove(name);
+        building.remove(&(name.to_string(), gckind));
         return None;
     }
     let st = crate::translator::rtyper::lltypesystem::lltype::Struct::registry_fields(
@@ -1266,15 +1298,17 @@ fn owner_ll_container(
     );
     fwd.r#become(LowLevelType::Struct(Box::new(st.clone())))
         .expect("registry struct gckind matches its ForwardReference");
-    if generic {
-        layout
-            .ll_struct_by_args
-            .borrow_mut()
-            .insert(name.to_string(), st.clone());
-    } else {
-        *layout.ll_struct.borrow_mut() = Some(st.clone());
+    if cache {
+        if generic {
+            layout
+                .ll_struct_by_args
+                .borrow_mut()
+                .insert(name.to_string(), st.clone());
+        } else {
+            *layout.ll_struct.borrow_mut() = Some(st.clone());
+        }
     }
-    building.remove(name);
+    building.remove(&(name.to_string(), gckind));
     Some(LowLevelType::Struct(Box::new(st)))
 }
 
@@ -1600,7 +1634,10 @@ fn enum_base_field_lltype(
     layouts: &crate::codewriter::call::StructLayoutTable,
     spelling: &str,
     building: &mut HashMap<
-        String,
+        (
+            String,
+            crate::translator::rtyper::lltypesystem::lltype::GcKind,
+        ),
         crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
     >,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
@@ -1700,13 +1737,26 @@ fn field_spelling_lltype(
     parent_gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     field_index: usize,
     building: &mut HashMap<
-        String,
+        (
+            String,
+            crate::translator::rtyper::lltypesystem::lltype::GcKind,
+        ),
         crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
     >,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
 
     let spelling = spelling.trim();
+    // One thin pointer word to an rstr `STR` layout pointee is the
+    // one-word STRPTR carrier (`rstr.py` `StringRepr.lowleveltype`) for
+    // any owner flavor. Physical offsets stay the registered
+    // `StructLayout` (`StructLayout::apply_exact_layout`,
+    // `fielddescrof_concrete`). Native `String` / `str` / `&str` /
+    // `Box<str>` / `Cow<str>` / by-value `Utf8Str` storage keeps its
+    // native carrier. Both flavors use this predicate.
+    if string_family_gc_field_declares_strptr(spelling) {
+        return crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone();
+    }
     // `Box<[T]>` / `Box<str>` / `Box<dyn Trait>` is two words. Peeling it
     // like a thin `Box<T>` leaves `pointer_field_lltype` with an unsized
     // pointee, which collapses to one `Address` and drops `.len()`.
@@ -1719,7 +1769,10 @@ fn field_spelling_lltype(
     if let Some(fat) = fat_dyn_pointer_field_lltype(spelling) {
         return fat;
     }
-    if let Some(pointee) = peel_one_pointer(spelling) {
+    // Tagged Option is not one pointer word; peel stays for annotation.
+    if !option_keeps_tag(spelling)
+        && let Some(pointee) = peel_one_pointer(spelling)
+    {
         // `rffi.py` `CCHARP`: a raw `*u8` field is `Ptr(Array(Char,
         // nolength))` in any owner. A GC struct may hold a raw `char *`.
         // Size stays one word. `*mut i8` inside a Raw owner stays Address
@@ -1738,9 +1791,6 @@ fn field_spelling_lltype(
     // `Option<NonZeroUsize>` is the niche word, not an Option container.
     if let Some(niche) = niche_word_lltype(spelling) {
         return niche;
-    }
-    if is_string_spelling(spelling) {
-        return crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone();
     }
     // `Option<T>` of a harvested raw-word owner is the nullable interior
     // `Ptr(T)` (`lltype.py` interior pointer / `_interior_ptr`). By-value
@@ -1810,14 +1860,22 @@ fn pointer_field_lltype(
     layouts: &crate::codewriter::call::StructLayoutTable,
     pointee: &str,
     building: &mut HashMap<
-        String,
+        (
+            String,
+            crate::translator::rtyper::lltypesystem::lltype::GcKind,
+        ),
         crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
     >,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
     use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget};
 
     let pointee = pointee.trim();
-    if is_string_spelling(pointee) {
+    // `pointee` is already one pointer peel of the field spelling.
+    // A remaining pointer (`*mut String` from `*mut *mut String`) is a slot.
+    // One thin pointer word to an rstr `STR` layout pointee is STRPTR
+    // for any owner flavor (`is_rstr_str_layout_declaration`). Any other
+    // pointee keeps the rest of this function.
+    if is_str_layout_pointee(pointee) {
         return crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone();
     }
     // `*mut i8` in a managed owner stays the Ref erasure. `*mut u8` is
@@ -1926,11 +1984,135 @@ pub(crate) fn integer_annotation_for_spelling(
     Some(crate::translator::rtyper::llannotation::lltype_to_annotation(ll))
 }
 
-fn is_string_spelling(spelling: &str) -> bool {
+/// True when `Bookkeeper::project_struct_field_type` seeds `SomeString`
+/// for this field spelling: the rstr `STR` family
+/// (`is_str_family_class_root`, `is_rstr_str_layout_declaration`,
+/// `is_cow_str_family_class_root`) or a by-value `String` / `str` /
+/// `Utf8Str` leaf (`rstr.py` `StringRepr.lowleveltype`). `&S` /
+/// `&'a S` / `Box<S>` / `*mut S` peel at most one pointer to `S`.
+/// A remaining pointer (`*mut *mut String`, `&&str`) is a slot.
+/// `Option<S>` stays on the Option arm (`SomeString.noneify`).
+pub(crate) fn is_string_field_spelling(spelling: &str) -> bool {
+    let spelling = spelling.trim();
+    if string_field_root_is_strptr(spelling) {
+        return true;
+    }
+    let root = string_field_class_root(spelling);
+    string_field_root_is_strptr(root)
+}
+
+fn string_field_root_is_strptr(root: &str) -> bool {
+    if is_string_field_leaf_name(root) {
+        return true;
+    }
+    let resolved = majit_ir::descr::canonical_struct_name(root);
+    crate::front::mir::is_str_family_class_root(root)
+        || crate::front::mir::is_str_family_class_root(&resolved)
+        || crate::front::mir::is_rstr_str_layout_declaration(root)
+        || crate::front::mir::is_rstr_str_layout_declaration(&resolved)
+        || crate::front::mir::is_cow_str_family_class_root(root)
+        || crate::front::mir::is_cow_str_family_class_root(&resolved)
+}
+
+fn is_string_field_leaf_name(spelling: &str) -> bool {
     matches!(
         spelling,
         "str" | "String" | "std::string::String" | "alloc::string::String" | "Utf8Str"
-    ) || spelling.ends_with("::Utf8Str")
+    )
+}
+
+/// Class root of a string-family field spelling: peel at most one
+/// `&T` / `&mut T` / `&'a T` / `*const T` / `*mut T` / `Box<T>`, then
+/// leftover `'a T`. A pointer that remains after that peel is not a
+/// string (`*mut *mut String` is a slot). `NonNull` / `Arc` / `Rc` /
+/// `AtomicPtr` are not peeled: an `Arc`/`Rc` points at its refcount
+/// header and an `AtomicPtr` is a nullable raw pointer; they keep their
+/// own arms.
+fn string_field_class_root(spelling: &str) -> &str {
+    let spelling = spelling.trim();
+    let spelling = if let Some(rest) = spelling
+        .strip_prefix("*const ")
+        .or_else(|| spelling.strip_prefix("*mut "))
+    {
+        rest.trim()
+    } else if let Some(rest) = spelling.strip_prefix("&mut ") {
+        rest.trim()
+    } else if let Some(rest) = spelling.strip_prefix('&') {
+        rest.trim()
+    } else if let Some(inner) = crate::fat_ptr_layout::wrapper_inner(spelling, &["Box"]) {
+        inner
+    } else {
+        spelling
+    };
+    if let Some(after_life) = spelling.strip_prefix('\'')
+        && let Some((_, rest)) = after_life.split_once(char::is_whitespace)
+    {
+        return rest.trim();
+    }
+    spelling
+}
+
+/// Physical rstr `STR` blocks: `Utf8Str` is `#[repr(C)] { hash: isize,
+/// length: usize, chars: [u8; 0] }`; `BytesBlock` and
+/// `UnicodeValueStorage` are aliases of that layout;
+/// `LowlevelStringHeader` is the `{hash, length}` overlay.
+const PHYSICAL_STR_BLOCK_PATHS: &[&str] = &[
+    "Utf8Str",
+    "BytesBlock",
+    "UnicodeValueStorage",
+    "LowlevelStringHeader",
+    "unicodeobject::Utf8Str",
+    "bytesobject::BytesBlock",
+    "unicodeobject::UnicodeValueStorage",
+    "lowlevel_string::LowlevelStringHeader",
+    "pyre_object::unicodeobject::Utf8Str",
+    "pyre_object::bytesobject::BytesBlock",
+    "pyre_object::unicodeobject::UnicodeValueStorage",
+    "pyre_object::lowlevel_string::LowlevelStringHeader",
+];
+
+/// Pointee with the physical rstr `STR` `[hash, length, chars]` block.
+/// WTF-8 types (`Wtf8` / `Wtf8Buf`) are native and keep their carrier.
+fn is_str_layout_pointee(pointee: &str) -> bool {
+    let pointee = pointee.trim();
+    let pointee = pointee.strip_prefix("crate::").unwrap_or(pointee);
+    PHYSICAL_STR_BLOCK_PATHS.contains(&pointee)
+        || PHYSICAL_STR_BLOCK_PATHS
+            .contains(&majit_ir::descr::canonical_struct_name(pointee).as_str())
+}
+
+/// `Option<P>` whose payload is a raw pointer (`*const T` / `*mut T`) or
+/// another `Option`: Rust keeps a separate tag (`None` ≠ `Some(null)`),
+/// so the slot is not one nullable pointer word (`lltype.py`
+/// `Ptr._defl` has one null state).
+fn option_keeps_tag(spelling: &str) -> bool {
+    let Some(payload) = crate::fat_ptr_layout::wrapper_inner(spelling.trim(), &["Option"]) else {
+        return false;
+    };
+    let payload = payload.trim();
+    payload.starts_with("*const ")
+        || payload.starts_with("*mut ")
+        || crate::fat_ptr_layout::wrapper_inner(payload, &["Option"]).is_some()
+}
+
+/// True when the slot holds exactly the `Ptr(STR)` word: one thin
+/// pointer to a STR-layout pointee (`is_rstr_str_layout_declaration`).
+/// `Option` counts only over a non-nullable pointer (`&T`, `Box<T>`,
+/// `NonNull<T>`): that is the one-word null niche. A raw-pointer
+/// `Option` (`Option<*mut T>`) or nested `Option` (`Option<Option<P>>`)
+/// keeps its tag and its native carrier (`lltype.py` `Ptr._defl` is one
+/// null state). Native `String` / `str` / `&str` / `Box<str>` /
+/// `Cow<str>` / by-value `Utf8Str` storage is not a `Ptr(STR)` word and
+/// keeps its native carrier (the record stays declined).
+fn string_family_gc_field_declares_strptr(spelling: &str) -> bool {
+    let spelling = spelling.trim();
+    if option_keeps_tag(spelling) {
+        return false;
+    }
+    let slot = crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"])
+        .map(str::trim)
+        .unwrap_or(spelling);
+    peel_one_pointer(slot).is_some_and(|pointee| is_str_layout_pointee(&pointee))
 }
 
 /// One pointer word: `&T` / `&mut T` / `*const T` / `*mut T` / `Box<T>` /
@@ -2015,9 +2197,9 @@ fn fat_box_field_lltype(
 /// in `fat_ptr_layout::probe()` order. The data word is a raw nolength
 /// `Ptr(Array(ITEM))` (`rlist.rs` `rust_vec_items_array_ptr_lltype`), which
 /// `history.getkind` reads as `'int'`; the length word is a non-negative
-/// Signed, as `len()` of a list is. A raw struct holds no GC array
-/// (`rclass.py` `getgcflavor`), so the `SomeList` → `GcArray` projection
-/// of a GC owner's field does not apply. `None` for an item with no
+/// Signed, as `len()` of a list is. A raw-flavored owner is native
+/// memory the GC does not trace, so the `SomeList` → `GcArray`
+/// projection of a GC owner's field does not apply. `None` for an item with no
 /// scalar lltype: a raw `Ptr(Array(STRPTR))` item would annotate as
 /// `SomePtr`, not the `SomeString` its readers union with, and no
 /// `annlowlevel.hlstr` conversion is ported, so a `String` item keeps
@@ -3737,7 +3919,7 @@ impl Bookkeeper {
     /// `SomeInstance` `robjmodel_instantiate` writes for that class.
     pub fn by_value_payload_annotation(self: &Rc<Self>, ty: &str) -> SomeValue {
         let pointee = Self::pointee_spelling(ty);
-        if self.record_declaration(pointee).is_some()
+        if self.record_declaration_exists(pointee)
             && let Some(classdef) = self.classdef_for_known_struct_root(pointee)
         {
             return SomeValue::Instance(super::model::SomeInstance::new(
@@ -8088,11 +8270,7 @@ impl Bookkeeper {
             // (`is_rstr_str_layout_declaration`); dest-Str restore
             // (`op_gc_restore_root`) and `LLHelpers.ll_strlen` read it as
             // the string itself.
-            _ if crate::front::mir::is_str_family_class_root(stripped)
-                || crate::front::mir::is_str_family_class_root(&resolved)
-                || crate::front::mir::is_rstr_str_layout_declaration(stripped)
-                || crate::front::mir::is_cow_str_family_class_root(stripped) =>
-            {
+            _ if is_string_field_spelling(stripped) || is_string_field_spelling(t) => {
                 return super::model::s_str0();
             }
             // `malachite_bigint::BigInt` is deliberately foreign and opaque
@@ -10039,17 +10217,14 @@ pub(crate) fn gcref_ptr_annotation() -> super::model::SomeValue {
 /// and `jtransform.py Transformer._handle_stroruni_call` reject the
 /// receiver (`SoU.TO` must be `rstr.STR` or `UNICODE`).
 pub(crate) fn struct_root_is_string_family(root: &str) -> bool {
-    if is_string_spelling(root) {
+    if is_string_field_spelling(root) {
         return true;
     }
-    if crate::front::mir::is_str_family_class_root(root)
-        || crate::front::mir::is_str_oopspec_class_root(root)
-    {
+    if crate::front::mir::is_str_oopspec_class_root(root) {
         return true;
     }
     let canonical = majit_ir::descr::canonical_struct_name(root);
-    crate::front::mir::is_str_family_class_root(&canonical)
-        || crate::front::mir::is_str_oopspec_class_root(&canonical)
+    crate::front::mir::is_str_oopspec_class_root(&canonical)
 }
 
 /// `spelling` is `declared` or a crate prefix of that path, or the intern
@@ -10138,7 +10313,14 @@ impl Bookkeeper {
         struct_root_declaration_identity(registry, root).map(|identity| identity.layout_kind)
     }
 
-    pub(crate) fn record_declaration(&self, root: &str) -> Option<RecordDeclaration> {
+    /// Declaration-backed struct for a record, built with `flavor` as the
+    /// struct `_gckind` and as `parent_gckind` for its own fields
+    /// (`rclass.py` `InstanceRepr._setup_repr`, `rmodel.py` `getgcflavor`).
+    pub(crate) fn record_declaration(
+        &self,
+        root: &str,
+        flavor: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    ) -> Option<RecordDeclaration> {
         use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Struct};
 
         let registry_guard = self.struct_fields.borrow();
@@ -10152,21 +10334,55 @@ impl Bookkeeper {
         let rows = registry.intern_field_rows(&identity.spelling)?.to_vec();
         let layouts_guard = self.struct_layouts.borrow();
         let layouts = layouts_guard.as_ref()?;
-        let layout = layouts.borrow().get(&identity.id)?.clone();
+        layouts.borrow().get(&identity.id)?;
         let object_type = if rows.is_empty() {
             LowLevelType::Struct(Box::new(Struct::registry_fields(
                 &identity.spelling,
                 Vec::new(),
-                layout.gckind,
+                flavor,
             )))
         } else {
             let mut building = Default::default();
-            owner_ll_container(registry, layouts, &identity.spelling, &mut building)?
+            owner_ll_container_with_gckind(
+                registry,
+                layouts,
+                &identity.spelling,
+                flavor,
+                &mut building,
+            )?
         };
         if !matches!(object_type, LowLevelType::Struct(_)) {
             return None;
         }
         Some(RecordDeclaration { rows, object_type })
+    }
+
+    /// Whether a record declaration exists. Existence does not depend on
+    /// flavor; the registered layout gckind completes the same struct
+    /// build `record_declaration` performs.
+    fn record_declaration_exists(&self, root: &str) -> bool {
+        let gckind = {
+            let registry_guard = self.struct_fields.borrow();
+            let registry = match registry_guard.as_ref() {
+                Some(registry) => registry,
+                None => return false,
+            };
+            let Some(identity) = struct_root_declaration_identity(registry, root) else {
+                return false;
+            };
+            if identity.layout_kind != crate::front::semantic::LayoutKind::Record {
+                return false;
+            }
+            let layouts_guard = self.struct_layouts.borrow();
+            let Some(layouts) = layouts_guard.as_ref() else {
+                return false;
+            };
+            match layouts.borrow().get(&identity.id) {
+                Some(layout) => layout.gckind,
+                None => return false,
+            }
+        };
+        self.record_declaration(root, gckind).is_some()
     }
 }
 
@@ -12784,6 +13000,29 @@ mod tests {
                 SomeValue::Integer(_)
             ),
             "qualified AtomicPtr<f64> is *mut f64"
+        );
+    }
+
+    #[test]
+    fn atomic_ptr_string_field_stays_nullable() {
+        let bk = bk();
+        let SomeValue::String(utf8) = bk.project_struct_field_type("AtomicPtr<Utf8Str>") else {
+            panic!("AtomicPtr<Utf8Str> must project to SomeString");
+        };
+        assert!(
+            utf8.inner.can_be_none,
+            "AtomicPtr<Utf8Str> is a nullable raw pointer"
+        );
+        let SomeValue::String(owned) = bk.project_struct_field_type("AtomicPtr<String>") else {
+            panic!("AtomicPtr<String> must project to SomeString");
+        };
+        assert!(
+            owned.inner.can_be_none,
+            "AtomicPtr<String> is a nullable raw pointer"
+        );
+        assert!(
+            !is_string_field_spelling("AtomicPtr<Utf8Str>"),
+            "AtomicPtr keeps the AtomicPtr arm"
         );
     }
 
@@ -21492,6 +21731,258 @@ mod tests {
     }
 
     #[test]
+    fn record_declaration_uses_record_flavor_for_field_carriers() {
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::{ClassIdentity, LayoutKind};
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let owner = "fixture::DecodeBuffer";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            owner.to_string(),
+            vec![
+                ("text".to_string(), "*mut Utf8Str".to_string()),
+                ("len".to_string(), "usize".to_string()),
+            ],
+        );
+        reg.class_identity.insert(
+            owner.to_string(),
+            Some(ClassIdentity::new(owner_id, owner, LayoutKind::Record)),
+        );
+        reg.exact_layout_ids.push(owner_id);
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "text".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "len".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let layouts = cc.struct_layouts_handle();
+        bk.set_struct_layouts(layouts.clone());
+
+        let gc_decl = bk
+            .record_declaration(owner, GcKind::Gc)
+            .expect("gc declaration");
+        let LowLevelType::Struct(gc_body) = gc_decl.object_type else {
+            panic!("gc declaration is a Struct, got {:?}", gc_decl.object_type);
+        };
+        assert_eq!(gc_body._gckind, GcKind::Gc);
+        assert_eq!(
+            gc_body.getattr_field_type("text").as_ref(),
+            Some(&*STRPTR),
+            "Gc flavor *mut Utf8Str is STRPTR"
+        );
+        assert_eq!(
+            gc_body.getattr_field_type("len"),
+            Some(LowLevelType::Unsigned)
+        );
+        let cached_after_gc = layouts
+            .borrow()
+            .get(&owner_id)
+            .expect("layout")
+            .ll_struct
+            .borrow()
+            .clone();
+        assert!(
+            cached_after_gc.is_none(),
+            "Gc flavor must not write layout.ll_struct"
+        );
+
+        let raw_decl = bk
+            .record_declaration(owner, GcKind::Raw)
+            .expect("raw declaration");
+        let LowLevelType::Struct(raw_body) = raw_decl.object_type else {
+            panic!(
+                "raw declaration is a Struct, got {:?}",
+                raw_decl.object_type
+            );
+        };
+        assert_eq!(raw_body._gckind, GcKind::Raw);
+        assert_eq!(
+            raw_body.getattr_field_type("text").as_ref(),
+            Some(&*STRPTR),
+            "Raw flavor *mut Utf8Str is STRPTR"
+        );
+        assert_eq!(
+            raw_body.getattr_field_type("len"),
+            Some(LowLevelType::Unsigned)
+        );
+        let cached_after_raw = layouts
+            .borrow()
+            .get(&owner_id)
+            .expect("layout")
+            .ll_struct
+            .borrow()
+            .clone()
+            .expect("Raw flavor caches ll_struct");
+        assert_eq!(cached_after_raw._gckind, GcKind::Raw);
+
+        let _ = bk
+            .record_declaration(owner, GcKind::Gc)
+            .expect("gc declaration after cache");
+        let cached_after_second_gc = layouts
+            .borrow()
+            .get(&owner_id)
+            .expect("layout")
+            .ll_struct
+            .borrow()
+            .clone()
+            .expect("cached Raw struct remains");
+        assert_eq!(
+            cached_after_second_gc._gckind,
+            GcKind::Raw,
+            "Gc flavor must not replace the cached ll_struct"
+        );
+    }
+
+    #[test]
+    fn record_declaration_flavor_override_keeps_nested_backref_registered_flavor() {
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::{ClassIdentity, LayoutKind};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GcKind, LowLevelType, PtrTarget, Struct,
+        };
+
+        let a = "fixture::CycleA";
+        let b = "fixture::CycleB";
+        let a_id = majit_ir::descr::StructId::from_canonical(a);
+        let b_id = majit_ir::descr::StructId::from_canonical(b);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (a.to_string(), Some(a_id)),
+                (b.to_string(), Some(b_id)),
+            ]));
+
+        let pointer_field_struct = |body: &Struct, field: &str| -> Struct {
+            let field_t = body
+                .getattr_field_type(field)
+                .unwrap_or_else(|| panic!("{field} field"));
+            let LowLevelType::Ptr(ptr) = field_t else {
+                panic!("{field} is Ptr, got {field_t:?}");
+            };
+            match ptr.TO {
+                PtrTarget::Struct(st) => st,
+                PtrTarget::ForwardReference(fwd) => match fwd.resolved() {
+                    Some(LowLevelType::Struct(st)) => *st,
+                    other => panic!("{field} ForwardReference resolves to Struct, got {other:?}"),
+                },
+                other => panic!("{field} is Ptr of a struct, got {other:?}"),
+            }
+        };
+
+        let raw_cycle_bookkeeper = || {
+            let bk = bk();
+            let mut reg = StructFieldRegistry::default();
+            reg.fields
+                .insert(a.to_string(), vec![("b".to_string(), format!("*mut {b}"))]);
+            reg.fields
+                .insert(b.to_string(), vec![("a".to_string(), format!("*mut {a}"))]);
+            reg.class_identity.insert(
+                a.to_string(),
+                Some(ClassIdentity::new(a_id, a, LayoutKind::Record)),
+            );
+            reg.class_identity.insert(
+                b.to_string(),
+                Some(ClassIdentity::new(b_id, b, LayoutKind::Record)),
+            );
+            reg.exact_layout_ids.push(a_id);
+            reg.exact_layout_ids.push(b_id);
+            reg.exact_layout_ids.sort_unstable();
+            bk.set_struct_fields(Rc::new(reg));
+
+            let mut cc = crate::call::CallControl::new();
+            for (owner_id, field_name) in [(a_id, "b"), (b_id, "a")] {
+                cc.set_struct_layout(
+                    owner_id,
+                    crate::call::StructLayout {
+                        size: 8,
+                        align: 8,
+                        gckind: GcKind::Raw,
+                        repr_transparent: false,
+                        fields: vec![crate::call::StructFieldLayout {
+                            name: field_name.into(),
+                            offset: 0,
+                            size: 8,
+                            flag: majit_ir::descr::ArrayFlag::Unsigned,
+                            field_type: majit_ir::value::Type::Int,
+                            rank: None,
+                        }],
+                        host: None,
+                        ll_struct: std::cell::RefCell::new(None),
+                        ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+                    },
+                );
+            }
+            let layouts = cc.struct_layouts_handle();
+            bk.set_struct_layouts(layouts.clone());
+            (bk, layouts)
+        };
+
+        let (bk_override, _layouts_override) = raw_cycle_bookkeeper();
+        let _ = bk_override
+            .record_declaration(a, GcKind::Gc)
+            .expect("gc declaration of A on a cold cache");
+        let b_after = bk_override
+            .record_declaration(b, GcKind::Raw)
+            .expect("B with registered flavor after A Gc override");
+        let LowLevelType::Struct(b_after_body) = b_after.object_type else {
+            panic!("B declaration is a Struct, got {:?}", b_after.object_type);
+        };
+        let a_from_b_after = pointer_field_struct(&b_after_body, "a");
+        assert_eq!(
+            a_from_b_after._gckind,
+            GcKind::Raw,
+            "B.a stays Ptr of the registered Raw A"
+        );
+        assert_eq!(a_from_b_after._name.as_str(), a);
+
+        let (bk_first, _layouts_first) = raw_cycle_bookkeeper();
+        let b_first = bk_first
+            .record_declaration(b, GcKind::Raw)
+            .expect("B built first with registered flavor");
+        let LowLevelType::Struct(b_first_body) = b_first.object_type else {
+            panic!("B declaration is a Struct, got {:?}", b_first.object_type);
+        };
+        let a_from_b_first = pointer_field_struct(&b_first_body, "a");
+        assert_eq!(a_from_b_first._gckind, a_from_b_after._gckind);
+        assert_eq!(a_from_b_first._name, a_from_b_after._name);
+    }
+
+    #[test]
     fn option_some_payload_of_pointer_raw_struct_stays_ptr() {
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
@@ -25812,6 +26303,372 @@ mod tests {
             st._name
         );
         assert_eq!(st._gckind, GcKind::Raw);
+    }
+
+    const GC_STRING_FAMILY_FIELD_SPELLINGS: &[&str] = &[
+        "String",
+        "string::String",
+        "alloc::string::String",
+        "&str",
+        "&'static str",
+        "&'a str",
+        "*mut String",
+        "Box<str>",
+        "Option<String>",
+        "Cow<'static, str>",
+        "Wtf8Buf",
+    ];
+
+    fn empty_field_spelling_ctx() -> (
+        crate::front::StructFieldRegistry,
+        crate::codewriter::call::StructLayoutTable,
+        std::collections::HashMap<
+            (
+                String,
+                crate::translator::rtyper::lltypesystem::lltype::GcKind,
+            ),
+            crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
+        >,
+    ) {
+        (
+            crate::front::StructFieldRegistry::default(),
+            crate::codewriter::call::StructLayoutTable::default(),
+            std::collections::HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn option_keeps_tag_for_raw_and_nested_payloads() {
+        for spelling in ["Option<*mut T>", "Option<*const u8>", "Option<Option<&T>>"] {
+            assert!(
+                option_keeps_tag(spelling),
+                "{spelling}: raw-pointer or nested Option keeps a tag"
+            );
+        }
+        for spelling in [
+            "Option<&T>",
+            "Option<Box<T>>",
+            "Option<NonNull<T>>",
+            "*mut T",
+            "T",
+        ] {
+            assert!(
+                !option_keeps_tag(spelling),
+                "{spelling}: not a tagged Option payload"
+            );
+        }
+    }
+
+    #[test]
+    fn option_raw_struct_ptr_field_is_not_one_word_ptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        let field_t = field_spelling_lltype(
+            &reg,
+            &layouts,
+            "Option<*mut SomeStruct>",
+            GcKind::Gc,
+            0,
+            &mut building,
+        );
+        assert!(
+            !matches!(field_t, LowLevelType::Ptr(_)),
+            "Option<*mut SomeStruct> is not one-word Ptr, got {field_t:?}"
+        );
+    }
+
+    #[test]
+    fn gc_record_str_layout_pointer_fields_declare_strptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for spelling in [
+            "*mut Utf8Str",
+            "*const Utf8Str",
+            "&Utf8Str",
+            "&'static Utf8Str",
+            "*mut BytesBlock",
+            "Option<&Utf8Str>",
+            "Option<Box<Utf8Str>>",
+            "Option<NonNull<Utf8Str>>",
+            "Box<Utf8Str>",
+            "*mut unicodeobject::Utf8Str",
+            "*mut pyre_object::unicodeobject::Utf8Str",
+            "*const crate::unicodeobject::Utf8Str",
+            "&pyre_object::bytesobject::BytesBlock",
+            "*const UnicodeValueStorage",
+            "*const LowlevelStringHeader",
+            "Option<&unicodeobject::Utf8Str>",
+        ] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_eq!(
+                field_t, *STRPTR,
+                "{spelling}: GC STR-layout pointer field is STRPTR (`rstr.py` StringRepr.lowleveltype)"
+            );
+        }
+        let double_ptr = field_spelling_lltype(
+            &reg,
+            &layouts,
+            "*mut *mut String",
+            GcKind::Gc,
+            0,
+            &mut building,
+        );
+        assert_ne!(
+            double_ptr, *STRPTR,
+            "*mut *mut String is a slot, not STRPTR"
+        );
+    }
+
+    #[test]
+    fn gc_record_native_string_storage_is_not_strptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for spelling in [
+            "String",
+            "str",
+            "&str",
+            "&'static str",
+            "Box<str>",
+            "Option<String>",
+            "Option<&str>",
+            "Cow<'static, str>",
+            "*mut String",
+            "Utf8Str",
+            "*const str",
+            "*mut str",
+            "Option<*mut Utf8Str>",
+            "Option<*const BytesBlock>",
+            "Option<Option<&Utf8Str>>",
+            "Option<Option<Box<Utf8Str>>>",
+            "*mut Wtf8Buf",
+            "&Wtf8Buf",
+            "*const rustpython_wtf8::Wtf8Buf",
+            "&Wtf8",
+            "*const Wtf8",
+            "*mut other::Utf8Str",
+            "*mut celldict::StrKey",
+        ] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: native string storage is not STRPTR"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_record_nested_option_string_is_not_strptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        let nested = field_spelling_lltype(
+            &reg,
+            &layouts,
+            "Option<Option<String>>",
+            GcKind::Gc,
+            0,
+            &mut building,
+        );
+        assert_ne!(nested, *STRPTR, "Option<Option<String>> is not STRPTR");
+        for spelling in ["Option<String>", "Option<&str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: native string Option is not STRPTR"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_record_fat_raw_string_pointer_keeps_two_word_carrier() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for spelling in ["*const str", "*mut str", "Option<*const str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: fat raw string pointer is not STRPTR"
+            );
+            assert!(
+                matches!(field_t, LowLevelType::Struct(_)),
+                "{spelling}: fat raw string pointer is the two-word struct, got {field_t:?}"
+            );
+        }
+        for spelling in ["*mut String", "&str", "Box<str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: native string storage is not STRPTR"
+            );
+        }
+        for spelling in ["&str", "Box<str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert!(
+                matches!(field_t, LowLevelType::Struct(_)),
+                "{spelling}: fat native string field is the two-word struct, got {field_t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_record_string_fields_keep_physical_carrier() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for spelling in ["&str", "Box<str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Raw, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: raw owner keeps the fat physical carrier"
+            );
+            assert!(
+                matches!(field_t, LowLevelType::Struct(_)),
+                "{spelling}: raw fat string field is the two-word struct, got {field_t:?}"
+            );
+        }
+        for spelling in ["String", "Utf8Str", "*mut String"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Raw, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: raw owner keeps native string storage"
+            );
+        }
+        let utf8_ptr = field_spelling_lltype(
+            &reg,
+            &layouts,
+            "*mut Utf8Str",
+            GcKind::Raw,
+            0,
+            &mut building,
+        );
+        assert_eq!(
+            utf8_ptr, *STRPTR,
+            "*mut Utf8Str: raw owner thin STR-layout pointer is STRPTR"
+        );
+    }
+
+    #[test]
+    fn string_field_predicate_matches_annotation() {
+        let bk = bk();
+        for spelling in GC_STRING_FAMILY_FIELD_SPELLINGS {
+            assert!(
+                matches!(bk.project_struct_field_type(spelling), SomeValue::String(_)),
+                "{spelling}: annotation is SomeString (`rstr.py` one string type)"
+            );
+            let predicate = is_string_field_spelling(spelling)
+                || crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"])
+                    .is_some_and(is_string_field_spelling);
+            assert!(
+                predicate,
+                "{spelling}: is_string_field_spelling agrees with SomeString"
+            );
+        }
+        for spelling in [
+            "*mut Utf8Str",
+            "*const Utf8Str",
+            "&Utf8Str",
+            "&'static Utf8Str",
+            "*mut BytesBlock",
+            "Option<&Utf8Str>",
+            "Box<Utf8Str>",
+            "*mut unicodeobject::Utf8Str",
+            "*mut pyre_object::unicodeobject::Utf8Str",
+            "*const crate::unicodeobject::Utf8Str",
+            "&pyre_object::bytesobject::BytesBlock",
+            "*const UnicodeValueStorage",
+            "*const LowlevelStringHeader",
+            "Option<&unicodeobject::Utf8Str>",
+        ] {
+            assert!(
+                string_family_gc_field_declares_strptr(spelling),
+                "{spelling}: declared side accepts a thin STR-layout pointer"
+            );
+            let annotation_side = is_string_field_spelling(spelling)
+                || crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"])
+                    .is_some_and(is_string_field_spelling);
+            assert!(
+                annotation_side,
+                "{spelling}: declared STRPTR spelling is a subset of is_string_field_spelling"
+            );
+        }
+        for spelling in ["String", "&str", "Box<str>"] {
+            assert!(
+                matches!(bk.project_struct_field_type(spelling), SomeValue::String(_)),
+                "{spelling}: annotation is SomeString"
+            );
+            assert!(
+                is_string_field_spelling(spelling),
+                "{spelling}: annotation-side string field"
+            );
+            assert!(
+                !string_family_gc_field_declares_strptr(spelling),
+                "{spelling}: native string storage is annotation-only"
+            );
+        }
+        assert!(
+            !is_string_field_spelling("&&str"),
+            "&&str peels one pointer and the remaining pointer is not a string"
+        );
+        assert!(
+            !is_string_field_spelling("*mut *mut String"),
+            "*mut *mut String peels one pointer and the remaining pointer is not a string"
+        );
+    }
+
+    #[test]
+    fn string_field_spelling_does_not_peel_refcounted_handles() {
+        for spelling in [
+            "Arc<Utf8Str>",
+            "alloc::sync::Arc<Utf8Str>",
+            "Rc<String>",
+            "alloc::rc::Rc<String>",
+            "AtomicPtr<Utf8Str>",
+            "NonNull<Utf8Str>",
+        ] {
+            assert!(
+                !is_string_field_spelling(spelling),
+                "{spelling}: Arc/Rc/AtomicPtr/NonNull keep their own arms"
+            );
+        }
+        assert!(
+            !struct_root_is_string_family("Arc<Utf8Str>"),
+            "Arc<Utf8Str> is the refcount header, not STR"
+        );
+        assert!(
+            !struct_root_is_string_family("alloc::rc::Rc<String>"),
+            "Rc<String> is the refcount header, not STR"
+        );
+        for spelling in [
+            "&str",
+            "&'static str",
+            "*mut Utf8Str",
+            "Box<str>",
+            "alloc::boxed::Box<str>",
+            "String",
+            "Utf8Str",
+        ] {
+            assert!(
+                is_string_field_spelling(spelling),
+                "{spelling}: one pointer peel or string leaf"
+            );
+        }
     }
 
     #[test]

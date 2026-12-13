@@ -2955,8 +2955,11 @@ impl ClassDef {
 
     pub(crate) fn record_declaration(
         &self,
+        flavor: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     ) -> Option<crate::annotator::bookkeeper::RecordDeclaration> {
-        self.bookkeeper.upgrade()?.record_declaration(&self.name)
+        self.bookkeeper
+            .upgrade()?
+            .record_declaration(&self.name, flavor)
     }
 
     /// RPython `ClassDef.getmro(self)` (classdesc.py).
