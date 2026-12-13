@@ -11902,7 +11902,11 @@ impl<'a> Lowering<'a> {
     ///
     /// `description.py` `ClassDesc.lookup` / `MethodDesc`: rustc has
     /// already selected the impl, so the call is that impl's graph.
-    /// Specialization identity is impl + method generics merged
+    /// A provided default is still that class's method
+    /// (`specialize_argtype`): `trait_impl_method` supplies Self and
+    /// the TraitSelf clause so `substituted_unstructured` rewrites
+    /// `self.method()` to the impl override. Specialization identity is
+    /// those args merged with the call's method generics
     /// (`FunctionDesc.cachedgraph` / `recursivecall`); the same
     /// `SpecRequest` / `spec_leaf` names the graph return inference
     /// analyzed and the emitted target (`rpbc.py` call family).
