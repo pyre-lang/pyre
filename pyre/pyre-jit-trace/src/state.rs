@@ -3323,14 +3323,30 @@ pub(crate) fn stack_depth_at_resume_live(
     published_depth: usize,
 ) -> usize {
     // After-pops and the trailing after-call `-live-` of the same residual
-    // (`handle_residual_call`) keep dests in registers. Predecessor pcdep
-    // still reports the opcode-entry (pre-pop) depth; the vable window is
-    // the slots still below those dests (`get_list_of_active_boxes`).
+    // (`handle_residual_call`) keep dests in registers, so the vable window
+    // is the slots still below those dests (`get_list_of_active_boxes`). At
+    // after-pops the predecessor pcdep reports the opcode-entry (pre-pop)
+    // depth. The trailing after-call `-live-` is keyed to the opcode's
+    // fallthrough, whose depth already counts the pushed result, but the
+    // result is still a register there (`pyopcode.py` `call_function`
+    // pushes after `call_args` returns): read the opcode-entry depth at the
+    // residual's after-pops marker instead.
     if !resume_pc_hides_pop_dests(jitcode_index, jit_pc) {
         return published_depth;
     }
+    let entry_depth = if resume_pc_is_after_pops(jitcode_index, jit_pc) {
+        published_depth
+    } else {
+        pyjitcode_for_jitcode_index(jitcode_index)
+            .and_then(|pjc| {
+                let marker =
+                    crate::jitcode_dispatch::after_pops_of_trailing_live(&pjc, jit_pc as usize)?;
+                pjc.depth_for_jitcode_pc_pred(marker).map(usize::from)
+            })
+            .unwrap_or(published_depth)
+    };
     let n_pops = leftover_pop_slot_colors(jitcode_index, jit_pc as usize).len();
-    published_depth.saturating_sub(n_pops)
+    entry_depth.saturating_sub(n_pops)
 }
 
 /// Encode-side color→slot map. After pops a dest color must not name the
