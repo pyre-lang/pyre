@@ -3171,6 +3171,10 @@ fn new_root_typeobject(name: &str, init: fn(PyObjectRef)) -> PyObjectRef {
 /// classes live on `_sre`.  A translated startup does not initialize an
 /// unimported mixed module, so these type objects are not part of
 /// `init_typeobjects`.
+/// Builds the type objects once (`TypeCache.build`, `@not_rpython`;
+/// `W_TypeObject.__init__` is `@dont_look_inside`): residual, never traced.
+/// Its `static ONCE` has no static-address lane.
+#[majit_macros::dont_look_inside]
 pub fn ensure_sre_typeobjects() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -3242,6 +3246,10 @@ pub fn ensure_sre_typeobjects() {
 
 /// `pypy/module/array/interp_array.py` `W_Array.typedef`.  The module
 /// installs the type; empty startup does not import `array`.
+/// Builds the type objects once (`TypeCache.build`, `@not_rpython`;
+/// `W_TypeObject.__init__` is `@dont_look_inside`): residual, never traced.
+/// Its `static ONCE` has no static-address lane.
+#[majit_macros::dont_look_inside]
 pub fn ensure_array_typeobjects() {
     use std::sync::Once;
     // Hooks arrive with pyre-module.  A core build has none; do not latch
@@ -3293,6 +3301,10 @@ pub fn ensure_array_typeobjects() {
 /// `W_Count.typedef` (and the sibling classes) live on that module.  A
 /// translated startup does not initialize an unimported mixed module, so
 /// these type objects are not part of `init_typeobjects`.
+/// Builds the type objects once (`TypeCache.build`, `@not_rpython`;
+/// `W_TypeObject.__init__` is `@dont_look_inside`): residual, never traced.
+/// Its `static ONCE` has no static-address lane.
+#[majit_macros::dont_look_inside]
 pub fn ensure_itertools_typeobjects() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
