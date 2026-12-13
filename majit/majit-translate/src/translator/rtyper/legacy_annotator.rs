@@ -1034,7 +1034,39 @@ fn bind_link_arg(
             }
         }
     }
+    if let LinkArg::Const(c) = src
+        && is_integer_constant(&c.value)
+    {
+        // `annrpython.py annotation`: a Constant is
+        // `bookkeeper.immutablevalue(arg.value)`, which also rejects a
+        // prebuilt long outside the machine range.
+        let bk = match bookkeeper {
+            Some(bk) => bk,
+            None => owned_bk.get_or_insert_with(|| Rc::new(Bookkeeper::new())),
+        };
+        let incoming = bk
+            .immutablevalue(&c.value)
+            .map_err(|e| TyperError::message(e.to_string()))?;
+        return merge_binding(dst, Incoming::Annotation(Rc::new(incoming)), bookkeeper);
+    }
     merge_binding(dst, incoming_from_link_arg(src, bookkeeper), bookkeeper)
+}
+
+/// The `bool` / `int` / `r_uint` / `long` / `rarithmetic` integer
+/// constants `bookkeeper.py immutablevalue` annotates as `SomeBool` /
+/// `SomeInteger`. A float constant stays on the flat path: `merge_binding`
+/// has no float-family union, so `SomeFloat` would be flattened anyway.
+fn is_integer_constant(value: &ConstValue) -> bool {
+    matches!(
+        value,
+        ConstValue::Bool(_)
+            | ConstValue::Int(_)
+            | ConstValue::UInt(_)
+            | ConstValue::Int128(_)
+            | ConstValue::UInt128(_)
+            | ConstValue::Long(_)
+            | ConstValue::RInt(..)
+    )
 }
 
 /// `annrpython.py follow_link` / `mergeinputargs` union the source's
@@ -1042,8 +1074,8 @@ fn bind_link_arg(
 /// is `SomeNone`. A `ByteStr` / `UniStr` constant is
 /// `bookkeeper.py immutablevalue` `issubclass(tp, str)` → `SomeString` /
 /// `SomeChar` when a bookkeeper is available; otherwise flat `Str`.
-/// `ConstValue::Int` / `UInt` go through `immutablevalue` the same way
-/// (`bookkeeper.py immutablevalue(int)` → `SomeInteger(nonneg = x >= 0)`).
+/// Integer constants never reach here: `bind_link_arg` sends them
+/// through `immutablevalue`.
 fn incoming_from_link_arg(src: &LinkArg, bookkeeper: Option<&Rc<Bookkeeper>>) -> Incoming {
     match src {
         LinkArg::Value(v) => match v.annotation.borrow().as_ref() {
@@ -1055,14 +1087,6 @@ fn incoming_from_link_arg(src: &LinkArg, bookkeeper: Option<&Rc<Bookkeeper>>) ->
         }
         LinkArg::Const(c) if matches!(c.value, ConstValue::ByteStr(_) | ConstValue::UniStr(_)) => {
             str_const_incoming(&c.value, bookkeeper)
-        }
-        LinkArg::Const(c)
-            if matches!(
-                c.value,
-                ConstValue::Int(_) | ConstValue::UInt(_) | ConstValue::Bool(_)
-            ) =>
-        {
-            integer_const_incoming(&c.value, bookkeeper)
         }
         LinkArg::Const(c) => Incoming::Flat(const_value_type(&c.value)),
     }
@@ -6978,6 +7002,52 @@ mod tests {
             other => panic!("phi is SomeInteger unsigned, got {other:?}"),
         }
         assert_eq!(read_binding(&phi), ValueType::Unsigned);
+    }
+
+    #[test]
+    fn link_integer_constants_go_through_immutablevalue() {
+        // `annrpython.py annotation`: a link Constant is
+        // `bookkeeper.immutablevalue(value)`. A machine-range long is
+        // `SomeInteger(nonneg = x >= 0)` holding `int(x)`; a larger one
+        // raises "seeing a prebuilt long".
+        use crate::flowspace::model::Constant;
+        let link_const = |value: ConstValue| {
+            let mut graph = FunctionGraph::new("link_numeric_const");
+            let (join, phi_args) = graph.create_block_with_arg_vars(1);
+            let phi = phi_args[0].clone();
+            graph.set_goto_mixed(
+                graph.startblock,
+                join,
+                vec![LinkArg::Const(Constant::new(value))],
+            );
+            graph.set_return(join, Some(phi.clone()));
+            (annotate_inner(&graph, None), phi)
+        };
+        use malachite_bigint::BigInt;
+        let (res, phi) = link_const(ConstValue::Long(BigInt::from(5)));
+        res.expect("Long(5) is a machine int");
+        match read_binding_some(&phi).as_deref() {
+            Some(s @ SomeValue::Integer(i)) => {
+                assert!(i.nonneg && !i.unsigned, "Long(5) is a nonneg int: {i:?}");
+                assert_eq!(s.const_(), Some(&ConstValue::Int(5)));
+            }
+            other => panic!("Long(5) is SomeInteger, got {other:?}"),
+        }
+        let (res, phi) = link_const(ConstValue::Int128(-2));
+        res.expect("i128 constant");
+        match read_binding_some(&phi).as_deref() {
+            Some(s @ SomeValue::Integer(i)) => {
+                assert!(!i.nonneg, "Int128(-2) is signed: {i:?}");
+                assert_eq!(s.const_(), Some(&ConstValue::Int128(-2)));
+            }
+            other => panic!("Int128 is SomeInteger, got {other:?}"),
+        }
+        let (res, _) = link_const(ConstValue::Long(BigInt::from(u64::MAX)));
+        let err = res.expect_err("a long past maxint is rejected");
+        assert!(
+            err.to_string().contains("seeing a prebuilt long"),
+            "error: {err}"
+        );
     }
 
     #[test]
