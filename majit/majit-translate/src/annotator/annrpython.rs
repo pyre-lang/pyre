@@ -398,7 +398,7 @@ fn visit_block_bound_variables(block: &Block, mut visit: impl FnMut(&Variable)) 
 /// Best-effort under `try_borrow`: a panic that unwinds while a cell
 /// is borrowed degrades to a leak rather than an abort-during-unwind
 /// double-borrow.
-fn clear_block_bindings(block: &BlockRef) {
+pub(crate) fn clear_block_bindings(block: &BlockRef) {
     let Ok(blk) = block.try_borrow() else {
         return;
     };
@@ -947,13 +947,17 @@ impl RPythonAnnotator {
             if let Some(s_old) = annotation_ref.as_ref()
                 && !s_value.contains(s_old)
             {
-                // A pyre-only discriminant refinement can name two variant
-                // classes that do not contain each other (`Result::Ok`
-                // versus `Result<T,E>::Ok`).  Their integer union drops the
-                // arm whose payloads do not meet, and that join contains
-                // the old binding.  Store the join.  A union that fails, or
-                // a join that still does not contain the old value, is the
-                // upstream assert.
+                // Dual-gate eviction still leaves some inputargs bound
+                // when the block is missing from `annotated`
+                // (`AddedBlocksGuard` / `raise_if_subject_blocked`
+                // skip `clear_block_bindings` on `fixed_graphs`;
+                // `seed_variable` copies leftover cells off a source
+                // that `annotate_with_bookkeeper` already wrote).
+                // `bindinputargs` (`annrpython.py`) then
+                // `setbinding`s a non-null cell over a nullable
+                // leftover. Store the join until those paths clear.
+                // A union that fails, or a join that still does not
+                // contain the old value, is the upstream assert.
                 let _guard = super::listdef::SideEffectFreeGuard::enter();
                 let widened = super::model::union(&s_value, s_old)
                     .ok()
@@ -2656,19 +2660,22 @@ impl RPythonAnnotator {
             );
             for (a, cell) in blk.inputargs.iter_mut().zip(inputcells.iter()) {
                 if let Hlvalue::Variable(v) = a {
-                    // `annrpython.py` calls `setbinding(a,
-                    // cell)` unconditionally.  When `cell is None`
-                    // and `arg.annotation` is already set, upstream
-                    // crashes with `AttributeError: 'NoneType' object
-                    // has no attribute 'contains'` inside
-                    // `setbinding` — Python's lattice contract that
-                    // an existing binding can only widen.  Match that
-                    // fail-loud: an existing annotation cannot be
-                    // bound to None.  When the existing slot is
-                    // already None we leave it alone (no-op
+                    // `annrpython.py` `bindinputargs`:
+                    // `self.setbinding(a, cell)` on first visit, when
+                    // the arg is unbound. Dual-gate eviction must
+                    // `clear_block_bindings` so this path never sees a
+                    // leftover cell.
+                    // When `cell is None` and `arg.annotation` is
+                    // already set, upstream crashes with
+                    // `AttributeError: 'NoneType' object has no
+                    // attribute 'contains'` inside `setbinding`.
+                    // Match that fail-loud.  When the existing slot
+                    // is already None we leave it alone (no-op
                     // `arg.annotation = None`).
                     match cell {
-                        Some(cell) => self.setbinding(v, cell.clone()),
+                        Some(cell) => {
+                            self.setbinding(v, cell.clone());
+                        }
                         None => {
                             let annot = v.annotation.borrow();
                             assert!(
@@ -3792,6 +3799,65 @@ mod tests {
             }
         };
         assert!(matches!(bound, Some(SomeValue::Float(_))));
+    }
+
+    #[test]
+    fn uncommitted_scope_clears_inputarg_so_bindinputargs_can_reseed() {
+        use super::super::model::SomeInstance;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let classdef = bk
+            .getuniqueclassdef(&bk.intern_class_by_qualname("Cls"))
+            .expect("Cls");
+        let graph = mk_graph("g", 1);
+        let startblock = graph.borrow().startblock.clone();
+        let nullable = SomeValue::Instance(SomeInstance::new(
+            Some(classdef.clone()),
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        let non_null = SomeValue::Instance(SomeInstance::new(
+            Some(classdef),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        {
+            let _guard = ann.enter_added_blocks_scope();
+            ann.addpendingblock(&graph, &startblock, &[Some(nullable)]);
+            let bound = {
+                let blk = startblock.borrow();
+                match &blk.inputargs[0] {
+                    Hlvalue::Variable(v) => v.annotation.borrow().is_some(),
+                    _ => false,
+                }
+            };
+            assert!(bound, "first visit must bind the nullable cell");
+        }
+        {
+            let blk = startblock.borrow();
+            match &blk.inputargs[0] {
+                Hlvalue::Variable(v) => assert!(
+                    v.annotation.borrow().is_none(),
+                    "uncommitted AddedBlocksGuard must clear_block_bindings"
+                ),
+                _ => panic!("expected variable inputarg"),
+            }
+        }
+        ann.addpendingblock(&graph, &startblock, &[Some(non_null)]);
+        let bound = {
+            let blk = startblock.borrow();
+            match &blk.inputargs[0] {
+                Hlvalue::Variable(v) => v.annotation.borrow().as_ref().map(|rc| (**rc).clone()),
+                _ => None,
+            }
+        };
+        match bound {
+            Some(SomeValue::Instance(inst)) => assert!(
+                !inst.can_be_none,
+                "cleared first visit must take the non-null cell"
+            ),
+            other => panic!("expected instance, got {other:?}"),
+        }
     }
 
     #[test]

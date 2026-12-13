@@ -26441,6 +26441,22 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
         owner_classdef.borrow().attrs.contains_key("value"),
         "Owner.value FORCE attribute exists; owner_key={owner_key}"
     );
+    // `seed_variable` copies `Variable.annotation` onto the twin
+    // (`flowspace_adapter.rs`). `bindinputargs` (`annrpython.py`)
+    // assumes unbound args on first visit, so lift before the
+    // legacy annotate that writes those cells.
+    let registry = CallRegistry::new(ann.bookkeeper.clone());
+    let spec_sig = Signature::new(vec!["residual".into()], None, None);
+    let spec_py = lift_callee_to_pygraph(&spec_graph, spec_sig.clone(), &registry)
+        .unwrap_or_else(|e| panic!("lift_callee from_residual spec: {e}; {spec_dump}"));
+    let spec_key = if spec_fn.harvest_segments.is_empty() {
+        FunctionPathKey::from_segments(spec_fn.call_segments.iter().cloned())
+    } else {
+        FunctionPathKey::from_segments(spec_fn.harvest_segments.iter().cloned())
+    };
+    registry.register_callee(spec_key, spec_sig, spec_py);
+    let lifted = function_graph_to_flowspace(&getter_graph, &registry)
+        .unwrap_or_else(|e| panic!("lift get_slot: {e:?}; {slot_dump} spec={spec_dump}"));
     crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(
         &spec_graph,
         Some(&ann.bookkeeper),
@@ -26473,18 +26489,6 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
         "legacy get_slot return is SomePtr/SomeInteriorPtr/SomeInstance of the parent, got {:?}; dump={slot_dump}",
         getter_return.annotation.borrow()
     );
-    let registry = CallRegistry::new(ann.bookkeeper.clone());
-    let spec_sig = Signature::new(vec!["residual".into()], None, None);
-    let spec_py = lift_callee_to_pygraph(&spec_graph, spec_sig.clone(), &registry)
-        .unwrap_or_else(|e| panic!("lift_callee from_residual spec: {e}; {spec_dump}"));
-    let spec_key = if spec_fn.harvest_segments.is_empty() {
-        FunctionPathKey::from_segments(spec_fn.call_segments.iter().cloned())
-    } else {
-        FunctionPathKey::from_segments(spec_fn.harvest_segments.iter().cloned())
-    };
-    registry.register_callee(spec_key, spec_sig, spec_py);
-    let lifted = function_graph_to_flowspace(&getter_graph, &registry)
-        .unwrap_or_else(|e| panic!("lift get_slot: {e:?}; {slot_dump} spec={spec_dump}"));
     crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
     let cells = derive_subject_inputcells(&getter_graph, Some(&ann.bookkeeper))
         .unwrap_or_else(|e| panic!("get_slot inputcells: {e:?}; {slot_dump}"));

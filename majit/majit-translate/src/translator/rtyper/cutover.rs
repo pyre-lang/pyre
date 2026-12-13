@@ -568,6 +568,29 @@ impl SubjectSessionSnapshot {
     }
 }
 
+/// Blocks whose annotator rows `unpoison_failed_subject_callees` drops.
+///
+/// `FunctionGraph.iterblocks` (`model.py`) walks from `startblock`
+/// along `Link.target`, so the eagerly-created `exceptblock` /
+/// `returnblock` (`FunctionGraph.__init__`) are absent until a raise
+/// or return link reaches them. `drive_lifted_subject` still inserts
+/// `exceptblock` into `annotated` so `specialize_more_blocks` can
+/// walk it; eviction that uses only `iterblocks` would leave those
+/// inputargs bound after the graph leaves `fixed_graphs`, and the
+/// next subject's `bindinputargs` would hit `setbinding` over a
+/// leftover cell (`annrpython.py` `bindinputargs` assumes unbound
+/// args on first visit).
+fn blocks_evicted_with_graph(stale: &GraphRef) -> Vec<BlockRef> {
+    let g = stale.borrow();
+    let mut blocks = g.iterblocks();
+    for extra in [g.returnblock.clone(), g.exceptblock.clone()] {
+        if !blocks.iter().any(|b| Rc::ptr_eq(b, &extra)) {
+            blocks.push(extra);
+        }
+    }
+    blocks
+}
+
 fn unpoison_failed_subject_callees(
     call_registry: &CallRegistry,
     session_at_entry: &SubjectSessionSnapshot,
@@ -602,7 +625,7 @@ fn unpoison_failed_subject_callees(
 
     for (gkey, stale) in stale_graphs {
         annotator.fixed_graphs.borrow_mut().shift_remove(&gkey);
-        let stale_blocks = stale.borrow().iterblocks();
+        let stale_blocks = blocks_evicted_with_graph(&stale);
         let stale_block_keys: HashSet<crate::flowspace::model::BlockKey> = stale_blocks
             .iter()
             .map(crate::flowspace::model::BlockKey::of)
@@ -614,6 +637,16 @@ fn unpoison_failed_subject_callees(
             annotator.blocked_blocks.borrow_mut().shift_remove(&bkey);
             annotator.failed_blocks.borrow_mut().shift_remove(&bkey);
             rtyper.already_seen.borrow_mut().shift_remove(&bkey);
+            // Phase A replaces the poisoned graph. Bindings stay only
+            // while the graph remains in `fixed_graphs` (the
+            // `addpendingblock` fixed-graph arm). After the un-fix,
+            // `clear_block_bindings` restores the unbound first-visit
+            // state `bindinputargs` (`annrpython.py`) assumes.
+            // Phase B (`replace_cache = false`) keeps getargs bound
+            // for `lltype.getfunctionptr`.
+            if replace_cache {
+                crate::annotator::annrpython::clear_block_bindings(block);
+            }
         }
         for generation in annotator.genpendingblocks.borrow_mut().iter_mut() {
             generation.retain(|bkey, _| !stale_block_keys.contains(bkey));
@@ -25806,6 +25839,127 @@ mod tests {
                 .contains_key(&GraphKey::of(&stale)),
             "the failed graph must leave fixed_graphs"
         );
+    }
+
+    #[test]
+    fn phase_a_unpoison_clears_exceptblock_so_bindinputargs_can_reseed() {
+        let _lock = anchor_lock();
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::SomeInstance;
+        use crate::flowspace::model::GraphKey;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+
+        let mut source = LegacyGraph::new("cleared_callee");
+        let vars = mint_vars(&mut source, 2);
+        let value = vars[1].clone();
+        source.blocks = vec![
+            Block {
+                id: source.startblock,
+                inputargs: block_inputargs(&vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(value.clone())],
+                    source.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            },
+            Block {
+                id: source.returnblock,
+                inputargs: block_inputargs(&vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            },
+        ];
+        setbinding(&value, ValueType::Int);
+
+        let registry = CallRegistry::new(Rc::new(Bookkeeper::new()));
+        let signature =
+            crate::flowspace::argument::Signature::new(vec!["arg0".to_string()], None, None);
+        let lifted = lift_callee_to_pygraph(&source, signature.clone(), &registry)
+            .expect("callee must lift");
+        let stale = lifted.graph.clone();
+        registry.register_callee(
+            FunctionPathKey::from_segments(["cleared_callee"]),
+            signature,
+            lifted,
+        );
+        let (annotator, _) = registry.ensure_session().expect("session must initialize");
+        let exceptblock = stale.borrow().exceptblock.clone();
+        let exc_class = HOST_ENV
+            .lookup_builtin("Exception")
+            .expect("HOST_ENV missing Exception");
+        let exc_cd = annotator
+            .bookkeeper
+            .getuniqueclassdef(&exc_class)
+            .expect("Exception classdef");
+        {
+            let mut ex = exceptblock.borrow_mut();
+            if let Hlvalue::Variable(v) = &mut ex.inputargs[1] {
+                annotator.setbinding(
+                    v,
+                    SomeValue::Instance(SomeInstance::new(
+                        Some(exc_cd.clone()),
+                        true,
+                        Default::default(),
+                    )),
+                );
+            }
+        }
+        let session_at_entry = SubjectSessionSnapshot::capture_fixed_only(&registry);
+        annotator
+            .fixed_graphs
+            .borrow_mut()
+            .insert(GraphKey::of(&stale), stale.clone());
+
+        unpoison_failed_subject_callees(
+            &registry,
+            &session_at_entry,
+            &crate::codewriter::call::GraphStore::default(),
+            true,
+        );
+
+        {
+            let ex = exceptblock.borrow();
+            match &ex.inputargs[1] {
+                Hlvalue::Variable(v) => assert!(
+                    v.annotation.borrow().is_none(),
+                    "Phase A unpoison must clear exceptblock evalue (iterblocks misses it)"
+                ),
+                _ => panic!("exceptblock.inputargs[1]"),
+            }
+        }
+
+        annotator.addpendingblock(
+            &stale,
+            &exceptblock,
+            &[
+                None,
+                Some(SomeValue::Instance(SomeInstance::new(
+                    Some(exc_cd),
+                    false,
+                    Default::default(),
+                ))),
+            ],
+        );
+        let bound = {
+            let ex = exceptblock.borrow();
+            match &ex.inputargs[1] {
+                Hlvalue::Variable(v) => v.annotation.borrow().as_ref().map(|rc| (**rc).clone()),
+                _ => None,
+            }
+        };
+        match bound {
+            Some(SomeValue::Instance(inst)) => assert!(
+                !inst.can_be_none,
+                "cleared exceptblock must take the non-null Exception cell"
+            ),
+            other => panic!("expected non-null Exception, got {other:?}"),
+        }
     }
 
     // There is no program-wide annotator pre-pass to test: per-session
