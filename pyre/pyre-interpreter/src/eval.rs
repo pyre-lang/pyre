@@ -88,15 +88,17 @@ impl Drop for CurrentFrameGuard {
         // Read forwarded values from the shadow stack before pop_to so we
         // observe any in-place updates the GC may have made.
         let previous = majit_gc::shadow_stack::get(self.save_point);
-        let previous_ec_top = self
-            .ec_top_root_index
-            .map(majit_gc::shadow_stack::get)
-            .unwrap_or(majit_ir::GcRef::NULL);
+        // A direct call: `shadow_stack::get` is an external declaration
+        // with no graph, so it cannot travel as a function value.
+        let previous_ec_top: *mut PyFrame = match self.ec_top_root_index {
+            Some(index) => majit_gc::shadow_stack::get(index).0 as *mut PyFrame,
+            None => std::ptr::null_mut(),
+        };
         majit_gc::shadow_stack::pop_to(self.save_point);
-        CURRENT_FRAME.with(|current| current.set(previous.0 as *mut PyFrame));
+        swap_current_frame(previous.0 as *mut PyFrame);
         if !self.ec.is_null() {
             unsafe {
-                (*self.ec).set_topframeref(previous_ec_top.0 as *mut PyFrame);
+                (*self.ec).set_topframeref(previous_ec_top);
             }
         }
     }
@@ -2775,7 +2777,6 @@ pub(crate) fn eval_frame_plain_with_resume(
     // `space.getexecutioncontext()` lookup.
     execution_context.enter(frame_anchor.live());
     crate::reload_resume_args!(pins, resume);
-    let mut got_exception = true;
     // pyframe.py PyFrame.execute_frame parity:
     //   try:
     //     ec.call_trace(self)            # outside inner try
@@ -2799,99 +2800,110 @@ pub(crate) fn eval_frame_plain_with_resume(
     // path too (`pyframe.py execute_frame` `w_exitvalue = self.dispatch(...)`);
     // an inner FnOnce would residualize it as `call_once` and hide the
     // rewritten stub from looked-inside sites.
-    let (mut outer_result, w_exitvalue) = {
-        // `execute_frame` calls `call_trace` before `resume_execute_frame`.
-        // `w_arg_or_err` is a GC local there. The caller's `ResumeArgPins`
-        // already roots it from `stack_check` through this hook and the resume.
-        let trace = execution_context.call_trace(frame_anchor.live());
-        crate::reload_resume_args!(pins, resume);
-        match trace {
-            Err(e) => (Err(e), pyre_object::w_none()),
-            Ok(()) => {
-                let mut inner_result = {
-                    let frame = unsafe { &mut *frame_anchor.live() };
-                    crate::reload_resume_args!(pins, resume);
-                    match prepare_frame_resume_for_dispatch(frame, resume) {
-                        Err(e) => Err(e),
-                        Ok(Some(value)) => Ok(value),
-                        Ok(None) => {
-                            let frame = unsafe { &mut *frame_anchor.live() };
-                            dispatch_frame(frame)
+    let mut got_exception = true;
+    // The exit value and the operation error unwinding through both
+    // `finally` clauses (a `finally` hook that raises replaces it). Both are
+    // first assigned after `call_trace` and the dispatch return, so neither
+    // GC local is live across those calls.
+    let mut w_exitvalue;
+    let mut operr: Option<PyError>;
+    // `execute_frame` calls `call_trace` before `resume_execute_frame`.
+    // `w_arg_or_err` is a GC local there. The caller's `ResumeArgPins`
+    // already roots it from `stack_check` through this hook and the resume.
+    let trace = execution_context.call_trace(frame_anchor.live());
+    crate::reload_resume_args!(pins, resume);
+    match trace {
+        Err(err) => {
+            w_exitvalue = pyre_object::w_none();
+            operr = Some(err);
+        }
+        Ok(()) => {
+            {
+                let frame = unsafe { &mut *frame_anchor.live() };
+                crate::reload_resume_args!(pins, resume);
+                match prepare_frame_resume_for_dispatch(frame, resume) {
+                    Err(err) => {
+                        w_exitvalue = pyre_object::w_none();
+                        operr = Some(err);
+                    }
+                    Ok(Some(value)) => {
+                        w_exitvalue = value;
+                        operr = None;
+                    }
+                    Ok(None) => {
+                        let frame = unsafe { &mut *frame_anchor.live() };
+                        match dispatch_frame(frame) {
+                            Err(err) => {
+                                w_exitvalue = pyre_object::w_none();
+                                operr = Some(err);
+                            }
+                            Ok(value) => {
+                                w_exitvalue = value;
+                                operr = None;
+                            }
                         }
                     }
-                };
-                let mut w_exitvalue = match &inner_result {
-                    Ok(v) => *v,
-                    Err(_) => pyre_object::w_none(),
-                };
-                // `return_trace` runs application Python while the exit value and
-                // the pending exception are still owed to `leave`.
-                let return_trace_result = {
-                    let roots = pyre_object::gc_roots::push_roots();
-                    let exit_slot = roots.base();
-                    let exit = roots.pin_root(w_exitvalue);
-
-                    match inner_result {
-                        Err(err) => {
-                            let mut err = err;
-                            let err_slot = err.pin(&roots);
-                            let result = execution_context.return_trace(frame_anchor.live(), exit);
-                            w_exitvalue = roots.get(exit_slot);
-                            err.reload(&roots, err_slot);
-                            inner_result = Err(err);
-                            result
-                        }
-                        Ok(v) => {
-                            let v = pyre_object::gc_roots::pin_root(v);
-                            let result = execution_context.return_trace(frame_anchor.live(), exit);
-                            w_exitvalue = roots.get(exit_slot);
-                            inner_result = Ok(v);
-                            result
-                        }
-                    }
-                };
-                // Python finally: a finally-block exception replaces any
-                // pending exception from the try-body. Only the all-OK path
-                // advances to `got_exception = false`.
-                // Both hooks hand the exit value back at its live address, and both
-                // the local and `inner_result` carry the word taken before the
-                // callback ran, so each result is rebuilt from what came back.
-                let combined = match return_trace_result {
-                    Err(rt_err) => (Err(rt_err), w_exitvalue),
-                    Ok(live) => (inner_result.map(|_| live), live),
-                };
-                if combined.0.is_ok() {
-                    got_exception = false;
                 }
-                combined
+            }
+            // `return_trace` runs application Python while the exit value and
+            // the pending error are still owed to `leave`. The hook hands the
+            // exit value back at its live address.
+            let roots = pyre_object::gc_roots::push_roots();
+            let exit_slot = roots.base();
+            let exit = roots.pin_root(w_exitvalue);
+            match &mut operr {
+                Some(err) => {
+                    let err_slot = err.pin(&roots);
+                    let result = execution_context.return_trace(frame_anchor.live(), exit);
+                    w_exitvalue = roots.get(exit_slot);
+                    err.reload(&roots, err_slot);
+                    match result {
+                        Err(rt_err) => operr = Some(rt_err),
+                        Ok(live) => w_exitvalue = live,
+                    }
+                }
+                None => match execution_context.return_trace(frame_anchor.live(), exit) {
+                    Err(rt_err) => {
+                        w_exitvalue = roots.get(exit_slot);
+                        operr = Some(rt_err);
+                    }
+                    Ok(live) => w_exitvalue = live,
+                },
+            }
+            drop(roots);
+            if operr.is_none() {
+                got_exception = false;
             }
         }
-    };
-    let leave_result = {
+    }
+    {
         let roots = pyre_object::gc_roots::push_roots();
-
-        match outer_result {
-            Err(err) => {
-                let mut err = err;
+        match &mut operr {
+            Some(err) => {
                 let err_slot = err.pin(&roots);
                 let result =
                     execution_context.leave(frame_anchor.live(), w_exitvalue, got_exception);
                 err.reload(&roots, err_slot);
-                outer_result = Err(err);
-                result
+                if let Err(leave_err) = result {
+                    operr = Some(leave_err);
+                }
             }
-            Ok(v) => {
-                let v = pyre_object::gc_roots::pin_root(v);
-                let result =
-                    execution_context.leave(frame_anchor.live(), w_exitvalue, got_exception);
-                outer_result = Ok(v);
-                result
+            None => {
+                let exit_slot = roots.base();
+                let exit = roots.pin_root(w_exitvalue);
+                match execution_context.leave(frame_anchor.live(), exit, got_exception) {
+                    Err(leave_err) => {
+                        w_exitvalue = roots.get(exit_slot);
+                        operr = Some(leave_err);
+                    }
+                    Ok(live) => w_exitvalue = live,
+                }
             }
         }
-    };
-    match leave_result {
-        Err(leave_err) => Err(leave_err),
-        Ok(live) => outer_result.map(|_| live),
+    }
+    match operr {
+        Some(err) => Err(err),
+        None => Ok(w_exitvalue),
     }
 }
 

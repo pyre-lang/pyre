@@ -233,13 +233,15 @@ fn is_unsized_pointee(inner: &str) -> bool {
         })
 }
 
-/// `,` outside nested `<>`. The body is one already-stripped argument
-/// list, so only a nested argument list hides a comma. `()` and `[]`
-/// are not that nesting (`(A, B)` and `fn(A, B)` still split).
+/// A comma that is not nested in `<…>` / `(…)` / `[…]` is a second generic
+/// argument (`Box<T, A>`). A comma inside a slice or tuple
+/// (`Box<[(T, U)]>`) is still one type argument: that spelling is the
+/// unsized pointee [`spelling_is_fat_ptr`] already names. The `>` of a
+/// `->` return arrow does not close a level ([`bracket_depth`]).
 fn top_level_comma(s: &str) -> bool {
     bracket_depth(s, |ch| match ch {
-        '<' => 1,
-        '>' => -1,
+        '<' | '(' | '[' => 1,
+        '>' | ')' | ']' => -1,
         _ => 0,
     })
     .any(|(ch, depth)| ch == ',' && depth == 0)
@@ -323,6 +325,13 @@ mod tests {
         assert!(!super::spelling_is_fat_ptr("*const [u16; 4]"));
         assert!(super::spelling_is_fat_ptr("&[String]"));
         assert!(super::spelling_is_fat_ptr("Box<[u8]>"));
+        assert!(super::spelling_is_fat_ptr("Box<[(u64, u64)]>"));
+        assert_eq!(
+            super::wrapper_inner("Box<[(u64, u64)]>", &["Box"]),
+            Some("[(u64, u64)]")
+        );
+        assert!(super::wrapper_inner("Box<u8, Global>", &["Box"]).is_none());
+        assert!(!super::spelling_is_fat_ptr("Box<(u64, u64)>"));
         assert!(super::spelling_is_fat_ptr("&dyn"));
         assert!(super::spelling_is_fat_ptr("*mut dyn Storage"));
         assert!(super::spelling_is_fat_ptr(

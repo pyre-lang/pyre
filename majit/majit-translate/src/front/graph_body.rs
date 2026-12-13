@@ -103,21 +103,44 @@ impl CrossCrateSpec {
 }
 
 impl CrossCrateLookup for CrossCrateSpec {
+    // Views carry the registration id; positions in this slice are not identities.
     fn with_crates(&self, f: &mut dyn FnMut(&[CrateView<'_>])) {
-        let strong: Vec<Rc<ProvidedCrate>> = self
-            .crates
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let strong = live_registered(&self.crates.borrow());
         let views: Vec<CrateView<'_>> = strong
             .iter()
-            .map(|krate| CrateView {
+            .map(|(id, krate)| CrateView {
+                id: *id,
                 llbc: &krate.llbc,
                 spec: krate.state.spec_queue(),
+                binding_graphs: krate.state.binding_graphs(),
+                dont_look_inside: krate.state.dont_look_inside(),
             })
             .collect();
         f(&views);
+    }
+}
+
+/// Live crates with their uncompacted registration ids (`CrossCrateSpec::register`).
+fn live_registered<T>(registry: &[Weak<T>]) -> Vec<(usize, Rc<T>)> {
+    registry
+        .iter()
+        .enumerate()
+        .filter_map(|(id, w)| w.upgrade().map(|rc| (id, rc)))
+        .collect()
+}
+
+/// Deliver foreign `addpendingblock`s (`reflowfromposition`) by registration id.
+fn deliver_foreign_pending<T, K>(
+    registry: &[Weak<T>],
+    outbound: impl IntoIterator<Item = (usize, K)>,
+    mut deliver: impl FnMut(Rc<T>, K),
+) {
+    for (crate_id, key) in outbound {
+        let Some(target) = registry.get(crate_id).and_then(Weak::upgrade) else {
+            // Dead crate: waiter dropped; its graphs are gone with it.
+            continue;
+        };
+        deliver(target, key);
     }
 }
 
@@ -573,7 +596,8 @@ impl ProviderTables {
 
     /// Specs and the binding worklist drain in one fixed point
     /// (`complete_pending_blocks` / `pycall`). A rebuilt caller can
-    /// enqueue a new spec.
+    /// enqueue a new spec. Foreign `NotifySite`s are `addpendingblock`
+    /// on the owner crate (`reflowfromposition`).
     fn complete_pending(self: &Rc<Self>) {
         loop {
             self.declare_all_queued();
@@ -584,19 +608,31 @@ impl ProviderTables {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect();
-            let mut pending = false;
+            let mut progress = false;
             for krate in &crates {
                 krate.lowering(self, |lowering| {
                     if lowering.has_pending_bindings() {
-                        pending = true;
+                        progress = true;
                         let _ = lowering.drain_binding_graphs();
                     }
                 });
             }
+            let mut outbound = Vec::new();
+            for krate in &crates {
+                krate.lowering(self, |lowering| {
+                    outbound.extend(lowering.take_foreign_pending());
+                });
+            }
+            deliver_foreign_pending(&self.cross.crates.borrow(), outbound, |target, key| {
+                target.lowering(self, |lowering| {
+                    lowering.enqueue_binding_pending(key);
+                });
+                progress = true;
+            });
             let specs_left = crates
                 .iter()
                 .any(|krate| !krate.state.spec_queue().borrow().is_empty());
-            if !specs_left && !pending {
+            if !progress && !specs_left {
                 break;
             }
         }
@@ -617,21 +653,28 @@ impl ProvidedCrate {
             let declared = Rc::new(lowering.spec_header_graph(&spec));
             let (krate, tables, body) = (self.clone(), tables.clone(), spec.body.clone());
             let graph = LazyGraph::deferred(declared.clone(), move || {
-                let graph = krate.lowering(&tables, |lowering| {
+                let spec_key = crate::front::repr_binding::BindingCacheKey {
+                    fn_id: body.fn_id,
+                    leaf: body.spec.leaf.clone(),
+                    bindings: body.bindings.clone(),
+                };
+                let first = krate.lowering(&tables, |lowering| {
                     let graph = lowering.build_spec_body(&body)?;
                     let _ = lowering.drain_binding_graphs();
-                    let key = crate::front::repr_binding::BindingCacheKey {
-                        fn_id: body.fn_id,
-                        leaf: body.spec.leaf.clone(),
-                        bindings: body.bindings.clone(),
-                    };
-                    if lowering.binding_graph_is_failed(&key) {
+                    if lowering.binding_graph_is_failed(&spec_key) {
                         None
                     } else {
-                        lowering.finished_binding_graph(&key).or(Some(graph))
+                        Some(graph)
                     }
                 })?;
                 tables.complete_pending();
+                let graph = krate.lowering(&tables, |lowering| {
+                    if lowering.binding_graph_is_failed(&spec_key) {
+                        None
+                    } else {
+                        lowering.finished_binding_graph(&spec_key).or(Some(first))
+                    }
+                })?;
                 let mut graph = stamp_declared(&stamp, graph, &declared);
                 // A spec that folded the const has no sentinel and stays
                 // look-inside. One that still passes it is the template.
@@ -659,30 +702,24 @@ impl ProvidedCrate {
     /// lower.
     fn build_decl_graph(
         &self,
-        tables: &ProviderTables,
+        tables: &Rc<ProviderTables>,
         def_id: u64,
         stamp: &GraphStamp,
         declared: &FunctionGraph,
     ) -> Option<FunctionGraph> {
         let fd = self.llbc.fn_by_id(def_id)?;
+        let key = crate::front::repr_binding::BindingCacheKey::harvest(
+            def_id,
+            crate::front::repr_binding::BindingKey::all_one(),
+        );
         let built = self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
             Ok(graph) => {
                 let _ = lowering.drain_binding_graphs();
-                let key = crate::front::repr_binding::BindingCacheKey::harvest(
-                    def_id,
-                    crate::front::repr_binding::BindingKey::all_one(),
-                );
                 if lowering.binding_graph_is_failed(&key) {
-                    return None;
+                    None
+                } else {
+                    Some(graph)
                 }
-                let graph = lowering.finished_binding_graph(&key).unwrap_or(graph);
-                // The header stamp was taken before this body existed, so
-                // it cannot see an unresolved `TraitConst`. Same residual
-                // as `residualize_unresolved_trait_const`: `policy.py`
-                // `look_inside_graph` reads the hint off the built graph.
-                let mut graph = stamp_declared(stamp, graph, declared);
-                mir::stamp_unresolved_trait_const_residual(&mut graph);
-                Some(graph)
             }
             Err(error) => {
                 lowering.record_decl_failure(fd, error);
@@ -690,7 +727,21 @@ impl ProvidedCrate {
             }
         });
         fd.release_unstructured_shared();
-        built
+        let first = built?;
+        tables.complete_pending();
+        self.lowering(tables, |lowering| {
+            if lowering.binding_graph_is_failed(&key) {
+                return None;
+            }
+            let graph = lowering.finished_binding_graph(&key).unwrap_or(first);
+            // The header stamp was taken before this body existed, so
+            // it cannot see an unresolved `TraitConst`. Same residual
+            // as `residualize_unresolved_trait_const`: `policy.py`
+            // `look_inside_graph` reads the hint off the built graph.
+            let mut graph = stamp_declared(stamp, graph, declared);
+            mir::stamp_unresolved_trait_const_residual(&mut graph);
+            Some(graph)
+        })
     }
 }
 
@@ -835,9 +886,49 @@ mod tests {
 
     use super::*;
     use crate::flowspace::model::Variable;
-    use crate::model::{BlockId, CallTarget, FunctionGraph, OpKind, SpaceOperation, ValueType};
+    use crate::model::{
+        BlockId, CallTarget, FunctionGraph, GraphReturnBinding, OpKind, SpaceOperation, ValueType,
+    };
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
+
+    #[test]
+    fn with_crates_ids_keep_registration_index_across_dead_weak() {
+        let first = Rc::new(0);
+        let second = Rc::new(1);
+        let third = Rc::new(2);
+        let registry = vec![
+            Rc::downgrade(&first),
+            Rc::downgrade(&second),
+            Rc::downgrade(&third),
+        ];
+        drop(first);
+        let ids: Vec<usize> = live_registered(&registry)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn deliver_foreign_pending_targets_third_crate_when_first_is_dead() {
+        let first = Rc::new(0);
+        let second = Rc::new(1);
+        let third = Rc::new(2);
+        let registry = vec![
+            Rc::downgrade(&first),
+            Rc::downgrade(&second),
+            Rc::downgrade(&third),
+        ];
+        drop(first);
+        let mut delivered = Vec::new();
+        deliver_foreign_pending(&registry, [(2usize, ())], |target, ()| {
+            delivered.push(target);
+        });
+        assert_eq!(delivered.len(), 1);
+        assert!(Rc::ptr_eq(&delivered[0], &third));
+        assert!(!Rc::ptr_eq(&delivered[0], &second));
+    }
 
     #[test]
     fn refs_and_memo_sharing_a_key_is_accepted() {
@@ -1535,6 +1626,381 @@ mod tests {
         );
     }
 
+    /// Cross-crate Opaque `id(&*p)` of `&f64` where the callee returns
+    /// its argument (`fn id(x: &f64) -> &f64 { x }`). Dest is
+    /// `binding(getreturnvar())` of the selected graph (`recursivecall` /
+    /// `FunctionReprBase.call`), the address word.
+    #[test]
+    fn cross_crate_opaque_f64_identity_dest_is_the_address_word() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_id_identity_f64_llbc(), &["id"]);
+        let caller = provider.lower_named_for_test(caller_id_identity_f64_llbc(), &["use_id"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut binding_calls: Vec<(
+            &str,
+            &CallTarget,
+            &ValueType,
+            Option<&crate::flowspace::model::Variable>,
+        )> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call {
+                target, result_ty, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf.contains("__p0_sa_") {
+                binding_calls.push((leaf, target, result_ty, op.result.as_ref()));
+            }
+        }
+        assert_eq!(
+            binding_calls.len(),
+            1,
+            "one cross-crate BindingKey Call; ops={:?} declared={:?}",
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            provider
+                .declared_funcobjs()
+                .iter()
+                .map(|decl| decl.path.segments.join("::"))
+                .collect::<Vec<_>>()
+        );
+        let (leaf, target, result_ty, result) = binding_calls[0];
+        assert_eq!(
+            leaf.match_indices("__p0_sa_").count(),
+            1,
+            "cross-crate BindingKey Call leaf carries the postfix once; {leaf}"
+        );
+        if let CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } = target
+        {
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(leaf),
+                    "resolved_path and segments name one graph; segments={segments:?} resolved={path:?}"
+                );
+            }
+        }
+        assert_eq!(
+            *result_ty,
+            ValueType::Int,
+            "Call dest is the address word; result_ty={result_ty:?} target={target:?}"
+        );
+        let result = result.unwrap_or_else(|| panic!("Call result Variable; leaf={leaf}"));
+        assert_eq!(
+            FunctionGraph::concretetype_of(result),
+            crate::model::ConcreteType::Signed,
+            "Call dest concretetype is the address word; result={result:?}"
+        );
+        let declared = provider.declared_funcobjs();
+        let spec = declared
+            .iter()
+            .find(|decl| decl.path.segments.last().is_some_and(|name| name == leaf))
+            .unwrap_or_else(|| {
+                panic!(
+                    "declared BindingKey graph; leaf={leaf} declared={:?}",
+                    declared
+                        .iter()
+                        .map(|decl| decl.path.segments.join("::"))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let spec_graph = spec
+            .graph
+            .get()
+            .unwrap_or_else(|| panic!("{} did not build", spec.path.segments.join("::")));
+        assert_eq!(
+            spec_graph.return_binding,
+            GraphReturnBinding::ScalarAddressRaw,
+            "callee spec return_binding is the address; {}",
+            spec.path.segments.join("::")
+        );
+        assert_eq!(
+            graph.return_binding, spec_graph.return_binding,
+            "caller dest Repr matches the callee spec graph return_binding"
+        );
+    }
+
+    /// Opaque import of a defining-crate `dont_look_inside` `id(&*p)`:
+    /// `find_all_graphs` / `JitPolicy.look_inside_graph` has no graph, so
+    /// `FunctionReprBase.call` keeps residual target, args and dest.
+    #[test]
+    fn cross_crate_opaque_dont_look_inside_identity_is_residual() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_id_identity_f64_dont_look_inside_llbc(), &["id"]);
+        let caller = provider.lower_named_for_test(caller_id_identity_f64_llbc(), &["use_id"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut id_calls: Vec<(
+            &str,
+            &CallTarget,
+            &[crate::model::LinkArg],
+            &ValueType,
+            Option<&crate::flowspace::model::Variable>,
+        )> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call {
+                target,
+                args,
+                result_ty,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf == "id" || leaf.starts_with("id__") {
+                id_calls.push((leaf, target, args, result_ty, op.result.as_ref()));
+            }
+        }
+        let call_leaves: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let declared: Vec<String> = provider
+            .declared_funcobjs()
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            id_calls.len(),
+            1,
+            "one Call to id; ops={call_leaves:?} declared={declared:?}"
+        );
+        let (leaf, target, args, result_ty, result) = id_calls[0];
+        assert!(
+            !leaf.contains("__p0_"),
+            "residual Call leaf has no BindingKey postfix; leaf={leaf} ops={call_leaves:?}"
+        );
+        match target {
+            CallTarget::FunctionPath {
+                segments,
+                resolved_path,
+                ..
+            } => {
+                assert!(
+                    segments.iter().all(|seg| !seg.contains("__p0_")),
+                    "Call segments have no BindingKey postfix; segments={segments:?}"
+                );
+                if let Some(path) = resolved_path {
+                    assert!(
+                        path.segments.iter().all(|seg| !seg.contains("__p0_")),
+                        "resolved_path has no BindingKey postfix; resolved={path:?}"
+                    );
+                }
+            }
+            other => panic!("id Call is a FunctionPath; target={other:?}"),
+        }
+        assert_eq!(args.len(), 1, "id takes one arg; args={args:?}");
+        let arg = args[0]
+            .as_variable()
+            .unwrap_or_else(|| panic!("id arg is a Variable; {args:?}"));
+        assert_ne!(
+            FunctionGraph::concretetype_of(arg),
+            crate::model::ConcreteType::Signed,
+            "Call arg is the residual value, not the address word; arg={arg:?}"
+        );
+        assert!(
+            declared.iter().all(|path| !path.contains("__p0_")),
+            "dest is not rewritten from a BindingKey graph return binding; result_ty={result_ty:?} result={result:?} declared={declared:?}"
+        );
+    }
+
+    /// Opaque import of a defining-crate generic `dont_look_inside`
+    /// `cast`: `enqueue_cross_crate_spec` refuses with
+    /// `unique_defining_spec_fun`, so the Call keeps the residual leaf
+    /// (`residual_generic_fun_segments` / `FunctionReprBase.call`).
+    #[test]
+    fn cross_crate_opaque_dont_look_inside_generic_is_residual() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_cast_dont_look_inside_llbc(), &["cast"]);
+        let caller = provider.lower_named_for_test(caller_cast_llbc(), &["use_i64"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut cast_calls: Vec<&str> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf == "cast" || leaf.starts_with("cast__") {
+                cast_calls.push(leaf);
+            }
+        }
+        let call_leaves: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let declared: Vec<String> = provider
+            .declared_funcobjs()
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            cast_calls.len(),
+            1,
+            "one Call to cast; ops={call_leaves:?} declared={declared:?}"
+        );
+        let leaf = cast_calls[0];
+        assert!(
+            !leaf.contains("__spec_"),
+            "residual Call leaf has no spec postfix; leaf={leaf} ops={call_leaves:?} declared={declared:?}"
+        );
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some(name) = call_leaf_name(target) else {
+                continue;
+            };
+            if name != leaf {
+                continue;
+            }
+            match target {
+                CallTarget::FunctionPath {
+                    segments,
+                    resolved_path,
+                    ..
+                } => {
+                    assert!(
+                        segments.iter().all(|seg| !seg.contains("__spec_")),
+                        "Call segments have no spec postfix; segments={segments:?}"
+                    );
+                    if let Some(path) = resolved_path {
+                        assert!(
+                            path.segments.iter().all(|seg| !seg.contains("__spec_")),
+                            "resolved_path has no spec postfix; resolved={path:?}"
+                        );
+                    }
+                }
+                other => panic!("cast Call is a FunctionPath; target={other:?}"),
+            }
+        }
+    }
+
+    /// Cross-crate non-generic BindingKey `id(&*p)`: the Call names the
+    /// same `FunctionDesc.cachedgraph` entry
+    /// `defining_crate_return_binding` analyzed (`FunctionReprBase.call`).
+    #[test]
+    fn cross_crate_binding_key_call_names_the_return_binding_cache_leaf() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_id_identity_f64_llbc(), &["id"]);
+        let caller = provider.lower_named_for_test(caller_id_identity_f64_llbc(), &["use_id"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut binding_calls: Vec<&str> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf.contains("__p0_sa_") {
+                binding_calls.push(leaf);
+            }
+        }
+        assert_eq!(
+            binding_calls.len(),
+            1,
+            "one cross-crate BindingKey Call; ops={:?} declared={:?}",
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            provider
+                .declared_funcobjs()
+                .iter()
+                .map(|decl| decl.path.segments.join("::"))
+                .collect::<Vec<_>>()
+        );
+        let leaf = binding_calls[0];
+        assert!(
+            !leaf.contains("__spec_"),
+            "Call names the harvest cache leaf; {leaf}"
+        );
+        let declared = provider.declared_funcobjs();
+        let mut id_binding: Vec<String> = declared
+            .iter()
+            .filter_map(|decl| decl.path.segments.last().cloned())
+            .filter(|name| name.contains("__p0_sa_"))
+            .collect();
+        id_binding.sort();
+        id_binding.dedup();
+        assert_eq!(
+            id_binding.len(),
+            1,
+            "one BindingKey graph for id; declared={:?} paths={:?}",
+            id_binding,
+            declared
+                .iter()
+                .map(|decl| decl.path.segments.join("::"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            id_binding[0], leaf,
+            "published graph is the Call target; leaf={leaf}"
+        );
+    }
+
     fn graph_return_kind(graph: &FunctionGraph) -> &'static str {
         use crate::model::ValueType;
         let mut saw_int = false;
@@ -1585,6 +2051,11 @@ mod tests {
         Llbc::from_slice(cast_defining_json().as_bytes()).expect("defining cast llbc")
     }
 
+    fn defining_cast_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(cast_defining_json_for_look_inside(false).as_bytes())
+            .expect("defining cast dont_look_inside llbc")
+    }
+
     fn caller_cast_llbc() -> Llbc {
         Llbc::from_slice(cast_caller_json().as_bytes()).expect("caller cast llbc")
     }
@@ -1604,6 +2075,21 @@ mod tests {
 
     fn caller_id_f64_llbc() -> Llbc {
         Llbc::from_slice(id_caller_json_for(id_f64_ty()).as_bytes()).expect("caller id f64 llbc")
+    }
+
+    fn defining_id_identity_f64_llbc() -> Llbc {
+        Llbc::from_slice(id_identity_defining_json_for(id_f64_ty()).as_bytes())
+            .expect("defining id identity f64 llbc")
+    }
+
+    fn defining_id_identity_f64_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(id_identity_defining_json_for_look_inside(id_f64_ty(), false).as_bytes())
+            .expect("defining id identity f64 dont_look_inside llbc")
+    }
+
+    fn caller_id_identity_f64_llbc() -> Llbc {
+        Llbc::from_slice(id_identity_caller_json_for(id_f64_ty()).as_bytes())
+            .expect("caller id identity f64 llbc")
     }
 
     fn id_i64_ty() -> serde_json::Value {
@@ -1773,7 +2259,180 @@ mod tests {
         file.to_string()
     }
 
+    /// `fn id(x: &T) -> &T { x }` on the defining crate.
+    fn id_identity_defining_json_for(scalar_ty: serde_json::Value) -> String {
+        id_identity_defining_json_for_look_inside(scalar_ty, true)
+    }
+
+    fn id_identity_defining_json_for_look_inside(
+        scalar_ty: serde_json::Value,
+        look_inside: bool,
+    ) -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let global_decls = if look_inside {
+            json!([])
+        } else {
+            json!([{
+                "def_id": 0,
+                "item_meta": meta(&["defn", "_jit_look_inside_id"], true),
+                "global_kind": "NamedConst",
+                "ty": {"Scalar": "Bool"},
+                "value": [{"Bool": false}, {"Scalar": "Bool"}]
+            }])
+        };
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "defn",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "id"], true),
+                    "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": shared.clone()},
+                    "body": {"Unstructured": {
+                        "span": span,
+                        "locals": {
+                            "arg_count": 1,
+                            "locals": [local(0, None, &shared), local(1, Some("x"), &shared)]
+                        },
+                        "body": [{
+                            "statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &shared),
+                                    {"Use": [{"Read": place(1, &shared)}, "No"]}
+                                ]}
+                            }],
+                            "kind": "Regular",
+                            "terminator": {"span": span, "kind": "Return"}
+                        }]
+                    }}
+                }],
+                "global_decls": global_decls,
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    /// `fn use_id(p: *mut T) -> &T { id(&*p) }` calling an Opaque import of
+    /// `id`. Same `p` / `&*p` scaffolding as [`id_caller_json_for`]; dest
+    /// and the callee result are `&T`.
+    fn id_identity_caller_json_for(scalar_ty: serde_json::Value) -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
+        let ptr_ty = json!({"RawPtr": [scalar_ty.clone(), "Mut"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let deref_p = json!({
+            "kind": {"Projection": [place(1, &ptr_ty), "Deref"]},
+            "ty": scalar_ty.clone()
+        });
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "id"], false),
+                        "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": shared.clone()},
+                        "body": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": meta(&["caller", "use_id"], true),
+                        "signature": {"is_unsafe": true, "inputs": [ptr_ty.clone()], "output": shared.clone()},
+                        "body": {"Unstructured": {
+                            "span": span,
+                            "locals": {
+                                "arg_count": 1,
+                                "locals": [
+                                    local(0, None, &shared),
+                                    local(1, Some("p"), &ptr_ty),
+                                    local(2, Some("q"), &shared)
+                                ]
+                            },
+                            "body": [
+                                {
+                                    "statements": [{
+                                        "span": span,
+                                        "kind": {"Assign": [
+                                            place(2, &shared),
+                                            {"Ref": {
+                                                "place": deref_p,
+                                                "kind": "Shared",
+                                                "ptr_metadata": null
+                                            }}
+                                        ]}
+                                    }],
+                                    "kind": "Regular",
+                                    "terminator": {"span": span, "kind": {"Call": {
+                                        "call": {
+                                            "func": {"Regular": {
+                                                "kind": {"Fun": 0},
+                                                "generics": {
+                                                    "regions": [],
+                                                    "types": [],
+                                                    "const_generics": [],
+                                                    "trait_refs": []
+                                                }
+                                            }},
+                                            "args": [{"Read": place(2, &shared)}]
+                                        },
+                                        "dest": place(0, &shared),
+                                        "target": 2,
+                                        "on_unwind": 1
+                                    }}}
+                                },
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                            ]
+                        }}
+                    }
+                ],
+                "global_decls": [],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
     fn cast_defining_json() -> String {
+        cast_defining_json_for_look_inside(true)
+    }
+
+    fn cast_defining_json_for_look_inside(look_inside: bool) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let meta = |path: &[&str], local: bool| {
@@ -1788,6 +2447,17 @@ mod tests {
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
         let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let global_decls = if look_inside {
+            json!([])
+        } else {
+            json!([{
+                "def_id": 0,
+                "item_meta": meta(&["defn", "_jit_look_inside_cast"], true),
+                "global_kind": "NamedConst",
+                "ty": {"Scalar": "Bool"},
+                "value": [{"Bool": false}, {"Scalar": "Bool"}]
+            }])
+        };
         let file = json!({
             "charon_version": "0.1.201",
             "has_errors": false,
@@ -1822,7 +2492,7 @@ mod tests {
                         }]
                     }}
                 }],
-                "global_decls": [],
+                "global_decls": global_decls,
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["alloc", "string", "String"], false),

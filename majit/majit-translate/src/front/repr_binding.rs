@@ -379,6 +379,18 @@ impl BindingCacheKey {
     }
 }
 
+/// Caller position recorded by `RPythonAnnotator.recursivecall` (`whence`:
+/// `graph, block, index`). `Local` is this cache; `Foreign.crate_id` is the
+/// caller's registration id (`CrateView.id` / `CrossCrateSpec::crates` index).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NotifySite {
+    Local(BindingCacheKey),
+    Foreign {
+        crate_id: usize,
+        key: BindingCacheKey,
+    },
+}
+
 /// One `FunctionDesc._cache` entry (`cachedgraph` + `recursivecall`).
 pub(crate) struct BindingCacheEntry {
     /// The lowered graph until a consumer takes it ([`BindingGraphCache::take_finished_graph`]).
@@ -389,7 +401,7 @@ pub(crate) struct BindingCacheEntry {
     /// failure of this callee keeps the entry so callers re-lower.
     pub failed: bool,
     /// Callers that read this return binding (`RPythonAnnotator.notify`).
-    pub notify: Vec<BindingCacheKey>,
+    pub notify: Vec<NotifySite>,
     /// Substituted spec this entry was selected as. `None` is the
     /// unsubstituted FunDecl harvest.
     pub spec: Option<SpecIdentity>,
@@ -406,6 +418,10 @@ pub(crate) struct BindingGraphCache {
     /// One dict per generation (`RPythonAnnotator.genpendingblocks`).
     /// Insertion-ordered; `pop()` is `dict.popitem()` LIFO.
     genpending: Vec<IndexMap<BindingCacheKey, ()>>,
+    /// `addpendingblock` for a position owned by another crate's cache
+    /// (`reflowfromposition`). `(crate_id, key)` is the registration id
+    /// (`CrateView.id`), not a compacted `with_crates` slice index.
+    foreign_pending: Vec<(usize, BindingCacheKey)>,
 }
 
 impl BindingGraphCache {
@@ -413,6 +429,7 @@ impl BindingGraphCache {
         Self {
             entries: std::collections::HashMap::new(),
             genpending: vec![IndexMap::new()],
+            foreign_pending: Vec::new(),
         }
     }
 
@@ -473,7 +490,7 @@ impl BindingGraphCache {
     /// `RPythonAnnotator.notify`: every call that read this return
     /// binding, including a finished hit (`recursivecall` always records
     /// `whence`).
-    pub(crate) fn register_notify(&mut self, key: &BindingCacheKey, caller: BindingCacheKey) {
+    pub(crate) fn register_notify(&mut self, key: &BindingCacheKey, caller: NotifySite) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
@@ -525,6 +542,20 @@ impl BindingGraphCache {
         self.genpending.iter().any(|pending| !pending.is_empty())
     }
 
+    /// `addpendingblock` for a foreign `NotifySite` (`reflowfromposition`).
+    pub(crate) fn take_foreign_pending(&mut self) -> Vec<(usize, BindingCacheKey)> {
+        std::mem::take(&mut self.foreign_pending)
+    }
+
+    fn enqueue_notify_sites(&mut self, notify: Vec<NotifySite>) {
+        for site in notify {
+            match site {
+                NotifySite::Local(key) => self.enqueue_pending(key),
+                NotifySite::Foreign { crate_id, key } => self.foreign_pending.push((crate_id, key)),
+            }
+        }
+    }
+
     /// Persistent no-graph: keep the entry, re-queue notify callers so
     /// they take the residual path (`find_all_graphs`).
     pub(crate) fn mark_failed(&mut self, key: &BindingCacheKey) {
@@ -550,9 +581,7 @@ impl BindingGraphCache {
             Vec::new()
         };
         self.remove_pending(key);
-        for caller in notify {
-            self.enqueue_pending(caller);
-        }
+        self.enqueue_notify_sites(notify);
     }
 
     /// Clear a finished entry and mark it in-progress for whole-graph re-lower
@@ -591,6 +620,7 @@ impl BindingGraphCache {
             entry.failed = false;
             (changed, entry.notify.clone())
         } else {
+            let changed = return_binding != GraphReturnBinding::Impossible;
             self.entries.insert(
                 key.clone(),
                 BindingCacheEntry {
@@ -603,13 +633,11 @@ impl BindingGraphCache {
                     generation: 0,
                 },
             );
-            (return_binding != GraphReturnBinding::Impossible, Vec::new())
+            (changed, Vec::new())
         };
         self.remove_pending(&key);
         if changed {
-            for caller in notify {
-                self.enqueue_pending(caller);
-            }
+            self.enqueue_notify_sites(notify);
         }
         return_binding
     }
@@ -775,7 +803,7 @@ mod tests {
         let callee = key(1, "callee");
         let caller = key(2, "caller");
         cache.insert_in_progress(callee.clone(), None);
-        cache.register_notify(&callee, caller.clone());
+        cache.register_notify(&callee, NotifySite::Local(caller.clone()));
         cache.mark_failed(&callee);
         assert!(cache.is_failed(&callee));
         assert!(cache.get(&callee).is_some());
@@ -915,6 +943,91 @@ mod tests {
     }
 
     #[test]
+    fn should_reflow_caller_after_pop_generation() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "id");
+        let caller = key(2, "use_id");
+        cache.insert_in_progress(callee.clone(), None);
+        cache.register_notify(
+            &callee,
+            NotifySite::Foreign {
+                crate_id: 1,
+                key: caller.clone(),
+            },
+        );
+        assert!(
+            cache.take_foreign_pending().is_empty(),
+            "in_progress has not finished; recursivecall waits on notify"
+        );
+        cache.store_finished(
+            callee.clone(),
+            GraphReturnBinding::ScalarAddressRaw,
+            Some(FunctionGraph::new("id")),
+        );
+        assert_eq!(
+            cache.take_foreign_pending(),
+            vec![(1, caller.clone())],
+            "store_finished changed the return binding"
+        );
+        cache.store_finished(
+            callee,
+            GraphReturnBinding::ScalarAddressRaw,
+            Some(FunctionGraph::new("id")),
+        );
+        assert!(
+            cache.take_foreign_pending().is_empty(),
+            "same binding does not reflow"
+        );
+    }
+
+    #[test]
+    fn foreign_caller_key_equal_to_local_entry_goes_to_foreign_pending() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "id");
+        let shared = key(2, "caller");
+        cache.insert_in_progress(callee.clone(), None);
+        cache.insert_in_progress(shared.clone(), None);
+        cache.register_notify(
+            &callee,
+            NotifySite::Foreign {
+                crate_id: 3,
+                key: shared.clone(),
+            },
+        );
+        cache.store_finished(
+            callee,
+            GraphReturnBinding::ScalarAddressRaw,
+            Some(FunctionGraph::new("id")),
+        );
+        assert_eq!(cache.take_foreign_pending(), vec![(3, shared)]);
+        assert!(
+            !cache.has_pending(),
+            "foreign waiter is not a local addpendingblock"
+        );
+    }
+
+    #[test]
+    fn foreign_pending_crate_id_is_registration_id() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "id");
+        let caller = key(2, "use_id");
+        cache.insert_in_progress(callee.clone(), None);
+        cache.register_notify(
+            &callee,
+            NotifySite::Foreign {
+                crate_id: 2,
+                key: caller.clone(),
+            },
+        );
+        cache.store_finished(
+            callee,
+            GraphReturnBinding::ScalarAddressRaw,
+            Some(FunctionGraph::new("id")),
+        );
+        assert_eq!(cache.take_foreign_pending(), vec![(2, caller)]);
+    }
+
+    #[test]
     fn drain_marks_failed_when_reflow_rebuild_fails() {
         let cache = std::cell::RefCell::new(BindingGraphCache::new());
         let root = key(1, "root");
@@ -923,7 +1036,9 @@ mod tests {
         cache
             .borrow_mut()
             .store_finished(root.clone(), kept.return_binding.clone(), Some(kept));
-        cache.borrow_mut().register_notify(&root, caller.clone());
+        cache
+            .borrow_mut()
+            .register_notify(&root, NotifySite::Local(caller.clone()));
         cache.borrow_mut().enqueue_pending(root.clone());
         drain_binding_worklist(&cache, |k, _| {
             if k.fn_id == 1 {
@@ -958,7 +1073,9 @@ mod tests {
         let callee = key(1, "callee");
         let caller = key(2, "caller");
         cache.borrow_mut().insert_in_progress(callee.clone(), None);
-        cache.borrow_mut().register_notify(&callee, caller.clone());
+        cache
+            .borrow_mut()
+            .register_notify(&callee, NotifySite::Local(caller.clone()));
         cache.borrow_mut().enqueue_pending(callee.clone());
         drain_binding_worklist(&cache, |k, _| {
             if k.fn_id == 1 {

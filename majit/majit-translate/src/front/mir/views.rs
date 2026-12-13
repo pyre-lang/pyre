@@ -1603,6 +1603,14 @@ impl<'a> Lowering<'a> {
         if operand_tyref(op).is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc)) {
             return Ok(None);
         }
+        // `&&[T]` / `&mut &[T]` is one pointer word at a one-word dest
+        // (`rclass.py` `InstanceRepr.getfield` / `setfield`). Pair
+        // shadowing of a body local does not change that dest.
+        if operand_tyref(op)
+            .is_some_and(|ty| tyref_ref_to_pair_slice_item_kind(ty, self.llbc).is_some())
+        {
+            return Ok(None);
+        }
         if let Some((ptr, len, _)) = self.pair_operand(mir_bb, op)? {
             return Ok(Some((ptr, len)));
         }
@@ -1643,6 +1651,7 @@ impl<'a> Lowering<'a> {
             }
         };
         if tyref_pair_field_kind(&place.ty, self.llbc).is_none()
+            && tyref_ref_to_pair_slice_item_kind(&place.ty, self.llbc).is_none()
             && !tyref_is_fat_dyn(&place.ty, self.llbc)
         {
             return Ok(None);
@@ -1653,6 +1662,33 @@ impl<'a> Lowering<'a> {
             None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: pair slice read through a projection"
             ))),
+        }
+    }
+
+    /// A body-local `&&[T]` whose Variable holds the inner slice
+    /// `{data, len}` (`bind_pair_local`), not the address of a `&[T]`
+    /// cell. `pair_len_shadows_of` peels via
+    /// [`tyref_ref_to_pair_slice_item_kind`].
+    pub(in crate::front::mir) fn operand_is_pair_shadowed_nested_slice_ref(
+        &self,
+        op: &Operand,
+    ) -> bool {
+        let place = match op {
+            Operand::Copy(place) | Operand::Move(place) => place,
+            Operand::Const(_) => return false,
+        };
+        match &place.kind {
+            PlaceKind::Local(local)
+                if self
+                    .len_shadow
+                    .get(*local as usize)
+                    .copied()
+                    .flatten()
+                    .is_some() =>
+            {
+                tyref_ref_to_pair_slice_item_kind(&place.ty, self.llbc).is_some()
+            }
+            _ => false,
         }
     }
 
@@ -1729,10 +1765,14 @@ impl<'a> Lowering<'a> {
                 self.pair_place_parts(mir_bb, inner)
             }
             // `*r` for a reference `r` to a pair is the pair `r` aliases.
+            // The projection is Deref, so `place.ty` is the referent
+            // (`&[T]`). Field storage of `&&[T]` is one pointer word
+            // (`symbolic.py` `get_size`); [`tyref_pair_field_kind`] does
+            // not peel that extra `Ref`.
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
                 if atom == "Deref"
                     && self.pair_slice_kind(&inner.ty).is_none()
-                    && tyref_pair_field_kind(&inner.ty, self.llbc).is_some() =>
+                    && self.pair_slice_kind(&place.ty).is_some() =>
             {
                 self.pair_place_parts(mir_bb, inner)
             }
@@ -4645,7 +4685,13 @@ impl<'a> Lowering<'a> {
                         vec![],
                         ValueType::Unsigned,
                     );
-                    let target_op = self.pair_call_target(mir_bb, reg, &args, &pair_lens)?;
+                    let target_op = self.pair_call_target(
+                        mir_bb,
+                        reg,
+                        &args,
+                        &pair_lens,
+                        &crate::front::repr_binding::BindingKey::all_one(),
+                    )?;
                     let mut call_args = splice_pair_lens(args, pair_lens);
                     call_args.push(slot.clone());
                     let ptr = self
@@ -5528,19 +5574,19 @@ impl<'a> Lowering<'a> {
     /// (`getattr` + `simple_call`) keeps the unspliced arity
     /// (`RDict::get` is receiver + key; `OrderedDictRepr.rtype_method_get`
     /// → `ll_dict_get`), while the specialized body takes the two-word ABI.
+    ///
+    /// `FunctionReprBase.call` selects one graph (`getgraph`); `bindings`
+    /// is that selection so `enqueue_spec` publishes the same BindingKey
+    /// graph the Call names.
     pub(in crate::front::mir) fn pair_call_target(
         &self,
         mir_bb: usize,
         reg: &RegularCall,
         args: &[Variable],
         pair_lens: &[(usize, Variable)],
+        bindings: &crate::front::repr_binding::BindingKey,
     ) -> Result<CallTarget, LowerError> {
-        let (segments, method_hint) = self.call_target_segments(
-            mir_bb,
-            reg,
-            None,
-            &crate::front::repr_binding::BindingKey::all_one(),
-        )?;
+        let (segments, method_hint) = self.call_target_segments(mir_bb, reg, None, bindings)?;
         let fun_decl_id = regular_call_fun_decl_id(&reg.kind);
         let receiver_is_pair = fun_decl_id
             .and_then(|id| self.llbc.fn_by_id(id))
@@ -6658,22 +6704,32 @@ pub(in crate::front::mir) fn tagged_formals_from_call_target_trampoline_leaf(
 }
 
 /// The enabled item kind of an aggregate field of type `ty` that holds a
-/// pair slice: `&[T]` itself, or a reference to one, which aliases its
-/// referent.
+/// pair slice: one `Ref` / `RawPtr` over `[T]`
+/// ([`tyref_pair_slice_item_kind`]). `&&[T]` storage is one pointer word
+/// (`symbolic.py` `get_size` of the field TYPE; `descr.py`
+/// `get_field_descr`).
 pub(in crate::front::mir) fn tyref_pair_field_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
     tyref_pair_slice_item_kind(ty, llbc)
-        .or_else(|| {
-            let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
-            let referent = node.get("Ref")?.as_array()?.get(1)?;
-            tyref_pair_slice_item_kind(&TyRef::Other(referent.clone().into()), llbc)
-        })
         .filter(|kind| PAIR_SLICE_ITEM_KINDS.contains(kind))
         // A struct field of `&mut [PyObjectRef]` stays the one-word object
         // array. Body locals of that type are the `{ptr, len}` view.
         .filter(|_| !tyref_is_object_pointer_mut_slice_or_iter(ty, llbc))
+}
+
+/// One extra `Ref` whose referent is a pair slice (`&&[T]`, `&mut &[T]`).
+/// Field storage of that type is one pointer word ([`tyref_pair_field_kind`]);
+/// a Deref of the local aliases the pair (`pair_place_parts`).
+pub(in crate::front::mir) fn tyref_ref_to_pair_slice_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let referent = node.get("Ref")?.as_array()?.get(1)?;
+    tyref_pair_slice_item_kind(&TyRef::Other(referent.clone().into()), llbc)
+        .filter(|kind| PAIR_SLICE_ITEM_KINDS.contains(kind))
 }
 
 /// [`tyref_pair_field_kind`] over a rendered field spelling, where a
@@ -6684,16 +6740,10 @@ pub(in crate::front::mir) fn spelling_pair_field_kind(
 ) -> Option<majit_ir::rvec::VecItemKind> {
     let spelling = spelling.trim();
     // Same shapes as [`tyref_pair_field_kind`]: one `Ref` / `RawPtr` over
-    // a slice ([`tyref_pair_slice_item_kind`]), or one extra `Ref` after
-    // [`strip_ty_indirections`]. `*const &[T]` is one pointer word.
-    spelling_bare_slice_pair_kind(spelling)
-        .or_else(|| spelling_one_level_pair_slice(spelling))
-        .or_else(|| {
-            let inner = spelling
-                .strip_prefix("&mut ")
-                .or_else(|| spelling.strip_prefix('&'))?;
-            spelling_one_level_pair_slice(inner.trim())
-        })
+    // a slice ([`tyref_pair_slice_item_kind`]). `&&[T]` / `&mut &[T]` is
+    // one pointer word (`symbolic.py` `get_size`). `*const &[T]` is one
+    // pointer word.
+    spelling_bare_slice_pair_kind(spelling).or_else(|| spelling_one_level_pair_slice(spelling))
 }
 
 /// One `&` / `&mut` / `*const` / `*mut` over a pair slice, the spelling
@@ -9666,6 +9716,7 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
             } else {
                 tyref_pair_field_kind(&local.ty, llbc)
                     .or_else(|| tyref_pair_slice_item_kind(&local.ty, llbc))
+                    .or_else(|| tyref_ref_to_pair_slice_item_kind(&local.ty, llbc))
             }
             .or_else(|| tyref_pair_slice_iter_item_kind(&local.ty, llbc))
             .or_else(|| tyref_option_pair_slice_item_kind(&local.ty, llbc))

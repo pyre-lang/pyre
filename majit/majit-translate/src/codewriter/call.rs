@@ -8014,6 +8014,24 @@ impl CallControl {
         self.struct_fields.field_type(owner, field_name)
     }
 
+    /// Fat-pointer field storage (`two_word_fat_struct` /
+    /// [`crate::fat_ptr_layout::spelling_is_fat_ptr`]): a two-word VALUE
+    /// (shared `&[T]` / `&str`, fat `Box<[T]>` / `Box<str>`), not an
+    /// inline nested STRUCT. `jtransform` `inline_aggregate_offset` and
+    /// `assembler` `inline_substruct_field_layout` both consult this so
+    /// a whole-value read of that shape stays `getfield`, the path a
+    /// shared-slice field already takes.
+    pub(crate) fn field_is_two_word_fat_storage(
+        &self,
+        field: &crate::model::FieldDescriptor,
+    ) -> bool {
+        let Some(owner) = field.owner_root.as_deref() else {
+            return false;
+        };
+        self.field_type(owner, &field.name)
+            .is_some_and(crate::fat_ptr_layout::spelling_is_fat_ptr)
+    }
+
     /// Native storage reserved for a by-value RustVec header. The source
     /// field fact survives its pointer annotation; `heaptracker.all_fielddescrs`
     /// and field accesses must flatten the same physical words.
@@ -19533,14 +19551,34 @@ pub(crate) fn get_type_flag_known(
             )
         }
         // A `&dyn Trait` / `Box<dyn Trait>` field is two words: the data
-        // pointer and the vtable (metadata) pointer. A one-word descr would
-        // keep only the data word, and `ptr_metadata` would then load a
-        // method slot from inside the instance.
+        // pointer and the vtable (metadata) pointer. `ptr_metadata` reads
+        // the second word of this FLAG_POINTER Ref descr, the same arm
+        // `&dyn` already takes. A one-word descr would keep only the data
+        // word, and `ptr_metadata` would then load a method slot from
+        // inside the instance. `Box<[T]>` / `Box<str>` stay the
+        // FLAG_STRUCT fat-Box arm below.
         s if crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(s) => (
             ArrayFlag::Pointer,
             majit_ir::value::Type::Ref,
             2 * crate::layout::target_word_size(),
         ),
+        // A fat `Box<[T]>` / `Box<str>` is the two-word value
+        // `two_word_fat_struct` lays out (data Address, metadata Signed).
+        // `descr.py get_type_flag` of that TYPE is FLAG_STRUCT;
+        // `descr.py get_field_descr` / `symbolic.py get_size` size the
+        // field from the TYPE, two target words. Shared `&[T]` already
+        // takes this triple. `spelling_is_fat_ptr` is the unsized
+        // pointee; `Box<dyn _>` already returned on the FLAG_POINTER
+        // fat-dyn arm. A thin `Box<T>` stays the FLAG_POINTER arm.
+        s if crate::fat_ptr_layout::wrapper_inner(s, &["Box"]).is_some()
+            && crate::fat_ptr_layout::spelling_is_fat_ptr(s) =>
+        {
+            (
+                ArrayFlag::Struct,
+                majit_ir::value::Type::Int,
+                2 * crate::layout::target_word_size(),
+            )
+        }
         // A shared `&[T]` / `*const [T]` / `Option<&[u8]>` is the
         // two-word fat window `{data: Address, len: Signed}`. Data is
         // `CCHARP`, not a GC pointer. `&mut [T]` stays the list arm
@@ -19580,6 +19618,9 @@ pub(crate) fn get_type_flag_known(
             return None;
         }
         // RPython: isinstance(TYPE, lltype.Ptr) and TYPE.TO._gckind == 'gc' → FLAG_POINTER
+        // Fat `Box<[T]>` / `Box<str>` already took the STRUCT arm;
+        // `Box<dyn _>` already took the FLAG_POINTER fat-dyn arm. This
+        // arm is the thin `Box<T>` word.
         s if s.starts_with('&')
             || s.starts_with("Box<")
             || s.starts_with("Arc<")
@@ -23320,6 +23361,58 @@ mod tests {
         assert_eq!(size_u32, 2 * word);
         assert_eq!(flag_u32, majit_ir::descr::ArrayFlag::Struct);
         assert_ne!(ty_u32, majit_ir::value::Type::Ref);
+    }
+
+    /// A fat `Box<[T]>` / `Box<str>` field is two words (`two_word_fat_struct`).
+    /// `descr.py get_type_flag` of that TYPE is FLAG_STRUCT; `symbolic.py
+    /// get_size` is two target words. `Box<dyn Trait>` stays FLAG_POINTER
+    /// Ref two words (`spelling_is_dyn_fat_ptr`, same as `&dyn`). A thin
+    /// `Box<T>` stays FLAG_POINTER one word. `is_known_by_value_struct`
+    /// still rejects `Box<`, so the field stays a leaf.
+    #[test]
+    fn get_type_flag_fat_box_is_two_word_struct() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let fat = (ArrayFlag::Struct, Type::Int, 2 * word);
+        let thin = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(get_type_flag_known("Box<[u64]>", &empty), Some(fat));
+        assert_eq!(get_type_flag("Box<[u64]>", &empty), fat);
+        assert_eq!(get_type_flag_known("Box<str>", &empty), Some(fat));
+        assert_eq!(get_type_flag("Box<str>", &empty), fat);
+        let dyn_fat = (ArrayFlag::Pointer, Type::Ref, 2 * word);
+        assert_eq!(get_type_flag_known("Box<dyn Trait>", &empty), Some(dyn_fat));
+        assert_eq!(get_type_flag("Box<dyn Trait>", &empty), dyn_fat);
+        assert_eq!(get_type_flag_known("Box<[(u64, u64)]>", &empty), Some(fat));
+        assert_eq!(get_type_flag("Box<[(u64, u64)]>", &empty), fat);
+        assert_eq!(get_type_flag_known("Box<(u64, u64)>", &empty), Some(thin));
+        assert_eq!(get_type_flag_known("Box<u64>", &empty), Some(thin));
+        assert_eq!(get_type_flag("Box<u64>", &empty), thin);
+        assert_eq!(
+            get_type_flag_known("UnsafeCell<Box<[u64]>>", &empty),
+            Some(fat)
+        );
+        assert!(!is_known_by_value_struct(&empty, "Box<[u64]>"));
+        assert!(!is_known_by_value_struct(&empty, "Box<str>"));
+        let mut named = HashSet::new();
+        named.insert("Box<[u64]>".to_string());
+        assert!(!is_known_by_value_struct(&named, "Box<[u64]>"));
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("items".into(), "Box<[u64]>".into()),
+                ("tag".into(), "u64".into()),
+            ],
+            &empty,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &empty,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Struct);
+        assert_eq!(layout.fields[0].size, 2 * word);
+        assert_eq!(layout.fields[1].offset, 2 * word);
     }
 
     /// An rtyper `tuple2` of a GC pointer and a Signed is two words,

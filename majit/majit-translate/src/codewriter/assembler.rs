@@ -5898,6 +5898,12 @@ pub(crate) fn inline_substruct_field_layout(
     cc: &crate::codewriter::call::CallControl,
     field: &crate::model::FieldDescriptor,
 ) -> Option<(usize, usize)> {
+    // Fat-pointer storage is a two-word value, not a nested STRUCT.
+    // Treating it as getsubstruct would alias offset 0 to the parent
+    // (`GcStruct._first_struct`) or abort a GC interior.
+    if cc.field_is_two_word_fat_storage(field) {
+        return None;
+    }
     match bh_field_lookup(cc, field) {
         BhFieldLookup::Layout(row) if row.flag == majit_ir::descr::ArrayFlag::Struct => {
             Some((row.offset, row.size))

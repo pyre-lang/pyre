@@ -3255,6 +3255,15 @@ fn inline_aggregate_offset(
     if field.vec_part.is_some() {
         return None;
     }
+    // Fat-pointer storage (`two_word_fat_struct`) is a two-word VALUE,
+    // the same FLAG_STRUCT 16 triple a shared `&[T]` field already
+    // loads with `getfield_gc_r`. It is not an inline nested STRUCT
+    // whose interior address `rewrite_op_getsubstruct` would take.
+    // `wide_inline_borrow_offset` of a GC owner would otherwise
+    // `Abort` `RawAddr` (`rewrite_op_getfield`).
+    if cc.is_some_and(|cc| cc.field_is_two_word_fat_storage(field)) {
+        return None;
+    }
     let owner = field.owner_root.as_deref()?;
     let row = cc
         .and_then(|cc| cc.struct_layout_for(owner))
@@ -23957,6 +23966,116 @@ mod tests {
                     if *variant == crate::model::UnsupportedExprKind::RawAddr
             )),
             "a GC wide-inline borrow aborts; ops={ops:?}"
+        );
+    }
+
+    /// Box deref of a FLAG_STRUCT 16 fat `Box<[T]>` field (`Rvalue::Ref`
+    /// → `taken_by_address`) is a two-word value load, the same path a
+    /// shared `&[T]` field already takes (`getfield_gc_r` of 16/Struct).
+    /// It is not a GC interior address of an inline nested STRUCT, so
+    /// `rewrite_op_getfield` must not `Abort` `RawAddr`.
+    #[test]
+    fn rewrite_op_getfield_gc_fat_box_reborrow_is_not_abort() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::FieldDescriptor;
+
+        let owner = "jtransform_fat_box::Names";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let word = crate::layout::target_word_size();
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: 2 * word,
+                align: word,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "__pos_0".into(),
+                    offset: 0,
+                    size: 2 * word,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        cc.set_struct_storage(&[crate::StructStorageDescriptor::headerless(owner)]);
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        struct_fields.fields.insert(
+            owner.to_string(),
+            vec![("__pos_0".to_string(), "Box<[u64]>".to_string())],
+        );
+        cc.set_struct_fields(struct_fields);
+
+        let field = FieldDescriptor::new("__pos_0", Some(owner.into())).with_taken_by_address(true);
+        assert_eq!(
+            wide_inline_borrow_offset(&field, Some(&cc)),
+            None,
+            "fat-pointer storage is not an inline aggregate"
+        );
+        assert_eq!(
+            crate::assembler::inline_substruct_field_layout(&cc, &field),
+            None,
+            "fat-pointer storage is not a nested STRUCT"
+        );
+
+        let mut graph = FunctionGraph::new("as_slice");
+        let names = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "names".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, names.clone());
+        let slice = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: names,
+                    field,
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(slice));
+
+        let config = GraphTransformConfig::default();
+        let out = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = out
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .collect();
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(&op.kind, OpKind::Abort { .. })),
+            "a fat Box field reborrowed as &[T] is getfield, not Abort; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+            )),
+            "the whole-value fat Box read stays FieldRead; ops={ops:?}"
         );
     }
 

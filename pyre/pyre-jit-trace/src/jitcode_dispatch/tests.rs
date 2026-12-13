@@ -2428,6 +2428,49 @@ fn descent_blocker_summary_of_installed_bodies_is_stable_and_cheap() {
     );
 }
 
+/// Repeat-answer stability and cached-ask speed of the helper-resume
+/// remaining-body memo (`PyJitCodePayload::helper_resume_scans`): pyre's
+/// blackhole-executability scan (`blackhole.py` `_resume_mainloop` /
+/// `reject_unresolved_call`). A second ask of Cfg / must-execute /
+/// success-remaining / abort at pc 0 must match the first, and the cached
+/// round must stay cheap. Upstream `capture_resumedata` numbers live
+/// `MIFrame` boxes and has no such test.
+#[test]
+fn helper_resume_blocker_of_installed_bodies_is_stable_and_cheap() {
+    let count = crate::jitcode_runtime::jitcode_count();
+    assert!(
+        count > 0,
+        "no installed jitcodes -- this test proves nothing here"
+    );
+    let n = count.min(200);
+    let ask = |index: usize| {
+        (
+            super::inline_call::helper_resume_reaches_blocker(index, 0, None),
+            super::inline_call::helper_resume_must_execute_reaches_blocker(index, 0, None),
+            super::inline_call::helper_resume_success_remaining_reaches_blocker(index, 0, None),
+            super::inline_call::helper_resume_can_reach_abort(index, 0),
+        )
+    };
+    let mut firsts = Vec::with_capacity(n);
+    for i in 0..n {
+        let index = if count <= 200 { i } else { i * count / n };
+        firsts.push((index, ask(index)));
+    }
+    let start = std::time::Instant::now();
+    for &(index, first) in &firsts {
+        assert_eq!(
+            ask(index),
+            first,
+            "jitcode {index} helper-resume bits changed between consecutive asks"
+        );
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "cached helper-resume asks of {n} jitcodes took {elapsed:?}"
+    );
+}
+
 /// A body the decoder cannot read to the end declines on that alone.  The
 /// instruction starts would otherwise name a prefix, and the `push!` gate drops
 /// targets that are not starts — so every path out of the undecodable byte

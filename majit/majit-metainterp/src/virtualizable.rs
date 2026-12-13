@@ -118,6 +118,10 @@ pub struct VableArrayInfo {
     /// For `DirectPointer`, this is relative to the pointee.
     /// For `EmbeddedArray`, this is relative to the active data pointer.
     pub items_offset: usize,
+    /// EmbeddedArray backing-pointer FieldDescr (`descr.py get_field_descr`
+    /// of the container STRUCT's `buf` field). Interned once at
+    /// `add_embedded_array_field`. `None` for `DirectPointer`.
+    pub ptr_field_descr: Option<DescrRef>,
 }
 
 /// Physical storage strategy for a virtualizable array field.
@@ -698,6 +702,12 @@ impl VirtualizableInfo {
     /// No-listed-row fallback mint (`cpu.fielddescrof` when the parent
     /// SizeDescr has no `(name, offset)` row).
     ///
+    /// Reached only from [`Self::build_descriptors`] via `listed_or_fallback`,
+    /// once per vinfo field at `set_parent_descr` / `finalize_arc`. A listed
+    /// VTYPE SizeDescr never enters this path. The parent of a synthetic test
+    /// VTYPE (`make_size_descr`) has STRUCT key 0, so it cannot intern through
+    /// `GcCache::get_field_descr`.
+    ///
     /// `heapcache_index_value`: `u32::MAX` allocates
     /// `next_call_descr_heapcache_index` (unique). Passing `0` would keep
     /// index 0, so every fallback mint would share HeapCache key 0
@@ -897,6 +907,7 @@ impl VirtualizableInfo {
             storage: VableArrayStorage::DirectPointer,
             length_offset,
             items_offset,
+            ptr_field_descr: None,
         });
         self.array_descrs.push(array_descr);
     }
@@ -906,13 +917,16 @@ impl VirtualizableInfo {
     /// Embedded arrays live inside the virtualizable object by value
     /// (e.g. Rust Vec-like containers). The `ptr_offset` is relative
     /// to `field_offset` and locates the data pointer within the
-    /// container.
+    /// container. `gc` is the held `GcCache` (`__build_virtualizable_info`
+    /// already locks it); intern must not lock again. `container_identity`
+    /// is the container STRUCT name `descr.py get_field_descr` keys on.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
     )]
     pub fn add_embedded_array_field(
         &mut self,
+        gc: &mut majit_ir::descr::GcCache,
         name: impl Into<String>,
         item_type: Type,
         field_offset: usize,
@@ -920,11 +934,14 @@ impl VirtualizableInfo {
         length_offset: usize,
         items_offset: usize,
         array_descr: DescrRef,
+        container_identity: &str,
     ) {
         let name = name.into();
         let item_size = array_descr_item_size(&array_descr, item_type);
         let item_signed = array_descr_item_signed(&array_descr);
         let array_type_id = array_field_type_id(&name, &array_descr);
+        let ptr_field_descr =
+            intern_embedded_array_ptr_field_descr(gc, ptr_offset, container_identity);
         self.array_fields.push(VableArrayInfo {
             name,
             item_type,
@@ -935,6 +952,7 @@ impl VirtualizableInfo {
             storage: VableArrayStorage::EmbeddedArray { ptr_offset },
             length_offset,
             items_offset,
+            ptr_field_descr: Some(ptr_field_descr),
         });
         self.array_descrs.push(array_descr);
     }
@@ -1363,6 +1381,15 @@ impl VirtualizableInfo {
     /// Returns the pre-built array descriptor for the given array field.
     pub fn array_item_descr(&self, array_index: usize) -> DescrRef {
         self.array_descrs[array_index].clone()
+    }
+
+    /// EmbeddedArray backing-pointer FieldDescr interned at
+    /// `add_embedded_array_field` (`descr.py get_field_descr` of the
+    /// container STRUCT). `None` for `DirectPointer`.
+    pub fn embedded_ptr_field_descr(&self, array_index: usize) -> Option<DescrRef> {
+        self.array_fields
+            .get(array_index)
+            .and_then(|a| a.ptr_field_descr.clone())
     }
 
     /// Minimum number of boxes needed (static fields only, no arrays).
@@ -1939,6 +1966,60 @@ unsafe fn read_array_lengths(info: &VirtualizableInfo, obj_ptr: *const u8) -> Ve
     unsafe { info.read_array_lengths_from_heap(obj_ptr) }
 }
 
+/// Intern the EmbeddedArray backing-pointer FieldDescr.
+///
+/// `virtualizable.py VirtualizableInfo.__init__` builds `array_field_descrs`
+/// once via `cpu.fielddescrof` (`descr.py get_field_descr`, keyed by
+/// `(STRUCT, fieldname)`). The extra hop is pyre's `{ptr, len}` container
+/// vs a flat `GcArray`; the descr still goes through gccache. `gc` is the
+/// already-held cache — `__build_virtualizable_info` locks it around the
+/// array adds. Items then use `vinfo.array_descrs[ai]`
+/// (`cpu.arraydescrof`), not a second interned raw-CArray descr.
+fn intern_embedded_array_ptr_field_descr(
+    gc: &mut majit_ir::descr::GcCache,
+    ptr_offset: usize,
+    identity: &str,
+) -> DescrRef {
+    let word = std::mem::size_of::<usize>();
+    let (_struct_key, cache_key) = majit_ir::descr::struct_key_from_owner_or_name(identity, "buf");
+    let spec = majit_ir::descr::SimpleFieldDescrSpec {
+        index: u32::MAX,
+        field_key: "buf".to_string(),
+        name: "buf".to_string(),
+        offset: ptr_offset,
+        field_size: word,
+        field_type: Type::Ref,
+        is_immutable: false,
+        is_quasi_immutable: false,
+        flag: majit_ir::descr::ArrayFlag::Pointer,
+        virtualizable: false,
+        index_in_parent: 0,
+        is_class_word: Some(false),
+        load_is_acquire: false,
+        store_is_release: false,
+    };
+    let extra: &[std::sync::Arc<dyn majit_ir::descr::FieldDescr>] = &[];
+    let inlined: &[std::sync::Arc<majit_ir::SimpleFieldDescr>] = &[];
+    let group = gc.get_size_descr_listed(
+        u32::MAX,
+        word * 3,
+        0,
+        cache_key,
+        0,
+        false,
+        true,
+        false,
+        &[spec],
+        extra,
+        inlined,
+    );
+    group
+        .field_descrs
+        .first()
+        .expect("get_field_descr of EmbeddedArray container STRUCT buf")
+        .clone()
+}
+
 /// symbolic.py:get_array_token → itemsize = sizeof(ARRAY.OF).
 ///
 /// Returns the byte size of a single item for the given JIT type, matching
@@ -2115,10 +2196,13 @@ mod tests {
         ptr_offset: usize,
         length_offset: usize,
         items_offset: usize,
+        identity: &str,
     ) {
         let item_size = item_size_for_type(item_type);
         let descr = majit_ir::make_array_descr(items_offset, item_size, item_type);
+        let mut gc = majit_ir::descr::gc_cache().lock();
         info.add_embedded_array_field(
+            &mut *gc,
             name,
             item_type,
             field_offset,
@@ -2126,7 +2210,110 @@ mod tests {
             length_offset,
             items_offset,
             descr,
+            identity,
         );
+    }
+
+    #[test]
+    fn embedded_array_hop_descrs_are_interned_once_per_layout() {
+        // `virtualizable.py VirtualizableInfo.__init__` builds
+        // `array_field_descrs` / `array_descrs` once via gccache. Two vinfos
+        // of the same EmbeddedArray STRUCT identity share those Arcs.
+        let mut a = VirtualizableInfo::new(0);
+        test_add_embedded_array_field(
+            &mut a,
+            "locals",
+            Type::Ref,
+            8,
+            0,
+            8,
+            0,
+            "virtualizable::test::locals",
+        );
+        let mut b = VirtualizableInfo::new(0);
+        test_add_embedded_array_field(
+            &mut b,
+            "locals",
+            Type::Ref,
+            8,
+            0,
+            8,
+            0,
+            "virtualizable::test::locals",
+        );
+        let pa = a.embedded_ptr_field_descr(0).expect("ptr field descr");
+        let pb = b.embedded_ptr_field_descr(0).expect("ptr field descr");
+        assert!(std::sync::Arc::ptr_eq(&pa, &pb));
+        let mut direct = VirtualizableInfo::new(0);
+        test_add_array_field(&mut direct, "locals_w", Type::Ref, 16, 0, 8);
+        assert!(direct.embedded_ptr_field_descr(0).is_none());
+    }
+
+    #[test]
+    fn embedded_ptr_field_descr_keys_on_container_identity_not_offset() {
+        // `descr.py get_field_descr` keys by (STRUCT, fieldname). Two
+        // container identities at the same ptr_offset stay distinct.
+        let mut a = VirtualizableInfo::new(0);
+        test_add_embedded_array_field(
+            &mut a,
+            "locals",
+            Type::Ref,
+            8,
+            0,
+            8,
+            0,
+            "virtualizable::test::ContainerA",
+        );
+        let mut b = VirtualizableInfo::new(0);
+        test_add_embedded_array_field(
+            &mut b,
+            "locals",
+            Type::Ref,
+            8,
+            0,
+            8,
+            0,
+            "virtualizable::test::ContainerB",
+        );
+        let mut c = VirtualizableInfo::new(0);
+        test_add_embedded_array_field(
+            &mut c,
+            "locals",
+            Type::Ref,
+            8,
+            0,
+            8,
+            0,
+            "virtualizable::test::ContainerA",
+        );
+        let pa = a.embedded_ptr_field_descr(0).expect("ptr field descr A");
+        let pb = b.embedded_ptr_field_descr(0).expect("ptr field descr B");
+        let pc = c
+            .embedded_ptr_field_descr(0)
+            .expect("ptr field descr A again");
+        assert!(!std::sync::Arc::ptr_eq(&pa, &pb));
+        assert!(std::sync::Arc::ptr_eq(&pa, &pc));
+    }
+
+    #[test]
+    fn add_embedded_array_field_does_not_reenter_gc_cache() {
+        // `__build_virtualizable_info` holds `gc_cache().lock()` across the
+        // array adds. intern must use that guard, not lock again.
+        let mut info = VirtualizableInfo::new(0);
+        let descr = majit_ir::make_array_descr(0, 8, Type::Ref);
+        let mut gc = majit_ir::descr::gc_cache().lock();
+        info.add_embedded_array_field(
+            &mut *gc,
+            "locals",
+            Type::Ref,
+            8,
+            0,
+            8,
+            0,
+            descr,
+            "virtualizable::test::deadlock",
+        );
+        assert!(info.embedded_ptr_field_descr(0).is_some());
     }
 
     #[test]
@@ -2561,6 +2748,7 @@ mod tests {
             std::mem::offset_of!(ArrayContainer, ptr),
             std::mem::offset_of!(ArrayContainer, len),
             0,
+            "virtualizable::test::ArrayContainer",
         );
 
         let lengths = unsafe { read_array_lengths(&info, (&obj as *const Obj).cast()) };

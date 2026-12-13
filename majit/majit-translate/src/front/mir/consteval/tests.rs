@@ -5959,7 +5959,9 @@ fn foreign_instantiation_exact_layout_typevar_slice_has_length_offset() {
 /// `repr(C) S<T> { view: &'a &'a [T], next: usize }` with `T = u64`.
 /// `&&[T]` is one pointer word (`tyref_is_fat_pointer_storage` tests the
 /// field's own type; `json_ty_pointee_is_unsized`); `next` follows it.
-/// This walk does not publish `view.len` (`symbolic.py` `get_field_token`).
+/// Neither declaration-order nor Charon `record_exact_field_offset`
+/// publishes `view.len` (`symbolic.py` `get_field_token`; `views.rs`
+/// `tyref_pair_field_kind`).
 #[test]
 fn foreign_instantiation_repr_c_nested_slice_ref_is_one_word() {
     let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
@@ -5967,29 +5969,49 @@ fn foreign_instantiation_repr_c_nested_slice_ref_is_one_word() {
         "Ref": ["Erased", {"Ref": ["Erased", {"Slice": [tvar, null]}, "Shared"]}, "Shared"]
     });
     let c_repr = serde_json::json!({"repr_algo": "C", "align_modif": null, "transparent": false});
-    let llbc = layout_struct_unresolved_offsets(&[("view", nested), ("next", usize_ty())], c_repr);
+    let word = crate::layout::target_word_size() as u64;
+    let assert_one_word = |exact: &crate::front::semantic::ExactLayout, via: &str| {
+        assert_eq!(exact.field_offsets.get("view").copied(), Some(0), "{via}");
+        assert_eq!(
+            exact.field_offsets.get("next").copied(),
+            Some(word),
+            "&&[u64] is one pointer word so next follows it ({via})"
+        );
+        assert!(
+            !exact
+                .field_offsets
+                .contains_key(&super::super::pair_len_field_name("view")),
+            "&&[T] is one pointer word; view.len is not a field token ({via}), got {:?}",
+            exact.field_offsets.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(exact.size, Some(2 * word), "{via}");
+        if word == 8 {
+            assert_eq!(exact.field_offsets.get("next").copied(), Some(8), "{via}");
+            assert_eq!(exact.size, Some(16), "{via}");
+        }
+    };
+
+    let llbc = layout_struct_unresolved_offsets(
+        &[("view", nested.clone()), ("next", usize_ty())],
+        c_repr.clone(),
+    );
     let td = llbc.type_by_id(0).expect("Pair");
     let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[scalar_ty("U64")])
         .expect("repr(C) nested slice ref walks declaration order");
-    let word = crate::layout::target_word_size() as u64;
-    assert_eq!(exact.field_offsets.get("view").copied(), Some(0));
-    assert_eq!(
-        exact.field_offsets.get("next").copied(),
+    assert_one_word(&exact, "declaration-order");
+
+    let resolved = layout_struct_llbc(
+        &[("view", nested), ("next", usize_ty())],
+        c_repr,
+        Some(2 * word),
         Some(word),
-        "&&[u64] is one pointer word so next follows it"
+        Some(&[0, word]),
     );
-    assert!(
-        !exact
-            .field_offsets
-            .contains_key(&super::super::pair_len_field_name("view")),
-        "&&[T] is one pointer word; view.len is not a field token, got {:?}",
-        exact.field_offsets.keys().collect::<Vec<_>>()
-    );
-    assert_eq!(exact.size, Some(2 * word));
-    if word == 8 {
-        assert_eq!(exact.field_offsets.get("next").copied(), Some(8));
-        assert_eq!(exact.size, Some(16));
-    }
+    let td = resolved.type_by_id(0).expect("Pair");
+    let exact =
+        super::super::foreign_instantiation_exact_layout(&resolved, td, &[scalar_ty("U64")])
+            .expect("Charon layout of nested slice ref");
+    assert_one_word(&exact, "record_exact_field_offset");
 }
 
 /// `#[repr(C, align(32))]` with one `u64` is size 32 align 32

@@ -3754,8 +3754,7 @@ fn transparent_inner_field_layout_spelling(
 /// Storage width is the field's own type: a fat pointer
 /// ([`tyref_is_fat_pointer_storage`]) is two words and publishes
 /// pointer+length offsets (`descr.py` `get_field_descr`); `&&[T]` is one
-/// pointer word and one offset (`views.rs` `tyref_pair_field_kind` still
-/// peels the extra `Ref` for pair *rows*).
+/// pointer word (`symbolic.py` `get_size`) and one offset.
 fn declaration_order_instantiation_layout(
     llbc: &Llbc,
     td: &TypeDecl,
@@ -3804,6 +3803,15 @@ fn declaration_order_instantiation_layout(
     })
 }
 
+/// An existing field list is an unresolved TypeVar template when any
+/// row still has a `??` spelling. `rclass.py`
+/// `InstanceRepr._setup_repr` builds one field list per class from
+/// resolved attribute reprs; an unresolved list is not that field
+/// list (`heaptracker.py` `all_fielddescrs`).
+fn field_rows_are_unresolved_template(rows: &[crate::front::semantic::FieldRow]) -> bool {
+    rows.iter().any(|row| row.ty.contains("??"))
+}
+
 /// Per-instantiation STRUCT rows for a harvested-foreign generic struct
 /// (`engine::Request<Utf8Drive>`). Derive published the TypeVar template;
 /// `adt_node_class_root_identity` paints a suffixed ClassDef
@@ -3814,18 +3822,22 @@ fn declaration_order_instantiation_layout(
 /// `intern_enqueue_generic_calls`): `Request<Utf8Drive>` is not on
 /// TypeDecl fields, signatures, or template locals.
 ///
-/// Skip re-registration when a key already maps to a StructId whose
-/// layout is published: that interned STRUCT is the unique Instantiated
-/// fill (`bytecode::CodeObject<ConstantData>`;
-/// `codeobject_layout::exact_layout_for` / Charon; `symbolic.py`
-/// `get_field_token` / `get_size`). A second sid sequential-layouts from
-/// the substituted spellings and `record_layout_struct_id` collapses the
-/// intern. Publishing its rows and known-STRUCT name here is not yet
-/// possible: `Constants<ConstantData>` would join the known STRUCTs and
-/// its `Box<[ConstantData]>` unique field would flatten as one pointer
-/// word instead of the two-word fat pointer (`descr.py`
-/// `get_field_descr`; `heaptracker.py` `all_fielddescrs`). An
-/// interned key without a layout reuses that StructId.
+/// Reuse the interned sid when a key already maps to one
+/// (`bookkeeper.py` `getuniqueclassdef`). Never replace a published
+/// exact layout (`exact_layouts.entry(sid).or_insert`; `symbolic.py`
+/// `get_field_token` / `get_size`). A unique Instantiated fill
+/// (`bytecode::CodeObject<ConstantData>`) keeps that layout and still
+/// publishes its rows and known-STRUCT name so `heaptracker.py`
+/// `all_fielddescrs` can flatten a known-STRUCT field.
+///
+/// When the key already has rows, keep them unless they contain an
+/// unresolved `??` template spelling. Resolved incoming `rows` (the
+/// caller skips a list that still contains `??`) replace that template
+/// list regardless of row count or field names: a template field may
+/// resolve to a pair slice and emit `{field}` plus `{field}.len`
+/// (`rclass.py` `InstanceRepr._setup_repr` builds one field list per
+/// class from resolved attribute reprs). The first resolved list
+/// stays. Known-STRUCT membership follows the stored rows.
 pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
     llbc: &Llbc,
     known_struct_names: &mut std::collections::HashSet<String>,
@@ -3863,9 +3875,6 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
                 .then(|| struct_ids.get(key).copied().flatten())
                 .flatten()
         });
-        if existing_sid.is_some_and(|sid| exact_layouts.contains_key(&sid)) {
-            continue;
-        }
         let rows = alias_instance_field_rows(
             fields,
             &inst.args,
@@ -3875,7 +3884,7 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             raw_alloc_flavor_structs,
             tombstoned,
         );
-        if rows.is_empty() || rows.iter().any(|r| r.ty.contains("??")) {
+        if rows.is_empty() || field_rows_are_unresolved_template(&rows) {
             continue;
         }
         let canonical = strip_crate_prefix(&path);
@@ -3941,14 +3950,22 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             if !key.contains("::") {
                 continue;
             }
-            struct_fields
+            if struct_fields
                 .fields
-                .entry(key.clone())
-                .or_insert_with(|| rows.clone());
+                .get(&key)
+                .is_none_or(|existing| field_rows_are_unresolved_template(existing))
+            {
+                struct_fields.fields.insert(key.clone(), rows.clone());
+            }
             if let Some(inner) = transparent_inner.as_ref() {
                 struct_fields.note_transparent_inner(key.clone(), inner.clone());
             }
-            if known_struct {
+            if known_struct
+                && struct_fields
+                    .fields
+                    .get(&key)
+                    .is_some_and(|stored| !field_rows_are_unresolved_template(stored))
+            {
                 known_struct_names.insert(key.clone());
             }
             record_struct_id(
@@ -4654,6 +4671,16 @@ impl CrateLoweringState {
         &self.spec
     }
 
+    pub(crate) fn binding_graphs(
+        &self,
+    ) -> &std::cell::RefCell<crate::front::repr_binding::BindingGraphCache> {
+        &self.binding_graphs
+    }
+
+    pub(crate) fn dont_look_inside(&self) -> &std::collections::HashSet<String> {
+        &self.dont_look_inside
+    }
+
     pub(crate) fn cross_crate(&self) -> Option<&dyn crate::front::clause_spec::CrossCrateLookup> {
         self.cross_crate.as_deref()
     }
@@ -5233,6 +5260,20 @@ impl<'l> CrateLowering<'l> {
 
     pub(crate) fn has_pending_bindings(&self) -> bool {
         self.state.binding_graphs.borrow().has_pending()
+    }
+
+    /// `addpendingblock` positions this cache recorded for another crate.
+    pub(crate) fn take_foreign_pending(
+        &self,
+    ) -> Vec<(usize, crate::front::repr_binding::BindingCacheKey)> {
+        self.state
+            .binding_graphs
+            .borrow_mut()
+            .take_foreign_pending()
+    }
+
+    pub(crate) fn enqueue_binding_pending(&self, key: crate::front::repr_binding::BindingCacheKey) {
+        self.state.binding_graphs.borrow_mut().enqueue_pending(key);
     }
 
     /// Drain the annotator worklist (`complete_pending_blocks`).

@@ -3398,9 +3398,16 @@ pub struct SpaceActionFlag {
 static SPACE_ACTIONFLAG: OnceLock<usize> = OnceLock::new();
 static ACTION_FLAG_LOCK: pyre_object::objlock::LockFamily = pyre_object::objlock::LockFamily::new();
 
+/// `rthread.py` `Lock.acquire`: acquire one recursion level and return its
+/// opaque owner. No parking_lot aggregate crosses this boundary.
+#[majit_macros::dont_look_inside]
+fn action_flag_lock_acquire() -> usize {
+    ACTION_FLAG_LOCK.acquire_unconditionally(0)
+}
+
 fn action_flag_lock() -> pyre_object::objlock::ObjectLockGuard {
     let word = if majit_gc::rgil::gil_disabled() {
-        ACTION_FLAG_LOCK.acquire_unconditionally(0)
+        action_flag_lock_acquire()
     } else {
         0
     };

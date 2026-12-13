@@ -34,7 +34,7 @@ pub fn generate_vable_info_pub_fn(decl: &VirtualizableDecl) -> TokenStream {
     let array_adds: Vec<TokenStream> = decl
         .arrays
         .iter()
-        .map(|array| vable_array_add_tokens(array, None))
+        .map(|array| vable_array_add_tokens(array, None, &name_str))
         .collect();
     let array_block = if array_adds.is_empty() {
         quote! {}

@@ -99,7 +99,7 @@ const _: () =
 impl ResidualSlot for pyre_object::gc_roots::RootScope {}
 impl ResidualRet for pyre_object::gc_roots::RootScope {}
 
-/// Word-ABI bridges for `majit_gc::shadow_stack::{push,get,try_pop_to}`.
+/// Word-ABI bridges for `majit_gc::shadow_stack::{push,get,try_pop_to,pop_to}`.
 /// `majit_ir::GcRef` is `#[repr(transparent)]` over one `usize`, so each of
 /// the raw functions is `(usize) -> usize`, `(usize) -> usize` and
 /// `(usize) -> ()` — and `usize` is 32-bit on wasm32.  A residual call whose
@@ -121,6 +121,11 @@ extern "C" fn shadow_stack_get_word(index: i64) -> i64 {
 extern "C" fn shadow_stack_try_pop_to_word(depth: i64) {
     majit_ir::icf_identity!("jit_fnaddr::shadow_stack_try_pop_to_word");
     majit_gc::shadow_stack::try_pop_to(depth as usize);
+}
+
+extern "C" fn shadow_stack_pop_to_word(depth: i64) {
+    majit_ir::icf_identity!("jit_fnaddr::shadow_stack_pop_to_word");
+    majit_gc::shadow_stack::pop_to(depth as usize);
 }
 
 /// Word-ABI for `cache_root_stack_slot` (`gc_enter_roots_frame`). The
@@ -2868,6 +2873,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         &mut entries,
         "majit_gc::shadow_stack::try_pop_to",
         shadow_stack_try_pop_to_word,
+    );
+    cp1!(
+        &mut entries,
+        "majit_gc::shadow_stack::pop_to",
+        shadow_stack_pop_to_word,
     );
     // Portal prologue (`eval_loop_jit` / `gc_enter_roots_frame`).
     // `RUNTIME_RESIDUAL_EXTERNALS` residualizes these; `set_gc_interp` is
@@ -10243,6 +10253,10 @@ mod tests {
             (
                 "majit_gc::shadow_stack::try_pop_to",
                 shadow_stack_try_pop_to_word as *const () as usize as i64,
+            ),
+            (
+                "majit_gc::shadow_stack::pop_to",
+                shadow_stack_pop_to_word as *const () as usize as i64,
             ),
             (
                 "majit_gc::shadow_stack::slot_from_cached",

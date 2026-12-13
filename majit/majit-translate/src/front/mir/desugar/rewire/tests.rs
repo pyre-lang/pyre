@@ -2106,6 +2106,7 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         narrow_root: None,
         window: false,
         dyn_fat: false,
+        pair_slice: false,
         tagged_raw_option: false,
         raw_u8: false,
         str_value: false,
@@ -2116,6 +2117,7 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         peeled_shared_primitive: false,
         by_value_struct: None,
         option_of_rust_vec: false,
+        declared_value_type: None,
     }
 }
 
@@ -2274,4 +2276,91 @@ fn option_rust_vec_store_operand_casts_raw_rustvec_ptr_to_int() {
     int_var.set_concretetype(Some(LowLevelType::Signed));
     let kept = super::option_rust_vec_store_operand(&mut graph, block, &int_var);
     assert_eq!(kept.id(), int_var.id());
+}
+
+fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
+    super::AggregateField {
+        name: name.to_string(),
+        void: false,
+        harvested_llptr: None,
+        narrow_root: None,
+        window: false,
+        dyn_fat: false,
+        tagged_raw_option: false,
+        raw_u8: false,
+        str_value: false,
+        list_of_str: false,
+        raw_owned_root: None,
+        owner_root: None,
+        cell_address: false,
+        peeled_shared_primitive: false,
+        by_value_struct: None,
+        option_of_rust_vec: false,
+        declared_value_type: Some(ty),
+    }
+}
+
+/// A named-struct literal's `FieldWrite.ty` is the declared field type
+/// (`emit_resolved_adt_field_write` / `value_type_of`), not the tuple-only
+/// `Ref(None)` fallback.
+#[test]
+fn named_struct_ctor_field_write_uses_declared_field_types() {
+    let mut graph = FunctionGraph::new("named_struct_ctor_field_types");
+    let entry = graph.startblock;
+    let ratio = graph
+        .push_op_var(entry, OpKind::ConstFloat(0f64.to_bits()), true)
+        .expect("f64");
+    let flag = graph
+        .push_op_var(entry, OpKind::ConstBool(false), true)
+        .expect("bool");
+    let obj = graph
+        .push_op_var(entry, OpKind::ConstRefNull, true)
+        .expect("ptr");
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(
+            vec!["module".into()],
+            "Named".to_string(),
+        ),
+        result_owner: "module::Named".into(),
+        owner_id: None,
+        owner_path: vec!["module".into()],
+        ctor_name: "Named".into(),
+        fields: vec![
+            named_struct_ctor_field("b2cratio", ValueType::Float),
+            named_struct_ctor_field("line_buffering", ValueType::Bool),
+            named_struct_ctor_field(
+                "w_buffer",
+                ValueType::Ref(Some("pyobject::PyObject".into())),
+            ),
+        ],
+    };
+    super::emit_aggregate_ctor(&mut graph, entry, &ctor, &[ratio, flag, obj])
+        .expect("named struct ctor");
+    let writes: Vec<(String, ValueType)> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, ty, .. } => Some((field.name.clone(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes
+            .iter()
+            .any(|(name, ty)| name == "b2cratio" && *ty == ValueType::Float),
+        "f64 field write is Float; writes={writes:?}"
+    );
+    assert!(
+        writes.iter().any(|(name, ty)| {
+            name == "line_buffering" && matches!(ty, ValueType::Bool | ValueType::Int)
+        }),
+        "bool field write is Bool/Int; writes={writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(name, ty)| name == "w_buffer" && matches!(ty, ValueType::Ref(_))),
+        "pointer field write is Ref; writes={writes:?}"
+    );
 }

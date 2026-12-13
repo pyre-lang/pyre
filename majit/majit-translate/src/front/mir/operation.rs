@@ -7176,9 +7176,10 @@ impl<'a> Lowering<'a> {
                         Ok(self.retag_error_carrier(dest_ty, value))
                     }
                     AggregateShape::Ctor(mut ctor) => {
-                        // A pair-slice operand is its pointer here and its
-                        // length beside it; the field stores both words.
-                        // Owner → window is only for a window field
+                        // A pair-slice dest field stores `{ptr, len}`; a
+                        // `&&[T]` dest is one word (`rclass.py`
+                        // `InstanceRepr.getfield` / `setfield`). Owner →
+                        // window is only for a window field
                         // (`FmtArg::Bytes.__pos_0: &[u8]`). A `(&String,)`
                         // format interpolant stays the rust-heap header.
                         let mut operand_is_cell_addr = Vec::with_capacity(operands.len());
@@ -7191,6 +7192,18 @@ impl<'a> Lowering<'a> {
                         for (i, op) in operands.into_iter().enumerate() {
                             let field_is_window =
                                 ctor.fields.get(i).is_some_and(|field| field.window);
+                            // Destination field storage decides pair vs one
+                            // word (`rclass.py` `InstanceRepr.getfield` /
+                            // `setfield`). `&&[T]` is one pointer word
+                            // (`symbolic.py` `get_size`); a body-local pair
+                            // shadow does not change the dest.
+                            let dest_is_pair_field = ctor
+                                .fields
+                                .get(i)
+                                .is_some_and(|field| field.pair_slice || field.dyn_fat);
+                            let src_is_nested_slice_ref = operand_tyref(&op).is_some_and(|ty| {
+                                tyref_ref_to_pair_slice_item_kind(ty, self.llbc).is_some()
+                            });
                             // A one-word `&mut [u8]` field is the list header
                             // (`rlist.py` `ll_items` / `ll_length` stay
                             // helper-local). Do not convert the operand to
@@ -7200,6 +7213,23 @@ impl<'a> Lowering<'a> {
                                 && let Some(local) = self.mut_u8_pair_operand_local(&op)
                             {
                                 arg_vars.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
+                                pair_lens.push(None);
+                                continue;
+                            }
+                            if dest_is_pair_field
+                                && let Some((ptr, len)) = self.pair_value_operand(mir_bb, &op)?
+                            {
+                                arg_vars.push(ptr);
+                                pair_lens.push(Some(len));
+                                continue;
+                            }
+                            if !dest_is_pair_field && src_is_nested_slice_ref {
+                                if self.operand_is_pair_shadowed_nested_slice_ref(&op) {
+                                    return Err(LowerError::Unsupported(format!(
+                                        "bb{mir_bb}: &&[T] field store of a pair-shadowed &&[T] local"
+                                    )));
+                                }
+                                arg_vars.push(self.resolve_operand(mir_bb, op)?);
                                 pair_lens.push(None);
                                 continue;
                             }
@@ -15957,6 +15987,8 @@ impl<'a> Lowering<'a> {
                         || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty),
                     dyn_fat: declared_ty.is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
                         || crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&field_ty),
+                    pair_slice: declared_ty
+                        .is_some_and(|ty| tyref_pair_field_kind(ty, self.llbc).is_some()),
                     tagged_raw_option: declared_ty
                         .is_some_and(|ty| tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)),
                     raw_u8: declared_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
@@ -16027,6 +16059,26 @@ impl<'a> Lowering<'a> {
                             crate::layout::target_word_size(),
                         )
                         .is_some(),
+                    // Same stamp as `emit_resolved_adt_field_write`:
+                    // `raw_field_address_value_type` then `value_type_of`
+                    // of the substituted field TyRef (`FieldDecl.ty` via
+                    // `resolve_aggregate_adt`).
+                    declared_value_type: declared_ty.map(|ty| {
+                        let field_dest_ty = tyref_subst_bound_typevar(ty, dest_ty, self.llbc);
+                        raw_field_address_value_type(
+                            &field_dest_ty,
+                            &field_dest_ty,
+                            container_declared_gc(
+                                dest_ty,
+                                self.llbc,
+                                self.gc_struct_ids,
+                                self.immutable_fields,
+                                &self.raw_alloc_flavor_structs,
+                            ),
+                            self.llbc,
+                        )
+                        .unwrap_or_else(|| self.value_type_of(&field_dest_ty))
+                    }),
                 }
             })
             .collect();

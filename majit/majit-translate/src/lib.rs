@@ -3816,7 +3816,7 @@ fn analyze_pipeline_from_module_paths(
     call_control.unsafe_fn_stubs = program.unsafe_fn_stubs.clone();
     call_control.fun_decl_identity_aliases = program.fun_decl_identity_aliases.clone();
     call_control.atomic_load_decls = program.atomic_load_decls.clone();
-    // `rpython.rtyper.extregistry.register_external` parity for the three
+    // `rpython.rtyper.extregistry.register_external` parity for the four
     // shadow-stack operations `eval::FrameAnchor` reaches.  `majit_gc` is not
     // one of the crates lowered by `scripts/extract-llbc.py` (see the
     // canmallocgc census below), so these safe free functions have neither a
@@ -3866,6 +3866,15 @@ fn analyze_pipeline_from_module_paths(
             Signature::new(vec!["depth".into()], None, None),
             // Returns `()`. Stamp `"()"` so `register_unsafe_fn_stubs` does
             // not skip the spec (`residual_return_annotation(None)` is unknown).
+            Some("()".into()),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            vec!["majit_gc".into(), "shadow_stack".into(), "pop_to".into()],
+            Signature::new(vec!["depth".into()], None, None),
             Some("()".into()),
             None,
             None,
